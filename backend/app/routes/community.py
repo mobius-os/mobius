@@ -322,11 +322,17 @@ def _merge_publication_state(
   return container
 
 
-async def _add_accepted_trees(payload: Any, db: Session) -> None:
-  """Say which source tree each live publication's local app holds now.
+# The registry holds a version of these; an app's first one may still be waiting
+# for review or have been turned down.
+SENT_STATUSES = ("live", "in_review", "rejected")
 
-  The Store compares it with the listed release's tree to tell whether there
-  is anything new to publish. A row without one could not be compared.
+
+async def _add_accepted_trees(payload: Any, db: Session) -> None:
+  """Say which source tree each publication's local app holds now.
+
+  The Store compares it with the tree of the version last sent (live, waiting
+  for review, or turned down) to tell whether there is anything new to
+  publish. A row without one could not be compared.
   """
   items = payload.get("items") if isinstance(payload, dict) else payload
   # By full identity: a freed app number is reused, so an old listing can
@@ -334,7 +340,7 @@ async def _add_accepted_trees(payload: Any, db: Session) -> None:
   rows: dict[str, dict[str, Any]] = {}
   app_ids: set[int] = set()
   for item in items if isinstance(items, list) else []:
-    if not isinstance(item, dict) or item.get("status") != "live":
+    if not isinstance(item, dict) or item.get("status") not in SENT_STATUSES:
       continue
     local_app_id = str(item.get("local_app_id") or "")
     match = re.match(r"app:(\d{1,15}):", local_app_id)
