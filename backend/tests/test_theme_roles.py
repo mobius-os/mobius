@@ -565,13 +565,14 @@ def test_composed_states_read_at_4_5_on_their_real_backgrounds(mode):
 def test_an_attached_file_card_keeps_a_visible_edge_in_the_see_through_field(mode):
   """The card's fill nearly matches the field's, so its edge carries its outline.
 
-  The edge is drawn from the text colour and must stand out from the field at
-  least as clearly as the field's own rim does from what is behind it."""
+  The edge is drawn from the text colour and must stand out from the field more
+  clearly than the theme's --border-light hairline would, and by at least 1.2:1.
+  A failed upload keeps its danger edge instead (see the selector)."""
   palette = _shipped(mode)
   chat = "components/ChatView/ChatView.css"
   field = _over(_eval_color(_prop(_rule("index.css", ".drawer, .chat__input-row"), "--composer-fill"), palette),
                 _eval_color("var(--bg)", palette))
-  edge = _over(_eval_color(_prop(_rule(chat, ".chat__pill .chat__attach-card--file"), "border-color"), palette),
+  edge = _over(_eval_color(_prop(_rule(chat, ".chat__pill .chat__attach-card--file:not(.chat__attach-card--error)"), "border-color"), palette),
                _eval_color(field, palette))
   hairline = _over(_eval_color("var(--border-light)", palette), _eval_color(field, palette))
   ratio = _contrast(edge, field)

@@ -3977,9 +3977,6 @@
   text-align: left;
   transition: background 0.12s ease;
 }
-/* In the see-through field the card's fill nearly matches the field's, so its
-   edge is drawn from the text colour, like the field's own rim. */
-.chat__pill .chat__attach-card--file { border-color: color-mix(in srgb, var(--text) 13%, transparent); }
 
 .composer-popover__row:hover { background: var(--composer-popover-hover); }
 .composer-popover__row:hover .composer-popover__row-sub { color: var(--composer-popover-sub-hover); }
@@ -4208,6 +4205,10 @@
 .chat__attach-card--error {
   border-color: color-mix(in srgb, var(--danger) 55%, transparent);
 }
+/* In the see-through field the card's fill nearly matches the field's, so its
+   edge is drawn from the text colour, like the field's own rim. A failed
+   upload keeps its danger edge, its only visible error cue. */
+.chat__pill .chat__attach-card--file:not(.chat__attach-card--error) { border-color: color-mix(in srgb, var(--text) 13%, transparent); }
 
 .chat__attach-card-preview-error {
   width: 100%;
