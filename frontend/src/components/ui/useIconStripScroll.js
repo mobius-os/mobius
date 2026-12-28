@@ -51,12 +51,14 @@ function prefersReducedMotion() {
 }
 
 // The Apps row, a project's artifacts and the Brain's artifacts all scroll
-// through this. `present` is whether the row is rendered. `ownsTouchPan` is for
-// a row inside the drawer's own swipe handling, where the browser will not pan
-// it. A container with its own release-click guard passes `suppressReleaseClick`;
-// otherwise the row guards its own clicks.
+// through this. `present` is whether the row is rendered. `inDrawer` is for a
+// row of the drawer's draggable icons: its swipe handling keeps the browser
+// from panning the row, so the row pans touch itself, and a mouse drag the row
+// cannot follow lifts the icon into the workspace. A container with its own
+// release-click guard passes `suppressReleaseClick`; otherwise the row guards
+// its own clicks.
 export default function useIconStripScroll(rowRef, {
-  expanded, present = true, ownsTouchPan = false, suppressReleaseClick: containerGuard,
+  expanded, present = true, inDrawer = false, suppressReleaseClick: containerGuard,
 }) {
   const releasedPanRef = useRef(null)
   const suppressReleaseClick = containerGuard
@@ -121,7 +123,7 @@ export default function useIconStripScroll(rowRef, {
   function onRowPointerDown(event) {
     releasedPanRef.current = null
     if (expanded || rollingRef.current) return
-    if (event.pointerType === 'mouse' ? event.button !== 0 : !ownsTouchPan) return
+    if (event.pointerType === 'mouse' ? event.button !== 0 : !inDrawer) return
     const row = rowRef.current
     if (!row) return
     stopGlide()
@@ -168,7 +170,7 @@ export default function useIconStripScroll(rowRef, {
     // The shell's capture-phase move and this row must agree on the first
     // owner. A row pan remains row-owned even if the pointer later turns.
     const mouseIntent = event.pointerType === 'mouse' ? mouseRowMoveIntent(drag, dx, dy, row) : null
-    if (mouseIntent === 'cancel') {
+    if (mouseIntent === 'cancel' || (mouseIntent === 'workspace' && !inDrawer)) {
       drag.cancelled = true
       return
     }

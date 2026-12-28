@@ -42,7 +42,7 @@ test('Apps-row icons share the sidebar press-and-hold and drag owner', () => {
   assert.match(appsStrip, /data-drawer-key=\{gestureKey\}/)
   assert.match(appsStrip, /registry\.set\(gestureKey, gestureHandlerRef\)/)
   assert.match(appsStrip, /useItemMenuGestures\(openMenuAt\)/)
-  assert.match(appsStrip, /useIconStripScroll\(rowRef, \{[^}]*ownsTouchPan: true, suppressReleaseClick,/)
+  assert.match(appsStrip, /useIconStripScroll\(rowRef, \{[^}]*inDrawer: true, suppressReleaseClick,/)
   assert.match(stripScroll, /suppressReleaseClick\?\.\(\)/)
   assert.doesNotMatch(appsStrip, /HOLD_MS = |suppressClickRef|clickGuard/)
   assert.match(drawer, /<DrawerAppsStrip[\s\S]*?drawerRowGesturesRef=\{drawerRowGesturesRef\}[\s\S]*?suppressReleaseClick=\{suppressReleaseClick\}/)

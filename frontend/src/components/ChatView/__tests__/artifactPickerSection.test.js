@@ -4,7 +4,7 @@ import { act, createElement, useState } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import ArtifactPickerSection from '../ArtifactPickerSection.jsx'
-import { click, mount } from './mountedRender.js'
+import { click, fire, mount } from './mountedRender.js'
 
 const reflection = {
   key: 'app:8',
@@ -170,5 +170,42 @@ test('the strip follows the wheel, and rolls back to its start before the list o
       if (descriptor) Object.defineProperty(globalThis, name, descriptor)
       else delete globalThis[name]
     }
+  }
+})
+
+test('a mouse drag on the strip never opens the icon it ends on; a plain click still does', () => {
+  const previousObserver = globalThis.ResizeObserver
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+  const view = mount(createElement(ArtifactPickerSection, { artifacts: [reflection, page], expanded: false }))
+  try {
+    const row = view.container.querySelector('ul')
+    const target = row.querySelector('button')
+    Object.assign(row, { clientWidth: 200, scrollWidth: 500, setPointerCapture() {} })
+    // Whether the row stops the click that follows a press moved by (dx, dy).
+    const swallowsClickAfter = (dx, dy) => {
+      const pointer = { target, pointerType: 'mouse', pointerId: 1, button: 0 }
+      fire(row, 'onPointerDown', { ...pointer, buttons: 1, clientX: 100, clientY: 0 })
+      fire(row, 'onPointerMove', { ...pointer, buttons: 1, clientX: 100 + dx, clientY: dy })
+      const scrolled = row.scrollLeft
+      // Hold still before release so no glide is left running.
+      const now = performance.now
+      performance.now = () => now.call(performance) + 100
+      try {
+        fire(row, 'onPointerUp', { ...pointer, type: 'pointerup', buttons: 0, clientX: 100 + dx, clientY: dy })
+      } finally { performance.now = now }
+      let stopped = false
+      fire(row, 'onClickCapture', { target, detail: 1, preventDefault() {}, stopPropagation() { stopped = true } })
+      return { scrolled, stopped }
+    }
+    row.scrollLeft = 0
+    assert.deepEqual(swallowsClickAfter(0, 0), { scrolled: 0, stopped: false }, 'a plain click opens')
+    assert.deepEqual(swallowsClickAfter(-40, 0), { scrolled: 40, stopped: true }, 'a sideways drag scrolls')
+    row.scrollLeft = 0
+    assert.deepEqual(swallowsClickAfter(40, 0), { scrolled: 0, stopped: true }, 'nothing to scroll at the start')
+    assert.deepEqual(swallowsClickAfter(0, 40), { scrolled: 0, stopped: true }, 'a drag down')
+    assert.deepEqual(swallowsClickAfter(0, 0), { scrolled: 0, stopped: false }, 'the next click opens again')
+  } finally {
+    view.unmount()
+    globalThis.ResizeObserver = previousObserver
   }
 })

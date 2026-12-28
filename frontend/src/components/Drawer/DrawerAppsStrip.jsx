@@ -176,7 +176,7 @@ export default function DrawerAppsStrip({
   const { showTip, hideTip, tooltip } = useIconStripTooltip(sectionRef, rowRef)
 
   const { rowProps, rollToStart } = useIconStripScroll(rowRef, {
-    expanded, present: hasApps, ownsTouchPan: true, suppressReleaseClick,
+    expanded, present: hasApps, inDrawer: true, suppressReleaseClick,
   })
 
   // Opening an app found by scrolling moves it to the front at once, and the
