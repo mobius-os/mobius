@@ -22,6 +22,7 @@ left untouched with an explicit normalization error.
 
 import ast
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -3848,6 +3849,25 @@ def test_current_activation_reader_rejects_incomplete_or_inconsistent_shapes(
   assert not marker.exists()
 
 
+def test_boot_keeps_an_activation_marker_it_cannot_read(tmp_path, monkeypatch):
+  marker = tmp_path / "activation.json"
+  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
+  pu._write_activation_marker("e" * 40, ["Caddyfile"])
+  saved = marker.read_bytes()
+
+  def unreadable(*args, **kwargs):
+    raise OSError(errno.EIO, "read failed")
+
+  with monkeypatch.context() as broken:
+    broken.setattr(Path, "read_text", unreadable)
+    assert pu._read_activation_marker() is None
+    with pytest.raises(OSError):
+      pu._complete_boot_activation(tmp_path)
+  # The proxy reload it records is still due once the file reads again.
+  assert marker.read_bytes() == saved
+  assert pu._read_activation_marker()["paths"] == ["Caddyfile"]
+
+
 def test_import_probe_classifier_excludes_constitution_only_change():
   assert platform_activation.backend_import_probe_required(
     ["skill/core.md"]
@@ -4639,7 +4659,7 @@ def test_offline_boot_clears_stale_restart_flag(clone_env, monkeypatch):
   assert not pu.RESTART_NEEDED_FLAG.exists()
 
 
-# --- conflict flag format round-trips (chat id, legacy) ---------------------
+# --- conflict flag format round-trips (chat id, overlay) --------------------
 
 def test_conflict_flag_roundtrips_chat_id_and_overlay(clone_env):
   pu._write_conflict_flag(

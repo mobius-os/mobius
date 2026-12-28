@@ -2240,10 +2240,21 @@ def _official_source_within(repo: Path, known: str | None) -> str | None:
 
 
 def _read_activation_marker() -> _ActivationMarker | None:
-  """Read the v2 activation marker; any other content is no marker."""
+  """The activation marker, or none when the file cannot be read."""
+  try:
+    return _load_activation_marker()
+  except OSError:
+    return None
+
+
+def _load_activation_marker() -> _ActivationMarker | None:
+  """Read the v2 activation marker; any other content is no marker.
+
+  A file that exists but cannot be read raises: it may hold work still due.
+  """
   try:
     parsed = json.loads(RESTART_NEEDED_FLAG.read_text(encoding="utf-8"))
-  except (FileNotFoundError, OSError, json.JSONDecodeError):
+  except (FileNotFoundError, ValueError):
     return None
   if not isinstance(parsed, dict) or parsed.get("version") != 2:
     return None
@@ -3056,7 +3067,7 @@ def _complete_boot_activation(repo: Path) -> None:
   helper requirement; only status and reviews discount it against the host's
   certified helper (``_without_certified_host_helper``), never this boot step.
   """
-  marker = _read_activation_marker()
+  marker = _load_activation_marker()
   if not marker:
     RESTART_NEEDED_FLAG.unlink(missing_ok=True)
     return

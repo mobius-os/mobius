@@ -377,6 +377,7 @@
   "tests/test_host_admission_configuration.py": 3.0,
   "tests/test_host_data_dir.py": 0.4,
   "tests/test_host_environment_isolation.py": 3.2,
+  "tests/test_host_helper_contract.py": 0.2,
   "tests/test_icon_assets.py": 0.8,
   "tests/test_icon_cache.py": 0.1,
   "tests/test_icon_normalize_memo.py": 0.1,
