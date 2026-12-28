@@ -27,6 +27,7 @@ export default function RemoteProject({ projectId, invite, ...workspace }) {
       {...workspace}
       projectId={projectId}
       projectName={invite.project_name}
+      projectType={invite.project_type}
       ownerName={`@${invite.from_handle}`}
       onLeave={leave}
     />
