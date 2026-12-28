@@ -4702,6 +4702,7 @@
   backdrop-filter: blur(16px) saturate(140%);
   font-size: var(--chat-status-font-size);
   line-height: 1.3;
+  overflow: clip; /* The Goal line's highlight ends at the card's corners. */
   animation: progress-rail-in 0.22s ease both;
 }
 
@@ -4800,6 +4801,16 @@
   min-width: 0;
   margin-right: 0;
 }
+
+/* The Goal's line fills the rail's padding, so it lights up edge to edge as
+   the other rows do. */
+.chat__progress-rail > .chat__progress-step--toggle {
+  max-width: none;
+  margin: -7px -12px;
+  padding: 7px 12px;
+  border-radius: 0;
+}
+.chat__progress-rail > .chat__progress-step--toggle:focus-visible { outline-offset: -2px; }
 
 /* × that ends a foot row (Goal clear, Stop waiting): a 12px glyph in a 32px
    hit area. Armed, the same footprint shows a ✓ on a light tint until the
@@ -4984,12 +4995,6 @@
   cursor: pointer;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .chat__wait-summary:hover {
-    background: color-mix(in srgb, var(--text) 4%, transparent);
-  }
-}
-
 .chat__wait-summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
@@ -5114,7 +5119,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   overflow: clip;
 }
 
-.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise) > .chat__wait-line {
+:where(.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise)) > .chat__wait-line {
   position: sticky;
   bottom: 0;
   z-index: 1;
@@ -5160,6 +5165,25 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   position: sticky;
   bottom: 0;
   z-index: 1;
+}
+
+/* One highlight under a mouse for the Goal, waits and queued messages: the
+   whole row, its buttons included, up to the card's edges. Fine pointers only:
+   a touch tap leaves :hover on the tapped row until the next tap elsewhere. A
+   wash over the row's own fill, so it shows on any card colour and a pinned
+   line stays opaque. A helper's row brings the same wash (SubagentChips.css). */
+@media (hover: hover) and (pointer: fine) {
+  .chat__progress-rail > .chat__progress-step--toggle:hover,
+  .chat__wait-line:hover,
+  .chat__handoff-summary > .chat__wait-summary:hover,
+  .chat__wait-card:has(> .chat__wait-action):hover,
+  .queued__bar:hover,
+  .queued__row:hover {
+    --foot-row-wash: color-mix(in srgb, var(--text) 5%, transparent);
+    background-image: linear-gradient(var(--foot-row-wash), var(--foot-row-wash));
+  }
+  /* Its card is lit already. */
+  .chat__wait-card:has(> .chat__wait-action) > .chat__wait-line:hover { background-image: none; }
 }
 
 .chat__handoff-list > div,
@@ -5692,7 +5716,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   text-align: left;
   cursor: pointer;
   border-radius: 11px;
-  transition: background 0.15s;
   user-select: none;
   font-size: var(--chat-status-font-size);
   line-height: 1.3;
@@ -5981,24 +6004,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   .queued { --foot-row-h: 28px; --foot-row-control: 28px; --queued-row-h: 34px; border-radius: 10px; }
 }
 
-/* Hover fills belong to fine pointers only. A touch tap leaves :hover on the
-   tapped element until the next tap elsewhere, so an ungated rule kept the
-   header or row lit after every expand/collapse. The row lifts halfway toward
-   --surface-2 rather than sinking to --bg, which read as a hole punched in the
-   tray. */
+/* The rows' own highlight is every foot row's (see .chat__wait-line:hover). */
 @media (hover: hover) and (pointer: fine) {
-  .queued__hdr:hover {
-    background: var(--surface-2); /* CONTRACT: secondary opaque fill */
-  }
-
-  .queued__row:hover {
-    background: color-mix(in srgb, var(--surface-2) 50%, var(--surface)); /* CONTRACT: opaque lift on the tray's fill */
-  }
-
-  .queued__row--in-composer:hover {
-    background: var(--sel-fill, var(--surface-2));
-  }
-
   .queued__action:not(:disabled):hover,
   .queued__in-composer:not(:disabled):hover {
     color: var(--text);
