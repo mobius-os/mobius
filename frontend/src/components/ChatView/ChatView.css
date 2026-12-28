@@ -1267,7 +1267,10 @@
 .chat__text--assistant + .chat__text--assistant { margin-top: 0.75rem; }
 
 /* Lifecycle cards and the prose that follows are separate reading blocks. */
-.chat__goal-history + .chat__text--assistant {
+/* An emptied fold part may sit between the two; it draws nothing, so the gap
+   holds across it unless something visible follows the card first. */
+.chat__goal-history + .chat__text--assistant,
+.chat__goal-history ~ .chat__reply-fold-part:empty + .chat__text--assistant:not(.chat__goal-history ~ :not(.chat__reply-fold-part:empty) ~ .chat__text--assistant) {
   margin-top: 16px;
 }
 
