@@ -1258,17 +1258,20 @@ def _never_started(db, row) -> bool:
 
 def _run_held_by(row) -> str:
   """Where an agent finds the review run holding a PR, and how that run is let go (pr_machine.job_busy)."""
-  return (f"Review run {row.id} in chat {row.chat_id} holds it; that chat can release its run "
-          f"(POST {reviews.run_endpoint(row)}/release), or stop it from another chat.")
+  return (f"Review run {row.id} in chat {row.chat_id} holds it; ask that chat to release its run "
+          f"(POST {reviews.run_endpoint(row)}/release).")
 
 
-def _respond_held_by(chat_id) -> str:
-  return f"Chat {chat_id} holds it."
+def _named_respond(job: dict) -> dict:
+  """A Respond chat's job, saying which chat holds the PR (for an agent caller)."""
+  return {**job, "held_by": f"Chat {job['chat_id']} holds it."}
 
 
 def _run_job(db, row, repo, number, *, app_id=None, name_holder=False) -> dict | None:
   job = _job_on_pull(_run_view(db, row), repo, number)
-  if job and job["state"] == "running" and _never_started(db, row):
+  # A stopped or released run holds nothing, even one whose items already read complete
+  # (a pending private reviewer would otherwise keep it holding the PR).
+  if job and (_review_stop_requested(row) or (job["state"] == "running" and _never_started(db, row))):
     job = {**job, "state": "stalled"}
   # Only an agent is told where the holder is: the owner's taps keep the machine's plain words.
   # An app asking about its own work is never told which conversation outside it holds the PR.
@@ -1288,10 +1291,12 @@ def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None, nam
           for row in reviews.runs_naming_pull(db, owner_id, repo, number) if row.id != exclude_run_id]
   jobs = [job for job in jobs if job]
   live = next((job for job in jobs if job["state"] != "stalled"), None)
+  if live:
+    return live
   respond = _respond_job(db, app_id, repo, number)
-  if respond and name_holder:
-    respond = {**respond, "held_by": _respond_held_by(respond["chat_id"])}
-  return live or respond or (jobs[0] if jobs else None)
+  if respond:
+    return _named_respond(respond) if name_holder else respond
+  return jobs[0] if jobs else None
 
 
 @asynccontextmanager
@@ -1470,7 +1475,9 @@ async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get
   if principal.chat_id is not None and principal.chat_id == row.chat_id:
     raise HTTPException(409, "This review run belongs to your own chat, so stopping it would stop "
                              "your current turn. A superseded run is bound to its exact head and "
-                             "needs no stop; start a fresh run for the new head instead.")
+                             "needs no stop; start a fresh run for the new head instead. To let go "
+                             "of a run this chat can no longer continue, release it "
+                             f"(POST {reviews.run_endpoint(row)}/release).")
   # Goal holds accept only these actors; anything else reads as an unexplained interruption.
   actor = ("owner" if is_owner_input_principal(principal)
            else "agent" if principal.run_id is not None else "unknown")
@@ -1519,8 +1526,11 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
   PR, whatever model it was frozen with; it records no outcome, authorizes
   nothing, and leaves the chat, its Goal and its cards as they are. A
   public attempt already on its way keeps its receipt and fence until
-  /observe settles it. Unlike Stop it cancels none of the run's reviewer or
-  repair helpers: they finish on their own, and their late reports are refused.
+  /observe settles it. Like Stop, it ends the owner's pending decisions on
+  this run (submitting a proposed verdict, posting findings): they are
+  refused afterwards. Unlike Stop it cancels none of the run's reviewer or
+  repair helpers: they finish on their own, and their late reports are
+  refused. Its repair checkouts are left to the supervisor's periodic sweep.
   """
   row = _row(db, app_id, run_id, principal)
   if principal.delegation_id is not None or principal.chat_id != row.chat_id:
@@ -1536,13 +1546,6 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
     if not _review_stop_requested(row):
       reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": "agent",
                                                       "released_by_owning_chat": True})
-  if row.mode == "review_fix_merge":
-    try:
-      async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
-        db.refresh(row)
-        await settled.run_settled(repair_actions.sweep_checkout_receipts_once)
-    except Exception:
-      _log.exception("repair checkout GC failed after release of review run %s", run_id)
   db.refresh(row)
   return {"released": True, "run": _run_view(db, row)}
 
@@ -2180,8 +2183,7 @@ async def _chat_status_job(db, owner_id, repo, number):
       if review and review["state"] != "stalled":
         return review
       respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
-      return ({"kind": "respond", **respond, "held_by": _respond_held_by(respond["chat_id"])}
-              if respond else review)
+      return _named_respond({"kind": "respond", **respond}) if respond else review
     yield job
 
 

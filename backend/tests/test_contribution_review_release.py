@@ -17,6 +17,7 @@ from app.routes import contribution_reviews as routes
 from tests import owner_input_fixtures as inputs
 from tests.test_contribution_review_admission import owner, refusal, start  # noqa: F401  (fixture)
 from tests.test_contribution_review_runs import ITEM, TARGET, report, setup, snapshot_owning_chat  # noqa: F401  (fixture)
+from tests.test_contribution_review_only_revision import start_private_reviewer, take_up
 
 
 FROZEN = {"provider": "gemini", "model": "gemini-3-pro", "reasoning_effort": "high"}
@@ -40,7 +41,7 @@ def test_an_agents_start_is_told_which_run_and_chat_hold_the_pr_and_how_to_relea
   snapshot_owning_chat(db, agent)
   approved = {"chat_approval": {"context": "The owner asked for a review of this PR in this chat."}}
   assert refusal(db, agent, request_id="agent-start", **approved) == (409, f"{machine.JOB_BUSY} Review run batch in chat review-chat holds it; "
-                                     f"that chat can release its run (POST {APP_RELEASE}), or stop it from another chat.")
+                                     f"ask that chat to release its run (POST {APP_RELEASE}).")
 
 
 def test_the_owners_own_start_keeps_the_machines_plain_words(owner):  # noqa: F811
@@ -109,7 +110,8 @@ def test_a_released_run_admits_no_new_outcome(owner, setup):  # noqa: F811
     row.outcomes_json[domain.key(ITEM)].get("state") != "all_clear"
 
 
-@pytest.mark.parametrize(("who", "status"), [("another_chat", 403), ("helper", 403), ("finished_turn", 409)])
+@pytest.mark.parametrize(("who", "status"), [("another_chat", 403), ("helper", 403), ("guest_turn", 403),
+                                             ("finished_turn", 409)])
 def test_only_the_owning_chats_live_turn_may_release(setup, who, status):  # noqa: F811
   db, row, agent = setup
   if who == "another_chat":
@@ -117,6 +119,9 @@ def test_only_the_owning_chats_live_turn_may_release(setup, who, status):  # noq
   elif who == "helper":
     principal = Principal(owner=agent.owner, app_id=None, chat_id=row.chat_id, run_id="physical-run",
                           delegation_id="d1")
+  elif who == "guest_turn":  # a turn a shared-browser guest started in the owning chat
+    principal = Principal(owner=agent.owner, app_id=None, chat_id=row.chat_id, run_id="physical-run",
+                          browser="guest-browser")
   else:
     db.get(models.ChatRun, "physical-run").status = "completed"
     db.commit()
@@ -172,3 +177,43 @@ def test_the_core_release_route_answers_its_owning_chat_over_http(client, chat, 
   db.expire_all()
   saved = db.get(models.ContributionReviewRun, "core-run").outcomes_json[routes.REVIEW_STOP_KEY]
   assert saved["released_by_owning_chat"] is True
+
+
+def test_a_released_run_whose_items_read_complete_still_lets_go_of_the_pr(setup, monkeypatch):  # noqa: F811
+  # A review-fix-merge run whose only item is all clear reads complete, yet a pending private
+  # reviewer of a review-only revision keeps it holding the PR while its chat still moves.
+  db, row, parent, body = take_up(setup, monkeypatch)
+  asyncio.run(routes.take_up_review_only_revision(1, row.id, body, db, parent))
+  start_private_reviewer(db, row, parent, body, monkeypatch)
+  item = dict(row.outcomes_json[domain.key(ITEM)])
+  domain.save_outcome(db, row, domain.key(ITEM), {**item, "state": "all_clear"})
+  monkeypatch.setattr(routes, "_has_next_move", lambda *_: True)  # the caller's own live turn
+  assert routes._run_view(db, row)["state"] == "complete"
+  assert routes._pr_job(db, row.owner_id, ITEM["repo"], ITEM["number"])["state"] == "running"
+
+  assert asyncio.run(routes.release_review(1, row.id, db, parent))["released"] is True
+
+  assert routes._pr_job(db, row.owner_id, ITEM["repo"], ITEM["number"])["state"] == "stalled"
+
+
+def test_reviewer_admission_names_the_holder_it_asked_for(setup, monkeypatch):  # noqa: F811
+  db, row, parent, body = take_up(setup, monkeypatch)
+  asyncio.run(routes.take_up_review_only_revision(1, row.id, body, db, parent))
+  asked = []
+
+  def holder(*_args, name_holder=False, **_kwargs):
+    asked.append(name_holder)
+    return {"state": "running", "run_id": "other-run", **({"held_by": "Chat other-chat holds it."} if name_holder else {})}
+
+  monkeypatch.setattr(routes, "_pr_job", holder)
+  with pytest.raises(HTTPException) as refused:
+    start_private_reviewer(db, row, parent, body, monkeypatch)
+  assert asked == [True]
+  assert (refused.value.status_code, refused.value.detail) == (409, f"{machine.JOB_BUSY} Chat other-chat holds it.")
+
+
+def test_stopping_a_run_from_its_own_chat_points_at_release(setup):  # noqa: F811
+  db, row, agent = setup
+  with pytest.raises(HTTPException) as refused:
+    asyncio.run(routes.stop_review(1, row.id, db, agent))
+  assert refused.value.status_code == 409 and f"release it (POST {APP_RELEASE})" in refused.value.detail
