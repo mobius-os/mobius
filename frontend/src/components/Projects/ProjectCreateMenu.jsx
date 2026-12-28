@@ -432,7 +432,7 @@ export default function ProjectCreateMenu({
       <div className="project-new__options">
         <div className="project-new__check">
           <Users size={18} aria-hidden="true" />
-          <span id="project-new-sharing-label">Invite people <small>{sharing === 'team' ? 'They can see and edit everything in it. Your own chats stay private unless you share them.' : 'Only you for now. You can share it later.'}</small></span>
+          <span id="project-new-sharing-label">Invite people <small>{sharing === 'team' ? 'They can see and edit everything in it. Your own chats stay private unless you share them, but facts agents save from them to Memory don’t.' : 'Only you for now. You can share it later.'}</small></span>
           <Switch className="settings-switch" aria-labelledby="project-new-sharing-label" checked={sharing === 'team'} disabled={busyKey != null} onCheckedChange={on => { setSharing(on ? 'team' : 'private'); setError('') }} />
         </div>
         {sharing === 'team' && (

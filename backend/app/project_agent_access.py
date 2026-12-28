@@ -473,8 +473,8 @@ class ProjectRoom(Room):
     # person can give any chat a Goal (/goal), which only the agent can finish.
     tools = tuple(dict.fromkeys((*super().control_tools, *PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME)))
     if self.works_in_copy:
-      from app.platform_tools import DELETION_TOOL_NAMES
-      tools = (*tools, *DELETION_TOOL_NAMES)
+      from app.platform_tools import DELETION_TOOL_NAMES, REMEMBER_FOR_PROJECT_TOOL_NAME
+      tools = (*tools, *DELETION_TOOL_NAMES, REMEMBER_FOR_PROJECT_TOOL_NAME)
     return tools
 
   def fence_args(self) -> list[str]:
@@ -516,7 +516,8 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
   files works in its own copy: Codex's tool hook publishes it and hears of
   others' changes (``routes/project_agent``), the agent says which file it is
   working on (a work claim, ``routes/projects``: its own chat's only), and it
-  asks before the copy removes many files at once (``deletion_cards``)."""
+  asks before the copy removes many files at once (``deletion_cards``). It also
+  saves facts for the project's memory (``project_facts``)."""
   from app.agent_roles import ROLES
   role = ROLES.get(key.role)
   if role is None:
@@ -536,5 +537,6 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
     *every_agent,
     (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
     (frozenset({"PUT", "DELETE"}), rf"/api/projects/{re.escape(key.project)}/work-claim"),
+    (frozenset({"POST"}), r"/api/agent/project-facts"),
     (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
   ]
