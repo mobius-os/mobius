@@ -198,10 +198,16 @@ function writePaging(client, segment, update) {
 }
 
 // Number a list read as it starts; `landed(ids)` records the rows it answered,
-// and `signal` (the caller's too, if any) ends a read that never settles.
+// and `signal` ends it when the caller's does or at the deadline. Not
+// AbortSignal.any: iOS has it only from 17.4, and every list read comes here.
 async function asListRead(run, callerSignal) {
-  const deadline = AbortSignal.timeout(LIST_READ_TIMEOUT_MS)
-  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline
+  const controller = new AbortController()
+  const relayCallerAbort = () => controller.abort(callerSignal.reason)
+  if (callerSignal?.aborted) relayCallerAbort()
+  callerSignal?.addEventListener('abort', relayCallerAbort)
+  const deadline = setTimeout(() => {
+    controller.abort(new DOMException('Chat list read timed out', 'TimeoutError'))
+  }, LIST_READ_TIMEOUT_MS)
   const read = ++listReads.started
   listReads.inFlight += 1
   try {
@@ -209,9 +215,11 @@ async function asListRead(run, callerSignal) {
       for (const id of ids) {
         if ((listReads.coveredBy.get(id) ?? 0) < read) listReads.coveredBy.set(id, read)
       }
-    }, signal)
+    }, controller.signal)
   } finally {
     listReads.inFlight -= 1
+    clearTimeout(deadline)
+    callerSignal?.removeEventListener('abort', relayCallerAbort)
   }
 }
 
@@ -377,7 +385,10 @@ export async function fillAbsentRows(client, refs) {
   if (wanted.length === 0) return
   for (const id of wanted) asked.add(id)
   try {
-    const fresh = await fetchChatRowsById(wanted)
+    // A read that never settles would leave these ids asked for good.
+    const fresh = await fetchChatRowsById(wanted, {
+      signal: AbortSignal.timeout(LIST_READ_TIMEOUT_MS),
+    })
     client.setQueryData(chatListKey, current => {
       if (!Array.isArray(current)) return current
       const have = new Set(current.map(row => String(row?.id)))

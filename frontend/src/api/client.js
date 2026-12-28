@@ -645,10 +645,12 @@ export async function apiFetch(requestPath, options = {}) {
     // would add needless requests. Our deadline aborts with TimeoutError and does
     // still enter the verification path.
     if (error?.name !== 'AbortError') void verifyConnectivity()
+    removeCallerAbort?.()
     throw error
   } finally {
+    // The timeout covers the wait for headers. The caller's abort stays relayed:
+    // the body is still arriving, and only this request's signal can end it.
     if (timeoutTimer) clearTimeout(timeoutTimer)
-    removeCallerAbort?.()
   }
 
   // The setup wizard's grace covers only the owner's own sign-in: a scoped
