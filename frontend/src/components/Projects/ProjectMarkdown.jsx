@@ -1,37 +1,61 @@
-import { useEffect, useState } from 'react'
-import { fileDocumentHtml } from '../FileView/fileDocument.js'
-import { workspaceFileLink } from '../../lib/workspaceFile.js'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BASE, isEphemeralAuth } from '../../api/client.js'
+import { resolveProjectFile } from '../../lib/resolveWorkspaceFile.js'
+import { fileKind } from '../../lib/workspaceFile.js'
+import { RASTER_TYPES } from '../../lib/workspaceFileReader.js'
 import { isPlainLeftClick } from '../ChatView/internalLink.js'
-import '../FileView/fileDocument.css'
+import { fileDocumentHtml } from '../FileView/fileDocument.js'
+import { useFileDocument } from '../FileView/useFileDocument.js'
 
-// The shared page points links at /data files. A project's files are named from
-// its own top folder, so that folder stands in for /data.
-const ROOT = '/data/'
+/** A project has no address for one file, so a link opened in a new tab leads
+ *  to the project: a guest's page of it, or its place in the shell. */
+function projectAddress(projectId) {
+  return isEphemeralAuth()
+    ? `${BASE}/shared/project/${encodeURIComponent(projectId)}`
+    : `${BASE}/shell/?${new URLSearchParams({ project: projectId })}`
+}
 
 /** A project's Markdown file, as Möbius shows any Markdown file. A link to
  *  another file of the project opens it here. */
-export default function ProjectMarkdown({ path, text, onOpenFile }) {
+export default function ProjectMarkdown({ projectId, path, text, readFile, onOpenFile }) {
+  const scrollerRef = useRef(null)
+  const contentRef = useRef(null)
   const [html, setHtml] = useState('')
+  const files = useMemo(() => ({
+    resolve: resolveProjectFile, href: () => projectAddress(projectId),
+  }), [projectId])
   useEffect(() => {
     let active = true
-    fileDocumentHtml(text, ROOT + path).then(value => { if (active) setHtml(value) })
+    fileDocumentHtml(text, path, files).then(value => { if (active) setHtml(value) })
     return () => { active = false }
-  }, [path, text])
+  }, [files, path, text])
+
+  const readPicture = useCallback(async (file, signal) => {
+    if (fileKind(file) !== 'image') return null
+    const response = await readFile(file, { signal })
+    if (!response.ok) return null
+    // A file that reads as text, as an SVG does, comes as JSON.
+    if (response.headers.get('content-type')?.includes('application/json')) {
+      const { mime_type: mime, content } = await response.json()
+      return mime === 'image/svg+xml' ? { text: content } : null
+    }
+    const blob = await response.blob()
+    return RASTER_TYPES.has(blob.type) ? { blob } : null
+  }, [readFile])
+  const openSection = useFileDocument({ contentRef, scrollerRef, html, readPicture })
 
   function onClick(event) {
-    const link = event.target.closest?.('a[href]')
-    if (!link || !isPlainLeftClick(event)) return
-    const url = new URL(link.getAttribute('href'), window.location.href)
-    const file = url.origin === window.location.origin && workspaceFileLink(url)
-    if (!file) return
+    if (openSection(event)) return
+    const file = event.target.closest?.('a[data-file-path]')?.dataset.filePath
+    if (!file || !isPlainLeftClick(event)) return
     event.preventDefault()
-    onOpenFile(file.slice(ROOT.length))
+    onOpenFile(file)
   }
 
   return (
-    <div className="project-markdown" onClick={onClick}>
+    <div ref={scrollerRef} className="project-markdown" onClick={onClick}>
       {/* fileDocumentHtml sanitises everything it returns. */}
-      <article className="file-document" dangerouslySetInnerHTML={{ __html: html }} />
+      <article ref={contentRef} className="file-document" dangerouslySetInnerHTML={{ __html: html }} />
     </div>
   )
 }

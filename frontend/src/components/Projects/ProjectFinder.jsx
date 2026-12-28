@@ -1881,11 +1881,11 @@ export default function ProjectFinder({
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live reading preview">
                         <span>Reading view</span>
-                        <ProjectMarkdown key={selected} path={selected} text={content} onOpenFile={openFileAt} />
+                        <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                       </section>
                     </div>
                   ) : markdownLike && fileView === 'preview' ? (
-                    <ProjectMarkdown key={selected} path={selected} text={content} onOpenFile={openFileAt} />
+                    <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                   ) : htmlLike && fileView === 'preview' && editing && !windowed ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">

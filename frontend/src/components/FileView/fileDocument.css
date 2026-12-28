@@ -24,8 +24,8 @@
 .file-document hr { height: 0; margin: 32px 0; border: 0; border-top: 1px solid var(--border-light); }
 .file-document blockquote { padding: 12px 18px; border-radius: 12px; background: var(--surface); }
 .file-document blockquote > :last-child { margin-bottom: 0; }
-.file-document code { padding: 2px 6px; border-radius: 6px; background: var(--surface-2); font: .86em var(--mono); }
-.file-document pre { color: var(--code-text); font-variant-ligatures: none; padding: 14px 16px; overflow-x: auto; border-radius: 12px; background: var(--surface); font: 13px/1.6 var(--mono); }
+.file-document code { padding: 2px 6px; border-radius: 6px; background: var(--surface-2); font: .86em var(--mono); font-variant-ligatures: none; }
+.file-document pre { color: var(--code-text); padding: 14px 16px; overflow-x: auto; border-radius: 12px; background: var(--surface); font: 13px/1.6 var(--mono); font-variant-ligatures: none; }
 .file-document pre code { padding: 0; background: none; font: inherit; }
 .file-document__table { margin: 0 0 16px; overflow-x: auto; }
 .file-document table { width: 100%; border-collapse: separate; border-spacing: 0 4px; font-size: 14.5px; line-height: 1.55; }
