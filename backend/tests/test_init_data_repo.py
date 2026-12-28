@@ -69,6 +69,7 @@ def test_fresh_boot_tracks_owner_data_but_never_runtime_repositories(tmp_path):
     tmp_path / "worktrees" / "scratch",
     tmp_path / "contrib" / "review" / "worktree",
     tmp_path / "contributions" / "legacy" / "worktree",
+    tmp_path / "platform-update-candidate",
   )
   for repo in owned_repositories:
     _nested_repo(repo)
@@ -85,7 +86,8 @@ def test_fresh_boot_tracks_owner_data_but_never_runtime_repositories(tmp_path):
   assert {".gitignore", "owner.txt"}.issubset(tracked)
   assert not any(path.startswith("credits-client/") for path in tracked)
   assert not any(
-    path.startswith(("run/", "agent-scratch/", "worktrees/", "contrib/", "contributions/"))
+    path.startswith(("run/", "agent-scratch/", "worktrees/", "contrib/", "contributions/",
+                     "platform-update-candidate"))
     for path in tracked
   )
   for repo in owned_repositories:

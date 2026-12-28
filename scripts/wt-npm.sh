@@ -76,6 +76,10 @@ borrowed_modules=""
 borrowed_temp=""
 borrowed_owner=""
 borrowed_link_identity=""
+root_borrowed_modules=""
+root_borrowed_temp=""
+root_borrowed_owner=""
+root_borrowed_link_identity=""
 npm_pid=""
 pending_signal_name=""
 pending_signal_status=""
@@ -84,35 +88,84 @@ symlink_identity() {
   stat -c '%d:%i' "$1" 2>/dev/null || true
 }
 
-release_borrowed_modules() {
-  local current_identity current_target
+# A loan is one temporary node_modules symlink, tracked in four variables
+# named by its prefix: <prefix>_modules (the lent tree), <prefix>_temp,
+# <prefix>_owner and <prefix>_link_identity. "borrowed" lends frontend/;
+# "root_borrowed" lends the repository root's, which holds the browser-test
+# package.
+release_loan() {
+  local prefix="$1" link="$2" current_identity current_target
+  local modules_var="${prefix}_modules" temp_var="${prefix}_temp"
+  local owner_var="${prefix}_owner" identity_var="${prefix}_link_identity"
+  local modules="${!modules_var}" temp="${!temp_var}"
+  local owner="${!owner_var}" identity="${!identity_var}"
 
   # The temporary name is unique to this process. It can remain only when a
   # signal arrived before the atomic rename.
-  if [ -n "$borrowed_temp" ] && [ -L "$borrowed_temp" ]; then
-    current_target="$(readlink -f "$borrowed_temp" 2>/dev/null || true)"
-    if [ "$current_target" = "$borrowed_modules" ]; then
-      unlink "$borrowed_temp"
+  if [ -n "$temp" ] && [ -L "$temp" ]; then
+    current_target="$(readlink -f "$temp" 2>/dev/null || true)"
+    if [ "$current_target" = "$modules" ]; then
+      unlink "$temp"
     fi
   fi
 
   # Delete only the exact symlink inode installed by this process. Checking
   # both identity and target avoids removing a later agent's replacement.
-  if [ -n "$borrowed_link_identity" ] && [ -L "$FRONTEND/node_modules" ]; then
-    current_identity="$(symlink_identity "$FRONTEND/node_modules")"
-    current_target="$(readlink -f "$FRONTEND/node_modules" 2>/dev/null || true)"
-    if [ "$current_identity" = "$borrowed_link_identity" ] \
-        && [ "$current_target" = "$borrowed_modules" ]; then
-      unlink "$FRONTEND/node_modules"
+  if [ -n "$identity" ] && [ -L "$link" ]; then
+    current_identity="$(symlink_identity "$link")"
+    current_target="$(readlink -f "$link" 2>/dev/null || true)"
+    if [ "$current_identity" = "$identity" ] \
+        && [ "$current_target" = "$modules" ]; then
+      unlink "$link"
     fi
   fi
 
   # This private hard link pins the borrowed symlink's inode, preventing an
   # unlink-and-recreate replacement from receiving the same inode number (ABA).
-  if [ -n "$borrowed_owner" ] && [ -L "$borrowed_owner" ] \
-      && [ "$(symlink_identity "$borrowed_owner")" = "$borrowed_link_identity" ]; then
-    unlink "$borrowed_owner"
+  if [ -n "$owner" ] && [ -L "$owner" ] \
+      && [ "$(symlink_identity "$owner")" = "$identity" ]; then
+    unlink "$owner"
   fi
+}
+
+release_borrowed_modules() {
+  release_loan borrowed "$FRONTEND/node_modules"
+  release_loan root_borrowed "$ROOT/node_modules"
+}
+
+# lend_modules PREFIX LINK MODULES: install LINK -> MODULES for this command
+# only, atomically and without replacing anything already at LINK. On failure
+# nothing is left behind and the loan's variables are cleared.
+lend_modules() {
+  local prefix="$1" link="$2" modules="$3" attempt temp identity
+  printf -v "${prefix}_modules" '%s' "$modules"
+  for attempt in 1 2 3 4 5; do
+    temp="$(dirname "$link")/.node_modules.borrow.${BASHPID:-$$}.$RANDOM.$attempt"
+    printf -v "${prefix}_temp" '%s' "$temp"
+    if ln -s "$modules" "$temp" 2>/dev/null; then
+      identity="$(symlink_identity "$temp")"
+      printf -v "${prefix}_link_identity" '%s' "$identity"
+      printf -v "${prefix}_owner" '%s' "$temp.owner"
+      if [ -n "$identity" ] && ln -P "$temp" "$temp.owner" 2>/dev/null; then
+        if mv -Tn "$temp" "$link" \
+            && [ "$(symlink_identity "$link")" = "$identity" ]; then
+          printf -v "${prefix}_temp" '%s' ""
+          return 0
+        fi
+        break
+      fi
+      unlink "$temp"
+      printf -v "${prefix}_link_identity" '%s' ""
+      printf -v "${prefix}_owner" '%s' ""
+    fi
+    printf -v "${prefix}_temp" '%s' ""
+  done
+  release_loan "$prefix" "$link"
+  printf -v "${prefix}_modules" '%s' ""
+  printf -v "${prefix}_temp" '%s' ""
+  printf -v "${prefix}_owner" '%s' ""
+  printf -v "${prefix}_link_identity" '%s' ""
+  return 1
 }
 
 forward_signal() {
@@ -178,36 +231,10 @@ if [ "$status" = "missing" ]; then
     [ -n "$shared_modules" ] && break
   done < <(git worktree list --porcelain -z)
   if [ -n "$shared_modules" ]; then
-    borrowed_modules="$shared_modules"
-    for attempt in 1 2 3 4 5; do
-      borrowed_temp="$FRONTEND/.node_modules.borrow.${BASHPID:-$$}.$RANDOM.$attempt"
-      if ln -s "$borrowed_modules" "$borrowed_temp" 2>/dev/null; then
-        borrowed_link_identity="$(symlink_identity "$borrowed_temp")"
-        borrowed_owner="$borrowed_temp.owner"
-        if [ -n "$borrowed_link_identity" ] \
-            && ln -P "$borrowed_temp" "$borrowed_owner" 2>/dev/null; then
-          break
-        fi
-        unlink "$borrowed_temp"
-        borrowed_link_identity=""
-        borrowed_owner=""
-      fi
-      borrowed_temp=""
-    done
-    if [ -n "$borrowed_temp" ] \
-        && [ -n "$borrowed_link_identity" ] \
-        && mv -Tn "$borrowed_temp" "$FRONTEND/node_modules" \
-        && [ "$(symlink_identity "$FRONTEND/node_modules")" = "$borrowed_link_identity" ]; then
-      borrowed_temp=""
-      status="$(mobius_frontend_deps_status "$FRONTEND")"
+    if lend_modules borrowed "$FRONTEND/node_modules" "$shared_modules"; then
       echo "wt-npm: borrowing exact-lock dependencies for this command" >&2
-    else
-      release_borrowed_modules
-      borrowed_modules=""
-      borrowed_link_identity=""
-      borrowed_owner=""
-      status="$(mobius_frontend_deps_status "$FRONTEND")"
     fi
+    status="$(mobius_frontend_deps_status "$FRONTEND")"
   fi
 fi
 
@@ -271,6 +298,106 @@ if [ -z "${CHROME_BIN:-}" ] && [ -r /app/agent-browser-config.json ]; then
   if [ -n "$managed_chrome" ] && [ -x "$managed_chrome" ]; then
     export CHROME_BIN="$managed_chrome"
   fi
+fi
+
+# Whether a test run here would mount pages in Chromium. Mirrors
+# heavy_test_admission.npm_runs_tests: a test script, or exec/x running
+# `node --test` directly (the platform update's local change tests).
+npm_runs_tests() {
+  local arg
+  case "${1:-}" in
+    test|t|tst) return 0 ;;
+    run|run-script|rum|urn)
+      shift
+      for arg in "$@"; do
+        case "$arg" in
+          -*) ;;
+          test|test:*) return 0 ;;
+          *) return 1 ;;
+        esac
+      done
+      return 1
+      ;;
+    exec|x)
+      shift
+      local -a command=("$@")
+      for arg in "${!command[@]}"; do
+        if [ "${command[$arg]}" = "--" ]; then
+          command=("${command[@]:$((arg + 1))}")
+          break
+        fi
+      done
+      [ "${command[0]:-}" = node ] || return 1
+      for arg in "${command[@]}"; do
+        [ "$arg" != "--test" ] || return 0
+      done
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+# Mounted browser tests import @playwright/test from frontend/, which Node
+# resolves up to the repository root's node_modules; when the package or its
+# Chromium is missing they skip and the suite still reports ok. Prints ready,
+# no-package, or no-browser <path>.
+browser_test_status() {
+  (cd "$FRONTEND" && node --input-type=module -e '
+    let chromium
+    try { ({ chromium } = await import("@playwright/test")) } catch { console.log("no-package"); process.exit(0) }
+    const path = process.env.CHROME_BIN || chromium.executablePath()
+    const { accessSync, constants } = await import("node:fs")
+    try { accessSync(path, constants.X_OK); console.log("ready") } catch { console.log(`no-browser ${path}`) }
+  ' 2>/dev/null) || echo "no-package"
+}
+
+if npm_runs_tests "$@"; then
+  browser_status="$(browser_test_status)"
+  # A checkout outside the main one (a worktree, the update's merge copy)
+  # borrows the root install of a registered worktree on the same root lock,
+  # the way frontend/node_modules is borrowed above.
+  browser_installed_in=""
+  if [ "$browser_status" = no-package ]; then
+    root_modules=""
+    while IFS= read -r -d '' field; do
+      case "$field" in
+        "worktree "*) donor="${field#worktree }" ;;
+        *) continue ;;
+      esac
+      [ "$donor" != "$ROOT" ] || continue
+      [ -f "$donor/node_modules/@playwright/test/package.json" ] || continue
+      browser_installed_in="${browser_installed_in:-$donor}"
+      [ -f "$ROOT/package-lock.json" ] && [ -f "$donor/package-lock.json" ] || continue
+      cmp -s "$ROOT/package-lock.json" "$donor/package-lock.json" || continue
+      root_modules="$(readlink -f "$donor/node_modules" 2>/dev/null || true)"
+      [ -n "$root_modules" ] && break
+    done < <(git worktree list --porcelain -z)
+    if [ -n "$root_modules" ] && [ ! -e "$ROOT/node_modules" ] && [ ! -L "$ROOT/node_modules" ] \
+        && lend_modules root_borrowed "$ROOT/node_modules" "$root_modules"; then
+      echo "wt-npm: borrowing the browser-test package from $(dirname "$root_modules")" >&2
+      browser_status="$(browser_test_status)"
+    fi
+  fi
+  case "$browser_status" in
+    ready) ;;
+    no-browser*)
+      echo "wt-npm: mounted browser tests would be skipped: no Chromium at ${browser_status#no-browser }" >&2
+      echo "  set CHROME_BIN to an executable Chromium, or run: (cd \"$ROOT\" && npx playwright install chromium)" >&2
+      exit 6
+      ;;
+    *)
+      if [ -n "$browser_installed_in" ]; then
+        echo "wt-npm: mounted browser tests would be skipped: this checkout cannot use @playwright/test" >&2
+        echo "  it is installed in $browser_installed_in, but $ROOT/node_modules is in the way or" >&2
+        echo "  package-lock.json differs there; install it here with: (cd \"$ROOT\" && npm ci)" >&2
+        exit 6
+      fi
+      # Not installed in any checkout (the image does not ship it): nothing
+      # here can run these tests, and refusing would block every test run.
+      echo "wt-npm: WARNING: @playwright/test is not installed in any checkout, so mounted" >&2
+      echo "  browser tests will be SKIPPED, not run; install it with: (cd \"$ROOT\" && npm ci)" >&2
+      ;;
+  esac
 fi
 
 cd "$FRONTEND" || exit 1

@@ -649,3 +649,94 @@ def test_wt_npm_keeps_tool_caches_in_command_scratch(tmp_path: Path):
   assert compile_cache == f"{scratch}/node-compile-cache"
   assert not Path(scratch).exists()
   assert not (tmp_path / "shared-cache").exists()
+
+
+def _browser_test_fixture(
+  tmp_path: Path, *, primary_has_package: bool = True, same_root_lock: bool = True,
+) -> tuple[Path, Path, dict]:
+  """A review worktree whose mounted browser tests resolve @playwright/test
+  from the repository root, as Node does from frontend/. The fake node answers
+  wt-npm's browser probe from ``../node_modules`` and everything else ready."""
+  primary, review, fake_bin = _worktree_fixture(tmp_path)
+  (fake_bin / "node").write_text(
+    "#!/bin/sh\n"
+    "if [ \"$1\" = --input-type=module ]; then\n"
+    "  if [ -f ../node_modules/@playwright/test/package.json ]; then echo ready;"
+    " else echo no-package; fi\n"
+    "  exit 0\n"
+    "fi\n"
+    "printf 'ready\\n'\n"
+  )
+  (primary / "package-lock.json").write_text('{"lockfileVersion": 3}\n')
+  (review / "package-lock.json").write_text(
+    '{"lockfileVersion": 3}\n' if same_root_lock else '{"lockfileVersion": 3, "x": 1}\n'
+  )
+  if primary_has_package:
+    package = primary / "node_modules" / "@playwright" / "test"
+    package.mkdir(parents=True)
+    (package / "package.json").write_text('{"name": "@playwright/test"}\n')
+  (fake_bin / "npm").write_text(
+    "#!/bin/sh\nreadlink -f ../node_modules > \"$WT_NPM_OBSERVED\"\n"
+  )
+  (fake_bin / "npm").chmod(0o755)
+  env = {
+    **os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}",
+    "WT_NPM_OBSERVED": str(tmp_path / "observed"), "CHROME_BIN": "",
+  }
+  return primary, review, env
+
+
+def test_wt_npm_lends_the_root_browser_test_package_to_a_checkout_outside_the_main_one(
+  tmp_path: Path,
+):
+  # A worktree outside the main checkout (the update's merge copy among them)
+  # cannot reach the root node_modules, so its mounted tests used to skip.
+  primary, review, env = _browser_test_fixture(tmp_path)
+
+  result = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "run", "-s", "test:lib:file", "--", "x.test.js"],
+    cwd=review, env=env, text=True, capture_output=True, check=False,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert "borrowing the browser-test package" in result.stderr
+  assert (tmp_path / "observed").read_text().strip() == str(primary / "node_modules")
+  assert not os.path.lexists(review / "node_modules")
+  assert not list(review.glob(".node_modules.borrow.*"))
+  assert (primary / "node_modules" / "@playwright" / "test").is_dir()
+
+
+def test_wt_npm_refuses_a_test_run_that_would_skip_browser_tests_another_checkout_can_run(
+  tmp_path: Path,
+):
+  _, review, env = _browser_test_fixture(tmp_path, same_root_lock=False)
+
+  refused = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "test"],
+    cwd=review, env=env, text=True, capture_output=True, check=False,
+  )
+
+  assert refused.returncode == 6, refused.stderr
+  assert "mounted browser tests would be skipped" in refused.stderr
+  assert not (tmp_path / "observed").exists()
+  assert not os.path.lexists(review / "node_modules")
+
+  # Only test runs need the browser; other commands are unaffected.
+  build = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "run", "build"],
+    cwd=review, env=env, text=True, capture_output=True, check=False,
+  )
+  assert build.returncode == 0, build.stderr
+
+
+def test_wt_npm_warns_when_no_checkout_has_the_browser_test_package(tmp_path: Path):
+  # The image does not ship it; refusing there would block every test run.
+  _, review, env = _browser_test_fixture(tmp_path, primary_has_package=False)
+
+  result = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "test"],
+    cwd=review, env=env, text=True, capture_output=True, check=False,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert "browser tests will be SKIPPED" in result.stderr

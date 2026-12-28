@@ -611,6 +611,96 @@ def test_partial_provenance_parks_only_the_genuine_conflict(clone_env):
   assert not app_git.ref_exists(platform, landed)
 
 
+def _park_foo_conflict(origin: Path, platform: Path) -> Path:
+  """Park a one-file net conflict and return its candidate worktree."""
+  _local_commit(platform, edits={"backend/app/foo.py": "VALUE = 'LOCAL'\n"})
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'UPSTREAM'\n"})
+  assert pu.reconcile_clone(platform).status == "conflict"
+  return Path(pu._read_conflict_flag()["overlay"]["worktree"])
+
+
+def _registered_worktrees(platform: Path) -> set[Path]:
+  listing = _git(platform, "worktree", "list", "--porcelain").stdout
+  return {Path(line[len("worktree "):]) for line in listing.splitlines()
+          if line.startswith("worktree ")}
+
+
+def _move_candidate_where_older_updaters_parked_it(platform: Path, candidate: Path) -> Path:
+  """What an update parked before the candidate left ``.git`` looks like: the
+  same merge, its worktree inside the clone's git directory, and a flag that
+  records that path."""
+  legacy = platform / ".git" / "mobius-overlay-candidate"
+  _git(platform, "worktree", "move", str(candidate), str(legacy))
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(
+    flag["upstream"], flag["paths"], flag.get("chat_id"),
+    overlay={**flag["overlay"], "worktree": str(legacy)},
+  )
+  return legacy
+
+
+def test_a_conflict_parks_its_candidate_beside_the_clone_where_vite_can_serve_it(clone_env):
+  # Vite refuses any path with a .git component, so a candidate inside the
+  # clone's git directory made every mounted browser test there fail with 403.
+  origin, platform = clone_env
+
+  candidate = _park_foo_conflict(origin, platform)
+
+  assert candidate == platform.parent / "platform-update-candidate"
+  assert ".git" not in candidate.parts
+  assert "<<<<<<< " in (candidate / "backend/app/foo.py").read_text()
+  assert not (platform / ".git" / "mobius-overlay-candidate").exists()
+  assert candidate in _registered_worktrees(platform)
+
+
+def test_a_candidate_an_older_updater_parked_inside_git_still_finishes(clone_env):
+  origin, platform = clone_env
+  candidate = _park_foo_conflict(origin, platform)
+  assert ".git" not in candidate.parts
+  legacy = _move_candidate_where_older_updaters_parked_it(platform, candidate)
+  message = pu._platform_conflict_resolver_message(
+    pu._read_conflict_flag()["upstream"], ["backend/app/foo.py"],
+    pu._read_conflict_flag()["overlay"],
+  )
+  assert str(legacy) in message and "Vite" in message and "commit-tree" in message
+
+  (legacy / "backend/app/foo.py").write_text("VALUE = 'RESOLVED'\n")
+  _git(legacy, "add", "backend/app/foo.py")
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert not legacy.exists() and legacy not in _registered_worktrees(platform)
+  assert not candidate.exists()
+  assert _finish_prepared(platform) == "replayed"
+  assert (platform / "backend/app/foo.py").read_text() == "VALUE = 'RESOLVED'\n"
+
+
+def test_a_candidate_an_older_updater_parked_inside_git_can_still_be_abandoned(clone_env):
+  origin, platform = clone_env
+  candidate = _park_foo_conflict(origin, platform)
+  served = _served_sha(platform)
+  legacy = _move_candidate_where_older_updaters_parked_it(platform, candidate)
+
+  assert pu.unfinished_update(platform) is not None
+  assert pu.abandon_platform_overlay_update(platform) == "abandoned"
+
+  assert not legacy.exists() and legacy not in _registered_worktrees(platform)
+  assert not pu.CONFLICT_FLAG.exists()
+  assert pu.unfinished_update(platform) is None
+  assert _served_sha(platform) == served
+
+
+def test_a_new_park_clears_a_stale_candidate_left_inside_git(clone_env):
+  # An older baked updater can leave its copy inside .git after the flag is
+  # gone; the next park must not leave it registered and filling the disk.
+  origin, platform = clone_env
+  legacy = platform / ".git" / "mobius-overlay-candidate"
+  _git(platform, "worktree", "add", "--detach", "-q", str(legacy), "HEAD")
+
+  candidate = _park_foo_conflict(origin, platform)
+
+  assert ".git" not in candidate.parts
+  assert not legacy.exists() and legacy not in _registered_worktrees(platform)
+
+
 def test_diverged_update_surfaces_all_net_conflicts_together(clone_env):
   origin, platform = clone_env
   _local_commit(platform, edits={"backend/app/main.py":
@@ -3142,7 +3232,7 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   target = "a" * 40
   parked = {
     "mode": "net",
-    "worktree": "/data/platform/.git/mobius-overlay-candidate",
+    "worktree": "/data/platform-update-candidate",
     "served": "c" * 40, "stage": "committed",
     "paths": ["backend/app/main.py"],
   }
@@ -3195,7 +3285,7 @@ def test_release_contains_follows_ancestry_and_fails_closed(tmp_path):
 
 def test_an_agent_an_automatic_update_waits_on_prepares_and_stops():
   parked = {
-    "mode": "net", "worktree": "/data/platform/.git/mobius-overlay-candidate",
+    "mode": "net", "worktree": "/data/platform-update-candidate",
     "served": "c" * 40, "stage": "committed", "paths": ["backend/app/main.py"],
   }
 
@@ -3229,7 +3319,7 @@ def test_resuming_an_agent_an_automatic_update_waits_on_keeps_it_preparing_only(
 def parked_resolution():
   return {
     "mode": "net",
-    "worktree": "/data/platform/.git/mobius-overlay-candidate",
+    "worktree": "/data/platform-update-candidate",
     "served": "c" * 40, "pre": "d" * 40, "stage": "committed",
     "base": "b" * 40, "right": "a" * 40,
     "paths": ["backend/app/main.py"],
@@ -3252,6 +3342,24 @@ def test_resolver_omits_two_sided_review_for_a_flag_without_snapshots(
   assert "including both sides' tests" in content
   assert "tests belong with the side" not in content
   assert "Stage the resolved files" in content
+
+
+def test_resolver_learns_browser_tests_fail_loudly_and_why_an_old_candidate_cannot_run_them(
+  parked_resolution,
+):
+  current = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
+  assert "repository-root `node_modules`" in current
+  assert "instead of silently skipping mounted browser tests" in current
+  assert "inside `.git`" not in current
+
+  for parked in (parked_resolution, {
+    key: value for key, value in parked_resolution.items()
+    if key not in {"base", "right", "pre"}
+  }):
+    legacy = {**parked, "worktree": "/data/platform/.git/mobius-overlay-candidate"}
+    content = pu._platform_conflict_resolver_message("e" * 40, [], legacy)
+    assert "inside `.git`" in content and "403" in content
+    assert "git -C /data/platform/.git/mobius-overlay-candidate commit-tree" in content
 
 
 @pytest.mark.parametrize("stage", ["committed", "working"])

@@ -122,6 +122,7 @@ def test_data_domains_includes_large_operational_trees(tmp_path):
     "work": "work",
     "worktrees": "worktrees",
     "compiled": "compiled",
+    "platform_update_candidate": "platform-update-candidate",
   }
   for index, directory in enumerate(expected.values(), start=1):
     path = tmp_path / directory

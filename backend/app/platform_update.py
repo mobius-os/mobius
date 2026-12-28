@@ -214,11 +214,17 @@ _PRE_UPDATE_REF = "refs/mobius/platform-pre-update"
 # this is wedged, not busy. Fetch gets its own (network-bound) budget.
 _GIT_TIMEOUT = 120
 _FETCH_TIMEOUT = 120
-# The candidate worktree an update reconciles the final trees in. It lives inside
-# the clone's own git directory so neither the outer ``/data`` safety repo nor
-# the platform tree ever sees it as content, and a conflicting merge can stay
-# parked there for a resolver without touching the served checkout.
-_OVERLAY_CANDIDATE_DIRNAME = "mobius-overlay-candidate"
+# The candidate worktree an update reconciles the final trees in: a sibling of
+# the clone (``/data/platform-update-candidate``), so the platform tree never
+# sees it as content and a conflicting merge can stay parked there for a
+# resolver without touching the served checkout. Never under ``.git``: Vite
+# refuses to serve any path with a ``.git`` component, so every mounted browser
+# test a resolver ran there failed with 403 and looked like a regression.
+_OVERLAY_CANDIDATE_SUFFIX = "-update-candidate"
+# Where updaters before that parked it. A parked flag records its candidate's
+# own path, so a merge parked there is still finished or abandoned in place;
+# the sweeps that replace or retire the candidate clear both locations.
+_LEGACY_OVERLAY_CANDIDATE_DIRNAME = "mobius-overlay-candidate"
 # Hook installation only copies a handful of local files and updates one
 # repo-local config value. A long run is a wedged filesystem/process, not work.
 _HOOK_INSTALL_TIMEOUT = 15
@@ -1369,7 +1375,17 @@ def _fetch_unshallow(repo: Path = PLATFORM_REPO) -> None:
 
 
 def _overlay_candidate_path(repo: Path) -> Path:
-  return repo / ".git" / _OVERLAY_CANDIDATE_DIRNAME
+  return repo.parent / f"{repo.name}{_OVERLAY_CANDIDATE_SUFFIX}"
+
+
+def _overlay_candidate_locations(repo: Path) -> tuple[Path, Path]:
+  """Where a new candidate goes, then where older updaters left theirs."""
+  return _overlay_candidate_path(repo), repo / ".git" / _LEGACY_OVERLAY_CANDIDATE_DIRNAME
+
+
+def _parked_worktree(repo: Path, parked: dict) -> Path:
+  """The parked merge's own candidate, wherever the updater that parked it put it."""
+  return Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
 
 
 def _parked_overlay_for(repo: Path, tip: str) -> dict | None:
@@ -1383,7 +1399,7 @@ def _parked_overlay_for(repo: Path, tip: str) -> dict | None:
   parked = (_read_conflict_flag() or {}).get("overlay")
   if not parked or not tip:
     return None
-  worktree = Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
+  worktree = _parked_worktree(repo, parked)
   served = str(parked.get("served") or "")
   if not served or not (worktree / ".git").exists():
     return None
@@ -3515,6 +3531,13 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
   return True
 
 
+def _remove_resolver_copies(repo: Path) -> bool:
+  """Clear every default candidate location before a new park or after the
+  candidate's update finished, so one an older updater parked inside ``.git``
+  never outlives its update. False when either still holds a checkout."""
+  return all([_remove_resolver_copy(repo, path) for path in _overlay_candidate_locations(repo)])
+
+
 def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
   """Snapshot tracked and unignored files without changing the shared index."""
   with tempfile.TemporaryDirectory(prefix="mobius-platform-index-") as tmp:
@@ -3675,7 +3698,7 @@ def _reconcile_pass(
     # Nothing here is actionable by a resolver, and any earlier flag belonged
     # to an attempt this pass already superseded: leave the served tree at PRE
     # with no stale conflict/rollback state to mislead the next status read.
-    _remove_resolver_copy(repo, _overlay_candidate_path(repo))
+    _remove_resolver_copies(repo)
     CONFLICT_FLAG.unlink(missing_ok=True)
     ROLLED_BACK_FLAG.unlink(missing_ok=True)
     marked_pre, marked_tip = _read_reconcile_pre()
@@ -3762,7 +3785,7 @@ def _finalize_update(
     # latest replaced chain reachable for undo; main's reflog has older ones.
     _git("update-ref", _PRE_UPDATE_REF, pre, repo=repo)
   _activate_candidate(repo, local, pre, tip)
-  _remove_resolver_copy(repo, _overlay_candidate_path(repo))
+  _remove_resolver_copies(repo)
 
   # A text-clean merge can fail at import or the candidate startup smoke. Roll it
   # back before accepting the update. Skip the probe when no served backend
@@ -4034,7 +4057,7 @@ def _park_net_conflict(
   local copies; the resolver starts there (``left``).
   """
   worktree = _overlay_candidate_path(repo)
-  if not _remove_resolver_copy(repo, worktree):
+  if not _remove_resolver_copies(repo):
     raise PlatformUpdateError("resolver_nested_checkout")
   _git("worktree", "add", "--detach", "-q", str(worktree), source, repo=repo)
   paths = app_git.start_conflict_merge(
@@ -4151,7 +4174,7 @@ def _park_for_repair(
     return
   left = merged.local_oid
   worktree = _overlay_candidate_path(repo)
-  if not _remove_resolver_copy(repo, worktree):
+  if not _remove_resolver_copies(repo):
     raise PlatformUpdateError("resolver_nested_checkout")
   _git("worktree", "add", "--detach", "-q", str(worktree), left, repo=repo)
   # Leave the clean merge open so the agent's staged answer is picked up by
@@ -5487,9 +5510,7 @@ def _revert_swap(repo: Path, record: PreparedUpdate, *, reason: str) -> None:
   # a resolver answer whose worktree may be removed before a process dies.
   if _replay_parked(record):
     flag = _read_conflict_flag() or {}
-    worktree = Path(str(
-      (flag.get("overlay") or {}).get("worktree") or _overlay_candidate_path(repo)
-    ))
+    worktree = _parked_worktree(repo, flag.get("overlay") or {})
     # Its snapshot cannot hold a checkout inside it: stop, never delete one.
     if worktree.is_dir() and _nested_checkouts_under(worktree):
       raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
@@ -5546,10 +5567,8 @@ def _set_aside_unsaved_update_work(
 
 def _set_aside_resolver_work(repo: Path, worktree: Path | None = None) -> list[str]:
   """Preserve the complete resolver checkout before removing its worktree."""
-  worktree = worktree or Path(str(
-    ((_read_conflict_flag() or {}).get("overlay") or {}).get("worktree")
-    or _overlay_candidate_path(repo)
-  ))
+  if worktree is None:
+    worktree = _parked_worktree(repo, (_read_conflict_flag() or {}).get("overlay") or {})
   head = _rev(worktree, "HEAD") if (worktree / ".git").exists() else ""
   if not head:
     return []  # A resumed revert may already have removed the journaled worktree.
@@ -5931,10 +5950,6 @@ def continue_platform_overlay_update(repo: Path = PLATFORM_REPO) -> str:
     return _continue_parked_resolution(repo, flag, parked, answer, candidate)[0]
 
 
-def _parked_worktree(repo: Path, parked: dict) -> Path:
-  return Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
-
-
 def _refuse_checkout_in_resolver_copy(worktree: Path) -> None:
   """Refuse, before anything is read or moved, to finish a parked merge whose
   copy holds a Git checkout: finishing removes that copy whole."""
@@ -6173,7 +6188,7 @@ def _drop_parked_resolution(repo: Path) -> None:
   Refused, and still parked, while that copy holds a Git checkout."""
   flag = _read_conflict_flag() or {}
   parked = flag.get("overlay") or {}
-  worktree = Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
+  worktree = _parked_worktree(repo, parked)
   if not _remove_resolver_copy(repo, worktree):
     raise PlatformUpdateError("resolver_nested_checkout")
   CONFLICT_FLAG.unlink(missing_ok=True)
@@ -8417,7 +8432,11 @@ def _platform_conflict_resolver_message(
       "both sides in the candidate (`scripts/wt-pytest.sh <tests>` for Python; "
       "`scripts/wt-npm.sh run -s <test-script>` for frontend). These "
       "worktree runners share the main checkout's installed dependencies, "
-      "including `node_modules`; do not run bare npm in the candidate. Passing "
+      "including the frontend and repository-root `node_modules` (the root "
+      "one holds the browser-test package); `wt-npm.sh` stops with an error "
+      "instead of silently skipping mounted browser tests it cannot run. Do "
+      "not run bare npm in the candidate. "
+      + _legacy_candidate_browser_note(overlay) + "Passing "
       "only the tests left after resolution does not prove preservation.\n\n"
     )
   if overlay and overlay.get("replay"):
@@ -8453,6 +8472,7 @@ def _platform_conflict_resolver_message(
       + (review + "Then " if review else (
         "Preserve the intended local behavior and the incoming upstream "
         "behavior, including both sides' tests. "
+        + _legacy_candidate_browser_note(overlay) +
         "Stage the resolved files, run the tests covering them from the "
         "candidate (`scripts/wt-pytest.sh <tests>` for Python or "
         "`scripts/wt-npm.sh run -s <test-script>` for frontend; both share "
@@ -8474,6 +8494,24 @@ def _platform_conflict_resolver_message(
     "app.platform_update import abandon_platform_overlay_update as a; "
     "print(a())\"` and ask the owner to review the update again, which "
     "compares the final local and upstream trees once."
+  )
+
+
+def _legacy_candidate_browser_note(overlay: dict) -> str:
+  """How to run mounted browser tests for a candidate an older updater parked
+  inside ``.git``, where Vite refuses every file (403, then a timeout that
+  looks like a regression). Empty for a candidate anywhere else."""
+  worktree = str(overlay.get("worktree") or "")
+  if ".git" not in Path(worktree).parts:
+    return ""
+  return (
+    "This candidate was parked inside `.git` by an older updater, where Vite "
+    "refuses to serve files, so mounted browser tests fail there with 403 "
+    "whatever the answer. Run those from a copy of the staged answer instead: "
+    f"`git -C {worktree} worktree add --detach /tmp/answer-tests $(git -C "
+    f"{worktree} commit-tree $(git -C {worktree} write-tree) -p HEAD -m "
+    "answer)`, run `scripts/wt-npm.sh` there, then `git worktree remove "
+    "--force /tmp/answer-tests`. "
   )
 
 
