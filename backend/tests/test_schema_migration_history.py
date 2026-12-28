@@ -189,8 +189,11 @@ def test_published_migrations_at_the_floor_may_be_deleted_and_the_rest_stay_froz
 def test_a_release_may_bring_a_raised_floor_and_its_deletions_together():
   guard = _migration_guard()
   raised = frozenset({"0001_initial", "0002_floor"})
-  # Stable before it had a floor, and with an older one.
-  assert guard.deletable_ids({"0001_initial": "one", "0002_floor": "two"}, frozenset(), raised) == raised
+  # Stable before it had a floor, and with an older one. What it has above the
+  # raised floor stays frozen.
+  assert guard.deletable_ids(
+    {"0001_initial": "one", "0002_floor": "two", "0003_above": "three"}, frozenset(), raised,
+  ) == raised
   assert guard.deletable_ids({"0002_floor": "two"}, frozenset({"0001_initial"}), raised) == raised
   # A stable branch still below the raised floor has databases it would refuse.
   assert guard.deletable_ids({"0001_initial": "one"}, frozenset(), raised) == frozenset()
