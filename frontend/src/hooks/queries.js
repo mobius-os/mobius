@@ -12,6 +12,7 @@ import {
   useChatRowsPresent,
 } from './chatListQuery.js'
 import { waitingPaymentsRefresh, withoutPayment } from '../lib/creditsPayment.js'
+import { readDegradedReason } from '../lib/dataFloor.js'
 
 function jsonOrThrow(res, label) {
   if (!res.ok) throw new Error(`${label} ${res.status}`)
@@ -55,6 +56,7 @@ const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
 const platformAutoUpdateKey = ['platform', 'auto-update']
 const platformVersionKey = ['platform', 'version']
+const platformEditModeKey = ['platform', 'edit-mode']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -71,7 +73,12 @@ function useThemeQuery() {
 
 async function fetchSetupStatus() {
   const res = await api.auth.setup.status()
-  return jsonOrThrow(res, 'setup status fetch failed:')
+  if (!res.ok) {
+    const error = new Error(`setup status fetch failed: ${res.status}`)
+    error.reason = await readDegradedReason(res)
+    throw error
+  }
+  return res.json()
 }
 
 function useSetupStatusQuery({ enabled = true } = {}) {
@@ -735,6 +742,20 @@ export const platformAutoUpdateQueries = {
     useQuery: usePlatformAutoUpdateQuery,
     refresh: refreshPlatformAutoUpdate,
   },
+}
+
+async function fetchPlatformEditMode() {
+  const res = await api.platform.editMode()
+  return jsonOrThrow(res, 'edit mode fetch failed:')
+}
+
+function usePlatformEditModeQuery({ enabled = true } = {}) {
+  // Read on every Settings visit: Turn on in a chat changes it too.
+  return useQuery({ queryKey: platformEditModeKey, queryFn: fetchPlatformEditMode, enabled, staleTime: 0 })
+}
+
+export const platformEditModeQueries = {
+  current: { key: platformEditModeKey, useQuery: usePlatformEditModeQuery },
 }
 
 async function fetchPlatformVersion() {

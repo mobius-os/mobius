@@ -168,6 +168,7 @@ async def call_app_tool(
   request = {"arguments": arguments, "call": moment}
   if app_services.runs_provider_clis(app.capability_contract.get("service") or {}):
     request["limited_providers"] = provider_availability.limited_providers(db)
+  db.close()  # A tool can run for minutes; it needs no connection of ours.
   status, body, _headers, media_type = await app_services.invoke_service(
     app,
     owner,

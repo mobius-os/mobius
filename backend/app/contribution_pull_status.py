@@ -75,28 +75,10 @@ def close_pull(gh, cwd, target, _body) -> str | None:
   return (pull.get("head") or {}).get("sha") if pull.get("state") == "closed" else None
 
 
-# gh prints GitHub's own sentence, then the status: "gh: Reviews may only be requested from collaborators. (HTTP 422)".
-_GITHUB_422 = re.compile(r"(?im)^gh:\s*(.+?)\s*\(HTTP\s+422\)\s*$")
-
-
-def _github_422_reason(exc: ContributionSubmitError) -> str | None:
-  """GitHub's own sentence for a 422 (a bot, or someone who is not a collaborator), unless it said only "Validation Failed"."""
-  match = _GITHUB_422.search(str(exc))
-  reason = match.group(1).strip() if match else ""
-  return f"GitHub refused: {reason}" if reason and reason.lower() != "validation failed" else None
-
-
 def request_reviewers(gh, cwd, target, body) -> str | None:
-  try:
-    response = gh(cwd, "api", "--method", "POST",
-                  f"repos/{target['repo']}/pulls/{target['number']}/requested_reviewers", "--input", "-",
-                  input_text=json.dumps({"reviewers": body.reviewers}))
-  except ContributionSubmitError as exc:
-    # A 422 is proof that nothing was asked, and GitHub's sentence says why: say it instead of the bare status.
-    reason = _github_422_reason(exc)
-    if reason:
-      raise NotDispatched(reason) from exc
-    raise
+  response = gh(cwd, "api", "--method", "POST",
+                f"repos/{target['repo']}/pulls/{target['number']}/requested_reviewers", "--input", "-",
+                input_text=json.dumps({"reviewers": body.reviewers}))
   pull = _answer_object(response.stdout)
   requested = {str(user.get("login") or "").lower() for user in pull.get("requested_reviewers") or []
                if isinstance(user, dict)}

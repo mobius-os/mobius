@@ -16,8 +16,8 @@ const LOGIN_CSS = readFileSync(
   'utf8',
 )
 const SHELL = readFileSync(new URL('../../components/Shell/Shell.jsx', import.meta.url), 'utf8')
-const CHAT_VIEW = readFileSync(
-  new URL('../../components/ChatView/ChatView.jsx', import.meta.url),
+const CHAT_PANELS = readFileSync(
+  new URL('../../components/ChatView/ChatPanels.jsx', import.meta.url),
   'utf8',
 )
 const DRAWER = readFileSync(new URL('../../components/Drawer/Drawer.jsx', import.meta.url), 'utf8')
@@ -76,7 +76,7 @@ test('surfaces a chat-only launch never paints stay out of the shell startup cod
       'AppCanvas', 'ProjectsDirectory', 'ProjectWorkspace', 'AppSourceWorkspace',
       'ArtifactWorkspace', 'ProjectCopyImport',
     ]],
-    [CHAT_VIEW, [
+    [CHAT_PANELS, [
       'AgentContextInspector', 'ContextPanel', 'ChatSummaryViewer', 'ChatDiffViewer',
       'ChatUsageInspector', 'ChatNetworkInspector',
     ]],

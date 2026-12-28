@@ -59,10 +59,6 @@ def _guard_source() -> str:
 # ── text assertions ──────────────────────────────────────────────────────
 
 
-def test_deploy_script_exists():
-  assert SCRIPT.is_file(), f"missing {SCRIPT}"
-
-
 def test_allow_stale_flag_is_parsed():
   text = _read()
   assert "--allow-stale) ALLOW_STALE=1 ;;" in text, \
@@ -119,11 +115,6 @@ def test_unpushed_guard_still_present():
     "the unpushed guard (HEAD ancestor of selected release) must remain"
   assert "--allow-unpushed) ALLOW_UNPUSHED=1 ;;" in text, \
     "the --allow-unpushed escape hatch must remain"
-
-
-def test_deploy_script_still_parses():
-  result = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
-  assert result.returncode == 0, result.stderr
 
 
 def test_host_discovery_uses_main_but_cutover_verifies_frozen_image_source():

@@ -78,7 +78,8 @@ NOT_MADE = frozenset({KEPT, REFUSED, BLOCKED, NO_ROOM})
 class BaseMissing(Exception):
   """A change names a base version this server does not hold, so it cannot
   be combined with what changed since. The writer hands that version over
-  (``PUT /api/projects/{id}/versions/{revision}``) and sends the change again."""
+  (``PUT /api/projects/{id}/versions/{revision}``) and sends the change again.
+  ``path`` is the one the change named, wherever its file is now."""
 
   def __init__(self, path: str, revision: str):
     super().__init__(f"{path}: base {revision} is not held here")
@@ -112,11 +113,11 @@ class Change:
   # ``content`` as its content there; ``base_revision`` names the version
   # it was made from, as for an edit).
   from_path: str | None = None
-  # The content also holds a project member's edits while the changeset is
-  # credited to someone else (a co-editing checkpoint credits whoever typed
-  # most): the app source it lands in waits for the owner's review all the
-  # same (``app_source_review``).
-  with_member_edits: bool = False
+  # Everyone whose edits the content holds, where the changeset is credited to
+  # one person alone (a co-editing checkpoint credits whoever typed most). A
+  # commit names the members among them (``project_git.MemberEdit``), and the
+  # app source it lands in waits for the owner's review (``app_source_review``).
+  author_keys: tuple[str, ...] = ()
 
 
 class MoveBlocked(Exception):
@@ -196,7 +197,7 @@ class Outcome:
 
 def apply_changes(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
-  txn_id: str | None = None, builds: bool = True, check_names: bool = False,
+  txn_id: str | None = None, builds: bool = True, check_names: bool = False, agents_turn: bool = False,
 ) -> tuple[str, list[Outcome]]:
   """Decide and land one changeset (see the module docstring). The caller
   holds the project's source lock. Returns the transaction id and one
@@ -204,8 +205,11 @@ def apply_changes(
   whose results rebuild only when its turn ends (``project_writes.land_many``).
   ``check_names``: a person or another Möbius names the files, so names new
   to the project are held to its rules (``project_names``), each at the path
-  its change really goes to and beside everything else the changeset adds."""
-  from app import edit_clashes, project_member_storage
+  its change really goes to and beside everything else the changeset adds.
+  ``agents_turn``: what an agent's own copy publishes. Before anything is
+  removed, the project's history keeps what it holds
+  (``project_history.before_delete``)."""
+  from app import edit_clashes, project_history, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
   plans: list[tuple[Change, str, bytes | None]] = []  # change, result, landed content
@@ -259,7 +263,7 @@ def apply_changes(
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True, replaces=current,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-          with_member_edits=change.with_member_edits,
+          author_keys=change.author_keys,
         ))
         plans.append((change, APPLIED, None))
       else:
@@ -279,10 +283,12 @@ def apply_changes(
       ours = target.read_bytes()
       if base is None:
         theirs_base = b""
+      elif base == revision:
+        theirs_base = change.content  # only moved, or its mode changed
       else:
         theirs_base = project_versions.read(project_id, base)
         if theirs_base is None:
-          raise BaseMissing(change.path, base)
+          raise BaseMissing(moved.get(id(change), change.path), base)
       # Combined line by line, and checked: a combination that breaks the
       # file where both edits alone did not is a clash too (``file_checks``).
       merged = file_checks.combine(change.path, theirs_base, ours, change.content)
@@ -306,23 +312,28 @@ def apply_changes(
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed, replaces=current,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-      executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
+      executable=executable, clash=clash, moves_from=moving, author_keys=change.author_keys,
     ))
     plans.append((change, result, landed))
   reused = _reused_path(writes)
   if reused is not None:
     raise PathReused(reused)
-  landing = project_writes.plan(writes)
+  if removed := {write.path for write in writes if write.deletes}:
+    project_history.before_delete(project_id, removed, turn_of=actor_key if agents_turn else None)
+  # Removals land first: one that followed a rename can remove the file
+  # whose name another change writes.
+  order = sorted(range(len(writes)), key=lambda index: not writes[index].deletes)
+  landing = project_writes.plan([writes[index] for index in order])
   try:
     with project_member_storage.counted(project_id, root, actor_key, landing) as count:
-      landed_list = count.report(project_writes.land_many(
+      landed_by_write = dict(zip(order, count.report(project_writes.land_many(
         landing, txn_id, builds=builds, check_names=check_names,
-      ))
+      ))))
   except project_writes.DestinationTaken as taken:
     # Taken directly after the check above: the same answer, and the same
     # outcome (nothing of the changeset landed).
     raise MoveBlocked(taken.path) from None
-  landed_writes = iter(landed_list)
+  landed_writes = (landed_by_write[index] for index in range(len(writes)))
   outcomes: list[Outcome] = []
   for change, result, content in plans:
     if result in (UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM):
@@ -648,7 +659,7 @@ def already_landed(
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,
-  check_names: bool = False,
+  check_names: bool = False, agents_turn: bool = False,
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock, once its author is
   confirmed to still be allowed to edit (``AuthorMayNotWrite``). A co-editing
@@ -660,5 +671,5 @@ async def apply_changeset(
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id, builds=builds,
-      check_names=check_names,
+      check_names=check_names, agents_turn=agents_turn,
     )

@@ -1,5 +1,5 @@
 import { questionAnswerPatch } from './questionSubmission.js'
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import { getAuthHeaders, getToken, apiUrl, chatPath } from '../../api/client.js'
 import {
   isChatStreamSystemEvent,
@@ -23,6 +23,7 @@ import {
   attachGeneratedFile,
   reconcileStreamItems,
   applyTaskEvent,
+  applyCompactionEvent,
   appendTextItem,
   discardTextItem,
   replaceTextItem,
@@ -160,15 +161,18 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *                         block in place (see streamReducers.js).
  *   secure_input_request  Trusted one-use input card. Prompt labels and status
  *                         persist; submitted values never ride SSE or chat.
- *   context_compacted     Provider condensed its native context window.
- *                         Appends a quiet, standalone timeline marker; this
- *                         is not tool activity or a handoff summary.
+ *   context_compacting    Provider started condensing its native context
+ *                         window. Appends a quiet, standalone timeline
+ *                         marker, running; this is not tool activity or a
+ *                         handoff summary.
+ *   context_compacted     It finished: settles that marker, or appends a
+ *                         settled one when only the end was reported.
  *   queued_turn_starting  Backend about to promote a queued message
  *                         { ts }. Notifies caller via callback.
  *   steered_into_turn     THE CUT. The transcript split has committed: the
  *                         pre-steer assistant segment is sealed and the
  *                         steered user row(s) are in the transcript
- *                         { ts, content, messages }. Published by the live
+ *                         { messages }. Published by the live
  *                         provider handle at its durable seal. Notifies caller
  *                         so it promotes the live stream into its own message,
  *                         re-bases streamItems for the continuation, and
@@ -215,7 +219,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   Fired when the backend is about to promote queued follow-ups; `ts`
  *   identifies the first pending entry in the promoted group and `message`
  *   is the backend-authoritative combined user message when available.
- * @param {(info: {ts: number|null, content: string, pendingRevision?: number}) => void} [callbacks.onSteeredIntoTurn]
+ * @param {(info: {messages: Array<object>, assistantMessageId: string|null, sealedItems: Array<object>|null, nextAssistantMessageId: string|null, items: Array<object>, pendingRevision?: number}) => void} [callbacks.onSteeredIntoTurn]
  *   Fired when the steer's transcript split has COMMITTED. The caller seals the
  *   live stream into its own message, drops the queued-tray entry, and renders
  *   the steered message inline.
@@ -459,8 +463,9 @@ export default function useStreamConnection(chatId, {
   //
   // Ownership alone is not enough: a twin that becomes painted still shows the
   // frame it parked with, which may predate a boundary the previous owner
-  // already cleared. Its frame becomes authoritative again only once its own
-  // catch-up, terminal reconcile or stream retirement replaces it.
+  // already cleared. Its frame becomes authoritative again only once the frame
+  // the previous owner handed over, its own catch-up, terminal reconcile or
+  // stream retirement replaces it.
   //
   // Deletion follows the same authority: a hidden twin may retire its own
   // stale frame locally, but deleting the shared cache would discard the
@@ -483,18 +488,6 @@ export default function useStreamConnection(chatId, {
     // twin or a replacement turn always has its own owner token.
     retireStoredStreamSnapshot(activeStreamChatIdRef.current, stoppedTurnOwner)
   }, [])
-  // Being hidden is this owner's last frame as the live owner, so hand it to
-  // the cache now. A passive effect runs after ChatView's activation cleanup
-  // has disconnected and flushed the final reveal into latestItemsRef.
-  const wasTransportActiveRef = useRef(transportActive)
-  useEffect(() => {
-    const wasActive = wasTransportActiveRef.current
-    wasTransportActiveRef.current = transportActive
-    if (wasActive && !transportActive) {
-      if (frameAuthoritativeRef.current) writeLatestStreamSnapshot()
-      frameAuthoritativeRef.current = false
-    }
-  }, [transportActive, writeLatestStreamSnapshot])
 
   // Tracks setTimeout handles for reconnect attempts so unmount can
   // cancel them. Without this, a timer scheduled by the SSE loop can
@@ -780,10 +773,8 @@ export default function useStreamConnection(chatId, {
     setStreamItems,
   ])
 
-  useEffect(() => {
-    activeStreamChatIdRef.current = chatId
+  const adoptStoredFrame = useCallback((stored) => {
     streamTurnOwnerRef.current = newStreamTurnOwner()
-    const stored = readStoredStreamSnapshot(chatId)
     // A frame read straight from the cache is only as current as the cache.
     frameAuthoritativeRef.current = transportActiveRef.current
     latestItemsRef.current = stored.items
@@ -791,7 +782,40 @@ export default function useStreamConnection(chatId, {
     latestAssistantMessageIdRef.current = stored.assistantMessageId
     _setStreamItems(stored.items)
     _setStreamAssistantMessageId(stored.assistantMessageId)
-  }, [chatId])
+  }, [])
+
+  useEffect(() => {
+    activeStreamChatIdRef.current = chatId
+    adoptStoredFrame(readStoredStreamSnapshot(chatId))
+  }, [adoptStoredFrame, chatId])
+
+  // A switch between the workspace worlds hides one copy of this chat and shows
+  // its twin in one commit. The copy leaving hands its last frame to the cache
+  // and the copy arriving takes it, before that commit paints: waiting for the
+  // arriving copy's own catch-up first painted the reply as it stood when that
+  // copy was last on screen, then moved the reader. React runs every layout
+  // cleanup before any layout setup, so the frame is there to be taken.
+  const wasTransportActiveRef = useRef(transportActive)
+  useLayoutEffect(() => {
+    const returned = transportActive && !wasTransportActiveRef.current
+    wasTransportActiveRef.current = transportActive
+    if (returned) {
+      const stored = readStoredStreamSnapshot(activeStreamChatIdRef.current)
+      // Nothing handed over, or this copy's own frame back: keep it as it is.
+      if (stored.items.length > 0 && stored.turnOwner !== streamTurnOwnerRef.current) {
+        adoptStoredFrame(stored)
+      }
+    }
+    if (!transportActive) return undefined
+    return () => {
+      // Still active means a chat change or unmount, which the effect above owns.
+      if (transportActiveRef.current) return
+      // Text still being revealed is part of the frame.
+      flushBuffer()
+      if (frameAuthoritativeRef.current) writeLatestStreamSnapshot()
+      frameAuthoritativeRef.current = false
+    }
+  }, [adoptStoredFrame, flushBuffer, transportActive, writeLatestStreamSnapshot])
 
   // Persist only at lifecycle boundaries. Chat switches and unmounts use the
   // cleanup above; document hiding is handled by the existing visibility
@@ -1286,19 +1310,12 @@ export default function useStreamConnection(chatId, {
                 prev, event.thinking_id, event.thinking_content,
               ),
             )
-          } else if (event.type === 'context_compacted') {
+          } else if (event.type === 'context_compacting' || event.type === 'context_compacted') {
             // A first-class chronology boundary: flush prose so the marker
-            // lands exactly where the provider compacted, then append the same
-            // small block shape the backend persists. MsgContent deliberately
-            // renders it outside ActivityStretch and outside MarkerCard.
+            // lands exactly where the provider compacted. MsgContent
+            // deliberately renders it outside ActivityStretch and MarkerCard.
             flushBuffer()
-            applyStreamItems(
-              prev => [...prev, {
-                type: 'context_compaction',
-                ...(event.provider ? { provider: event.provider } : {}),
-                ...(event.trigger ? { trigger: event.trigger } : {}),
-              }],
-            )
+            applyStreamItems(prev => applyCompactionEvent(prev, event))
           } else if (event.type === 'tool_start') {
             flushBuffer()
             // Codex identifies Memory here; Claude may add the same marker on
@@ -1538,9 +1555,7 @@ export default function useStreamConnection(chatId, {
             } else {
               streamTurnOwnerRef.current = newStreamTurnOwner()
               onSteeredIntoTurnRef.current?.({
-                ts: event.ts ?? null,
-                content: event.content || '',
-                messages: Array.isArray(event.messages) ? event.messages : null,
+                messages: Array.isArray(event.messages) ? event.messages : [],
                 assistantMessageId: event.assistant_message_id || null,
                 sealedItems: Array.isArray(event.sealed_items)
                   ? event.sealed_items.filter(Boolean)

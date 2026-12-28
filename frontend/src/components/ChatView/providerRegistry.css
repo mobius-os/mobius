@@ -8,7 +8,7 @@
   display: block;
   width: 23px;
   height: 23px;
-  background: url('/moebius.png') center / contain no-repeat;
+  background: center / contain no-repeat;
 }
 /* The model sheet's small icon boxes are sized for 15px glyphs; the logo takes
    the same size there instead of overflowing them. */

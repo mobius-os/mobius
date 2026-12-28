@@ -11,6 +11,11 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { HOOK_SHIM, elementsOf, flush, shimHooksFor } from './componentHooksHarness.mjs'
 import { foldersOfFiles, moveChoices, typedFolder } from '../projectFinderNav.js'
 
+// The editor and its co-editing session, as each test makes them behave.
+const editorStubs = {
+  './codeEditorSetup.js': 'export const createCodeEditor = options => globalThis.__codeEditor.create(options)',
+  '../../lib/liveDocument.js': 'export const openLiveDocument = options => globalThis.__codeEditor.live(options)',
+}
 const hooks = shimHooksFor({
   '/components/Projects/ProjectFileTree.jsx?hooks': {
     // The folder list comes from the project's file index; the test sets it.
@@ -18,17 +23,25 @@ const hooks = shimHooksFor({
     // Möbius's own confirmation, answered by the test.
     '../../lib/confirmDialog.js': 'export const confirmDialog = async question => { globalThis.__confirmations.push(question); return globalThis.__confirmAnswer }',
   },
+  '/components/Projects/CodeEditor.jsx?hooks': editorStubs,
+  '/components/Projects/CodeEditor.jsx?hooks&stalled': editorStubs,
 })
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: CodeEditor, wrapsLines } = await vite.ssrLoadModule('/src/components/Projects/CodeEditor.jsx')
+// Whether the editor's code has loaded is page-wide state, so each test that
+// depends on it loads its own copy of the module.
+const freshCodeEditor = name => vite.ssrLoadModule(`/src/components/Projects/CodeEditor.jsx?${name}`)
+const { default: HookedCodeEditor, loadCodeEditor: loadHookedEditor } = await vite.ssrLoadModule('/src/components/Projects/CodeEditor.jsx?hooks')
 const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
 const { diffLayoutFor } = await vite.ssrLoadModule('/src/components/Projects/DiffLayout.jsx')
 const { ProjectMoveRow } = await vite.ssrLoadModule('/src/components/Projects/ProjectFileTree.jsx?hooks')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
+const { withRefs } = await import('./componentHooksHarness.mjs')
 after(() => vite.close())
 afterEach(() => {
   delete globalThis.__projectFileIndex
   delete globalThis.__confirmations
+  delete globalThis.__codeEditor
   delete globalThis.__confirmAnswer
 })
 
@@ -45,11 +58,80 @@ test('prose wraps everywhere; code wraps only in a narrow editor', () => {
   }
 })
 
-test('until the editor loads, its plain text box wraps the same way', () => {
-  const box = props => renderToStaticMarkup(React.createElement(CodeEditor, { value: 'x', label: 'Edit', ...props }))
-  assert.match(box({ ext: 'md' }), /<textarea[^>]*wrap="soft"/)
-  assert.match(box({ ext: 'js' }), /<textarea[^>]*wrap="off"/)
-  assert.match(box({ ext: 'js', narrow: true }), /<textarea[^>]*wrap="soft"/)
+test('until the editor loads, the file it shows wraps the same way', async () => {
+  const { default: Editor } = await freshCodeEditor('wrap')
+  const box = props => renderToStaticMarkup(React.createElement(Editor, { value: 'x', label: 'Edit', ...props }))
+  assert.match(box({ ext: 'md' }), /<pre class="project-code-editor__reading project-code-editor__reading--wrap"/)
+  assert.match(box({ ext: 'js' }), /<pre class="project-code-editor__reading">/)
+  assert.match(box({ ext: 'js', narrow: true }), /project-code-editor__reading--wrap/)
+})
+
+test('while its code loads the editor shows the file as text nobody can type in; once loaded, Edit shows the editor with no stand-in', async () => {
+  const { default: Editor, loadCodeEditor } = await freshCodeEditor('loading')
+  const box = () => renderToStaticMarkup(React.createElement(Editor, { value: 'original', label: 'Edit notes', ext: 'txt' }))
+  // Nothing typed or focused there can be lost when the editor takes its place.
+  assert.match(box(), /<pre class="project-code-editor__reading[^"]*">original<\/pre>/)
+  assert.doesNotMatch(box(), /<textarea|tabindex|contenteditable/i)
+  assert.match(box(), /role="status"[^>]*>Opening the editor…</)
+  assert.doesNotMatch(box(), /saved/i)
+  await loadCodeEditor()
+  assert.doesNotMatch(box(), /<textarea|<pre/)
+  assert.doesNotMatch(box(), /Opening the editor/)
+  assert.match(box(), /class="project-code-editor__host"(?! hidden)/)
+})
+
+// The editor as React commits it: effects run, and every state update renders again.
+async function mountEditor(props) {
+  const view = renderHook(() => withRefs(HookedCodeEditor({ value: 'original\n', label: 'Edit notes', ext: 'txt', ...props })))
+  // Its code loads through Vite, which can take more than a turn.
+  await loadHookedEditor().catch(() => {})
+  await flush()
+  return view
+}
+const fakeEditor = () => ({
+  liveHost: {}, lineBreak: () => 'lf', destroy() {}, setDoc() {}, setLanguage: async () => {}, setWrap() {},
+})
+
+test('someone who will not wait for the editor gets a plain box that stays when the editor arrives', async () => {
+  // An editor that would start: only the choice made keeps it away.
+  let editors = 0
+  globalThis.__codeEditor = { create: () => { editors += 1; return fakeEditor() } }
+  const { default: Editor, loadCodeEditor } = await freshCodeEditor('hooks&stalled')
+  const view = renderHook(() => withRefs(Editor({ value: 'original\n', label: 'Edit notes', ext: 'txt' })))
+  const find = type => elementsOf(view.result.current).find(element => element.type === type)
+  assert.equal(find('textarea'), undefined)
+  find('button').props.onClick()
+  assert.equal(find('textarea').props.autoFocus, true)
+  await loadCodeEditor()
+  await flush()
+  assert.ok(find('textarea'), 'still the plain box')
+  assert.equal(find('pre'), undefined)
+  assert.equal(editors, 0)
+  view.unmount()
+})
+
+test('an editor that cannot start leaves the plain box to edit the file', async () => {
+  globalThis.__codeEditor = { create: () => { throw new Error('no editor') }, live: () => assert.fail('no session without an editor') }
+  const typed = []
+  const view = await mountEditor({ onChange: text => typed.push(text) })
+  const box = elementsOf(view.result.current).find(element => element.type === 'textarea')
+  assert.ok(box, 'the plain box')
+  assert.equal(box.props.readOnly, false)
+  assert.equal(elementsOf(view.result.current).some(element => element.type === 'pre' || element.props.role === 'status'), false)
+  box.props.onChange({ target: { value: 'typed' } })
+  assert.deepEqual(typed, ['typed'])
+  view.unmount()
+})
+
+test('a co-editing session that cannot start leaves the editor saving the ordinary way, as when co-editing is not offered', async () => {
+  const ended = []
+  globalThis.__codeEditor = { create: fakeEditor, live: () => { throw new Error('no session') } }
+  const view = await mountEditor({ live: { url: 'ws://x', path: 'notes.txt', opened: 'original\n', onEnd: handoff => ended.push(handoff) } })
+  assert.deepEqual(ended, [{ reason: 'unavailable', pending: false, base: 'original\n', text: 'original\n', mounted: true }])
+  const host = elementsOf(view.result.current).find(element => element.props.className === 'project-code-editor__host')
+  assert.equal(host.props.hidden, false)
+  assert.equal(elementsOf(view.result.current).some(element => element.type === 'textarea'), false)
+  view.unmount()
 })
 
 // ── Saved changes read inline on a phone ────────────────────────────────────

@@ -13,7 +13,10 @@
 // before stays.
 //
 // The keys start with `draft:`, so signing out clears copies like every
-// draft (ownerDraftStorage.js). A link guest's typing is not copied.
+// draft (ownerDraftStorage.js). A link guest's typing is kept the same way,
+// for their membership only (guestTypingScope): the browser already keeps the
+// pass that opens the project. Once their access ends, the page they are left
+// on shows it to copy (ProjectShare.jsx).
 
 import { getToken, isEphemeralAuth } from '../api/client.js'
 import { isAtOrUnder, movedPath } from './projectFinderNav.js'
@@ -21,10 +24,12 @@ import { isOwnerWorkspace, localStore } from './workspaceStorage.js'
 
 const PREFIX = 'draft:project-typing:'
 const COPY_MS = 1000
-const storage = () => (isEphemeralAuth() ? null : localStore())
 // The owner's credential lasts one sign-in: an editor from before a sign-out
-// copies nothing after it.
-const signIn = () => (isOwnerWorkspace() ? getToken() : null)
+// copies nothing after it. A guest's pass is renewed as they work.
+const signIn = () => (isOwnerWorkspace() && !isEphemeralAuth() ? getToken() : null)
+
+/** Whose typing a link guest's is: their own membership's, in this browser. */
+export const guestTypingScope = (projectId, memberId) => (memberId ? `guest:${projectId}:${memberId}` : '')
 
 const listeners = new Set()
 const changed = () => { for (const listener of [...listeners]) listener() }
@@ -38,10 +43,15 @@ const letGo = key => {
   else { inUse.delete(key); changed() }
 }
 
-/** The copies one editor of a file source (`scope`) keeps, one per file. */
+// The editors open on this page, by scope: { scope, held }.
+const editors = new Set()
+
+/** The copies one editor of a file source (`scope`) keeps, one per file; none
+ * without a scope. */
 export function typingCopies(scope) {
   const signedInAs = signIn()
   const held = new Map() // path -> { key, path, text, stored }
+  const editor = { scope, held }
   let timer = null
   const release = copy => {
     if (held.get(copy.path) !== copy) return
@@ -49,7 +59,7 @@ export function typingCopies(scope) {
     letGo(copy.key)
   }
   const remove = copy => {
-    try { storage()?.removeItem(copy.key) } catch { /* storage unavailable */ }
+    try { localStore()?.removeItem(copy.key) } catch { /* storage unavailable */ }
     release(copy)
   }
   const copies = {
@@ -61,6 +71,7 @@ export function typingCopies(scope) {
       if (!copy) {
         copy = { key: `${PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`, path }
         held.set(path, copy)
+        editors.add(editor)
         take(copy.key)
       }
       if (copy.text === text) return
@@ -70,8 +81,8 @@ export function typingCopies(scope) {
     flush() {
       clearTimeout(timer)
       timer = null
-      const store = storage()
-      if (!store || signIn() !== signedInAs) return
+      const store = localStore()
+      if (!store || !scope || signIn() !== signedInAs) return
       for (const copy of held.values()) {
         if (copy.stored) continue
         try {
@@ -116,22 +127,38 @@ export function typingCopies(scope) {
     close() {
       copies.flush()
       for (const copy of [...held.values()]) release(copy)
+      editors.delete(editor)
     },
   }
   return copies
 }
 
-/** What earlier editors of a file source left unsaved, newest first: { key, path, text, at }. */
+/** What a link guest typed in a project and never saved, once their access
+ * has ended: in editors still open here, and left by earlier ones. Without a
+ * known member, whatever this browser kept for the project. */
+export function guestTyping(projectId, memberId = '') {
+  const mine = scope => (memberId
+    ? scope === guestTypingScope(projectId, memberId)
+    : String(scope).startsWith(`guest:${projectId}:`))
+  const open = [...editors].filter(({ scope }) => mine(scope)).flatMap(({ held }) => (
+    [...held.values()].map(({ key, path, text }) => ({ key, path, text }))
+  ))
+  return [...open, ...leftTyping(mine)]
+}
+
+/** What earlier editors of a file source left unsaved, newest first:
+ * { key, path, text, at }. `scope` may be a test of scopes instead. */
 export function leftTyping(scope) {
+  const mine = typeof scope === 'function' ? scope : each => each === scope
   const left = []
   try {
-    const store = storage()
+    const store = localStore()
     for (let index = 0; index < (store?.length ?? 0); index += 1) {
       const key = store.key(index)
       if (!key?.startsWith(PREFIX) || inUse.has(key)) continue
       try {
         const copy = JSON.parse(store.getItem(key))
-        if (copy.scope === scope && typeof copy.path === 'string' && typeof copy.text === 'string') left.push({ ...copy, key })
+        if (mine(copy.scope) && typeof copy.path === 'string' && typeof copy.text === 'string') left.push({ ...copy, key })
       } catch { /* unreadable */ }
     }
   } catch { /* storage unavailable */ }
@@ -142,7 +169,7 @@ export function leftTyping(scope) {
  * unless another tab has typed on in it since. */
 export function forgetLeftTyping({ key, text }) {
   try {
-    const store = storage()
+    const store = localStore()
     if (JSON.parse(store.getItem(key)).text === text) store.removeItem(key)
   } catch { /* gone already */ }
   changed()

@@ -3,9 +3,9 @@
  *
  * What this file owns:
  *   - Precaching the Vite-hashed shell bundle. The manifest is
- *     INJECTED at build time via `self.__WB_MANIFEST`, so cache
- *     names are content-hashed automatically — no hand-edited
- *     `VERSION = 'vN'` to remember to bump.
+ *     INJECTED at build time via `self.__WB_MANIFEST`, so each
+ *     entry carries its content revision automatically — no
+ *     hand-edited `VERSION = 'vN'` to remember to bump.
  *   - Runtime caching for the few URLs that aren't part of the
  *     shell bundle but still benefit from caching: `/vendor/*`
  *     (immutable bundled libs), `esm.sh/*` (versioned remote
@@ -81,13 +81,11 @@ import {
   appCodeStoreAction,
   supersededVersionKeys,
 } from './sw-cache-policy.js'
-import { RETAINED_RUNTIME_ASSETS, retainedAssetPrecacheUrl } from './sw-precache-assets.js'
+import {
+  RETAINED_RUNTIME_ASSETS, retainedAssetPrecacheUrl, revisionedPrecacheLookup,
+} from './sw-precache-assets.js'
 import { isShellNavigationDenied } from './lib/swNavigationPolicy.js'
 import { serveShellNavigation, usableNavigationPreload } from './lib/swShellNavigation.js'
-import {
-  findOutgoingShellEntries,
-  refreshOutgoingShellEntries,
-} from './lib/swOutgoingShell.js'
 
 const isOpaqueFramePublicAssetRequest = request => {
   try {
@@ -156,13 +154,6 @@ const outgoingDocumentPolicy = caches.match('/index.html', { ignoreSearch: true 
   .then(response => (response ? response.headers.get('content-security-policy') || '' : null))
   .catch(() => null)
 
-// Snapshot the outgoing worker's revisioned document keys before Workbox
-// creates this generation's precache. A pre-network-first worker will keep
-// requesting one of these exact keys until it is replaced; refreshing the
-// response lets an ordinary navigation bootstrap into the current shell while
-// this worker remains safely waiting.
-const outgoingShellEntries = findOutgoingShellEntries(caches)
-
 async function documentPolicyChanged(freshDocument) {
   const outgoing = await outgoingDocumentPolicy
   const fresh = freshDocument?.headers.get('content-security-policy') || ''
@@ -170,17 +161,19 @@ async function documentPolicyChanged(freshDocument) {
   return outgoing !== null && fresh !== '' && fresh !== outgoing
 }
 
+// The outgoing worker stays in charge until the page applies this update, and
+// its precached document only works with its own hashed bundle. Never write this
+// generation's document over it: an offline launch would then ask the outgoing
+// worker for files it does not have, and the shell would fail to load.
 let isFirstInstall = false
 self.addEventListener('install', (event) => {
   isFirstInstall = !self.registration.active
   if (isFirstInstall) return
   event.waitUntil((async () => {
-    const entries = await outgoingShellEntries
     const freshDocument = await fetch(`/index.html?policy=${SHELL_DOCUMENT_POLICY_REVISION}`, {
       cache: 'reload',
       credentials: 'same-origin',
     }).catch(() => null)
-    await refreshOutgoingShellEntries(caches, entries, freshDocument)
     if (await documentPolicyChanged(freshDocument)) await self.skipWaiting()
   })().catch(() => {}))
 })
@@ -199,17 +192,20 @@ self.addEventListener('message', (event) => {
 // immutable. See sw-precache-assets.js for the single versioned inventory.
 
 // Inject point — Workbox replaces `self.__WB_MANIFEST` with the precache
-// manifest derived from the Vite build's content-hashed assets. The result
-// is that every release's shell precache lives under a unique
-// content-versioned cache name; `cleanupOutdatedCaches()` purges
-// older precaches when this SW activates.
+// manifest derived from the Vite build's content-hashed assets. All releases
+// share one precache, with entries keyed by revision, so an installing update
+// sits beside the active release; its own activation then removes the entries
+// it does not list. `cleanupOutdatedCaches()` only drops precaches named by
+// older Workbox versions.
 addPlugins([opaqueFramePublicAssetCorsPlugin])
+const shellManifest = self.__WB_MANIFEST
+const revisionedPrecacheUrl = revisionedPrecacheLookup(shellManifest)
 precacheAndRoute([
-  ...self.__WB_MANIFEST,
+  ...shellManifest,
   ...RETAINED_RUNTIME_ASSETS,
 ], {
   urlManipulation: ({ url }) => {
-    const precached = retainedAssetPrecacheUrl(url.pathname)
+    const precached = retainedAssetPrecacheUrl(url.pathname) ?? revisionedPrecacheUrl(url)
     return precached ? [new URL(precached, url.origin)] : []
   },
 })

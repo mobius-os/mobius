@@ -227,6 +227,7 @@ export const runtimeFeatures = Object.freeze({
   liveRooms: true,
   navLocation: true,
   projects: true,
+  settingsUpdates: true,
 })
 
 export function init({

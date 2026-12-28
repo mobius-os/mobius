@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
-import { abandonStaleMouseRowDrag, endRowDragSession, mouseRowMoveIntent, rowReleaseVelocity, workspaceOwnsMouseRowGesture } from '../../Drawer/DrawerAppsStrip.jsx'
+import { abandonStaleMouseRowDrag, endRowDragSession, mouseRowMoveIntent, rowReleaseVelocity, workspaceOwnsMouseRowGesture } from '../../ui/useIconStripScroll.js'
 
 import {
   appTileLabel,
@@ -200,7 +200,7 @@ test('project chats stay out of Recents but keep an explicit pin', () => {
   assert.deepEqual(result.pinned.map(row => row.item.id), ['pinned-in-project'])
 })
 
-test('an archived chat waiting on the owner is in Recents until nothing waits', () => {
+test('an archived chat waiting on the owner stays in Archived, not Recents', () => {
   const archivedRow = {
     id: 'update-resolver', has_messages: true, activity_at: '2026-09-29T10:00:00',
     archived_at: '2026-09-20T08:00:00', pinned_at: '2026-09-02T08:00:00',
@@ -213,17 +213,10 @@ test('an archived chat waiting on the owner is in Recents until nothing waits', 
     { pending_question_id: 'q-legacy-shape' },
   ]) {
     const result = buildDrawerSections([active, { ...archivedRow, ...waiting }], [], [])
-    assert.deepEqual(result.recents.map(row => row.item.id), ['update-resolver', 'active'])
+    assert.deepEqual(result.recents.map(row => row.item.id), ['active'])
     assert.deepEqual(result.pinned, [], 'a stale archived pin never resurfaces in Pinned')
-    assert.deepEqual(result.archived, [])
-    assert.ok(result.recents[0].item.archived_at, 'surfacing never un-archives the row')
+    assert.deepEqual(result.archived.map(row => row.item.id), ['update-resolver'])
   }
-
-  const settled = buildDrawerSections(
-    [active, { ...archivedRow, owner_input_kind: null, pending_question_id: null }], [], [],
-  )
-  assert.deepEqual(settled.recents.map(row => row.item.id), ['active'])
-  assert.deepEqual(settled.archived.map(row => row.item.id), ['update-resolver'])
 })
 
 test('a waiting archived project chat stays in Archived, never out of sight', () => {
@@ -440,7 +433,7 @@ test('mounted Apps row owns a cancelled non-pannable drag until release, but not
   const vite = await createSsrRenderServer({ plugins: [{
     name: 'apps-row-cancel-hooks', enforce: 'pre',
     transform(code, id) {
-      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx') || id.endsWith('/ui/useIconStripScroll.js')) {
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
       }
     },
@@ -542,7 +535,7 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
     name: 'apps-strip-test-hooks', enforce: 'pre',
     transform(code, id) {
       // The strip's shared tooltip hook lives in ui/IconStrip.jsx.
-      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx') || id.endsWith('/ui/useIconStripScroll.js')) {
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
       }
     },
@@ -658,7 +651,7 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
     name: 'apps-wheel-hooks', enforce: 'pre',
     transform(code, id) {
       // The strip's shared tooltip hook lives in ui/IconStrip.jsx.
-      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx') || id.endsWith('/ui/useIconStripScroll.js')) {
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
       }
     },
@@ -706,7 +699,10 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
   // installs its native wheel handler (the hook shim does not mount DOM refs).
   const toggle = () => children().find(child => child?.props?.className === 'icon-strip__header')
     .props.children.find(child => typeof child?.props?.onToggle === 'function')
+  const isExpanded = () => toggle().props.expanded
+  row.scrollLeft = 0
   toggle().props.onToggle()
+  assert.equal(isExpanded(), true, 'a row already at its start expands at once')
   toggle().props.onToggle()
   assert.equal(typeof rowListeners.get('wheel'), 'function')
   const wheel = (deltaY, extra = {}) => {
@@ -719,6 +715,21 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
     frames.clear()
     pending.forEach(callback => callback(now))
   }
+  // Expanding a scrolled row rolls it back first, so nothing jumps.
+  row.scrollLeft = 200
+  toggle().props.onToggle()
+  assert.equal(isExpanded(), false, 'a scrolled row does not expand in place')
+  flush(performance.now() + 100)
+  assert.ok(row.scrollLeft > 0 && row.scrollLeft < 200, 'it rolls back over several frames')
+  assert.equal(wheel(120), true, 'leftover wheel momentum cannot strand the roll')
+  assert.equal(isExpanded(), false)
+  flush(performance.now() + 1000)
+  assert.equal(row.scrollLeft, 0)
+  assert.equal(isExpanded(), true, 'it expands once the first icon is back')
+  assert.equal(frames.size, 0)
+  toggle().props.onToggle()
+  assert.equal(isExpanded(), false)
+
   row.scrollLeft = 0
   assert.equal(wheel(-120), false, 'at the start, outward wheel without pending travel is native')
   assert.equal(wheel(120), true, 'inward notch at the start is owned')

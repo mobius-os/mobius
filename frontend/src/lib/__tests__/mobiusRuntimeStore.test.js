@@ -55,6 +55,7 @@ test('runtime publishes additive feature markers for version-skew-safe app fallb
   assert.equal(runtimeFeatures.authoritativeVersionedReads, true)
   assert.equal(runtimeFeatures.idleDocument, true)
   assert.equal(runtimeFeatures.frameVisibility, true)
+  assert.equal(runtimeFeatures.settingsUpdates, true)
   assert.equal(Object.isFrozen(runtimeFeatures), true)
 })
 
@@ -1107,6 +1108,32 @@ test('subscribe() fires the initial value, then again on every set()', async () 
   // here with no fixed delay.
   await s.set('a.json', { v: 3 })
   assert.deepEqual(seen, [{ v: 0 }, { v: 1 }, { v: 2 }])
+})
+
+test('a save in one open copy of an app reaches the other copies, once', async () => {
+  const { server } = freshEnv()
+  const [here, there] = [await newStorage(), await newStorage()]
+  const seen = []
+  const other = []
+  const unsub = there.subscribe('a.json', (v) => seen.push(v))
+  const stop = (await newStorage('2')).subscribe('a.json', (v) => other.push(v))
+  await waitFor(() => seen.length >= 1 && other.length >= 1)
+  const reads = () => server.log.filter(entry => entry.method === 'GET').length
+  const before = reads()
+
+  await here.set('a.json', { v: 1 })
+  await waitFor(() => seen.length >= 2)
+  await here.remove('a.json')
+  await waitFor(() => seen.length >= 3)
+  assert.deepEqual(seen, [null, { v: 1 }, null])
+  assert.deepEqual(other, [null], 'another app hears nothing')
+  assert.equal(reads(), before, 'the other copies read the shared cache, not the server')
+  unsub()
+  stop()
+  // A copy that closed mid-save must still let its write finish.
+  const saving = here.set('b.json', { v: 1 })
+  here._destroy()
+  await saving
 })
 
 test('subscribe() initial fires null on an absent path, then on remove() fires null', async () => {
@@ -2283,14 +2310,18 @@ test('useDocument keeps a subscription update received while refreshing', async 
 // Hold the responses of matching reads. Each held fetch observes the server at
 // call time, like a real request already answered and still in transit.
 // Each test uses its own path, so a previous test's late work never matches.
+// `requested` counts every matching read issued, held or not.
 function holdReads(path) {
   const inner = globalThis.fetch
   const held = []
   let holding = false
   let skip = 0
+  let requested = 0
   globalThis.fetch = (url, init = {}) => {
     const response = inner(url, init)
-    if (!holding || (init.method || 'GET') !== 'GET' || !String(url).endsWith(`/${path}`)) return response
+    if ((init.method || 'GET') !== 'GET' || !String(url).endsWith(`/${path}`)) return response
+    requested += 1
+    if (!holding) return response
     if (skip > 0) { skip -= 1; return response }
     holding = false
     return new Promise((resolve) => { held.push(() => resolve(response)) })
@@ -2298,6 +2329,7 @@ function holdReads(path) {
   return {
     holdNext(after = 0) { holding = true; skip = after },
     get count() { return held.length },
+    get requested() { return requested },
     release() { held.shift()() },
   }
 }
@@ -2350,12 +2382,19 @@ test('useDocument keeps a newer refresh over an older background revalidation', 
   const { server } = freshEnv()
   server.seed('revalidated.json', { n: 'A' })
   const s = await newStorage()
+  const reads = holdReads('revalidated.json')
   const doc = await renderUseDocument(s, 'revalidated.json', { initial: null })
   t.after(doc.cleanup)
   await waitFor(() => doc.state().value?.n === 'A')
-  await s.getWithVersion('revalidated.json')   // lets the snapshot's revalidation settle
+  // The mount refresh reads A; the subscription's snapshot then serves the
+  // cached A and revalidates it in the background, a second read. That
+  // revalidation joins the path lock only once the snapshot reaches the cache,
+  // which can be after the value above shows A. Wait until it has started, so
+  // the read below queues behind it and it has settled before anything is held.
+  // Otherwise it is the read held below, and get() waits behind it for good.
+  await waitFor(() => reads.requested === 2)
+  await s.getWithVersion('revalidated.json')
   server.seed('revalidated.json', { n: 'B' })
-  const reads = holdReads('revalidated.json')
   reads.holdNext()
   // Another reader serves cached A and revalidates in the background; that
   // fetch observes B and is held.

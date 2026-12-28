@@ -2,7 +2,7 @@
 
 Railway reports any non-zero container exit as "Deployment crashed" and emails
 the owner. A host's planned stop (a redeploy, `docker stop`) ends in SIGTERM,
-which `su` and uvicorn re-raise after shutting down, so the image's init chain
+which uvicorn re-raises after shutting down, so the image's init chain
 (tini plus the container supervisor) must map that one status to a clean exit
 while leaving real failures (and SIGKILL/OOM) visible. An in-app restart never
 stops the container at all; see test_container_supervisor.py.

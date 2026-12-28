@@ -27,14 +27,18 @@ test('returning to a retained hidden chat settles a missed terminal stream event
         return Promise.resolve(new Response(new ReadableStream({
           start(controller) {
             const emit = event => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
-            if (path === '/api/events/system') window.emitSettlementEvent = emit
-            else {
+            if (path === '/api/events/system') {
+              window.emitSettlementEvent = emit
+              // With no buffer allowance, desiredSize < 0 while an emitted
+              // event is still waiting for the shell to read it.
+              window.settlementEventsUnread = () => controller.desiredSize < 0
+            } else {
               emit({ type: 'thinking', content: 'Waiting for the saved result.' })
               emit({ type: 'catch_up_done' })
               // Deliberately never deliver the terminal event or close this stream.
             }
           },
-        }), { headers: { 'Content-Type': 'text/event-stream' } }))
+        }, { highWaterMark: 0 }), { headers: { 'Content-Type': 'text/event-stream' } }))
       }
       return realFetch(input, init)
     }
@@ -86,6 +90,11 @@ test('returning to a retained hidden chat settles a missed terminal stream event
   }]
   running = false
   await page.evaluate(chatId => window.emitSettlementEvent({ type: 'chat_run_finished', chatId }), a.id)
+  // The shell reads system events only after its on-open chat-list read
+  // settles, which under CI load can outlast the click below. Then the reveal
+  // settles the chat through its own detail read and this test would no longer
+  // be about a finish observed while hidden. Wait until the shell has read it.
+  await page.waitForFunction(() => window.settlementEventsUnread() === false)
   await page.getByRole('button', { name: 'Show all panes' }).click()
   await expect.poll(() => idleRuntimeReads).toBeGreaterThan(0)
   await expect(surface.getByText('The saved final answer.', { exact: true })).toBeVisible()

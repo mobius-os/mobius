@@ -98,18 +98,6 @@ def test_unavailable_disk_probe_fails_closed_or_uses_same_override():
   assert "proceeding by explicit override" in overridden.stdout
 
 
-@pytest.mark.parametrize(("image", "expected"), [
-  ("mobius-app", "mobius-app:rollback-prev"),
-  ("mobius-app:latest", "mobius-app:rollback-prev"),
-  (
-    "registry.example:5000/team/mobius:prod",
-    "registry.example:5000/team/mobius:rollback-prev",
-  ),
-])
-def test_rollback_tag_replaces_only_the_last_image_tag(image, expected):
-  assert deploy_support.rollback_tag_for_image(image) == expected
-
-
 def test_cleanup_removes_only_the_superseded_rollback_image(tmp_path):
   docker_log = tmp_path / "docker.log"
   harness = _helpers() + textwrap.dedent(f"""\

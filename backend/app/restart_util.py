@@ -398,6 +398,82 @@ async def _drain_exact_restart(
   return boot_id, restart_nonce, restart_runs
 
 
+_host_stop_pause: asyncio.Task | None = None
+
+
+def pause_chats_on_host_stop() -> None:
+  """Pause live chats, resumably, when the host stops this server.
+
+  A machine reboot, ``docker restart`` or redeploy sends SIGTERM without the
+  drain a restart from Möbius performs. The signal reaches uvicorn's handler as
+  before; this only starts the pause next to it. A planned restart has drained
+  by the time its own SIGTERM arrives, so nothing happens twice.
+  """
+  if threading.current_thread() is not threading.main_thread():
+    return
+  serve_stop = signal.getsignal(signal.SIGTERM)
+  if not callable(serve_stop):
+    return  # Not served by uvicorn.
+  loop = asyncio.get_running_loop()
+
+  def on_stop(signum, frame) -> None:
+    loop.call_soon_threadsafe(_start_host_stop_pause)
+    serve_stop(signum, frame)
+
+  signal.signal(signal.SIGTERM, on_stop)
+
+
+def _start_host_stop_pause() -> None:
+  global _host_stop_pause
+  from app import chat
+
+  if chat.is_draining():
+    return
+  chat.begin_drain()
+  _host_stop_pause = asyncio.get_running_loop().create_task(
+    _pause_chats_for_host_stop()
+  )
+
+
+async def _pause_chats_for_host_stop() -> None:
+  """Stamp and take over every live turn at once, then park what time allows.
+
+  The container supervisor kills the server five seconds after the signal, and
+  a machine shutdown signals the providers' processes at the same moment. So the
+  stamp that lets
+  the next boot continue a turn is submitted first, and the drain takes the
+  turns over without waiting for it: a provider that dies meanwhile cannot
+  record its turn as failed.
+  """
+  from app import chat, restart_ledger
+
+  nonce = restart_ledger.new_nonce()
+
+  async def authorize() -> None:
+    if await chat.prepare_restart_intents(nonce):
+      restart_ledger.request_host_stop_continuation(
+        boot_id=restart_ledger.current_boot_id(), nonce=nonce,
+      )
+
+  results = await asyncio.gather(
+    authorize(),
+    chat.drain_all_for_restart(
+      restart_nonce=nonce, prepared_runs=[],
+      message=chat.PAUSED_FOR_HOST_STOP_MESSAGE,
+    ),
+    return_exceptions=True,
+  )
+  for error in results:
+    if isinstance(error, BaseException):
+      log.warning("pausing chats for a host stop failed", exc_info=error)
+
+
+async def finish_host_stop_pause() -> None:
+  """Let a started pause finish before the services it writes through stop."""
+  if _host_stop_pause is not None:
+    await _host_stop_pause
+
+
 async def restart_this_worker(
   ready_path: Path | None = None,
 ) -> RestartSourceInvalid | None:

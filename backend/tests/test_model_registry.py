@@ -678,11 +678,6 @@ async def test_check_waiting_on_a_failing_prefetch_asks_again_after_sign_in_chan
   assert calls == ["claude", "claude"]
 
 
-def test_mobius_effort_scale_uses_the_public_product_model():
-  assert "spark" not in providers.MODEL_EFFORT_LEVELS
-  assert "inkling" not in providers.MODEL_EFFORT_LEVELS
-
-
 @pytest.mark.asyncio
 async def test_mobius_discovery_runs_broker_work_off_the_event_loop(tmp_path, monkeypatch):
   import threading
@@ -773,6 +768,27 @@ async def test_expired_token_is_refreshed_and_persisted(tmp_path, monkeypatch):
   assert saved["accessToken"] == "new-access-tok"
   assert saved["refreshToken"] == "refresh-tok-B"
   assert saved["expiresAt"] > int(time.time() * 1000)
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_refused_because_a_cli_renewed_first_uses_its_token(tmp_path, monkeypatch):
+  """A chat's CLI spends the single-use refresh token outside our lock."""
+  hour = 60 * 60 * 1000
+  now = int(time.time() * 1000)
+  _write_creds(tmp_path, access="stale-tok", refresh="spent", expires_at=now - 1000)
+
+  def refuse(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["refresh_token"] == "spent":
+      _write_creds(tmp_path, access="cli-tok", refresh="next", expires_at=now + hour)
+    return httpx.Response(400, json={"error": "invalid_grant"})
+
+  _install_mock_transport(monkeypatch, refuse)
+  assert await providers.claude_access_token(str(tmp_path)) == "cli-tok"
+
+  # Nobody renewed it: the refusal stands.
+  _write_creds(tmp_path, access="stale-tok", refresh="ended", expires_at=now - 1000)
+  with pytest.raises(httpx.HTTPStatusError):
+    await providers.claude_access_token(str(tmp_path))
 
 
 @pytest.mark.asyncio

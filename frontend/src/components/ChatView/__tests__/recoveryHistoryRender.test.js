@@ -44,11 +44,11 @@ test('the pause moves into the resume notice, whose history opens with both time
   const [pauseRow, resumeRow] = project([paused, resumed])
   const before = show(pauseRow)
   assert.match(text(before), /Progress saved\./)
-  assert.doesNotMatch(text(before), /Paused for a platform update/, 'the cause is not drawn twice')
+  assert.doesNotMatch(text(before), /Paused for a restart/, 'the cause is not drawn twice')
 
   const after = show(resumeRow)
-  assert.match(text(after), /Paused for a platform update/)
-  assert.ok(text(after).indexOf('Paused for a platform update') < text(after).indexOf('Continuing.'),
+  assert.match(text(after), /Paused for a restart/)
+  assert.ok(text(after).indexOf('Paused for a restart') < text(after).indexOf('Continuing.'),
     'the cause leads the resumed answer')
   const toggle = after.container.querySelector('button')
   assert.equal(toggle.getAttribute('aria-expanded'), 'false')
@@ -61,8 +61,8 @@ test('the pause moves into the resume notice, whose history opens with both time
 test('a helper result that arrived during the pause keeps the pause card above it', () => {
   const result = { id: 'helper:1', type: 'helper_result', created_at: new Date(Date.UTC(2026, 0, 1, 10, 30)).toISOString() }
   const [pauseRow, resumeRow] = project([paused, resumed], [result])
-  assert.match(text(show(pauseRow)), /Paused for a platform update/)
+  assert.match(text(show(pauseRow)), /Paused for a restart/)
   const after = text(show(resumeRow))
   assert.match(after, /Resumed manually/)
-  assert.doesNotMatch(after, /Paused for a platform update/)
+  assert.doesNotMatch(after, /Paused for a restart/)
 })

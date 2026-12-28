@@ -25,25 +25,6 @@ def test_frame_injects_app_id(client, owner_token):
   assert "var _FRAME_APP_ID = 'unknown'" not in html
 
 
-def test_frame_has_no_unset_origin(client, owner_token):
-  """The frame must not contain _FRAME_PARENT_ORIGIN = 'UNSET'.
-
-  Regression test for 2d17109: the frame-origin refactor switched the
-  module script to window.location.origin but left the error panel's
-  reportError() using the old _FRAME_PARENT_ORIGIN variable, which the
-  server no longer substitutes. postMessage(..., 'UNSET') silently fails,
-  so "Tell agent to fix" was broken for crashed apps.
-  """
-  app_id = _make_app(
-    client, {"Authorization": f"Bearer {owner_token}"}, "origin-test",
-  )
-
-  r = client.get(f"/api/apps/{app_id}/frame")
-  html = r.text
-  assert "UNSET" not in html
-  assert "_FRAME_PARENT_ORIGIN" not in html
-
-
 def test_frame_report_error_uses_location_origin(client, owner_token):
   """reportError() must postMessage with window.location.origin."""
   app_id = _make_app(

@@ -171,6 +171,10 @@ docker cp "$work/candidate.bundle" "$name:/tmp/candidate.bundle"
 docker exec "$name" chmod 0644 /tmp/candidate.bundle
 as_mobius git -C /data/platform fetch -q /tmp/candidate.bundle \
   "$bundle_ref:refs/remotes/origin/main" || fail "the previous release could not fetch the candidate"
+# This rehearses an update on Latest; a new install would otherwise follow
+# Stable. Releases before that ignore the record.
+as_mobius sh -c 'printf "{\"channel\": \"main\"}" > /data/.platform-channel.json' \
+  || fail "could not choose Latest"
 # Releases with a one-time owner setup code issue it on the status read and
 # keep it in the data folder; older releases have none and ignore the field.
 api GET /api/auth/setup/status >/dev/null

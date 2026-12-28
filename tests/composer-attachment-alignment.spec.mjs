@@ -91,7 +91,10 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
       Array(30).fill('Long draft line with several words').join('\n'),
       'Back to one line.',
     ]) {
-      await composer.fill(draft)
+      // Not fill(): it replaces the text before the editor has seen the
+      // selection, which can keep the undrawn part of a long draft.
+      await composer.press('ControlOrMeta+a')
+      await page.keyboard.insertText(draft)
       if (draft.includes('\n')) {
         await expect(painted.locator('.chat__pill')).toHaveAttribute('data-composer-tall', '')
       } else {

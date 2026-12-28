@@ -3,13 +3,11 @@ from copy import deepcopy
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
 
 from app import models
 from app.goal_context import project_goal
 from app.goal_plans import _goal_presentation
 from app.goals import admit_goal, goal_hold, stage_goal_hold
-from app.schema_migrations import _add_goal_hold
 
 
 def make_goal(db, chat):
@@ -111,7 +109,6 @@ def test_only_explicit_continue_clears_exact_goal_hold(db, chat, message, reopen
   assert goal.revision == (2 if reopens else 1)
 
 
-
 def test_continue_does_not_clear_another_goals_hold(db, chat):
   goal = make_goal(db, chat)
   stage_goal_hold(goal, cause="stop", actor="owner", source_id="intent")
@@ -131,39 +128,3 @@ def test_terminal_presentation_ignores_any_stale_hold(db, chat, status):
   assert shown["handoff"] == {"kind": "none", "reason": None}
   assert not shown["resumable"] and "pause_reason" not in shown
   assert "hold" not in project_goal(goal)
-
-
-def test_fresh_schema_has_nullable_hold_and_migration_is_noop(tmp_path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
-  models.Base.metadata.create_all(eng)
-  before = inspect(eng).get_columns("chat_goals")
-  assert next(col for col in before if col["name"] == "hold_json")["nullable"]
-  _add_goal_hold(eng)
-  _add_goal_hold(eng)
-  assert [col["name"] for col in inspect(eng).get_columns("chat_goals")] == [col["name"] for col in before]
-  eng.dispose()
-
-
-def test_frozen_pre_hold_upgrade_keeps_stops_and_outcomes_without_attribution(tmp_path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'upgrade.db'}")
-  with eng.begin() as conn:
-    # Frozen previous ChatGoal shape, not generated from the evolving model.
-    conn.execute(text("""CREATE TABLE chat_goals (
-      id VARCHAR(64) PRIMARY KEY, chat_id VARCHAR(36) NOT NULL,
-      objective TEXT NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'open',
-      plan_json JSON, revision INTEGER NOT NULL DEFAULT 0, checkpoint TEXT,
-      next_action TEXT, result TEXT, created_at DATETIME NOT NULL, completed_at DATETIME
-    )"""))
-    for status in ("open", "stopped", "completed", "cancelled", "cannot_complete"):
-      conn.execute(text("""INSERT INTO chat_goals
-        (id, chat_id, objective, status, revision, result, created_at)
-        VALUES (:status, 'chat', 'Entire outcome', :status, 7, 'Saved evidence', '2026-09-30')"""),
-        {"status": status})
-    before = conn.execute(text("SELECT * FROM chat_goals ORDER BY id")).all()
-  _add_goal_hold(eng)
-  _add_goal_hold(eng)
-  with eng.connect() as conn:
-    after = conn.execute(text("SELECT * FROM chat_goals ORDER BY id")).all()
-    assert [tuple(row[:-1]) for row in after] == [tuple(row) for row in before]
-    assert all(row[-1] is None for row in after)
-  eng.dispose()

@@ -49,6 +49,9 @@ class DatabaseBootResult:
 
   schema_gaps: tuple[str, ...] = ()
   failure_reason: str | None = None
+  # What the owner is told about the failure, where the reason alone is not
+  # enough to act on.
+  detail: str | None = None
 
   @property
   def reason(self) -> str | None:
@@ -252,18 +255,17 @@ def _check_codex_sdk_pin(_context: StartupContext) -> None:
     )
 
 
-def _remove_legacy_auto_resume_setting(context: StartupContext) -> None:
-  from app.providers import remove_legacy_global_auto_resume_setting
+def _check_agent_settings_readable(context: StartupContext) -> None:
+  """Do not run on owner settings that exist but cannot be read.
 
-  if not remove_legacy_global_auto_resume_setting(context.settings.data_dir):
-    raise RuntimeError("legacy global auto-resume setting cleanup did not persist")
-
-
-def _normalize_background_agent_settings(context: StartupContext) -> None:
-  from app.providers import normalize_background_agent_settings
-
-  if not normalize_background_agent_settings(context.settings.data_dir):
-    raise RuntimeError("background agent settings cutover did not persist")
+  Their readers treat such a file as empty, which would turn providers the
+  owner switched off back on and send background work to the default one.
+  """
+  path = Path(context.settings.data_dir) / "shared" / "agent-settings.json"
+  try:
+    path.read_bytes()
+  except FileNotFoundError:
+    pass
 
 
 def _sweep_codex_provider_sessions(context: StartupContext) -> None:
@@ -543,6 +545,13 @@ async def _complete_platform_swap(context: StartupContext) -> None:
       await platform_update.create_platform_conflict_resolver_chat(db)
 
 
+async def _check_app_parts(context: StartupContext) -> None:
+  """Hand an agent the apps whose parts of Möbius this version changed."""
+  from app import app_part_checks
+
+  await app_part_checks.check()
+
+
 def _confirm_platform_swap_loaded(context: StartupContext) -> None:
   """Confirm an update this started server settles by itself, or start the
   bounded check that waits for its container replacement's confirmation."""
@@ -616,6 +625,17 @@ def _sweep_contribution_git_scratch(_context: StartupContext) -> None:
   from app.github_contribution_git import sweep_scratch_root
 
   sweep_scratch_root()
+
+
+async def _revoke_orphaned_project_publications(context: StartupContext) -> None:
+  from app.routes.app_publication import revoke_orphaned_project_publications
+
+  with SessionLocal() as db:
+    revoked = await revoke_orphaned_project_publications(context.settings, db)
+  if revoked:
+    context.logger.warning(
+      "revoked %d public link(s) whose project folder was gone", revoked,
+    )
 
 
 async def _reconcile_compiled_bundles(context: StartupContext) -> None:
@@ -871,13 +891,9 @@ PROCESS_STARTUP_TASKS = (
   StartupTask("validate provider defaults", _validate_provider_defaults),
   StartupTask("check Codex SDK pin", _check_codex_sdk_pin),
   StartupTask(
-    "remove legacy global auto-resume setting",
-    _remove_legacy_auto_resume_setting,
-  ),
-  StartupTask(
-    "normalize background agent settings",
-    _normalize_background_agent_settings,
-    database_failure_reason="background_agent_settings_cutover_failed",
+    "check agent settings are readable",
+    _check_agent_settings_readable,
+    database_failure_reason="agent_settings_unreadable",
   ),
   StartupTask(
     "sweep Codex provider sessions",
@@ -944,6 +960,10 @@ DATABASE_STARTUP_TASKS = (
   StartupTask("sweep app Git transfers", _sweep_git_transfers),
   StartupTask("sweep contribution Git scratch", _sweep_contribution_git_scratch),
   StartupTask(
+    "revoke orphaned project publications",
+    _revoke_orphaned_project_publications,
+  ),
+  StartupTask(
     "reconcile compiled bundles",
     _reconcile_compiled_bundles,
     checkpoint="startup_bundles_reconciled",
@@ -980,7 +1000,9 @@ DATABASE_STARTUP_TASKS = (
     _route_diagnostics_to_chat_log,
     checkpoint="startup_app_source_ready",
   ),
-  # Last, after every fallible startup step: this server loaded the late
+  # After every fallible startup step: this server loaded the late
   # edits merged back at boot, so the swap no longer needs its rollback.
   StartupTask("confirm platform update swap", _confirm_platform_swap_loaded),
+  # Only once the version stays: an agent may change apps to fit it. Fails quietly.
+  StartupTask("check apps' parts of Möbius", _check_app_parts),
 )

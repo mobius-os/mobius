@@ -157,7 +157,7 @@ export default function ChatSettingsPanel({
   const error = providerSwitchState?.error || localError
     || (holdingFailedSave ? failedSave.error : '')
 
-  const catalog = useAgentModelCatalog()
+  const catalog = useAgentModelCatalog({ freshModels: !!recoveryScope })
   const queryClient = useQueryClient()
   // A saved pick is also the owner's default, which the next New Chat shows.
   const refreshDefaultAgent = useCallback(

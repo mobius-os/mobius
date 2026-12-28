@@ -102,13 +102,28 @@ def test_a_direct_edit_is_recorded_without_waiting_for_the_sweep(client, auth, d
   assert project_versions.read(shared["project"], project_versions.revision_of(b"written directly\n")) == b"written directly\n"
 
 
-def test_a_direct_edit_is_recorded_within_a_second_while_others_saves_stay_theirs(client, auth, db, shared):
+def test_a_direct_edit_is_recorded_within_a_second_while_others_saves_stay_theirs(
+  client, auth, db, shared, monkeypatch,
+):
   import time
   root = _root(db, shared["project"])
+  scan_once = project_direct_edits.scan_once
 
   async def direct_edit():
+    # The watcher's first scan runs once its file watch is in place, so an
+    # edit after it is one the file events report. A fixed sleep could end
+    # before the watch starts on a slow runner, timing that start as well.
+    caught_up = asyncio.Event()
+
+    async def scan_and_tell(watch, **kwargs):
+      try:
+        return await scan_once(watch, **kwargs)
+      finally:
+        caught_up.set()
+
+    monkeypatch.setattr(project_direct_edits, "scan_once", scan_and_tell)
     await project_direct_edits.watch_project(shared["project"], root)
-    await asyncio.sleep(0.8)  # the watch is in place and has caught up
+    await asyncio.wait_for(caught_up.wait(), 10)
     started = time.monotonic()
     (root / "story.md").write_text("written directly\n")
     while "story.md" not in _direct_changes(db, shared["project"]) and time.monotonic() - started < 5:
@@ -465,7 +480,7 @@ def test_a_folder_is_judged_by_itself_not_by_an_invented_child(tmp_path):
   files, copied = _scanned_and_copied(tmp_path, "src/***/?", [*kept, "src/a", "src/sub/b"])
   assert files - {".gitignore"} == copied - {".gitignore"} == kept
   root = tmp_path / "project"
-  seeded, _size = agent_workspaces._seed_files(root, project_scan.IgnoreRules.for_root(root))
+  seeded = agent_workspaces._seed_files(root, project_scan.IgnoreRules.for_root(root))
   assert set(seeded) - {".gitignore"} == kept
 
 

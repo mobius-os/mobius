@@ -23,7 +23,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from app import models, project_history, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from tests.memory_peaks import settled_traced_peak
 
 
 def _rev(text: str) -> str:
@@ -1830,6 +1831,8 @@ def test_a_member_change_whose_planned_backup_link_fails_is_refused_whole_and_co
   monkeypatch.setattr(os, "link", too_many_links)
   copies: list[int] = []
   monkeypatch.setattr(project_versions, "_room_to_copy", lambda size: (copies.append(size), True)[1])
+  # The project's history asks for its own room, before the change is planned.
+  monkeypatch.setattr(project_history, "before_delete", lambda *_args, **_options: None)
   recorded = len(_rows(db, project_id))
   with pytest.raises(project_member_storage.StorageRefused) as refused:
     _apply(db, project_id,
@@ -1901,23 +1904,22 @@ def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeyp
 
 @pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
 def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
-  import tracemalloc
   import zlib
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
   project_id = _project(client, auth)
   revision = project_versions.keep(project_id, b"old\n")
   blob = project_versions._blob_path(project_id, revision)
   if damage == "inflates past the limit":
-    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+    damaged = zlib.compress(bytes(32 * 1024 * 1024), 9)
   else:
-    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+    damaged = os.urandom(8 * 1024 * 1024)
 
-  tracemalloc.start()
-  try:
-    assert project_versions.keep(project_id, b"old\n") == revision
-    peak = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
+  def keep_over_damage():
+    blob.write_bytes(damaged)
+    return project_versions.keep(project_id, b"old\n")
+
+  kept, peak = settled_traced_peak(keep_over_damage)
+  assert kept == revision
   assert peak < 1024 * 1024
   assert project_versions.read(project_id, revision) == b"old\n"
 
@@ -3113,11 +3115,11 @@ def test_an_edit_comes_back_whole_where_its_lines_alone_would_break_the_file(cli
 
 
 @pytest.mark.parametrize("theirs", [b"\x00\x01", None, b"line\n" * 3000])
-def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, theirs):
+def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, db, theirs):
   """Not text, no longer kept, or too long to compare: the note still shows."""
   from app import edit_clashes
   project_id = _project(client, auth)
   mine = project_versions.keep(project_id, b"mine\n")
   kept = project_versions.keep(project_id, theirs) if theirs is not None else _rev("gone")
   row = models.ProjectEditClash(id="note", project_id=project_id, path="a.txt", replaced_revision=mine, kept_revision=kept, kept_by="Mo")
-  assert edit_clashes.note_view(row)["text"] is None
+  assert edit_clashes.note_view(db, row)["text"] is None
