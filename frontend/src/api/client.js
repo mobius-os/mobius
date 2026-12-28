@@ -1655,30 +1655,6 @@ export const api = {
     remoteStatus: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/remote`, { signal },
     ),
-    connectRemote: (projectId, repository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/remote`, {
-        method: 'POST', body: JSON.stringify({ repository }),
-      },
-    ),
-    fetchRemote: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/fetch`, { method: 'POST' },
-    ),
-    pullRemote: (projectId, expectedHead) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/pull`, {
-        method: 'POST', body: JSON.stringify({ expected_head: expectedHead || null }),
-      },
-    ),
-    pushRemote: (projectId, expectedHead, expectedPushBranch, expectedRepository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/push`, {
-        method: 'POST',
-        body: JSON.stringify({
-          expected_head: expectedHead || null,
-          expected_push_branch: expectedPushBranch || null,
-          expected_repository: expectedRepository || null,
-          confirmed: true,
-        }),
-      },
-    ),
     // One page of names and lines matching `query` across the project's files;
     // the page's `next` cursor asks for the rest.
     search: (projectId, query, cursor, { signal } = {}) => apiFetch(

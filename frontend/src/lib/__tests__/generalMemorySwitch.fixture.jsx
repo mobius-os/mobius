@@ -21,6 +21,7 @@ const knowledge = () => ({
   paths: { instructions: 'AGENTS.md', memory: '.mobius/memory.md', skills: '.mobius/skills' },
   instructions: { path: 'AGENTS.md' }, skills: [], review_pending: false, ...(!member && { general_memory: { ...general } }),
 })
+const OVERVIEW = { id: '.overview', title: 'Overview', type: 'overview', path: '.mobius/memory.md', description: '', topics: [], updated: '' }
 window.fetch = async (url, { body } = {}) => {
   const { pathname } = new URL(String(url), window.location.href)
   if (pathname.endsWith('/knowledge/general-memory')) {
@@ -33,6 +34,7 @@ window.fetch = async (url, { body } = {}) => {
     await window.held
     return answer
   }
+  if (pathname.endsWith('/knowledge/notes')) return Response.json({ nodes: [OVERVIEW], edges: [], truncated: false, waiting: [], left_out: [], filing: false, filing_failed: false })
   if (pathname.endsWith('/file')) return Response.json({ content: 'A small garden, run by two people.', revision: 'm1' })
   return Response.json({})
 }

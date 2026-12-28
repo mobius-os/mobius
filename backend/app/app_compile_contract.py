@@ -185,6 +185,19 @@ def _package_root(specifier: str) -> str:
   return clean.split("/", 1)[0]
 
 
+def memory_graph_path() -> Path:
+  """Locate the graph apps import as ``@mobius/memory-graph``.
+
+  It is the shell's own source, so projects and the apps that draw memory
+  notes share one graph. The live platform clone wins, as for the runtime.
+  """
+  candidates = [
+    Path(__file__).resolve().parents[2] / "frontend" / "src" / "memoryGraph",
+    Path("/app/shell-src/src/memoryGraph"),
+  ]
+  return next((path for path in candidates if path.is_dir()), candidates[-1])
+
+
 def runtime_library_aliases() -> tuple[tuple[str, Path], ...]:
   """Pin supported bare imports to one physical runtime package copy.
 
@@ -219,6 +232,7 @@ def runtime_library_aliases() -> tuple[tuple[str, Path], ...]:
     # its ESM entry so `import { marked } from "marked"` keeps the documented
     # named export inside mini-app bundles.
     ("marked", node_path / "marked" / "lib" / "marked.esm.js"),
+    ("@mobius/memory-graph", memory_graph_path() / "index.js"),
   )
   overridden = {specifier for specifier, _path in overrides}
   return overrides + tuple(
@@ -288,6 +302,7 @@ def rolldown_command(
     "report": str(report),
     "sourceRoot": str(source_root),
     "nodeModules": str(runtime_node_path()),
+    "memoryGraph": str(memory_graph_path()),
     "mobiusRuntime": str(mobius_runtime_path()),
     "mobiusUi": str(mobius_ui_path()),
     "runtimeInject": str(runtime_inject_path()),

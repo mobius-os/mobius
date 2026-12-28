@@ -6,12 +6,12 @@
   display: flex;
   flex-direction: column;
   width: min(390px, calc(100vw - 24px));
+  /* The room below the panel's top, short of the window's bottom edge. A
+     placement that moves the panel's top restates it (Shell.css), so a
+     screen that grows to fill it (Approvals) never runs off the window. */
+  --notifications-room: calc(100dvh - var(--shell-bar-height) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px);
   /* Stay a compact preview: grow with the rows, then scroll within the cap. */
-  max-height: min(
-    520px,
-    70dvh,
-    calc(100dvh - var(--shell-bar-height) - env(safe-area-inset-top) - 24px)
-  );
+  max-height: min(520px, 70dvh, var(--notifications-room));
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 14px;

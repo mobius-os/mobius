@@ -11,6 +11,7 @@ app that has a reason (a game board, a chart, a brand colour) keeps its code.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 
 KIT_SPECIFIER = "@mobius/ui"
@@ -82,10 +83,6 @@ class UiFinding:
     return f"[WARN ] ui: {self.path}:{self.line}: {self.message}"
 
 
-def _line_of(text: str, index: int) -> int:
-  return text.count("\n", 0, index) + 1
-
-
 def _comment_spans(text: str) -> list[tuple[int, int]]:
   return [m.span() for m in _COMMENT_OR_STRING.finditer(text) if m.group("string") is None]
 
@@ -124,17 +121,21 @@ def check_ui(tree: dict[str, str], entry: str | None = None) -> list[UiFinding]:
 
   for path, text in sources.items():
     comments = _comment_spans(text)
-    lines = text.splitlines()
+    lines = text.split("\n")
+    breaks = [match.start() for match in re.finditer("\n", text)]
+
+    def line_of(index: int) -> int:
+      return bisect_left(breaks, index) + 1
 
     def exempt(start: int, end: int | None = None) -> bool:
-      first, last = _line_of(text, start), _line_of(text, end or start)
+      first, last = line_of(start), line_of(end or start)
       return any(_EXEMPT.search(line) for line in lines[first - 1:last])
 
     stripped = _VAR_CALL.sub(lambda m: " " * len(m.group(0)), text)
     for match in _RAW_COLOUR.finditer(stripped):
       if not _is_colour(stripped, match) or _in_spans(match.start(), comments) or exempt(match.start()):
         continue
-      add("colour", path, _line_of(text, match.start()),
+      add("colour", path, line_of(match.start()),
           f"raw colour `{match.group(0).rstrip('(').strip()}`: use a theme variable "
           "(--text, --muted, --surface, --border, --accent…) so the app follows the "
           "Möbius theme; keep a raw value only for real domain colour and mark the "
@@ -143,14 +144,14 @@ def check_ui(tree: dict[str, str], entry: str | None = None) -> list[UiFinding]:
     for match in _SMALL_TEXT.finditer(text):
       size = match.group(1) or match.group(2)
       if 0 < float(size) < 12 and not _in_spans(match.start(), comments) and not exempt(match.start()):
-        add("small", path, _line_of(text, match.start()),
+        add("small", path, line_of(match.start()),
             f"{size}px text: labels, status and controls are at least 12px "
             "(a chart tick or map label may be smaller; mark it `mobius-ui: allow`)")
 
     for match in _SPARKLE.finditer(text):
       if _in_spans(match.start(), comments) or exempt(match.start()):
         continue
-      add("sparkle", path, _line_of(text, match.start()),
+      add("sparkle", path, line_of(match.start()),
           "the Sparkle mark means the agent is thinking in Möbius; use another icon "
           "for decoration, empty states or AI-free features")
       break
@@ -159,7 +160,7 @@ def check_ui(tree: dict[str, str], entry: str | None = None) -> list[UiFinding]:
       for match in pattern.finditer(text):
         if _in_spans(match.start(), comments) or exempt(match.start(), match.end()):
           continue
-        add(f"hand:{part}", path, _line_of(text, match.start()),
+        add(f"hand:{part}", path, line_of(match.start()),
             f"{what} drawn by hand: `{part}` from {KIT_SPECIFIER} already has the "
             "Möbius look, keyboard and screen-reader behaviour")
         break

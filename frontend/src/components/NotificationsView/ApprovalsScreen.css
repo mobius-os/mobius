@@ -5,9 +5,11 @@
 .approvals-line .notifications__row-title { font-weight: 650; }
 .approvals-line__chevron { flex: none; margin-left: auto; color: var(--muted); }
 
-/* As tall as the window allows, over the panel's own compact cap. */
+/* All the room the panel's placement leaves, over its own compact cap: the
+   docked drawer starts the panel lower than the top bar does, and the foot
+   with the one button must stay on screen either way. */
 .notifications.notifications--approvals {
-  max-height: calc(100dvh - var(--shell-bar-height) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px);
+  max-height: var(--notifications-room);
 }
 .notifications--approvals .notifications__header { padding-left: 4px; }
 .approvals__back {
@@ -63,16 +65,31 @@
   padding: 10px 16px;
   border-top: 1px solid var(--border-light);
 }
+/* The chat block's Submit (OwnerRequestsPanel.css): the card action size in
+   the neutral fill, so the one button here matches the ones in chat. */
 .approvals__send {
-  min-height: 40px;
-  padding: 0 18px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--text);
-  color: var(--bg);
+  position: relative;
+  min-width: var(--card-action-min-width);
+  min-height: var(--card-action-height);
+  padding: 0 var(--card-action-pad);
+  border: 1px solid var(--border);
+  border-radius: var(--card-action-radius);
+  background: var(--surface-2);
+  color: var(--text);
   font: inherit;
-  font-size: 14px;
-  font-weight: 650;
+  font-size: var(--card-action-font);
+  font-weight: 600;
+  line-height: 1;
   cursor: pointer;
+  transition: background .15s, opacity .15s;
 }
-.approvals__send:disabled { opacity: .45; cursor: default; }
+@media (any-pointer: coarse) {
+  .approvals__send::after {
+    content: "";
+    position: absolute;
+    /* Outlined: the 44px band starts inside the 1px border. */
+    inset: calc(-1 * var(--card-action-outlined-reach)) 0;
+  }
+}
+.approvals__send:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 12%, var(--surface-2)); }
+.approvals__send:disabled { color: var(--muted); opacity: .6; cursor: default; }
