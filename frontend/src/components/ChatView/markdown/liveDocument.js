@@ -32,6 +32,13 @@ svg,canvas,img{display:block;max-width:100%}
 // Each height says whether the block is still `opening`, as it will be when drawn
 // again: until the reader's first move, or half a second after the first height
 // was told. A frame out of view may tell that long after it loaded.
+// A wheel, scroll key or finger over the frame scrolls the chat, which hears none
+// of them, so they are told too (`input`), unless something in the block takes them:
+// a part of it that can still scroll that way (`takes`), or its code, such as a 3D
+// view that zooms (`defaultPrevented`, known once every listener has run). The frame
+// itself scrolls only when it is taller than a block may be; otherwise one still
+// being sized would catch the wheel. Fingers are counted by the browser's own
+// getters: a block that replaced them could hold the chat as if still touched.
 const script = key => `(key=>{
 document.currentScript.remove()
 let tapped=-Infinity,inside=false,came=false,touched=false,opening=true,told=false
@@ -46,6 +53,17 @@ on('pointerdown',()=>enter(true))
 for(const type of['pointerup','keydown','input'])on(type,event=>{if(!touched&&inside&&event.key!=='Tab'&&event.key!=='Shift'){touched=true;post({touched,key})}})
 const opened=()=>{if(told)opening=false}
 for(const type of['pointermove','pointerdown','keydown','input'])on(type,opened)
+const input=what=>post({input:what,key})
+const later=setTimeout.bind(globalThis),look=getComputedStyle.bind(globalThis)
+const takes=(node,down)=>{for(;node;node=node.parentElement)if((down?node.scrollHeight-node.clientHeight-node.scrollTop:node.scrollTop)>=1&&/auto|scroll/.test(look(node).overflowY))return true
+return false}
+const scrolls=(event,down,what)=>{if(!takes(event.target,down))later(()=>{if(!event.defaultPrevented)input(what)})}
+on('wheel',event=>scrolls(event,event.deltaY>0,{type:'wheel',deltaY:event.deltaY,ctrlKey:event.ctrlKey}))
+if(globalThis.TouchEvent){
+const own=(type,name)=>Function.prototype.call.bind(Object.getOwnPropertyDescriptor(type.prototype,name).get)
+const touches=own(TouchEvent,'touches'),count=own(TouchList,'length')
+for(const type of['touchstart','touchend','touchcancel'])on(type,event=>input({type:'touch',touches:count(touches(event))}))}
+on('keydown',event=>{if(inside&&/^(Arrow(Up|Down)|Page(Up|Down)|Home|End| )$/.test(event.key)&&!event.target.closest?.('input,select,textarea,button,a,[contenteditable]'))scrolls(event,/Down|End/.test(event.key)||event.key===' '&&!event.shiftKey,{type:'keydown',key:event.key,shiftKey:event.shiftKey})})
 on('pointercancel',()=>{if(!focused())enter(false)})
 on('focus',event=>{if(event.target===globalThis)ask()})
 on('blur',event=>{if(event.target===globalThis)enter(false)})
@@ -59,7 +77,9 @@ addEventListener('unhandledrejection',event=>post({error:String(event.reason?.me
 on('message',event=>{if(event.source!==parent)return
 if(event.data?.inside)inside=focused()
 for(const[name,value]of Object.entries(event.data?.theme||{}))document.documentElement.style.setProperty(name,value)})
-addEventListener('DOMContentLoaded',()=>new ResizeObserver(()=>{post({height:document.body.offsetHeight,opening})
+addEventListener('DOMContentLoaded',()=>new ResizeObserver(()=>{const height=document.body.offsetHeight
+document.documentElement.style.overflowY=height>${LIVE_HEIGHT.max}?'auto':'hidden'
+post({height,opening})
 if(!told){told=true;setTimeout(opened,500)}}).observe(document.body))})(${JSON.stringify(key)})`
 
 const attribute = text => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
@@ -80,6 +100,13 @@ export function liveDocument(html, { theme = {}, origin = '', threeUrl = '', key
     + `${library ? `<script src="${attribute(library)}"></script>` : ''}</head><body>${html}</body></html>`
 }
 
+/** The reader's own input over the frame, as the chat's scroll owner takes it. */
+function liveInput({ type, deltaY = 0, ctrlKey = false, key = '', shiftKey = false, touches = 0 }) {
+  if (type === 'wheel') return { input: { type, deltaY: Number(deltaY) || 0, ctrlKey: ctrlKey === true } }
+  if (type === 'touch') return { input: { type, touches: Number(touches) || 0 } }
+  return type === 'keydown' ? { input: { type, key: String(key), shiftKey: shiftKey === true } } : null
+}
+
 /** What one message from the block's frame says, or null. Text, its first use, and
  *  that the keyboard came to it count only with the frame's `key`. */
 export function liveReport(data, key) {
@@ -88,6 +115,7 @@ export function liveReport(data, key) {
   if (typeof raw.error === 'string') return { error: raw.error }
   if (typeof raw.draft === 'string') return raw.key === key && raw.draft.trim() ? { draft: raw.draft } : null
   if (raw.touched === true) return raw.key === key ? { touched: true } : null
+  if (raw.input) return raw.key === key ? liveInput(raw.input) : null
   if (raw.entered === true) return raw.key === key ? { entered: true } : null
   if (!Number.isFinite(raw.height)) return null
   return { height: Math.min(LIVE_HEIGHT.max, Math.max(LIVE_HEIGHT.min, Math.ceil(raw.height))), opening: raw.opening === true }

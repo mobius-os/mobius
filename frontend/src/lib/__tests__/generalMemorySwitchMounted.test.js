@@ -50,7 +50,7 @@ test('a shared project keeps it off, and a member is not shown it', { skip }, as
     assert.notEqual(track, row, light ? 'light' : 'dark')
   }
   const viewer = await memoryPage({ member: 'viewer' })
-  await viewer.getByText('Shared notes agents add to.').waitFor()
+  await viewer.getByText('Notes agents add as they work here. Everyone in this project can see them.').waitFor()
   assert.equal(await viewer.getByRole('switch').count(), 0)
 })
 

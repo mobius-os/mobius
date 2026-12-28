@@ -1,6 +1,6 @@
 {
- "revision": 8,
- "digest": "cb947020e704746afddd6c755d3eaf9e32cb08e2b894635da44f49acf0b9f801",
+ "revision": 9,
+ "digest": "be612cb3631b9c64bff9d640efb73325ff32225dd77a52de5051ead0edb737aa",
  "tools": [
   {
    "name": "spawn_agent",
@@ -559,6 +559,23 @@
       "maxLength": 2000
      }
     }
+   }
+  },
+  {
+   "name": "remember_for_project",
+   "description": "Save one fact that later work in this project will need, so nobody has to say it again; Möbius files it into the project's shared notes. Call it in the same turn the fact comes up, once per fact: a decision or rule and its reason, a change to an earlier one and what it replaces, what something in the project means or how it must be read or counted, how people here want things done, a lesson learned, a question left open. Doing the task does not save the reason behind it. Lead with the fact, then why, in words that make sense on their own months from now. Keep names, amounts and dates exact, with absolute dates. Record what people said or decided, not what you proposed. Everyone on the project can read it, so leave out private facts about a person, and any key, token or password. Not for progress reports, small fixes, or what the files already say.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "fact": {
+      "type": "string",
+      "description": "One fact that stands alone, with its reason, e.g. \"The report quotes prices without tax, because its readers are all companies.\""
+     }
+    },
+    "required": [
+     "fact"
+    ],
+    "additionalProperties": false
    }
   },
   {
@@ -1293,6 +1310,28 @@
    "screenshot",
    "read_more",
    "send_agent_message"
+  ],
+  "owner_in_project": [
+   "spawn_agent",
+   "message_agent",
+   "stop_agent",
+   "list_agents",
+   "promote_goal",
+   "update_goal",
+   "read_goal",
+   "declare_wait",
+   "owner_input",
+   "request_key",
+   "claim_agent_work",
+   "finish_agent_work",
+   "notify_owner",
+   "open_item",
+   "list_apps",
+   "apply_app",
+   "screenshot",
+   "read_more",
+   "send_agent_message",
+   "remember_for_project"
   ],
   "owner_without_coordination": [
    "spawn_agent",

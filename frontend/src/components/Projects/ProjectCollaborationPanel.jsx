@@ -180,7 +180,7 @@ function PeopleSection({ project, collaboration }) {
       <Button type="submit" size="lg" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</Button>
     </form>
     {sentInvite ? <InviteResult sentInvite={sentInvite} />
-      : <p className="share-note">People you invite can see and edit everything here, including hidden files like .env, the instructions and Memory. Your own chats stay private unless you share them.</p>}
+      : <p className="share-note">People you invite can see and edit everything here, including hidden files like .env, the instructions and Memory. Your own chats stay private unless you share them, but facts agents save from them to Memory don’t.</p>}
     {collaboration.data?.confined === false && <p className="share-note">{SHARING_CHANGES_AGENTS}</p>}
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
       <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>

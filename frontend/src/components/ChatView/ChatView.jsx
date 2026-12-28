@@ -3,12 +3,13 @@ import NewChatLayers from '../AppExtras/NewChatLayers.jsx'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { DraftContext } from './draftContext.js'
+import { ChatReaderContext } from './chatReaderContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { useOwnerRequestsHeld } from './ownerRequestsStore.js'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
   questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlements, ownerRequestsOf, heldPresses, pressOutcomes, withPressesInRecords, recordPlaces, replyHostAt,
-  restartPressOutcome, withOwnerBlock, withRecordsInPlace,
+  restartPressOutcome, withOwnerBlock, withRecordsInPlace, answersSavedAs, noteLostAnswers,
 } from './ownerRequests.js'
 import {
   chatCompactingKind,
@@ -1185,6 +1186,15 @@ export default function ChatView({
     const requestChatId = composerRequest?.chatId
     if (requestChatId == null || String(requestChatId) !== String(chatId)) return
 
+    // The saved draft changed outside this composer (an app's answer sheet
+    // added text and files): take it whole, as on being shown again, so the
+    // files come too and a draft set aside for history stays the draft.
+    if (composerRequest.adoptSavedDraft) {
+      restoreDurableDraft()
+      onComposerRequestHandled?.(token)
+      return
+    }
+
     if (typeof composerRequest.draft === 'string'
         && inputValueRef.current !== composerRequest.draft) {
       handleComposerInputChange(composerRequest.draft)
@@ -1476,6 +1486,7 @@ export default function ChatView({
     settleStreamingPin,
     composerEdited,
     paneResized,
+    reader,
     pinning,
     following,
     followLatest,
@@ -5059,9 +5070,9 @@ export default function ChatView({
     const data = await jsonOrThrow(await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS }), 'Chat refresh failed')
     if (chatIdStaleRef.current) return null
     applyOwnerProjection(data)
-    const record = (data.messages || []).find(msg => msg?.cid === cid && isAnswerRecord(msg))
+    const { record, saved } = answersSavedAs(data, cid)
     if (record) commitMessages(prev => insertMessageBatchByTs(prev, [record]))
-    return Boolean(record) || (data.pending_messages || []).some(msg => msg?.cid === cid)
+    return saved
   }, [chatId, applyOwnerProjection, commitMessages])
 
   // Answers to some of the open requests, through their own endpoint. The
@@ -5096,9 +5107,8 @@ export default function ChatView({
         ...body, answer_site_run_id: ownerBlockClaimRef.current || undefined,
       }), 'Answers failed')
     } catch (error) {
-      const status = Number(error?.status)
       if (error?.code === 'request_changed') void readOwnerRequests().catch(() => {})
-      else if (!(status >= 400 && status < 500)) {
+      else {
         // No answer came back (a restart's drain, a dropped connection): the
         // answers may have landed. The chat is read once, while they are
         // still drawn as sent. Only the answers' own record (this Submit's
@@ -5108,9 +5118,7 @@ export default function ChatView({
         // prove nothing, so without the record they come back unsent, with
         // the error. A read that found no record says they were not saved
         // (`answersNotRecorded`); a failed read leaves that unknown.
-        const recorded = await readAnswersRecorded(body.cid).catch(() => null)
-        error.answersRecorded = recorded === true && !chatIdStaleRef.current
-        error.answersNotRecorded = recorded === false && !chatIdStaleRef.current
+        await noteLostAnswers(error, () => readAnswersRecorded(body.cid))
       }
       dispatchOwnerPin({ type: 'sent' })
       if (tailSubmission) dispatchOwnerAnswerFollowHandoff({ type: 'cancelled', submission: tailSubmission })
@@ -7563,6 +7571,7 @@ export default function ChatView({
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <DraftContext.Provider value={readOnly ? null : appendToComposer}>
+        <ChatReaderContext.Provider value={reader}>
         <PeerTimelineContext.Provider value={peerRecords}>
         <RevealInChatContext.Provider value={revealOpenedPart}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
@@ -7723,6 +7732,7 @@ export default function ChatView({
         </ul>
         </RevealInChatContext.Provider>
         </PeerTimelineContext.Provider>
+        </ChatReaderContext.Provider>
         </DraftContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>

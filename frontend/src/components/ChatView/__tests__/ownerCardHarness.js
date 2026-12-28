@@ -47,7 +47,7 @@ const vite = await createSsrRenderServer({
   }],
 })
 export const { renderHook } = await vite.ssrLoadModule(hooksPath)
-export const { default: QuestionCard } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
+export const { default: QuestionCard, CustomAnswerArea } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
 export const { default: OwnerRequestsPanel, SecretEntry, AnsweredBlock, AsideTrace, PICKER_CLOSED_NOTE } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 export const { dispatchOwnerRequests, ownerRequestsRecord, forgetOwnerRequestsRecords } = await vite.ssrLoadModule('/src/components/ChatView/ownerRequestsStore.js')
 export const { forgetSharedFileStores } = await vite.ssrLoadModule('/src/components/ChatView/useFileUpload.js')

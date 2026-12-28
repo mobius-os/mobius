@@ -6,12 +6,14 @@
 import { createStore, promisifyRequest } from 'idb-keyval'
 
 const INDEX_KEY = 'mobius-query-cache'
+// Counts sign-outs. A page saves only while the count it restored under stands.
+const SESSION_KEY = 'mobius-query-cache-session'
 const RECORD_PREFIX = `${INDEX_KEY}/`
 const store = createStore('keyval-store', 'keyval') // idb-keyval's own default
 const recordKey = queryHash => RECORD_PREFIX + queryHash
 // What a release from before this layout restores if it opens the index: nothing.
 const EMPTY_CLIENT_STATE = { mutations: [], queries: [] }
-let signedOut = false
+let pageSession
 const allRecords = () => IDBKeyRange.bound(RECORD_PREFIX, `${RECORD_PREFIX}\uffff`)
 
 /** Differs whenever what a save would write for this query does. A background
@@ -21,10 +23,14 @@ function queryVersion({ state }) {
     state.status, state.isInvalidated, state.data?.messages?.length].join()
 }
 
+const storedSession = async records => (await promisifyRequest(records.get(SESSION_KEY))) ?? 0
+
 /** The stored client, or undefined. A value saved by an earlier release holds
  * everything in one record and is returned as it is. */
 export function readSavedQueryCache() {
   return store('readonly', async records => {
+    // First, so a copy that cannot be read still lets this page save a new one.
+    pageSession ??= await storedSession(records)
     const [index, saved] = await Promise.all([
       promisifyRequest(records.get(INDEX_KEY)), promisifyRequest(records.getAll(allRecords())),
     ])
@@ -36,11 +42,15 @@ export function readSavedQueryCache() {
   })
 }
 
-/** Make the stored copy equal `persistedClient`, all or nothing. */
+/** Make the stored copy equal `persistedClient`, all or nothing. Writes
+ * nothing before this page's restore has begun, or once the owner has signed
+ * out, in this tab or another. */
 export async function writeSavedQueryCache({ clientState: { queries, mutations }, ...client }) {
-  if (signedOut) return undefined
   return store('readwrite', async records => {
-    const index = await promisifyRequest(records.get(INDEX_KEY))
+    const [session, index] = await Promise.all([
+      storedSession(records), promisifyRequest(records.get(INDEX_KEY)),
+    ])
+    if (session !== pageSession) return undefined
     const stored = index?.versions ?? {}
     const versions = Object.fromEntries(queries.map(query => [query.queryHash, queryVersion(query)]))
     try {
@@ -61,17 +71,24 @@ export async function writeSavedQueryCache({ clientState: { queries, mutations }
   })
 }
 
-/** Erase the copy for good: a save still waiting in this page, which reloads
- * after a sign-out, must not bring the owner's chats back. */
+function eraseCopy(records) {
+  records.delete(INDEX_KEY)
+  records.delete(allRecords())
+}
+
+/** Erase the copy at sign-out, for good: no page open now, in any tab, may
+ * bring the owner's chats back. Each saves again once it has reloaded. */
 export function endSavedQueryCache() {
-  signedOut = true
-  return clearSavedQueryCache()
+  return store('readwrite', async records => {
+    records.put(await storedSession(records) + 1, SESSION_KEY)
+    eraseCopy(records)
+    return promisifyRequest(records.transaction)
+  })
 }
 
 export function clearSavedQueryCache() {
   return store('readwrite', records => {
-    records.delete(INDEX_KEY)
-    records.delete(allRecords())
+    eraseCopy(records)
     return promisifyRequest(records.transaction)
   })
 }
