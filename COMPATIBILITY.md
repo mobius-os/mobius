@@ -53,7 +53,6 @@ The current compatibility-deletion programme owns these checkpoints:
 | Gauntlet shutdown | `gauntlet_target_mutex.id = -1` after exact legacy lineages are stopped and detached from generic recovery | runtime removed; migration `0057` requires the marker for nonempty history and preserves historical rows |
 | retained notification links | schema ledger `0052_compatibility_cutover_data` after DB targets/actions are structurally rewritten without changing absolute-link origins | current `/shell/` app/chat targets only; no retired route parser |
 | legacy Project copies and inferred Creations | schema ledger `0055_declarative_project_artifacts` after independent roots are detached from retired source-management metadata and retained preview/artifact choices are stored explicitly | only `management=linked` declares live source ownership; preview source, builder, type, transport and output are data rather than runtime guesses |
-| background-agent provider choices | the atomically stored `background_agents.providers` shape itself; startup rechecks it on every boot, restoring `primary`/`fallback` reopens the cutover, and filesystem read failures fail startup closed | stored provider rows are authoritative; old mirrors are removed and never merged back |
 
 ## Raising the upgrade floor
 
