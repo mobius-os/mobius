@@ -32,12 +32,19 @@ export function layerScene(scene, readsDraft) {
   return { ...known, edits: Math.ceil(known.edits / 10) }
 }
 
-/** What a drawing over a new chat reports: that it is drawing, or done. */
+const within = (value, low, high, otherwise) => (Number.isFinite(value) ? Math.min(high, Math.max(low, value)) : otherwise)
+
+/** What a drawing over a new chat reports: that it is drawing, or done, and, if
+ *  it moves the greeting's picture, how far round (degrees) and how big. */
 export function layerReport(message, sessionId) {
   const raw = message?.view
   if (message?.type !== 'moebius:app-block-state' || message.sessionId !== sessionId
     || !raw || typeof raw !== 'object') return null
-  return { done: raw.done === true || raw.declined === true }
+  const { turn, scale } = raw.picture || {}
+  return {
+    done: raw.done === true || raw.declined === true,
+    picture: raw.picture ? { turn: within(turn, -360, 360, 0), scale: within(scale, 0.8, 1.25, 1) } : null,
+  }
 }
 
 /** An app has at most one component in use at a time. The newest claim wins

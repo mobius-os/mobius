@@ -3,8 +3,8 @@
  * BASE strips the trailing slash from Vite's BASE_URL so paths like
  * /api/chats work regardless of deployment prefix (e.g. /proxy/8001/).
  */
-import { del as idbDel } from 'idb-keyval'
 import * as setupSession from '../lib/setupSession.js'
+import { endSavedQueryCache } from '../lib/queryCacheStore.js'
 import { clearLatchedTokens } from '../lib/appToken.js'
 import { clearAppNavLocations } from '../lib/appNavLocationStore.js'
 import { clearProjectOpenTabs } from '../lib/projectOpenTabs.js'
@@ -43,10 +43,9 @@ let ephemeralInstanceId = null
 let ephemeralSessionGeneration = 0
 // A shared-browser session is not an owner or an opaque chat embed. Its bearer
 // lives only in this document. The HttpOnly cookie behind renewal changes only
-// when this browser redeems an invitation or finalizes an account sign-in, and
-// renewal never rewrites it. Tabs therefore need no shared coordination: the
-// last sign-in wins and every other tab sees SHARED_ACCESS_GRANT_CHANGED on its
-// next renewal.
+// when this browser finalizes an account sign-in, and renewal never rewrites
+// it. Tabs therefore need no shared coordination: the last sign-in wins and
+// every other tab sees SHARED_ACCESS_GRANT_CHANGED on its next renewal.
 let sharedBrowserEnabled = false
 let sharedBrowserToken = null
 let sharedBrowserGrantId = null
@@ -117,11 +116,6 @@ async function sharedBrowserSessionRequest(path, body) {
 function signInSharedBrowser(path, body) {
   endSharedBrowserAuthority()
   return sharedBrowserSessionRequest(path, body)
-}
-
-export function redeemSharedBrowserInvite(invite) {
-  if (!sharedBrowserEnabled || !invite) throw new Error('SHARED_ACCESS_INVALID_INVITE')
-  return signInSharedBrowser('session/redeem', { invite })
 }
 
 export function finalizeSharedBrowserAccount(pendingId) {
@@ -307,7 +301,7 @@ function clearOwnerClientState({ preserveChatOutbox }) {
   } catch {}
   return Promise.all([
     clearDurableComposerDrafts().catch(() => {}),
-    idbDel('mobius-query-cache').catch(() => {}),
+    endSavedQueryCache().catch(() => {}),
     delOutboxDb().catch(() => {}),
     ...(preserveChatOutbox
       ? []
@@ -412,7 +406,7 @@ export async function clearAppRuntimeData(appId) {
 
 // The offline outbox and signal queue (mobius-runtime.js) are their OWN
 // IndexedDB databases, not idb-keyval keys — so both must be dropped with
-// deleteDatabase, not idbDel. The outbox holds queued writes and the read-through cache
+// deleteDatabase, not a key delete. The outbox holds queued writes and the read-through cache
 // mirror (the `cache` store in the same DB), both owner-scoped — clearing it
 // on logout keeps the next owner on a shared device from inheriting either.
 // `onblocked` does NOT mean done: an open runtime connection is holding the DB.
@@ -1609,14 +1603,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-    // The project's knowledge (project_knowledge): instructions, memory and skills.
-    knowledge: (projectId, { signal } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
-    ),
-    // The owner turns on an imported repository's instructions and skills.
-    reviewKnowledge: projectId => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
-    ),
     // Files one of the owner's existing chats under the project (moving it from another).
     linkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,

@@ -57,6 +57,7 @@ agent_coordination_router = _load("agent_coordination")
 apps_router = _load("apps")
 app_services_router = _load("app_services")
 app_consent_router = _load("app_consent")
+app_devices_router = _load("app_devices")
 app_tools_router = _load("app_tools")
 agent_gateway_router = _load("agent_gateway")
 app_agent_router = _load("agent_gateway", "app_agent_router")
@@ -147,6 +148,7 @@ __all__ = [
   "apps_router",
   "app_services_router",
   "app_consent_router",
+  "app_devices_router",
   "app_tools_router",
   "agent_gateway_router",
   "agent_relay_router",

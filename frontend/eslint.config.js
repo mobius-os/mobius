@@ -78,7 +78,7 @@ export default [
   },
   {
     // Tests, and the generated wasm-bindgen glue, may keep unused names.
-    files: ['**/*.{test,hooktest}.{js,mjs}', 'src/**/__tests__/**', 'src/lib/speech/pocketTtsXnRuntime.js'],
+    files: ['**/*.{test,hooktest}.{js,mjs}', 'src/**/__tests__/**', 'src/lib/speech/{pocketTtsXn,phonon}Runtime.js'],
     rules: { 'no-unused-vars': 'off' },
   },
 ]

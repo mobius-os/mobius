@@ -1,5 +1,5 @@
 // @mobius/ui overlays in Chromium (appKit.fixture.jsx): the shell's Back, focus
-// after a dialog, a menu inside a popover, parts that stay inside the frame,
+// after a dialog, a menu inside a popover, a long press, parts that stay inside the frame,
 // toasts somebody is reading, and content at phone width.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -99,6 +99,21 @@ test('a tooltip stands by its button inside the frame, and a panel that grows st
   await settled(page)
   const box = await page.getByRole('dialog', { name: 'Panel' }).boundingBox()
   assert.ok(box.height > 200 && box.y >= 8 && box.y + box.height <= viewport.height - 8)
+})
+
+test('a long press opens the menu without also pressing the row', { skip }, async () => {
+  const page = await open({ case: 'press' }, { viewport, hasTouch: true })
+  const touch = await page.context().newCDPSession(page)
+  const row = await page.getByRole('button', { name: 'Row' }).boundingBox()
+  const finger = (type, ...touchPoints) => touch.send('Input.dispatchTouchEvent', { type, touchPoints })
+  await finger('touchStart', { x: row.x + 40, y: row.y + 20 })
+  await page.getByRole('menuitem', { name: 'Rename' }).waitFor()
+  await finger('touchEnd')
+  await settled(page)
+  assert.deepEqual(await page.evaluate(() => window.log), [])
+  await page.getByRole('menuitem', { name: 'Rename' }).tap()
+  await page.getByRole('button', { name: 'Row' }).tap()
+  assert.deepEqual(await page.evaluate(() => window.log), ['rename', 'row'])
 })
 
 test('a toast stays while it is read or focused, and leaves once nobody is there', { skip }, async () => {

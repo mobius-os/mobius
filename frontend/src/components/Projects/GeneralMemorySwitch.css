@@ -1,0 +1,8 @@
+/* A row as Settings draws one, under the Memory page's title. */
+.general-memory { margin-top: 10px; color: var(--text); }
+.general-memory .settings-item { min-height: 0; padding-block: 8px; }
+/* Locked, it stays on the page, on a row of the shared disabled track's own colour. */
+:root .general-memory .settings-switch { --switch-track-color-disabled: var(--surface-2); }
+.general-memory label:not(:has(button:disabled)) { cursor: pointer; }
+/* On a phone the page's own actions stand right above it. */
+.project-workspace--compact .general-memory { margin-top: 18px; }

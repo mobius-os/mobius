@@ -39,6 +39,7 @@ from app.community_publish import (
   new_publication_journal,
   public_store_listing,
   store_listing_review,
+  read_accepted_tree,
   takes_payments,
   read_public_snapshot,
   public_store_asset,
@@ -319,6 +320,48 @@ def _merge_publication_state(
   if isinstance(container.get("total"), int):
     container["total"] += local_only_count
   return container
+
+
+# The registry holds a version of these; an app's first one may still be waiting
+# for review or have been turned down.
+SENT_STATUSES = ("live", "in_review", "rejected")
+
+
+async def _add_accepted_trees(payload: Any, db: Session) -> None:
+  """Say which source tree each publication's local app holds now.
+
+  The Store compares it with the tree of the version last sent (live, waiting
+  for review, or turned down) to tell whether there is anything new to
+  publish. A row without one could not be compared.
+  """
+  items = payload.get("items") if isinstance(payload, dict) else payload
+  # By full identity: a freed app number is reused, so an old listing can
+  # carry the same number as the app installed now.
+  rows: dict[str, dict[str, Any]] = {}
+  app_ids: set[int] = set()
+  for item in items if isinstance(items, list) else []:
+    if not isinstance(item, dict) or item.get("status") not in SENT_STATUSES:
+      continue
+    local_app_id = str(item.get("local_app_id") or "")
+    match = re.match(r"app:(\d{1,15}):", local_app_id)
+    if match:
+      rows[local_app_id] = item
+      app_ids.add(int(match.group(1)))
+  if not rows:
+    return
+  apps = [
+    app for app in db.query(models.App).filter(
+      models.App.id.in_(app_ids), models.App.deleted_at.is_(None),
+    )
+    if _local_app_id(app) in rows
+  ]
+  db.close()  # Release the pooled connection before reading repositories.
+  trees = await asyncio.gather(*(
+    asyncio.to_thread(read_accepted_tree, app) for app in apps
+  ))
+  for app, tree in zip(apps, trees):
+    if tree:
+      rows[_local_app_id(app)]["accepted_tree_sha"] = tree
 
 
 def _publication_timestamp(value: Any) -> float | None:
@@ -603,6 +646,7 @@ async def list_community_apps(
 async def list_community_publications(
   limit: int = Query(default=100, ge=1, le=100),
   offset: int = Query(default=0, ge=0, le=10_000),
+  db: Session = Depends(get_db),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ) -> JSONResponse:
   """Return the current identity's durable publication lifecycle records."""
@@ -633,9 +677,9 @@ async def list_community_publications(
       200,
       exc.headers or {},
     )
-  return _response(
-    _merge_publication_state(payload, local_items), status, headers,
-  )
+  merged = _merge_publication_state(payload, local_items)
+  await _add_accepted_trees(merged, db)
+  return _response(merged, status, headers)
 
 
 @router.get("/editorial/spotlight")

@@ -2222,11 +2222,15 @@ function ContextMenu({ children, items, label = "Actions" }) {
 	const [point, setPoint] = useState(null);
 	const target = useRef(null);
 	const press = useRef(null);
+	const held = useRef(false);
 	const openAt = (x, y) => setPoint({
 		x,
 		y
 	});
-	const close = useCallback(() => setPoint(null), []);
+	const close = useCallback(() => {
+		held.current = false;
+		setPoint(null);
+	}, []);
 	useEffect(() => () => clearTimeout(press.current), []);
 	const child = withProps(children, {
 		ref: target,
@@ -2244,7 +2248,17 @@ function ContextMenu({ children, items, label = "Actions" }) {
 		onPointerDown: (e) => {
 			if (e.pointerType !== "touch") return;
 			const { clientX, clientY } = e;
-			press.current = setTimeout(() => openAt(clientX, clientY), 500);
+			press.current = setTimeout(() => {
+				held.current = true;
+				openAt(clientX, clientY);
+			}, 500);
+		},
+		onClickCapture: (e) => {
+			if (held.current) {
+				held.current = false;
+				e.preventDefault();
+				e.stopPropagation();
+			}
 		},
 		onPointerUp: () => clearTimeout(press.current),
 		onPointerCancel: () => clearTimeout(press.current)

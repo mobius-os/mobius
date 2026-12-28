@@ -89,12 +89,13 @@
 .wt-steps { width: 100%; max-width: none; padding-left: 6px; animation: wt-pop .4s var(--wt-ease) both; }
 .wt-steps__row { animation: wt-pop .4s var(--wt-ease) both; animation-delay: calc(var(--i) * 260ms); }
 .wt-native { margin: 0; animation: wt-pop .45s var(--wt-ease) both; }
-.wt-chatmock__composer { display: flex; align-items: center; gap: 8px; padding: 10px; }
-.wt-brainbtn { display: grid; place-items: center; width: 48px; height: 48px; flex: none; border: 1px solid var(--border-light); border-radius: 50%; color: var(--text); background: color-mix(in srgb, var(--surface) 60%, transparent); transition: background .15s, border-color .15s; }
+.wt-chatmock__composer { display: flex; align-items: center; gap: var(--composer-gap); padding: 10px; }
+.wt-brainbtn { display: grid; place-items: center; width: var(--composer-height); height: var(--composer-height); flex: none; border: 1px solid var(--border-light); border-radius: 50%; color: var(--text); background: color-mix(in srgb, var(--surface) 60%, transparent); transition: background .15s, border-color .15s; }
+.wt-brainbtn > svg { width: var(--composer-brain); height: var(--composer-brain); }
 .wt-brainbtn.is-open { border-color: var(--accent); background: color-mix(in srgb, var(--surface-2) 82%, transparent); }
-.wt-pill { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; min-height: 48px; padding: 4px 4px 4px 16px; border: 1px solid var(--border-light); border-radius: 24px; background: color-mix(in srgb, var(--surface) 60%, transparent); font-size: 15px; transition: border-color .2s, box-shadow .2s; }
+.wt-pill { --wt-pill-pad: calc((var(--composer-height) - var(--composer-slot)) / 2 - 1px); flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; min-height: var(--composer-height); padding: var(--wt-pill-pad) var(--wt-pill-pad) var(--wt-pill-pad) 16px; border: 1px solid var(--border-light); border-radius: calc(var(--composer-height) / 2); background: color-mix(in srgb, var(--surface) 60%, transparent); font-size: 15px; transition: border-color .2s, box-shadow .2s; }
 .wt-pill.is-focused { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim, color-mix(in srgb, var(--accent) 25%, transparent)); }
-.wt-pill__line { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; min-height: 40px; }
+.wt-pill__line { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; min-height: var(--composer-slot); }
 .wt-pill--attach { --attach-card: 96px; flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 4px 4px 12px; border-radius: 22px; }
 .wt-pill--attach .chat__attach-card { animation: wt-pop .35s var(--wt-ease) both; }
 .wt-attach-size { margin-top: -4px; color: var(--muted); font-size: 11px; line-height: 1; }

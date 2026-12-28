@@ -1390,12 +1390,28 @@ def build_public_snapshot(app: models.App) -> tuple[str, list[dict[str, str]]]:
   return commit, files
 
 
+def _read_accepted(app: models.App, *, tree: bool) -> str | None:
+  repo = Path(app.source_dir)
+  try:
+    if not repo.is_dir() or not app_git.is_repo(repo):
+      return None
+    commit = _accepted_commit(app, repo)
+    return str(_git(repo, "rev-parse", f"{commit}^{{tree}}")) if tree else commit
+  # OSError: a folder the server may not open, or Git failing to start.
+  except (CommunityPublicationError, subprocess.TimeoutExpired, OSError):
+    return None
+
+
 def read_accepted_commit(app: models.App) -> str | None:
   """The app's accepted source revision, or None when it has none readable."""
-  repo = Path(app.source_dir)
-  if not repo.is_dir() or not app_git.is_repo(repo):
-    return None
-  try:
-    return _accepted_commit(app, repo)
-  except CommunityPublicationError:
-    return None
+  return _read_accepted(app, tree=False)
+
+
+def read_accepted_tree(app: models.App) -> str | None:
+  """The Git tree of the app's accepted revision, or None when unreadable.
+
+  Publishing sends this whole tree or refuses, so a published release with
+  the same tree already holds exactly this source. Versions cannot say that:
+  source may change without a version bump.
+  """
+  return _read_accepted(app, tree=True)

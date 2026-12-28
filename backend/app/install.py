@@ -92,6 +92,7 @@ from app.manifest_contract import (
   SYSTEM_PROMPT_MAX_BYTES as _CONTRACT_SYSTEM_PROMPT_MAX_BYTES,
   REQUIRED_STRING_FIELDS,
   ManifestContractError,
+  MobiusMismatchError,
   package_input_paths,
   package_bytes,
   package_limit_message,
@@ -259,12 +260,22 @@ def _validate_manifest(m: dict) -> None:
   """Raises HTTPException(400) with a precise message on any issue."""
   try:
     validate_manifest_contract(m)
+  except MobiusMismatchError as exc:
+    raise HTTPException(
+      400, {"code": exc.code, "message": str(exc)},
+    ) from exc
   except ManifestContractError as exc:
     raise HTTPException(400, str(exc)) from exc
   # The dependency-free shared contract above is the complete shape/path
   # contract used by both installation and pre-publication validation. Keep the
   # adapter here limited to translating its exception into the HTTP boundary.
   return
+
+
+def _refusal_text(exc: HTTPException) -> str:
+  """The words of a refusal whose detail may also carry a code."""
+  detail = exc.detail
+  return str(detail.get("message", detail) if isinstance(detail, dict) else detail)
 
 
 def _validate_discovery_manifest(manifest: dict) -> None:
@@ -1397,7 +1408,7 @@ def _merged_package(tree: Mapping[str, bytes]) -> _GitPackageInputs:
     if prompt and len(tree.get(prompt, b"")) > _SYSTEM_PROMPT_MAX_BYTES:
       raise ValueError(f"system_prompt exceeds {_SYSTEM_PROMPT_MAX_BYTES} bytes")
   except (ValueError, HTTPException, RecursionError) as exc:
-    reason = exc.detail if isinstance(exc, HTTPException) else exc
+    reason = _refusal_text(exc) if isinstance(exc, HTTPException) else exc
     raise HTTPException(409, detail={
       "code": "merged_package_invalid",
       "message": (
@@ -1613,7 +1624,7 @@ def package_content_digest_from_tree(
       tree, _read_git_package_manifest(tree, strict=True),
     )
   except HTTPException as exc:
-    raise PackageContentError(str(exc.detail)) from exc
+    raise PackageContentError(_refusal_text(exc)) from exc
   except ValueError as exc:
     raise PackageContentError(str(exc)) from exc
   return inputs.manifest["id"], inputs.content_digest()
@@ -1693,7 +1704,7 @@ def _require_git_candidate(
     elif actual.source_review_digest != candidate.source_review_digest:
       reason = "package files changed"
   except HTTPException as exc:  # An invalid Git manifest.
-    reason = f"invalid mobius.json: {exc.detail}"
+    reason = f"invalid mobius.json: {_refusal_text(exc)}"
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
     reason = str(exc)
   if reason is None:
@@ -3870,6 +3881,9 @@ def _commit_prepared_app(
   journal.mark_durable()
   if not revive_after_commit:
     return
+  # As in recover_app: a restored app must be allowed on a device again.
+  from app.routes import connect
+  connect.forget_app(app.install_id)
   with drawer_pins.serialized_write():
     app.deleted_at = None
     db.commit()

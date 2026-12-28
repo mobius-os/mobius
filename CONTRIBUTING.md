@@ -226,29 +226,34 @@ append-only function in `backend/app/schema_migrations.py`; never edit a
 function already registered in `_SCHEMA_MIGRATIONS`, because upgraded
 installations have recorded that exact history and will not run it again.
 Migration numbers strictly increase: after rebasing, renumber concurrent work
-rather than creating two entries with the same numeric prefix.
+rather than creating two entries with the same numeric prefix. Declare indexes
+and constraints on the model; schema SQLAlchemy cannot express (FTS tables,
+triggers) goes in `backend/app/schema_baseline.py` for new databases, plus a
+migration for existing ones.
 
-Test both a fresh database and an upgrade whose ledger already contains every
-earlier migration. `backend/tests/fixtures/schema_0013.sql` is deliberately
-frozen previous-release input; never regenerate it from current metadata,
-which would make a missing `ALTER TABLE` invisible. Advance that fixture only
-as an explicit release-baseline change. The upgrade contract runs production's
-`create_all` → migrations order twice, requires an idempotent ledger, and then
-requires `mapped_schema_gaps()` to be empty.
+Test both a fresh database and an upgrade from the upgrade floor.
+`backend/tests/fixtures/schema_v0_0_4.sql` is a real new database of the floor
+release with its ledger, deliberately frozen; never regenerate it from current
+metadata, which would make a missing `ALTER TABLE` invisible. It changes only
+when the floor is raised (COMPATIBILITY.md, "Raising the upgrade floor"). The
+upgrade contract runs production's `create_all` → migrations order twice,
+requires an idempotent ledger, and then requires `mapped_schema_gaps()` to be
+empty; `test_schema_baseline.py` requires a new database to match the upgraded
+one by meaning.
 
 The history gate compares migration-owned code with the target branch itself:
 published functions and their local helpers cannot change, and new versions
-can only append. New migrations must also be self-contained; importing mutable
-runtime ``app`` modules makes historical behavior drift with unrelated code.
-Three named legacy migrations predate that boundary and are grandfathered,
-but no new exception should be added. Before sharing any schema change, run
-the dependency-free history gate against the branch you will target and the
-fast contracts; before landing it, run the full backend suite:
+can only append. Only migrations whose IDs the target branch lists in
+`FLOOR_MIGRATIONS` may be deleted, and that list only grows. New migrations
+must also be self-contained; importing mutable runtime ``app`` modules makes
+historical behavior drift with unrelated code. Before sharing any schema
+change, run the dependency-free history gate against the branch you will
+target and the fast contracts; before landing it, run the full backend suite:
 
 ```bash
 python3 backend/scripts/check-schema-migrations.py --against origin/main
 scripts/test.sh --fast
-scripts/wt-pytest.sh backend/tests/test_db_migrations.py -q
+scripts/wt-pytest.sh backend/tests/test_db_migrations.py backend/tests/test_schema_baseline.py -q
 ```
 
 A boot whose migrations fail or whose mapped tables/columns remain incomplete

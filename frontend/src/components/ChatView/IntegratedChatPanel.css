@@ -14,8 +14,11 @@
 }
 .integrated-chat-layer--sheet { z-index: 210; inset: 0; }
 /* Under the chat's foot (z-index 5), so the card it rises from, its row and
-   the composer stay in view and in use. */
-.integrated-chat-layer--rise { z-index: 4; inset: 0; }
+   the composer stay in view and in use. Only the preview itself goes over the
+   rows, where they leave it too little room (useRiseFromFoot). */
+.integrated-chat-layer--rise { inset: 0; pointer-events: none; }
+.integrated-chat-layer--rise > * { z-index: 4; pointer-events: auto; }
+.integrated-chat-layer--rise > .integrated-chat__well--over { z-index: 6; }
 
 .integrated-chat {
   display: flex;
@@ -69,8 +72,8 @@
   left: var(--rise-left, 12px);
   width: var(--rise-width, calc(100% - 24px));
   clip-path: inset(-40px -40px 0);
-  pointer-events: none;
 }
+.integrated-chat-layer--rise > .integrated-chat__well { pointer-events: none; }
 .integrated-chat-layer--rise .integrated-chat {
   height: 100%;
   pointer-events: auto;
@@ -81,6 +84,10 @@
   animation: integrated-chat-sheet-in 300ms cubic-bezier(0.32, 0.72, 0, 1);
   transition: transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
 }
+.integrated-chat__well--over .integrated-chat {
+  border-bottom: 1px solid var(--border);
+  border-radius: 14px;
+}
 /* Moving from one helper to the next keeps the preview standing. */
 .integrated-chat-layer--swapped :is(.integrated-chat, .integrated-chat__scrim) { animation: none; }
 /* The preview's page colour runs on behind the cards it rose from, so they
@@ -90,7 +97,7 @@
   background: var(--bg);
   border-radius: 0 0 12px 12px;
 }
-.chat:has(> .integrated-chat-layer--rise) .chat__handoffs--open { border-radius: inherit; }
+.chat:has(> .integrated-chat-layer--rise) .chat__handoffs:has(.chat__handoff-list) { border-radius: inherit; }
 .chat:has(> .integrated-chat-layer--rise) .chat__floating-actions { visibility: hidden; }
 .integrated-chat-layer--leaving .integrated-chat__scrim { opacity: 0; }
 .integrated-chat-layer--leaving .integrated-chat {

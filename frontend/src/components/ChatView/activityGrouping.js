@@ -132,6 +132,7 @@ export function staysOutsideReplyFold(item) {
 }
 
 export function foldsIntoReplyLine(item) {
+  if (item?.type === 'context_compaction') return true
   if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item)) return false
   // The server ends a compact run at such a call (chat_transcript._stands_alone).
   // A run cached before it did stays as it is.
@@ -214,6 +215,9 @@ export function foldFinishedReply(rows) {
   let steps = 0
   seq.forEach(({ block, boundary }, i) => {
     if (boundary) message = null
+    // A timeline marker travels with the work but neither counts as a step
+    // nor separates prose into progress and answer.
+    else if (block?.type === 'context_compaction') return
     else if (foldsIntoReplyLine(block)) {
       steps += foldSteps(block)
       if (message && !isArrival(block) && !isBookkeeping(block)) message.workAfter = true
@@ -228,8 +232,8 @@ export function foldFinishedReply(rows) {
       message.shows ||= prose !== block.content
       message.text = `${message.text}\n${prose}`.trim()
       last = message.text
-    } else if (block?.type === 'context_compaction' || (block?.type === 'goal_history' && message?.workAfter)) {
-      // Nothing leads into a compaction marker; a note already followed by work
+    } else if (block?.type === 'goal_history' && message?.workAfter) {
+      // A note already followed by work
       // led to that work, not to the Goal card that closed it.
     } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
   })

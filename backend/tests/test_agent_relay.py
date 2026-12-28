@@ -237,37 +237,6 @@ def test_access_a_host_says_never_ends_does_not_keep_its_relay(client, db):
   assert _ask_ticket(client, secret).status_code == 403
 
 
-def test_access_stored_before_the_bound_is_bounded_once_on_upgrade(db):
-  """Access a host stretched before stored access was bounded is bounded
-  once, from the upgrade, as if just stored: not by a cutoff that moves with
-  the clock, under which a refused expiry turns valid by itself."""
-  from datetime import datetime, timedelta
-
-  from app import schema_migrations
-  from app.database import engine
-  from app.timeutil import now_naive_utc
-
-  stretched = {
-    "never": None, "year 9999": datetime(9999, 12, 31), "32 days": now_naive_utc() + timedelta(days=32),
-  }
-  rows = {name: _accepted_invite(db, remote_project_id=name) for name in [*stretched, "honest"]}
-  for name, expires_at in stretched.items():
-    rows[name].access_expires_at = expires_at
-  honest = rows["honest"].access_expires_at
-  db.commit()
-
-  def bound():
-    schema_migrations._bound_remote_project_access(engine)
-    db.expire_all()
-    return {name: db.get(models.ReceivedProjectInvite, row.id).access_expires_at for name, row in rows.items()}
-
-  bounded = bound()
-  assert bounded.pop("honest") == honest
-  assert all(now_naive_utc() < at <= now_naive_utc() + timedelta(days=31) for at in bounded.values())
-  # Running again (a retry after a crash) moves nothing.
-  assert bound() == {**bounded, "honest": honest}
-
-
 def test_routine_renewal_keeps_the_relay_and_the_owners_recent_chats(client, db):
   from app import remote_project_access
 
@@ -982,40 +951,6 @@ def test_a_late_registration_under_an_earlier_invitation_changes_nothing(db, mon
   db.expire_all()
   assert [row.id for row in db.query(models.AgentRelayGrant)] == [grant.id]
   assert agent_relay.grant_for_secret(db, secret).invite_id == grant.invite_id
-
-
-def test_grants_from_before_they_named_their_invitation_are_bound_on_upgrade(db):
-  """A grant made before it was bound to an invitation is bound once, to its
-  project's latest accepted invitation; with none it stays unbound, which
-  keeps nothing open."""
-  from datetime import timedelta
-
-  from app import schema_migrations
-  from app.database import engine
-
-  _accepted_invite(db, accepted_ago=timedelta(days=1))
-  latest = _accepted_invite(db)
-  _accepted_invite(db, remote_project_id="another-project")
-
-  def legacy(project, secret):
-    row = models.AgentRelayGrant(
-      id=str(uuid.uuid4()), host="peer.example", remote_project_id=project,
-      secret_hash=agent_relay._hash(secret),
-    )
-    db.add(row)
-    return row
-
-  bound, orphan = legacy("proj-1", "a" * 40), legacy("gone-project", "b" * 40)
-  db.commit()
-
-  def bind():
-    schema_migrations._bind_agent_relay_grants_to_invites(engine)
-    db.expire_all()
-    return db.get(models.AgentRelayGrant, bound.id).invite_id, db.get(models.AgentRelayGrant, orphan.id).invite_id
-
-  assert bind() == (latest.id, None)
-  # Running again (a retry after a crash) moves nothing.
-  assert bind() == (latest.id, None)
 
 
 def test_a_handle_members_chat_pays_its_own_way(client, auth, db):

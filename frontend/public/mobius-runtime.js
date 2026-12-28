@@ -4837,13 +4837,13 @@ function execCopy(value) {
 		ta.value = value;
 		ta.setAttribute("aria-hidden", "true");
 		ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;margin:0;opacity:0;font-size:16px;";
-		document.body.appendChild(ta);
+		(previousActive?.closest?.("dialog[open]") || [...document.querySelectorAll("dialog[open]")].pop() || document.body).appendChild(ta);
 		let copied = false;
 		try {
 			ta.focus();
 			ta.select();
 			if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, value.length);
-			copied = Boolean(document.execCommand("copy"));
+			copied = document.activeElement === ta && Boolean(document.execCommand("copy"));
 		} catch {
 			copied = false;
 		}
@@ -5620,7 +5620,8 @@ const runtimeFeatures = Object.freeze({
 	idleDocument: true,
 	liveRooms: true,
 	navLocation: true,
-	projects: true
+	projects: true,
+	settingsUpdates: true
 });
 function init({ appId, appInstanceId = null, getToken, capabilityContract = null, navLocation = null, waitForNavigationReady = false, frameVisible }) {
 	_visibility.setFrameVisible(frameVisible);

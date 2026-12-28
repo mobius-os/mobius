@@ -153,6 +153,7 @@ import {
   readingPositionFor,
   writeReadingPosition,
 } from './scroll/readingPositions.js'
+import { restingFootHeight } from './footHeight.js'
 
 
 // Mount/gesture timing belongs to the browser coordinator, not scroll policy.
@@ -315,6 +316,8 @@ export default function useScrollMode({
   // This is the sole durable-position authority: only the active surface may
   // persist, and a hidden surface must re-enter through INITIAL before restore.
   const readingPositionOwnerRef = useRef(ownsReadingPosition)
+  // Set as a retained surface becomes the owner, spent by the next layout pass.
+  const returnedRef = useRef(false)
   // Read by the scroll effect without reinstalling it. Cleared on use, so a
   // handoff applies at most once even before Shell's release re-renders.
   const readingHandoffRef = useRef(readingHandoff)
@@ -721,6 +724,7 @@ export default function useScrollMode({
     }
 
     readingPositionOwnerRef.current = true
+    returnedRef.current = true
     readerLocationExplicitRef.current = false
     savedLocationUnresolvedRef.current = false
     transitionMode({ kind: 'INITIAL' }, 'lifecycle:position-owner-enter')
@@ -1495,7 +1499,7 @@ export default function useScrollMode({
         deferLayoutUntilReaderYields(authorityVersion)
         return
       }
-      const composerHeight = footRef.current?.offsetHeight
+      const composerHeight = footRef.current ? restingFootHeight(footRef.current) : undefined
       if (chatRef.current && Number.isFinite(composerHeight)) {
         chatRef.current.style.setProperty('--composer-h', `${composerHeight}px`)
       }
@@ -2662,8 +2666,15 @@ export default function useScrollMode({
     // The absolute reveal deadline is owned by the chatId-only effect above,
     // so message and tool churn cannot reset it.
     if (!revealedRef.current || mountStabilizingRef.current) {
+      // A surface that waited hidden has its rows laid out already, so its
+      // first showing owes no quiet wait: that would paint one blank first.
+      if (returnedRef.current && entryReady() && !revealedRef.current) {
+        forceReveal()
+        if (revealedRef.current) mountStabilizingRef.current = initialEntryPhaseRef.current !== 'ready'
+      }
       requestRevealOnQuiet()
     }
+    if (entryReady()) returnedRef.current = false
 
     return () => {
       // A transcript/phase dependency change is not the end of a reader

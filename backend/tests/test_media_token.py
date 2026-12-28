@@ -124,7 +124,7 @@ def test_serve_upload_rejects_owner_jwt_on_query_param(client, auth, chat):
   """
   from app.auth import create_access_token
   name = _upload_file(client, auth, chat)
-  owner_jwt = create_access_token({"sub": "test"})
+  owner_jwt = create_access_token({"sub": "test"}, token_epoch=0)
   r = client.get(
     f"/api/chats/{chat.id}/uploads/{name}",
     params={"token": owner_jwt},
@@ -217,7 +217,7 @@ def test_serve_upload_rejects_expired_media_token(client, auth, chat):
   name = _upload_file(client, auth, chat, b"exp-data")
   expired = create_access_token(
     {"sub": "test", "scope": "media", "media_chat": chat.id},
-    expires_delta=timedelta(seconds=-1),
+    expires_delta=timedelta(seconds=-1), token_epoch=0,
   )
   r = client.get(
     f"/api/chats/{chat.id}/uploads/{name}",
@@ -257,7 +257,7 @@ def test_serve_media_rejects_owner_jwt_on_query_param(client, auth, chat):
   """GET /media/{file}?token=<owner-jwt> must return 403."""
   from app.auth import create_access_token
   fname = _setup_media_image(client, auth, chat)
-  owner_jwt = create_access_token({"sub": "test"})
+  owner_jwt = create_access_token({"sub": "test"}, token_epoch=0)
   r = client.get(
     f"/api/chats/{chat.id}/media/{fname}",
     params={"token": owner_jwt},

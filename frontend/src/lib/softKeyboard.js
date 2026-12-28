@@ -45,6 +45,15 @@ export function keepTypingFocus(event, win = globalThis.window) {
   if (event.pointerType !== 'mouse' && softKeyboardShowing(win)) event.preventDefault()
 }
 
+/** Let go of a field that kept focus after its keyboard was put away. A touch
+ * handler that cancels the browser's own tap also cancels the focus move that
+ * would do this, and Android can then reopen the keyboard for that field. */
+export function releaseHiddenTypingFocus(win = globalThis.window, doc = win?.document ?? globalThis.document) {
+  const active = doc?.activeElement
+  const editing = active?.isContentEditable || /^(input|textarea)$/i.test(active?.tagName || '')
+  if (editing && !softKeyboardShowing(win)) active.blur()
+}
+
 /** Note every height the view takes, so a keyboard-free height is known
  * before the first question is asked. Returns the unsubscribe. */
 export function watchSoftKeyboard(win = globalThis.window) {

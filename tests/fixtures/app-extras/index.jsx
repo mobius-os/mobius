@@ -17,7 +17,7 @@ function Sky({ session }) {
   useEffect(() => session.subscribe(message => {
     if (message.type === 'moebius:app-block-init') setScene(message.data.data)
   }), [session])
-  useEffect(() => { session.setState({ view: { done: scene.leaving } }) }, [session, scene.leaving])
+  useEffect(() => { session.setState({ view: { done: scene.leaving, picture: { turn: 5, scale: 9 } } }) }, [session, scene.leaving])
   return <code id="scene">{JSON.stringify(scene)}</code>
 }
 

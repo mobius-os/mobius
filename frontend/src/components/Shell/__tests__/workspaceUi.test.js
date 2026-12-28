@@ -99,8 +99,8 @@ test('the canonical workspace snapshot survives a closed PWA relaunch', () => {
   assert.match(shell, /const tabStorage = isSharedBrowserAccess \? sharedWorkspaceStorage : sessionStore\(\)/)
   assert.match(
     shell,
-    /useWorkspaceSession\(\{\s*storage: workspaceStorage,\s*legacyStorage: sharedBrowserAccess \? null : tabStorage,\s*recoveringFromCrash,\s*\}\)/,
-    'owner durability and one-time migration remain canonical; guest storage is separate',
+    /useWorkspaceSession\(\{\s*storage: workspaceStorage,\s*recoveringFromCrash,\s*\}\)/,
+    'owner durability is canonical; guest storage is separate',
   )
   assert.doesNotMatch(
     shell,
@@ -572,7 +572,7 @@ test('the brand logo img is pointer-inert so a hold never raises the native imag
   assert.match(logoRule, /user-select:\s*none/)
   assert.match(logoRule, /-webkit-user-select:\s*none/)
   // The element itself is not draggable (kills the drag-image path).
-  assert.match(shellBrand, /<img\s+className="shell__logo"[\s\S]*?draggable=\{false\}[\s\S]*?\/>/)
+  assert.match(shellBrand, /<MobiusLogo\s+className="shell__logo"[\s\S]*?draggable=\{false\}[\s\S]*?\/>/)
   // The button suppresses the native contextmenu for a FRESH touch/pen press —
   // recent pointer provenance, not merely a live press — closing the timing race
   // that leaked the native image menu just after a completed hold, while letting

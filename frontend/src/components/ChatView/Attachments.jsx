@@ -45,7 +45,8 @@ export function documentAttachmentIdentity(file, chatId) {
   return `${chatId}:${file.name}:${file.sha256 || ''}`
 }
 
-export default function Attachments({ attachments, chatId, messageCid, mediaDimensions }) {
+// `pending` (a queued message) names a file before its link is ready.
+export default function Attachments({ attachments, chatId, messageCid, mediaDimensions, pending = false }) {
   // The composer's previews of the images this message sent (ChatView.jsx).
   const previews = useContext(SentAttachmentPreviews)
   const readPreviews = useCallback(() => previews?.get(messageCid), [previews, messageCid])
@@ -139,7 +140,7 @@ export default function Attachments({ attachments, chatId, messageCid, mediaDime
             return next
           })}
         />
-        if (!tokenParam) return isGenerated ? (
+        if (!tokenParam) return isGenerated || pending ? (
           <span key={i} className="chat__attach-file" aria-disabled="true">
             {content}
           </span>

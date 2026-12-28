@@ -6,8 +6,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  AppIcon, AppShell, Avatar, BottomNavigation, Button, CodeBlock, ConfirmDialog, ContentContainer, DropdownMenu, FilePreview,
-  IconButton, Modal, Popover, ProgressBar, Section, Table, Tooltip, useToast,
+  AppIcon, AppShell, Avatar, BottomNavigation, Button, CodeBlock, ConfirmDialog, ContentContainer, ContextMenu, DropdownMenu, FilePreview,
+  IconButton, ListRow, Modal, Popover, ProgressBar, Section, Table, Tooltip, useToast,
 } from '../../appkit/index.js'
 
 const targets = new Map()
@@ -94,6 +94,13 @@ const cases = {
         <button ref={anchor} type="button" style={at({ bottom: 60, left: 20 })} onClick={() => setOpen(true)}>Open</button>
         <Popover open={open} anchorRef={anchor} label="Panel" onClose={() => setOpen(false)}>{Array.from({ length: rows }, (_, i) => <p key={i} style={{ height: 36 }}>Row</p>)}</Popover>
       </>
+    )
+  },
+  press: function Press() {
+    return (
+      <ContextMenu items={[{ label: 'Rename', onSelect: () => window.log.push('rename') }]}>
+        <ListRow title="Row" onClick={() => window.log.push('row')} />
+      </ContextMenu>
     )
   },
   toasts: function Toasts() {

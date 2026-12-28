@@ -23,10 +23,13 @@ const vite = await createSsrRenderServer({
   }],
 })
 after(() => vite.close())
+const { beginEphemeralAuth } = await vite.ssrLoadModule('/src/api/client.js')
 const { chatPictures } = await vite.ssrLoadModule('/src/components/ChatView/chatPictures.js')
 const { default: ChatPictures } = await vite.ssrLoadModule('/src/components/ChatView/ChatPictures.jsx')
 const { OpenChatPictureContext } = await vite.ssrLoadModule('/src/components/ChatView/chatPicturesContext.js')
+const { ChatSurfaceHiddenContext } = await vite.ssrLoadModule('/src/components/ChatView/chatSurfaceHiddenContext.js')
 const { default: ViewedImages } = await vite.ssrLoadModule('/src/components/ChatView/ViewedImages.jsx')
+const { ExpandableImage } = await vite.ssrLoadModule('/src/components/ChatView/markdown/InlineContent.jsx')
 const { default: ImageGallery } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageGallery.jsx')
 
 const file = name => `/data/chats/c1/media/${name}`
@@ -129,6 +132,39 @@ test('a posted image opens in the same gallery, which leaves out a picture that 
   })
 })
 
+test('a picture still loading when its chat goes off screen never opens', () => {
+  const messages = [reply({ ...view('/tmp/late.png'), input: '/tmp/late.png', output_truncated: true })]
+  let deliver
+  const output = () => new Promise(resolve => {
+    deliver = () => resolve(new Response('{"type":"image","source":{"type":"base64","data":"aGVsbG8=","media_type":"image/png"}}'))
+  })
+  const [picture] = chatPictures(messages, 'c1')
+  const Opener = () => {
+    const open = useContext(OpenChatPictureContext)
+    return h('button', { onClick: () => open(picture) })
+  }
+  return withChat({ messages, output }, async () => {
+    const readTranscript = () => ({ messages, offset: 0, end: 1, newer: false })
+    const chat = hidden => h(ChatSurfaceHiddenContext.Provider, { value: hidden },
+      h(ChatPictures, { chatId: 'c1', readTranscript }, h(Opener)))
+    for (const leaves of [false, true]) {
+      viewer = null
+      const page = mount(chat(false))
+      await act(async () => { click(page.container.querySelector('button')) })
+      await settle()
+      assert.equal(viewer, null, 'nothing shows until the picture arrives')
+      if (leaves) {
+        page.rerender(chat(true))
+        page.rerender(chat(false))
+      }
+      await act(async () => { deliver() })
+      await settle()
+      assert.equal(viewer === null, leaves)
+      unmountAll()
+    }
+  })
+})
+
 test('a long chat keeps only the pictures around the one on show', () => {
   const messages = [reply(...Array.from({ length: 30 }, (_, i) => view(`p${i}.png`)))]
   return withChat({ messages }, async chat => {
@@ -228,5 +264,97 @@ test('a picture outside the list opens alone', () => (
     await act(async () => { click(page.container.querySelector('.md-image-frame')) })
     await settle()
     assert.deepEqual(shown(), ['note.png'])
+  })
+))
+
+/** Serves pictures by their path under /data, the way the owner's file reader
+ * does, and returns the paths asked for. */
+async function withDataFiles(files, run) {
+  const saved = { fetch: globalThis.fetch, FileReader: globalThis.FileReader }
+  const asked = []
+  globalThis.fetch = async address => {
+    const url = new URL(address, 'http://localhost')
+    if (url.pathname.endsWith('/fs/tree')) return Response.json({ root: '/data' })
+    if (!url.pathname.endsWith('/fs/read')) return saved.fetch(address)
+    const path = `/data/${url.searchParams.get('path')}`
+    asked.push(path)
+    if (!files[path]) return new Response('', { status: 404 })
+    if (url.searchParams.has('meta')) return Response.json({ mime_type: 'image/png', is_binary: true, downloadable: true })
+    return new Response(files[path], { headers: { 'Content-Type': 'image/png' } })
+  }
+  globalThis.FileReader = class {
+    async readAsDataURL(blob) {
+      this.result = `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`
+      this.onload()
+    }
+  }
+  try {
+    await run(asked)
+  } finally {
+    Object.assign(globalThis, saved)
+  }
+}
+const posted = path => ({ href: path, text: 'Before' })
+/** The reader is loaded on first use, so its pictures settle in their own time. */
+async function until(ready) {
+  for (let tries = 0; tries < 250 && !ready(); tries += 1) await settle()
+}
+const bytes = text => `data:image/png;base64,${Buffer.from(text).toString('base64')}`
+
+test('a picture posted by its path under /data shows, and opens in the gallery', () => {
+  const path = '/data/contrib/my change/before.png'
+  const messages = [reply(say(`![Before](<${path}>)\n\n![After](${url('after.png')})`))]
+  return withChat({ messages }, chat => withDataFiles({ [path]: 'pixels' }, async () => {
+    const page = chat(h(ImageGallery, { images: [posted(encodeURI(path))] }))
+    const image = () => page.container.querySelector('.md-image')
+    await until(image)
+    assert.equal(image().getAttribute('src'), bytes('pixels'))
+
+    await act(async () => { click(page.container.querySelector('.md-image-frame')) })
+    await until(() => viewer?.items.every(item => item.src))
+    assert.deepEqual(shown(), ['before.png', 'after.png'])
+    assert.equal(viewer.index, 0)
+    assert.equal(viewer.src, bytes('pixels'))
+    assert.deepEqual(viewer.items[0].reference, { kind: 'file', src: path })
+  }))
+})
+
+test('a posted path whose picture is gone says so in its frame, with no broken image', () => (
+  withDataFiles({}, async () => {
+    const page = mount(h(ImageGallery, { images: [posted('/data/contrib/gone.png')] }))
+    const frame = page.container.querySelector('.md-image-frame')
+    await until(() => frame.getAttribute('data-preview-state') === 'failed')
+    assert.match(frame.textContent, /Preview unavailable/)
+    assert.equal(frame.querySelector('.md-image'), null)
+  })
+))
+
+test('a picture that replaces one whose file is gone starts as loading, not as unavailable', () => (
+  withDataFiles({}, async () => {
+    const page = mount(h(ExpandableImage, { href: '/data/contrib/gone.png', alt: 'Gone' }))
+    const text = () => page.container.querySelector('.md-image-frame').textContent
+    await until(() => /Preview unavailable/.test(text()))
+    globalThis.fetch = () => new Promise(() => {})
+    page.rerender(h(ExpandableImage, { href: url('next.png'), alt: 'Next' }))
+    assert.equal(text(), 'Loading image…')
+  })
+))
+
+test('only the owner’s own session asks for a file under /data', () => (
+  withDataFiles({ '/data/private.png': 'pixels' }, async asked => {
+    const refused = async () => {
+      const page = mount(h(ImageGallery, { images: [posted('/data/private.png')] }))
+      const text = () => page.container.querySelector('.md-image-frame').textContent
+      await until(() => text() !== 'Loading image…')
+      assert.match(text(), /Preview unavailable/)
+      assert.deepEqual(asked, [])
+    }
+    globalThis.location.pathname = '/shell/shared'
+    try { await refused() } finally { delete globalThis.location.pathname }
+
+    // An embedded chat, such as a remote project's. Its page never signs in as
+    // the owner again, so this stays the file's last check.
+    beginEphemeralAuth()
+    await refused()
   })
 ))

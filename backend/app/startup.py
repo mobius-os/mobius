@@ -49,6 +49,9 @@ class DatabaseBootResult:
 
   schema_gaps: tuple[str, ...] = ()
   failure_reason: str | None = None
+  # What the owner is told about the failure, where the reason alone is not
+  # enough to act on.
+  detail: str | None = None
 
   @property
   def reason(self) -> str | None:
@@ -252,18 +255,17 @@ def _check_codex_sdk_pin(_context: StartupContext) -> None:
     )
 
 
-def _remove_legacy_auto_resume_setting(context: StartupContext) -> None:
-  from app.providers import remove_legacy_global_auto_resume_setting
+def _check_agent_settings_readable(context: StartupContext) -> None:
+  """Do not run on owner settings that exist but cannot be read.
 
-  if not remove_legacy_global_auto_resume_setting(context.settings.data_dir):
-    raise RuntimeError("legacy global auto-resume setting cleanup did not persist")
-
-
-def _normalize_background_agent_settings(context: StartupContext) -> None:
-  from app.providers import normalize_background_agent_settings
-
-  if not normalize_background_agent_settings(context.settings.data_dir):
-    raise RuntimeError("background agent settings cutover did not persist")
+  Their readers treat such a file as empty, which would turn providers the
+  owner switched off back on and send background work to the default one.
+  """
+  path = Path(context.settings.data_dir) / "shared" / "agent-settings.json"
+  try:
+    path.read_bytes()
+  except FileNotFoundError:
+    pass
 
 
 def _sweep_codex_provider_sessions(context: StartupContext) -> None:
@@ -436,6 +438,15 @@ def _settle_launcher_sessions(context: StartupContext) -> None:
 
   with SessionLocal() as db:
     launcher_side.settle_sessions(db, Path(context.settings.data_dir))
+
+
+def _refresh_service_token(context: StartupContext) -> None:
+  from app import auth, models
+
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    if owner and auth.refresh_service_token(owner.username, owner.token_epoch):
+      context.logger.info("service token refreshed")
 
 
 def _purge_expired_chats(context: StartupContext) -> None:
@@ -623,6 +634,17 @@ def _sweep_contribution_git_scratch(_context: StartupContext) -> None:
   from app.github_contribution_git import sweep_scratch_root
 
   sweep_scratch_root()
+
+
+async def _revoke_orphaned_project_publications(context: StartupContext) -> None:
+  from app.routes.app_publication import revoke_orphaned_project_publications
+
+  with SessionLocal() as db:
+    revoked = await revoke_orphaned_project_publications(context.settings, db)
+  if revoked:
+    context.logger.warning(
+      "revoked %d public link(s) whose project folder was gone", revoked,
+    )
 
 
 async def _reconcile_compiled_bundles(context: StartupContext) -> None:
@@ -878,13 +900,9 @@ PROCESS_STARTUP_TASKS = (
   StartupTask("validate provider defaults", _validate_provider_defaults),
   StartupTask("check Codex SDK pin", _check_codex_sdk_pin),
   StartupTask(
-    "remove legacy global auto-resume setting",
-    _remove_legacy_auto_resume_setting,
-  ),
-  StartupTask(
-    "normalize background agent settings",
-    _normalize_background_agent_settings,
-    database_failure_reason="background_agent_settings_cutover_failed",
+    "check agent settings are readable",
+    _check_agent_settings_readable,
+    database_failure_reason="agent_settings_unreadable",
   ),
   StartupTask(
     "sweep Codex provider sessions",
@@ -911,6 +929,7 @@ DATABASE_STARTUP_TASKS = (
   # Before anything mints a token: a boot on another launcher than the
   # sessions came from signs everyone out first.
   StartupTask("settle launcher sessions", _settle_launcher_sessions),
+  StartupTask("refresh service token", _refresh_service_token),
   # Transcript migrations below are writer domain commands. Start ownership as
   # soon as the schema and required identity cutover exist; later startup
   # failures still fail open exactly as they did when the writer started near
@@ -950,6 +969,10 @@ DATABASE_STARTUP_TASKS = (
   StartupTask("reap staging bundles", _reap_staging_bundles),
   StartupTask("sweep app Git transfers", _sweep_git_transfers),
   StartupTask("sweep contribution Git scratch", _sweep_contribution_git_scratch),
+  StartupTask(
+    "revoke orphaned project publications",
+    _revoke_orphaned_project_publications,
+  ),
   StartupTask(
     "reconcile compiled bundles",
     _reconcile_compiled_bundles,

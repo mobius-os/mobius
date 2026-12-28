@@ -185,7 +185,7 @@ async function routeShell(page, {
  *  Goes to a blank, same-origin page first so localStorage/IndexedDB
  *  access is scoped to the app origin, then:
  *   - deletes the TanStack persister IDB (`keyval-store`, holding
- *     `mobius-query-cache`) and the offline outbox IDB, AWAITING each
+ *     the saved query cache) and the offline outbox IDB, AWAITING each
  *     delete's completion before returning — so the subsequent app
  *     mount can't hydrate a stale chats snapshot mid-deletion;
  *   - clears `moebius_active_chat` while KEEPING `token` (we still

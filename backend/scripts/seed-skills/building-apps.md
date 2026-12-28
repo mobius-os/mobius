@@ -995,6 +995,10 @@ a message of type `moebius:app-block-init` with the new scene in
 
 - Nothing shows until your first `setState({view: {}})`; `{view: {done: true}}`
   ends it, also when the owner switched it off in your app.
+- It may move the greeting's picture a little, say as something flies through
+  it: `{view: {picture: {turn, scale}}}` with each frame that changes it, in
+  degrees and from 0.8 to 1.25. Leave `picture` out and it stays as you last put
+  it; `{turn: 0, scale: 1}` puts it back, and so does the end of your drawing.
 - Ask for `chat.draft.read` only if what you draw answers the words, and still
   work without it. `edits` then grows with about every tenth one: where the
   caret stands and the rhythm of the keys would give the words away.
@@ -1491,6 +1495,47 @@ that asks the shell before every one of those taps. No manifest permission is
 needed to ask. For GitHub review and merge flows the platform advertises
 support as `owner_confirm: true` in the `capabilities` of the review-presets
 response; use the sheet when both that key and the function above are present.
+
+## Using one of the owner's devices — `permissions.use_devices`
+
+An app that shows or controls something on a computer paired through Connect (a
+program running there, its files, a home server) declares
+`"permissions": {"use_devices": true}` and a private `service`. Local and Store
+apps may both declare it. Never give a job or a page the owner's token for this.
+
+1. **Choose.** `GET /api/apps/{appId}/devices` answers `{devices: [{device, name,
+   platform, online, allowed}]}`. Let the owner pick one.
+2. **Allow.** Ask the shell, then repeat the request:
+
+   ```js
+   const body = { device }
+   if (await window.mobius.ownerGrant.request('device', {}, body)) {
+     await fetch(`/api/apps/${appId}/devices`, { method: 'POST', headers, body: JSON.stringify(body) })
+   }
+   ```
+
+   `DELETE` with the same body withdraws it, with no confirmation. Offer that.
+3. **Run, from the service only.** With its `APP_TOKEN`, `POST
+   $API_BASE_URL/api/connect/hosts/{device}/exec` with `{cmd}` or `{script,
+   shell}`, plus `cwd` and `timeout` (seconds). It answers `{stdout, stderr,
+   exit_code, outcome}`. `403 device_not_allowed` means step 2 is missing.
+   A service request is ended after 15 seconds while its command carries on, so
+   keep a command you wait for well under that. For anything longer, use
+   `stream: true` with your own `request_id`, as below, so you can follow or
+   cancel it and a retry never runs it twice.
+
+Keep the service's routes narrow ("send this message", "read this chat"): the
+page must never be able to pass a command, a path or a script. Pass its values
+as data (JSON, base64), never spliced into shell text.
+
+**Live views: start one command and follow it.** Connect keeps every command's
+output, so do not poll by running a command every few seconds. Start one with
+`stream: true`, your own `request_id` (16-64 hex characters) and a `timeout` of
+a few minutes, let the script print one JSON line per change, and have the page
+ask the service for `GET …/commands/{request_id}/output?after={next}`. Stop it
+with `POST …/commands/{request_id}/cancel` when the app is hidden. Private
+service requests run one at a time per app, so keep each short and leave `wait`
+at 0.
 
 ## Phone location tracking
 

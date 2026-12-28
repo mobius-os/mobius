@@ -135,3 +135,41 @@ test('a failed scoped read, such as one over the id bound, becomes a complete re
   assert.deepEqual(h.applied, [])
   assert.equal(h.refreshedAll, 1)
 })
+
+test('a scoped read that never settles is aborted so later events still refresh', async () => {
+  const keepAlive = setInterval(() => {}, 5)
+  const reads = []
+  const applied = []
+  let refreshedAll = 0
+  const refresh = createChatRowRefresh({
+    // Like fetch on a connection that died while the phone slept: only its
+    // signal ever ends the first read.
+    readRows: (ids, signal) => new Promise((resolve, reject) => {
+      reads.push(ids)
+      signal?.addEventListener('abort', () => reject(signal.reason))
+      if (reads.length > 1) resolve([{ id: 'a', handoff: { kind: 'automatic' } }])
+    }),
+    applyRows: (ids, rows) => applied.push({ ids, rows }),
+    refreshAll: async () => { refreshedAll += 1 },
+    listReadInFlight: () => false,
+    listReadMark: () => 0,
+    listReadCoveredSince: () => () => false,
+    batchMs: 0,
+    readTimeoutMs: 20,
+  })
+  const until = async (done) => {
+    for (let i = 0; i < 200 && !done(); i += 1) await new Promise(r => setTimeout(r, 5))
+    assert.ok(done())
+  }
+  try {
+    refresh.request('a')
+    await until(() => reads.length === 1)
+    refresh.request('a')
+    await until(() => applied.length === 1)
+    assert.equal(refreshedAll, 1, 'the aborted read falls back to a list read')
+    assert.deepEqual(applied[0].rows, [{ id: 'a', handoff: { kind: 'automatic' } }])
+  } finally {
+    refresh.cancel()
+    clearInterval(keepAlive)
+  }
+})

@@ -94,7 +94,7 @@ Every part takes `className`; the ones built on one element pass other props to 
 ### Feedback
 | Part | Props |
 |---|---|
-| `useToast()` | `show(text, { tone, action: { label, onClick }, timeout })`, `dismiss(id)`; inside `AppShell` (or `ToastProvider`). Shown above an open dialog; waits while it is hovered or focused. |
+| `useToast()` | `show(text, { tone, action: { label, onClick }, timeout })`, `dismiss(id)`; inside `AppShell` (or `ToastProvider`). `timeout` is in milliseconds; `0` keeps the toast until it is dismissed. Shown above an open dialog; waits while it is hovered or focused. |
 | `Banner` | `tone`, `action`, `onDismiss`, `dismissLabel` |
 | `Alert` | `tone` `info`/`success`/`warning`/`danger`, `title`, `actions` |
 | `Spinner` | `size`, `label` |

@@ -9,7 +9,7 @@ and force failure modes.
 
 import asyncio
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import io
 import json
@@ -31,7 +31,8 @@ from app import (
   transcript_rows,
 )
 from app.config import get_settings
-from test_app_fixtures import accept_app_consent, create_local_app
+from app.timeutil import now_naive_utc
+from test_app_fixtures import accept_app_consent, create_local_app, mint_app_token
 from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
 
 
@@ -3337,10 +3338,9 @@ def test_install_accepts_opaque_app_frame_with_manage_apps(
   # owner_token is requested for its side-effect: it creates the Owner
   # row with sub='test' that the minted app-scoped JWT below resolves
   # against. Without it the dep returns 401 "Owner not found."
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="none", manage_apps=True)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   base = "https://packages.test/x/app-installable/main/"
   with patch(
@@ -3369,10 +3369,9 @@ def test_install_rejects_app_token_with_cross_write_but_no_manage_apps(
   """cross_app_access='write' alone is NOT enough — manage_apps is the
   install-authority key now. Apps that want to drive installs must
   declare permissions.manage_apps=true in their manifest."""
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="write", manage_apps=False)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   r = client.post(
     "/api/apps/install",
@@ -3387,10 +3386,9 @@ def test_install_rejects_app_token_with_cross_read(
   client, db, owner_token, bypass_url_validation,
 ):
   """cross_app_access='read' alone is not install authority."""
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="read", manage_apps=False)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   r = client.post(
     "/api/apps/install",
@@ -3405,10 +3403,9 @@ def test_install_rejects_app_token_with_cross_none(
   client, db, owner_token, bypass_url_validation,
 ):
   """Default-perms app (cross_app_access='none', manage_apps=False) is denied."""
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="none", manage_apps=False)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   r = client.post(
     "/api/apps/install",
@@ -4366,6 +4363,98 @@ def _prepare_conflict_resolver_apps(client, auth, suffixes):
     assert updated.json()["mode"] == "conflict"
     apps.append((installed.json()["id"], app_dir, manifest["name"]))
   return apps
+
+
+def test_update_check_reports_the_live_chat_working_on_a_pending_update(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """The Store says who works on a blocked update, and when that chat waits
+  for the owner; an app checking only itself hears nothing of the chat."""
+  from app.auth import create_app_token
+  from app.database import SessionLocal
+
+  async def start_turn(*_args, **_kwargs):
+    return True
+
+  monkeypatch.setattr("app.routes.apps._start_conflict_resolver_turn", start_turn)
+  running = set()
+  monkeypatch.setattr("app.chat.is_chat_running", running.__contains__)
+  app_id, _dir, _name = _prepare_conflict_resolver_apps(client, auth, ("live",))[0]
+
+  def resolver(headers=auth):
+    response = client.get(f"/api/apps/{app_id}/update-check", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["pending_update_state"] == "needs_resolution"
+    return response.json()["resolver"]
+
+  assert resolver() is None
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  chat_id = opened.json()["chat_id"]
+  def says(handoff, **flags):
+    return {"chat_id": chat_id, "handoff": handoff, "running": False,
+            "awaiting_owner": False, "needs_owner": False, **flags}
+
+  assert resolver() == says("none")
+
+  running.add(chat_id)
+  assert resolver() == says("working", running=True)
+
+  # Stopped at a usage limit: it is not working, and by default only the
+  # owner's Resume in that chat moves it.
+  running.clear()
+  with SessionLocal() as db:
+    db.add(models.ChatRun(
+      id="resolver-run", chat_id=chat_id, status="parked", park_reason="limit",
+      parked_until=now_naive_utc() + timedelta(days=2),
+    ))
+    db.commit()
+  assert resolver() == says("recovery")
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).auto_resume_on_limit = True
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.get(models.ChatRun, "resolver-run").status = "completed"
+    db.commit()
+
+  # Its turn ended on a saved wait it continues from by itself.
+  with SessionLocal() as db:
+    db.add(models.ChatWait(
+      id="resolver-wait", chat_id=chat_id, description="the build",
+      kind="timer", status="armed", next_check_at=now_naive_utc() + timedelta(hours=1),
+      deadline_at=now_naive_utc() + timedelta(hours=1),
+    ))
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.delete(db.get(models.ChatWait, "resolver-wait"))
+    db.commit()
+
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).pending_question_id = "question-1"
+    db.commit()
+  waiting = says("owner_input", awaiting_owner=True, needs_owner=True)
+  assert resolver() == waiting
+
+  monkeypatch.setattr("app.app_consent.session_valid", lambda *_args: True)
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).one()
+    token = create_app_token(
+      app_id, owner.username, owner.token_epoch, db.get(models.App, app_id).token_nonce,
+    )
+  as_app = {"Authorization": f"Bearer {token}"}
+  assert resolver(as_app) is None
+  with SessionLocal() as db:
+    db.get(models.App, app_id).manage_apps = True
+    db.commit()
+  assert resolver(as_app) == waiting
+
+  # A chat left over from an earlier release of the update is not this one's.
+  with SessionLocal() as db:
+    db.get(models.App, app_id).conflict_resolver_upstream_commit = "0" * 40
+    db.commit()
+  assert resolver() is None
 
 
 def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
@@ -6856,7 +6945,6 @@ def test_update_check_manager_token_reads_installed_local_version(
   client, db, auth, bypass_url_validation,
 ):
   """The App Store can check updates for apps it manages."""
-  from app.auth import create_access_token
   base = "https://preview-manager.test/repo/"
   m = {**MANIFEST_NEWS, "id": "preview-manager-target"}
   r1 = _install_v1(client, auth, base, m, JSX_MULTI)
@@ -6871,9 +6959,7 @@ def test_update_check_manager_token_reads_installed_local_version(
     db, perms_cross_write="none", manage_apps=True,
   )
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": manager_app_id,
-  })
+  token = mint_app_token(manager_app_id)
 
   checked = client.get(
     f"/api/apps/{target_app_id}/update-check",
@@ -6887,7 +6973,6 @@ def test_update_checks_reject_ordinary_app_token_for_other_app(
   client, db, auth, bypass_url_validation,
 ):
   """App tokens without manage_apps cannot inspect another app's updates."""
-  from app.auth import create_access_token
   base = "https://preview-denied.test/repo/"
   m = {**MANIFEST_NEWS, "id": "preview-denied-target"}
   r1 = _install_v1(client, auth, base, m, JSX_MULTI)
@@ -6898,9 +6983,7 @@ def test_update_checks_reject_ordinary_app_token_for_other_app(
     db, perms_cross_write="none", manage_apps=False,
   )
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": caller_app_id,
-  })
+  token = mint_app_token(caller_app_id)
 
   for path in ("update-check", "update-candidate-preview"):
     denied = client.get(
@@ -10300,7 +10383,6 @@ def test_update_check_accepts_app_token_with_manage_apps_for_other_app(
   client, db, auth, bypass_url_validation,
 ):
   """A manage_apps token (the App Store) may check apps it manages."""
-  from app.auth import create_access_token
   base = "https://uc-manager.test/repo/"
   m = {**MANIFEST_NEWS, "id": "uc-manager-target"}
   r1 = _install_v1(client, auth, base, m, JSX)
@@ -10311,9 +10393,7 @@ def test_update_check_accepts_app_token_with_manage_apps_for_other_app(
     db, perms_cross_write="none", manage_apps=True,
   )
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": manager_app_id,
-  })
+  token = mint_app_token(manager_app_id)
 
   res = _update_check(
     client, {"Authorization": f"Bearer {token}"}, base, target_app_id, m, JSX,
@@ -11743,6 +11823,82 @@ def test_update_discovery_and_install_resolve_the_same_row(
     assert applied.status_code in (400, 409), applied.text
     db.expire_all()
     assert db.get(models.App, app_id).version == "1.0.0"
+
+
+@pytest.mark.parametrize("fields, code, words", [
+  ({"capabilities": {"future.sense": {"version": 1}}}, "needs_newer_mobius", "Unknown capability `future.sense`"),
+  ({"requires": ["future_power"]}, "needs_newer_mobius", "future_power"),
+  ({"capabilities": {"workspace.screen-control": {"version": 99}}}, "needs_newer_mobius", "needs a newer Möbius"),
+  ({"permissions": {"job_secret_read": True}}, "app_outdated", "has been removed"),
+  # A release built for a newer Möbius also uses values this one does not know.
+  ({"requires": ["future_power"], "agent": {"scope": "future"}}, "needs_newer_mobius", "future_power"),
+  ({"requires": ["future_power"], "permissions": {"shared_memory": "future"}}, "needs_newer_mobius", "future_power"),
+  # Updating Möbius does not help an app that uses something it removed.
+  ({"requires": ["future_power"], "permissions": {"job_secret_read": True}}, "app_outdated", "has been removed"),
+])
+def test_a_release_this_mobius_cannot_run_is_not_offered_and_says_which_side_is_behind(
+  client, auth, tmp_path, bypass_url_validation, fields, code, words,
+):
+  app_id, work, bare = _install_parity_app(client, auth, tmp_path)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**_PARITY_MANIFEST, "version": "2.0.0", **fields}),
+  })
+  with _github_transport({"alice/app-notes": bare}):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+  assert check.status_code == 200, check.text
+  assert check.json()["update_available"] is None
+  rejection = check.json()["candidate_rejected"]
+  assert rejection["code"] == code
+  assert words in rejection["message"]
+  assert preview.status_code == 400, preview.text
+  assert preview.json()["detail"] == rejection
+
+
+@pytest.mark.parametrize("fields", [
+  {"model_provider": {
+    "name": "P", "base_url": "https://[x/v1", "models": [], "default_model": "m", "secret_name": "k",
+  }},
+  {"project_templates": [{"id": "t", "name": "T", "artifact_types": [{"id": ["list"]}]}]},
+])
+def test_a_malformed_release_never_breaks_the_update_check(
+  client, auth, tmp_path, bypass_url_validation, fields,
+):
+  app_id, work, bare = _install_parity_app(client, auth, tmp_path)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**_PARITY_MANIFEST, "version": "2.0.0", **fields}),
+  })
+  with _github_transport({"alice/app-notes": bare}):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+  assert check.status_code == 200, check.text
+  assert check.json()["candidate_rejected"] is None
+
+
+def test_an_up_to_date_app_is_not_rejected_for_what_its_own_release_declares(
+  client, auth, tmp_path, bypass_url_validation, monkeypatch,
+):
+  """A release installed before Möbius removed something stays up to date."""
+  app_id, _work, bare = _install_parity_app(client, auth, tmp_path)
+  monkeypatch.setattr(
+    "app.routes.apps.mobius_mismatch",
+    lambda manifest: pytest.fail("only a release that would be offered is checked"),
+  )
+  with _github_transport({"alice/app-notes": bare}):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+  assert check.json()["update_available"] is False, check.text
+  assert check.json()["candidate_rejected"] is None
 
 
 def test_repository_move_is_reported_by_discovery_and_followed_by_reinstall(
