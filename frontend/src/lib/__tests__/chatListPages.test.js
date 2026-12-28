@@ -213,6 +213,7 @@ test('an absent chat whose read never answers can be asked for again', async (t)
   const abandoned = fillAbsentRows(client, ['absent'])
   await fillAbsentRows(client, ['absent'])
   assert.equal(reads.mock.callCount(), 1, 'one read at a time')
+  assert.equal(deadlines.length, 1, 'the read has a deadline')
   deadlines[0].abort()
   await abandoned
   reads.mock.mockImplementation(async () => Response.json([chat('absent', 1)]))
