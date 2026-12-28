@@ -387,10 +387,11 @@ are reminders only: cite the owner's message in this chat.
    `/api/github/pulls/status-approval/{approval_id}/apply` from the same chat.
    On decline release its work claim; send nothing. A changed head or payload
    requires new approval. A failure that certainly sent nothing to GitHub says
-   the approval still stands (`approval: "unspent"` or the same in words): once
-   its cause clears, for example a stale run releases the PR, apply the
-   identical body again instead of asking again. A request GitHub received is
-   spent, even when it refused it. A confirmed answer includes the head observed after the
+   the approval is unused (`approval: "unspent"` or the same in words). Keep
+   its work claim, and once the cause clears, for example a stale run releases
+   the PR, apply the identical body again instead of asking again. If the head
+   or account changed, ask again. A request GitHub received is spent, even
+   when it refused it. A confirmed answer includes the head observed after the
    write; mention if it differs. Finish the claim with the actual outcome. If
    confirmation is lost, check GitHub read-only; never replay an uncertain write.
    This path grants no review verdict, repair discard, review start or branch

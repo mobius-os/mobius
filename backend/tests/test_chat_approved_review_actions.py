@@ -382,7 +382,7 @@ def test_a_github_read_failure_before_the_push_is_a_clear_503_and_pushes_nothing
   monkeypatch.setattr(reviews, "current_pull", unavailable)
   with pytest.raises(HTTPException) as caught:
     apply(db, principal, approval_id, intent)
-  assert caught.value.status_code == 503 and caught.value.detail.startswith(routes.REPAIR_READ_FAILED)
+  assert caught.value.status_code == 503 and caught.value.detail.startswith(routes.REPAIR_CHECKS_FAILED)
   # Nothing was pushed, so the same approval pushes the same proposal once GitHub answers.
   assert routes.APPROVAL_STANDS in caught.value.detail and pushes == []
   assert db.get(models.OwnerInputRequest, approval_id).outcome_json is None
@@ -418,3 +418,15 @@ def test_an_unconfirmed_push_spends_the_card_and_is_never_replayed(proposed, mon
   assert result["repair"]["state"] == "push_unknown" and "approval" not in result
   assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}
   assert refused(apply, db, principal, approval_id, intent) == 409 and pushes == [1]
+
+
+def test_a_push_refused_after_it_was_armed_drops_the_proposal_and_spends_the_card(proposed, monkeypatch):
+  """Nothing is left to apply, so handing the approval back would only invite a refused retry."""
+  db, row, principal, attempt, _pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  monkeypatch.setattr(repairs, "push_repair", lambda *a, **kw: DispatchResult.not_dispatched("The checkout changed."))
+  result = apply(db, principal, approval_id, intent)
+  assert result["repair"] is None and "checkout changed" in result["blocked"] and "approval" not in result
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}

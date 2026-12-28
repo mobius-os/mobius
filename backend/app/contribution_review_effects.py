@@ -96,10 +96,13 @@ def _is_github_read(args: tuple[str, ...]) -> bool:
     return False
   if args[1:2] == ("graphql",):
     queries = [arg for arg in args if arg.startswith("query=")]
-    return bool(queries) and not any("mutation" in query or query.startswith("query=@") for query in queries)
+    return bool(queries) and "--input" not in args and not any(
+      "mutation" in query or query.startswith("query=@") for query in queries)
   if any(arg.startswith(("--method=", "-X")) and arg not in ("-X",) for arg in args):
     return False
-  method = next((args[index + 1].upper() for index, arg in enumerate(args[:-1]) if arg in ("--method", "-X")), None)
+  # Like gh, the last --method wins.
+  method = next((args[index + 1].upper() for index, arg in reversed(list(enumerate(args[:-1])))
+                 if arg in ("--method", "-X")), None)
   # gh sends POST by default as soon as a field or a body is given.
   carries_body = any(arg.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for arg in args)
   return method == "GET" or (method is None and not carries_body)

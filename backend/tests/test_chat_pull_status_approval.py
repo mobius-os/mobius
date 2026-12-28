@@ -511,6 +511,8 @@ def test_a_failure_after_a_write_started_keeps_the_card_spent(status_harness, mo
   (("api", "repos/a/b/issues/1/comments", "-f", "body=hi"), False),
   (("api", "repos/a/b/issues/1/comments", "--input", "-"), False),
   (("pr", "merge", "1"), False),
+  (("api", "-X", "GET", "-X", "POST", "repos/a/b"), False),
+  (("api", "graphql", "-f", "query=query{viewer{login}}", "--input", "-"), False),
 ])
 def test_only_a_recognised_read_leaves_the_watch_unsent(args, read):
   sent = []
@@ -527,3 +529,33 @@ def test_a_closed_watch_never_sends_a_late_write():
     watch(None, "api", "--method", "PUT", "repos/a/b/pulls/1/merge")
   watch(None, "api", "user")
   assert sent == [("api", "user")]
+
+
+@pytest.mark.parametrize("action", ["close", "ready"])
+def test_a_status_action_refused_before_its_write_leaves_the_card_usable(client, chat, db, monkeypatch, action):
+  auth = inputs.start_run(db, chat.id, f"status-busy-{action}-{chat.id}")
+  github = StatusGitHub(draft=action == "ready")
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": action, "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+  monkeypatch.setattr(routes, "_pr_job", lambda *a, **kw: {"kind": "review", "state": "running", "run_id": "stale"})
+  busy = apply(client, auth, approval_id, body)
+  assert busy.status_code == 409 and routes.APPROVAL_STANDS in busy.text
+  assert github.writes_seen == [] and _outcome(db, approval_id) is None
+
+
+def test_an_approval_withdrawn_during_the_action_is_not_handed_back(client, chat, db, monkeypatch):
+  """A released claim ends the approval, so its refusal never tells the agent to apply it again."""
+  auth, github, body, approval_id = _merge_card(client, chat, db, monkeypatch, "merge-withdrawn")
+
+  async def releases_then_refuses(gh, cwd, body, authorize, *args, **kwargs):
+    claims = db.query(models.AgentWorkClaim).filter_by(owner_chat_id=chat.id, released_at=None)
+    claims.update({"released_at": db.get(models.OwnerInputRequest, approval_id).created_at})
+    db.commit()
+    authorize()
+
+  monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", releases_then_refuses)
+  refused = apply(client, auth, approval_id, body)
+  assert refused.status_code == 409 and routes.APPROVAL_STANDS not in refused.text
+  assert _outcome(db, approval_id) == {"status_effect": "spent"}

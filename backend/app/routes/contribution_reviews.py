@@ -2178,7 +2178,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     db.rollback()
     # 502 is the action's own word that its write may have landed: always believed.
     unconfirmed = isinstance(exc, HTTPException) and exc.status_code == 502
-    if unconfirmed or not _chat_action_unsent(db, intent.action, body, watch):
+    if unconfirmed or not _chat_action_unsent(db, intent.action, body, watch) or not _still_authorized(authorize):
       raise
     _unspend_chat_approval(db, row)
     if not isinstance(exc, HTTPException):
@@ -2189,12 +2189,23 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     raise HTTPException(exc.status_code, detail, headers=exc.headers) from exc
   if intent.action == "repair-push" and _chat_action_unsent(db, intent.action, body, watch):
     _unspend_chat_approval(db, row)
-    return {**result, "approval": "unspent"}
+    result = {**result, "approval": "unspent"}
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
 
 
-APPROVAL_STANDS = ("Nothing was sent to GitHub, so the owner's approval still stands: "
-                   "once this is resolved, apply it again instead of asking again.")
+# True for every hand-back: a cause that clears lets the same approval through, while a pull
+# request or account that changed is refused again, because the approval names the old one.
+APPROVAL_STANDS = ("Nothing was sent to GitHub and the owner's approval is unused: apply it again once "
+                   "this clears. If the pull request or account changed, ask again instead.")
+
+
+def _still_authorized(authorize) -> bool:
+  """Whether the approval itself still holds: a withdrawn, replaced or released one is not handed back."""
+  try:
+    authorize()
+  except HTTPException:
+    return False
+  return True
 
 
 def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
@@ -2202,8 +2213,9 @@ def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
 
   A repair push is a Git push, so its own saved attempt answers: it is armed
   before the push, and only one still waiting for the owner's decision was
-  never sent and can be pushed again. A scope amendment sends nothing by
-  design; its approval is spent on recording it.
+  never sent and can be pushed again. A refusal after arming drops the attempt,
+  so there is nothing left to apply and the approval stays spent. A scope
+  amendment sends nothing by design; its approval is spent on recording it.
   """
   if action == "repair-scope":
     return False
@@ -2219,8 +2231,6 @@ def _unspend_chat_approval(db, row) -> None:
   """Hand back the spend this apply took; the next apply re-proves every binding."""
   db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
-    models.OwnerInputRequest.revision == row.revision,
-    models.OwnerInputRequest.answered_revision == row.answered_revision,
     models.OwnerInputRequest.outcome_json.is_not(None)).update(
       # SQL NULL, which the spend's `is_(None)` matches; a bare None would store JSON null.
       {models.OwnerInputRequest.outcome_json: null()}, synchronize_session=False)
@@ -2967,8 +2977,8 @@ def _discard_repair(db, row, original, attempt):
     expected=previous)
 
 
-REPAIR_READ_FAILED = ("GitHub could not be read before the push, so nothing was pushed. "
-                      "Try again in a moment.")
+REPAIR_CHECKS_FAILED = ("The checks before the push could not finish, so nothing was pushed. "
+                        "Try again in a moment.")
 
 
 @contextmanager
@@ -2984,9 +2994,9 @@ def _nothing_pushed_yet():
   except ContributionSubmitError as exc:
     if exc.code:
       raise HTTPException(exc.status_code, exc.message) from exc
-    raise HTTPException(503, REPAIR_READ_FAILED) from exc
+    raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
   except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-    raise HTTPException(503, REPAIR_READ_FAILED) from exc
+    raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
 
 
 async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, approval=None) -> str | None:
