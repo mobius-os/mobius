@@ -1,5 +1,8 @@
 """Exact owner-chat status approval: stored owner answer, one irreversible spend."""
 
+import ast
+import importlib
+import inspect
 import uuid
 
 import pytest
@@ -514,12 +517,33 @@ def test_a_failure_after_a_write_started_keeps_the_card_spent(status_harness, mo
   (("api", "-X", "GET", "-X", "POST", "repos/a/b"), False),
   (("api", "graphql", "-f", "query=query{viewer{login}}", "--input", "-"), False),
   (("api", "graphql", "-f", "query=query{viewer{login}}", "--input=body.json"), False),
+  (("api", "graphql", "-f", "query=query{viewer{login}}", "-fquery=mutation{x(id:1){id}}"), False),
+  (("api", "graphql", "-f", "query=query{viewer{login}}", "--raw-field=query=mutation{x(id:1){id}}"), False),
+  (("api", "graphql", "--field=query=query{viewer{login}}"), False),
+  (("api", "graphql", "-Fquery=@file"), False),
 ])
 def test_only_a_recognised_read_leaves_the_watch_unsent(args, read):
   sent = []
   watch = WriteWatch(lambda cwd, *a, **kw: sent.append(a))
   watch(None, *args)
   assert sent == [args] and watch.close_unsent() is read
+
+
+@pytest.mark.parametrize("module", ["contribution_direct_merge", "contribution_pull_status",
+                                    "contribution_review_merge_actions", "contribution_pr_facts",
+                                    "contribution_review_public"])
+def test_a_chat_approved_action_reaches_github_only_through_the_runner_it_is_handed(module):
+  """The hand-back reads the watch over that runner, so no action module may reach GitHub another way."""
+  tree = ast.parse(inspect.getsource(importlib.import_module(f"app.{module}")))
+  imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+              for alias in node.names} | {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+  attributes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+  processes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+               and isinstance(node.value, ast.Name) and node.value.id in ("subprocess", "asyncio")}
+  assert "_gh" not in imported | attributes
+  assert not {"app.github_contribution_git", "github_contribution_git"} & imported
+  assert not {"run", "Popen", "check_output", "check_call", "call", "create_subprocess_exec",
+              "create_subprocess_shell"} & processes
 
 
 def test_a_closed_watch_never_sends_a_late_write():

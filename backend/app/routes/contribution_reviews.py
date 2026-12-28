@@ -2237,6 +2237,8 @@ def _hand_back(db, row, action: str, body, watch: WriteWatch, authorize) -> bool
       # SQL NULL, which the spend's `is_(None)` matches; a bare None would store JSON null.
       {models.OwnerInputRequest.outcome_json: null()}, synchronize_session=False)
   db.commit()
+  if updated == 1:
+    _log.info("Handed back the owner's approval %s for %s: nothing was sent to GitHub", row.id, action)
   return updated == 1
 
 

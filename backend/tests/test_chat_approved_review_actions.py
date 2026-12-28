@@ -263,6 +263,24 @@ def test_scope_card_records_the_owners_answer(removed):
   assert refused(apply, db, principal, approval_id, intent) == 409
 
 
+def test_a_refused_scope_amendment_keeps_its_card_spent(removed):
+  """A scope amendment sends nothing, so its card is never handed back, even when nothing was recorded."""
+  db, row, principal = removed
+  core_run(db, row)
+  item = row.outcomes_json[reviews.key(ITEM)]
+  intent = scope_intent(row, item)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  pending = {**item, "ready_attempt": {"id": "ready-1", "state": "unknown", "head_sha": SHA}}
+  reviews.save_outcome(db, row, reviews.key(ITEM), pending)
+  with pytest.raises(HTTPException) as caught:
+    apply(db, principal, approval_id, intent)
+  assert caught.value.status_code == 409 and routes.APPROVAL_STANDS not in str(caught.value.detail)
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}
+  db.refresh(row)
+  assert "repair_scope_amendments" not in row.outcomes_json[reviews.key(ITEM)]
+
+
 def test_a_stopped_owning_run_cannot_amend_scope(removed):
   db, row, principal = removed
   row.outcomes_json = {**row.outcomes_json, routes.REVIEW_STOP_KEY: {"state": "requested"}}

@@ -95,6 +95,11 @@ def _is_github_read(args: tuple[str, ...]) -> bool:
   if args[:1] != ("api",):
     return False
   if args[1:2] == ("graphql",):
+    # A field attached to its flag (-fquery=…, --raw-field=query=…) could carry a
+    # mutation beside a read query, so only fields given as their own argument are read.
+    if any(arg.startswith(("--field=", "--raw-field=")) or (arg[:2] in ("-f", "-F") and len(arg) > 2)
+           for arg in args):
+      return False
     queries = [arg for arg in args if arg.startswith("query=")]
     return bool(queries) and not any(arg.startswith("--input") for arg in args) and not any(
       "mutation" in query or query.startswith("query=@") for query in queries)
