@@ -977,14 +977,11 @@ def test_a_check_never_uses_the_database_on_the_event_loop(
 
   from app.database import engine
 
-  row = _command_wait(db, chat_id=_owner_chat(client, owner_token), description='check', command='probe')
+  row = _command_wait(db, chat_id=_owner_chat(client, owner_token), description='check', command='echo ready')
   row.kind = kind
   row.due_at = now_naive_utc()
   db.commit()
   on_loop = []
-
-  async def check(_command, *, wait_id=None):
-    return 0, 'ready'
 
   def record(_conn, _cursor, statement, *_rest):
     try:
@@ -993,7 +990,6 @@ def test_a_check_never_uses_the_database_on_the_event_loop(
       return
     on_loop.append(statement)
 
-  monkeypatch.setattr(chat_waits_mod, '_run_check', check)
   monkeypatch.setattr(chat_waits_mod, '_broadcast_changed', lambda _chat_id: None)
   event.listen(engine, 'before_cursor_execute', record)
   try:

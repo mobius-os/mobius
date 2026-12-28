@@ -910,15 +910,9 @@ async def _run_check(command: str, *, wait_id: str | None = None) -> tuple[int, 
   proc = None
   try:
     if wait_id is not None:
-      from app.database import SessionLocal
-
       # Register before reading durable state: an earlier cancellation is
       # visible in the row; a later one marks this active admission.
-      with SessionLocal() as db:
-        armed = db.query(models.ChatWait.id).filter(
-          models.ChatWait.id == wait_id,
-          models.ChatWait.status == "armed",
-        ).first()
+      armed = await asyncio.to_thread(_armed_wait, wait_id)
       with _ACTIVE_CHECKS_LOCK:
         if armed is None or wait_id in _CANCELLED_CHECK_IDS:
           return (-1, "check cancelled")

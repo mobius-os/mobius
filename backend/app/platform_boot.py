@@ -93,8 +93,9 @@ def unready_refusal(sha: str, *, path: Path | None = None) -> str | None:
   if recorded != sha or count < UNREADY_BOOT_LIMIT:
     return None
   return (
-    f"platform commit {sha} did not finish starting in {count} boots in a row; "
-    "setting it aside. An approved restart, or a new commit, tries again."
+    f"platform commit {sha} did not get ready in {count} boots in a row; setting "
+    "it aside. The cause can also be the database or a full disk, not the commit. "
+    "A new commit, or an approved restart from a server that is ready, tries again."
   )
 
 

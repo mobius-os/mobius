@@ -322,6 +322,16 @@ database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
 
+After two starts in a row that never got ready, the next one sets the running
+version aside (an `admit` refusal in `/data/logs/platform-boot.jsonl`): it goes
+back to the version before a just-installed update, or else serves the built-in
+copy without the partner's local changes. A damaged database or a full disk
+causes this as well as a bad version, so check `/api/ready`, free space and the
+database before editing any source. When the source was not at fault, change
+nothing in it: once the version now running is ready, one more approved restart
+tries the one that was set aside. An update that was returned has to be
+installed again.
+
 Deleting chats, or a migration that drops data, leaves free pages in the
 database file. A database created since this was added returns them by itself, in
 small steps every hour. An older one keeps them until a `VACUUM` rewrites the
