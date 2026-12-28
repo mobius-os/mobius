@@ -863,20 +863,6 @@ su -s /bin/sh mobius -c \
   "bash /app/scripts/init-cron-scaffold.sh _self-reminders '*/5 * * * *'" \
   2>/dev/null || true
 
-# Retire the former nightly agent-browser profile reaper. Profile retention is
-# owned by the hourly in-process sweeper (app/browser_profiles.py), which ships
-# with the served platform. The nightly job kept its policy in a durable
-# /data copy written only on first install, so later policy changes never
-# reached existing installs. Remove its leftover job and live crontab line; this
-# block can go once no supported install predates its removal.
-if [ -e /data/apps/_profile-cleanup ]; then
-  if PC_CRON=$(crontab -u mobius -l 2>/dev/null); then
-    printf '%s\n' "$PC_CRON" | grep -vF /data/apps/_profile-cleanup/job.sh \
-      | crontab -u mobius - 2>/dev/null || true
-  fi
-  rm -rf /data/apps/_profile-cleanup /data/cron-logs/_profile-cleanup.log
-fi
-
 # Never execute app-owned init-cron.sh at boot. Older files are declarations,
 # not trusted code: FastAPI lifespan parses their effective ENTRY (or the
 # manifest schedule) and rewrites both the durable file and live crontab through
