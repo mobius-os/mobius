@@ -1518,8 +1518,9 @@ def _call_remember_for_project(arguments: dict[str, Any]) -> str:
   )
   if saved["changed"]:
     answer += (
-      f" What looked like a key was taken out: {saved['saved']!r}. If it was something "
-      "else, such as a long file path, save it again in shorter pieces."
+      f" What looked like a key was taken out: {saved['saved']!r}. If it was no secret "
+      "but a link, an id or a long path, write it in a project file and save a fact "
+      "that names the file."
     )
   return answer
 
