@@ -218,6 +218,10 @@ def test_the_registry_is_bound_once():
   for second in ("_SCHEMA_MIGRATIONS = ()\n", "_SCHEMA_MIGRATIONS += ()\n"):
     with pytest.raises(SystemExit):
       guard.inspect_history(registry + second, source="two.py")
+  with pytest.raises(SystemExit):  # A list could still change after the literal.
+    guard.inspect_history(
+      'def _one(eng): pass\n_SCHEMA_MIGRATIONS = [("0001_one", _one)]\n', source="list.py",
+    )
 
 
 def test_a_floor_id_is_never_registered_again():

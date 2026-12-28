@@ -20,7 +20,9 @@ Raising the floor is an edit to the constants below; COMPATIBILITY.md,
 
 import logging
 import os
+import re
 import sqlite3
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -191,9 +193,22 @@ FLOOR_MIGRATIONS = frozenset({
 })
 
 
-# A row in any of these means the database is in use, not new. Boot records the
-# whole ledger before it writes one.
-IN_USE_TABLES = ("owner", "chats", "apps", "projects")
+# The only tables a first start fills before its ledger is complete: the ledger,
+# the bookkeeping of the search index and of the one v0.0.4 replaced while it
+# set up, SQLite's own, and an old migration's marker.
+_SETUP_TABLES = re.compile(
+  r"schema_migrations|chat_search_(entries_)?fts(_\w+)?|sqlite_\w+|goal_identity_0086_snapshot"
+)
+
+
+def holds_saved_data(execute: Callable[[str], Iterable[Sequence]]) -> bool:
+  """Whether any table has a row that setting up a new database did not write."""
+  tables = [name for (name,) in execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+  return any(
+    row[0]
+    for table in tables if not _SETUP_TABLES.fullmatch(table)
+    for row in execute(f'SELECT EXISTS (SELECT 1 FROM "{table}")')
+  )
 
 
 @dataclass(frozen=True)
@@ -215,8 +230,8 @@ class DataFloorRefusal:
 def data_floor_refusal(database_url: str) -> DataFloorRefusal | None:
   """Why this version must not start on the configured database, or None.
 
-  A missing database, or one in which nothing was ever saved (no row in any of
-  ``IN_USE_TABLES``), is a new install. That includes a first start cut off
+  A missing database, or one in which nothing was ever saved
+  (``holds_saved_data``), is a new install. That includes a first start cut off
   between creating the tables and recording the migrations. A database in use
   without a ledger is older than the ledger itself, or only part of a backup,
   and is missing every ID.
@@ -286,18 +301,11 @@ def _read_ledger(path: Path, mode: str) -> set[str] | None:
     f"file:{quote(os.fspath(path))}?{mode}", uri=True, timeout=5,
   )
   try:
-    tables = {
-      name for (name,) in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table'"
-      )
-    }
-    if not any(
-      table in tables
-      and connection.execute(f"SELECT EXISTS (SELECT 1 FROM {table})").fetchone()[0]
-      for table in IN_USE_TABLES
-    ):
+    if not holds_saved_data(connection.execute):
       return None
-    if "schema_migrations" not in tables:
+    if not connection.execute(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    ).fetchone():
       return set()
     return {
       version for (version,) in connection.execute(

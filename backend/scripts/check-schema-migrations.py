@@ -65,13 +65,13 @@ def _only_binding(module: ast.Module, name: str) -> ast.expr | None:
 
 def _registry(module: ast.Module) -> list[tuple[str, str]]:
   registry = _only_binding(module, "_SCHEMA_MIGRATIONS")
-  if not isinstance(registry, (ast.Tuple, ast.List)):
-    fail("_SCHEMA_MIGRATIONS must be bound once, as a literal ordered sequence")
+  if not isinstance(registry, ast.Tuple):
+    fail("_SCHEMA_MIGRATIONS must be bound once, as a literal tuple")
 
   entries: list[tuple[str, str]] = []
   for item in registry.elts:
     if (
-      not isinstance(item, (ast.Tuple, ast.List))
+      not isinstance(item, ast.Tuple)
       or len(item.elts) != 2
       or not isinstance(item.elts[0], ast.Constant)
       or not isinstance(item.elts[0].value, str)

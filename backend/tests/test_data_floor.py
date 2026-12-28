@@ -125,15 +125,15 @@ def test_a_first_start_cut_off_during_its_migrations_can_continue(tmp_path):
     assert data_floor_refusal(_url(path)) is None
 
 
-@pytest.mark.parametrize("table", ["chats", "apps", "projects"])
+@pytest.mark.parametrize("table", ["chats", "received_project_invites", "a table"])
 def test_saved_data_without_an_owner_is_not_a_new_install(tmp_path, table):
   """Part of a backup: recording the ledger would hide the work it lacks."""
   for name, ledger in (("no-ledger.db", None), ("part.db", {FIRST_ID})):
     path = _database(tmp_path / name, ledger, owned=False)
     with sqlite3.connect(path) as connection:
-      connection.execute(f"CREATE TABLE {table} (id TEXT PRIMARY KEY)")
+      connection.execute(f'CREATE TABLE "{table}" (id TEXT PRIMARY KEY)')
       assert data_floor_refusal(_url(path)) is None
-      connection.execute(f"INSERT INTO {table} VALUES ('kept')")
+      connection.execute(f"INSERT INTO \"{table}\" VALUES ('kept')")
     assert data_floor_refusal(_url(path)).reason == "data_floor_not_met"
 
 

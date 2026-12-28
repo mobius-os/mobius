@@ -180,6 +180,8 @@ def test_a_first_start_the_floor_release_began_can_finish_here(tmp_path, monkeyp
     connection.execute("DELETE FROM schema_migrations WHERE version NOT IN "
                        "(SELECT version FROM schema_migrations ORDER BY version LIMIT ?)",
                        (recorded,))
+    # Its migrations made this index, which fills its own tables, then replaced it.
+    connection.execute("CREATE VIRTUAL TABLE chat_search_fts USING fts5(text)")
   assert data_floor_refusal(f"sqlite:///{path}") is None
   eng = create_engine(f"sqlite:///{path}")
   models.Base.metadata.create_all(bind=eng)

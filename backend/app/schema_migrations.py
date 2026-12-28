@@ -16,7 +16,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.data_floor import FLOOR_MIGRATIONS, FLOOR_VERSION, IN_USE_TABLES
+from app.data_floor import FLOOR_MIGRATIONS, FLOOR_VERSION, holds_saved_data
 from app.database import Base
 from app.schema_baseline import install_baseline
 
@@ -227,13 +227,8 @@ def _prepare_new_database(eng, missing: set[str]) -> None:
   Nothing here can bring it up, so it is refused, not recorded as at the floor
   (boot's floor check normally refuses it first).
   """
-  from sqlalchemy import text
-
   with eng.connect() as conn:
-    in_use = any(
-      conn.execute(text(f"SELECT EXISTS (SELECT 1 FROM {table})")).scalar()
-      for table in IN_USE_TABLES
-    )
+    in_use = holds_saved_data(conn.exec_driver_sql)
   if in_use:
     raise RuntimeError(
       f"data_floor_not_met: this database holds data but lacks "
