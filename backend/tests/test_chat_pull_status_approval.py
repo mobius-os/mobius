@@ -5,7 +5,7 @@ import uuid
 import pytest
 from fastapi import HTTPException
 
-from app import models, owner_input_requests as requests
+from app import models, owner_input_requests as requests, owner_typed_messages, transcript_rows
 from app.chat_writer import create_chat
 from app.contribution_errors import ContributionSubmitError
 from app.contribution_review_effects import NotDispatched, WriteWatch
@@ -544,6 +544,48 @@ def test_a_status_action_refused_before_its_write_leaves_the_card_usable(client,
   busy = apply(client, auth, approval_id, body)
   assert busy.status_code == 409 and routes.APPROVAL_STANDS in busy.text
   assert github.writes_seen == [] and _outcome(db, approval_id) is None
+
+
+def test_an_unexpected_failure_before_the_merge_is_a_503_that_keeps_the_card(client, chat, db, monkeypatch):
+  auth, github, body, approval_id = _merge_card(client, chat, db, monkeypatch, "merge-crash")
+  real = routes.direct_merge.merge_exact_pull
+
+  async def crashes(*_args, **_kwargs):
+    raise RuntimeError("a bug before the write")
+
+  monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", crashes)
+  failed = apply(client, auth, approval_id, body)
+  assert failed.status_code == 503 and routes.APPROVAL_STANDS in failed.text
+  assert github.merges == [] and _outcome(db, approval_id) is None
+  monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", real)
+  assert apply(client, auth, approval_id, body).status_code == 200
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
+def test_an_approval_given_in_the_owners_message_is_handed_back_too(status_harness, monkeypatch):
+  """Nothing sent: the cited message's approval stays usable, and the next apply proves the message again."""
+  client, chat, db, auth, calls = status_harness
+  message = {"role": "user", "content": "Close it.", "ts": 5, "cid": "close-it"}
+  owner_typed_messages.stamp(chat.id, message, db.query(models.Owner).one().id)
+  transcript_rows.append(db, chat.id, message)
+  db.commit()
+  body = intent("close")
+  approval_id = ask(client, auth, {**body, "owner_message": {"chat_id": chat.id, "cid": "close-it"}})
+  assert db.get(models.OwnerInputRequest, approval_id).answered_by == requests.OWNER_MESSAGE_ANSWER
+  real = routes.pull_status.change_pull_status
+
+  async def refuses(_gh, _cwd, _name, _body, authorize, *_args, **_kwargs):
+    authorize()
+    raise HTTPException(409, "Busy for now.")
+
+  monkeypatch.setattr(routes.pull_status, "change_pull_status", refuses)
+  refused = apply(client, auth, approval_id, body)
+  assert refused.status_code == 409 and routes.APPROVAL_STANDS in refused.text
+  assert calls == [] and _outcome(db, approval_id) is None
+  monkeypatch.setattr(routes.pull_status, "change_pull_status", real)
+  done = apply(client, auth, approval_id, body)
+  assert done.status_code == 200 and done.json()["owner_message"]["cid"] == "close-it"
+  assert calls == [("close", body["payload"])]
 
 
 def test_an_approval_withdrawn_during_the_action_is_not_handed_back(client, chat, db, monkeypatch):

@@ -2204,7 +2204,8 @@ def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
   before the push, and only one still waiting for the owner's decision was
   never sent and can be pushed again. A refusal after arming drops the attempt,
   so there is nothing left to apply and the approval stays spent. A scope
-  amendment sends nothing by design; its approval is spent on recording it.
+  amendment sends nothing by design, and its approval is never handed back:
+  the apply spends it whether or not the amendment was recorded.
   """
   if action == "repair-scope":
     return False
@@ -2220,7 +2221,9 @@ def _hand_back(db, row, action: str, body, watch: WriteWatch, authorize) -> bool
   """Undo this apply's spend when nothing was sent and the approval itself still holds.
 
   A withdrawn, replaced or released approval stays spent. The next apply
-  re-proves every binding.
+  re-proves every binding. Whether anything was sent is read from the watch
+  over the ``gh`` this apply handed the action, so an action must reach GitHub
+  only through it.
   """
   if not _chat_action_unsent(db, action, body, watch):
     return False
@@ -2996,7 +2999,7 @@ def _nothing_pushed_yet():
       raise HTTPException(exc.status_code, exc.message) from exc
     _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
     raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
-  except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+  except (OSError, subprocess.SubprocessError, ValueError) as exc:  # ValueError covers bad JSON
     _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
     raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
 
@@ -3060,8 +3063,12 @@ def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> st
     reviews.REPAIR_PROPOSED: (f"The push of your repair of {pr} was refused before anything reached GitHub. "
                               f"{blocked or 'The item summary says why.'} The proposal still stands: do not "
                               f"propose it again. {again}"),
-  }.get(attempt.get("state"), f"The owner's push of your repair of {pr} was refused before anything reached "
-                              f"GitHub, and the proposal was dropped. {blocked or 'The item summary says why.'} "
+    # GitHub received the push and refused to update the branch; the proposal is dropped.
+    "rejected": (f"GitHub refused the push of your repair of {pr}, so the branch did not change and the "
+                 f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
+                 "still applies."),
+  }.get(attempt.get("state"), f"The push of your repair of {pr} was refused before anything reached GitHub, "
+                              f"and the proposal was dropped. {blocked or 'The item summary says why.'} "
                               "Propose again only if it still applies.")
 
 
@@ -3072,10 +3079,12 @@ async def decide_repair(app_id: int | None, run_id: str, body: RepairDecision,
   """The owner's own push or discard of one exact repair the run proposed.
 
   200 {run, repair, resumed, blocked?}: `repair` is the attempt as saved now
-  (pushed, push_unknown, discarded, or absent when a pre-dispatch refusal
-  released it), `resumed` whether the run's conversation was woken with the
-  decision. 403 for any agent bearer; 409 when the proposal was already
-  decided, no longer matches the PR's version, or the PR machine refuses.
+  (pushed, push_unknown, discarded, rejected when GitHub refused the push, or
+  absent when a pre-dispatch refusal released it), `resumed` whether the run's
+  conversation was woken with the decision. 403 for any agent bearer; 409 when
+  the proposal was already decided, no longer matches the PR's version, or the
+  PR machine refuses; 503 when the read-only checks before the push could not
+  finish, so nothing was pushed and the proposal still stands.
   """
   _require_owner_hands(principal, "Only you can push or discard a repair. An agent cannot approve its own push.")
   owner_grants.consume_owner_grant(db, principal, app_id, "repair", body, run_id=run_id)
@@ -3097,8 +3106,8 @@ async def _repair_decided(db, row, original, target, attempt, blocked, *, resume
   db.refresh(row)
   item = row.outcomes_json[reviews.key(original)]
   saved = next((a for a in item.get("repair_attempts", []) if a.get("id") == attempt["id"]), None)
-  if saved is None:
-    # A refusal proved before the push released the attempt; its reason is the item's summary.
+  if saved is None or saved.get("state") == "rejected":
+    # A refusal released or rejected the attempt; its reason is the item's summary.
     blocked = blocked or item.get("summary")
   # A dropped attempt is gone, whatever state the proposal had before the push.
   note = _repair_resume_note(target, saved or {**attempt, "state": "released"}, blocked, owner_tap=resume)

@@ -435,6 +435,23 @@ def test_a_push_refused_after_it_was_armed_drops_the_proposal_and_spends_the_car
   assert "Propose again only if it still applies." in result["next"] and "checkout changed" in result["next"]
 
 
+def test_a_push_github_refused_spends_the_card_and_says_github_saw_it(proposed, monkeypatch):
+  """GitHub received the push and kept the branch as it was: never told it was refused before reaching GitHub."""
+  db, row, principal, attempt, _pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  monkeypatch.setattr(repairs, "push_repair", lambda *a, **kw: DispatchResult(
+    "not_dispatched", receipt={"kind": "remote_ref_rejection", "head_sha": attempt["head_sha"]},
+    reason="GitHub rejected the exact repair ref."))
+  result = apply(db, principal, approval_id, intent)
+  assert result["repair"]["state"] == "rejected" and "approval" not in result
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}
+  assert "GitHub refused the push" in result["next"] and "before anything reached GitHub" not in result["next"]
+  assert "GitHub rejected the exact repair ref." in result["next"]
+  assert "Propose again only if it still applies." in result["next"]
+
+
 @pytest.mark.parametrize("released", [False, True])
 def test_a_push_held_by_other_work_hands_the_card_back_only_while_it_still_holds(proposed, monkeypatch, released):
   db, row, principal, attempt, pushes = proposed
@@ -487,11 +504,13 @@ def test_an_owner_tap_held_by_other_work_wakes_the_agent_with_the_reason_alone(p
   assert "the owner pushes it again" in note and "approval" not in note and "this answer" not in note
 
 
-def test_an_owner_tap_whose_checks_cannot_read_github_is_a_clear_503_and_pushes_nothing(proposed, monkeypatch):
+@pytest.mark.parametrize("failure", [OSError("network is unreachable"), ValueError("not JSON")])
+def test_an_owner_tap_whose_checks_cannot_read_github_is_a_clear_503_and_pushes_nothing(proposed, monkeypatch,
+                                                                                         failure):
   db, row, principal, attempt, pushes = proposed
 
   def unavailable(*_args, **_kwargs):
-    raise OSError("network is unreachable")
+    raise failure
 
   monkeypatch.setattr(reviews, "current_pull", unavailable)
   with pytest.raises(HTTPException) as caught:
