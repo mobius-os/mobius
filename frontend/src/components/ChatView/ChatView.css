@@ -4797,12 +4797,25 @@
 /* The Goal's line fills the rail's padding, so it lights up edge to edge as
    the other rows do. */
 .chat__progress-rail > .chat__progress-step--toggle {
+  --line-top: 7px;
+  --line-bottom: 7px;
   max-width: none;
-  margin: -7px -12px;
-  padding: 7px 12px;
+  margin: calc(0px - var(--line-top)) -12px calc(0px - var(--line-bottom));
+  padding: var(--line-top) 12px var(--line-bottom);
   border-radius: 0;
 }
-.chat__progress-rail > .chat__progress-step--toggle:focus-visible { outline-offset: -2px; }
+/* Beside an error or a build step it leaves some of the row gap. */
+.chat__progress-rail > .chat__progress-error + .chat__progress-step--toggle { --line-top: 3px; }
+.chat__progress-rail > .chat__progress-step--toggle:not(:last-child) { --line-bottom: 3px; }
+/* Beside a ×, the button still fills the line, so a click anywhere that lights
+   up acts. */
+.chat__progress-rail > .chat__progress-step--clearable > .chat__progress-step--button {
+  align-self: stretch;
+  margin: calc(0px - var(--line-top)) 0 calc(0px - var(--line-bottom)) -12px;
+  padding: var(--line-top) 4px var(--line-bottom) 12px;
+}
+.chat__progress-rail > .chat__progress-step--toggle:focus-visible,
+.chat__progress-rail > .chat__progress-step--clearable > .chat__progress-step--button:focus-visible { outline-offset: -2px; }
 
 /* × that ends a foot row (Goal clear, Stop waiting): a 12px glyph in a 32px
    hit area. Armed, the same footprint shows a ✓ on a light tint until the
@@ -5163,10 +5176,11 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    whole row, its buttons included, up to the card's edges. Fine pointers only:
    a touch tap leaves :hover on the tapped row until the next tap elsewhere. A
    wash over the row's own fill, so it shows on any card colour and a pinned
-   line stays opaque. A helper's row brings the same wash (SubagentChips.css). */
+   line stays opaque. A wait with an action beside it lights up as a whole card. A
+   helper's row brings the same wash (SubagentChips.css). */
 @media (hover: hover) and (pointer: fine) {
   .chat__progress-rail > .chat__progress-step--toggle:hover,
-  .chat__wait-line:hover,
+  .chat__wait-card:not(:has(> .chat__wait-action)) > .chat__wait-line:hover,
   .chat__handoff-summary > .chat__wait-summary:hover,
   .chat__wait-card:has(> .chat__wait-action):hover,
   .queued__bar:hover,
@@ -5174,8 +5188,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
     --foot-row-wash: color-mix(in srgb, var(--text) 5%, transparent);
     background-image: linear-gradient(var(--foot-row-wash), var(--foot-row-wash));
   }
-  /* Its card is lit already. */
-  .chat__wait-card:has(> .chat__wait-action) > .chat__wait-line:hover { background-image: none; }
 }
 
 .chat__handoff-list > div,

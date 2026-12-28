@@ -56,14 +56,14 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false, helperChats = false, touch = false, before = null }) {
+async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false, helperChats = false, recovery = false, steps = false, touch = false, before = null }) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, hasTouch: touch, reducedMotion: still ? 'reduce' : 'no-preference' })
   const page = await context.newPage()
   if (helperChats) await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({ json: route.request().url().includes('/helpers/')
     ? { status: 'running', provider: 'claude', blocks: [{ type: 'text', content: 'Reading the current screens.' }] } : {} }))
   await before?.(page)
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-  await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}&objective=${encodeURIComponent(objective)}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}`)
+  await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}&objective=${encodeURIComponent(objective)}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}${recovery ? '&recovery=1' : ''}${steps ? '&steps=1' : ''}`)
   await page.waitForSelector(ready, { timeout: 60000 })
   return { context, page }
 }
@@ -912,18 +912,22 @@ test('every row lights up the same way under a mouse, buttons included, up to th
   ]
   // An open wait's line is pinned over its details.
   const PINNED = [['open wait', '.chat__wait-line']]
+  // With "View recovery" beside its line, the whole card is the row.
+  const RECOVERY = [['wait with an action', '.chat__wait-line']]
   const SHOWN = [
     [{ helpers: 2, waits: 2, queue, ready: '.chat__handoff-summary button' }, '.chat__handoff-summary button', LIST],
     [{ waits: 1 }, '.chat__wait-summary', PINNED],
+    [{ recovery: true }, null, RECOVERY],
+    [{ recovery: true }, '.chat__wait-summary', RECOVERY],
   ]
   for (const width of [1280, 390]) for (const card of ['rgb(20, 20, 20)', 'rgb(60, 60, 60)']) {
     const fills = []
     for (const [holds, opener, rows] of SHOWN) {
       const { context, page } = await open({ width, height: 700, ...holds })
       try {
-        await page.locator(opener).first().click()
+        if (opener) await page.locator(opener).first().click()
         await page.evaluate(fill => {
-          for (const el of document.querySelectorAll('.chat__progress-rail, .chat__wait-card, .queued')) el.style.background = fill
+          for (const el of document.querySelectorAll('.chat__progress-rail, .chat__wait-card, .queued')) el.style.backgroundColor = fill
         }, card)
         await settled(page)
         for (const [name, selector] of rows) {
@@ -945,7 +949,7 @@ test('every row lights up the same way under a mouse, buttons included, up to th
             fills.push(Number(lit[0].split(',')[0]))
           }
           // A helper's row sits inset in its card.
-          if (name !== 'one helper') assert.deepEqual(await row.evaluate(el => {
+          if (!['one helper', 'wait with an action'].includes(name)) assert.deepEqual(await row.evaluate(el => {
             const line = el.getBoundingClientRect()
             const around = el.closest('.chat__progress-rail, .chat__wait-card, .queued').getBoundingClientRect()
             const border = el.classList.contains('chat__wait-card') ? 1 : 0
@@ -956,5 +960,26 @@ test('every row lights up the same way under a mouse, buttons included, up to th
     }
     // One step apart is rounding between two ways of laying the same wash.
     assert.ok(Math.max(...fills) - Math.min(...fills) <= 1, `all rows wear one highlight: ${fills.join(' ')}`)
+  }
+})
+
+test('a click anywhere on the lit Goal line opens it, and the line keeps clear of a build step below', { skip }, async () => {
+  for (const width of [1280, 390]) for (const steps of [false, true]) {
+    const { context, page } = await open({ width, height: 700, steps, ready: '.chat__progress-step--clearable' })
+    try {
+      const line = page.locator('.chat__progress-step--clearable')
+      const toggle = line.locator('button[aria-expanded]')
+      await settled(page)
+      for (const [edge, at] of [['top', box => [box.x + 80, box.y + 1]], ['bottom', box => [box.x + 80, box.y + box.height - 2]], ['left', box => [box.x + 2, box.y + box.height / 2]]]) {
+        const before = await toggle.getAttribute('aria-expanded')
+        await page.mouse.click(...at(await line.boundingBox()))
+        await settled(page)
+        assert.notEqual(await toggle.getAttribute('aria-expanded'), before, `${edge} edge at ${width}px${steps ? ' above a step' : ''}`)
+      }
+      if (steps) {
+        const [lineBox, step] = [await line.boundingBox(), await page.locator('.chat__progress-step').last().boundingBox()]
+        assert.ok(step.y - (lineBox.y + lineBox.height) >= 2, 'the lit line leaves space above the step')
+      }
+    } finally { await context.close() }
   }
 })
