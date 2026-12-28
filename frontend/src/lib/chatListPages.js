@@ -223,28 +223,34 @@ async function asListRead(run, callerSignal) {
   }
 }
 
-async function listRows(res, label) {
+// `signal` belongs to this read. With `timeoutMs`, apiFetch stops relaying an
+// abort once the headers are in, so a body that stalls has to be left here.
+async function listRows(res, label, signal) {
   if (!res.ok) throw new Error(`${label} ${res.status}`)
-  const data = await res.json()
+  signal.throwIfAborted()
+  const aborted = new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  })
+  const data = await Promise.race([aborted, res.json()])
   return Array.isArray(data) ? data : []
 }
 
-async function fetchChatListPage({ cursor = null, archived = false } = {}, options = {}) {
+async function fetchChatListPage({ cursor = null, archived = false }, options) {
   const query = new URLSearchParams()
   if (cursor) query.set('cursor', cursor)
   if (archived) query.set('archived', 'true')
   const res = await api.chats.list(options, query.toString())
-  const rows = await listRows(res, 'chats fetch failed:')
+  const rows = await listRows(res, 'chats fetch failed:', options.signal)
   return { rows, nextCursor: res.headers?.get?.(CHAT_LIST_NEXT_CURSOR_HEADER) || null }
 }
 
-async function fetchChatRowsById(ids, { signal, timeoutMs } = {}) {
+async function fetchChatRowsById(ids, { signal, timeoutMs }) {
   const rows = []
   for (let at = 0; at < ids.length; at += MAX_ROW_IDS_PER_READ) {
     const res = await api.chats.rows(ids.slice(at, at + MAX_ROW_IDS_PER_READ), {
       signal, timeoutMs, cache: 'no-store',
     })
-    rows.push(...await listRows(res, 'chat rows fetch failed:'))
+    rows.push(...await listRows(res, 'chat rows fetch failed:', signal))
   }
   return rows
 }

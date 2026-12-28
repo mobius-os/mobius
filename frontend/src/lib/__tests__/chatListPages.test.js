@@ -200,8 +200,11 @@ test('list reads work without AbortSignal.any, which iOS has only from 17.4', as
 })
 
 test('an absent chat whose read never answers can be asked for again', async (t) => {
-  const deadline = new AbortController()
-  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  const deadlines = []
+  t.mock.method(AbortSignal, 'timeout', () => {
+    deadlines.push(new AbortController())
+    return deadlines.at(-1).signal
+  })
   const reads = t.mock.method(api.chats, 'rows', (ids, options) => untilAborted(options))
   const client = new QueryClient()
   t.after(() => client.clear())
@@ -210,7 +213,7 @@ test('an absent chat whose read never answers can be asked for again', async (t)
   const abandoned = fillAbsentRows(client, ['absent'])
   await fillAbsentRows(client, ['absent'])
   assert.equal(reads.mock.callCount(), 1, 'one read at a time')
-  deadline.abort()
+  deadlines[0].abort()
   await abandoned
   reads.mock.mockImplementation(async () => Response.json([chat('absent', 1)]))
   await fillAbsentRows(client, ['absent'])
