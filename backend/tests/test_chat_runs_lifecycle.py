@@ -174,3 +174,35 @@ def test_orphan_sweep_does_not_mask_a_failed_destructive_reconcile(monkeypatch):
     "orphan sweep must NOT flip a record whose chat is still authoritatively "
     "running — that would mask the failed reconcile"
   )
+
+
+def test_finishing_a_run_retires_a_saved_reply_with_nothing_to_show():
+  from app.chat_writer import FinishRun
+
+  compacting = {"type": "context_compaction", "status": "running"}
+  text = {"type": "text", "content": "Half an answer"}
+  for chat_id, blocks, kept in (
+    ("stopped-compacting", [compacting], False),
+    ("stopped-answering", [compacting, text], True),
+  ):
+    run_id = f"rt-{chat_id}"
+    _seed_chat(chat_id, messages=[{"role": "user", "content": "Go on.", "ts": 1}])
+    _seed_run(run_id, chat_id)
+    db = SessionLocal()
+    try:
+      db.get(models.Chat, chat_id).live_assistant = {
+        "role": "assistant", "id": run_id, "ts": 2, "blocks": blocks,
+      }
+      db.commit()
+    finally:
+      db.close()
+
+    get_writer().submit(FinishRun(
+      chat_id=chat_id, run_token=run_id, terminal_status="stopped",
+    )).result(timeout=5)
+
+    db = SessionLocal()
+    try:
+      assert bool(db.get(models.Chat, chat_id).live_assistant) is kept
+    finally:
+      db.close()

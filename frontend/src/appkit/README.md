@@ -13,7 +13,8 @@ import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } f
   bundled into the app's single module. The frame fetches nothing at run time,
   and the iframe sandbox, CSP, permissions and offline behaviour stay as they
   are.
-- **Updates:** a kit change reaches an app at its next apply. To move every installed app at
+- **Updates:** a kit change reaches an app at its next apply (apply now counts
+  a different compiled bundle as a change). To move every installed app at
   once, raise `COMPILED_RUNTIME_ARTIFACT_REVISION`; boot recompiles them.
 - **Version:** `VERSION` (exported) and `data-version` on `<style id="mobius-ui">`.
   Raise the minor number for a new part or prop, the major one for a removed
@@ -21,11 +22,15 @@ import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } f
   carries its own copy until it is rebuilt.
 - **Look:** colours are the live theme's variables (`--bg`, `--surface`,
   `--text`, `--btn-fill`, `--sel-fill`, `--accent`…), so a theme change
-  re-colours an open kit app. Shapes, space and type read the `--m-` tokens;
-  each read carries the shell's value as its fallback.
+  re-colours an open kit app. Shapes, space and type read the `--m-` tokens,
+  which the frame defines with the shell's values (`public/app-frame.html`;
+  `scripts/check-app-frame-tokens.mjs` keeps them equal to `src/index.css`).
 - **Overrides:** the kit's stylesheet is unlayered and sits before the app's
   styles, so an app rule of the same weight wins. Add a class next to the
   `m-` class to adjust a part; do not copy it.
+- **Check:** `validate-app.py` prints `[WARN ] ui:` lines for hand-built kit
+  parts, raw colours, text under 12px and the Sparkle mark (it means the
+  agent is thinking). Mark a deliberate exception with `mobius-ui: allow`.
 
 ## Parts
 
@@ -34,13 +39,16 @@ Every part takes `className`; the ones built on one element pass other props to 
 ### Layout
 | Part | Props |
 |---|---|
-| `AppShell` | `header`, `width` (`read`/`wide`/`full`), `children`, `bodyClassName`, `bodyRef`. Root of the app. |
+| `AppShell` | `header`, `bottomNav`, `width` (`read`/`wide`/`full`), `children`, `bodyClassName`, `bodyRef`. Root of the app, holds the toast region. |
 | `AppHeader` | `title`, `subtitle`, `icon` (34px slot), `actions`, `as` (h1), children = a row below that stays in place (tabs, search). Title at 62px from the edge. A screen opened from another one gives `back={{ label, onClick }}` instead of a title, and starts its content with `<PageHeader large>`. |
 | `PageHeader` | `title`, `description`, `actions`, `as` (h2). `large`: the 28px h1 of a screen under `AppHeader`'s `back`, with an optional `icon` beside it. |
 | `ContentContainer` | The column of `AppShell`'s `width`. Edge 16, 24 from 521px. |
 | `Section` | `title`, `description`, `actions` |
 | `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as`. A column stretches its children, buttons too; `align="start"` keeps their own width. |
 | `Grid` | `min` column width (160), `gap` |
+| `SplitPane` | `side`, `show` (`main`/`side` when narrow), `sideWidth` (320) |
+| `Toolbar` | `label`; `Toolbar.Spacer` pushes the rest to the end |
+| `BottomNavigation` | `items` `[{ id, label, icon }]`, `value`, `onChange(id)`, `label` |
 
 ### Controls
 | Part | Props |
@@ -63,9 +71,14 @@ Every part takes `className`; the ones built on one element pass other props to 
 |---|---|
 | `Card` | `title`, `onClick` (whole card is one button), `selected`, `disabled`, `variant`. Words with values or bold parts in them stay one text block. |
 | `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row, e.g. `Switch`) |
+| `Avatar` | `name` (initials), `src`, `size` (32) |
 | `AppIcon` | `name`, `src`, `size` (40) |
 | `Badge` | `tone` `count`/`success`/`warning`/`danger` |
 | `StatusIndicator` | `state` `idle`/`running`/`waiting`/`success`/`error`, `label`. Always a word with the dot. |
+| `Divider` | `orientation` |
+| `Table` | `columns` `[{ key, label, numeric, render }]`, `rows`, `caption`, `empty` |
+| `CodeBlock` | `code`, `language`, `title`, `copy` |
+| `FilePreview` | `name`, `size` (bytes), `src`, `meta`, `actions` |
 
 ### Overlays
 | Part | Props |
@@ -81,8 +94,12 @@ Every part takes `className`; the ones built on one element pass other props to 
 ### Feedback
 | Part | Props |
 |---|---|
+| `useToast()` | `show(text, { tone, action: { label, onClick }, timeout })`, `dismiss(id)`; inside `AppShell` (or `ToastProvider`). `timeout` is in milliseconds; `0` keeps the toast until it is dismissed. Shown above an open dialog; waits while it is hovered or focused. |
+| `Banner` | `tone`, `action`, `onDismiss`, `dismissLabel` |
 | `Alert` | `tone` `info`/`success`/`warning`/`danger`, `title`, `actions` |
 | `Spinner` | `size`, `label` |
+| `Skeleton` | `width`, `height`, `radius` |
+| `ProgressBar` | `value` 0–100 (none: indeterminate), `label` |
 | `EmptyState` | `title`, `icon`, `actions`, children (one line of help) |
 | `ErrorState` | `title`, `onRetry`, `retryLabel`, `actions` |
 | `LoadingState` | `label` |

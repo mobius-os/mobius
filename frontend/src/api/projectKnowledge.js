@@ -8,6 +8,12 @@ const base = projectId => `/projects/${encodeURIComponent(projectId)}/knowledge`
 
 export const projectKnowledge = {
   read: (projectId, { signal } = {}) => apiFetch(base(projectId), { signal }),
+  // The project's shared memory as linked notes (project_notes).
+  notes: (projectId, { signal } = {}) => apiFetch(`${base(projectId)}/notes`, { signal }),
+  // The owner has the facts agents saved filed into notes now, not tonight.
+  fileFacts: projectId => apiFetch(`${base(projectId)}/notes/file-facts`, { method: 'POST' }),
+  // Take a saved fact back before it becomes a note.
+  removeFact: (projectId, factId) => apiFetch(`${base(projectId)}/notes/waiting/${factId}`, { method: 'DELETE' }),
   // The owner lets the project's agents use general memory, or not.
   setGeneralMemory: (projectId, enabled) => apiFetch(`${base(projectId)}/general-memory`, {
     method: 'PUT', body: JSON.stringify({ enabled }),

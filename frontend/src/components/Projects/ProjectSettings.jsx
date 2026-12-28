@@ -24,6 +24,7 @@ import GeneralMemorySwitch from './GeneralMemorySwitch.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { draftName, knowledgeQuery } from './ProjectInstructions.jsx'
+import { isNotePath } from './notes/notesModel.js'
 import '../SettingsView/settingsButtons.css'
 import '../SettingsView/SettingsView.css'
 import '../SettingsView/SettingsPage.css'
@@ -33,7 +34,7 @@ import './ProjectSettings.css'
 // and the line under its name.
 const PAGES = {
   instructions: { Icon: FileText, title: 'Instructions', copy: 'Agents always follow these.' },
-  memory: { Icon: BookOpen, title: 'Memory', copy: 'Shared notes agents add to.' },
+  memory: { Icon: BookOpen, title: 'Memory', copy: 'Notes agents add as they work here.' },
   skills: { Icon: Sparkles, title: 'Skills', copy: 'An agent uses one when its description fits the task.' },
   people: { Icon: Users, title: 'People', copy: COLLABORATOR_INTRO },
   'version-control': { Icon: GitBranch, title: 'History and GitHub', copy: 'Nothing is sent to GitHub on its own.' },
@@ -223,6 +224,10 @@ export default function ProjectSettings({
   canShare = true,
   // GitHub: a contribution chat opens beside Settings.
   onOpenChat = null,
+  // Its tab is in front: what a page opens over the project closes with it.
+  shown = true,
+  // Starts a chat about one memory note; null for who cannot chat here.
+  onDiscussNote = null,
   // A member's view of someone else's project (ProjectWorkspace).
   membership = null,
 }) {
@@ -248,11 +253,8 @@ export default function ProjectSettings({
     return next
   }), [])
   const unsavedNames = [...unsaved.values()]
-  const isUnsaved = {
-    instructions: unsavedNames.includes('Instructions'),
-    memory: unsavedNames.includes('Memory'),
-    skills: unsavedNames.some(name => name !== 'Instructions' && name !== 'Memory'),
-  }
+  const unsavedPages = new Set([...unsaved].map(([path, name]) => (
+    name === 'Memory' || isNotePath(path) ? 'memory' : name === 'Instructions' ? 'instructions' : 'skills')))
 
   // A page opens at its top with its Back in reach of the keyboard, and Back
   // returns to the row that opened it, where the list was.
@@ -272,20 +274,21 @@ export default function ProjectSettings({
   }, [page])
   const openPage = id => { listTopRef.current = scrollRef.current?.scrollTop || 0; onSection(id) }
   const [actionsNode, setActionsNode] = useState(null)
-  const row = (id, sub) => <Row data-page={id} Icon={PAGES[id].Icon} title={PAGES[id].title} sub={isUnsaved[id] ? 'Unsaved changes' : KNOWLEDGE_PAGES.includes(id) && knowledge?.review_pending ? 'Off until the owner turns it on' : sub} onClick={() => openPage(id)} />
+  const row = (id, sub) => <Row data-page={id} Icon={PAGES[id].Icon} title={PAGES[id].title} sub={unsavedPages.has(id) ? 'Unsaved changes' : KNOWLEDGE_PAGES.includes(id) && knowledge?.review_pending ? 'Off until the owner turns it on' : sub} onClick={() => openPage(id)} />
 
   return (
     <div className="project-settings">
-      <div ref={scrollRef} className="settings" tabIndex={-1}>
+      <div ref={scrollRef} className={page === 'memory' ? 'settings memory-page' : 'settings'} tabIndex={-1}>
         <div className="settings__content">
           {page ? (
             <SettingsSubhead
               title={PAGES[page].title}
               logo={<PageIcon strokeWidth={1.75} />}
-              // Only the owner's own view says whether general memory is on.
+              // Only the owner's own view says whether general memory is on; the
+              // switch then says who can see the notes.
               status={page === 'memory' && knowledge?.general_memory
                 ? <GeneralMemorySwitch key={project.id} project={project} value={knowledge.general_memory} onSaved={saveKnowledge} />
-                : copy}
+                : page === 'memory' && (member || project.shared) ? `${copy} Everyone in this project can see them.` : copy}
               onBack={() => onSection('')}
               actions={<div ref={setActionsNode} className="project-settings__actions" />}
             />
@@ -315,6 +318,8 @@ export default function ProjectSettings({
               readOnly={member && !roleAllows(membership.role, 'editor')}
               onDirtyChange={onDirtyChange}
               view={page}
+              shown={shown}
+              onDiscuss={onDiscussNote}
               actionsNode={actionsNode}
             />
           </div>

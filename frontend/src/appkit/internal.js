@@ -3,7 +3,7 @@
 import { useEffect, useId, useLayoutEffect, useRef } from 'react'
 import { KIT_CSS } from './styles.js'
 
-export const VERSION = '1.3.0'
+export const VERSION = '1.4.0'
 
 export function cx(...parts) {
   return parts.filter(Boolean).join(' ')

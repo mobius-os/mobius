@@ -230,11 +230,13 @@ class _Seen:
   unseen: frozenset[str] = frozenset()
   # Files found to begin or stop being kept that no version holds yet.
   aside: frozenset[str] = frozenset()
+  # Whether it read runs of stars in ``ignore`` as Git does (``IgnoreRules``).
+  git_star_runs: bool = False
 
   def missed(self, paths, kept: set[str]) -> set[str]:
     """Those of ``paths`` that scan may have missed; ``kept`` are the files
     versions already followed then."""
-    rules = project_scan.IgnoreRules(self.ignore)
+    rules = project_scan.IgnoreRules(self.ignore, git_star_runs=self.git_star_runs)
     def unseen(path: str) -> bool:
       parts = path.split("/")
       return any("/".join(parts[:depth]) in self.unseen for depth in range(len(parts) + 1))
@@ -251,7 +253,8 @@ def _seen_file(project_id: str) -> Path:
 def _read_seen(project_id: str) -> _Seen:
   try:
     saved = json.loads(_seen_file(project_id).read_text(encoding="utf-8"))
-    return _Seen(saved["complete"], saved["ignore"], frozenset(saved["unseen"]), frozenset(saved["aside"]))
+    return _Seen(saved["complete"], saved["ignore"], frozenset(saved["unseen"]), frozenset(saved["aside"]),
+                 saved.get("git_star_runs", False))  # one saved before this was noted read them the earlier way
   except (OSError, ValueError, KeyError, TypeError):
     return _Seen()
 
@@ -259,6 +262,7 @@ def _read_seen(project_id: str) -> _Seen:
 def _write_seen(project_id: str, seen: _Seen) -> None:
   storage_io.atomic_write(_seen_file(project_id), json.dumps({
     "complete": seen.complete, "ignore": seen.ignore, "unseen": sorted(seen.unseen), "aside": sorted(seen.aside),
+    "git_star_runs": seen.git_star_runs,
   }))
 
 
@@ -349,6 +353,7 @@ def _stage(project_id: str, root: Path) -> _Staged | None:
   left = tracked - absent - stopped - found.files.keys()
   seen = _Seen(
     found.complete, rules.text, found.oversized | found.unread | found.links | left, last.aside | began | stopped,
+    rules.git_star_runs,
   )
   _write_seen(project_id, seen)
   if absent or stopped:
