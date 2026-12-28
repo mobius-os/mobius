@@ -2,6 +2,7 @@ import { useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, use
 import { createPortal } from 'react-dom'
 import { Plus, Folder } from '@openai/apps-sdk-ui/components/Icon'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
+import Brain from 'lucide-react/dist/esm/icons/brain.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
@@ -97,6 +98,10 @@ export default function ProjectCreateMenu({
   const [handles, setHandles] = useState([])
   const [handleDraft, setHandleDraft] = useState('')
   const [wantLink, setWantLink] = useState(false)
+  // General memory is the owner's own, so a project made with others starts
+  // without it, whatever is chosen here.
+  const [generalMemory, setGeneralMemory] = useState(true)
+  const usesGeneralMemory = generalMemory && sharing === 'private'
   // Once the project exists and invitations went out: who was invited (with
   // delivery), what failed, and the private link.
   const [summary, setSummary] = useState(null)
@@ -129,7 +134,7 @@ export default function ProjectCreateMenu({
 
   function openDialog() {
     setOpen(true); setView('types'); setError(''); setSummary(null); setCopied(false)
-    setTemplateKey(''); setAskingKey(''); setNewName(''); setSharing('private'); setHandles([]); setHandleDraft(''); setWantLink(false); setImportOpen(false)
+    setTemplateKey(''); setAskingKey(''); setNewName(''); setSharing('private'); setHandles([]); setHandleDraft(''); setWantLink(false); setGeneralMemory(true); setImportOpen(false)
   }
   function closeDialog() {
     if (busyKey) return
@@ -191,7 +196,7 @@ export default function ProjectCreateMenu({
     setPhase('creating')
     setError('')
     try {
-      const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null })
+      const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null, generalMemory: usesGeneralMemory })
       if (!inviting || !project?.id) { setOpen(false); return }
       setPhase('inviting')
       const { invited, failed, link } = await inviteToNewProject(api.projects, project.id, { handles: pending, wantLink })
@@ -442,6 +447,11 @@ export default function ProjectCreateMenu({
             </div>
           </div>
         )}
+        <div className="project-new__check">
+          <Brain size={18} aria-hidden="true" />
+          <span id="project-new-memory-label">General memory <small>{sharing === 'team' ? 'Always off when you invite people.' : generalMemory ? 'Agents also use what Möbius knows about you.' : 'Agents use only what’s in this project.'}</small></span>
+          <Switch className="settings-switch" aria-labelledby="project-new-memory-label" checked={usesGeneralMemory} disabled={busyKey != null || sharing === 'team'} onCheckedChange={setGeneralMemory} />
+        </div>
       </div>
 
       {(error || selectedDownload?.error) && <p role="alert" className="project-new__error">{error || selectedDownload.error}</p>}

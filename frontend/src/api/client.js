@@ -1613,6 +1613,12 @@ export const api = {
     knowledge: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
     ),
+    // The owner lets the project's agents use general memory, or not.
+    setGeneralMemory: (projectId, enabled) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge/general-memory`, {
+        method: 'PUT', body: JSON.stringify({ enabled }),
+      },
+    ),
     // The owner turns on an imported repository's instructions and skills.
     reviewKnowledge: projectId => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },

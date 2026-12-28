@@ -2055,7 +2055,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
   }
 
-  async function createProjectFromTemplate(template, { name = null } = {}) {
+  async function createProjectFromTemplate(template, { name = null, generalMemory = true } = {}) {
     const templateId = template?.key || 'blank'
     const response = await api.projects.create({
       name: name || defaultProjectName(template),
@@ -2068,6 +2068,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
     ]
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
+    // Before it opens, so its first chat already follows the choice. The project
+    // exists by now, so a choice that did not save is said, not thrown: trying
+    // again would make a second project.
+    if (!generalMemory) {
+      try {
+        await jsonOrThrow(await api.projects.setGeneralMemory(project.id, false), 'Could not save this')
+      } catch {
+        notifyShell(`General memory is still on for ${project.name}. Turn it off on the project’s Memory page.`, { variant: 'error' })
+      }
+    }
     // A project named in the New project dialog opens ready; otherwise invite a rename.
     if (!name) setProjectRenameId(String(project.id))
     openProject(project)

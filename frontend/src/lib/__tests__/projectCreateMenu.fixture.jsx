@@ -1,6 +1,7 @@
 // The New project window over an in-page fake backend
 // (projectCreateMenuMounted.test.js). Two installed apps both offer a type
-// called Website. `window.refuseImport` settles a GitHub import. Content invented.
+// called Website. `window.refuseImport` settles a GitHub import; `window.created`
+// is what the last project was made with. Content invented.
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -19,7 +20,7 @@ createRoot(document.getElementById('root')).render(
   <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
     <ProjectCreateMenu
       templates={TEMPLATES}
-      onCreate={async () => ({ id: 'p', name: 'Garden' })}
+      onCreate={async (template, choices) => { window.created = choices; return { id: 'p', name: 'Garden' } }}
       onImportGithub={() => new Promise((_, reject) => { window.refuseImport = () => reject(Error('GitHub refused.')) })}
       onImportFiles={async () => {}}
       onImportSource={async () => {}}

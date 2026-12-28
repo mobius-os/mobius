@@ -44,7 +44,7 @@ def assemble_agent_context(
   """Rebuild the parts the chat's agent receives, without starting a turn."""
   # Imported per call, like the route always did: app.chat is heavy and these
   # builders are its private turn helpers.
-  from app import memory
+  from app import general_memory, memory
   from app.chat import _build_available_skills_block, _read_skill_text
   from app.chat_context import (
     _build_app_context,
@@ -67,7 +67,9 @@ def assemble_agent_context(
   app_context, _env = _build_app_context(db, chat.id, data_dir)
   recent_chat_block = memory.build_memory_block(
     data_dir,
-    ordered_chat_ids=recent_chat_summary_order(db),
+    ordered_chat_ids=recent_chat_summary_order(
+      db, project_id=general_memory.withheld_project(db, chat),
+    ),
   )
   return AgentContextParts(
     system_prompt=system_prompt,

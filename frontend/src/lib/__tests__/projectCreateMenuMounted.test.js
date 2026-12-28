@@ -46,6 +46,33 @@ test('Escape closes the Import menu first, and the window after it', { skip }, a
   assert.equal(await page.getByRole('dialog').count(), 0)
 })
 
+test('a project is made with the memory choice, on until it is turned off', { skip }, async () => {
+  for (const off of [false, true]) {
+    const { page } = await open()
+    const memory = page.getByRole('switch', { name: /General memory/ })
+    assert.ok(await memory.isChecked())
+    if (off) await memory.click()
+    await page.getByRole('button', { name: 'Create project' }).last().click()
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+    assert.deepEqual(await page.evaluate(() => window.created), { name: null, generalMemory: !off })
+  }
+})
+
+test('inviting people turns general memory off and holds it there', { skip }, async () => {
+  const { page } = await open()
+  const memory = page.getByRole('switch', { name: /General memory/ })
+  const people = page.getByRole('switch', { name: /Invite people/ })
+  await people.click()
+  assert.ok(!await memory.isChecked() && await memory.isDisabled())
+  await people.click()
+  assert.ok(await memory.isChecked() && await memory.isEnabled())
+  await people.click()
+  await page.getByRole('switch', { name: /private invite link/ }).click()
+  await page.getByRole('button', { name: 'Create and invite' }).click()
+  await page.getByRole('dialog', { name: 'Project created' }).waitFor()
+  assert.equal(await page.evaluate(() => window.created.generalMemory), false)
+})
+
 test('the Import menu opens below its button, and above it on a phone', { skip }, async () => {
   for (const [width, below] of [[1280, true], [390, false]]) {
     const { page } = await open({ width })
