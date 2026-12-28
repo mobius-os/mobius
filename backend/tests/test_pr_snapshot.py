@@ -31,7 +31,7 @@ def check(name, status="COMPLETED", conclusion="SUCCESS", required=True):
 
 
 def pull(state="OPEN", *, head=HEAD, draft=False, mergeable="MERGEABLE", merge_state="CLEAN", checks=None,
-         required=("backend", "privacy"), queue_entry=None, removals=(), review_decision=None, **extra):
+         required=("backend", "privacy"), queue_entry=None, removals=(), review_decision=None, rules=(None,), **extra):
     nodes = [check("backend"), check("privacy"), check("lint", required=False)] if checks is None else checks
     return {"data": {"viewer": {"login": "owner"}, "repository": {
         "nameWithOwner": "Owner/Repo", "defaultBranchRef": {"name": "main"}, "mergeQueue": {"id": "MQ"},
@@ -44,7 +44,9 @@ def pull(state="OPEN", *, head=HEAD, draft=False, mergeable="MERGEABLE", merge_s
             "mergedAt": None, "closedAt": None,
             "isInMergeQueue": queue_entry is not None, "mergeQueueEntry": queue_entry,
             "autoMergeRequest": None,
-            "baseRef": {"target": {"oid": BASE},
+            "baseRef": {"target": {"oid": BASE}, "rules": {"totalCount": len(rules), "nodes": [
+                            {"parameters": {"requiredStatusChecks": [{"context": name}]}} if name else {"parameters": {}}
+                            for name in rules]},
                         "branchProtectionRule": None if required is None else {"requiredStatusCheckContexts": list(required)}},
             "timelineItems": {"nodes": [{"__typename": "RemovedFromMergeQueueEvent", "createdAt": at, "reason": reason}
                                         for at, reason in removals]},
@@ -63,31 +65,43 @@ def binding(action, body):
 
 
 def make_db(path, *, review_head=HEAD, verdict="all_clear", grant_head=None, merge_approval_head=None,
-            approval_status="answered", attempts=(), mode="review_fix_merge"):
+            approval_status="answered", attempts=(), mode="review_fix_merge", stopped=False, claim="held",
+            replaced=False, answered_by="owner", review_base=OLD_BASE, repo="owner/repo"):
     con = sqlite3.connect(path)
     con.executescript("""
       CREATE TABLE apps (id INTEGER, slug TEXT, deleted_at TEXT);
       CREATE TABLE contribution_review_runs (id TEXT, mode TEXT, chat_id TEXT, created_at TEXT,
         targets_json TEXT, outcomes_json TEXT);
       CREATE TABLE owner_input_requests (id TEXT, chat_id TEXT, key TEXT, status TEXT, spec_json TEXT,
-        answer_json TEXT, outcome_json TEXT, created_at TEXT);
+        answer_json TEXT, outcome_json TEXT, created_at TEXT, answered_by TEXT, revision INTEGER, answered_revision INTEGER);
+      CREATE TABLE agent_work_claims (work_key TEXT, acquisition_id TEXT, owner_chat_id TEXT, released_at TEXT, completed_at TEXT);
       CREATE TABLE contribution_direct_merge_attempts (work_key TEXT, state TEXT, armed_at TEXT);
     """)
     if review_head:
-        target = {"repo": "owner/repo", "number": 7, "head_sha": grant_head or review_head, "base_sha": OLD_BASE,
+        target = {"repo": repo, "number": 7, "head_sha": grant_head or review_head, "base_sha": review_base,
                   "approval": {"source": "chat", "chat_id": "chat-run"}}
-        outcome = {"state": verdict, "head_sha": review_head, "reviewed_base_sha": OLD_BASE,
-                   "independent_reviews": [{"head_sha": review_head, "base_sha": OLD_BASE, "state": verdict}]}
+        outcome = {"state": verdict, "head_sha": review_head, "reviewed_base_sha": review_base,
+                   "independent_reviews": [{"head_sha": review_head, "base_sha": review_base, "state": verdict}]}
         con.execute("INSERT INTO contribution_review_runs VALUES (?,?,?,?,?,?)", (
             "run-1", mode, "chat-run", "2026-12-20 10:00:00",
-            json.dumps([target]), json.dumps({"owner/repo#7": outcome})))
+            json.dumps([target]), json.dumps({
+                f"{repo}#7": outcome, **({"_review_stop": {"state": "requested"}} if stopped else {})})))
     if merge_approval_head:
         body = {"repo": "owner/repo", "number": 7, "head_sha": merge_approval_head, "method": None}
         spec = {"kind": "approval", "prompt": "Add owner/repo#7 to the merge queue",
-                "github_identity": {"repo": "owner/repo", "pr_id": PR_ID}, "platform_status": binding("merge", body)}
-        con.execute("INSERT INTO owner_input_requests VALUES (?,?,?,?,?,?,?,?)", (
-            "approval-1", "chat-ask", "pr-status-x", approval_status, json.dumps(spec),
-            json.dumps({"selected": ["0"]}) if approval_status == "answered" else None, None, "2026-12-21 10:00:00"))
+                "github_identity": {"repo": "owner/repo", "pr_id": PR_ID}, "platform_status": binding("merge", body),
+                "work_key": "pr-status:x", "acquisition": "claim-1"}
+        answered = approval_status == "answered"
+        rows = [("approval-1", approval_status, "2026-12-21 10:00:00")]
+        if replaced:
+            rows.append(("approval-2", "withdrawn", "2026-12-21 11:00:00"))
+        for row_id, status, at in rows:
+            con.execute("INSERT INTO owner_input_requests VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+                row_id, "chat-ask", "pr-status-x", status, json.dumps(spec),
+                json.dumps({"selected": ["0"]}) if answered else None, None, at,
+                answered_by if answered else None, 1, 1 if answered else None))
+        con.execute("INSERT INTO agent_work_claims VALUES (?,?,?,?,?)", (
+            "pr-status:x", "claim-1", "chat-ask", "2026-12-21 12:00:00" if claim == "released" else None, None))
     for head, state in attempts:
         con.execute("INSERT INTO contribution_direct_merge_attempts VALUES (?,?,?)",
                     (f"github:owner/repo:pr:7:{head}:merge", state, "2026-12-21T10:00:00Z"))
@@ -204,7 +218,8 @@ def test_required_checks_are_grouped_and_a_failure_blocks(tmp_path):
 
 
 def test_running_checks_wait_and_unreadable_required_list_is_unknown(tmp_path):
-    process, value, _ = run(tmp_path, pull(checks=[check("backend"), check("privacy", status="QUEUED", conclusion=None)]))
+    process, value, _ = run(tmp_path, pull(checks=[check("backend"), check("privacy", status="QUEUED", conclusion=None)]),
+                            db=make_db(tmp_path / "m.db", review_base=BASE))
     assert value["next_step"].startswith("Wait for required checks (privacy)")
     process, value, _ = run(tmp_path, pull(required=None))
     assert value["checks"]["required_list_readable"] is False and value["next_step"].startswith("Unknown:")
@@ -233,6 +248,7 @@ def test_an_unsettled_merge_attempt_is_observed_never_resent(tmp_path):
 def test_merged_and_closed_pull_requests_skip_the_compare(tmp_path):
     process, value, calls = run(tmp_path, pull("MERGED"))
     assert calls == ["pull"] and value["next_step"].startswith("Nothing to do: merged as " + MERGE[:12])
+    assert not any(item["applies_to_live_head"] for item in value["approvals"])
     process, value, _ = run(tmp_path, pull("CLOSED"))
     assert value["next_step"].startswith("Closed without merging")
 
@@ -267,6 +283,51 @@ def test_a_waiting_request_for_the_live_head_does_not_read_as_another_version(tm
     db = make_db(tmp_path / "old.db", merge_approval_head=OLD_HEAD)
     text, _, _ = run(tmp_path, db=db, json_out=False)
     assert "chat approval approval-1" in next(line for line in text.stdout.splitlines() if "for another version" in line)
+
+
+@pytest.mark.parametrize("made, label", [
+    ({"replaced": True}, "a later request replaced it"),
+    ({"claim": "released"}, "no longer holds the action"),
+    ({"answered_by": "agent"}, "not a current answer by the owner"),
+])
+def test_an_approval_the_apply_route_would_refuse_never_applies(tmp_path, made, label):
+    db = make_db(tmp_path / "m.db", merge_approval_head=HEAD, mode="review", **made)
+    _, value, _ = run(tmp_path, db=db)
+    approval = next(item for item in value["approvals"] if item["source"] == "chat approval approval-1")
+    assert approval["applies_to_live_head"] is False and label in approval["status"]
+    assert "needs the owner's approval" in value["next_step"]
+
+
+def test_a_stopped_or_released_run_grants_nothing(tmp_path):
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "live.db", review_base=BASE))
+    assert "covers this head" in value["next_step"]
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "stopped.db", review_base=BASE, stopped=True))
+    assert [item["applies_to_live_head"] for item in value["approvals"]] == [False]
+    assert "needs the owner's approval" in value["next_step"]
+
+
+def test_a_moved_base_blocks_a_run_that_pins_it_and_is_named_for_a_chat_approval(tmp_path):
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "run.db"))
+    assert value["next_step"].startswith("Blocked: its base moved since the review")
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "chat.db", merge_approval_head=HEAD, mode="review"))
+    assert value["next_step"].startswith("Ready:") and "its base moved since the review" in value["next_step"]
+
+
+def test_a_check_only_a_ruleset_requires_counts(tmp_path):
+    _, value, _ = run(tmp_path, pull(rules=(None, "security")))
+    assert value["checks"]["required"]["never_ran"] == ["security"]
+    assert value["next_step"].startswith(("Wait for required checks (security)", "Blocked:"))
+    unread = pull()
+    unread["data"]["repository"]["pullRequest"]["baseRef"]["rules"]["totalCount"] = 101
+    _, value, _ = run(tmp_path, unread)
+    assert value["next_step"].startswith("Unknown:")
+
+
+def test_records_under_a_renamed_repositorys_new_name_are_found(tmp_path):
+    renamed = pull()
+    renamed["data"]["repository"]["nameWithOwner"] = "Owner/New-Name"
+    _, value, _ = run(tmp_path, renamed, db=make_db(tmp_path / "m.db", repo="owner/new-name"))
+    assert value["review"]["matches_live_head"] is True
 
 
 def test_status_binding_matches_the_platform_chat_status_binding():

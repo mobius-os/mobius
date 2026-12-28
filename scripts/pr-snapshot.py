@@ -50,7 +50,13 @@ query($owner: String!, $name: String!, $number: Int!) {
       mergeCommit { oid } mergedAt closedAt
       isInMergeQueue mergeQueueEntry { position state enqueuedAt }
       autoMergeRequest { enabledAt }
-      baseRef { target { oid } branchProtectionRule { requiredStatusCheckContexts } }
+      baseRef {
+        target { oid }
+        branchProtectionRule { requiredStatusCheckContexts }
+        rules(first: 100) { totalCount nodes { parameters {
+          ... on RequiredStatusChecksParameters { requiredStatusChecks { context } }
+        } } }
+      }
       timelineItems(last: 10, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
         nodes {
           __typename
@@ -86,6 +92,11 @@ FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED",
 GROUPS = ("passed", "failed", "running", "skipped", "never_ran")
 # Review-run item states after which its grant can no longer act.
 TERMINAL_ITEM_STATES = {"merged"}
+# The run-level mark Stop and release save (REVIEW_STOP_KEY in
+# app/routes/contribution_reviews.py): the run's grant is over.
+RUN_STOP_KEY = "_review_stop"
+# Who may have answered an approval (owner_input_requests.OWNER_APPROVERS).
+OWNER_APPROVERS = ("owner", "owner_message")
 # Chat status approvals whose binding hashes only the pull-request identity
 # (and a merge method), so the live head can be tested against it. Mirrors
 # `_chat_status_binding` in app/routes/contribution_reviews.py; a test pins it.
@@ -120,6 +131,16 @@ def graphql(query, **variables):
     raise ReadError("GitHub returned an unreadable response") from exc
 
 
+def required_contexts(base):
+  """Names the base branch requires, from its protection and its rulesets; None when either is unreadable."""
+  protection, rules = base.get("branchProtectionRule"), base.get("rules")
+  if protection is None or rules is None or rules["totalCount"] > len(rules["nodes"]):
+    return None
+  from_rules = [check["context"] for rule in rules["nodes"]
+                for check in (rule.get("parameters") or {}).get("requiredStatusChecks") or []]
+  return sorted({*protection["requiredStatusCheckContexts"], *from_rules})
+
+
 def read_pull(repo, number):
   owner, name = repo.split("/")
   data = graphql(QUERY, owner=owner, name=name, number=number)
@@ -136,7 +157,7 @@ def read_pull(repo, number):
     state = {"OPEN": "draft" if pull["isDraft"] else "open", "CLOSED": "closed", "MERGED": "merged"}[pull["state"]]
     commit = (pull["commits"]["nodes"] or [{}])[-1].get("commit") or {}
     contexts = (commit.get("statusCheckRollup") or {}).get("contexts") or {"totalCount": 0, "nodes": []}
-    protection = (pull["baseRef"] or {}).get("branchProtectionRule")
+    required = required_contexts(pull["baseRef"] or {})
     entry = pull["mergeQueueEntry"]
     events = [node for node in pull["timelineItems"]["nodes"] if isinstance(node, dict)]
     removals = [node for node in events if node.get("__typename") == "RemovedFromMergeQueueEvent"]
@@ -163,7 +184,7 @@ def read_pull(repo, number):
         "last_removal": ({"at": removals[-1].get("createdAt"), "reason": removals[-1].get("reason")}
                          if removals else None),
       },
-      "required_contexts": (protection or {}).get("requiredStatusCheckContexts") if protection else None,
+      "required_contexts": required,
       "check_nodes": contexts["nodes"] or [],
       "check_total": contexts["totalCount"],
     }
@@ -193,7 +214,8 @@ def group_checks(nodes, total, required_contexts):
   required = {group: set() for group in GROUPS}
   other = {group: 0 for group in GROUPS if group != "never_ran"}
   seen = set()
-  # The worst outcome wins when one name appears twice (a re-run beside its original).
+  # GitHub already drops the attempt a re-run replaced. Two checks that still share
+  # a name come from different workflows, so the worst outcome counts.
   rank = {"failed": 0, "running": 1, "passed": 2, "skipped": 3}
   best = {}
   for node in nodes:
@@ -250,7 +272,7 @@ def contribute_ledger(con):
   return Path("/data/apps") / str(row[0]) / "contributions" if row else None
 
 
-def ledger_records(ledger, repo, number):
+def ledger_records(ledger, repos, number):
   """Contribute records for this pull request, newest version of each record id."""
   if ledger is None or not ledger.is_dir():
     return []
@@ -261,13 +283,13 @@ def ledger_records(ledger, repo, number):
       text = path.read_text(encoding="utf-8")
     except OSError:
       continue
-    if not needle.search(text) or repo not in text.lower():
+    if not needle.search(text) or not any(repo in text.lower() for repo in repos):
       continue
     try:
       record = json.loads(text)
     except ValueError:
       continue
-    if (not isinstance(record, dict) or str(record.get("repo") or "").lower() != repo
+    if (not isinstance(record, dict) or str(record.get("repo") or "").lower() not in repos
         or record.get("number") != number or record.get("type") not in (None, "pr")
         or path.name not in (f"{record.get('id')}.json", f"{record.get('id')}.record.json")):
       continue
@@ -288,17 +310,20 @@ def ledger_review(record):
           "at": review.get("reviewed_at"), "chat_id": review.get("chat_id")}
 
 
-def review_runs(con, repo, number):
+def review_runs(con, repos, number):
   """(run, target, outcome) for every review-run item naming this pull request."""
   found = []
   rows = con.execute(
     "SELECT id, mode, chat_id, created_at, targets_json, outcomes_json FROM contribution_review_runs "
-    "WHERE targets_json LIKE ? ORDER BY created_at", (f"%{repo}%",)).fetchall()
+    f"WHERE {' OR '.join(['targets_json LIKE ?'] * len(repos))} ORDER BY created_at",
+    [f"%{repo}%" for repo in repos]).fetchall()
   for run_id, mode, chat_id, created_at, targets, outcomes in rows:
     outcomes = json.loads(outcomes or "{}")
     for target in json.loads(targets or "[]"):
-      if str(target.get("repo", "")).lower() == repo and target.get("number") == number:
-        run = {"id": run_id, "mode": mode, "chat_id": chat_id, "created_at": created_at}
+      repo = str(target.get("repo", "")).lower()
+      if repo in repos and target.get("number") == number:
+        run = {"id": run_id, "mode": mode, "chat_id": chat_id, "created_at": created_at,
+               "ended": (outcomes.get(RUN_STOP_KEY) or {}).get("state") == "requested"}
         found.append((run, target, outcomes.get(f"{repo}#{number}") or {}))
   return found
 
@@ -330,9 +355,11 @@ def run_grant(run, target, outcome, live_head):
   covers_merge = run["mode"] in ("review_merge", "review_fix_merge")
   action = {"review": "private review only", "review_merge": "merge after the owner's Approve verdict",
             "review_fix_merge": "repair and merge"}.get(run["mode"], run["mode"])
-  ended = item_state in TERMINAL_ITEM_STATES or bool(outcome.get("pr_closed") or outcome.get("pr_merged"))
+  ended = (run["ended"] or item_state in TERMINAL_ITEM_STATES
+           or bool(outcome.get("pr_closed") or outcome.get("pr_merged")))
   return {"source": f"review run {run['id']}", "chat_id": run["chat_id"], "action": action,
-          "covers_merge": covers_merge, "head_sha": head, "status": f"granted (item {item_state})",
+          "covers_merge": covers_merge, "head_sha": head, "pins_reviewed_base": True,
+          "status": "granted, but the run was stopped or released" if run["ended"] else f"granted (item {item_state})",
           "applies_to_live_head": None if live_head is None else (head == live_head and not ended)}
 
 
@@ -355,7 +382,7 @@ def match_status_binding(binding, repos, number, heads):
   return None
 
 
-def approval_status(status, answer, outcome):
+def approval_status(status, answer, outcome, answered_by, current):
   if status == "open":
     return "waiting for the owner", False
   if status == "withdrawn":
@@ -365,7 +392,17 @@ def approval_status(status, answer, outcome):
     return "declined", False
   if isinstance(outcome, dict) and outcome.get("status_effect") == "spent":
     return "approved, already used", False
+  if answered_by not in OWNER_APPROVERS or not current:
+    return "answered, but not a current answer by the owner", False
   return "approved", True
+
+
+def claim_held(con, chat_id, spec):
+  """Whether the chat still holds the exact claim its approval was asked under, as the apply route requires."""
+  return con.execute(
+    "SELECT 1 FROM agent_work_claims WHERE work_key = ? AND acquisition_id = ? AND owner_chat_id = ? "
+    "AND released_at IS NULL AND completed_at IS NULL",
+    (spec.get("work_key"), spec.get("acquisition"), chat_id)).fetchone() is not None
 
 
 def approval_scope(item, live_head):
@@ -389,13 +426,20 @@ def approval_scope(item, live_head):
 def status_approvals(con, pr_id, repos, number, live_head, known_heads):
   approvals = []
   rows = con.execute(
-    "SELECT id, chat_id, status, spec_json, answer_json, outcome_json, created_at FROM owner_input_requests "
-    "WHERE key LIKE 'pr-status-%' AND spec_json LIKE ? ORDER BY created_at", (f"%{pr_id}%",)).fetchall()
-  for row_id, chat_id, status, spec, answer, outcome, created_at in rows:
+    "SELECT id, chat_id, key, status, spec_json, answer_json, outcome_json, answered_by, "
+    "answered_revision = revision, created_at FROM owner_input_requests "
+    "WHERE key LIKE 'pr-status-%' AND spec_json LIKE ? ORDER BY created_at, id", (f"%{pr_id}%",)).fetchall()
+  newest = {(chat_id, key): row_id for row_id, chat_id, key, *_ in rows}
+  for row_id, chat_id, key, status, spec, answer, outcome, answered_by, current, created_at in rows:
     spec = json.loads(spec or "{}")
     if (spec.get("github_identity") or {}).get("pr_id") != pr_id:
       continue
-    label, standing = approval_status(status, json.loads(answer or "null"), json.loads(outcome or "null"))
+    label, standing = approval_status(status, json.loads(answer or "null"), json.loads(outcome or "null"),
+                                      answered_by, current)
+    if standing and newest[chat_id, key] != row_id:
+      label, standing = "approved, but a later request replaced it", False
+    elif standing and not claim_held(con, chat_id, spec):
+      label, standing = "approved, but its chat no longer holds the action", False
     prompt = str(spec.get("prompt") or "chat status action")
     # The platform writes the headline with the repository exactly as the request named it.
     named = re.search(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#" + str(number) + r"\b", prompt)
@@ -422,13 +466,15 @@ def publication_approvals(con, record_ids, live_head):
   approvals = []
   for record_id in record_ids:
     rows = con.execute(
-      "SELECT id, chat_id, status, spec_json, answer_json, outcome_json, created_at FROM owner_input_requests "
+      "SELECT id, chat_id, status, spec_json, answer_json, outcome_json, answered_by, "
+      "answered_revision = revision, created_at FROM owner_input_requests "
       "WHERE spec_json LIKE ? ORDER BY created_at", (f"%github:contribution:{record_id}:%",)).fetchall()
-    for row_id, chat_id, status, spec, answer, outcome, created_at in rows:
+    for row_id, chat_id, status, spec, answer, outcome, answered_by, current, created_at in rows:
       match = CONTRIBUTION_APPROVAL_KEY.fullmatch(str(json.loads(spec or "{}").get("work_key") or ""))
       if not match or match.group(1) != record_id:
         continue
-      label, standing = approval_status(status, json.loads(answer or "null"), json.loads(outcome or "null"))
+      label, standing = approval_status(status, json.loads(answer or "null"), json.loads(outcome or "null"),
+                                        answered_by, current)
       head = match.group(3)
       approvals.append({"source": f"publication approval {row_id}", "chat_id": chat_id,
                         "action": "publish this version", "covers_merge": False, "head_sha": head,
@@ -437,30 +483,33 @@ def publication_approvals(con, record_ids, live_head):
   return approvals
 
 
-def merge_attempts(con, repo, number):
-  rows = con.execute("SELECT work_key, state, armed_at FROM contribution_direct_merge_attempts WHERE work_key LIKE ?",
-                     (f"github:{repo}:pr:{number}:%:merge",)).fetchall()
+def merge_attempts(con, repos, number):
+  rows = [row for repo in repos for row in con.execute(
+    "SELECT work_key, state, armed_at FROM contribution_direct_merge_attempts WHERE work_key LIKE ?",
+    (f"github:{repo}:pr:{number}:%:merge",))]
   return [{"head_sha": key.split(":")[-2], "state": state, "armed_at": armed_at} for key, state, armed_at in rows]
 
 
 def read_local(db_path, ledger_dir, repo, number, github):
   live_head = github["head"]["sha"] if github else None
+  # A renamed repository answers to its old name; records may carry either.
+  names = list(dict.fromkeys([repo, *([github["canonical_repo"].lower()] if github else [])]))
   con = connect_read_only(db_path)
   try:
     ledger = Path(ledger_dir) if ledger_dir else contribute_ledger(con)
-    records = ledger_records(ledger, repo, number)
-    runs = review_runs(con, repo, number)
+    records = ledger_records(ledger, names, number)
+    runs = review_runs(con, names, number)
     reviews = [review for review in (ledger_review(record) for record in records) if review]
     reviews += [review for review in (run_review(run, outcome) for run, _, outcome in runs) if review]
     reviews.sort(key=lambda review: str(review.get("at") or ""))
     grants = [grant for grant in (run_grant(run, target, outcome, live_head) for run, target, outcome in runs) if grant]
     known_heads = [review["head_sha"] for review in reviews] + [grant["head_sha"] for grant in grants]
-    repos = list(dict.fromkeys([repo, *( [github["canonical_repo"]] if github else [])]))
+    repos = list(dict.fromkeys([*names, *([github["canonical_repo"]] if github else [])]))
     approvals = grants
     if github:
       approvals += status_approvals(con, github["pr_id"], repos, number, live_head, known_heads)
     approvals += publication_approvals(con, [record["id"] for record in records], live_head)
-    return {"reviews": reviews, "approvals": approvals, "merge_attempts": merge_attempts(con, repo, number),
+    return {"reviews": reviews, "approvals": approvals, "merge_attempts": merge_attempts(con, names, number),
             "contribute_records": sorted(record["id"] for record in records)}
   except (sqlite3.Error, ValueError, TypeError, AttributeError) as exc:
     raise ReadError("the Möbius review and approval records could not be read") from exc
@@ -513,14 +562,18 @@ def snapshot(repo, number, *, db=None, ledger_dir=None):
     local = None
   live_head = github["head"]["sha"] if github else None
   if local:
-    latest = local["reviews"][-1] if local["reviews"] else None
+    # Runs do not record when a verdict came, so a review of the live head is
+    # preferred over one that merely belongs to a later run.
+    latest = next((review for review in reversed(local["reviews"]) if review["head_sha"] == live_head),
+                  local["reviews"][-1] if local["reviews"] else None)
     value["review"] = latest and {
       **latest, "matches_live_head": None if live_head is None else latest["head_sha"] == live_head,
       "base_moved_since": None if not (github and github["state"] in ("open", "draft")
                                        and latest["base_sha"] and value["base"]["sha"])
       else latest["base_sha"] != value["base"]["sha"]}
     value["reviews"] = local["reviews"]
-    value["approvals"] = local["approvals"]
+    over = github is not None and github["state"] in ("merged", "closed")
+    value["approvals"] = [{**item, "applies_to_live_head": False} if over else item for item in local["approvals"]]
     value["merge_attempts"] = local["merge_attempts"]
     value["contribute_records"] = local["contribute_records"]
   value["unknown"] = value["read_failures"] + value["unknown"]
@@ -567,12 +620,15 @@ def next_step(value):
                     "so the live head needs a fresh review")
   elif review["verdict"] != "all_clear":
     blockers.append(f"the review of this head says {review['verdict']}, so address it and review again")
+  merge_approvals = [item for item in value.get("approvals") or [] if item["covers_merge"]]
+  applying = [item for item in merge_approvals if item["applies_to_live_head"]]
+  moved = review is not None and review["base_moved_since"]
+  if moved and applying and all(item.get("pins_reviewed_base") for item in applying):
+    blockers.append("its base moved since the review, and the review run that may merge it needs a fresh review of the new base")
   waiting = required["running"] + required["never_ran"]
   if blockers:
     pending = f"; required checks are also still pending ({', '.join(waiting)})" if waiting else ""
     return "Blocked: " + "; ".join(blockers) + pending + "." + GUIDANCE
-  merge_approvals = [item for item in value.get("approvals") or [] if item["covers_merge"]]
-  applying = [item for item in merge_approvals if item["applies_to_live_head"]]
   asked = [item for item in merge_approvals
            if item["status"] == "waiting for the owner" and item["head_sha"] == head]
   if applying:
@@ -584,6 +640,9 @@ def next_step(value):
   else:
     approval = (f"then merging head {short(head)} needs the owner's approval: none recorded here applies to it, "
                 "so cite a message the owner typed in the acting chat that covers it, or ask")
+  if moved:
+    approval += ("; its base moved since the review, so a merge that needs a review of the exact base "
+                 "(a review run, or a cited message for a pull request in one) needs a fresh one")
   if waiting:
     return "Wait for required checks (" + ", ".join(waiting) + "); " + approval + "." + GUIDANCE
   return "Ready: required checks passed and the live head has an all-clear review; " + approval + "." + GUIDANCE
