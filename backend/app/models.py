@@ -108,13 +108,10 @@ class Owner(Base):
   # 30-day login token, the 8h app token, the run-bound agent token, the
   # 90-day service token) is stamped with the owner's token_epoch at
   # mint time; the owner-resolving dependency in deps.py rejects any
-  # token whose stamped epoch is behind this value. Incrementing it is
-  # "sign out everywhere" — it invalidates every outstanding token at
-  # once without rotating SECRET_KEY (which would also break encrypted app
-  # secrets and the CLI credential derivation). A
-  # token minted before this column existed carries no epoch claim and
-  # reads as epoch 0, which equals a freshly-migrated owner's epoch, so
-  # legacy tokens stay valid until the first bump.
+  # token whose stamped epoch differs from this value, or that has none.
+  # Incrementing it is "sign out everywhere" — it invalidates every
+  # outstanding token at once without rotating SECRET_KEY (which would also
+  # break encrypted app secrets and the CLI credential derivation).
   token_epoch = Column(Integer, nullable=False, default=0)
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
 
@@ -1225,9 +1222,8 @@ class App(Base):
   # the row: a freshly-created app gets a fresh random nonce, so a token
   # minted for a DELETED app can't authenticate against a DIFFERENT app
   # that later reused its SQLite integer id (which `INTEGER PRIMARY KEY`
-  # does, lacking AUTOINCREMENT). Nullable so the additive migration can
-  # backfill existing rows; tokens minted before the `app_nonce` claim
-  # existed fall back to row-existence only.
+  # does, lacking AUTOINCREMENT). Nullable only because the additive
+  # migration added it before backfilling existing rows; every row has one.
   token_nonce = Column(
     String(32), nullable=True, default=lambda: secrets.token_hex(16)
   )
