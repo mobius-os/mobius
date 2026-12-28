@@ -39,11 +39,11 @@ export function cacheOwnerEnvelope(base, envelope) {
 }
 
 /** `incoming` cached over `existing`, keeping whichever owner projection is
- * newer. The open card's id (`pending_question_id`) belongs to that projection:
- * the server changes it only with a new version, and it is what hides the
- * requests. So only an older read keeps the id held here. At the same version
- * a read's id counts, because the pushed projection names no card, and a
- * projection that hides nothing has none. */
+ * newer. The open card's id (`pending_question_id`) goes with it: every change
+ * of the id is a new version, and an open card is what hides the requests. The
+ * pushed projection names no card, so the id may follow at the same version;
+ * only an older one leaves the held id in place. A projection that hides
+ * nothing has no open card. */
 export function retainNewerOwnerEnvelope(existing, incoming) {
   const previous = ownerEnvelope(existing)
   const next = ownerEnvelope(incoming)
