@@ -175,6 +175,9 @@ import {
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import {
+  noteChatTranscriptGone, noteChatTranscriptShown, noteChatViewStarted, noteChatViewStopped,
+} from '../../lib/chatOpenTiming.js'
+import {
   focusComposerElement,
   placeCaretAtTextEnd,
   shouldApplyComposerFocusRequest,
@@ -6380,6 +6383,28 @@ export default function ChatView({
       && revealed,
   })
   useStillOpening(footRef, displayReady && transcriptPaintable)
+  // Times this opening up to the frame that shows the transcript; slow ones
+  // reach the server's chat log with where the wait went (chatOpenTiming.js).
+  const openedFromSavedCopy = initialEntryPhase === 'cached' || initialEntryPhase === 'stream-catchup'
+  const openedFromSavedCopyRef = useRef(openedFromSavedCopy)
+  openedFromSavedCopyRef.current = openedFromSavedCopy
+  // A visible, active view is loading its chat (the same moments the
+  // activation above restarts its load for), unless it is an embedded copy or
+  // a draft New Chat with nothing to load yet.
+  const timedView = !embedded && !hidden && !provisionalNewChat
+  useEffect(() => {
+    if (!timedView) return undefined
+    noteChatViewStarted(chatId)
+    return () => noteChatViewStopped(chatId)
+  }, [chatId, timedView])
+  // An empty chat or a load error replaces the transcript even while the
+  // entry gate is open; neither is an opening that finished.
+  const transcriptOnScreen = timedView && transcriptPaintable && !showEmpty && !showLoadError
+  useEffect(() => {
+    if (!transcriptOnScreen) return undefined
+    noteChatTranscriptShown(chatId, { fromSavedCopy: openedFromSavedCopyRef.current })
+    return () => noteChatTranscriptGone(chatId)
+  }, [chatId, transcriptOnScreen])
 
   // Transcript geometry reads force a synchronous layout of the whole
   // transcript, so they follow its size (content, spacer, and viewport) rather

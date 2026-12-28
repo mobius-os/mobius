@@ -182,7 +182,14 @@ cached, and the Python install it runs from are what a pass can give back.
 
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
 the platform's own warnings, such as slow requests. The container's
-raw stdout is not stored anywhere an agent can read.
+raw stdout is not stored anywhere an agent can read. It also holds the
+browser's side of slow chat openings: each opening that took 2 seconds or more
+in a visible page writes a `Slow chat open:` line saying when the chat request
+was sent and answered, how much shell code was downloaded, how long the main
+thread was busy, and whether the saved copy or the server supplied the
+transcript. Read these before blaming the server for an opening the owner
+reports as slow; lines marked `in agent test browser` came from an agent's
+capture, not the owner's device.
 
 `sleep-status` answers "could this instance have slept right now, and what falls
 due next?" without sleeping or stopping anything: the verdict, what blocks it
