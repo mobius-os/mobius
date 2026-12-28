@@ -40,7 +40,7 @@ function Frame({ block, onReport }) {
         return
       }
       if (report?.opening) rememberLiveHeight(block.html, report.height)
-      if (report) onReport(report)
+      if (report) onReport({ ...report, width: frame.current.clientWidth })
     }
     window.addEventListener('message', listen, { signal: watch.signal })
     return () => watch.abort()
@@ -69,15 +69,26 @@ export default function LiveBlock({ block, open, fallback }) {
   // One the reader has touched keeps running while its chat is open; the rest
   // take turns.
   const granted = usePassiveSlot('live', { wanted: !showCode && near && !hidden && !open, retained: !showCode && used && !hidden, distance })
-  // One drawn again after its chat or its view was away starts over.
-  useEffect(() => { if (hidden || showCode) setHeight(liveHeightFor(block.html)) }, [hidden, showCode, block.html])
+  const openingWidth = useRef(null)
+  const resized = useRef(false)
+  // One drawn again after its chat or its view was away starts over, unused. Its
+  // opening height is no guide once its width has changed.
+  useEffect(() => {
+    if (!hidden && !showCode) return
+    setUsed(false)
+    if (!resized.current) setHeight(liveHeightFor(block.html))
+  }, [hidden, showCode, block.html])
   const offer = useRef(addToDraft)
   useEffect(() => { offer.current = addToDraft }, [addToDraft])
   const [onReport] = useState(() => report => {
     if (report.error) setError(report.error)
     else if (report.draft) offer.current?.(report.draft)
     else if (report.touched) setUsed(true)
-    else if (report.height) setHeight(report.height)
+    else if (report.height) {
+      if (report.opening) openingWidth.current = report.width
+      resized.current = report.width !== openingWidth.current
+      setHeight(report.height)
+    }
   })
   return <figure ref={ref} className="md-live">
     {showCode ? fallback : <div className="md-live__view" style={{ height }}>{granted ? <Frame block={block} onReport={onReport} /> : null}</div>}
