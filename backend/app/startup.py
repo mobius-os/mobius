@@ -255,6 +255,19 @@ def _check_codex_sdk_pin(_context: StartupContext) -> None:
     )
 
 
+def _check_agent_settings_readable(context: StartupContext) -> None:
+  """Do not run on owner settings that exist but cannot be read.
+
+  Their readers treat such a file as empty, which would turn providers the
+  owner switched off back on and send background work to the default one.
+  """
+  path = Path(context.settings.data_dir) / "shared" / "agent-settings.json"
+  try:
+    path.read_bytes()
+  except FileNotFoundError:
+    pass
+
+
 def _sweep_codex_provider_sessions(context: StartupContext) -> None:
   """Reclaim Codex working state before any optional config write or SQLite."""
   from app.provider_session_retention import sweep_stale_provider_sessions
@@ -866,6 +879,11 @@ PROCESS_STARTUP_TASKS = (
   StartupTask("refresh pm-commit launcher", _refresh_commit_launcher),
   StartupTask("validate provider defaults", _validate_provider_defaults),
   StartupTask("check Codex SDK pin", _check_codex_sdk_pin),
+  StartupTask(
+    "check agent settings are readable",
+    _check_agent_settings_readable,
+    database_failure_reason="agent_settings_unreadable",
+  ),
   StartupTask(
     "sweep Codex provider sessions",
     _sweep_codex_provider_sessions,
