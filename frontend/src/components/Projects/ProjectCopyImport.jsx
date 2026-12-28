@@ -7,6 +7,8 @@ import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { copyByteLabel, projectCopyRequest } from '../../lib/projectCopies.js'
 import { settingsQueries } from '../../hooks/queries.js'
 import Button from '../ui/Button.jsx'
+import SettingsFold from '../SettingsView/SettingsFold.jsx'
+import LoadError from './LoadError.jsx'
 import './ProjectCopy.css'
 // The window's Close is the New project window's.
 import './ProjectNewDialog.css'
@@ -50,10 +52,10 @@ export default function ProjectCopyImport({ url, onImported, onClose }) {
       <header><h2 id="project-copy-import-title">Save your own copy</h2><button type="button" className="project-new__close" aria-label="Close" disabled={busy} onClick={onClose}><X width={18} height={18} /></button></header>
       <p>From <strong className="project-copy__origin">{source}</strong></p>
       {preview.isPending && <p role="status">Reviewing the shared files…</p>}
-      {preview.isError && <div role="alert"><p className="project-copy__error">{preview.error.message}</p><Button variant="outline" onClick={() => preview.refetch()}>Try again</Button></div>}
+      {preview.isError && <LoadError error={preview.error} otherwise="This copy link didn’t work. Ask the sender to copy the full link again." onRetry={preview.refetch} />}
       {preview.data && <form onSubmit={save}>
         <label htmlFor="project-copy-name">Name for your copy</label><input id="project-copy-name" className="m-input" required maxLength={255} disabled={busy || saveStarted} value={name ?? preview.data.name} onChange={event => setName(event.target.value)} />
-        <details><summary>{preview.data.files.length} files · {copyByteLabel(preview.data.total_bytes)}</summary><div className="project-copy__files">{preview.data.files.map(file => <div key={file.path}><span>{file.path}</span><small>{copyByteLabel(file.size)}</small></div>)}</div></details>
+        <div className="settings-list"><SettingsFold title={`${preview.data.files.length} files · ${copyByteLabel(preview.data.total_bytes)}`}><div className="project-copy__files">{preview.data.files.map(file => <div key={file.path}><span>{file.path}</span><small>{copyByteLabel(file.size)}</small></div>)}</div></SettingsFold></div>
         {preview.data.copy_warning && <p className="project-copy__warning">{preview.data.copy_warning}</p>}
         <p>You’ll get a new project, separate from the original. Changes won’t be shared in either direction. No GitHub account needed.</p>
         <CopyBoundary />

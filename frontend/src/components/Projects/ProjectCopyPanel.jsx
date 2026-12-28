@@ -5,6 +5,8 @@ import { Copy } from '@openai/apps-sdk-ui/components/Icon'
 import { formatDateTime, parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { copyByteLabel, projectCopyRequest, selectedCopyPaths } from '../../lib/projectCopies.js'
 import Button from '../ui/Button.jsx'
+import SettingsFold from '../SettingsView/SettingsFold.jsx'
+import LoadError from './LoadError.jsx'
 import './ProjectCopy.css'
 
 // Copy links for one project; the Sharing page also reads it for the row's status.
@@ -63,17 +65,17 @@ export default function ProjectCopyPanel({ project }) {
   return <div className="project-copy">
     <section>
       {preview.isPending && <p role="status">Loading project files…</p>}
-      {preview.isError && <div role="alert"><p>{preview.error.message}</p><Button variant="outline" onClick={() => preview.refetch()}>Try again</Button></div>}
+      {preview.isError && <LoadError error={preview.error} otherwise="Couldn’t read this project’s files." onRetry={preview.refetch} />}
       {preview.data && <>
         <p className="project-copy__boundary">Anyone with the link can keep a copy. Check files for private information.</p>
-        {files.length ? <details><summary>Files · {selected.length} selected · {copyByteLabel(selectedBytes)}</summary>
+        {!files.length && <p>There are no files available to share.</p>}
+        {(files.length > 0 || preview.data.left_out?.length > 0) && <div className="settings-list">{files.length > 0 && <SettingsFold title={`Files · ${selected.length} selected · ${copyByteLabel(selectedBytes)}`}>
           <div className="project-copy__files">{files.map(file => <label key={file.path}><input type="checkbox" checked={selected.includes(file.path)} disabled={!!busy} onChange={() => toggle(file.path)} /><span>{file.path}</span><small>{copyByteLabel(file.size)}</small></label>)}</div>
-        </details> : <p>There are no files available to share.</p>}
-        {preview.data.left_out?.length > 0 && <details className="project-copy__left-out">
-          <summary>Never included · {preview.data.left_out.length}{preview.data.left_out_more ? '+' : ''}</summary>
-          <p>These are skipped. Every file you select is copied as it is, so check what’s inside for passwords and keys.</p>
-          <ul>{preview.data.left_out.map(path => <li key={path}>{path}</li>)}{preview.data.left_out_more && <li>and more</li>}</ul>
-        </details>}
+        </SettingsFold>}
+        {preview.data.left_out?.length > 0 && <SettingsFold title={`Never included · ${preview.data.left_out.length}${preview.data.left_out_more ? '+' : ''}`}>
+          <p className="settings-item-panel__text">These are skipped. Every file you select is copied as it is, so check what’s inside for passwords and keys.</p>
+          <ul className="project-copy__left-out">{preview.data.left_out.map(path => <li key={path}>{path}</li>)}{preview.data.left_out_more && <li>and more</li>}</ul>
+        </SettingsFold>}</div>}
         <Button disabled={!!busy || !selected.length} onClick={create}>{busy === 'create' ? 'Creating link…' : 'Create copy link'}</Button>
         <small>Files only—no chats or app data. Link expires in 7 days.</small>
       </>}
@@ -83,7 +85,7 @@ export default function ProjectCopyPanel({ project }) {
     {notice && <p role="status">{notice}</p>}
     {(shares.isPending || shares.isError || shares.data?.length > 0) && <section><h3>Copy links</h3>
       {shares.isPending && <p role="status">Loading links…</p>}
-      {shares.isError && <div role="alert"><p>{shares.error.message}</p><Button variant="outline" onClick={() => shares.refetch()}>Try again</Button></div>}
+      {shares.isError && <LoadError error={shares.error} otherwise="Couldn’t load your copy links." onRetry={shares.refetch} />}
       {(shares.data || []).map(share => {
         const ended = share.revoked_at || parseApiTimestamp(share.expires_at) <= Date.now()
         return <div key={share.id} className="project-copy__share"><div><strong>Created {formatDateTime(share.created_at)}</strong><small>{share.revoked_at ? 'Stopped' : ended ? 'Expired' : `Expires: ${formatDateTime(share.expires_at)}`}</small></div>

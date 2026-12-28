@@ -20,6 +20,8 @@ import { openSaves, saveTypedText, textRevision } from '../../lib/projectTextSav
 import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import Button from '../ui/Button.jsx'
+import LoadError from './LoadError.jsx'
+import { errorText } from '../../lib/errorText.js'
 import Notice from '../ui/Notice.jsx'
 import SteadyTextarea from './SteadyTextarea.jsx'
 import './ProjectInstructions.css'
@@ -252,7 +254,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // Only a file that never loaded blocks the editor: a failed refresh keeps
   // the text box, and with it any draft, and says so beside it.
   if (loaded == null) {
-    if (fileQuery.isError) return <div role="alert"><p className="projects-error">{fileQuery.error.message}</p><Button variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button></div>
+    if (fileQuery.isError) return <LoadError error={fileQuery.error} otherwise="Couldn’t load this file." onRetry={fileQuery.refetch} />
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   const refreshFailed = fileQuery.isError
@@ -269,7 +271,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     <div className={`knowledge__editor${isPage ? ' knowledge__editor--page' : ''}`}>
       {refreshFailed && (
         <div className="knowledge__refresh-error" role="alert">
-          <p className="projects-error">Couldn’t refresh this file: {fileQuery.error.message}</p>
+          <p className="projects-error">{errorText(fileQuery.error, 'Couldn’t refresh this file.')}</p>
           <Button size="sm" variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button>
         </div>
       )}
@@ -469,14 +471,14 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
   // keeps the editors mounted, so their drafts and the leave warning survive,
   // and shows the error with Try again above them.
   if (knowledge == null) {
-    if (query.isError) return <div role="alert"><p className="projects-error">{query.error.message}</p><Button variant="outline" onClick={() => query.refetch()}>Try again</Button></div>
+    if (query.isError) return <LoadError error={query.error} otherwise="Couldn’t load what agents know." onRetry={query.refetch} />
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   return (
     <div className="knowledge knowledge__body">
       {query.isError && (
         <div className="knowledge__refresh-error" role="alert">
-          <p className="projects-error">Couldn’t refresh this: {query.error.message} Your unsaved text is kept.</p>
+          <p className="projects-error">{errorText(query.error, 'Couldn’t refresh this.')} Your unsaved text is kept.</p>
           <Button size="sm" variant="outline" onClick={() => void query.refetch()}>Try again</Button>
         </div>
       )}

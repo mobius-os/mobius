@@ -6,6 +6,7 @@ import { Marked } from 'marked'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
@@ -29,6 +30,7 @@ import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
 import { BackLink } from './BackLink.jsx'
+import '../SettingsView/SettingsPage.css'
 import CodeEditor, { loadCodeEditor } from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -1598,7 +1600,7 @@ export default function ProjectFinder({
   const changesBody = (
     <>
       {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
-      {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
+      {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Try again</button></p>}
       {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
       {gitStatus?.available && gitStatus.repository_scope === 'project' && (
         <div
@@ -1638,6 +1640,7 @@ export default function ProjectFinder({
           <summary>
             <span><GitBranch size={14} aria-hidden="true" /> Since your last commit</span>
             <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />
+            <ChevronDown className="settings-item__chevron" size={14} aria-hidden="true" />
           </summary>
           {changesBody}
         </details>
@@ -1663,11 +1666,12 @@ export default function ProjectFinder({
             {onlyNewSharedFiles
               ? <span>{gitTotal} {gitTotal === 1 ? 'file' : 'files'}</span>
               : <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />}
+            <ChevronDown className="settings-item__chevron" size={14} aria-hidden="true" />
           </summary>
           {changesBody}
         </details>
       )}
-      {!inProject && gitQuery.isError && <Button size="sm" variant="outline" onClick={() => gitQuery.refetch()}>Retry changes</Button>}
+      {!inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Try again</button></p>}
 
       {!inProject && <div className="project-finder__bar">
         <label className="project-finder__search">

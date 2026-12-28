@@ -19,6 +19,7 @@ import { formatProjectDate } from '../../lib/relativeTime.js'
 import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
+import LoadError from './LoadError.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
 import './ProjectCollaborationPanel.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
@@ -189,7 +190,7 @@ function PeopleSection({ project, collaboration }) {
     {linkedProjectAppId(project) && <p className="share-note">This shares the app’s source files. Only you can update the installed app; its data stays separate.</p>}
     {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
 
-    {collaboration.isError ? <Button variant="outline" onClick={() => collaboration.refetch()}>Retry</Button>
+    {collaboration.isError ? <LoadError error={collaboration.error} otherwise="Couldn’t load who has access." onRetry={collaboration.refetch} />
       : collaboration.isLoading ? <p className="share-note">Loading people…</p>
       : <ul className="share-people share-card" aria-label="People with access">
         {members.map(member => <MemberRow key={member.id} member={member} account={account}

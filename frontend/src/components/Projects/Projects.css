@@ -518,6 +518,7 @@
 }
 .project-finder__changes > summary::-webkit-details-marker { display: none; }
 .project-finder__changes > summary > span { display: inline-flex; align-items: center; gap: 7px; }
+.project-finder__changes > summary > span:first-child { flex: 1; }
 .project-finder__commit { display: grid; gap: 6px; padding: 4px 12px 10px; }
 .project-finder__commit > div { display: flex; gap: 8px; }
 .project-finder__commit .m-input { flex: 1; min-height: 36px; }

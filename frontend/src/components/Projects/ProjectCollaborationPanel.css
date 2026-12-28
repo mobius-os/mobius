@@ -4,8 +4,6 @@
 .project-sharing__github a { color: var(--text); text-underline-offset: 3px; overflow-wrap: anywhere; }
 .project-sharing__github label { display: grid; gap: 7px; }
 .project-sharing__github .m-btn { justify-self: start; }
-.project-sharing__github details { font-size: 14px; line-height: 1.55; }
-.project-sharing__github summary { cursor: pointer; }
 .project-sharing__github ol { padding-inline-start: 22px; }
 
 /* Project settings › People: invite by @handle, everyone with access in one
