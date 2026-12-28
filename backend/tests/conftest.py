@@ -147,8 +147,10 @@ event.listen(engine, "connect", _skip_fsync)
 socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 from app.schema_migrations import (
-  _add_transcript_rows, _create_chat_search_tables, _retire_transcript_mirror,
+  _SCHEMA_MIGRATIONS, _add_transcript_rows, _create_chat_search_tables,
+  _ensure_migration_ledger, _retire_transcript_mirror,
 )
+from app import main as main_module
 from app.main import app
 from app.routes import auth as auth_module
 from app.routes.auth import _limiter as auth_limiter
@@ -363,8 +365,16 @@ def _test_schema():
   _create_chat_search_tables(engine)
   _add_transcript_rows(engine)
   _retire_transcript_mirror(engine)
+  # An up-to-date install's ledger, so startup accepts this database.
+  _ensure_migration_ledger(engine)
+  with engine.begin() as connection:
+    connection.exec_driver_sql(
+      "INSERT INTO schema_migrations VALUES (?, CURRENT_TIMESTAMP)",
+      [(version,) for version, _ in _SCHEMA_MIGRATIONS],
+    )
   yield
   with engine.begin() as connection:
+    connection.exec_driver_sql("DROP TABLE schema_migrations")
     connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_entries_fts")
     connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_entries")
     connection.exec_driver_sql("DROP TABLE IF EXISTS chat_search_fts")
@@ -376,6 +386,8 @@ def _test_schema():
 @pytest.fixture(autouse=True)
 def fresh_db():
   """Clears durable and in-memory state so tests don't leak into one another."""
+  # A test that ran startup leaves its verdict, which can turn every API away.
+  main_module._set_database_boot_state(None)
   # Reset to empty dicts — the module declares both as `dict[str, ...]`
   # and the routes do per-username lookups. Setting them to scalar 0
   # (the prior reset, written before auth was rate-limited per-user)

@@ -190,6 +190,8 @@ test('history distinguishes a saved result from the continuation it has not woke
   const html = renderToStaticMarkup(createElement(WaitHistoryCard, { summary }))
   assert.doesNotMatch(html, /Wait completed/)
   assert.match(html, /follow-up pending/)
+  assert.match(html, /chat__wait-history--met/, 'a met condition is good news, not a call for attention')
+  for (const status of ['failed', 'expired']) assert.equal(waitHistoryViewModel({ ...summary, status }).tone, 'attention')
   assert.equal(waitWokeItsAnswer({ ...summary, delivery_pending: false }), true)
 })
 
