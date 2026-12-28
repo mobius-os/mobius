@@ -171,7 +171,7 @@ function draftLeadsWithCommand(text) {
  *  button (queue-another) still wins over both.
  *
  *  Send, Steer, and Stop are states of the same primary action. They
- *  deliberately share the `primary` key so React preserves the 40px action
+ *  deliberately share the `primary` key so React preserves the action
  *  target. Its glyph stack stays mounted so CSS can finish the directional
  *  glyph before Stop appears, without timing state in React. Send → Steer
  *  remains immediate. Mic stays distinct as the idle input affordance. */

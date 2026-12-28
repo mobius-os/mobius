@@ -1562,9 +1562,8 @@ class Project(Base):
   color = Column(String(7), nullable=True, default=None)
   project_type = Column(String(128), nullable=False, default="blank")
   root_path = Column(String(1024), nullable=False, unique=True)
-  # Rolling-upgrade compatibility for projects created by the original
-  # one-primary-chat implementation. Migration 0021 moves that relationship
-  # to Chat.project_id and clears this pointer. New projects leave it NULL.
+  # Unused: chats link to their project through Chat.project_id. Migration
+  # 0021 cleared this column, and nothing fills it.
   chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=True, unique=True, index=True,
   )
