@@ -44,9 +44,12 @@ svg,canvas,img{display:block;max-width:100%}
 // hears nothing of a tap inside a frame, so its first use is told (`touched`): a
 // finished tap, a key or a changed control, not a swipe that scrolls the chat, Tab
 // passing through or a frame that took the keyboard by itself.
+// Each height says whether the block is still `opening`, as it will be when drawn
+// again: until the reader's first move, or half a second after the first height
+// was told. A frame out of view may tell that long after it loaded.
 const script = key => `(key=>{
 document.currentScript.remove()
-let tapped=-Infinity,inside=false,came=false,touched=false
+let tapped=-Infinity,inside=false,came=false,touched=false,opening=true,told=false
 const now=performance.now.bind(performance)
 const focused=document.hasFocus.bind(document)
 const send=parent.postMessage.bind(parent)
@@ -55,7 +58,9 @@ const enter=yes=>{inside=came=yes}
 const ask=()=>{if(!inside)post({entered:true,key})}
 const on=(type,run)=>addEventListener(type,event=>{if(event.isTrusted)run(event)},true)
 on('pointerdown',()=>enter(true))
-for(const type of['pointerup','keydown','input'])on(type,event=>{if(!touched&&inside&&event.key!=='Tab'){touched=true;post({touched,key})}})
+for(const type of['pointerup','keydown','input'])on(type,event=>{if(!touched&&inside&&event.key!=='Tab'&&event.key!=='Shift'){touched=true;post({touched,key})}})
+const opened=()=>{if(told)opening=false}
+for(const type of['pointermove','pointerdown','keydown','input'])on(type,opened)
 on('pointercancel',()=>{if(!focused())enter(false)})
 on('focus',event=>{if(event.target===globalThis)ask()})
 on('blur',event=>{if(event.target===globalThis)enter(false)})
@@ -69,7 +74,8 @@ addEventListener('unhandledrejection',event=>post({error:String(event.reason?.me
 on('message',event=>{if(event.source!==parent)return
 if(event.data?.inside)inside=focused()
 for(const[name,value]of Object.entries(event.data?.theme||{}))document.documentElement.style.setProperty(name,value)})
-addEventListener('DOMContentLoaded',()=>new ResizeObserver(()=>post({height:document.body.offsetHeight})).observe(document.body))})(${JSON.stringify(key)})`
+addEventListener('DOMContentLoaded',()=>new ResizeObserver(()=>{post({height:document.body.offsetHeight,opening})
+if(!told){told=true;setTimeout(opened,500)}}).observe(document.body))})(${JSON.stringify(key)})`
 
 const attribute = text => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
 
@@ -99,7 +105,7 @@ export function liveReport(data, key) {
   if (raw.touched === true) return raw.key === key ? { touched: true } : null
   if (raw.entered === true) return raw.key === key ? { entered: true } : null
   if (!Number.isFinite(raw.height)) return null
-  return { height: Math.min(LIVE_HEIGHT.max, Math.max(LIVE_HEIGHT.min, Math.ceil(raw.height))) }
+  return { height: Math.min(LIVE_HEIGHT.max, Math.max(LIVE_HEIGHT.min, Math.ceil(raw.height))), opening: raw.opening === true }
 }
 
 /** The text box that just lost the keyboard, unless Tab moved it on: a frame

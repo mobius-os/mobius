@@ -32,8 +32,8 @@ test('a block taller or wider than its frame scrolls without drawing a scrollbar
 })
 
 test('a report is a bounded height, an error, or text for the message box', () => {
-  assert.deepEqual(liveReport({ mobiusLive: { height: 9e9 } }), { height: LIVE_HEIGHT.max })
-  assert.deepEqual(liveReport({ mobiusLive: { height: 0 } }), { height: LIVE_HEIGHT.min })
+  assert.deepEqual(liveReport({ mobiusLive: { height: 9e9 } }), { height: LIVE_HEIGHT.max, opening: false })
+  assert.deepEqual(liveReport({ mobiusLive: { height: 0, opening: true } }), { height: LIVE_HEIGHT.min, opening: true })
   assert.deepEqual(liveReport({ mobiusLive: { draft: 'Use 5%', key: '7' } }, '7'), { draft: 'Use 5%' })
   assert.equal(liveReport({ mobiusLive: { draft: 'Use 5%', height: 40 } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { entered: true, key: '7' } }, '7'), { entered: true })

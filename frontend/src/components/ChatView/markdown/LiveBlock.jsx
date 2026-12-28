@@ -17,9 +17,6 @@ function currentTheme() {
 
 function Frame({ block, onReport }) {
   const frame = useRef(null)
-  // What the reader does inside can change the height, but one drawn again
-  // starts over, so only its height until then is remembered.
-  const touched = useRef(false)
   const [source, setSource] = useState(null)
   const [key] = useState(() => crypto.getRandomValues(new Uint32Array(4)).join())
   useEffect(() => {
@@ -42,8 +39,7 @@ function Frame({ block, onReport }) {
         else event.source.postMessage({ inside: true }, '*')
         return
       }
-      if (report?.touched) touched.current = true
-      if (report?.height && !touched.current) rememberLiveHeight(block.html, report.height)
+      if (report?.opening) rememberLiveHeight(block.html, report.height)
       if (report) onReport(report)
     }
     window.addEventListener('message', listen, { signal: watch.signal })
@@ -73,6 +69,8 @@ export default function LiveBlock({ block, open, fallback }) {
   // One the reader has touched keeps running while its chat is open; the rest
   // take turns.
   const granted = usePassiveSlot('live', { wanted: !showCode && near && !hidden && !open, retained: !showCode && used && !hidden, distance })
+  // One drawn again after its chat or its view was away starts over.
+  useEffect(() => { if (hidden || showCode) setHeight(liveHeightFor(block.html)) }, [hidden, showCode, block.html])
   const offer = useRef(addToDraft)
   useEffect(() => { offer.current = addToDraft }, [addToDraft])
   const [onReport] = useState(() => report => {

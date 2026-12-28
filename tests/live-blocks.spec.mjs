@@ -47,6 +47,7 @@ test('a live block runs, fits its content, offers text for the message box and s
   await expect(inside.locator('#out')).toHaveText('10 years')
   const height = async () => (await block.locator('iframe').boundingBox()).height
   const before = await height()
+  const own = await block.locator('.md-live__view').evaluate(node => node.style.height)
   await inside.locator('#years').fill('30')
   await expect(inside.locator('#out')).toHaveText('30 years')
   await expect.poll(height).toBeGreaterThan(before + 150)
@@ -60,21 +61,32 @@ test('a live block runs, fits its content, offers text for the message box and s
   await block.getByRole('button', { name: 'Show code' }).click()
   await expect(block.locator('.md-code-block')).toContainText('years.oninput')
   await block.getByRole('button', { name: 'Hide code' }).click()
+  expect(await block.locator('.md-live__view').evaluate(node => node.style.height)).toBe(own)
   await expect(inside.locator('#out')).toHaveText('10 years')
 })
 
-test('after a reload a live block opens at its own height, whatever the reader did in it', async ({ page }) => {
-  const chat = await openChat(page, live('Loan over time', LOAN))
+const MORE = '<p id="spot">Point here</p><div id="more"></div>'
+for (const [way, html, change] of [
+  ['the reader used it', LOAN, async (inside, page) => {
+    await inside.locator('#years').click()
+    await page.keyboard.press('End')
+  }],
+  ['the reader pointed at it', `${MORE}<script>spot.onpointermove = () => { more.style.height = '200px' }</script>`,
+    inside => inside.locator('#spot').hover()],
+  ['it grew by itself', `${MORE}<script>setTimeout(() => { more.style.height = '200px' }, 3000)</script>`, () => {}],
+]) test(`after a reload a live block opens at its own height, though ${way} before`, async ({ page }) => {
+  const chat = await openChat(page, live('Changing', html))
   const view = chat.locator('.md-live__view')
   const inside = chat.locator('.md-live').frameLocator('iframe')
   const height = () => view.evaluate(node => node.style.height)
   await expect.poll(height).not.toBe('160px')
   const own = await height()
-  await inside.locator('#years').click()
-  await page.keyboard.press('End')
+  await change(inside, page)
   await expect.poll(height).not.toBe(own)
+  const changed = await height()
 
   // Every height it is given from the first one on.
+  await page.mouse.move(0, 0)
   await page.addInitScript(() => {
     window.liveHeights = []
     new MutationObserver(() => {
@@ -83,9 +95,10 @@ test('after a reload a live block opens at its own height, whatever the reader d
     }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'data-chat-surface'] })
   })
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await expect(inside.locator('#out')).toHaveText('10 years')
+  await expect(inside.locator('body > *').first()).toBeVisible()
   await page.waitForTimeout(400)
-  expect(await page.evaluate(() => window.liveHeights)).toEqual([own])
+  // One that grows by itself may have done so again by now.
+  expect([[own], [own, changed]]).toContainEqual(await page.evaluate(() => window.liveHeights))
 })
 
 test('a live block the reader tapped keeps what they did when it scrolls far away; an untouched one starts over', async ({ page }) => {
