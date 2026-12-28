@@ -19,6 +19,9 @@ model, and one execution path.
   above the upgrade floor. Append a new migration instead of editing history.
   Entries at or below the floor may be deleted; their IDs stay in the floor's
   constant, and ledger rows are never removed.
+- A migration must not write rows to an empty database, such as a default
+  setting. The floor's IDs are recorded last, so a first start cut off after
+  that write would be refused as data from before the floor.
 - Preserve an old executable path only when a real independently deployed
   counterparty still has a documented contract with it. Version that contract
   at its owning boundary; do not disguise it as an internal fallback.
