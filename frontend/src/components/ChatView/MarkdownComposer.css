@@ -29,14 +29,7 @@
   -webkit-tap-highlight-color: transparent;
 }
 .chat__markdown-input .cm-line { padding: 0 8px 0 12px; }
-/* Keep the placeholder out of the line box, and in the empty editor centre
-   its zero-width caret anchor on the text, not on the full leading. */
-.chat__markdown-input .cm-placeholder { position: absolute; color: var(--muted); }
-.chat__markdown-input .cm-line:has(> .cm-placeholder) { position: relative; }
-.chat__markdown-input .cm-widgetBuffer:has(+ .cm-placeholder) {
-  position: absolute;
-  top: calc((1lh - 1.1em) / 2);
-}
+.chat__markdown-input .cm-placeholder { color: var(--muted); }
 /* Pair both selection colors: the shell's accent foreground is too dim on
    the composer's dark highlight. An opaque fill also avoids layered tints. */
 .chat__markdown-input .cm-content::selection,

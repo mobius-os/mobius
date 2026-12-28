@@ -3097,7 +3097,7 @@
 /* The offer to paste a photo just copied: a small raised pill over the message
    box’s own left edge (past the Brain button and its gap). */
 .chat__photo-offer {
-  --photo-offer-inset: calc(var(--composer-height) + var(--composer-gap) - var(--composer-outset));
+  --photo-offer-inset: calc(var(--composer-height) + var(--composer-gap));
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -3245,8 +3245,6 @@
   --composer-brain: 33px;
   --composer-disc: calc(var(--composer-slot) - 4px);
   --composer-gap: 6px;
-  /* How far the row reaches past the chat column on a phone (see below). */
-  --composer-outset: 0px;
 }
 @media (max-width: 620px) {
   :root {
@@ -3730,18 +3728,15 @@
   gap: var(--composer-gap);
 }
 
-/* Phones: the row reaches a little past the chat column, so the field and
-   Brain sit closer to the screen edges. The handoffs and the queue above it
-   follow, so their edges stay in line with the field's. */
+/* Phones: the foot reaches a little past the chat column, so the field and
+   Brain sit closer to the screen edges. Narrowing the foot's own side padding
+   moves every full-width row with them (handoffs, queue, connection notice,
+   history strip, side question, upload prompt, compaction progress, and any
+   row added later), so their edges stay in line with the field's. */
 @media (max-width: 620px) {
-  .chat:not(.chat-embed *) .chat__foot { --composer-outset: 4px; }
-  .chat:not(.chat-embed *) .chat__input-row {
-    margin-inline: calc(-1 * var(--composer-outset));
-  }
-  .chat:not(.chat-embed *) .chat__foot :is(.chat__foot-handoffs, .queued) {
-    width: calc(100% + 2 * var(--composer-outset));
-    max-width: none;
-    margin-inline: calc(-1 * var(--composer-outset));
+  .chat:not(.chat-embed *) .chat__foot {
+    --composer-outset: 4px;
+    padding-inline: calc(12px - var(--composer-outset));
   }
 }
 

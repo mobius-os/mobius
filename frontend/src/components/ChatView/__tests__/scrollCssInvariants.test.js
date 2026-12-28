@@ -223,6 +223,16 @@ test('the field and Brain are one size, and every composer control keeps a full 
   assert.match(ruleBody('.chat__plus'), /position: relative;/)
 })
 
+test('on a phone every full-width foot row reaches as far past the column as the field', () => {
+  // The foot's own side padding gives way, so no row can be left 4px inside
+  // the field's edges, including rows added later.
+  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat:not\(\.chat-embed \*\) \.chat__foot \{\s*--composer-outset: 4px;\s*padding-inline: calc\(12px - var\(--composer-outset\)\);\s*\}\s*\}/)
+  assert.doesNotMatch(css, /margin-inline: calc\(-1 \* var\(--composer-outset\)\)/,
+    'no single row widens itself past the others')
+  assert.doesNotMatch(ruleBody('.chat__photo-offer'), /composer-outset/,
+    'the photo offer sits in the widened column, so it needs no correction')
+})
+
 test('in dark mode the Brain and mic share one light grey; the send arrow keeps its accent contrast colour', () => {
   assert.match(css, /:root \{\s*--composer-ink: color-mix\(in srgb, var\(--text\) \d+%, var\(--bg\)\);\s*\}/,
     'defined on :root so controls reused outside the composer row resolve it')
