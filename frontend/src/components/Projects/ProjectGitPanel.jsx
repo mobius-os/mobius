@@ -6,6 +6,7 @@ import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
 import Github from 'lucide-react/dist/esm/icons/folder-git-2.mjs'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { projectRemote } from '../../api/projectRemote.js'
 import { remoteSyncActions, remoteSyncPresentation } from '../../lib/projectGit.js'
 import { prepareProjectContribution } from '../../lib/projectContribution.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
@@ -64,7 +65,7 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
     setBusy('connect'); setError(''); setNotice('')
     try {
       await jsonOrThrow(
-        await api.projects.connectRemote(project.id, target), 'Connection failed:',
+        await projectRemote.connect(project.id, target), 'Connection failed:',
       )
       await statusQuery.refetch()
       setNotice('GitHub repository connected. Fetch to compare its branch.')
@@ -79,10 +80,10 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
     if (action !== 'push') setPushReview(false)
     try {
       const response = action === 'fetch'
-        ? await api.projects.fetchRemote(project.id)
+        ? await projectRemote.fetch(project.id)
         : action === 'pull'
-          ? await api.projects.pullRemote(project.id, status.head)
-          : await api.projects.pushRemote(project.id, status.head, status.push_branch, status.repository)
+          ? await projectRemote.pull(project.id, status.head)
+          : await projectRemote.push(project.id, status.head, status.push_branch, status.repository)
       const next = await jsonOrThrow(response, `${action} failed:`)
       await statusQuery.refetch()
       await Promise.all([
@@ -144,7 +145,7 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
               {status.commits?.length > 0 && <section>
                 <div className="project-git__section-head"><h3>Outgoing commits</h3><span>{status.commits.length}{status.ahead > status.commits.length ? ` of ${status.ahead}` : ''}</span></div>
                 <div className="project-git__commits">{status.commits.map(commit => <div key={commit.id}><code>{commit.id}</code><span>{commit.subject}</span></div>)}</div>
-                <p className="project-git__review-note">Push publishes every outgoing commit in full, including any generated output already committed. Uncommitted changes stay local.</p>
+                <p className="project-git__review-note">Push publishes every outgoing commit in full, including the project’s Memory and any generated output already committed. Uncommitted changes stay local.</p>
               </section>}
             </>}
           </>}

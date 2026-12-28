@@ -2082,7 +2082,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
   }
 
-  async function createProjectFromTemplate(template, { name = null } = {}) {
+  // `beforeOpen` settles what New project chose for the project it made, so its
+  // first chat already follows that.
+  async function createProjectFromTemplate(template, { name = null, beforeOpen } = {}) {
     const templateId = template?.key || 'blank'
     const response = await api.projects.create({
       name: name || defaultProjectName(template),
@@ -2095,19 +2097,21 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
     ]
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
+    await beforeOpen?.(project)
     // A project named in the New project dialog opens ready; otherwise invite a rename.
     if (!name) setProjectRenameId(String(project.id))
     openProject(project)
     return project
   }
 
-  async function importProjectFromGithub({ repository, name }) {
+  async function importProjectFromGithub({ repository, name, beforeOpen }) {
     const response = await api.projects.importGithub({
       repository,
       name,
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'GitHub import failed:')
+    await beforeOpen?.(project)
     projectsRef.current = [
       project,
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
@@ -2119,13 +2123,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
   // New project › From your computer: a private blank project, then every
   // chosen file written into it (four at a time), then open it.
-  async function importProjectFromFiles({ name, files, onProgress }) {
+  async function importProjectFromFiles({ name, files, beforeOpen, onProgress }) {
     const response = await api.projects.create({
       name: String(name || 'Imported project').slice(0, 256),
       template_id: 'blank',
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project creation failed:')
+    await beforeOpen?.(project)
     const { writeImportedFiles } = await import('../../lib/projectImportFiles.js')
     const failures = await writeImportedFiles(files, async (path, bytes) => {
       await jsonOrThrow(await api.projects.writeBytes(project.id, path, bytes, null), `${path}:`)
@@ -2143,7 +2148,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return project
   }
 
-  async function importProjectSource(source) {
+  async function importProjectSource(source, { beforeOpen } = {}) {
     const eligibility = await jsonOrThrow(await api.projects.importSources(), 'Existing work failed:')
     if (eligibility?.management !== 'linked') {
       throw new Error('Add to Projects will be available after the pending server update.')
@@ -2154,6 +2159,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project import failed:')
+    await beforeOpen?.(project)
     projectsRef.current = [
       project,
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
@@ -5997,6 +6003,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onImportGithub={importProjectFromGithub}
                     onImportSource={importProjectSource}
                     onImportFiles={importProjectFromFiles}
+                    onNotice={notifyShell}
                     onRename={renameProject}
                     onColor={setProjectColor}
                     onPin={pinProject}

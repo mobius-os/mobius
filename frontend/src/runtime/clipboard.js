@@ -11,7 +11,12 @@ function execCopy(value) {
     // 16px avoids the focus-zoom, opacity:0 keeps it invisible, 1px hides it.
     ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;'
       + 'padding:0;border:0;margin:0;opacity:0;font-size:16px;'
-    document.body.appendChild(ta)
+    // An open modal dialog makes everything outside it inert, so the field goes
+    // into the one that holds the focus. Safari does not focus a tapped button;
+    // then the last one in the page is taken for the one on top.
+    const host = previousActive?.closest?.('dialog[open]')
+      || [...document.querySelectorAll('dialog[open]')].pop() || document.body
+    host.appendChild(ta)
     let copied = false
     try {
       ta.focus()
@@ -19,7 +24,9 @@ function execCopy(value) {
       if (typeof ta.setSelectionRange === 'function') {
         ta.setSelectionRange(0, value.length)
       }
-      copied = Boolean(document.execCommand('copy'))
+      // An inert field takes no focus and nothing is selected, yet execCommand
+      // would still report success.
+      copied = document.activeElement === ta && Boolean(document.execCommand('copy'))
     } catch {
       copied = false
     }

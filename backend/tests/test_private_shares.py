@@ -558,7 +558,7 @@ def test_mutations_refuse_cross_site_requests(client, auth, github, snapshot, po
 
 
 def test_the_store_needs_both_its_app_grants(client, db, owner_token, github):
-  from app.auth import create_access_token
+  from test_app_fixtures import mint_app_token
 
   store = models.App(
     name="Store-shaped caller", description="",
@@ -569,9 +569,7 @@ def test_the_store_needs_both_its_app_grants(client, db, owner_token, github):
   )
   db.add(store)
   db.commit()
-  headers = {"Authorization": "Bearer " + create_access_token({
-    "sub": "test", "scope": "app", "app_id": store.id,
-  })}
+  headers = {"Authorization": "Bearer " + mint_app_token(store.id)}
 
   assert client.get("/api/private-shares", headers=headers).status_code == 403
   assert client.get("/api/private-invites", headers=headers).status_code == 403

@@ -1400,7 +1400,8 @@
     right: auto;
     left: 8px;
     width: calc(var(--desktop-sidebar-width) - 16px);
-    max-height: calc(100dvh - 78px);
+    --notifications-room: calc(100dvh - 78px);
+    max-height: var(--notifications-room);
   }
 
   .shell > .shell__tabstrip,

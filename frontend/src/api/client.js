@@ -3,8 +3,8 @@
  * BASE strips the trailing slash from Vite's BASE_URL so paths like
  * /api/chats work regardless of deployment prefix (e.g. /proxy/8001/).
  */
-import { del as idbDel } from 'idb-keyval'
 import * as setupSession from '../lib/setupSession.js'
+import { endSavedQueryCache } from '../lib/queryCacheStore.js'
 import { clearLatchedTokens } from '../lib/appToken.js'
 import { clearAppNavLocations } from '../lib/appNavLocationStore.js'
 import { clearProjectOpenTabs } from '../lib/projectOpenTabs.js'
@@ -301,7 +301,7 @@ function clearOwnerClientState({ preserveChatOutbox }) {
   } catch {}
   return Promise.all([
     clearDurableComposerDrafts().catch(() => {}),
-    idbDel('mobius-query-cache').catch(() => {}),
+    endSavedQueryCache().catch(() => {}),
     delOutboxDb().catch(() => {}),
     ...(preserveChatOutbox
       ? []
@@ -406,7 +406,7 @@ export async function clearAppRuntimeData(appId) {
 
 // The offline outbox and signal queue (mobius-runtime.js) are their OWN
 // IndexedDB databases, not idb-keyval keys — so both must be dropped with
-// deleteDatabase, not idbDel. The outbox holds queued writes and the read-through cache
+// deleteDatabase, not a key delete. The outbox holds queued writes and the read-through cache
 // mirror (the `cache` store in the same DB), both owner-scoped — clearing it
 // on logout keeps the next owner on a shared device from inheriting either.
 // `onblocked` does NOT mean done: an open runtime connection is holding the DB.
@@ -1603,14 +1603,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-    // The project's knowledge (project_knowledge): instructions, memory and skills.
-    knowledge: (projectId, { signal } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
-    ),
-    // The owner turns on an imported repository's instructions and skills.
-    reviewKnowledge: projectId => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
-    ),
     // Files one of the owner's existing chats under the project (moving it from another).
     linkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
@@ -1662,30 +1654,6 @@ export const api = {
     ),
     remoteStatus: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/remote`, { signal },
-    ),
-    connectRemote: (projectId, repository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/remote`, {
-        method: 'POST', body: JSON.stringify({ repository }),
-      },
-    ),
-    fetchRemote: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/fetch`, { method: 'POST' },
-    ),
-    pullRemote: (projectId, expectedHead) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/pull`, {
-        method: 'POST', body: JSON.stringify({ expected_head: expectedHead || null }),
-      },
-    ),
-    pushRemote: (projectId, expectedHead, expectedPushBranch, expectedRepository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/push`, {
-        method: 'POST',
-        body: JSON.stringify({
-          expected_head: expectedHead || null,
-          expected_push_branch: expectedPushBranch || null,
-          expected_repository: expectedRepository || null,
-          confirmed: true,
-        }),
-      },
     ),
     // One page of names and lines matching `query` across the project's files;
     // the page's `next` cursor asks for the rest.

@@ -33,6 +33,7 @@ from app import app_consent, app_services, models, provider_availability
 # Importing it registers the record of every change to an app's tool surface.
 from app import app_tool_revisions  # noqa: F401
 from app.app_capabilities import agent_tools_from_contract
+from app.general_memory import provided_by
 
 
 log = logging.getLogger(__name__)
@@ -67,6 +68,9 @@ class AppTool:
   routine: bool = False
   # The serving app's slug: with ``name``, the tool's identity.
   app_slug: str = ""
+  # Served by the app that owns the owner's general memory, which a project
+  # can go without (general_memory).
+  general_memory: bool = False
 
   def listing(self) -> dict[str, Any]:
     listing = {
@@ -120,6 +124,7 @@ def live_app_tools(db: Session) -> list[AppTool]:
         always_load=declaration.get("always_load") is True,
         routine=declaration.get("routine") is True,
         app_slug=app.slug,
+        general_memory=provided_by(contract),
       ))
   return tools
 

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, setToken } from '../../api/client.js'
 import * as setupSession from '../../lib/setupSession.js'
-import { MOBIUS_LOGO_URL } from '../../lib/publicFile.js'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 import './SetupWizard.css'
 
 export default function SetupWizard({ onDone }) {
@@ -85,7 +85,7 @@ export default function SetupWizard({ onDone }) {
   return (
     <div className="setup">
       <div className="setup__card">
-        <img src={MOBIUS_LOGO_URL} alt="Möbius" className="setup__logo" />
+        <MobiusLogo alt="Möbius" className="setup__logo" />
         <h1 className="setup__title">Set up your Möbius</h1>
         <p className="setup__subtitle">
           Choose the username and password you will use to open this Möbius.

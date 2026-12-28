@@ -2194,8 +2194,8 @@ def press_record_cid(db: Session, chat: models.Chat, request_id: str) -> str | N
   pressed: the record of the answers sent from the same block just before,
   when that is still the conversation's latest input (its turn may be
   running, the block drawn right after it), and lists this restart as not
-  answered there. None when the press stands alone: the record of its
-  restart is then the activation continuation that reports it.
+  answered there. None when the press stands alone: it then gets a record of
+  its own (`stage_press_record`).
   """
   from app import transcript_rows
   from app.chat_writer import cid_of
@@ -2209,6 +2209,24 @@ def press_record_cid(db: Session, chat: models.Chat, request_id: str) -> str | N
         latest = message
         break
   return cid_of(latest) if _lists_unanswered(latest, request_id) else None
+
+
+def stage_press_record(
+  db: Session, chat: models.Chat, row: models.OwnerInputRequest, wait: models.ChatWait, site: str | None,
+) -> str:
+  """Write the record of a Restart now pressed alone, in the press's commit,
+  and return its cid. It lists the restart as the record of answers would, so
+  `project_restart_records` shows it pressed, then restarted, in one place: a
+  reload or a second tab before the restart draws the same card, not nothing.
+  It carries no text, so it is never taken for input to deliver."""
+  from app import transcript_rows
+
+  record = owner_record(
+    site, answers=[], unanswered=[asked_entry(_entry(row, None, wait))],
+    cid=f"restart-press:{row.id}", reason="restart_press",
+  )
+  transcript_rows.append(db, chat, record)
+  return record["cid"]
 
 
 def _pressed_restart(answer: Any) -> bool:
@@ -2230,13 +2248,13 @@ def _restart_record_item(row: models.OwnerInputRequest, asked: dict[str, Any]) -
 def project_restart_records(db: Session, chat_id: str, messages: list[dict]) -> list[dict]:
   """Show each Restart now press where it was pressed, as it stands now.
 
-  A press starts no turn, so it leaves no answer record of its own. The
-  record of the answers sent from the same block just before it, which
-  listed the restart as not answered there, shows it as answered instead
-  (`press_record_cid`); a press made alone is shown on the activation
-  continuation that reports its restart. Either way it reads "requested"
-  until the restart happened and "restarted" after. Display only: the saved
-  rows are not changed.
+  The record that listed the restart as not answered there shows it as
+  answered instead: the record of the answers sent from the same block just
+  before it (`press_record_cid`), or the press's own (`stage_press_record`).
+  It reads "requested" until the restart happened and "restarted" after.
+  Display only: the saved rows are not changed. A press made alone before
+  presses wrote their own record is shown on the activation continuation that
+  reported its restart.
   """
   from app.chat_writer import cid_of
 

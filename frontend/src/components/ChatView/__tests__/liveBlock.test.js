@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { withoutViews } from '../markdown/replyViews.js'
-import { LIVE_HEIGHT, liveBlockFromToken, liveDocument, liveReport, watchTextBoxLeft } from '../markdown/liveBlock.js'
+import { LIVE_HEIGHT, liveBlockFromToken } from '../markdown/liveBlock.js'
+import { liveDocument, liveReport, watchTextBoxLeft } from '../markdown/liveDocument.js'
 
 const token = (lang, text = '<p>Hi</p>') => ({ type: 'code', lang, text })
 const policy = html => /Content-Security-Policy" content="([^"]*)"/.exec(html)[1]
@@ -32,12 +33,14 @@ test('a block taller or wider than its frame scrolls without drawing a scrollbar
 })
 
 test('a report is a bounded height, an error, or text for the message box', () => {
-  assert.deepEqual(liveReport({ mobiusLive: { height: 9e9 } }), { height: LIVE_HEIGHT.max })
-  assert.deepEqual(liveReport({ mobiusLive: { height: 0 } }), { height: LIVE_HEIGHT.min })
+  assert.deepEqual(liveReport({ mobiusLive: { height: 9e9 } }), { height: LIVE_HEIGHT.max, opening: false })
+  assert.deepEqual(liveReport({ mobiusLive: { height: 0, opening: true } }), { height: LIVE_HEIGHT.min, opening: true })
   assert.deepEqual(liveReport({ mobiusLive: { draft: 'Use 5%', key: '7' } }, '7'), { draft: 'Use 5%' })
   assert.equal(liveReport({ mobiusLive: { draft: 'Use 5%', height: 40 } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { entered: true, key: '7' } }, '7'), { entered: true })
   assert.equal(liveReport({ mobiusLive: { entered: true } }, '7'), null)
+  assert.deepEqual(liveReport({ mobiusLive: { touched: true, key: '7' } }, '7'), { touched: true })
+  assert.equal(liveReport({ mobiusLive: { touched: true } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { error: 'x is not defined' } }), { error: 'x is not defined' })
   for (const data of [null, {}, { mobiusLive: 'x' }, { mobiusLive: { draft: ' ', key: undefined } }, { mobiusLive: { height: '40' } }]) {
     assert.equal(liveReport(data), null)

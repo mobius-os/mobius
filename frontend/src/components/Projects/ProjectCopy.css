@@ -12,7 +12,6 @@
 .project-copy .settings-list { margin:14px 0; }
 .project-copy__files { max-height:260px; overflow:auto; overscroll-behavior:contain auto; }
 .project-copy__files > :is(label,div) { display:flex; align-items:center; gap:9px; min-height:40px; padding:5px 0; border-top:1px solid var(--border-light); font-weight:400; }
-.project-copy__files input { flex:0 0 auto; width:17px; height:17px; accent-color:var(--text); }
 .project-copy__files span { flex:1; min-width:0; overflow-wrap:anywhere; }
 .project-copy__files small { flex:0 0 auto; margin:0; font-variant-numeric:tabular-nums; }
 .project-copy__boundary,.project-copy__warning { padding:12px; background:var(--surface-2); border-radius:10px; }

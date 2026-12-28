@@ -5040,11 +5040,11 @@ class ChatWriterActor:
       raise RestartCardActionConflict(str(exc)) from exc
     now = now_naive_utc()
     wait.action_approved_at = now
+    site = requests.validated_answer_site(db, chat, cmd.answer_site_run_id)
+    recorded_in = (requests.press_record_cid(db, chat, row.id)
+                   or requests.stage_press_record(db, chat, row, wait, site))
     if not requests.stage_answered(
-      db, row, requests.press_answer(
-        requests.press_record_cid(db, chat, row.id),
-        block_run_id=requests.validated_answer_site(db, chat, cmd.answer_site_run_id)),
-      revision=cmd.revision,
+      db, row, requests.press_answer(recorded_in, block_run_id=site), revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
       raise RestartCardStateChanged("Restart request: changed while it was pressed")

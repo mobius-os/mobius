@@ -269,7 +269,7 @@ details[open] > summary > .settings-item__chevron,
   font-size: 13px;
   cursor: pointer;
 }
-.settings-github__check input { flex: 0 0 auto; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--text); }
+.settings-github__check input[type="checkbox"] { margin-top: 1px; }
 .settings-github__check small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .settings-github__permission-guide {
   display: grid;
