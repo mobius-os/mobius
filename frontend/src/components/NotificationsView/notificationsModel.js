@@ -31,7 +31,7 @@ export function notificationButtons(notification) {
   return notification.actions.flatMap((item) => {
     const nav = parseNotificationTarget(item?.target)
     return nav && typeof item.title === 'string' && item.title.trim()
-      ? [{ action: String(item.action), title: item.title, nav }] : []
+      ? [{ title: item.title, nav }] : []
   }).slice(0, 2)
 }
 

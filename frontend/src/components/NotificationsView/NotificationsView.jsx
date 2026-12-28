@@ -402,8 +402,8 @@ export default function NotificationsView({
                   )}
                   {buttons.length ? (
                     <div className="notifications__buttons">
-                      {buttons.map(button => (
-                        <button key={button.action} type="button" className="notifications__recovery-action"
+                      {buttons.map((button, index) => (
+                        <button key={index} type="button" className="notifications__recovery-action"
                           onClick={() => { markOpened(); onOpenTarget?.(button.nav) }}>{button.title}</button>
                       ))}
                     </div>
