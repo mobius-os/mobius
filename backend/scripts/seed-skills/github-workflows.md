@@ -390,7 +390,8 @@ are reminders only: cite the owner's message in this chat.
    the approval is unused (`approval: "unspent"` or the same in words). Keep
    its work claim, and once the cause clears, for example a stale run releases
    the PR, apply the identical body again instead of asking again. If the head
-   or account changed, ask again. A request GitHub received is spent, even
+   or account changed, or the cause cannot clear (a merge already attempted, a
+   stopped run), ask again rather than retrying. A request GitHub received is spent, even
    when it refused it. A confirmed answer includes the head observed after the
    write; mention if it differs. Finish the claim with the actual outcome. If
    confirmation is lost, check GitHub read-only; never replay an uncertain write.

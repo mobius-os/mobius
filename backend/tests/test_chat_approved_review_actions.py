@@ -470,6 +470,13 @@ def test_a_push_github_refused_spends_the_card_and_says_github_saw_it(proposed, 
   assert "Propose again only if it still applies." in result["next"]
 
 
+def test_a_note_for_a_state_it_does_not_know_says_to_reconcile_first():
+  target = {"repo": ITEM["repo"], "number": ITEM["number"]}
+  note = routes._repair_resume_note(target, {"state": "pushing", "head_sha": NEW, "from_sha": SHA})
+  assert "POST /observe" in note and "Do not push or propose it again yet" in note
+  assert "before anything reached GitHub" not in note
+
+
 @pytest.mark.parametrize("released", [False, True])
 def test_a_push_held_by_other_work_hands_the_card_back_only_while_it_still_holds(proposed, monkeypatch, released):
   db, row, principal, attempt, pushes = proposed

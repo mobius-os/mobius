@@ -90,27 +90,41 @@ def _proved_graphql_refusal(errors: list[dict], data, status: int | None) -> boo
              for item in errors)
 
 
+_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field")
+
+
 def _is_github_read(args: tuple[str, ...]) -> bool:
-  """Whether a `gh` command can only read. Anything not recognised counts as a write."""
+  """Whether a `gh` command can only read. Anything not recognised counts as a write.
+
+  Only the shapes the actions send are reads: `api <endpoint>`, a GET with
+  fields, and a GraphQL query without a mutation. Any other flag, including a
+  field or method attached to its flag or combined with another (-fquery=…,
+  -iXPOST), or a body (--input), makes it a write.
+  """
   if args[:1] != ("api",):
     return False
-  if args[1:2] == ("graphql",):
-    # A field attached to its flag (-fquery=…, --raw-field=query=…) could carry a
-    # mutation beside a read query, so only fields given as their own argument are read.
-    if any(arg.startswith(("--field=", "--raw-field=")) or (arg[:2] in ("-f", "-F") and len(arg) > 2)
-           for arg in args):
+  method, fields, positional, rest = None, [], [], iter(args[1:])
+  for arg in rest:
+    if arg in _FIELD_FLAGS or arg in ("--method", "-X"):
+      value = next(rest, None)
+      if value is None:
+        return False
+      if arg in _FIELD_FLAGS:
+        fields.append(value)
+      else:
+        method = value.upper()  # like gh, the last one wins
+    elif arg.startswith("-"):
       return False
-    queries = [arg for arg in args if arg.startswith("query=")]
-    return bool(queries) and not any(arg.startswith("--input") for arg in args) and not any(
-      "mutation" in query or query.startswith("query=@") for query in queries)
-  if any(arg.startswith(("--method=", "-X")) and arg not in ("-X",) for arg in args):
+    else:
+      positional.append(arg)
+  if len(positional) != 1:
     return False
-  # Like gh, the last --method wins.
-  method = next((args[index + 1].upper() for index, arg in reversed(list(enumerate(args[:-1])))
-                 if arg in ("--method", "-X")), None)
-  # gh sends POST by default as soon as a field or a body is given.
-  carries_body = any(arg.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for arg in args)
-  return method == "GET" or (method is None and not carries_body)
+  if positional == ["graphql"]:
+    queries = [field for field in fields if field.startswith("query=")]
+    return method is None and bool(queries) and not any(
+      "mutation" in query or query.startswith("query=@") for query in queries)
+  # gh sends POST by default as soon as a field is given.
+  return method == "GET" or (method is None and not fields)
 
 
 class WriteWatch:

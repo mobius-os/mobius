@@ -2193,8 +2193,9 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
 
 # True for every hand-back: a cause that clears lets the same approval through, while a pull
 # request or account that changed is refused again, because the approval names the old one.
-APPROVAL_STANDS = ("Nothing was sent to GitHub and the owner's approval is unused: apply it again once "
-                   "this clears. If the pull request or account changed, ask again instead.")
+APPROVAL_STANDS = ("The owner's approval is still unused, since nothing reached GitHub: apply it again once the "
+                   "cause has cleared, such as a busy pull request or a failed read. If it cannot clear, or the "
+                   "pull request or account changed, ask the owner again instead.")
 
 
 def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
@@ -3074,8 +3075,11 @@ def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> st
                  f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
                  "still applies."),
   }
-  # Any other state reads as dropped, so a note never invites pushing a proposal that is not saved.
-  return notes.get(attempt.get("state"), notes["released"])
+  # A state this note does not know claims nothing about GitHub: reconcile before acting on it.
+  return notes.get(attempt.get("state"), (
+    f"The push of your repair of {pr} ended in a state this note does not describe "
+    f"({attempt.get('state')}). Do not push or propose it again yet: POST /observe to reconcile it "
+    "read-only, then act on the item as it reads."))
 
 
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/repairs/decision",

@@ -521,6 +521,13 @@ def test_a_failure_after_a_write_started_keeps_the_card_spent(status_harness, mo
   (("api", "graphql", "-f", "query=query{viewer{login}}", "--raw-field=query=mutation{x(id:1){id}}"), False),
   (("api", "graphql", "--field=query=query{viewer{login}}"), False),
   (("api", "graphql", "-Fquery=@file"), False),
+  (("api", "-iXPOST", "repos/a/b"), False),
+  (("api", "-iX", "POST", "repos/a/b"), False),
+  (("api", "repos/a/b/issues/1/comments", "-if", "body=hi"), False),
+  (("api", "repos/a/b/issues/1/comments", "-iF", "body=hi"), False),
+  (("api", "repos/a/b", "repos/c/d"), False),
+  (("api", "graphql", "--method", "GET", "-f", "query=query{viewer{login}}"), False),
+  (("api", "--method"), False),
 ])
 def test_only_a_recognised_read_leaves_the_watch_unsent(args, read):
   sent = []
@@ -532,7 +539,7 @@ def test_only_a_recognised_read_leaves_the_watch_unsent(args, read):
 @pytest.mark.parametrize("module", ["contribution_direct_merge", "contribution_pull_status",
                                     "contribution_review_merge_actions", "contribution_pr_facts",
                                     "contribution_review_public", "contribution_review_runs",
-                                    "contribution_pr_machine", "settled"])
+                                    "contribution_pr_machine", "contribution_same_work", "settled"])
 def test_a_chat_approved_action_reaches_github_only_through_the_runner_it_is_handed(module):
   """The hand-back reads the watch over that runner, so no action module may reach GitHub another way."""
   tree = ast.parse(inspect.getsource(importlib.import_module(f"app.{module}")))
