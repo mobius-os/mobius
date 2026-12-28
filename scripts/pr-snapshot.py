@@ -213,7 +213,6 @@ def group_checks(nodes, total, required_contexts):
   """Required checks by outcome, plus counts for the rest. `complete` is False when not all were read."""
   required = {group: set() for group in GROUPS}
   other = {group: 0 for group in GROUPS if group != "never_ran"}
-  seen = set()
   # GitHub already drops the attempt a re-run replaced. Two checks that still share
   # a name come from different workflows, so the worst outcome counts.
   rank = {"failed": 0, "running": 1, "passed": 2, "skipped": 3}
@@ -230,8 +229,9 @@ def group_checks(nodes, total, required_contexts):
       group = "passed" if state == "SUCCESS" else "failed" if state in ("FAILURE", "ERROR") else "running"
     if not isinstance(name, str):
       continue
-    seen.add(name)
-    key = (name, node.get("isRequired") is True or name in (required_contexts or ()))
+    # GitHub's own word for this check: another source's check with a required
+    # name does not satisfy the requirement.
+    key = (name, node.get("isRequired") is True)
     if key not in best or rank[group] < rank[best[key]]:
       best[key] = group
   for (name, is_required), group in best.items():
@@ -241,7 +241,7 @@ def group_checks(nodes, total, required_contexts):
       other[group] += 1
   required_known = required_contexts is not None
   if required_known:
-    required["never_ran"] = {name for name in required_contexts if name not in seen}
+    required["never_ran"] = {name for name in required_contexts if (name, True) not in best}
   return {
     "required": {group: sorted(names) for group, names in required.items()},
     "required_list_readable": required_known,

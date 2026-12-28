@@ -317,6 +317,9 @@ def test_a_check_only_a_ruleset_requires_counts(tmp_path):
     _, value, _ = run(tmp_path, pull(rules=(None, "security")))
     assert value["checks"]["required"]["never_ran"] == ["security"]
     assert value["next_step"].startswith(("Wait for required checks (security)", "Blocked:"))
+    _, value, _ = run(tmp_path, pull(rules=("security",), checks=[
+        check("backend"), check("privacy"), check("security", required=False)]))
+    assert value["checks"]["required"]["never_ran"] == ["security"]  # another source's check with that name
     unread = pull()
     unread["data"]["repository"]["pullRequest"]["baseRef"]["rules"]["totalCount"] = 101
     _, value, _ = run(tmp_path, unread)
