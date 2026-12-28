@@ -79,7 +79,24 @@ and the next send with that tag from the same app or chat updates the same row.
 Send the result without `progress`: it ends the bar and keeps the row. Let the
 tag name one run (its version or job id): under a fixed tag, a run that never
 sent its result has its row taken over by the next one. A device can't draw a
-bar in a push, so say the step in the text too.
+bar in a push, so say the step in the text too. With an `idempotency_key`
+(below), give every step and the result its own key, and stop retrying one step
+before sending the next.
+
+An app or script that calls `POST /api/notifications/send` itself and may
+retry (the endpoint answers only after delivering the push, which can take
+several seconds) passes `idempotency_key` (same shape as `tag`), one fresh key
+per send it means to make, for example `send-8f3c2a91`, reused only for that
+send's retries. While that notification is still in history, a repeat with
+the key answers with the first send's `id` and adds no row and no push, even
+while the first is still delivering; the first send's content is kept. The
+key is not a permanent record of what was sent: once the owner dismisses or
+clears the notification, the same key sends it again. So never rely on a key
+to avoid re-sending something on a schedule; track that in the app's own data.
+Keys belong to the sender, so two apps never collide, and each retry still
+counts against the sender's rate limit. Without a key, every retry is a
+separate notification. A `503` means nothing was saved or pushed: retry it
+with the same key.
 
 ---
 

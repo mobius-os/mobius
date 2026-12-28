@@ -1,6 +1,12 @@
 """POST /api/notifications/send: per-sender budgets and source-scoped tags."""
 
+from contextlib import contextmanager
+from datetime import UTC, datetime
+
 import pytest
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app import auth as auth_mod
 from app import models
@@ -235,32 +241,42 @@ def test_two_chats_with_the_same_tag_keep_their_own_running_rows(client, auth, d
   ]
 
 
-def test_a_result_survives_the_owner_dismissing_the_row_meanwhile(
-  client, auth, db, sent_pushes, monkeypatch,
+@pytest.mark.parametrize("meanwhile, key", [
+  ("dismissed", {}),
+  ("dismissed", {"idempotency_key": "job-done"}),
+  ("retried", {"idempotency_key": "job-done"}),
+])
+def test_a_result_survives_the_running_row_going_meanwhile(
+  client, auth, db, sent_pushes, meanwhile, key,
 ):
-  from sqlalchemy.orm import Session
-  from app import app_activity
+  """Dismissed: the result is a new row. Already retried: it attaches to it."""
+  from app.database import SessionLocal
 
   headers = _app_auth(db, _app(db, "racing-app"))
-  client.post("/api/notifications/send", headers=headers, json={
+  running = client.post("/api/notifications/send", headers=headers, json={
     "title": "Started", "tag": "job", "progress": {"steps": STEPS, "current": 1},
-  })
-  mark = app_activity.mark_from_notification
+  }).json()["id"]
 
-  def dismissed_first(session, **source):
-    monkeypatch.setattr(app_activity, "mark_from_notification", mark)
-    with Session(db.get_bind()) as other:
-      other.query(models.Notification).delete()
+  def row_goes(pending):
+    with SessionLocal() as other:
+      row = other.get(models.Notification, running)
+      if meanwhile == "dismissed":
+        other.delete(row)
+      else:
+        row.id, row.title, row.progress = pending.id, "Done", None
       other.commit()
-    return mark(session, **source)
 
-  monkeypatch.setattr(app_activity, "mark_from_notification", dismissed_first)
-  response = client.post(
-    "/api/notifications/send", headers=headers, json={"title": "Done", "tag": "job"},
-  )
+  with _before_notification_flush(row_goes) as fired:
+    response = client.post(
+      "/api/notifications/send", headers=headers,
+      json={"title": "Done", "tag": "job", **key},
+    )
+  assert fired
   (row,) = _rows(client, auth)
   assert (row["title"], row["id"]) == ("Done", response.json()["id"])
-  assert [push["title"] for push in sent_pushes] == ["Started", "Done"]
+  assert [push["title"] for push in sent_pushes] == (
+    ["Started", "Done"] if meanwhile == "dismissed" else ["Started"]
+  )
 
 
 def test_a_tag_without_progress_still_keeps_every_row(client, auth):
@@ -279,4 +295,230 @@ def test_a_tag_without_progress_still_keeps_every_row(client, auth):
 ])
 def test_progress_that_could_not_be_shown_or_updated_is_rejected(client, auth, body):
   response = client.post("/api/notifications/send", headers=auth, json={"title": "t", **body})
+  assert response.status_code == 422
+
+
+def test_running_work_with_retry_keys_keeps_one_row(client, auth, db, sent_pushes):
+  """A keyed step or result updates the running row, and its retry adds nothing."""
+  headers = _app_auth(db, _app(db, "keyed-progress-app"))
+  sends = [
+    {"title": "Submitted", "progress": {"steps": STEPS, "current": 1}},
+    {"title": "In review", "progress": {"steps": STEPS, "current": 2}},
+    {"title": "Live"},
+  ]
+  for number, body in enumerate(sends):
+    body |= {"tag": "review:abc", "idempotency_key": f"step-{number}"}
+    first, retry = (
+      client.post("/api/notifications/send", headers=headers, json=body)
+      for _ in range(2)
+    )
+    assert first.status_code == retry.status_code == 200, first.text
+    (row,) = _rows(client, auth)
+    assert row["id"] == first.json()["id"] == retry.json()["id"]
+    assert (row["title"], row["progress"]) == (body["title"], body.get("progress"))
+  assert [push["title"] for push in sent_pushes] == ["Submitted", "In review", "Live"]
+
+
+def _history(db):
+  db.expire_all()
+  return db.query(models.Notification).all()
+
+
+def test_a_repeated_idempotency_key_returns_the_first_send(
+  client, db, sent_pushes,
+):
+  """A sender that timed out and retried adds no second row or push."""
+  headers = _app_auth(db, _app(db, "retrying-app"))
+  send = {"title": "Card due", "idempotency_key": "card-7-due"}
+  first = client.post("/api/notifications/send", headers=headers, json=send)
+  retry = client.post("/api/notifications/send", headers=headers, json=send)
+
+  assert first.status_code == retry.status_code == 200
+  assert retry.json() == first.json()
+  assert [row.id for row in _history(db)] == [first.json()["id"]]
+  assert len(sent_pushes) == 1
+
+
+def test_different_idempotency_keys_are_separate_notifications(
+  client, db, sent_pushes,
+):
+  headers = _app_auth(db, _app(db, "two-key-app"))
+  ids = {
+    client.post(
+      "/api/notifications/send", headers=headers,
+      json={"title": "Card due", "idempotency_key": key},
+    ).json()["id"]
+    for key in ("card-7-due", "card-8-due")
+  }
+  assert len(ids) == len(_history(db)) == len(sent_pushes) == 2
+
+
+def test_sends_without_a_key_stay_separate_notifications(
+  client, auth, db, sent_pushes,
+):
+  for _ in range(2):
+    assert client.post(
+      "/api/notifications/send", headers=auth, json={"title": "Same text"},
+    ).status_code == 200
+  assert len(_history(db)) == len(sent_pushes) == 2
+
+
+def test_idempotency_keys_are_scoped_to_the_sender(
+  client, auth, db, sent_pushes,
+):
+  """One app cannot suppress another's notification by guessing its key."""
+  senders = [
+    _app_auth(db, _app(db, "key-app-a")),
+    _app_auth(db, _app(db, "key-app-b")),
+    auth,
+  ]
+  ids = {
+    client.post(
+      "/api/notifications/send", headers=headers,
+      json={"title": "Ping", "idempotency_key": "shared-key"},
+    ).json()["id"]
+    for headers in senders
+  }
+  assert len(ids) == len(_history(db)) == len(sent_pushes) == 3
+
+
+@contextmanager
+def _before_notification_flush(action):
+  """Run ``action`` once, just before a session first flushes a new or updated
+  notification, with that pending row."""
+  fired = []
+
+  def listener(session, _context, _instances):
+    pending = next(
+      (
+        row for row in (*session.new, *session.dirty)
+        if isinstance(row, models.Notification)
+      ), None,
+    )
+    if pending is not None and not fired:
+      fired.append(pending)
+      action(pending)
+
+  event.listen(Session, "before_flush", listener)
+  try:
+    yield fired
+  finally:
+    event.remove(Session, "before_flush", listener)
+
+
+@pytest.mark.parametrize("with_activity", [False, True])
+def test_a_concurrent_duplicate_loses_to_the_saved_row(
+  client, db, sent_pushes, with_activity,
+):
+  """The primary key, not a prior lookup, decides: a duplicate committed after
+  this send checked for one makes this send attach to it without a push,
+  whether or not the competing send already marked the app's activity."""
+  from app.database import SessionLocal
+
+  app = _app(db, f"racing-app-{with_activity}")
+  headers = _app_auth(db, app)
+  send = {"title": "Card due", "idempotency_key": "card-9-due"}
+
+  def commit_competing_row(pending):
+    with SessionLocal() as other:
+      other.add(models.Notification(
+        id=pending.id, owner_id=pending.owner_id, source_type="app",
+        source_id=pending.source_id, title="Card due",
+      ))
+      if with_activity:
+        other.add(models.AppActivityState(
+          app_id=app.id, activity_at=datetime.now(UTC), unseen=True,
+        ))
+      other.commit()
+
+  with _before_notification_flush(commit_competing_row) as fired:
+    response = client.post("/api/notifications/send", headers=headers, json=send)
+
+  assert fired
+  assert response.status_code == 200, response.text
+  assert [row.id for row in _history(db)] == [response.json()["id"]]
+  assert sent_pushes == []
+
+
+@pytest.mark.parametrize("sender", ["app", "owner"])
+def test_a_failed_save_is_reported_so_the_sender_retries(
+  client, auth, db, sent_pushes, sender,
+):
+  """An id with no row would tell a retrying sender to stop."""
+  headers = _app_auth(db, _app(db, "locked-app")) if sender == "app" else auth
+
+  def database_is_locked(_pending):
+    raise OperationalError("INSERT", {}, Exception("database is locked"))
+
+  with _before_notification_flush(database_is_locked):
+    response = client.post(
+      "/api/notifications/send", headers=headers,
+      json={"title": "Card due", "idempotency_key": "card-10-due"},
+    )
+
+  assert response.status_code == 503, response.text
+  assert _history(db) == []
+  assert sent_pushes == []
+
+
+def test_a_failure_after_the_save_is_not_reported_as_unsaved(
+  client, db, sent_pushes, monkeypatch,
+):
+  """Only a failed save answers 503: a sender retrying a saved, pushed
+  notification without a key would duplicate it."""
+  headers = _app_auth(db, _app(db, "stale-sub-app"))
+
+  def stale_endpoint(_sub, payload):
+    sent_pushes.append(payload)
+    return False
+
+  def cleanup_fails(_session):
+    if sent_pushes:
+      raise OperationalError("DELETE", {}, Exception("database is locked"))
+
+  monkeypatch.setattr("app.push.send_push", stale_endpoint)
+  event.listen(Session, "before_commit", cleanup_fails)
+  try:
+    with pytest.raises(OperationalError):
+      client.post(
+        "/api/notifications/send", headers=headers,
+        json={"title": "Card due", "idempotency_key": "card-11-due"},
+      )
+  finally:
+    event.remove(Session, "before_commit", cleanup_fails)
+
+  assert len(_history(db)) == len(sent_pushes) == 1
+
+
+def test_a_reused_app_id_does_not_inherit_the_old_apps_keys(
+  client, db, sent_pushes,
+):
+  """A purged app's notifications stay in history after its id is reused."""
+  old = _app(db, "purged-app")
+  send = {"title": "Daily", "idempotency_key": "daily"}
+  first = client.post("/api/notifications/send", headers=_app_auth(db, old), json=send)
+  app_id = old.id
+  db.delete(old)
+  db.commit()
+  new = models.App(
+    id=app_id, slug="new-app", source_dir="/tmp/mobius-tests/new-app",
+    name="new-app", description="", jsx_source="export default function App(){}",
+    compiled_path="/tmp/app.js",
+  )
+  db.add(new)
+  db.commit()
+  db.refresh(new)
+  second = client.post("/api/notifications/send", headers=_app_auth(db, new), json=send)
+
+  assert first.status_code == second.status_code == 200, second.text
+  assert first.json()["id"] != second.json()["id"]
+  assert len(_history(db)) == len(sent_pushes) == 2
+
+
+@pytest.mark.parametrize("key", ["", "has space", "k" * 129, "a/b"])
+def test_idempotency_key_outside_the_tag_shape_is_rejected(client, auth, key):
+  response = client.post(
+    "/api/notifications/send", headers=auth,
+    json={"title": "t", "idempotency_key": key},
+  )
   assert response.status_code == 422
