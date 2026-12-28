@@ -39,21 +39,22 @@ export default function LiveBlock({ block, open, fallback }) {
   const touched = useRef(false)
   touched.current = used
   // A change of size the reader did not make waits until it cannot move what
-  // they read, scroll or select.
+  // they read, scroll or select; one that is due `now` replaces one that waits.
   const reader = useContext(ChatReaderContext)
   const waiting = useRef(null)
   const shown = useRef(height)
   shown.current = height
-  const [resize] = useState(() => next => {
+  const [resize] = useState(() => (next, now = false) => {
     waiting.current?.()
-    waiting.current = next === shown.current ? null : reader.whenYields(() => setHeight(next))
+    waiting.current = now || next === shown.current ? null : reader.whenYields(() => setHeight(next))
+    if (now) setHeight(next)
   })
   useEffect(() => () => waiting.current?.(), [])
   useEffect(() => {
-    if (!near) return reader.whenYields(() => setStaying(false))
-    setStaying(true)
+    if (near) setStaying(true)
+    else if (staying) return reader.whenYields(() => setStaying(false))
     return undefined
-  }, [near, reader])
+  }, [near, staying, reader])
   // Its height at this width is learned before the reader gets here.
   const view = useRef(null)
   const [width, setWidth] = useState(0)
@@ -76,8 +77,8 @@ export default function LiveBlock({ block, open, fallback }) {
   useEffect(() => {
     if (!hidden && !showCode) return
     setUsed(false)
-    if (known) setHeight(liveHeightFor(block.html))
-  }, [hidden, showCode, block.html, known])
+    if (known) resize(liveHeightFor(block.html), true)
+  }, [hidden, showCode, block.html, known, resize])
   const offer = useRef(addToDraft)
   useEffect(() => { offer.current = addToDraft }, [addToDraft])
   const [onReport] = useState(() => report => {
@@ -86,8 +87,7 @@ export default function LiveBlock({ block, open, fallback }) {
     else if (report.touched) { touched.current = true; setUsed(true) }
     else if (report.height) {
       if (report.opening) setKnown(true)
-      if (touched.current) setHeight(report.height)
-      else resize(report.height)
+      resize(report.height, touched.current)
     }
   })
   return <figure ref={ref} className={used ? 'md-live md-live--used' : 'md-live'}>

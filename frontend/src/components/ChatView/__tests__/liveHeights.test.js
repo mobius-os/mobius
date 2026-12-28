@@ -36,6 +36,16 @@ test('a height is known only for the width it was told at, also after a reload',
   assert.equal(first.liveHeightFor('block'), 531, 'a frame that is not laid out tells nothing')
 })
 
+test('a height kept without its width is still the best guess', async () => {
+  const { LIVE_HEIGHTS_KEY, rememberLiveHeight } = await load()
+  rememberLiveHeight('block', 531, 756)
+  const [[key]] = JSON.parse(globalThis.localStorage.getItem(LIVE_HEIGHTS_KEY))
+  globalThis.localStorage = memoryStore({ [LIVE_HEIGHTS_KEY]: JSON.stringify([[key, 420]]) })
+  const { liveHeightFor, liveHeightKnown } = await load()
+  assert.equal(liveHeightFor('block'), 420)
+  assert.equal(liveHeightKnown('block', 756), false)
+})
+
 test('only the newest heights are kept, and a block seen again counts as new', async () => {
   const { LIVE_HEIGHTS_LIMIT, liveHeightFor, rememberLiveHeight } = await load()
   for (let index = 0; index < LIVE_HEIGHTS_LIMIT; index += 1) rememberLiveHeight(`block ${index}`, 200, 756)

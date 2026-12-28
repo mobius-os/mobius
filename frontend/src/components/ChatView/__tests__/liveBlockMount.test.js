@@ -117,9 +117,23 @@ test('a change of size the reader did not make waits for them; their own does no
   assert.equal(block.height(), '160px')
   act(() => { for (const run of waiting) run() })
   assert.equal(block.height(), '300px')
+  block.tell({ height: 310, opening: true }, 390)
   block.tell({ touched: true }, 390)
   block.tell({ height: 420, opening: false }, 390)
   assert.equal(block.height(), '420px')
+  act(() => { for (const run of waiting) run() })
+  assert.equal(block.height(), '420px', 'the one that waited is out of date')
+})
+
+test('a change of size that waited while its chat was hidden is out of date', async () => {
+  const waiting = new Set()
+  const block = await show('<p>waits hidden</p>', { whenYields: run => { waiting.add(run); return () => waiting.delete(run) } })
+  block.tell({ height: 300, opening: true }, 390)
+  block.tell({ height: 500, opening: false }, 390)
+  block.hide()
+  block.unhide()
+  act(() => { for (const run of waiting) run() })
+  assert.equal(block.height(), '300px')
 })
 
 test('scrolling over a block is passed on to the chat, and a finger ends with its frame', async () => {

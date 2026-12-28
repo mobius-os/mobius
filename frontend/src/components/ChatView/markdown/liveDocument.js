@@ -37,7 +37,8 @@ svg,canvas,img{display:block;max-width:100%}
 // a part of it that can still scroll that way (`takes`), or its code, such as a 3D
 // view that zooms (`defaultPrevented`, known once every listener has run). The frame
 // itself scrolls only when it is taller than a block may be; otherwise one still
-// being sized would catch the wheel.
+// being sized would catch the wheel. Fingers are counted by the browser's own
+// getters: a block that replaced them could hold the chat as if still touched.
 const script = key => `(key=>{
 document.currentScript.remove()
 let tapped=-Infinity,inside=false,came=false,touched=false,opening=true,told=false
@@ -58,7 +59,10 @@ const takes=(node,down)=>{for(;node;node=node.parentElement)if((down?node.scroll
 return false}
 const scrolls=(event,down,what)=>{if(!takes(event.target,down))later(()=>{if(!event.defaultPrevented)input(what)})}
 on('wheel',event=>scrolls(event,event.deltaY>0,{type:'wheel',deltaY:event.deltaY,ctrlKey:event.ctrlKey}))
-for(const type of['touchstart','touchend','touchcancel'])on(type,event=>input({type:'touch',touches:event.touches.length}))
+if(globalThis.TouchEvent){
+const own=(type,name)=>Function.prototype.call.bind(Object.getOwnPropertyDescriptor(type.prototype,name).get)
+const touches=own(TouchEvent,'touches'),count=own(TouchList,'length')
+for(const type of['touchstart','touchend','touchcancel'])on(type,event=>input({type:'touch',touches:count(touches(event))}))}
 on('keydown',event=>{if(inside&&/^(Arrow(Up|Down)|Page(Up|Down)|Home|End| )$/.test(event.key)&&!event.target.closest?.('input,select,textarea,button,a,[contenteditable]'))scrolls(event,/Down|End/.test(event.key)||event.key===' '&&!event.shiftKey,{type:'keydown',key:event.key,shiftKey:event.shiftKey})})
 on('pointercancel',()=>{if(!focused())enter(false)})
 on('focus',event=>{if(event.target===globalThis)ask()})
