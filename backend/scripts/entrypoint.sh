@@ -91,9 +91,9 @@ _own_as_mobius() {
 if ! _own_as_mobius /data 2>/dev/null; then
   echo "WARNING: ownership repair of /data failed (likely a managed-volume platform like Railway)." >&2
   echo "WARNING: Falling back to chmod 1777 /data + 777 on subdirs so the mobius user can traverse" >&2
-  echo "WARNING: AND create files at the /data top level. .secret-key and service-token.txt get an" >&2
-  echo "WARNING: explicit 600 later in this script; cli-auth/ credential files (Claude + GitHub) are" >&2
-  echo "WARNING: written 0600 at write time by the backend (auth.py / github_auth.py os.open), so the" >&2
+  echo "WARNING: AND create files at the /data top level. .secret-key gets an explicit 600 later in" >&2
+  echo "WARNING: this script; service-token.txt and the cli-auth/ credential files (Claude + GitHub)" >&2
+  echo "WARNING: are written 0600 by the backend (auth.py / github_auth.py), so the" >&2
   echo "WARNING: wide perms don't expose secrets. chmod 700 here would lock the mobius user out of" >&2
   echo "WARNING: /data entirely (root-owned dir, mode 700, no read/exec for non-owner) and break" >&2
   echo "WARNING: boot. chmod 755 was the previous fallback but broke runtime writes to top-level" >&2

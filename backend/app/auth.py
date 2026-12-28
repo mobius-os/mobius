@@ -158,10 +158,12 @@ def refresh_service_token(username: str, token_epoch: int) -> bool:
   its launcher. Also how it comes back after "sign out everywhere".
   """
   try:
-    saved = Path(get_settings().data_dir, "service-token.txt").read_text(encoding="utf-8")
+    saved = launcher_side.read_control_file(
+      Path(get_settings().data_dir, "service-token.txt"), 4096,
+    )
   except (OSError, ValueError):
     saved = ""
-  claims = decode_access_token(saved.strip()) or {}
+  claims = decode_access_token(saved) or {}
   month_ahead = (datetime.now(UTC) + timedelta(days=30)).timestamp()
   if (
     claims.get("sub") == username and claims.get("epoch") == token_epoch

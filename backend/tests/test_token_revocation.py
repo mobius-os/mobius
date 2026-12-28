@@ -9,6 +9,7 @@ routes/admin.py:sign_out_everywhere.
 
 from datetime import timedelta
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -230,7 +231,7 @@ def test_service_token_carries_epoch_and_is_revocable(client):
 
 @pytest.mark.parametrize("saved, replaced", [
   ("missing", True), ("unreadable", True), ("no epoch", True), ("signed out", True),
-  ("expiring", True), ("current", False),
+  ("expiring", True), ("pipe", True), ("current", False),
 ])
 def test_startup_refreshes_the_service_token(client, owner_token, db, saved, replaced):
   owner = db.query(models.Owner).one()
@@ -247,9 +248,10 @@ def test_startup_refreshes_the_service_token(client, owner_token, db, saved, rep
     {"sub": owner.username},
     expires_delta=timedelta(days=29 if saved == "expiring" else 60), token_epoch=stale_epoch,
   )
-  if saved == "missing":
-    token_file.unlink(missing_ok=True)
-  else:
+  token_file.unlink(missing_ok=True)
+  if saved == "pipe":
+    os.mkfifo(token_file)  # An ordinary read would wait here and block startup.
+  elif saved != "missing":
     token_file.write_bytes(b"\xff" if saved == "unreadable" else before.encode())
 
   startup._refresh_service_token(SimpleNamespace(logger=logging.getLogger("test")))
