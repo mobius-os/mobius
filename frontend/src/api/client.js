@@ -1609,26 +1609,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-    // The project's knowledge (project_knowledge): instructions, memory and skills.
-    knowledge: (projectId, { signal } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
-    ),
-    // The project's shared memory as linked notes (project_notes).
-    notes: (projectId, { signal } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/notes`, { signal },
-    ),
-    // The owner has the facts agents saved filed into notes now, not tonight.
-    fileFacts: projectId => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/notes/file-facts`, { method: 'POST' },
-    ),
-    // Take a saved fact back before it becomes a note.
-    removeFact: (projectId, factId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/notes/waiting/${factId}`, { method: 'DELETE' },
-    ),
-    // The owner turns on an imported repository's instructions and skills.
-    reviewKnowledge: projectId => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
-    ),
     // Files one of the owner's existing chats under the project (moving it from another).
     linkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
@@ -1680,30 +1660,6 @@ export const api = {
     ),
     remoteStatus: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/remote`, { signal },
-    ),
-    connectRemote: (projectId, repository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/remote`, {
-        method: 'POST', body: JSON.stringify({ repository }),
-      },
-    ),
-    fetchRemote: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/fetch`, { method: 'POST' },
-    ),
-    pullRemote: (projectId, expectedHead) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/pull`, {
-        method: 'POST', body: JSON.stringify({ expected_head: expectedHead || null }),
-      },
-    ),
-    pushRemote: (projectId, expectedHead, expectedPushBranch, expectedRepository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/push`, {
-        method: 'POST',
-        body: JSON.stringify({
-          expected_head: expectedHead || null,
-          expected_push_branch: expectedPushBranch || null,
-          expected_repository: expectedRepository || null,
-          confirmed: true,
-        }),
-      },
     ),
     // One page of names and lines matching `query` across the project's files;
     // the page's `next` cursor asks for the rest.

@@ -12,6 +12,7 @@ import { createPortal, flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { projectKnowledge } from '../../api/projectKnowledge.js'
 import { settingsQueries } from '../../hooks/queries.js'
 import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
 import { fromTextarea, toTextarea } from '../../lib/lineBreaks.js'
@@ -34,7 +35,7 @@ const SAVED_NOTE_MS = 2500
 // whether an imported one still waits for the owner's review.
 export const knowledgeQuery = projectId => ({
   queryKey: ['projects', 'knowledge', String(projectId)],
-  queryFn: async ({ signal }) => jsonOrThrow(await api.projects.knowledge(projectId, { signal }), 'Instructions failed'),
+  queryFn: async ({ signal }) => jsonOrThrow(await projectKnowledge.read(projectId, { signal }), 'Instructions failed'),
   refetchInterval: 20_000,
 })
 
@@ -42,7 +43,7 @@ export const knowledgeQuery = projectId => ({
 // under the manifest's, so whatever reads one again reads both.
 const notesQuery = projectId => ({
   queryKey: [...knowledgeQuery(projectId).queryKey, 'notes'],
-  queryFn: async ({ signal }) => jsonOrThrow(await api.projects.notes(projectId, { signal }), 'Could not open the notes'),
+  queryFn: async ({ signal }) => jsonOrThrow(await projectKnowledge.notes(projectId, { signal }), 'Could not open the notes'),
   // Filing new facts into notes takes a minute or so; the page follows it.
   refetchInterval: ({ state }) => (state.data?.filing ? 3_000 : 20_000),
 })
@@ -455,11 +456,11 @@ function MemoryPage({ projectId, isOwner, knowledge, kept, readOnly, shown, acti
       draftPaths={drafts}
       canEdit={!readOnly}
       onFileFacts={isOwner ? async () => {
-        await jsonOrThrow(await api.projects.fileFacts(projectId), 'Could not start filing')
+        await jsonOrThrow(await projectKnowledge.fileFacts(projectId), 'Could not start filing')
         await query.refetch()
       } : null}
       onRemoveFact={readOnly ? null : async fact => {
-        const response = await api.projects.removeFact(projectId, fact.id)
+        const response = await projectKnowledge.removeFact(projectId, fact.id)
         try { if (!response.ok) await jsonOrThrow(response, 'Could not remove this fact') } finally { await query.refetch() }
       }}
       actionsNode={actionsNode}
@@ -536,7 +537,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
               : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</p>
           {isOwner && <Button size="sm" disabled={reviewBusy} onClick={async () => {
             setReviewBusy(true); setReviewError('')
-            try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
+            try { setKnowledge(await jsonOrThrow(await projectKnowledge.review(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
           }}>Use them</Button>}
           {reviewError && <p className="settings-message settings-message--error" role="alert">{reviewError}</p>}
         </Notice>
