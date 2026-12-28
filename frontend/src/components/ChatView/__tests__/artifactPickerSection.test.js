@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createElement, useState } from 'react'
+import { act, createElement, useState } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import ArtifactPickerSection from '../ArtifactPickerSection.jsx'
@@ -106,5 +106,69 @@ test('Show all reveals a named list even when the icons already fit', () => {
   } finally {
     view?.unmount()
     globalThis.ResizeObserver = previousObserver
+  }
+})
+
+test('the strip follows the wheel, and rolls back to its start before the list opens', () => {
+  const saved = ['ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame']
+    .map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)])
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+  const frames = new Map()
+  let nextFrame = 0
+  globalThis.requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame }
+  globalThis.cancelAnimationFrame = id => frames.delete(id)
+  const flush = now => {
+    const pending = [...frames.values()]
+    frames.clear()
+    act(() => pending.forEach(callback => callback(now)))
+  }
+  function Picker() {
+    const [expanded, setExpanded] = useState(false)
+    return createElement(ArtifactPickerSection, {
+      artifacts: [reflection, page], expanded, onToggle: () => setExpanded(current => !current), onOpenArtifact() {},
+    })
+  }
+  // The mounted test document dispatches no events; keep the wheel listener.
+  const createNode = document.createElement
+  let onWheel
+  document.createElement = tag => {
+    const node = createNode(tag)
+    if (tag === 'ul') node.addEventListener = (type, handler) => { if (type === 'wheel') onWheel = handler }
+    return node
+  }
+  let view
+  try {
+    view = mount(createElement(Picker))
+    const row = view.container.querySelector('ul')
+    for (const [name, value] of [['clientWidth', 200], ['scrollWidth', 500], ['scrollLeft', 0]]) {
+      Object.defineProperty(row, name, { value, writable: true, configurable: true })
+    }
+    const wheel = deltaY => {
+      let prevented = false
+      onWheel({ deltaY, preventDefault() { prevented = true } })
+      return prevented
+    }
+    assert.equal(wheel(-120), false, 'at the start, scrolling back belongs to the menu')
+    assert.equal(wheel(120), true, 'a turn down moves the strip')
+    for (let now = performance.now() + 60; frames.size; now += 60) flush(now)
+    assert.equal(row.scrollLeft, 120)
+    row.scrollLeft = 300
+    assert.equal(wheel(120), false, 'at the end, the menu scrolls again')
+
+    const toggle = () => view.container.querySelector('[aria-expanded]')
+    click(toggle())
+    assert.equal(toggle().getAttribute('aria-expanded'), 'false', 'still a strip while it rolls back')
+    flush(performance.now() + 100)
+    assert.ok(row.scrollLeft > 0 && row.scrollLeft < 300)
+    flush(performance.now() + 1000)
+    assert.equal(row.scrollLeft, 0)
+    assert.equal(toggle().getAttribute('aria-expanded'), 'true')
+  } finally {
+    view?.unmount()
+    document.createElement = createNode
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor)
+      else delete globalThis[name]
+    }
   }
 })
