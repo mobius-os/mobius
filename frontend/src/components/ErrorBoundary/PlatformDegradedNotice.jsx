@@ -37,17 +37,11 @@ const VARIANTS = {
         'is not being served.',
       '',
       'Reproduce the failure from the served backend. ' +
-        '/data/logs/platform-boot.jsonl records the boot transaction (its ' +
-        'activate, guard, revert and admit steps, with the exact error of a ' +
-        'failed one), not the import check itself. An admit refusal means the ' +
-        'commit imported but the server never got ready, in more than one ' +
-        'boot: it crashed or hung, or the database or a full disk stopped it. ' +
-        'Check free space and the database before you edit code. If they were ' +
-        'the cause, repair them and leave the source alone: once Möbius is ' +
-        'ready, one approved restart tries the preserved version again. ' +
-        'Otherwise find the root cause in ' +
-        '/data/platform and implement a targeted fix so the normal platform ' +
-        'serves again.',
+        '/data/logs/platform-boot.jsonl records the boot transaction, not the ' +
+        'import check itself. An admit refusal means the server never got ' +
+        'ready: check free space and the database before you edit code ' +
+        '(platform-maintenance skill, Database readiness). Otherwise fix the ' +
+        'root cause in /data/platform so the normal platform serves again.',
       '',
       'Preserve the edits and all data. Do not reset or restore the platform ' +
         'unless ordinary diagnosis and a targeted fix cannot make progress. The ' +

@@ -1037,6 +1037,9 @@ def _set_aside_dead_git_locks(repo: Path) -> list[str]:
   """
   git_dir = _index_lock_path(repo).parent
   locks = [git_dir / f"{name}.lock" for name in _GIT_LOCKED_FILES]
+  # Git writes the new packed refs here while it holds their lock, and never
+  # overwrites a copy left behind: deleting a packed ref would keep failing.
+  locks.append(git_dir / "packed-refs.new")
   found = [lock for lock in locks if lock.exists()]
   # Git refuses a ref name that ends in ".lock", so these are always locks.
   found += sorted((git_dir / "refs").rglob("*.lock"))

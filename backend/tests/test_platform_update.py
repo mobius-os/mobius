@@ -12215,14 +12215,16 @@ class _Killed(BaseException):
   """The process died: nothing after this point ran."""
 
 
-@pytest.mark.parametrize("left_locked", ["index", "HEAD", "refs/heads/main", "packed-refs"])
-def test_boot_finishes_a_swap_killed_while_git_held_a_lock(clone_env, monkeypatch, left_locked):
+@pytest.mark.parametrize("left_behind", [
+  "index.lock", "HEAD.lock", "refs/heads/main.lock", "packed-refs.lock", "packed-refs.new",
+])
+def test_boot_finishes_a_swap_killed_while_git_held_a_lock(clone_env, monkeypatch, left_behind):
   """SIGKILL gives Git no chance to remove its lock. Every later boot then
   failed on it, and the start script serves nothing when this step fails."""
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   _boot_image(record["target"])
-  lock = platform / ".git" / f"{left_locked}.lock"
+  lock = platform / ".git" / left_behind
   move_checkout = pu._checkout_transition
 
   def killed(repo, before, target, *, dry_run=False):
@@ -12239,7 +12241,7 @@ def test_boot_finishes_a_swap_killed_while_git_held_a_lock(clone_env, monkeypatc
   assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
 
   assert not lock.exists()
-  kept = platform / ".git" / "mobius-dead-locks" / f"{left_locked}.lock"
+  kept = platform / ".git" / "mobius-dead-locks" / left_behind
   assert kept.read_text() == "half written"
   assert (platform / "backend/app/uses_new_package.py").exists()
   assert (platform / "backend/app/local.py").read_text() == "LOCAL = 'in progress'\n"
