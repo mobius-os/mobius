@@ -403,8 +403,7 @@
       }
       function checkBoot() {
         if (document.getElementById('root').hasChildNodes()) {
-          // This launch worked, so a later failure in this tab may retry again.
-          try { sessionStorage.removeItem(BOOT_RETRY_KEY) } catch { /* no storage, no retry */ }
+          allowBootRetry()
           return
         }
         if (bootFailed) return
@@ -426,9 +425,9 @@
       function handleBootFailure(reason) {
         if (bootFailed || document.getElementById('root').hasChildNodes()) return
         bootFailed = true
-        var retrying = claimBootRetry()
-        recordBootFailure(reason, retrying)
-        if (!retrying) {
+        var failure = describeBootFailure(reason)
+        if (!claimBootRetry()) {
+          keepBootFailure(failure, false)
           showBootFailure()
           return
         }
@@ -436,7 +435,12 @@
         function decide(serverAnswered) {
           if (decided) return
           decided = true
-          if (document.getElementById('root').hasChildNodes()) return
+          // A slow launch that mounted meanwhile did not fail: nothing to keep.
+          if (document.getElementById('root').hasChildNodes()) {
+            allowBootRetry()
+            return
+          }
+          keepBootFailure(failure, serverAnswered)
           if (serverAnswered) window.location.reload()
           else showBootFailure()
         }
@@ -457,27 +461,36 @@
           return sessionStorage.getItem(BOOT_RETRY_KEY) === '1'
         } catch { return false }
       }
+      // This launch worked, so a later failure in this tab may retry again.
+      function allowBootRetry() {
+        try { sessionStorage.removeItem(BOOT_RETRY_KEY) } catch { /* no storage, no retry */ }
+      }
+      function describeBootFailure(reason) {
+        var files = entryModules.map(function (url) {
+          var timing = performance.getEntriesByName(url)[0]
+          var state = !timing ? 'no response'
+            : timing.responseStatus === undefined ? 'status unknown'
+              : timing.responseStatus === 0 ? 'network error' : String(timing.responseStatus)
+          return { file: url.split('/').pop(), state: state }
+        })
+        return {
+          reason: reason,
+          at: new Date().toISOString(),
+          afterMs: Math.round(performance.now()),
+          online: navigator.onLine,
+          // The entry names the build; the rest matter only when they failed.
+          files: files.filter(function (file, i) { return i === 0 || file.state !== '200' }).slice(0, 8),
+        }
+      }
       // Kept until the next working launch reports it (src/lib/bootFailure.js).
-      // Only a signed-in owner's browser can report, so only it keeps one.
-      function recordBootFailure(reason, retrying) {
+      // Only a signed-in owner's browser can report, so only it keeps one; a
+      // shared-browser guest must never touch the owner's storage.
+      function keepBootFailure(failure, retried) {
+        if (/\/shell\/shared\/?$/.test(window.location.pathname)) return
         try {
           if (!localStorage.getItem('token')) return
-          var files = entryModules.map(function (url) {
-            var timing = performance.getEntriesByName(url)[0]
-            var state = !timing ? 'no response'
-              : timing.responseStatus === undefined ? 'status unknown'
-                : timing.responseStatus === 0 ? 'network error' : String(timing.responseStatus)
-            return { file: url.split('/').pop(), state: state }
-          })
-          localStorage.setItem('mobius:boot-failure', JSON.stringify({
-            reason: reason,
-            at: new Date().toISOString(),
-            afterMs: Math.round(performance.now()),
-            online: navigator.onLine,
-            retried: retrying,
-            // The entry names the build; the rest matter only when they failed.
-            files: files.filter(function (file, i) { return i === 0 || file.state !== '200' }).slice(0, 8),
-          }))
+          failure.retried = retried
+          localStorage.setItem('mobius:boot-failure', JSON.stringify(failure))
         } catch { /* a diagnostic must never get in the way of recovery */ }
       }
       function showBootFailure() {

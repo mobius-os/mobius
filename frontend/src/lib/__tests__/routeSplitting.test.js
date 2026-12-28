@@ -501,10 +501,12 @@ const settlePromises = () => new Promise(resolve => setImmediate(resolve))
 
 test('a failed launch reloads itself once, then shows the notice', async () => {
   const tabStore = fakeStore()
-  const first = bootPage({ tabStore })
+  const store = fakeStore({ token: 'owner' })
+  const first = bootPage({ tabStore, store })
   first.failEntryFetch()
   await settlePromises()
   assert.equal(first.reloads, 1)
+  assert.equal(JSON.parse(store.getItem('mobius:boot-failure')).retried, true)
   assert.equal(first.notice, null)
   assert.equal(first.coverPresent, true, 'the reload happens under the launch cover')
 
@@ -554,12 +556,16 @@ test('a failed launch never reloads without storage or inside a chat embed', asy
 })
 
 test('a launch that mounts during the retry check is left alone', async () => {
-  const page = bootPage({ tabStore: fakeStore() })
+  const tabStore = fakeStore()
+  const store = fakeStore({ token: 'owner' })
+  const page = bootPage({ tabStore, store })
   page.failEntryFetch()
   page.mount()
   await settlePromises()
   assert.equal(page.reloads, 0)
   assert.equal(page.notice, null)
+  assert.equal(store.getItem('mobius:boot-failure'), null, 'nothing failed, so nothing is kept')
+  assert.equal(tabStore.getItem('mobius:boot-retry'), null, 'a later real failure may still retry')
 })
 
 test('a failed launch keeps its cause for the next one, only in a signed-in browser', () => {
@@ -576,4 +582,8 @@ test('a failed launch keeps its cause for the next one, only in a signed-in brow
   const signedOut = fakeStore()
   bootPage({ store: signedOut }).failEntryFetch()
   assert.equal(signedOut.getItem('mobius:boot-failure'), null)
+
+  const ownerOfSharedBrowser = fakeStore({ token: 'owner' })
+  bootPage({ store: ownerOfSharedBrowser, pathname: '/shell/shared' }).failEntryFetch()
+  assert.equal(ownerOfSharedBrowser.getItem('mobius:boot-failure'), null)
 })
