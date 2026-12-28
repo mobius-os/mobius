@@ -40,7 +40,7 @@ const vite = await createSsrRenderServer({
         return `
           export const api = { chats: {
             ownerAnswers: (chatId, body) => globalThis.__sheet.answer(chatId, body),
-            detail: chatId => globalThis.__sheet.detail(chatId),
+            detail: (chatId, options) => globalThis.__sheet.detail(chatId, options),
           } }
           export async function jsonOrThrow(response) {
             if (response.ok) return response.body
@@ -87,11 +87,12 @@ function elements(node) {
 
 // The sheet as the shell draws it: `finished` lists every outcome it
 // reported, `drafts` every chat whose saved draft it told the shell changed.
-function sheet({ answer = async () => ({ ok: true, status: 202, body: { status: 'started' } }) } = {}) {
+function sheet({ answer = async () => ({ ok: true, status: 202, body: { status: 'started' } }), chat = async () => ({ owner_requests: [decide] }) } = {}) {
   globalThis.__sheet.answer = answer
-  globalThis.__sheet.detail = async () => {
+  globalThis.__sheet.detail = async (chatId, options) => {
     globalThis.__sheet.reads += 1
-    return { ok: true, status: 200, body: { owner_requests: [decide] } }
+    globalThis.__sheet.options = options
+    return { ok: true, status: 200, body: await chat() }
   }
   const finished = []
   const drafts = []
@@ -162,6 +163,56 @@ test('an answer the server refused leaves the sheet the owner’s to close again
     assert.deepEqual(view.finished, ['dismissed'])
   } finally { view.view.unmount() }
 })
+
+// A Submit that got no verdict: the server's own failure, or no response at all.
+const LOST = {
+  'a server failure': async () => ({ ok: false, status: 503, detail: 'Restarting.' }),
+  'a dropped connection': async () => { throw new TypeError('Failed to fetch') },
+}
+const reply = { answers: [{ request_id: 'req-decide', revision: 2, text: 'After the demo' }], cid: 'cid-1' }
+const record = { role: 'user', hidden: true, cid: 'cid-1', owner_answers: [{ kind: 'question', text: 'After the demo' }] }
+
+for (const [name, answer] of Object.entries(LOST)) {
+  test(`after ${name}, a reply the chat has no record of is reported as not saved, so the card keeps it as typing`, async () => {
+    let read
+    const view = sheet({ answer, chat: () => new Promise(resolve => { read = resolve }) })
+    try {
+      const sent = view.panel().onSubmitAnswers(reply)
+      const refused = assert.rejects(sent, { answersNotRecorded: true, answersRecorded: false })
+      await tick()
+      // Still on its way while the chat is read, for a bounded time.
+      assert.equal(view.close().props.disabled, true)
+      assert.ok(globalThis.__sheet.options.timeoutMs > 0)
+      read({ owner_requests: [decide], messages: [{ ...record, cid: 'cid-0' }], pending_messages: [] })
+      await refused
+      assert.equal(globalThis.__sheet.reads, 1)
+      view.close().props.onClick()
+      assert.deepEqual(view.finished, ['dismissed'])
+    } finally { view.view.unmount() }
+  })
+
+  test(`after ${name}, a reply the chat did record counts as answered`, async () => {
+    for (const saved of [{ messages: [record] }, { messages: [], pending_messages: [record] }]) {
+      const view = sheet({ answer, chat: async () => ({ owner_requests: [], ...saved }) })
+      try {
+        await assert.rejects(view.panel().onSubmitAnswers(reply), { answersRecorded: true, answersNotRecorded: false })
+        // The card settles it as accepted; until then Close must not say otherwise.
+        view.escape()
+        assert.deepEqual(view.finished, [])
+        view.panel().onSubmitAccepted(false)
+        assert.deepEqual(view.finished, ['answered'])
+      } finally { view.view.unmount() }
+    }
+  })
+
+  test(`after ${name}, a chat that cannot be read leaves it unknown whether the reply was saved`, async () => {
+    const view = sheet({ answer, chat: async () => { throw new TypeError('Failed to fetch') } })
+    try {
+      await assert.rejects(view.panel().onSubmitAnswers(reply), { answersRecorded: false, answersNotRecorded: false })
+      assert.equal(view.close().props.disabled, false)
+    } finally { view.view.unmount() }
+  })
+}
 
 test('a chat deleted after the sheet opened ends it as stale at once; the card keeps the reply', async () => {
   const view = sheet({ answer: async () => ({ ok: false, status: 404, detail: 'Chat not found.' }) })

@@ -19,7 +19,7 @@ import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
-  isApproved, isEditable, isRestartPress, linkedPrompt, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
+  isApproved, isEditable, isRestartPress, linkedPrompt, ownerRequestsView, rescuedDrafts, retriedCid, sentPart, shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -449,7 +449,7 @@ export default function OwnerRequestsPanel({
   }
 
   async function sendAnswers(sending, presses) {
-    const cid = local.cid || newCid()
+    const cid = retriedCid(local, sending) || newCid()
     // The owner still in an unanswered entry keeps the block live;
     // otherwise it minimises on this press.
     const fold = !inUnansweredEntry([...sending, ...presses])

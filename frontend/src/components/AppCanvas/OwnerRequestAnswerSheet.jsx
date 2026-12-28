@@ -12,6 +12,7 @@ import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { fileExportInk } from '../../lib/appFileExport.js'
 import { ANSWERED, DISMISSED, REFUSED, STALE, ownerRequestOffer } from '../../lib/ownerRequestAnswer.js'
 import { appendComposerDraft } from '../ChatView/composerDraft.js'
+import { answersSavedAs, noteLostAnswers } from '../ChatView/ownerRequests.js'
 import OwnerRequestsPanel from '../ChatView/OwnerRequestsPanel.jsx'
 import useOwnerAnswerFiles from '../ChatView/ownerAnswerFiles.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
@@ -24,6 +25,8 @@ import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswer
 const OPEN = 'open'
 const SENDING = 'sending'
 const TAKEN = 'taken'
+// How long the read after a lost response may keep the sheet from closing.
+const LOST_ANSWER_READ_MS = 15000
 
 /**
  * `onChatDraftSaved(chatId)` tells the shell the chat's saved composer draft
@@ -87,6 +90,15 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
       return await jsonOrThrow(await api.chats.ownerAnswers(chatId, body), 'Answers failed')
     } catch (error) {
       const status = Number(error?.status)
+      // No verdict came back, so the chat is read once, as its own block does.
+      // Found saved, the answer is still the owner's to have given: the card
+      // reports it accepted.
+      await noteLostAnswers(error, async () => {
+        const chat = await jsonOrThrow(
+          await api.chats.detail(chatId, { limit: 20, compact: true, timeoutMs: LOST_ANSWER_READ_MS }), 'Chat read failed')
+        return answersSavedAs(chat, body.cid).saved
+      })
+      if (error.answersRecorded) throw error
       setPhase(OPEN)
       // The chat itself is gone (deleted after the sheet opened): its route
       // says so before it looks at the request. Nothing is left to answer;

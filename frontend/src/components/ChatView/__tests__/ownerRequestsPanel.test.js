@@ -867,6 +867,76 @@ test('an app’s sheet for one request sends only its answer and leaves the bloc
   } finally { sheet.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
+// A Submit whose response never came: whether it was saved is not known.
+const lost = () => { throw new Error('network') }
+
+test('after a lost response in an app’s sheet, the block’s next answer goes out as its own submission', async () => {
+  const sheet = mount([publish], { answer: lost })
+  let block
+  try {
+    otherCopy({ type: 'type', request: tone, text: 'Casual' })
+    sheet.show({ onlyListed: true })
+    click(option(sheet.tree(), 'Publish'))
+    click(submit(sheet.tree()))
+    await tick()
+    // The chat's block, before it has heard whether that approval was saved.
+    // Under the sheet's cid the server would take the reply for a repeat of
+    // the approval, answer that all is well, and never look at it.
+    block = mount([tone], { fresh: false })
+    sheet.panel.unmount()
+    click(submit(block.tree()))
+    await tick()
+    assert.deepEqual(block.sent[0].answers, [{ request_id: 'r-tone', revision: 1, text: 'Casual' }])
+    assert.notEqual(block.sent[0].cid, sheet.sent[0].cid)
+  } finally { block?.panel.unmount(); sheet.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('a reply an app’s sheet could not save is moved to the message box when its request closes later', async () => {
+  const notSaved = () => { throw Object.assign(new Error('restarting'), { status: 503, answersRecorded: false, answersNotRecorded: true }) }
+  const sheet = mount([tone], { answer: notSaved })
+  let block
+  try {
+    sheet.show({ onlyListed: true })
+    type(sheet, 'How formal?', 'Casual')
+    click(submit(sheet.tree()))
+    await tick()
+    sheet.panel.unmount()
+    // The agent withdraws the question before the chat is opened again.
+    block = mount([regions], { fresh: false })
+    block.show({ authoritative: true })
+    assert.deepEqual(block.rescued.map(({ text }) => text), ['Casual'])
+  } finally { block?.panel.unmount(); sheet.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('sent again after a lost response, the same answers or fewer of them keep their submission’s cid', async () => {
+  const panels = []
+  const shown = (requests, options) => { const view = mount(requests, { answer: lost, ...options }); panels.push(view.panel); return view }
+  try {
+    const block = shown([tone, publish])
+    type(block, 'How formal?', 'Casual')
+    click(option(block.tree(), 'Publish'))
+    click(submit(block.tree()))
+    await tick()
+    click(submit(block.tree()))
+    await tick()
+    const { cid } = block.sent[0]
+    assert.equal(block.sent[1].cid, cid, 'a repeat, which the server answers without a second write')
+    // One of the two again, from an app's sheet over the same record.
+    const sheet = shown([tone], { fresh: false })
+    sheet.show({ onlyListed: true })
+    click(submit(sheet.tree()))
+    await tick()
+    assert.deepEqual(sheet.sent[0].answers, [{ request_id: 'r-tone', revision: 1, text: 'Casual' }])
+    assert.equal(sheet.sent[0].cid, cid)
+    // That one may be all the server saved, so both together are new again.
+    const again = shown([tone, publish], { fresh: false })
+    click(submit(again.tree()))
+    await tick()
+    assert.equal(again.sent[0].answers.length, 2)
+    assert.notEqual(again.sent[0].cid, cid)
+  } finally { for (const panel of panels) panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
 test('an app’s sheet never draws what the block pressed or sent for another request', () => {
   const sheet = mount([publish])
   try {
