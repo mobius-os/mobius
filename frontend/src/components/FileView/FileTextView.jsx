@@ -9,6 +9,7 @@ import { fileDocumentHtml, headingSlug } from './fileDocument.js'
 import { revealInScroller } from './fileScroll.js'
 import { highlightRanges } from './highlightRanges.js'
 import '../ChatView/markdown/codeColors.css'
+import './fileDocument.css'
 
 // Beyond this a file is one plain block: colouring it and giving every line an
 // element would stall the page for text nobody reads that way.

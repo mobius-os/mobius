@@ -1,0 +1,40 @@
+/* A Markdown file as a formatted page, wherever Möbius shows one. The scroller
+   around it is a size container, so the page fits a narrow pane. */
+.file-document { max-width: 736px; margin: 0 auto; padding: 22px 32px 96px; font: 15.5px/1.68 var(--font); overflow-wrap: anywhere; }
+.file-document > :first-child { margin-top: 0; }
+.file-document :is(p, ul, ol, pre, blockquote, details) { margin: 0 0 16px; }
+.file-document :is(h1, h2, h3, h4, h5, h6) { font-weight: 600; line-height: 1.3; letter-spacing: -.012em; margin: 28px 0 10px; }
+.file-document h1 { margin: 14px 0; font-size: 30px; font-weight: 700; line-height: 1.15; letter-spacing: -.02em; }
+.file-document h2 { margin-top: 38px; font-size: 21px; }
+.file-document h3 { font-size: 17.5px; }
+.file-document :is(h4, h5, h6) { font-size: 15.5px; }
+.file-document :is(ul, ol) { padding-left: 24px; }
+.file-document ul { list-style: disc; }
+.file-document ol { list-style: decimal; }
+.file-document li { margin: 6px 0; }
+.file-document li:has(> input[type="checkbox"], > p > input[type="checkbox"]) { list-style: none; }
+/* The preflight reset strips checkboxes to an invisible 0x0 box. */
+.file-document input[type="checkbox"] { appearance: auto; width: 14px; height: 14px; margin: 0 4px 0 -22px; vertical-align: -2px; }
+.file-document li::marker { color: var(--muted); }
+.file-document li > :is(ul, ol) { margin: 4px 0; }
+.file-document strong { font-weight: 600; }
+.file-document a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 3px; }
+.file-document img { max-width: 100%; height: auto; border-radius: 10px; }
+.file-document p > img:only-child { display: block; margin-inline: auto; }
+.file-document hr { height: 0; margin: 32px 0; border: 0; border-top: 1px solid var(--border-light); }
+.file-document blockquote { padding: 12px 18px; border-radius: 12px; background: var(--surface); }
+.file-document blockquote > :last-child { margin-bottom: 0; }
+.file-document code { padding: 2px 6px; border-radius: 6px; background: var(--surface-2); font: .86em var(--mono); }
+.file-document pre { color: var(--code-text); font-variant-ligatures: none; padding: 14px 16px; overflow-x: auto; border-radius: 12px; background: var(--surface); font: 13px/1.6 var(--mono); }
+.file-document pre code { padding: 0; background: none; font: inherit; }
+.file-document__table { margin: 0 0 16px; overflow-x: auto; }
+.file-document table { width: 100%; border-collapse: separate; border-spacing: 0 4px; font-size: 14.5px; line-height: 1.55; }
+.file-document :is(th, td) { min-width: 96px; padding: 10px 14px; text-align: left; vertical-align: top; }
+.file-document th { padding-block: 4px; color: var(--muted); font-size: 13px; font-weight: 500; }
+.file-document td { background: var(--surface); }
+.file-document td:first-child { border-radius: 10px 0 0 10px; }
+.file-document td:last-child { border-radius: 0 10px 10px 0; }
+.file-document td:only-child { border-radius: 10px; }
+@container (max-width: 520px) {
+  .file-document { padding: 12px 20px 96px; }
+}

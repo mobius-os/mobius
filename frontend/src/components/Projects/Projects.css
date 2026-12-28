@@ -554,7 +554,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   width: 16px;
   flex: 0 0 auto;
   color: var(--text);
-  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 600 11px/1 var(--mono);
   font-style: normal;
   text-align: center;
 }
@@ -652,7 +652,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-radius: 5px;
   color: var(--text);
   background: color-mix(in srgb, var(--text) 8%, transparent);
-  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 600 11px/1 var(--mono);
 }
 .project-finder__git-badge--directory { color: var(--muted); background: var(--surface); }
 /* The file tree: folders open in place, indented by depth. */
@@ -689,8 +689,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-tree__main--path { padding-top: 6px; padding-bottom: 6px; white-space: normal; }
 .project-tree__main--path .project-tree__name { overflow-wrap: anywhere; }
 .project-tree__name--modified { color: var(--warning); }
-.project-tree__name--added, .project-tree__name--untracked { color: var(--green); }
-.project-tree__name--deleted { color: var(--danger); text-decoration: line-through; }
+.project-tree__name--added, .project-tree__name--untracked { color: var(--green-text); }
+.project-tree__name--deleted { color: var(--danger-text); text-decoration: line-through; }
 .project-tree__size { flex: 0 0 auto; color: var(--muted); font-size: 12px; opacity: 0; }
 .project-tree__row:hover .project-tree__size { opacity: .8; }
 .project-tree__unsaved { flex: 0 0 auto; width: 7px; height: 7px; margin: 0 4px; border-radius: 50%; background: var(--text); }
@@ -762,9 +762,9 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   min-width: 200px;
 }
 
-.project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.project-finder__diff-total b { color: var(--green); font: inherit; }
-.project-finder__diff-total i { color: var(--danger); font: inherit; font-style: normal; }
+.project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 11px/1 var(--mono); }
+.project-finder__diff-total b { color: var(--green-text); font: inherit; }
+.project-finder__diff-total i { color: var(--danger-text); font: inherit; font-style: normal; }
 /* In the sidebar the counts are part of the row, in its own type. */
 .project-nav .project-finder__diff-total { font: 400 12px/1 var(--font); font-variant-numeric: tabular-nums; }
 /* Where the tree and the open file take turns, the file's bar starts with the
@@ -783,7 +783,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   outline: 0;
   color: var(--text);
   background: var(--bg);
-  font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 13px/1.65 var(--mono);
+  font-variant-ligatures: none;
   tab-size: 2;
 }
 .project-finder__live-edit {
@@ -819,39 +820,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__live-edit textarea { padding: 14px; }
 .project-finder__live-preview iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .project-finder__live-preview > p { margin: auto; padding: 24px; color: var(--danger-text); font-size: 12px; }
-.project-markdown__scroll,
-.project-finder__live-preview:has(.project-markdown) { overflow: auto; }
-.project-markdown__scroll { flex: 1; min-width: 0; min-height: 0; }
-.project-markdown {
-  width: min(720px, 100%);
-  margin: 0 auto;
-  padding: clamp(24px, 6vw, 64px);
-  color: var(--text);
-  font: 15px/1.65 var(--font);
-}
-.project-markdown > :first-child { margin-top: 0; }
-.project-markdown > :last-child { margin-bottom: 0; }
-.project-markdown h1,
-.project-markdown h2,
-.project-markdown h3,
-.project-markdown h4 { margin: 1.8em 0 .65em; color: var(--text); font-family: var(--font); line-height: 1.14; letter-spacing: -.035em; }
-.project-markdown h1 { font-size: clamp(30px, 5vw, 48px); }
-.project-markdown h2 { padding-top: .8em; border-top: 1px solid var(--border-light); font-size: 22px; }
-.project-markdown p,
-.project-markdown ul,
-.project-markdown ol { margin: 0 0 1.1em; }
-.project-markdown ul,
-.project-markdown ol { padding-left: 1.5em; }
-.project-markdown ul { list-style: disc; }
-.project-markdown ol { list-style: decimal; }
-.project-markdown li { margin: .25em 0; padding-left: .2em; }
-.project-markdown li::marker { color: var(--muted); }
-.project-markdown li > ul,
-.project-markdown li > ol { margin: .25em 0 0; }
-.project-markdown blockquote { margin: 1.8em 0; padding: 1em 1.2em; border-left: 3px solid var(--accent); background: var(--surface); color: color-mix(in srgb, var(--text) 82%, var(--muted)); font-size: 1.08em; }
-.project-markdown code { padding: .15em .35em; border-radius: 5px; background: var(--surface); font: .85em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.project-markdown a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
-.project-markdown img { max-width: 100%; }
+.project-markdown { flex: 1; min-width: 0; min-height: 0; overflow: auto; container-type: inline-size; }
 .project-sheet { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
 .project-sheet__toolbar { flex: 0 0 auto; min-height: 40px; display: flex; align-items: center; gap: 7px; padding: 5px 9px; border-bottom: 1px solid var(--border-light); background: var(--bg); }
 .project-sheet__toolbar span { margin-left: auto; color: var(--muted); font-size: 12px; }
@@ -867,13 +836,15 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-sheet input { width: 100%; min-height: 34px; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; outline: 0; color: var(--text); background: transparent; font: inherit; }
 .project-sheet input:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .project-sheet input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); background: transparent; box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+.project-finder__code code { font: inherit; }
 .project-finder__code { flex: 1; min-height: 0; overflow: auto; }
 .project-finder__code pre {
   margin: 0;
   padding: clamp(14px, 3vw, 24px);
   color: var(--text);
   background: var(--bg);
-  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 13px/1.6 var(--mono);
+  font-variant-ligatures: none;
   tab-size: 2;
   white-space: pre;
 }
@@ -1039,6 +1010,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   overflow: auto;
   padding: 10px;
   font: 12px/1.55 var(--mono);
+  font-variant-ligatures: none;
   color: var(--text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1270,12 +1242,12 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__hint { margin: 0; padding: 6px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .project-finder__hint button { padding: 0; border: 0; color: var(--text); background: none; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 /* A changed file's letter in the tree, in its status colour. */
-.project-finder__git-badge--modified { color: var(--warning); }
-.project-finder__git-badge--added, .project-finder__git-badge--untracked { color: var(--green); }
-.project-finder__git-badge--deleted, .project-finder__git-badge--conflict { color: var(--danger); }
+.project-finder__git-badge--modified { color: var(--warning-text); }
+.project-finder__git-badge--added, .project-finder__git-badge--untracked { color: var(--green-text); }
+.project-finder__git-badge--deleted, .project-finder__git-badge--conflict { color: var(--danger-text); }
 
 /* Side-by-side diff: the last commit on the left, the file now on the right. */
-.project-split-diff { flex: 1; min-height: 0; overflow: auto; font: 12.5px/20px var(--mono); }
+.project-split-diff { flex: 1; min-height: 0; overflow: auto; font: 12.5px/20px var(--mono); font-variant-ligatures: none; }
 .project-split-diff__head { position: sticky; top: 0; z-index: 1; display: grid; grid-template-columns: 1fr 1fr; min-width: 720px; border-bottom: 1px solid var(--border-light); background: var(--surface); color: var(--muted); font: 600 11px/28px var(--font); }
 .project-split-diff__head span { padding: 0 12px; }
 .project-split-diff__head span + span { border-left: 1px solid var(--border-light); }
