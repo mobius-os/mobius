@@ -878,6 +878,9 @@ const AppCanvas = forwardRef(function AppCanvas({
           // unmounting AppCanvas or advancing the buffered version. Retire its
           // host sentinels at this exhaustive document-removal boundary too.
           if (v === liveVersionRef.current) onNavReset?.(appId)
+          // The page's immersive request ends with it too: a kept compact menu
+          // would otherwise hide the Möbius bar over a panel with no header.
+          if (v === liveVersionRef.current) onImmersive?.(appId, false)
           framesRef.current.delete(v)
           loadedDocsRef.current.delete(v)
           frameNavRef.current.delete(v)
@@ -1287,18 +1290,6 @@ const AppCanvas = forwardRef(function AppCanvas({
         return
       }
 
-      // Immersive intent. Record it for EVERY frame — including a hidden
-      // incoming one — so the replay effect can apply the visible frame's
-      // intent whenever it becomes the one on screen (promotion, or this
-      // canvas becoming active). Forward LIVE only when this frame is both
-      // the visible frame AND this canvas is the active one: Shell's
-      // immersive holder is global last-writer-wins, so a hidden cached
-      // app's post would otherwise steal chrome/insets from the app the
-      // user is actually looking at. Forward with THIS canvas's appId, not
-      // msg.appId — the source check already proved identity, and trusting
-      // the payload would let any frame toggle immersive for a different
-      // app. `=== true` keeps the wire contract strictly boolean (truthy
-      // garbage reads as a release, the safe direction).
       if (msg.type === 'moebius:key-spot') {
         const spot = keySpotFromMessage(msg)
         // App code runs only after this document's frame-init, which its
@@ -1312,6 +1303,16 @@ const AppCanvas = forwardRef(function AppCanvas({
         return
       }
 
+      // Immersive intent. Record it for EVERY frame, including a hidden
+      // incoming one, so the replay effect can apply the live frame's intent
+      // on promotion. createImmersiveLifecycle decides what is forwarded now:
+      // taking the screen needs the live frame of the active canvas, while a
+      // hidden live frame may still declare a compact menu or withdraw.
+      // Forward with THIS canvas's appId, not msg.appId: the source check
+      // already proved identity, and trusting the payload would let any frame
+      // toggle immersive for a different app. `=== true` keeps the wire
+      // contract strictly boolean (truthy garbage reads as a release, the
+      // safe direction).
       if (msg.type === 'moebius:immersive' || msg.type === 'moebius:immersive-menu') {
         const menu = msg.type === 'moebius:immersive-menu'
         if (menu && !supportsImmersiveMenu) return
@@ -1326,6 +1327,8 @@ const AppCanvas = forwardRef(function AppCanvas({
           liveVersion: liveVersionRef.current,
           active: activeRef.current,
           frameVisible: frameVisibleRef.current,
+          value,
+          mode,
         })) {
           onImmersive?.(appId, value, mode)
         }
@@ -1725,17 +1728,19 @@ const AppCanvas = forwardRef(function AppCanvas({
   }, [appId, swap.liveVersion, onNavReset])
 
   // Real-time immersive messages are forwarded in onMessage above. Lifecycle
-  // replay is intentionally narrower: leaving releases; returning to the same
-  // cached frame does NOT resurrect its old request; only a newly promoted
-  // frame, or a request made during this showing, may replay. This makes the
-  // shell's Exit choice survive app switches while preserving seamless
-  // in-place app updates. The pure helper keeps that policy regression-testable.
+  // replay is intentionally narrower: a compact menu is kept, everything else is
+  // released on leaving; returning to the same cached frame does NOT resurrect
+  // an old request; only a newly promoted frame, or a request made during this
+  // showing, may replay. This makes the shell's Exit choice survive app switches
+  // while preserving seamless in-place app updates. The pure helper keeps that
+  // policy regression-testable.
   useEffect(() => {
     if (!appId) return
     const intent = frameImmersiveRef.current.get(swap.liveVersion)
     const value = immersiveLifecycleRef.current.transition(
       { appId, liveVersion: swap.liveVersion, active },
       intent?.value,
+      intent?.mode,
     )
     if (value !== null) onImmersive?.(appId, value, intent?.mode)
   }, [appId, swap.liveVersion, active, onImmersive])
@@ -1880,9 +1885,10 @@ const AppCanvas = forwardRef(function AppCanvas({
   // window.mobius.immersive helper stays authoritative — toggle()/`.hidden`
   // must reflect a release the shell made on its own (the floating exit button,
   // or an app switch that dropped the lease), not just the app's last request.
-  // `immersiveMode` is exactly that applied verdict (active canvas AND this app
-  // holds the lease). Only the live frame is the immersive holder, so a
-  // hidden/incoming buffered frame always learns `false`.
+  // `immersiveMode` is that applied verdict (active canvas AND this app holds
+  // the lease), or for a hidden compact-menu app the one it gets when shown.
+  // Only the live frame is the immersive holder, so an incoming buffered frame
+  // always learns `false`.
   function sendImmersiveState(v) {
     const mode = v === liveVersionRef.current ? immersiveMode : null
     postToFrame(v, {

@@ -954,12 +954,12 @@ def _guest_headers(db):
   """A shared browser guest's bearer and the grant its sends carry."""
   from app import auth as auth_module
   from app import models
-  from app.browser_access import BrowserLineage, redeem_invitation
+  from app.browser_access import BrowserLineage, renew_session
   from tests.browser_access_fixtures import link_grant
 
   owner = db.query(models.Owner).first()
-  grant, invitation = link_grant(db, owner, "Guest")
-  _secret, session, _grant, _owner = redeem_invitation(db, invitation)
+  grant, secret = link_grant(db, owner, "Guest")
+  _grant, session, _owner = renew_session(db, secret)
   token = auth_module.create_access_token(
     {"sub": owner.username}, token_epoch=owner.token_epoch,
     browser=BrowserLineage(grant.id, session.id),

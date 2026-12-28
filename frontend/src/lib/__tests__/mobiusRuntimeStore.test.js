@@ -55,6 +55,7 @@ test('runtime publishes additive feature markers for version-skew-safe app fallb
   assert.equal(runtimeFeatures.authoritativeVersionedReads, true)
   assert.equal(runtimeFeatures.idleDocument, true)
   assert.equal(runtimeFeatures.frameVisibility, true)
+  assert.equal(runtimeFeatures.settingsUpdates, true)
   assert.equal(Object.isFrozen(runtimeFeatures), true)
 })
 

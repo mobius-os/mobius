@@ -17,7 +17,7 @@ export function isSharedWithYou(row) {
 // Leave a project shared with this Möbius, asking first: the membership ends on
 // its owner's Möbius too. One whose access is already over only leaves the
 // list. False when the answer was no.
-export async function leaveReceivedProject(row) {
+export async function leaveReceivedProject(queryClient, row) {
   const agreed = await confirmDialog(row.access_expired ? {
     title: `Remove “${row.project_name}” from your list?`,
     message: 'You no longer have access to it.',
@@ -29,14 +29,19 @@ export async function leaveReceivedProject(row) {
     tone: 'danger',
   })
   if (!agreed) return false
-  await removeReceivedInvite(row)
+  await removeReceivedInvite(queryClient, row)
   return true
 }
 
-export async function removeReceivedInvite(row) {
+// The row goes at once: a list shown before its next read lands must not still
+// offer it, and a read already under way must not bring it back.
+export async function removeReceivedInvite(queryClient, row) {
   const response = await api.projects.removeReceivedInvite(row.id)
   // Another tab left it first.
   if (!response.ok && response.status !== 404) await jsonOrThrow(response, 'Leaving failed:')
+  const { queryKey } = receivedInvitesQuery
+  await queryClient.cancelQueries({ queryKey })
+  queryClient.setQueryData(queryKey, rows => rows?.filter(({ id }) => id !== row.id))
 }
 
 // The projects that open inside this Möbius (a remote project), by their id

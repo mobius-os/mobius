@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { formatRelativeTime } from '../notificationsModel.js'
+import { formatRelativeTime, notificationProgress } from '../notificationsModel.js'
 
 const NOW = Date.parse('2026-07-27T02:54:00Z')
 
@@ -35,4 +35,12 @@ test('relative notification time keeps stable boundary labels', () => {
 test('future clock skew and invalid values degrade safely', () => {
   assert.equal(formatRelativeTime('2026-07-27T03:54:00Z', NOW), 'now')
   assert.equal(formatRelativeTime('not-a-date', NOW), '')
+})
+
+test('progress is shown only when it names a step that exists', () => {
+  const steps = ['Submitted', 'In review', 'Live']
+  assert.deepEqual(notificationProgress({ progress: { steps, current: 2 } }), { steps, current: 2 })
+  for (const progress of [undefined, null, {}, { steps, current: 0 }, { steps, current: 4 }, { steps: 'x', current: 1 }]) {
+    assert.equal(notificationProgress({ progress }), null)
+  }
 })
