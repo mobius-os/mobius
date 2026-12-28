@@ -25,6 +25,10 @@ window.opened = []
 window.fetch = async (input, init = {}) => {
   const path = new URL(String(input?.url || input), location.href).pathname
   const method = init.method || 'GET'
+  // Once she has left a project, her list takes a moment to answer without it.
+  if (path.endsWith('/project-invites') && window.requests.some(request => request.startsWith('DELETE'))) {
+    await new Promise(done => setTimeout(done, 300))
+  }
   if (method !== 'GET') window.requests.push(`${method} ${path}`)
   if (method === 'DELETE') {
     shared = shared.filter(row => !path.endsWith(row.id))
