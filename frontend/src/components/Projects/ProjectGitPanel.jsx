@@ -141,7 +141,7 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
               {status.commits?.length > 0 && <section>
                 <div className="project-git__section-head"><h3>Outgoing commits</h3><span>{status.commits.length}{status.ahead > status.commits.length ? ` of ${status.ahead}` : ''}</span></div>
                 <div className="project-git__commits">{status.commits.map(commit => <div key={commit.id}><code>{commit.id}</code><span>{commit.subject}</span></div>)}</div>
-                <p className="project-git__review-note">Push publishes every outgoing commit in full, including any generated output already committed. Uncommitted changes stay local.</p>
+                <p className="project-git__review-note">Push publishes every outgoing commit in full, including the project’s Memory and any generated output already committed. Uncommitted changes stay local.</p>
               </section>}
             </>}
           </>}

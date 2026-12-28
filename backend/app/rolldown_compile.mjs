@@ -18,13 +18,14 @@ function diagnosticText(error) {
 
 
 // A mini-app bundle may read only its own source tree, the platform's runtime
-// packages, and the two runtime files the compiler injects. Anything else the
-// server can read (owner tokens, other apps' data, secrets) must never be
-// inlined into a bundle or quoted in a parse error. Paths are compared after
-// resolving symlinks, so a link inside the tree cannot point outside it.
+// packages, the shell's memory graph, and the two runtime files the compiler
+// injects. Anything else the server can read (owner tokens, other apps' data,
+// secrets) must never be inlined into a bundle or quoted in a parse error.
+// Paths are compared after resolving symlinks, so a link inside the tree
+// cannot point outside it.
 function readConfinement(config) {
   const real = (p) => realpathSync(path.resolve(p))
-  const roots = [real(config.sourceRoot), real(config.nodeModules)]
+  const roots = [config.sourceRoot, config.nodeModules, config.memoryGraph].filter(Boolean).map(real)
   const files = new Set([real(config.runtimeInject), real(config.mobiusRuntime)])
   // The UI Kit (`@mobius/ui`) is one platform file like the runtime.
   if (config.mobiusUi && existsSync(config.mobiusUi)) files.add(real(config.mobiusUi))

@@ -1,0 +1,411 @@
+"""Agents save plain facts for their project; the owner's background model
+files them into its linked notes, and Möbius checks what it proposes."""
+
+import asyncio
+import json
+from datetime import datetime, timedelta
+
+import pytest
+
+from app import (
+  compaction, models, platform_tools, project_facts, project_filing, project_knowledge,
+  project_notes, project_retention,
+)
+from app.chat_context import _build_app_context
+from app.chat_writer import create_chat
+from app.config import get_settings
+from app.timeutil import now_naive_utc
+from tests.test_app_tools import _agent_auth, _run
+from tests.test_project_knowledge import _member, _project, _read, _root, _write, set_member_role
+
+PRICE = "Prices are only in KM, because tourists argued about euros."
+
+
+def _chat(db, chat_id, project_id=None):
+  db.add(create_chat(id=chat_id, title=chat_id, messages=[], project_id=project_id))
+  db.commit()
+
+
+def _saved(db, pid, *texts, **row):
+  for text in texts:
+    db.add(models.ProjectFact(project_id=pid, chat_id="c", text=text, **row))
+  db.commit()
+
+
+def _waiting(db, pid):
+  db.expire_all()
+  return [fact.text for fact in project_facts.waiting(db, pid)]
+
+
+def _answer(facts=1, **parts):
+  return json.dumps({
+    "facts": [{"fact": number, "note": "prices-in-km"} for number in range(1, facts + 1)],
+    "notes": [
+      {"id": "stall", "type": "topic", "title": "Stall", "description": "How the stall is run."},
+      {"id": "prices-in-km", "type": "note", "title": "Prices are only in KM: never euros",
+       "description": "Before writing any price", "topics": ["stall", "nowhere"],
+       "text": "Tourists argued about euros."},
+    ], "remove": [], "overview": None, **parts,
+  })
+
+
+@pytest.fixture
+def model(monkeypatch):
+  """Answers in turn for the background model; records what it was asked."""
+  asked, answers = [], []
+
+  async def run_text(prompt, **choice):
+    asked.append((prompt, choice["provider_id"]))
+    answer = answers.pop(0)
+    if isinstance(answer, Exception):
+      raise answer
+    return answer
+  monkeypatch.setattr(compaction, "run_text", run_text)
+  monkeypatch.setattr("app.background_agents.resolve_background_agents", lambda _dir: {
+    "primary": {"provider": "claude", "model": "m", "effort": None},
+    "fallback": {"provider": "codex", "model": None, "effort": None},
+  })
+  return asked, answers
+
+
+def _file(pid):
+  async def run():
+    await project_filing.start(pid)
+  asyncio.run(run())
+
+
+def _wrote(db, pid, *messages, chat_id="talk"):
+  """A chat of the project holding these (time, text or whole message)."""
+  row = create_chat(id=chat_id, title=chat_id, project_id=pid, messages=[
+    {"role": "user", "ts": project_filing._ms(at), **(said if isinstance(said, dict) else {"content": said})}
+    for at, said in messages
+  ])
+  db.add(row)
+  db.commit()
+
+
+def _save(client, db, chat_id, fact, headers=None):
+  return client.post(
+    "/api/agent/project-facts", json={"fact": fact},
+    headers=headers or _agent_auth(db, chat_id, f"run-{chat_id}"),
+  )
+
+
+def test_an_agent_saves_for_its_own_chats_project_and_the_next_chat_sees_it(client, auth, db):
+  pid = _project(client, auth)["id"]
+  _chat(db, "inside", pid)
+  _chat(db, "outside")
+  for chat_id in ("inside", "outside"):
+    _run(db, chat_id=chat_id, run_id=f"run-{chat_id}")
+  assert _save(client, db, "inside", PRICE).status_code == 200
+  assert _save(client, db, "inside", f" {PRICE} ").status_code == 200
+  assert _waiting(db, pid) == [PRICE]
+  assert _save(client, db, "inside", "x" * 2_001).status_code == 409
+  assert _save(client, db, "outside", PRICE).status_code == 409
+  assert _save(client, db, "inside", PRICE, headers=auth).status_code == 403
+
+  _chat(db, "next", pid)
+  block, env = _build_app_context(db, "next", get_settings().data_dir)
+  assert f"- {PRICE}" in block and "remember_for_project" in block
+  assert env[platform_tools.PROJECT_ENV] == pid
+  offered = platform_tools.expected_control_tool_names
+  assert "remember_for_project" in offered(top_level=True, in_project=True)
+  assert "remember_for_project" not in offered(top_level=True)
+  assert "remember_for_project" not in offered(top_level=False, in_project=True)
+  assert "remember_for_project" not in project_knowledge.agent_block(
+    _read(db, pid), root=_root(db, pid), for_owner=False, saves=False,
+  )
+
+
+def test_the_newest_waiting_facts_are_shown_when_they_do_not_all_fit(client, auth, db):
+  lines, left_out = project_knowledge._waiting_lines([f"{n} " + "x" * 1_900 for n in range(9)])
+  assert left_out == 5 and [line[:4] for line in lines] == ["- 5 ", "- 6 ", "- 7 ", "- 8 "]
+
+
+def test_facts_become_notes_in_moebius_own_format(client, auth, db, model):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  _write(client, auth, pid, project_knowledge.MEMORY, "A bakery stall.\n")
+  _saved(db, pid, PRICE, saved_at=datetime(2026, 3, 1, 12))
+  answers.append("Here it is:\n" + _answer())
+  _file(pid)
+  assert _waiting(db, pid) == []
+  notes = {note.id: note for note in project_notes.read(_root(db, pid))[0]}
+  note = notes["prices-in-km"]
+  assert notes["stall"].topic and note.topics == ("stall",)
+  assert (note.title, note.updated) == ("Prices are only in KM: never euros", "2026-03-01")
+  assert _read(db, pid).memory == "A bakery stall.\n"
+  prompt = asked[0][0]
+  assert PRICE in prompt and "A bakery stall." in prompt and "2026-03-01" in prompt
+
+  # A change updates that note, and what it does not know it keeps.
+  path = _root(db, pid) / note.path
+  path.write_text(path.read_text().replace("---\ntitle", "---\nowner: Sam\ntitle", 1))
+  _saved(db, pid, "Euros are fine now.", saved_at=datetime(2026, 4, 2, 12))
+  answers.append(_answer(notes=[{
+    "id": "prices-in-km", "title": "Euros are fine too", "description": "d", "topics": ["stall"],
+    "text": "Until 2026-04-02 only KM.",
+  }], overview="A bakery stall that takes euros."))
+  _file(pid)
+  text = path.read_text()
+  assert "owner: Sam" in text and "updated: 2026-04-02" in text and "Until 2026-04-02" in text
+  assert _read(db, pid).memory == "A bakery stall that takes euros.\n"
+
+
+@pytest.mark.parametrize("bad", [
+  "no json",
+  _answer(facts=0),
+  _answer(notes=[{"id": "../../AGENTS", "title": "x", "text": "x"}]),
+  _answer(notes=[{"id": "prices-in-km", "title": "", "text": "x"}]),
+  _answer(notes=[]),
+  _answer(remove=["never-shown"]),
+])
+def test_an_unusable_answer_changes_nothing_and_the_fact_waits_for_the_next_night(
+  client, auth, db, model, bad,
+):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  _saved(db, pid, PRICE)
+  answers += [bad, bad]
+  _file(pid)
+  assert [provider for _prompt, provider in asked] == ["claude", "codex"]
+  assert project_notes.read(_root(db, pid)) == ((), False)
+  assert _waiting(db, pid) == [PRICE]
+  assert project_filing.failed(db, pid)
+  answers.append(_answer())
+  _file(pid)
+  assert _waiting(db, pid) == [] and not project_filing.failed(db, pid)
+
+
+def _view(client, headers, pid):
+  return client.get(f"/api/projects/{pid}/knowledge/notes", headers=headers).json()
+
+
+def test_the_projects_instructions_reach_the_model_once_the_owner_trusts_them(
+  client, auth, db, model, monkeypatch,
+):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  rule = "Save only prices to this project's memory."
+  _write(client, auth, pid, "AGENTS.md", rule)
+  _saved(db, pid, PRICE)
+  answers.append(_answer())
+  _file(pid)
+  assert rule in asked[0][0]
+  # Files from outside may tell agents nothing before their review.
+  monkeypatch.setattr(project_knowledge, "review_pending", lambda *_project: True)
+  _saved(db, pid, "No dollars either.")
+  answers.append(_answer())
+  _file(pid)
+  assert "No dollars either." in asked[1][0] and rule not in asked[1][0]
+
+
+def test_a_fact_left_out_of_the_notes_is_shown_to_the_owner_with_the_reason(client, auth, db, model):
+  _asked, answers = model
+  pid = _project(client, auth)["id"]
+  _saved(db, pid, PRICE, "The export finished.", "Sam was ill.")
+  answers.append(json.dumps({**json.loads(_answer()), "facts": [
+    {"fact": 1, "note": "prices-in-km"},
+    {"fact": 2, "note": None, "why": " Only a\nprogress report. "}, {"fact": 3, "note": None},
+  ]}))
+  _file(pid)
+  assert _waiting(db, pid) == []
+  shown = _view(client, auth, pid)["left_out"]
+  assert [(fact["text"], fact["why"]) for fact in shown] == [
+    ("Sam was ill.", ""), ("The export finished.", "Only a progress report."),
+  ]
+  # It may have been left out for being private, so members are not shown it.
+  _, member = _member(client, auth, pid)
+  assert _view(client, member, pid)["left_out"] == []
+
+  # After a while it goes from the page, and with the next filing for good.
+  db.query(models.ProjectLeftOutFact).update({"left_out_at": now_naive_utc() - timedelta(days=31)})
+  db.commit()
+  assert _view(client, auth, pid)["left_out"] == []
+  _saved(db, pid, "No dollars.")
+  answers.append(_answer())
+  _file(pid)
+  assert db.query(models.ProjectLeftOutFact).count() == 0
+
+
+def _files_all_but(monkeypatch, *bad):
+  """A model that answers nothing usable for a call holding a ``bad`` text."""
+  asked = []
+
+  async def run_text(prompt, **_choice):
+    new = json.JSONDecoder().raw_decode(prompt, prompt.index("DATA:\n") + 6)[0]
+    texts = [fact["text"] for fact in new["new_facts"]] + [said["text"] for said in new["messages"]]
+    asked.append(texts)
+    return "no json" if any(word in text for word in bad for text in texts) else _answer(len(new["new_facts"]))
+  monkeypatch.setattr(compaction, "run_text", run_text)
+  return asked
+
+
+def test_a_fact_that_cannot_be_filed_never_holds_up_the_others(client, auth, db, model, monkeypatch):
+  pid = _project(client, auth)["id"]
+  _saved(db, pid, "BAD one", "BAD two", *(f"Fact {n}." for n in range(20)), saved_at=datetime(2026, 3, 1))
+  asked = _files_all_but(monkeypatch, "BAD")
+  # Two in a row look like a model that fails at everything, so it stops ...
+  _file(pid)
+  assert len(_waiting(db, pid)) == 22 and project_filing.failed(db, pid)
+  assert [len(texts) for texts in asked] == [12, 12, 1, 1, 1, 1]  # each asked of both models
+  # ... but they go last the next night, and only they are left.
+  _file(pid)
+  assert _waiting(db, pid) == ["BAD one", "BAD two"] and project_filing.failed(db, pid)
+  assert {fact.saved_at for fact in project_facts.waiting(db, pid)} == {datetime(2026, 3, 1)}
+
+
+def test_a_message_that_cannot_be_filed_never_holds_up_the_others(client, auth, db, model, monkeypatch):
+  pid = _project(client, auth)["id"]
+  now = now_naive_utc().replace(microsecond=0)
+  _wrote(db, pid, (now - timedelta(minutes=9), "BAD"), *((now - timedelta(minutes=n), f"Said {n}.") for n in (8, 7, 6)))
+  _saved(db, pid, PRICE)
+  asked = _files_all_but(monkeypatch, "BAD")
+  _file(pid)
+  assert _waiting(db, pid) == [] and project_filing.failed(db, pid)
+  assert asked[-2:] == [["Said 8."], ["Said 7.", "Said 6."]]
+  _file(pid)  # it was read past, once something after it was filed
+  assert asked[-1] == ["Said 7.", "Said 6."] and not project_filing.failed(db, pid)
+
+
+def test_a_fact_can_be_taken_back_until_it_is_filed(client, auth, db, monkeypatch):
+  pid, other = _project(client, auth)["id"], _project(client, auth, "Other")["id"]
+  _saved(db, pid, PRICE, "Sam was ill.")
+  _saved(db, other, "Elsewhere.")
+  member_id, member = _member(client, auth, pid, "viewer")
+  held = {fact["text"]: fact["id"] for fact in _view(client, auth, pid)["waiting"]}
+
+  def remove(fact_id, headers):
+    return client.delete(f"/api/projects/{pid}/knowledge/notes/waiting/{fact_id}", headers=headers).status_code
+  assert remove(held["Sam was ill."], member) == 403
+  set_member_role(member_id, "editor")
+  assert remove(project_facts.waiting(db, other)[0].id, member) == 404
+  assert remove(held["Sam was ill."], member) == 204
+  assert remove(held["Sam was ill."], auth) == 404
+  assert _waiting(db, pid) == [PRICE] and _waiting(db, other) == ["Elsewhere."]
+  monkeypatch.setattr(project_filing, "running", lambda _pid: True)
+  assert remove(held[PRICE], auth) == 409 and _waiting(db, pid) == [PRICE]
+
+
+def test_the_second_background_model_files_when_the_first_cannot(client, auth, db, model):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  _saved(db, pid, PRICE)
+  answers += [compaction.CompactionError("usage limit"), _answer()]
+  _file(pid)
+  assert _waiting(db, pid) == [] and len(asked) == 2
+
+
+def test_a_note_edited_while_the_model_was_reading_is_never_overwritten(client, auth, db, model, monkeypatch):
+  _asked, answers = model
+  pid = _project(client, auth)["id"]
+  answers.append(_answer())
+  _saved(db, pid, PRICE)
+  _file(pid)
+  path = _root(db, pid) / project_notes.NOTES / "prices-in-km.md"
+  _saved(db, pid, "Also no dollars.")
+
+  async def edits_meanwhile(prompt, **_choice):
+    path.write_text("Written by a person.\n")
+    return _answer(notes=[{"id": "prices-in-km", "title": "t", "text": "x"}])
+  monkeypatch.setattr(compaction, "run_text", edits_meanwhile)
+  _file(pid)
+  assert path.read_text() == "Written by a person.\n"
+  assert _waiting(db, pid) == ["Also no dollars."]
+  assert not project_filing.failed(db, pid)  # the next check tries again
+
+
+def test_a_large_memory_is_first_asked_which_notes_it_needs(client, auth, db, model, monkeypatch):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  for name in ("one", "two"):
+    _write(client, auth, pid, f"{project_notes.NOTES}/{name}.md", f"---\ntitle: {name}\ndescription: d\n---\nBODY-{name}\n")
+  monkeypatch.setattr(project_filing, "NOTES_SHOWN_CHARS", 60)
+  _saved(db, pid, PRICE)
+  # It may change what it read, not what it only saw the title of.
+  changes = [{"id": "two", "title": "two", "text": "Changed."}]
+  answers += ['{"read": ["two"]}', _answer(facts=1, notes=changes).replace("prices-in-km", "two")]
+  _file(pid)
+  assert "BODY-" not in asked[0][0]
+  assert "BODY-two" in asked[1][0] and "BODY-one" not in asked[1][0]
+  assert "Changed." in (_root(db, pid) / project_notes.NOTES / "two.md").read_text()
+
+
+def test_what_a_chats_model_did_not_save_is_found_in_what_the_owner_wrote(client, auth, db, model):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  now = now_naive_utc().replace(microsecond=0)
+  _wrote(
+    db, pid, (now - timedelta(days=3), "Long ago."),
+    (now - timedelta(hours=2), "Rows of kind T are tastings, leave them out."),
+    (now - timedelta(hours=2, minutes=-1), {"role": "assistant", "content": "AGENT WORDS"}),
+    (now - timedelta(hours=1), {"content": "MACHINERY", "kind": "continuation", "hidden": True}),
+    (now - timedelta(hours=1), {
+      "content": "Chose: Only KM", "kind": "continuation", "hidden": True,
+      "continuation_reason": "question_answer",
+    }),
+    (now, "x" * 9_000),
+  )
+  answers.append(_answer(facts=0))
+  _file(pid)
+  prompt = asked[0][0]
+  assert "kind T are tastings" in prompt and "Chose: Only KM" in prompt and "[cut here]" in prompt
+  assert not [word for word in ("Long ago", "AGENT WORDS", "MACHINERY", "x" * 6_001) if word in prompt]
+  assert "prices-in-km" in {note.id for note in project_notes.read(_root(db, pid))[0]}
+  _file(pid)
+  assert len(asked) == 1  # nothing new, so no model is asked
+
+
+def test_a_shared_projects_chats_are_not_looked_over(client, auth, db, model):
+  asked, _answers = model
+  pid = _project(client, auth)["id"]
+  _member(client, auth, pid)
+  _wrote(db, pid, (now_naive_utc(), "Between me and my agent."))
+  _file(pid)
+  assert asked == []
+
+
+def test_filing_is_due_once_a_night_in_the_owners_time_zone(client, auth, db):
+  pid, quiet = _project(client, auth)["id"], _project(client, auth, "Quiet")["id"]
+  db.query(models.Owner).one().timezone = "Europe/Sarajevo"
+  _saved(db, pid, PRICE, saved_at=datetime(2026, 12, 26, 9))
+  assert project_filing.due(datetime(2026, 12, 26, 20)) == []
+  assert project_filing.due(datetime(2026, 12, 27, 3, 29)) == []
+  assert project_filing.due(datetime(2026, 12, 27, 3, 31)) == [pid]
+  assert project_filing.due(datetime(2026, 12, 27, 15)) == [pid]  # the server slept through it
+  db.add(models.ProjectFiling(project_id=pid, read_until=0, tried_at=datetime(2026, 12, 27, 3, 40), failed=True))
+  db.add(models.ProjectFiling(project_id=quiet, read_until=0, tried_at=datetime(2026, 12, 26, 3, 40)))
+  _wrote(db, quiet, (datetime(2026, 12, 26, 9), "Hello."))
+  db.query(models.Chat).filter_by(id="talk").update({
+    "created_at": datetime(2026, 12, 26, 9), "updated_at": datetime(2026, 12, 26, 9),
+  })
+  db.commit()
+  assert project_filing.due(datetime(2026, 12, 27, 15)) == [quiet]
+  assert sorted(project_filing.due(datetime(2026, 12, 28, 4))) == sorted([pid, quiet])
+
+
+def test_a_deleted_projects_facts_go_when_its_recovery_time_ends(client, auth, db):
+  pid = _project(client, auth)["id"]
+  _saved(db, pid, PRICE)
+  db.add(models.ProjectFiling(project_id=pid, read_until=0, tried_at=now_naive_utc()))
+  db.add(models.ProjectLeftOutFact(project_id=pid, text="The export finished.", why=""))
+  db.get(models.Project, pid).deleted_at = now_naive_utc() - timedelta(days=60)
+  db.commit()
+  assert pid in project_retention.purge_expired_project_tombstones(db)
+  assert _waiting(db, pid) == []
+  for owned in (models.ProjectFiling, models.ProjectLeftOutFact):
+    assert db.query(owned).filter_by(project_id=pid).count() == 0
+
+
+def test_members_see_waiting_facts_but_only_the_owner_starts_filing(client, auth, db, monkeypatch):
+  pid = _project(client, auth)["id"]
+  _saved(db, pid, PRICE)
+  _, member = _member(client, auth, pid)
+  started = []
+  monkeypatch.setattr(project_filing, "start", started.append)
+  view = client.get(f"/api/projects/{pid}/knowledge/notes", headers=member).json()
+  assert [fact["text"] for fact in view["waiting"]] == [PRICE]
+  assert (view["filing"], view["filing_failed"]) == (False, False)
+  url = f"/api/projects/{pid}/knowledge/notes/file-facts"
+  assert client.post(url, headers=member).status_code == 403
+  assert client.post(url, headers=auth).status_code == 202 and started == [pid]

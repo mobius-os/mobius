@@ -20,6 +20,7 @@ import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+  BigInteger,
   Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, JSON,
   Index, LargeBinary, String, Text, UniqueConstraint, event, false, or_, text,
   true,
@@ -2332,6 +2333,54 @@ class ProjectChange(Base):
   author_keys = Column(JSON(none_as_null=True), nullable=True)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
+
+
+class ProjectFact(Base):
+  """One fact an agent saved for a project's memory, waiting to be filed into
+  its linked notes (``project_facts``). Deleted once it is settled."""
+
+  __tablename__ = "project_facts"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  chat_id = Column(String(64), nullable=False)
+  text = Column(Text, nullable=False)
+  saved_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ProjectLeftOutFact(Base):
+  """A saved fact that filing left out of the project's notes, and why; kept
+  a while so its owner can check (``project_facts``)."""
+
+  __tablename__ = "project_left_out_facts"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  text = Column(Text, nullable=False)
+  why = Column(Text, nullable=False)
+  left_out_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ProjectFiling(Base):
+  """How far a project's memory is filed (``project_filing``)."""
+
+  __tablename__ = "project_filings"
+
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
+  )
+  # The latest message of its chats that was looked over for facts agents did
+  # not save, as that message's own time (ms since the epoch).
+  read_until = Column(BigInteger, nullable=False)
+  # When it was last filed, or that was last tried: once a night by itself.
+  tried_at = Column(DateTime, nullable=False)
+  failed = Column(Boolean, nullable=False, default=False)
 
 
 class AppSourceReview(Base):

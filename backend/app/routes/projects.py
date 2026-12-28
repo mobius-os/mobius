@@ -3866,6 +3866,33 @@ def get_project_knowledge(
   return _knowledge_view(project)
 
 
+@router.get("/{project_id}/knowledge/notes")
+def get_project_notes(
+  project_id: str,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """The project's shared memory as linked notes (``project_notes``), and the
+  facts agents saved that are not filed into them yet. The notes' text is read
+  and edited as ordinary project files. Facts left out of the notes are the
+  owner's to see only: one may have been left out for being private."""
+  from app import project_facts, project_filing, project_knowledge
+  project = _project_for(db, project_id, principal, "viewer")
+  waiting = project_facts.waiting(db, project.id)
+  return {
+    **project_knowledge.notes_view(project_knowledge.read(
+      Path(get_settings().data_dir), project, _project_root(project),
+    )),
+    "waiting": [{"id": fact.id, "text": fact.text} for fact in waiting],
+    "left_out": [
+      {"id": fact.id, "text": fact.text, "why": fact.why}
+      for fact in (project_facts.left_out(db, project.id) if principal.is_owner else ())
+    ],
+    "filing": project_filing.running(project.id),
+    "filing_failed": bool(waiting) and project_filing.failed(db, project.id),
+  }
+
+
 @router.post(
   "/{project_id}/knowledge/review", dependencies=[Depends(reject_cross_site)],
 )

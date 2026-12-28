@@ -73,6 +73,7 @@ SEND_AGENT_MESSAGE_TOOL = _CONTRACT.SEND_AGENT_MESSAGE_TOOL
 CLAIM_AGENT_WORK_TOOL = _CONTRACT.CLAIM_AGENT_WORK_TOOL
 FINISH_AGENT_WORK_TOOL = _CONTRACT.FINISH_AGENT_WORK_TOOL
 NOTIFY_OWNER_TOOL = _CONTRACT.NOTIFY_OWNER_TOOL
+REMEMBER_FOR_PROJECT_TOOL = _CONTRACT.REMEMBER_FOR_PROJECT_TOOL
 OPEN_ITEM_TOOL = _CONTRACT.OPEN_ITEM_TOOL
 OWNER_INPUT_TOOL = _CONTRACT.OWNER_INPUT_TOOL
 LIST_APPS_TOOL = _CONTRACT.LIST_APPS_TOOL
@@ -456,6 +457,7 @@ def _available_tool_names() -> tuple[str, ...]:
   return _PLATFORM_TOOLS.expected_control_tool_names(
     top_level=_offered_as_owner(),
     coordination_enabled=_run_environ().get("MOBIUS_COORDINATION_ENABLED") != "0",
+    in_project=bool(_run_environ().get(_PLATFORM_TOOLS.PROJECT_ENV)),
     app_agent_tools=_app_agent_tools(),
     app_tools_on_demand=_run_environ().get(_PLATFORM_TOOLS.APP_TOOLS_ON_DEMAND_ENV) == "1",
   )
@@ -1508,6 +1510,14 @@ def _call_notify_owner(arguments: dict[str, Any]) -> str:
   return f"Sent. Tapping it opens {payload['target']}."
 
 
+def _call_remember_for_project(arguments: dict[str, Any]) -> str:
+  _agent_api_call("POST", "/api/agent/project-facts", {"fact": arguments["fact"]})
+  return (
+    "Saved for this project. Its other chats see it from their next message, "
+    "and it is filed into the project's notes overnight."
+  )
+
+
 class _PageText(HTMLParser):
   """Readable text of an HTML page, with each link's address kept beside it."""
 
@@ -1993,6 +2003,7 @@ _TOOL_HANDLERS = {
   CLAIM_AGENT_WORK_TOOL: _call_claim_agent_work,
   FINISH_AGENT_WORK_TOOL: _call_finish_agent_work,
   NOTIFY_OWNER_TOOL: _call_notify_owner,
+  REMEMBER_FOR_PROJECT_TOOL: _call_remember_for_project,
   OPEN_PAGE_TOOL: _call_open_page,
   APP_SCREENSHOT_TOOL: _call_app_screenshot,
   REQUEST_DELETION_CONFIRMATION_TOOL: _call_request_deletion_confirmation,

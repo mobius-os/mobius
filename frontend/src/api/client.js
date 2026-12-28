@@ -1613,6 +1613,18 @@ export const api = {
     knowledge: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
     ),
+    // The project's shared memory as linked notes (project_notes).
+    notes: (projectId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge/notes`, { signal },
+    ),
+    // The owner has the facts agents saved filed into notes now, not tonight.
+    fileFacts: projectId => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge/notes/file-facts`, { method: 'POST' },
+    ),
+    // Take a saved fact back before it becomes a note.
+    removeFact: (projectId, factId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/knowledge/notes/waiting/${factId}`, { method: 'DELETE' },
+    ),
     // The owner turns on an imported repository's instructions and skills.
     reviewKnowledge: projectId => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
