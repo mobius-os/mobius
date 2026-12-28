@@ -6,9 +6,8 @@
 #
 #   sudo scripts/test-host-helper.sh <previous-sha> <target-sha>
 #
-# Set MOBIUS_RELEASE_REPLAY=1 to also prove automatic dependency restoration
-# with a strictly newer worker. Set MOBIUS_TRANSCRIPT_PROOF=1 to also prove
-# that per-message transcript storage survives real container replacements.
+# Set MOBIUS_TRANSCRIPT_PROOF=1 to also prove that per-message transcript
+# storage survives real container replacements.
 # Set MOBIUS_PREVIOUS_DIGEST and MOBIUS_TARGET_DIGEST (sha256:...) to also
 # require that each release ran as exactly that published manifest. A Stable
 # release needs both: it promotes the target by digest, and its owners run the
@@ -29,7 +28,7 @@
 #      entrypoint serve the previous image's baked code, which reads every
 #      transcript exactly and writes;
 #   6. the source is repaired and the target image returns: exactly the
-#      previous code's changes were marked, and they re-convert exactly. No live host may be used for either mode.
+#      previous code's changes were marked, and they re-convert exactly. No live host may be used.
 # Both SHAs must have published official images. Run on a disposable systemd
 # host with Docker Compose (a CI runner); it installs root-owned units there.
 #
@@ -50,12 +49,8 @@ TARGET="${2:?target sha}"
 # These values become Git refs and JSON request values below.
 [[ $PREVIOUS =~ ^[0-9a-f]{40}$ && $TARGET =~ ^[0-9a-f]{40}$ && $PREVIOUS != "$TARGET" ]] \
   || { echo "two distinct full release SHAs are required" >&2; exit 2; }
-REPLAY=${MOBIUS_RELEASE_REPLAY:-0}
 TRANSCRIPTS=${MOBIUS_TRANSCRIPT_PROOF:-0}
 [[ $TRANSCRIPTS == 0 || $TRANSCRIPTS == 1 ]] || { echo "MOBIUS_TRANSCRIPT_PROOF must be 0 or 1" >&2; exit 2; }
-[[ $REPLAY == 0 || $TRANSCRIPTS == 0 ]] \
-  || { echo "the release replay and the transcript proof each prepare their own update; run one" >&2; exit 2; }
-[[ $REPLAY == 0 || $REPLAY == 1 ]] || { echo "MOBIUS_RELEASE_REPLAY must be 0 or 1" >&2; exit 2; }
 PREVIOUS_DIGEST=${MOBIUS_PREVIOUS_DIGEST:-}
 TARGET_DIGEST=${MOBIUS_TARGET_DIGEST:-}
 for digest in "$PREVIOUS_DIGEST" "$TARGET_DIGEST"; do
@@ -506,7 +501,6 @@ done
 echo "host helper: installed at sha-${PREVIOUS:0:12}, updating to sha-${TARGET:0:12}"
 git -C "$ROOT" worktree add --detach -q "$SEED" "$PREVIOUS"
 if [[ ! -f $SEED/scripts/mobius-rebuild-launcher.py ]]; then
-  [[ $REPLAY == 0 ]] || fail "replay requires a previous release with the launcher"
   [[ -z $PREVIOUS_DIGEST$TARGET_DIGEST ]] || fail "a digest-bound proof requires a previous release with the launcher"
   echo "host helper: sha-${PREVIOUS:0:12} predates the launcher; nothing to prove yet"
   exit 0
@@ -514,16 +508,6 @@ fi
 seeded=$(revision_of "$PREVIOUS")
 target_revision=$(revision_of "$TARGET")
 [[ $seeded =~ ^[0-9]+$ && $target_revision =~ ^[0-9]+$ ]] || fail "missing worker revision"
-if [[ $REPLAY == 1 ]]; then
-  (( target_revision > seeded )) || fail "replay must exercise a newer worker"
-  git -C "$ROOT" cat-file -e "$TARGET:backend/app/app_setup.py" \
-    || fail "target predates dependency restoration"
-  "$ROOT/scripts/docker-pull.sh" "$IMAGE:sha-$TARGET"
-  # A fresh target must lack BOTH test dependencies; otherwise this is no proof.
-  docker run --rm --network none --entrypoint sh "$IMAGE:sha-$TARGET" -c '
-    ! command -v figlet && python3 -c "import importlib.util; assert importlib.util.find_spec(\"pyfiglet\") is None"
-  ' || fail "test packages already exist in the target image"
-fi
 printf 'SECRET_KEY=host-helper-regression-key-0123456789abcdef\nDOMAIN=localhost\n' >"$ENV_FILE"
 chmod 0600 "$ENV_FILE"
 
@@ -625,32 +609,6 @@ seed_launcher=$(git -C "$ROOT" show "$PREVIOUS:scripts/mobius-rebuild-launcher.p
   || fail "the installed helper is not the previous release's launcher"
 [[ $(active_revision) == "$seeded" ]] || fail "the installed worker is not revision $seeded"
 
-if [[ $REPLAY == 1 ]]; then
-  echo "   prepare accepted declarations and the reviewed source update"
-  docker exec -u mobius "$(app_container)" mkdir -p /data/customizations
-  docker cp "$ROOT/scripts/fixtures/release-replay/." "$(app_container):/data/customizations/"
-  docker exec -u root "$(app_container)" chown -R mobius:mobius /data/customizations
-  # Install only in the disposable OLD container, never in its image. The new
-  # container must restore them automatically from the persistent declaration.
-  docker exec -u mobius "$(app_container)" sudo -n apt-get update --error-on=any
-  docker exec -u mobius "$(app_container)" sudo -n apt-get install --yes --no-remove figlet
-  docker exec -u mobius "$(app_container)" sh /data/customizations/restore-python.sh apply
-  docker exec -u mobius "$(app_container)" sh /data/customizations/restore-python.sh check
-  docker exec -u mobius "$(app_container)" figlet replay >/dev/null
-  docker exec -u mobius "$(app_container)" git -C /data/platform fetch origin "$TARGET"
-  docker exec -i -u mobius -w /data/platform/backend "$(app_container)" python3 - "$TARGET" <<'SOURCE'
-import sys
-from app import platform_update as pu
-preview = pu.platform_update_preview(target_sha=sys.argv[1])
-assert not preview["conflict_paths"], preview["conflict_paths"]
-plan = {key: preview[key] for key in ("plan_id", "current_sha", "target_sha", "image_digest")}
-prepared = pu.prepare_reviewed_update(**plan)
-assert isinstance(prepared, dict) and prepared["state"] == "prepared", prepared
-# This historical pair is restart-loadable; the real external cutover swaps it.
-# Do not silently bypass the bound-operation protocol for an image-required plan.
-assert not prepared["requires_image"], "choose a restart-loadable historical source pair"
-SOURCE
-fi
 if [[ $TRANSCRIPTS == 1 ]]; then
   echo "   prepare the target source exactly as Settings does"
   bundle_ref=refs/transcript-proof/target-$$
@@ -689,37 +647,6 @@ if [[ $TRANSCRIPTS == 1 ]]; then
   tprobe write-new >/dev/null
   [[ $(tprobe mirror-exact) == '{"differ": []}' ]] || fail "a mirror after target writes is not byte-exact"
   tprobe dump >"$TPROOF/target.json"
-fi
-if [[ $REPLAY == 1 ]]; then
-  # Never call setup/rerun here: startup alone must restore the declarations.
-  for _ in $(seq 1 120); do
-    if docker exec "$(app_container)" python3 -c '
-import json
-from pathlib import Path
-p = Path("/data/setup-status.json")
-s = json.loads(p.read_text()) if p.exists() else {}
-keys = ("apt", "instance:restore-python.sh")
-raise SystemExit(0 if all(s.get(k, {}).get("state") == "ready" for k in keys) else 1)
-'; then break; fi
-    sleep 5
-  done
-  docker exec -u mobius "$(app_container)" sh /data/customizations/restore-python.sh check \
-    || fail "Python dependency was not automatically restored"
-  docker exec -u mobius "$(app_container)" figlet replay >/dev/null || fail "apt dependency was not restored"
-  docker exec -i "$(app_container)" python3 - "$TARGET" <<'VERIFY'
-import json, subprocess, sys, urllib.request
-from pathlib import Path
-with urllib.request.urlopen("http://127.0.0.1:8000/api/version") as response:
-    version = json.load(response)
-assert version["serving_source"] == "platform", version
-subprocess.run(["git", "-c", "safe.directory=/data/platform", "-C", "/data/platform",
-                "merge-base", "--is-ancestor", sys.argv[1], version["served_sha"]], check=True)
-states = json.loads(Path("/data/setup-status.json").read_text())
-assert all(states[k]["state"] == "ready" for k in ("apt", "instance:restore-python.sh")), states
-assert not Path("/data/.platform-prepared-update.json").exists(), "source activation unfinished"
-assert Path("/data/customizations/preserved.txt").read_text() == "release-replay fixture\n"
-print("release replay: target source loaded; apt and Python dependencies automatically restored")
-VERIFY
 fi
 adoption=$(field "$STATUS" 'd.get("worker_adoption") or ""')
 echo "   worker adoption: $adoption"
@@ -838,18 +765,6 @@ wait_controllers_quiescent 60 2
   || fail "worker revision $expected is not active (active: $(active_revision))"
 [[ $(field "$STATUS" 'd.get("worker_revision")') == "$expected" ]] \
   || fail "revision $expected did not perform the replacement"
-if [[ $REPLAY == 1 ]]; then
-  expected_hash=$(git -C "$ROOT" show "$TARGET:scripts/mobius-rebuild-host.py" | sha256sum | cut -d ' ' -f1)
-  python3 - "$expected_hash" <<'WORKER_VERIFY'
-import hashlib, json, sys
-from pathlib import Path
-root = Path("/var/lib/mobius-rebuild")
-active = json.loads((root / "workers.json").read_text())["active"]
-assert active["sha256"] == sys.argv[1], "active worker is not the reviewed release's worker"
-assert hashlib.sha256((root / "workers" / active["file"]).read_bytes()).hexdigest() == sys.argv[1]
-print("release replay: active worker bytes match the published target source")
-WORKER_VERIFY
-fi
 if [[ $TRANSCRIPTS == 1 ]]; then
   if (( target_helper >= 5 )); then
     prove_compose_name_fence

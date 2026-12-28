@@ -22,6 +22,8 @@ export const SETTINGS_SECTIONS = Object.freeze([
   // trial and Möbius models).
   'mobius-account',
   'mobius-models',
+  // Möbius's own updates. Apps ask `runtimeFeatures.settingsUpdates` first.
+  'updates',
 ])
 
 /** The sub-page a section id opens, or null for a section on the overview. */

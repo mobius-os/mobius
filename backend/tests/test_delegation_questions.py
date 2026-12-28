@@ -15,7 +15,6 @@ import pytest
 
 from app.chat_writer import create_chat
 from fastapi import HTTPException
-from sqlalchemy import create_engine, inspect
 
 import app.chat as chat_mod
 import app.chat_start as chat_start_mod
@@ -272,7 +271,6 @@ def test_automatic_question_previews_are_bounded_with_exact_saved_identity(
   assert item["question"] == preview
   assert len(notice) < 5000
   assert _answer(client, owner_token, row, "Use the first option.", question_id).status_code == 202
-
 
 
 def test_a_recorded_question_ends_only_its_own_live_run(client, db):
@@ -1096,37 +1094,6 @@ def test_a_nested_question_escalates_and_answers_flow_back_down(
 
 
 # --- Schema ----------------------------------------------------------------------------
-
-
-def test_the_question_table_is_created_on_an_existing_install_without_migration(tmp_path):
-  import sqlite3
-
-  from app import schema_migrations as migrations
-  from app.schema_migrations import run_migrations
-  from tests.test_db_migrations import PREVIOUS_RELEASE_SCHEMA
-
-  db_path = tmp_path / "previous-release.db"
-  with sqlite3.connect(db_path) as connection:
-    connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
-  eng = create_engine(f"sqlite:///{db_path}")
-  assert "delegation_questions" not in inspect(eng).get_table_names()
-  delegation_columns = [c["name"] for c in inspect(eng).get_columns("delegations")]
-
-  models.Base.metadata.create_all(bind=eng)
-  run_migrations(eng)
-  assert migrations.mapped_schema_gaps(eng) == []
-  inspector = inspect(eng)
-  assert "delegation_questions" in inspector.get_table_names()
-  # The existing table is untouched; the new one carries its own uniqueness.
-  assert [c["name"] for c in inspector.get_columns("delegations")][:len(delegation_columns)] == delegation_columns
-  unique = {
-    tuple(item["column_names"]) for item in inspector.get_unique_constraints("delegation_questions")
-  } | {
-    tuple(item["column_names"]) for item in inspector.get_indexes("delegation_questions")
-    if item.get("unique")
-  }
-  assert {("asking_run_id",), ("answer_run_id",)} <= unique
-  assert inspector.get_foreign_keys("delegation_questions") == []
 
 
 def test_new_helpers_are_told_to_ask_their_parent_instead_of_ending_blocked():

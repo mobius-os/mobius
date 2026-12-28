@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import event, text
 
-from app import models, schema_migrations
+from app import models
 from app import owner_input_requests as requests
 from app.chat_writer import create_chat
 from app.routes.chats import CHAT_LIST_NEXT_CURSOR_HEADER
@@ -222,7 +222,6 @@ def test_the_app_roster_stays_complete_and_unpaged(client, auth, db):
 def test_drawer_page_reads_only_the_covering_index(client, auth, db):
   for minute in range(5):
     _chat(db, minutes=minute)
-  schema_migrations._add_chat_archive(db.get_bind())
   statements = []
 
   def capture(_conn, _cursor, statement, parameters, _context, _many):

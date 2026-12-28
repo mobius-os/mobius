@@ -131,9 +131,10 @@ window.chatOpen = {
 const [{ queryClient }, { chatMessagesQueryKey }] = await Promise.all([
   import('../../../queryClient.js'), import('../../../hooks/queries.js'),
 ])
-// What another mounted copy of the chat does by reading its latest page.
-window.chatOpen.keepLatestRows = (chatId, count) => queryClient.setQueryData(chatMessagesQueryKey(chatId), cached => ({
-  ...cached, messages: cached.messages.slice(-count), offset: cached.messages.length - count,
+// What another mounted copy of the chat does by reading its latest page, and
+// the runtime it reads with it.
+window.chatOpen.keepLatestRows = (chatId, count, runtime = {}) => queryClient.setQueryData(chatMessagesQueryKey(chatId), cached => ({
+  ...cached, messages: cached.messages.slice(-count), offset: cached.messages.length - count, ...runtime,
 }))
 
 const [{ default: App }, { createRoot }] = await Promise.all([

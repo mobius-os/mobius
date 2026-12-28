@@ -1641,7 +1641,7 @@ class ChatEventSink:
     fresh block list but submits no snapshot (publish gates on `_steering`).
     The two transcript writes run as fenced actor commands, so a coalescible
     snapshot enqueued earlier cannot clobber them. Returns the steered append
-    result (`stored` + remaining `pending`).
+    result (`stored_messages`, `pending`, `pending_revision`).
 
     When the pre-steer segment has no renderable content (an empty pre-steer
     turn, or only an empty/whitespace token streamed before the cut) the seal

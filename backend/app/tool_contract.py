@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 7
+CONTRACT_REVISION = 8
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -700,7 +700,8 @@ TOOL_DEFINITIONS = {
       "agent may change Möbius itself), github, google (Gmail, Calendar and "
       "Drive), keys, "
       "models, mobius-account (the Möbius "
-      "account page) or mobius-models (Möbius credit and models) "
+      "account page), mobius-models (Möbius credit and models) or updates "
+      "(Möbius's own updates) "
       "(omit id for Settings "
       "itself); use "
       "it when they asked to see it or accepted your offer to open it. It only "
@@ -1160,4 +1161,5 @@ REVISION_DIGESTS = {
   5: "032bf4c77e42070497b4754a53912a3b6ea31989adfdb6c20aed48145b9df888",
   6: "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
   7: "3637f21d4bbe6cee81e2d0c1f2958c3c3d8cca28626d55cc8825b6b906782a02",
+  8: "cb947020e704746afddd6c755d3eaf9e32cb08e2b894635da44f49acf0b9f801",
 }

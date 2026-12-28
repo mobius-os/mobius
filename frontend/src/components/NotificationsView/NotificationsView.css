@@ -320,7 +320,7 @@
   grid-area: 1 / 1;
 }
 
-.notifications__row-shell :is(.notifications__row-body, .notifications__recovery) {
+.notifications__row-shell :is(.notifications__row-body, .notifications__steps, .notifications__recovery) {
   margin-inline-end: var(--dismiss-clearance);
 }
 
@@ -458,6 +458,38 @@
   -webkit-line-clamp: 2;
 }
 
+.notifications__steps {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.notifications__steps > span {
+  padding-top: 5px;
+  border-top: 3px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.notifications__steps > .is-done { border-top-color: var(--accent); }
+
+.notifications__steps > .is-now {
+  border-top-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--text);
+  font-weight: 650;
+}
+
+/* Under the row's text: the row's padding, its icon and their gap. */
+.notifications__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 0 14px var(--row-pad-block) 41px;
+}
+
 .notifications__recovery {
   display: flex;
   flex-wrap: wrap;
@@ -476,6 +508,7 @@
   font: inherit;
   font-size: 13px;
   font-weight: 650;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 

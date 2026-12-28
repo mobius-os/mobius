@@ -3,9 +3,10 @@
 A database proves it reached the floor release's schema when its migration
 ledger holds every ID that release shipped; later IDs, and IDs an install added
 locally, do not matter. Anything older is refused before this version writes to
-it: the migrations that bring older data up to the floor may be deleted
-(COMPATIBILITY.md, "Upgrade floor"). The check reads the data only: Git ancestry
-and version names say nothing about which migrations a database actually ran.
+it: the migrations that brought older data up to the floor are deleted
+(COMPATIBILITY.md, "Raising the upgrade floor"). The check reads the data only:
+Git ancestry and version names say nothing about which migrations a database
+actually ran.
 
 Two places run it. Importing ``app.main`` refuses in every process except the
 server, because that import is how every updater and image judges new code
@@ -19,7 +20,9 @@ Raising the floor is an edit to the constants below; COMPATIBILITY.md,
 
 import logging
 import os
+import re
 import sqlite3
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -190,6 +193,24 @@ FLOOR_MIGRATIONS = frozenset({
 })
 
 
+# The only tables a first start fills before its ledger is complete: the ledger,
+# the bookkeeping of the search index and of the one v0.0.4 replaced while it
+# set up, SQLite's own, and an old migration's marker.
+_SETUP_TABLES = re.compile(
+  r"schema_migrations|chat_search_(entries_)?fts(_\w+)?|sqlite_\w+|goal_identity_0086_snapshot"
+)
+
+
+def holds_saved_data(execute: Callable[[str], Iterable[Sequence]]) -> bool:
+  """Whether any table has a row that setting up a new database did not write."""
+  tables = [name for (name,) in execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+  return any(
+    row[0]
+    for table in tables if not _SETUP_TABLES.fullmatch(table)
+    for row in execute(f'SELECT EXISTS (SELECT 1 FROM "{table}")')
+  )
+
+
 @dataclass(frozen=True)
 class DataFloorRefusal:
   """Why this version will not start on a database.
@@ -209,10 +230,11 @@ class DataFloorRefusal:
 def data_floor_refusal(database_url: str) -> DataFloorRefusal | None:
   """Why this version must not start on the configured database, or None.
 
-  A missing database, or one without an owner account, is a new install. That
-  includes a first start cut off between creating the tables and recording the
-  migrations. An owned database without a ledger is older than the ledger
-  itself and is missing every ID.
+  A missing database, or one in which nothing was ever saved
+  (``holds_saved_data``), is a new install. That includes a first start cut off
+  between creating the tables and recording the migrations. A database in use
+  without a ledger is older than the ledger itself, or only part of a backup,
+  and is missing every ID.
   """
   url = make_url(database_url)
   if url.get_backend_name() != "sqlite" or url.query.get("uri"):
@@ -256,31 +278,34 @@ def data_floor_refusal(database_url: str) -> DataFloorRefusal | None:
 
 
 def _ledger_ids(path: Path) -> set[str] | None:
-  """The ledger's IDs, or None when the database has no owner account.
+  """The ledger's IDs, or None when the database is a new install's.
 
   Never writes the database or its log, and never checkpoints. Without a log
   every committed row is in the main file, which is opened immutable: no lock,
   no ``-wal`` or ``-shm`` file. A log file means the database is in use or was
   not closed cleanly, so it is read through a read-only connection; SQLite then
   maintains only its shared-memory index, creating ``-shm`` if a crash removed
-  it.
+  it. An immutable read that fails (a writer may have created the log since)
+  is tried once more read-only.
   """
-  has_log = os.path.exists(f"{path}-wal")
-  mode = "mode=ro" if has_log else "mode=ro&immutable=1"
+  if not os.path.exists(f"{path}-wal"):
+    try:
+      return _read_ledger(path, "mode=ro&immutable=1")
+    except sqlite3.DatabaseError:
+      pass
+  return _read_ledger(path, "mode=ro")
+
+
+def _read_ledger(path: Path, mode: str) -> set[str] | None:
   connection = sqlite3.connect(
     f"file:{quote(os.fspath(path))}?{mode}", uri=True, timeout=5,
   )
   try:
-    tables = {
-      name for (name,) in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table'"
-      )
-    }
-    if "owner" not in tables or not connection.execute(
-      "SELECT EXISTS (SELECT 1 FROM owner)"
-    ).fetchone()[0]:
+    if not holds_saved_data(connection.execute):
       return None
-    if "schema_migrations" not in tables:
+    if not connection.execute(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    ).fetchone():
       return set()
     return {
       version for (version,) in connection.execute(
