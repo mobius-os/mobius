@@ -133,7 +133,9 @@ owning chat, `POST /api/github/review-runs/<run>/release` (an app's run:
 new evidence, verdict or public action and holds none of its PRs, and the
 chat, its Goal and its cards stay as they are. Releasing records no outcome and
 approves nothing; an attempt already sent keeps its fence until `/observe`
-settles it. Then start a fresh run under the new choice.
+settles it. Unlike Stop, it cancels none of the run's reviewer or repair
+helpers: they finish on their own and their late reports are refused. Then
+start a fresh run under the new choice.
 
 ## Execute the returned run
 

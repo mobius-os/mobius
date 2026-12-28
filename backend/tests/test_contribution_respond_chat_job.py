@@ -19,9 +19,7 @@ from tests.test_contribution_pull_status import StatusGitHub
 from tests.test_contribution_review_admission import owner, refusal, start, start_body  # noqa: F401  (fixture)
 from tests.test_contribution_review_runs import ITEM, report, settle_fixture_review, setup  # noqa: F401  (fixture)
 
-# The refusal names the Respond chat that holds the PR; the item summary keeps the plain words.
-PLAIN_BUSY = "An agent is already working on this PR."
-BUSY = (409, f"{PLAIN_BUSY} Chat respond-7 holds it.")
+BUSY = (409, "An agent is already working on this PR.")
 THE_PULL = {key: ITEM[key] for key in ("repo", "number", "head_sha")}
 
 
@@ -193,7 +191,7 @@ def test_a_review_merge_is_refused_when_a_respond_chat_started_during_its_wait_f
   respond_started_while_waiting_for_the_connection(monkeypatch, merge_actions, setup[0], working)
   monkeypatch.setattr(domain, "perform_merge", lambda *a: pytest.fail("merged under a Respond chat"))
   item = report(setup)["run"]["items"][0]
-  assert (item["state"], item["summary"]) == ("needs_you", PLAIN_BUSY)
+  assert (item["state"], item["summary"]) == ("needs_you", BUSY[1])
 
 
 def test_the_held_job_lookup_reads_the_chats_when_asked_and_keeps_review_admission_out(owner, working):

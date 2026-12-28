@@ -188,11 +188,11 @@ def test_read_facts_reuses_checks_the_caller_already_read(monkeypatch):
 def test_a_live_run_on_the_pr_is_its_job_and_a_stopped_one_holds_nothing(setup):
   db, row, _ = setup
   owner_id = row.owner_id
-  assert routes._pr_job(db, owner_id, "Example/Project", 7) == {"state": "running", "run_id": row.id, "chat_id": row.chat_id}
+  assert routes._pr_job(db, owner_id, "Example/Project", 7) == {"state": "running", "run_id": row.id}
   assert routes._pr_job(db, owner_id, "example/project", 7, exclude_run_id=row.id) is None
   assert routes._pr_job(db, owner_id, "example/project", 8) is None
   domain.save_outcome(db, row, routes.REVIEW_STOP_KEY, {"state": "requested", "actor": "owner"})
-  assert routes._pr_job(db, owner_id, "example/project", 7) == {"state": "stalled", "run_id": row.id, "chat_id": row.chat_id}
+  assert routes._pr_job(db, owner_id, "example/project", 7) == {"state": "stalled", "run_id": row.id}
 
 
 def test_a_run_that_settled_its_pr_or_waits_on_the_owner_holds_no_job(setup):
@@ -217,7 +217,7 @@ def test_a_run_whose_first_turn_never_started_stops_holding_the_pr(setup):
   db.add(late)
   db.commit()
   # Just admitted, its first turn may still be starting: it holds the PR.
-  assert routes._pr_job(db, row.owner_id, "example/project", 7) == {"state": "running", "run_id": "late", "chat_id": "never-started"}
+  assert routes._pr_job(db, row.owner_id, "example/project", 7) == {"state": "running", "run_id": "late"}
   late.created_at = late.created_at - timedelta(seconds=routes.FIRST_TURN_GRACE_SECONDS + 5)
   db.commit()
   assert routes._pr_job(db, row.owner_id, "example/project", 7)["state"] == "stalled"

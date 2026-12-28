@@ -444,10 +444,13 @@ def _admission_action(body, facts) -> str:
   return action
 
 
-def _require_no_other_agent(db, owner_id, app_id, admitted):
-  """One agent job per PR: the caller holds the owner's admission lock through the run's insert."""
+def _require_no_other_agent(db, owner_id, app_id, admitted, *, name_holder=False):
+  """One agent job per PR: the caller holds the owner's admission lock through the run's insert.
+
+  An agent's start (``name_holder``) is told which run or chat holds the PR; the owner's keeps the plain words.
+  """
   for target, facts, action in admitted:
-    job = _pr_job(db, owner_id, target["repo"], target["number"], app_id=app_id)
+    job = _pr_job(db, owner_id, target["repo"], target["number"], app_id=app_id, name_holder=name_holder)
     pr_facts.require_allowed({**facts, "job": job}, action)
 
 
@@ -463,7 +466,7 @@ async def _admit_run(db, body, principal, app_id, app_nonce, snapshot, actor, ta
   """Insert the run under the owner's admission lock, after its last one-job-per-PR check."""
   async with chat_queue.get_transition_lock(f"review-pr-admission:{principal.owner.id}"):
     db.rollback()
-    _require_no_other_agent(db, principal.owner.id, app_id, admitted)
+    _require_no_other_agent(db, principal.owner.id, app_id, admitted, name_holder=_is_agent(principal))
     # Consent in chat stays in that chat. An app selection without a source
     # conversation still receives its own durable review conversation.
     approval = _chat_approval(db, body, principal)
@@ -1253,31 +1256,46 @@ def _never_started(db, row) -> bool:
   return (now_naive_utc() - row.created_at).total_seconds() > FIRST_TURN_GRACE_SECONDS
 
 
-def _run_job(db, row, repo, number, *, app_id=None) -> dict | None:
+def _run_held_by(row) -> str:
+  """Where an agent finds the review run holding a PR, and how that run is let go (pr_machine.job_busy)."""
+  return (f"Review run {row.id} in chat {row.chat_id} holds it; that chat can release its run "
+          f"(POST {reviews.run_endpoint(row)}/release), or stop it from another chat.")
+
+
+def _respond_held_by(chat_id) -> str:
+  return f"Chat {chat_id} holds it."
+
+
+def _run_job(db, row, repo, number, *, app_id=None, name_holder=False) -> dict | None:
   job = _job_on_pull(_run_view(db, row), repo, number)
   if job and job["state"] == "running" and _never_started(db, row):
     job = {**job, "state": "stalled"}
-  # The holder's chat, so a refusal can say where to settle the run (pr_machine.job_busy).
+  # Only an agent is told where the holder is: the owner's taps keep the machine's plain words.
   # An app asking about its own work is never told which conversation outside it holds the PR.
-  nameable = app_id is None or row.app_id == app_id
-  return {**job, **({"chat_id": row.chat_id} if nameable else {})} if job else None
+  nameable = name_holder and (app_id is None or row.app_id == app_id)
+  return {**job, **({"held_by": _run_held_by(row)} if nameable else {})} if job else None
 
 
-def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None) -> dict | None:
+def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None, name_holder=False) -> dict | None:
   """The agent job another review run or a Respond chat holds on this PR, a live one before a stalled one.
 
   One agent job per PR: the machine refuses new jobs, merges and status
   changes while a live one holds the PR. A stalled job holds nothing.
+  ``name_holder`` is for an agent caller: the job then says who holds the PR
+  (``held_by``), which the refusal repeats (pr_machine.job_busy).
   """
-  jobs = [_run_job(db, row, repo, number, app_id=app_id)
+  jobs = [_run_job(db, row, repo, number, app_id=app_id, name_holder=name_holder)
           for row in reviews.runs_naming_pull(db, owner_id, repo, number) if row.id != exclude_run_id]
   jobs = [job for job in jobs if job]
   live = next((job for job in jobs if job["state"] != "stalled"), None)
-  return live or _respond_job(db, app_id, repo, number) or (jobs[0] if jobs else None)
+  respond = _respond_job(db, app_id, repo, number)
+  if respond and name_holder:
+    respond = {**respond, "held_by": _respond_held_by(respond["chat_id"])}
+  return live or respond or (jobs[0] if jobs else None)
 
 
 @asynccontextmanager
-async def _pr_job_held(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None):
+async def _pr_job_held(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None, name_holder=False):
   """Hold the owner's PR-job admission and hand over a lookup of the PR's job as it is now.
 
   A status change or merge asks the PR machine after waiting for the GitHub connection, so a job fact
@@ -1288,7 +1306,8 @@ async def _pr_job_held(db, owner_id, repo, number, *, exclude_run_id=None, app_i
   """
   async with chat_queue.get_transition_lock(f"review-pr-admission:{owner_id}"):
     db.rollback()  # as admission does: read the job as it is now, not as this request's snapshot saw it
-    yield lambda: _pr_job(db, owner_id, repo, number, exclude_run_id=exclude_run_id, app_id=app_id)
+    yield lambda: _pr_job(db, owner_id, repo, number, exclude_run_id=exclude_run_id, app_id=app_id,
+                          name_holder=name_holder)
 
 
 # Contribute starts "Respond to feedback" as an ordinary app chat under this scope. No run row
@@ -1397,8 +1416,8 @@ def _parent(db, row, principal):
   chat = db.query(models.Chat).populate_existing().filter_by(id=row.chat_id).first()
   if not _frozen_model_matches(frozen, chat):
     raise HTTPException(409, "The owning conversation's model choice changed. This frozen workflow cannot "
-                             "continue under a different choice. Release it (POST /api/github/review-runs/"
-                             f"{row.id}/release) and start a fresh run under the new choice.")
+                             f"continue under a different choice. Release it (POST {reviews.run_endpoint(row)}/release) "
+                             "and start a fresh run under the new choice.")
 
 
 @router.post("/api/github/review-runs", dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)])
@@ -1500,7 +1519,8 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
   PR, whatever model it was frozen with; it records no outcome, authorizes
   nothing, and leaves the chat, its Goal and its cards as they are. A
   public attempt already on its way keeps its receipt and fence until
-  /observe settles it.
+  /observe settles it. Unlike Stop it cancels none of the run's reviewer or
+  repair helpers: they finish on their own, and their late reports are refused.
   """
   row = _row(db, app_id, run_id, principal)
   if principal.delegation_id is not None or principal.chat_id != row.chat_id:
@@ -2153,13 +2173,15 @@ def _recheck_owner_message(db, principal, cited) -> None:
 async def _chat_status_job(db, owner_id, repo, number):
   # A standalone chat acts outside any single app. Include Respond jobs
   # regardless of which Contribute installation owns their chat.
-  async with _pr_job_held(db, owner_id, repo, number) as review_job:
+  # Only an agent asks for a chat status approval, so the refusal names the holder.
+  async with _pr_job_held(db, owner_id, repo, number, name_holder=True) as review_job:
     def job():
       review = review_job()
       if review and review["state"] != "stalled":
         return review
       respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
-      return {"kind": "respond", **respond} if respond else review
+      return ({"kind": "respond", **respond, "held_by": _respond_held_by(respond["chat_id"])}
+              if respond else review)
     yield job
 
 
@@ -3181,7 +3203,8 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
         # boundary directly before this run starts another job on the PR. Like the
         # repair push, this reads without the owner's admission lock; a run admitted
         # in the same instant is the accepted, narrow race.
-        job = _pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id)
+        job = _pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id,
+                      app_id=row.app_id, name_holder=True)
         if job and job["state"] != "stalled":
           raise HTTPException(409, pr_machine.job_busy(job))
       root_id = parent_root_run_id(db, row.chat_id, require_active=True)

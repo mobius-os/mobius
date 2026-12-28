@@ -17,7 +17,7 @@ from app import contribution_review_verdicts as verdicts
 from app.contribution_review_effects import DispatchResult
 from app.routes import contribution_reviews as routes
 from app.timeutil import now_naive_utc
-from tests.test_contribution_review_admission import HELD_BY_FIXTURE, owner, refusal  # noqa: F401  (fixture and helper)
+from tests.test_contribution_review_admission import owner, refusal  # noqa: F401  (fixture and helper)
 from tests.test_contribution_review_runs import ITEM, SHA, report, setup  # noqa: F401  (the fixture)
 
 KEY = domain.key(ITEM)
@@ -317,7 +317,7 @@ def test_a_stalled_review_holds_nothing_until_its_chat_works_again_and_then_hold
   assert routes.sweep_review_lifecycles(db) == 1
   assert pull_job(db, row)["state"] == "stalled"
   revive(db)  # the owner reopened the dead review chat, as the stall's own words advise
-  assert pull_job(db, row) == {"state": "running", "run_id": row.id, "chat_id": row.chat_id}
+  assert pull_job(db, row) == {"state": "running", "run_id": row.id}
   run = view(setup)
   assert (run["state"], run["execution_state"]) == ("reviewing", "running")
   assert review_state(run["items"][0]) == "REVIEWING"
@@ -334,7 +334,7 @@ def test_a_second_review_is_refused_again_once_the_stalled_one_works_again(owner
   routes.sweep_review_lifecycles(db)
   assert pull_job(db, row)["state"] == "stalled"  # holds nothing: the owner may start another
   revive(db)
-  assert refusal(db, principal) == (409, HELD_BY_FIXTURE)
+  assert refusal(db, principal) == (409, "An agent is already working on this PR.")
 
 
 def test_a_chat_that_has_a_next_move_but_no_live_run_is_working_too(setup, monkeypatch):
@@ -343,7 +343,7 @@ def test_a_chat_that_has_a_next_move_but_no_live_run_is_working_too(setup, monke
   end_chat(db, "completed", ended_minutes_ago=10)
   assert routes.sweep_review_lifecycles(db) == 1 and pull_job(db, row)["state"] == "stalled"
   monkeypatch.setattr(routes, "_has_next_move", lambda *_: True)
-  assert pull_job(db, row) == {"state": "running", "run_id": row.id, "chat_id": row.chat_id}
+  assert pull_job(db, row) == {"state": "running", "run_id": row.id}
   run = view(setup)
   assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
   assert review_state(run["items"][0]) == "REVIEWING"

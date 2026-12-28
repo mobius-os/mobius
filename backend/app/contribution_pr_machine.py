@@ -388,20 +388,15 @@ def _open_threads(facts: dict) -> int:
 
 
 def job_busy(job) -> str:
-  """JOB_BUSY naming the review run and chat that hold the PR, when the job fact says.
+  """JOB_BUSY, followed by who holds the PR when the job fact was read for an agent.
 
-  Only the refusal an effect returns (``action_blocker``) names them, so the
-  caller can find the holder; ``decide`` keeps the plain words the app's
-  own machine shows.
+  Only a lookup made for an agent sets ``held_by`` (the review run, its chat
+  and how that chat releases it, or the Respond chat), so an agent can find
+  the holder. The owner's own taps read the job without it and keep the
+  plain words, as ``decide`` always does.
   """
-  job = _record(job) or {}
-  run, chat = job.get("run_id"), job.get("chat_id")
-  if run and chat:
-    return (f"{JOB_BUSY} Review run {run} in chat {chat} holds it; that chat can release "
-            "its run (POST /api/github/review-runs/<run>/release), or stop it from another chat.")
-  if chat:
-    return f"{JOB_BUSY} Chat {chat} holds it."
-  return JOB_BUSY
+  held_by = (_record(job) or {}).get("held_by")
+  return f"{JOB_BUSY} {held_by}" if held_by else JOB_BUSY
 
 
 def _job_idle(facts: dict) -> str:
