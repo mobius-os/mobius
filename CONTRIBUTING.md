@@ -129,8 +129,10 @@ test suite.
 ## Stable releases
 
 `stable` is a protected branch that receives reviewed releases of `main`. A
-release is a version tag on it. New installs, hosted or not, follow Stable; the
-owner chooses Latest or Stable in Settings › Updates › Version.
+release is a version tag on it. New installs follow Stable; a hosted one does
+when mobius.you starts it from the Stable image
+(`MOBIUS_NEW_INSTALL_CHANNEL=stable`). The owner chooses Latest or Stable in
+Settings › Updates › Version.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.

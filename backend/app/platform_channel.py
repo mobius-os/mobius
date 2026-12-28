@@ -21,6 +21,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -28,6 +29,7 @@ from typing import NamedTuple
 import urllib.error
 import urllib.request
 
+from app import platform_activation
 from app.app_git import PLATFORM_RELEASE_REPO, origin_url, same_origin
 
 log = logging.getLogger("mobius.platform.channel")
@@ -40,6 +42,11 @@ STATE_PATH = Path("/data/.platform-channel.json")
 MAIN = "main"
 STABLE = "stable"
 CHANNELS = (MAIN, STABLE)
+
+# Set by mobius.you on a new hosted instance that it starts from the Stable
+# image. Read once, when the first owner is created; the saved record is the
+# choice from then on.
+NEW_INSTALL_CHANNEL_ENV = "MOBIUS_NEW_INSTALL_CHANNEL"
 
 # GitHub serves this address only for the newest published release: a draft
 # (a release still in progress) and a tag without a release never answer here.
@@ -103,11 +110,18 @@ def write_channel(channel: str, path: Path | None = None) -> None:
 
 def start_new_install(platform_repo: Path) -> None:
   """A new install of official Möbius follows Stable. Called once its first
-  owner exists, hosted or not. A choice already saved is kept. The origin of a
-  fork or mirror may carry no releases, so those stay on Main. So does an
-  install whose origin cannot be read or whose write fails, rather than
-  failing the owner's creation."""
+  owner exists. A choice already saved is kept.
+
+  A hosted instance follows it when its launcher says it started it from the
+  Stable image (``NEW_INSTALL_CHANNEL_ENV``). One started from main's image is
+  newer than the last release, and on Stable would be offered nothing until a
+  release contains it, so it stays on Main. So does an install whose origin is
+  a fork or mirror, which may carry no releases, and one whose origin cannot
+  be read or whose write fails, rather than failing the owner's creation."""
   if STATE_PATH.exists():
+    return
+  if (platform_activation.deployment_kind() == "railway"
+      and os.environ.get(NEW_INSTALL_CHANNEL_ENV, "").strip() != STABLE):
     return
   try:
     if same_origin(origin_url(platform_repo), f"https://github.com/{PLATFORM_RELEASE_REPO}"):
