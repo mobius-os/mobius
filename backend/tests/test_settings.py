@@ -35,29 +35,6 @@ def test_global_settings_reject_stale_auto_resume_payload(client, auth):
   assert res.json()["detail"][0]["type"] == "extra_forbidden"
 
 
-def test_boot_removes_stale_global_auto_resume_setting():
-  """A deploy cleans the rollback hazard before accepting requests."""
-  import json
-  import os
-  from pathlib import Path
-
-  from fastapi.testclient import TestClient
-  from app.main import app
-
-  path = Path(os.environ["DATA_DIR"]) / "shared" / "agent-settings.json"
-  path.parent.mkdir(parents=True, exist_ok=True)
-  path.write_text(json.dumps({
-    "auto_resume_on_limit": True,
-    "model": "claude-opus-4-7",
-  }))
-
-  with TestClient(app):
-    pass
-
-  assert app.state.runtime_supervisors is None
-  assert json.loads(path.read_text()) == {"model": "claude-opus-4-7"}
-
-
 def test_set_provider_and_model_atomically(client, auth):
   """The legacy owner picker persists provider with its selected model."""
   client.post(
@@ -694,101 +671,6 @@ def test_set_background_agents_rejects_retired_primary_fallback_shape(client, au
 
   assert response.status_code == 422
 
-
-def test_background_settings_cutover_trusts_current_rows_and_strips_mirrors(
-  tmp_path,
-):
-  from app import providers
-
-  settings = tmp_path / "shared" / "agent-settings.json"
-  settings.parent.mkdir(parents=True)
-  current_rows = [{
-    "provider": "claude", "model": None, "effort": "high", "enabled": True,
-  }]
-  settings.write_text(json.dumps({
-    "skills_enabled": True,
-    "background_agents": {
-      "providers": current_rows,
-      "primary": {"provider": "codex", "model": "obsolete-mirror"},
-      "fallback": {"provider": "mobius", "model": "spark"},
-      "future_policy": "preserve",
-    },
-  }))
-
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is True
-  assert json.loads(settings.read_text()) == {
-    "skills_enabled": True,
-    "background_agents": {
-      "providers": current_rows,
-      "future_policy": "preserve",
-    },
-  }
-
-
-def test_background_settings_cutover_translates_aliases_without_guessing_model(
-  tmp_path,
-):
-  from app import providers
-
-  settings = tmp_path / "shared" / "agent-settings.json"
-  settings.parent.mkdir(parents=True)
-  old = {
-    "background_agents": {
-      "primary": {"provider": "claude", "effort": "high"},
-      "fallback": {"provider": "codex", "model": "gpt-5.5"},
-    },
-  }
-  settings.write_text(json.dumps(old))
-
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is True
-  assert json.loads(settings.read_text())["background_agents"] == {
-    "providers": [
-      {"provider": "claude", "effort": "high", "model": None, "enabled": True},
-      {"provider": "codex", "model": "gpt-5.5", "enabled": True},
-    ],
-  }
-  first = settings.read_text()
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is True
-  assert settings.read_text() == first
-
-  # A partial restore of the old file reopens the shape-driven cutover.
-  settings.write_text(json.dumps(old))
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is True
-  assert "primary" not in json.loads(settings.read_text())["background_agents"]
-
-
-def test_background_settings_cutover_fails_closed_on_read_error(
-  tmp_path, monkeypatch,
-):
-  from app import providers
-
-  settings = tmp_path / "shared" / "agent-settings.json"
-  settings.parent.mkdir(parents=True)
-  settings.write_text("{}", encoding="utf-8")
-  original = providers.Path.read_text
-
-  def unreadable(path, *args, **kwargs):
-    if path == settings:
-      raise OSError("unreadable restored settings")
-    return original(path, *args, **kwargs)
-
-  monkeypatch.setattr(providers.Path, "read_text", unreadable)
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is False
-
-
-def test_background_settings_cutover_preserves_missing_and_invalid_json(tmp_path):
-  from app import providers
-
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is True
-  settings = tmp_path / "shared" / "agent-settings.json"
-  settings.parent.mkdir(parents=True)
-  settings.write_text("{not valid json", encoding="utf-8")
-
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is True
-  assert settings.read_text(encoding="utf-8") == "{not valid json"
-  settings.write_bytes(b"\xff\xfe")
-  assert providers.normalize_background_agent_settings(str(tmp_path)) is True
-  assert settings.read_bytes() == b"\xff\xfe"
 
 def test_settings_reports_agent_settings_disk_write_failure(client, auth, monkeypatch):
   """The UI must not show Saved when the shared settings file did not persist."""

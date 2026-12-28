@@ -255,20 +255,6 @@ def _check_codex_sdk_pin(_context: StartupContext) -> None:
     )
 
 
-def _remove_legacy_auto_resume_setting(context: StartupContext) -> None:
-  from app.providers import remove_legacy_global_auto_resume_setting
-
-  if not remove_legacy_global_auto_resume_setting(context.settings.data_dir):
-    raise RuntimeError("legacy global auto-resume setting cleanup did not persist")
-
-
-def _normalize_background_agent_settings(context: StartupContext) -> None:
-  from app.providers import normalize_background_agent_settings
-
-  if not normalize_background_agent_settings(context.settings.data_dir):
-    raise RuntimeError("background agent settings cutover did not persist")
-
-
 def _sweep_codex_provider_sessions(context: StartupContext) -> None:
   """Reclaim Codex working state before any optional config write or SQLite."""
   from app.provider_session_retention import sweep_stale_provider_sessions
@@ -880,15 +866,6 @@ PROCESS_STARTUP_TASKS = (
   StartupTask("refresh pm-commit launcher", _refresh_commit_launcher),
   StartupTask("validate provider defaults", _validate_provider_defaults),
   StartupTask("check Codex SDK pin", _check_codex_sdk_pin),
-  StartupTask(
-    "remove legacy global auto-resume setting",
-    _remove_legacy_auto_resume_setting,
-  ),
-  StartupTask(
-    "normalize background agent settings",
-    _normalize_background_agent_settings,
-    database_failure_reason="background_agent_settings_cutover_failed",
-  ),
   StartupTask(
     "sweep Codex provider sessions",
     _sweep_codex_provider_sessions,
