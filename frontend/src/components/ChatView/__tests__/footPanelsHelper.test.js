@@ -100,7 +100,7 @@ test('a conversation opened from the keyboard over its own row takes the focus, 
     const helper = page.locator('.chat__helper-list button.chat__subagent').first()
     await helper.focus()
     await page.keyboard.press('Enter')
-    await page.waitForFunction(() => document.activeElement.matches('.integrated-chat__close'))
+    await page.waitForFunction(() => document.activeElement.matches('.integrated-chat__close'), null, { timeout: 5000 })
     await settled(page)
     const visible = await page.evaluate(() => {
       const box = document.activeElement.getBoundingClientRect()
