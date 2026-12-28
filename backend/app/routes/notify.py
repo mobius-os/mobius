@@ -60,7 +60,7 @@ _OPEN_ITEM_KINDS = frozenset({"app", "chat"})
 # tests/test_notify_open_item.py).
 _SETTINGS_SECTIONS = frozenset({
   "ai-providers", "background-agents", "customization", "github", "google", "keys",
-  "models", "mobius-account", "mobius-models",
+  "models", "mobius-account", "mobius-models", "updates",
 })
 _OPEN_ITEM_PLACEMENTS = frozenset({"beside-source", "with-source", "with-focus"})
 _OPEN_ITEM_ACTIVATIONS = frozenset({"background", "foreground"})

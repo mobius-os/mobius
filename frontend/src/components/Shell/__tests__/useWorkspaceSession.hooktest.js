@@ -97,32 +97,17 @@ test('reload snapshot persists the ref-current workspace, not a stale render clo
   assert.deepEqual(paneModel.flatten(restored).map(tab => tab.id), ['durable'])
 })
 
-test('a live session workspace is promoted once and restored after a cold relaunch', () => {
+test('a cold relaunch restores the durable workspace', () => {
   let visited = paneModel.seedFromFlatTabs([
     { kind: 'chat', id: 'chat-a' },
     { kind: 'app', id: 42 },
   ])
   visited = paneModel.setActiveTab(visited, visited.focusedPaneId, 'chat:chat-a')
-  const legacy = memoryStorage({
+  const durable = memoryStorage({
     [paneModel.STORAGE_KEY]: paneModel.serializeWorkspace(visited),
   })
-  const durable = memoryStorage()
 
-  const firstLaunch = renderHook(useWorkspaceSession, {
-    storage: durable,
-    legacyStorage: legacy,
-  })
-  assert.equal(
-    firstLaunch.result.current.workspace.panes.p0.activeTabKey,
-    'chat:chat-a',
-  )
-  assert.equal(legacy.getItem(paneModel.STORAGE_KEY), null)
-  assert.ok(durable.getItem(paneModel.STORAGE_KEY))
-
-  const coldRelaunch = renderHook(useWorkspaceSession, {
-    storage: durable,
-    legacyStorage: memoryStorage(),
-  })
+  const coldRelaunch = renderHook(useWorkspaceSession, { storage: durable })
   assert.deepEqual(
     paneModel.flatten(coldRelaunch.result.current.workspace).map(tab => tab.id),
     ['chat-a', '42'],
@@ -133,25 +118,16 @@ test('a live session workspace is promoted once and restored after a cold relaun
   )
 })
 
-test('a failed durable copy keeps the session workspace available', () => {
+test('a storage that refuses writes keeps the restored workspace in memory', () => {
   const visited = paneModel.seedFromFlatTabs([{ kind: 'chat', id: 'still-here' }])
-  const legacy = memoryStorage({
-    [paneModel.STORAGE_KEY]: paneModel.serializeWorkspace(visited),
-  })
-  const unavailable = {
-    getItem() { return null },
+  const full = {
+    ...memoryStorage({ [paneModel.STORAGE_KEY]: paneModel.serializeWorkspace(visited) }),
     setItem() { throw new DOMException('Quota exceeded', 'QuotaExceededError') },
-    removeItem() {},
   }
 
-  const { result } = renderHook(useWorkspaceSession, {
-    storage: unavailable,
-    legacyStorage: legacy,
-  })
-
+  const { result } = renderHook(useWorkspaceSession, { storage: full })
   assert.deepEqual(
     paneModel.flatten(result.current.workspace).map(tab => tab.id),
     ['still-here'],
   )
-  assert.ok(legacy.getItem(paneModel.STORAGE_KEY))
 })

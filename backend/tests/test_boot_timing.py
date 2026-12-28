@@ -193,10 +193,13 @@ async def test_a_ready_boot_leaves_one_timing_line_covering_each_lifespan_phase(
 ):
   main = _inert_lifespan(monkeypatch, boot=DatabaseBootResult())
   monkeypatch.setattr(main.settings, "data_dir", str(tmp_path))
+  app = SimpleNamespace(state=SimpleNamespace())
 
-  async with main.lifespan(SimpleNamespace(state=SimpleNamespace())):
-    pass
+  async with main.lifespan(app):
+    assert app.state.runtime_supervisors is not None
 
+  # Readiness must not consult supervisors that have stopped.
+  assert app.state.runtime_supervisors is None
   (record,) = boot_timing.read_jsonl_records(boot_timings_path(tmp_path))
   assert record["outcome"] == "ready"
   assert [name for name, _seconds in record["steps"]] == [

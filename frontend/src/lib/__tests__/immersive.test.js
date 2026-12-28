@@ -4,57 +4,37 @@ import { test } from 'node:test'
 import {
   createImmersiveLifecycle,
   immersiveLifecycleValue,
+  immersiveModeForFrame,
   immersiveReducer,
+  immersiveRequestFor,
   isImmersiveActive,
 } from '../immersive.js'
 
-test('request value:true grants the immersive slot to the app', () => {
-  assert.deepEqual(
-    immersiveReducer(null, { type: 'request', appId: 7, value: true }),
-    { appId: 7, mode: 'full' },
-  )
-})
-
-test('request value:false from the holder releases the slot', () => {
-  assert.equal(immersiveReducer(
-    { appId: 7, mode: 'full' },
-    { type: 'request', appId: 7, value: false },
-  ), null)
-})
-
-test('request value:false from a non-holder leaves the slot alone', () => {
-  // A hidden cached iframe being evicted (or posting its own cleanup)
-  // must not strip another app's immersive request.
-  const request = { appId: 7, mode: 'bar' }
-  assert.equal(
-    immersiveReducer(request, { type: 'request', appId: 3, value: false }),
-    request,
-  )
-})
-
-test('a later request replaces owner and mode atomically', () => {
-  assert.deepEqual(immersiveReducer(
-    { appId: 7, mode: 'full' },
-    { type: 'request', appId: 3, value: true, mode: 'bar' },
-  ), { appId: 3, mode: 'bar' })
-})
-
-test('release tolerates numeric/string id mismatch', () => {
+test('a request is held for the app that made it, by its own id only', () => {
+  const requests = immersiveReducer({}, { type: 'request', appId: 7, value: true })
+  assert.deepEqual(immersiveRequestFor(requests, 7), { appId: 7, mode: 'full' })
   // Shell passes numeric ids from /api/apps; some paths stringify.
-  assert.equal(immersiveReducer(
-    { appId: 7, mode: 'full' },
-    { type: 'request', appId: '7', value: false },
-  ), null)
+  assert.deepEqual(immersiveRequestFor(requests, '7'), { appId: '7', mode: 'full' })
+  assert.equal(immersiveRequestFor(requests, 3), null)
+  assert.equal(immersiveRequestFor(requests, null), null)
 })
 
-test('exit (the shell button) always clears, whoever holds it', () => {
-  assert.equal(immersiveReducer({ appId: 7, mode: 'bar' }, { type: 'exit' }), null)
-  assert.equal(immersiveReducer(null, { type: 'exit' }), null)
+test('each app keeps its own mode when another one asks', () => {
+  let requests = immersiveReducer({}, { type: 'request', appId: 7, value: true, mode: 'menu' })
+  requests = immersiveReducer(requests, { type: 'request', appId: 3, value: true, mode: 'bar' })
+  assert.equal(immersiveRequestFor(requests, 7).mode, 'menu')
+  assert.equal(immersiveRequestFor(requests, 3).mode, 'bar')
+  // A repeated request is not a state change.
+  assert.equal(immersiveReducer(requests, { type: 'request', appId: '3', value: true, mode: 'bar' }), requests)
 })
 
-test('unknown actions are a no-op', () => {
-  const request = { appId: 7, mode: 'full' }
-  assert.equal(immersiveReducer(request, { type: 'bogus' }), request)
+test('releasing or exiting ends only that app\'s request', () => {
+  const requests = { 7: 'full', 3: 'menu' }
+  assert.deepEqual(immersiveReducer(requests, { type: 'request', appId: '7', value: false }), { 3: 'menu' })
+  assert.deepEqual(immersiveReducer(requests, { type: 'exit', appId: 7 }), { 3: 'menu' })
+  // A hidden cached iframe being evicted must not strip anything else.
+  assert.equal(immersiveReducer(requests, { type: 'request', appId: 9, value: false }), requests)
+  assert.equal(immersiveReducer(requests, { type: 'bogus' }), requests)
 })
 
 test('immersive applies only on the canvas view with the holder active', () => {
@@ -77,7 +57,9 @@ test('an app sharing the screen with side-by-side panes keeps its pane', () => {
 })
 
 test('a compact menu lease covers its own single app up through 768px', () => {
-  const request = immersiveReducer(null, { type: 'request', appId: 7, value: true, mode: 'menu' })
+  const request = immersiveRequestFor(
+    immersiveReducer({}, { type: 'request', appId: 7, value: true, mode: 'menu' }), 7,
+  )
   assert.deepEqual(request, { appId: 7, mode: 'menu' })
   assert.equal(isImmersiveActive(request, 'canvas', 7), false)
   for (const width of [390, 680, 768]) {
@@ -208,4 +190,39 @@ test('a request from a frame that was since replaced is discarded', () => {
   // Promotion while still inactive is itself a transition and consumes it.
   assert.equal(lifecycle.transition(at('b', false), undefined), false)
   assert.equal(lifecycle.transition(at('b', true), true), null)
+})
+
+test('a compact menu stays with its app across visits', () => {
+  // Releasing it on every leave made the app reappear under the Möbius bar and
+  // jump as it asked again.
+  const lifecycle = createImmersiveLifecycle()
+  assert.equal(lifecycle.transition(at('a', true), undefined, undefined), null)
+  assert.equal(lifecycle.transition(at('a', false), true, 'menu'), true)
+  assert.equal(lifecycle.transition(at('a', true), true, 'menu'), true)
+  // An app that takes the screen still gives it back.
+  assert.equal(lifecycle.transition(at('a', false), true, 'full'), false)
+})
+
+test('a compact menu is declared while hidden, and ends when withdrawn or rebuilt', () => {
+  const lifecycle = createImmersiveLifecycle()
+  const hidden = { version: 'a', liveVersion: 'a', active: false, frameVisible: false }
+  assert.equal(lifecycle.frameRequested({ ...hidden, value: true, mode: 'menu' }), true)
+  assert.equal(lifecycle.frameRequested({ ...hidden, value: true, mode: 'full' }), false)
+  assert.equal(lifecycle.frameRequested({ ...hidden, value: false, mode: 'bar' }), true)
+  // A rebuilt document has not asked for anything yet.
+  assert.equal(lifecycle.transition(at('b', false), undefined, undefined), false)
+})
+
+test('a hidden compact-menu app already hears the verdict it gets when shown', () => {
+  const requests = { 7: 'menu', 3: 'full' }
+  const phone = { compactMenuViewportWidth: 390 }
+  const mode = (appId, options) => immersiveModeForFrame(requests, appId, { conditions: phone, ...options })
+  assert.equal(mode(7, { visible: false }), 'menu')
+  assert.equal(mode(7, { visible: false, conditions: { compactMenuViewportWidth: 0 } }), null)
+  assert.equal(mode(7, { visible: false, conditions: { ...phone, sharesScreen: true } }), null)
+  // Visible but not applied: an unfocused pane keeps the Möbius bar.
+  assert.equal(mode(7, { visible: true }), null)
+  // Taking the screen is never promised in advance.
+  assert.equal(mode(3, { visible: false }), null)
+  assert.equal(mode(3, { visible: true, applied: true }), 'full')
 })

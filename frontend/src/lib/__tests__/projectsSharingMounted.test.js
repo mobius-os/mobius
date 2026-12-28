@@ -75,3 +75,11 @@ test('a project she was just removed from can leave the list from its own screen
   assert.equal(await page.getByText('Garden').count(), 0)
   assert.ok((await page.evaluate(() => window.requests)).includes('DELETE /api/project-invites/inv-1'))
 })
+
+test('declining an invitation its sender has just withdrawn is no error', { skip }, async () => {
+  const page = await open({ withdrawn: '1' }, PHONE)
+  await page.getByText('Orchard').waitFor()
+  await page.getByRole('button', { name: 'Decline' }).click()
+  await page.getByText('Orchard').waitFor({ state: 'detached' })
+  assert.equal(await page.getByText('Invitation not found.').count(), 0)
+})

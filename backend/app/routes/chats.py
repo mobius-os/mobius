@@ -440,12 +440,12 @@ class ChatCreate(ChatUpdate):
 def _project_ref_for_chat(db: Session, chat) -> dict | None:
   """Live project membership for one chat, or None.
 
-  Folds both membership shapes the drawer query joins on: the current
-  ``Chat.project_id`` link and the legacy ``Project.chat_id`` primary-chat link
-  a not-yet-backfilled row may still carry. A soft-deleted project is excluded,
-  so its chip never appears.
+  Membership is the chat's ``Chat.project_id`` link, as in the drawer query. A
+  soft-deleted project is excluded, so its chip never appears.
   """
   project_id = getattr(chat, "project_id", None)
+  if not project_id:
+    return None
   row = (
     db.query(
       models.Project.id,
@@ -455,8 +455,7 @@ def _project_ref_for_chat(db: Session, chat) -> dict | None:
     )
     .filter(
       models.Project.deleted_at.is_(None),
-      (models.Project.id == project_id)
-      | (models.Project.chat_id == chat.id),
+      models.Project.id == project_id,
     )
     .first()
   )
@@ -1406,13 +1405,11 @@ def list_chats(
   # as every row change (transcript_rows), so this hot query never reads a
   # transcript.
   # Recents now INCLUDES project chats, each carrying its project so the drawer
-  # can render a project chip. The LEFT JOIN attaches the owning live project by
-  # either membership shape — the current ``Chat.project_id`` link OR the legacy
-  # ``Project.chat_id`` primary-chat link a not-yet-backfilled row may still
-  # carry — and its ``deleted_at IS NULL`` guard means a soft-deleted project
-  # never supplies a chip (and its chats are already tombstoned by the cascade,
-  # so they do not appear at all). Project identity columns are labelled to
-  # avoid colliding with the ``Chat.id`` projection.
+  # can render a project chip. The LEFT JOIN attaches the owning live project
+  # through ``Chat.project_id``, and its ``deleted_at IS NULL`` guard means a
+  # soft-deleted project never supplies a chip (and its chats are already
+  # tombstoned by the cascade, so they do not appear at all). Project identity
+  # columns are labelled to avoid colliding with the ``Chat.id`` projection.
   q = db.query(
     models.Chat.id,
     models.Chat.title,
@@ -1436,10 +1433,7 @@ def list_chats(
     models.Project.color.label("project_color"),
   ).outerjoin(
     models.Project,
-    (
-      (models.Chat.project_id == models.Project.id)
-      | (models.Project.chat_id == models.Chat.id)
-    )
+    (models.Chat.project_id == models.Project.id)
     & models.Project.deleted_at.is_(None),
   ).filter(
     models.Chat.deleted_at.is_(None),
@@ -2981,12 +2975,9 @@ def get_chat_agent_context(
     "system_prompt": parts.system_prompt,
     "system_prompt_source": parts.system_prompt_source,
     "system_prompt_origin": parts.system_prompt_origin,
-    # `memory_block` remains as a compatibility alias for an older shell. The
-    # owner-facing name is now precise: this is only bounded recent-chat
-    # continuity, never knowledge-graph memory.
+    # Only bounded recent-chat continuity, never knowledge-graph memory.
     "recent_chats": parts.recent_chats,
     "recent_chat_entries": parts.recent_chat_entries,
-    "memory_block": parts.recent_chats,
     "app_context": parts.app_context,
     "app_report": parts.app_report,
     "compaction_brief": parts.compaction_brief,

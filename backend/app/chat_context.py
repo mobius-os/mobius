@@ -253,20 +253,12 @@ def _app_chat_connections_line(app, chat) -> str:
 
 def _project_of(db: Session, chat: models.Chat) -> models.Project | None:
   """The live project this chat belongs to, or None."""
-  project = None
-  if chat.project_id:
-    project = db.query(models.Project).filter(
-      models.Project.id == chat.project_id,
-      models.Project.deleted_at.is_(None),
-    ).first()
-  # Rolling-upgrade fallback for a process that observed an old row before
-  # migration 0014 cleared Project.chat_id.
-  if project is None:
-    project = db.query(models.Project).filter(
-      models.Project.chat_id == chat.id,
-      models.Project.deleted_at.is_(None),
-    ).first()
-  return project
+  if not chat.project_id:
+    return None
+  return db.query(models.Project).filter(
+    models.Project.id == chat.project_id,
+    models.Project.deleted_at.is_(None),
+  ).first()
 
 
 def _project_root(project: models.Project, data_root: Path) -> Path:

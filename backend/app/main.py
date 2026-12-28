@@ -64,9 +64,8 @@ from app.database import (
   reset_database_request_label,
   set_database_request_label,
 )
-from app.schema_migrations import (
-  ensure_transcript_triggers, mapped_schema_gaps, run_migrations,
-)
+from app.schema_baseline import ensure_transcript_triggers
+from app.schema_migrations import mapped_schema_gaps, run_migrations
 from app.http_caching import strip_range
 from app.frontend_assets import (
   baked_frontend_dir,
