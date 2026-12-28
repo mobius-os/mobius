@@ -25,6 +25,10 @@ function inlineToken(src) {
     if (single && (/\s/.test(src[i - 1]) || /[0-9]/.test(src[i + 1] ?? ''))) {
       return undefined
     }
+    // In "$5 for delivery ($x$)", the dollar after the opening bracket
+    // starts the formula rather than closing a span that began at the price.
+    if (single && /[(\[]/.test(src[i - 1]) && /^\d+(?:[.,]\d+)*\s/.test(text)
+      && /\S/.test(src[i + 1] ?? '')) return undefined
     return {
       type: 'inlineKatex',
       raw: src.slice(0, i + delimiter.length),
