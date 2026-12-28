@@ -36,6 +36,7 @@ import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import AgentEditModeRow from './AgentEditModeRow.jsx'
+import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import CustomizationPage from './CustomizationPage.jsx'
@@ -1358,6 +1359,7 @@ export default function SettingsView({
             </div>
           </div>
           <div className="settings-list">
+            <AiSharingRow />
             <div className="settings-item settings-item--icon-row">
               <span className="settings-item__icon" aria-hidden="true"><Desktop width={18} height={18} /></span>
               <span className="settings-item__body">
