@@ -16,6 +16,7 @@ asserts before it relies on it.
 """
 
 import asyncio
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -1154,6 +1155,51 @@ def test_a_hosted_owner_can_choose_stable_and_is_offered_its_proven_image(
   )
   pu.set_release_channel(platform_channel.MAIN, platform)
   assert pu.account_service_names_release()
+
+
+@pytest.mark.parametrize("switch_during", ["lookup", "check", None])
+def test_switching_to_stable_during_a_hosted_scheduled_update_installs_nothing(
+  clone_env, published, monkeypatch, switch_during,
+):
+  """The account service named main's image for a channel the owner has left."""
+  origin, platform = clone_env
+  monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
+  _advance_origin(origin, edits={"release.txt": "v1\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  newest = _advance_origin(origin, edits={"release.txt": "unreleased\n"})
+  served = _served_sha(platform)
+
+  def switch(moment):
+    if moment == switch_during:
+      pu.set_release_channel(platform_channel.STABLE, platform)
+
+  async def newest_main_image():
+    switch("lookup")
+    return {"build_sha": newest, "image_digest": "sha256:" + "9" * 64}
+
+  check, preview, apply = pu.check_for_updates, pu.platform_update_preview, pu.apply_platform_update
+
+  def checked(**kwargs):
+    status = check(platform, **kwargs)
+    switch("check")
+    return status
+
+  monkeypatch.setattr(runner.deployment_control, "latest_official_release", newest_main_image)
+  monkeypatch.setattr(pu, "check_for_updates", checked)
+  monkeypatch.setattr(pu, "platform_update_preview", lambda **kwargs: preview(platform, **kwargs))
+  monkeypatch.setattr(pu, "apply_platform_update", lambda db, **plan: apply(db, repo=platform, **plan))
+
+  result = asyncio.run(runner.run_update(
+    lambda: contextlib.nullcontext(SimpleNamespace()), AutoUpdateSchedule(enabled=True),
+  ))
+
+  if switch_during:
+    assert (result.outcome, result.detail) == ("failed", "update_plan_invalid")
+    assert _served_sha(platform) == served
+  else:
+    assert result.outcome != "failed"
+    assert _served_sha(platform) == newest
 
 
 def test_a_hosted_choice_that_cannot_be_read_is_not_taken_for_main(

@@ -875,9 +875,11 @@ def _validate_update_plan(
   if image_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
     raise PlatformUpdateError("update_plan_invalid")
   # The plan for a Stable release names the image that release proved. A plan
-  # without it, or with another, is refused whatever id it carries.
-  proven = release_image_digest(target_sha, repo)
-  if proven and image_digest != proven:
+  # without it, or with another, is refused whatever id it carries. So is one
+  # that names an image no followed release proves: the account service named
+  # main's while the owner was switching a hosted instance to Stable.
+  if (followed_channel() != platform_channel.MAIN
+      and image_digest != release_image_digest(target_sha, repo)):
     raise PlatformUpdateError("update_plan_invalid")
   evidence = _plan_evidence(repo)
   if plan_id != _update_plan_id(
