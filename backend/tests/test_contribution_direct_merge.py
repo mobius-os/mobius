@@ -55,6 +55,7 @@ class FakeGitHub:
     self.merge_answer = {"merged": True, "sha": MERGED_SHA, "message": RESPONSE_BODY}
     self.enqueue_answer = {"data": {"enqueuePullRequest": {"mergeQueueEntry": QUEUE_ENTRY}}}
     self.unreadable = set()  # any of "repo", "pull", "base", "checks", "reviews"
+    self.held_runs = []  # names of the workflow runs GitHub holds until a person starts them
     self.compares = {}  # commit -> GitHub's comparison of it with the base tip; a commit not listed is unreadable
     self.compare_reads = []
     self.on_base_read = lambda count: None
@@ -77,7 +78,9 @@ class FakeGitHub:
     if endpoint.startswith(f"repos/{NAME}/compare/"):
       return self._compare(endpoint)
     reads = {f"repos/{NAME}": ("repo", self.repo), f"repos/{NAME}/pulls/{NUMBER}": ("pull", self.pull),
-             f"repos/{NAME}/git/ref/heads/main": ("base", None)}
+             f"repos/{NAME}/git/ref/heads/main": ("base", None),
+             f"repos/{NAME}/actions/runs?head_sha={TARGET['head_sha']}&status=action_required&per_page=20":
+               ("held runs", {"workflow_runs": [{"name": name} for name in self.held_runs]})}
     if endpoint not in reads:
       pytest.fail(f"unexpected GitHub read: {endpoint}")
     kind, payload = reads[endpoint]
@@ -387,11 +390,22 @@ def test_an_answer_that_is_not_a_pull_request_is_unreadable_not_a_crash():
 
 # The write's outcome: refused by GitHub, or not known
 
+def test_a_refused_merge_queue_entry_tells_the_owner_githubs_own_reason():
+  github = FakeGitHub()
+  github.checks["isMergeQueueEnabled"] = True
+  reason = "Required status check \"backend\" is expected."
+  github.enqueue_answer = {"data": {"enqueuePullRequest": None}, "errors": [
+    {"type": "UNPROCESSABLE", "path": ["enqueuePullRequest"], "message": reason}]}
+  refusal = refused(github)
+  assert (refusal.status_code, refusal.detail) == (409, f"GitHub refused: {reason}")
+  assert len(github.enqueues) == 1
+
+
 def test_a_refusal_from_github_on_the_write_is_a_plain_409_that_changed_nothing():
   github = FakeGitHub()
   github.merge_answer = ContributionSubmitError("gh: Pull Request is not mergeable (HTTP 405)")
   refusal = refused(github)
-  assert (refusal.status_code, refusal.detail) == (409, "GitHub refused the request (HTTP 405); no effect was applied.")
+  assert (refusal.status_code, refusal.detail) == (409, "GitHub refused: Pull Request is not mergeable")
   assert len(github.merges) == 1
 
 

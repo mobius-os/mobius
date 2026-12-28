@@ -15,6 +15,10 @@ Declining: the receiver tells the sender (``/decline``, with the secret as
            proof), which withdraws the invitation so it stops waiting among
            the project's people. Best effort: a sender that can't be reached
            keeps it until it expires or its owner revokes it.
+Withdrawing: nothing tells the receiver that the sender withdrew an invitation
+           or removed the person. While its owner looks at the Projects list
+           it asks (``_ask_senders``): a withdrawn invitation leaves the
+           list, and a project they were removed from says access ended.
 Accepting: the receiver redeems the secret with the sender's Möbius
            (``/redeem``) and keeps the returned project-only access token, so
            the Projects list can reopen the shared workspace later. Nothing
@@ -43,6 +47,7 @@ so a retry gets the same membership back instead of a spent invitation.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -57,7 +62,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from slowapi import Limiter
 from sqlalchemy import and_, or_, text
@@ -101,6 +106,9 @@ MIN_INVITE_LIFETIME = timedelta(hours=1)
 DELIVERY_TIMEOUT_S = 30.0
 DELIVERY_BUDGET_S = 45.0
 PEER_TIMEOUT_S = 12.0
+# An open Projects list is read every minute, and again on each focus or
+# change; a sender is asked about one invitation no more often than this.
+ASK_AGAIN_S = 30.0
 # federation_request refuses hosts that don't resolve or aren't public with an
 # HTTPException; to callers here that is one more unreachable peer.
 PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
@@ -725,6 +733,7 @@ async def receive_handle_invite(
 
 @router.get("")
 def list_received_invites(
+  background: BackgroundTasks,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
@@ -732,7 +741,83 @@ def list_received_invites(
   rows = db.query(models.ReceivedProjectInvite).filter(
     models.ReceivedProjectInvite.status.in_(("pending", "accepted")),
   ).order_by(models.ReceivedProjectInvite.received_at.desc()).all()
-  return [{**_view(row, now), **_remote_view(row)} for row in rows]
+  # The list answers at once with what is known here; if a sender says
+  # otherwise, open screens are told to read it again.
+  background.add_task(_ask_senders)
+  listed = [{**_view(row, now), **_remote_view(row)} for row in rows]
+  # Background tasks run before FastAPI closes ``db``: the connection goes back
+  # to the pool now, not once every sender has answered.
+  db.close()
+  return listed
+
+
+# When each listed invitation's sender was last asked about it (monotonic).
+_asked_at: dict[str, float] = {}
+
+
+async def _ask_senders() -> None:
+  """Ask whether each invitation, and each accepted project, still stands."""
+  waiting, joined = await asyncio.to_thread(_due_to_ask)
+  await asyncio.gather(
+    *(_confirm_waiting(*invite) for invite in waiting),
+    *(remote_project_access.confirm(due) for due in joined),
+  )
+
+
+def _due_to_ask() -> tuple[list[tuple[str, str, str]], list[remote_project_access._Due]]:
+  """Waiting invitations as ``(id, host, secret)``, and accepted projects
+  whose access is still thought good, that were not asked about just now."""
+  now, clock = now_naive_utc(), time.monotonic()
+  with SessionLocal() as db:
+    rows = db.query(models.ReceivedProjectInvite).filter(
+      models.ReceivedProjectInvite.status.in_(("pending", "accepted")),
+    ).all()
+    listed = {row.id for row in rows}
+    for invite_id in list(_asked_at):
+      if invite_id not in listed:
+        _asked_at.pop(invite_id, None)
+    waiting, joined = [], []
+    for row in rows:
+      if clock - _asked_at.get(row.id, -ASK_AGAIN_S) < ASK_AGAIN_S:
+        continue
+      if row.status == "pending":
+        # One an accept may have spent already answers like a withdrawn one:
+        # accepting again settles it (``accept_received_invite``).
+        secret = _unseal(row.invite_secret_sealed)
+        if secret is None or row.redeem_key_sealed is not None or row.expires_at <= now:
+          continue
+        waiting.append((row.id, row.from_host, secret))
+      else:
+        due = remote_project_access._live_access(row)
+        if due is None:
+          continue
+        joined.append(due)
+      _asked_at[row.id] = clock
+    return waiting, joined
+
+
+async def _confirm_waiting(invite_id: str, host: str, secret: str) -> None:
+  response = await _ask_check(host, secret)
+  if response is not None and response.status_code == 410:
+    await asyncio.to_thread(_forget_withdrawn, invite_id)
+
+
+def _forget_withdrawn(invite_id: str) -> None:
+  """The sender withdrew it: it leaves the list, with the notice that asked
+  for an answer. One conditional delete, so an accept that began meanwhile
+  keeps its row and settles it."""
+  invites = models.ReceivedProjectInvite
+  with SessionLocal() as db:
+    gone = db.query(invites).filter(
+      invites.id == invite_id, invites.status == "pending", invites.redeem_key_sealed.is_(None),
+    ).delete(synchronize_session=False)
+    if gone:
+      db.query(models.Notification).filter(
+        models.Notification.source_type == "system", models.Notification.source_id == invite_id,
+      ).delete(synchronize_session=False)
+    db.commit()
+  if gone:
+    _invites_changed()
 
 
 def offered_features() -> list[str]:
@@ -865,16 +950,21 @@ async def accept_received_invite(
   return _accepted(db, row, now)
 
 
-async def _check_details(host: str, secret: str) -> CheckedInvite | None:
-  """The inviting Möbius's current description of the invitation, or None."""
+async def _ask_check(host: str, secret: str) -> httpx.Response | None:
+  """The inviting Möbius's answer about the invitation, or None without one."""
   try:
-    checked = await federation_request(
+    return await federation_request(
       "POST", f"https://{host}/api/project-invites/check",
       json={"invite": secret}, timeout_seconds=PEER_TIMEOUT_S,
     )
   except PEER_ERRORS:
     return None
-  if checked.status_code != 200:
+
+
+async def _check_details(host: str, secret: str) -> CheckedInvite | None:
+  """The inviting Möbius's current description of the invitation, or None."""
+  checked = await _ask_check(host, secret)
+  if checked is None or checked.status_code != 200:
     return None
   try:
     return CheckedInvite.model_validate_json(checked.content)

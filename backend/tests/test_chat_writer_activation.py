@@ -692,10 +692,10 @@ def test_append_steered_user_message_lands_at_end_of_transcript():
     AppendSteeredUserMessage(
       chat_id="c-steer",
       run_token="",
-      user_msg={"role": "user", "content": "steered", "ts": 2},
+      user_msgs=[{"role": "user", "content": "steered", "ts": 2}],
     )
   )
-  stored = ack.result(timeout=5)["stored"]
+  stored = ack.result(timeout=5)["stored_messages"][-1]
 
   chat = _load("c-steer")
   roles = [m["role"] for m in chat["messages"]]
@@ -723,7 +723,7 @@ def test_append_steered_user_message_appends_when_no_assistant_yet():
     AppendSteeredUserMessage(
       chat_id="c-steer2",
       run_token="",
-      user_msg={"role": "user", "content": "steered", "ts": 2},
+      user_msgs=[{"role": "user", "content": "steered", "ts": 2}],
     )
   ).result(timeout=5)
 

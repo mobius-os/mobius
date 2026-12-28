@@ -8,9 +8,13 @@ import { followProject } from '../../lib/projectLive.js'
 import { projectCollaborationKey, roleAllows } from '../../lib/projectMembership.js'
 import Button from '../ui/Button.jsx'
 import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
+import { BackLink } from './BackLink.jsx'
 import ChatGreeting from './ChatGreeting.jsx'
 import { GuestChatPane } from './GuestChats.jsx'
+import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectWorkspace from './ProjectWorkspace.jsx'
+// A page's title and its card row are Möbius Settings' own.
+import '../SettingsView/SettingsPage.css'
 import './Projects.css'
 import './ProjectShare.css'
 
@@ -36,7 +40,7 @@ export function useMembership(projectId, { live = false } = {}) {
 
 // `ownerName` names whose project it is ("@ana"); without it, the owner's
 // name as the project lists them. `projectName` shows while it opens.
-export default function MemberProject({ projectId, projectName = '', ownerName = '', requestedTab = null, ...workspace }) {
+export default function MemberProject({ projectId, projectName = '', projectType = null, ownerName = '', requestedTab = null, ...workspace }) {
   const queryClient = useQueryClient()
   // The tab the shell asked for, or a chat this project opened itself.
   const [tabRequest, setTabRequest] = useState(requestedTab)
@@ -101,13 +105,24 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   // way out stays offered: a member can still leave a project that is
   // deleted (and so never opens), so recovering it does not bring them back.
   if (!detail.data || !membership.query.data) {
+    // Removed from it, rather than out of reach or deleted (404, which its
+    // owner may undo): trying again can't help, only a new invitation can.
+    const removed = [detail.error, membership.query.error].some(error => [403, 410].includes(error?.status))
+    const { onBack, onLeave } = workspace
     return (
-      <div className="projects-empty" role="alert">
-        <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
-        <Button onClick={retry}>Try again</Button>
-        {workspace.onBack && <Button variant="outline" onClick={workspace.onBack}>All projects</Button>}
-        {workspace.onLeave && <Button variant="outline" onClick={workspace.onLeave}>Leave project</Button>}
-      </div>
+      <ClosedProject
+        name={projectName}
+        type={projectType}
+        ownerName={ownerName}
+        title={removed ? 'You no longer have access' : 'Couldn’t open this project'}
+        reason={removed
+          ? `Ask ${ownerName || 'its owner'} to invite you again.`
+          : detail.error?.message || membership.query.error?.message || 'Try again in a moment.'}
+        onBack={onBack}
+      >
+        {!removed && <Button size="sm" onClick={retry}>Try again</Button>}
+        {onLeave && <Button size="sm" variant="outline" onClick={onLeave}>{removed && onBack ? 'Remove from your list' : 'Leave project'}</Button>}
+      </ClosedProject>
     )
   }
   const refreshError = detail.error || membership.query.error
@@ -151,6 +166,33 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
       }}
     />
     </>
+  )
+}
+
+// A project that did not open: the page it would have been, on the Projects
+// page's own frame, with why it is closed and what can be done (`children`).
+function ClosedProject({ name, type, ownerName, title, reason, onBack, children }) {
+  return (
+    <section className="projects-directory" aria-label={name || 'Project'}>
+      <div className="projects-directory__scroll">
+        <div className="projects-directory__page">
+          {onBack && <BackLink to="Projects" onClick={onBack} />}
+          <header className="settings-subhead">
+            <h1 className="settings-subhead__title"><ProjectIdentityIcon project={{ kind: type }} size={36} />{name || 'Project'}</h1>
+            {ownerName && <p className="settings-subhead__status">{ownerName}’s project</p>}
+          </header>
+          <div className="settings-list" role="alert">
+            <div className="settings-item member-project__closed">
+              <span className="settings-item__body">
+                <strong className="settings-item__title settings-item__title--wrap">{title}</strong>
+                <span className="settings-item__sub settings-item__sub--wrap">{reason}</span>
+              </span>
+              <span className="settings-item__trail">{children}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   )
 }
 

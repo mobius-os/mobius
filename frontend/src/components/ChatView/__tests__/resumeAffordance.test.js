@@ -244,8 +244,8 @@ test('viewport-derived nudges never participate in footer geometry', () => {
     'the shared parent keeps every cue outside measured footer geometry')
   assert.match(
     stackCss,
-    /bottom:\s*calc\(100% \+ var\(--chat-foot-card-gap\)\)/,
-    'the transient stack stays geometry-neutral and clear of the composer',
+    /bottom:\s*calc\(100% - var\(--chat-foot-pad-block\) \+ var\(--chat-foot-card-gap\)\)/,
+    'the transient stack stays geometry-neutral, one gap above the foot’s first row',
   )
 
   const nudgeCss = css.match(

@@ -14,6 +14,7 @@ import pytest
 
 from app import agent_relay, models, remote_project_access
 from app.config import get_settings
+from app.database import checked_out_connections
 from app.main import app as api
 from app.routes import project_handle_invites as invites
 from app.timeutil import now_naive_utc
@@ -388,11 +389,77 @@ def test_accepting_a_withdrawn_invitation_marks_it_expired(client, auth, db, pee
   assert send(client, auth, project).status_code == 200
   db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one().revoked_at = now_naive_utc()
   db.commit()
-  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  # Accepted before this Möbius asked again (``_ask_senders``).
+  invite_id = db.query(models.ReceivedProjectInvite).one().id
   peers["me"] = "bob"
   assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 410
   listed = client.get("/api/project-invites", headers=auth).json()[0]
   assert listed["status"] == "pending" and listed["expired"] is True
+
+
+def _withdraw(client, auth, project):
+  """Ana revokes her waiting invitation, from the project's people."""
+  waiting = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["invites"]
+  gone = client.delete(f"/api/projects/{project['id']}/invites/{waiting[0]['id']}", headers=auth)
+  assert gone.status_code in (200, 204), gone.text
+
+
+def test_a_withdrawn_invitation_leaves_the_list_with_its_notice(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = db.query(models.ReceivedProjectInvite).one().id
+  assert db.query(models.Notification).filter_by(source_id=invite_id).count() == 1
+  _withdraw(client, auth, project)
+  # Reading the list is what asks the sender; its next read has the answer.
+  client.get("/api/project-invites", headers=auth)
+  assert client.get("/api/project-invites", headers=auth).json() == []
+  assert db.query(models.Notification).filter_by(source_id=invite_id).count() == 0
+
+
+def test_a_live_invitation_stays_and_its_sender_is_not_asked_on_every_read(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  peers["calls"].clear()
+  for _ in range(3):
+    assert [row["status"] for row in client.get("/api/project-invites", headers=auth).json()] == ["pending"]
+  assert peers["calls"] == [(HOST, "/api/project-invites/check")]
+
+
+def test_the_list_holds_no_database_connection_while_senders_are_asked(client, auth, monkeypatch):
+  held = []
+
+  async def asking():
+    held.append(checked_out_connections())
+
+  monkeypatch.setattr(invites, "_ask_senders", asking)
+  before = checked_out_connections()
+  assert client.get("/api/project-invites", headers=auth).status_code == 200
+  assert held == [before]
+
+
+def test_an_invitation_stays_while_its_sender_cannot_be_reached(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  _withdraw(client, auth, project)
+  db.query(models.ReceivedProjectInvite).one().from_host = "offline.example"
+  db.commit()
+  client.get("/api/project-invites", headers=auth)
+  assert len(client.get("/api/project-invites", headers=auth).json()) == 1
+
+
+def test_an_invitation_an_accept_may_have_spent_is_not_taken_for_withdrawn(client, auth, db, peers):
+  """The accept reached the sender but its answer was lost: the sender now
+  answers for it as for a withdrawn one, yet accepting again still joins."""
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = db.query(models.ReceivedProjectInvite).one().id
+  peers["me"] = "bob"
+  peers["lose_answer"]["/redeem"] = 1
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 502
+  client.get("/api/project-invites", headers=auth)
+  # Nor when it began while the sender was being asked.
+  invites._forget_withdrawn(invite_id)
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
 
 
 def test_a_malformed_redeem_answer_leaves_the_invitation_pending(client, auth, db, peers):

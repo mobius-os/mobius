@@ -165,6 +165,10 @@ def send_push(subscription_info: dict, payload: dict) -> bool:
     raise
 
 
+class NotificationNotSaved(Exception):
+  """The notification's history row was not saved, so nothing was pushed."""
+
+
 @dataclass(frozen=True)
 class _PreparedPush:
   notification_id: str
@@ -219,6 +223,7 @@ def _prepare_owner_notification(
   actions: list[dict] | None = None,
   tag: str | None = None,
   notification_id: str | None = None,
+  raise_unsaved: bool = False,
 ) -> tuple[str, _PreparedPush | None]:
   """Persist and announce one notification, returning optional push work.
 
@@ -263,27 +268,31 @@ def _prepare_owner_notification(
     sent_at=datetime.now(UTC),
   )
   db.add(notif)
-  # App background jobs already attribute their success/failure notification
-  # to the app. Make that canonical completion edge own the drawer dot too,
-  # rather than requiring every cron script to remember a parallel signal.
   from app.app_activity import mark_from_notification
-  activity = mark_from_notification(
-    db, source_type=source_type, source_id=source_id,
-  )
   try:
+    # Sessions do not autoflush: flush the insert here so a concurrent
+    # duplicate surfaces as the IntegrityError below.
+    db.flush()
+    # App background jobs already attribute their success/failure notification
+    # to the app. Make that canonical completion edge own the drawer dot too,
+    # rather than requiring every cron script to remember a parallel signal.
+    activity = mark_from_notification(
+      db, source_type=source_type, source_id=source_id,
+    )
     db.commit()
   except IntegrityError:
     # A deterministic producer may be repaired concurrently (for example by
-    # startup and a status read). The primary key is the authority: losing
-    # that insert race is ordinary idempotent attach, not a failed push. The
-    # winning transaction owns the live bus nudge and remote delivery.
+    # startup and a status read), or a sender may retry with its idempotency
+    # key. The primary key is the authority: losing that insert race is
+    # ordinary idempotent attach, not a failed push. The winning transaction
+    # owns the live bus nudge and remote delivery.
     db.rollback()
     if db.query(models.Notification.id).filter(
       models.Notification.id == notification_id,
     ).first() is not None:
       return notification_id, None
     raise
-  except Exception:
+  except Exception as exc:
     # Persist failure → SKIP push delivery. Sending a push for a
     # notification that has no history row creates a state-mismatch
     # the user can't reason about (the push exists in their OS but
@@ -292,7 +301,8 @@ def _prepare_owner_notification(
     # Log loudly so the agent can find it in chat.log and react
     # (e.g. re-emit a question via the chat surface, or surface a
     # banner). The caller's path (chat-turn loop) is not broken —
-    # the function still returns an id and the runner continues.
+    # the function still returns an id and the runner continues, unless
+    # the caller asked with ``raise_unsaved`` to tell its sender to retry.
     logger.error(
       "notify_owner: persist FAILED — push SKIPPED for consistency "
       "(owner=%s source_type=%s source_id=%s title=%r). "
@@ -303,6 +313,8 @@ def _prepare_owner_notification(
       db.rollback()
     except Exception:
       pass
+    if raise_unsaved:
+      raise NotificationNotSaved() from exc
     return notification_id, None
 
   if activity is not None:
@@ -516,10 +528,13 @@ def notify_owner(
   tag: str | None = None,
   notification_id: str | None = None,
   later: bool = False,
+  raise_unsaved: bool = False,
 ) -> str:
   """Save a notification and synchronously deliver its optional Web Push.
   With ``later`` the delivery goes to a worker: for a request whose answer
-  matters to someone else, such as a guest joining the owner's project."""
+  matters to someone else, such as a guest joining the owner's project.
+  With ``raise_unsaved`` a failed save raises ``NotificationNotSaved`` after
+  its rollback instead of returning an id that has no row."""
   notification_id, prepared = _prepare_owner_notification(
     db,
     owner_id,
@@ -532,6 +547,7 @@ def notify_owner(
     actions=actions,
     tag=tag,
     notification_id=notification_id,
+    raise_unsaved=raise_unsaved,
   )
   if prepared is not None:
     if later:

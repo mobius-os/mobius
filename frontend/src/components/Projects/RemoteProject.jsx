@@ -14,7 +14,7 @@ export default function RemoteProject({ projectId, invite, ...workspace }) {
   const queryClient = useQueryClient()
   async function leave() {
     try {
-      if (!(await leaveReceivedProject(invite))) return
+      if (!(await leaveReceivedProject(queryClient, invite))) return
     } catch (cause) {
       if (await confirmDialog({ title: 'Couldn’t leave this project', message: cause?.message, confirmLabel: 'Try again' })) await leave()
       return
@@ -27,6 +27,7 @@ export default function RemoteProject({ projectId, invite, ...workspace }) {
       {...workspace}
       projectId={projectId}
       projectName={invite.project_name}
+      projectType={invite.project_type}
       ownerName={`@${invite.from_handle}`}
       onLeave={leave}
     />
