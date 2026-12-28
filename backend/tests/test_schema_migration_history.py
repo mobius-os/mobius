@@ -186,6 +186,34 @@ def test_published_migrations_at_the_floor_may_be_deleted_and_the_rest_stay_froz
   )
 
 
+def test_a_release_may_bring_a_raised_floor_and_its_deletions_together():
+  guard = _migration_guard()
+  raised = frozenset({"0001_initial", "0002_floor"})
+  # Stable before it had a floor, and with an older one.
+  assert guard.deletable_ids({"0001_initial": "one", "0002_floor": "two"}, frozenset(), raised) == raised
+  assert guard.deletable_ids({"0002_floor": "two"}, frozenset({"0001_initial"}), raised) == raised
+  # A stable branch still below the raised floor has databases it would refuse.
+  assert guard.deletable_ids({"0001_initial": "one"}, frozenset(), raised) == frozenset()
+  older = frozenset({"0001_initial"})
+  assert guard.deletable_ids({}, older, raised) == older
+
+
+def test_this_checkout_can_be_released_over_the_floor_release():
+  """The next release replaces the floor release or a later one."""
+  from app.data_floor import FLOOR_COMMIT
+
+  guard = _migration_guard()
+  if subprocess.run(
+    ["git", "cat-file", "-e", f"{FLOOR_COMMIT}^{{commit}}"], cwd=guard.ROOT, capture_output=True,
+  ).returncode:
+    pytest.skip("the floor release is not in this checkout")
+  completed = subprocess.run(
+    [sys.executable, str(guard.ROOT / "backend/scripts/check-schema-migrations.py"), "--against", FLOOR_COMMIT],
+    text=True, capture_output=True,
+  )
+  assert completed.returncode == 0, completed.stderr
+
+
 def test_the_floor_only_grows():
   guard = _migration_guard()
   assert guard.floor_error(frozenset({"a"}), frozenset({"a", "b"})) is None
