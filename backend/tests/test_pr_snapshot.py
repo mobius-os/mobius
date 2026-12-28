@@ -32,7 +32,7 @@ def check(name, status="COMPLETED", conclusion="SUCCESS", required=True):
 
 def pull(state="OPEN", *, head=HEAD, draft=False, mergeable="MERGEABLE", merge_state="CLEAN", checks=None,
          required=("backend", "privacy"), queue_entry=None, removals=(), review_decision=None, rules=(None,),
-         rollup="derived", **extra):
+         rollup="derived", opinions=(), **extra):
     nodes = [check("backend"), check("privacy"), check("lint", required=False)] if checks is None else checks
     if rollup == "derived":  # GitHub's overall state across every check, as the fixture's checks imply
         runs = [node for node in nodes if node["__typename"] == "CheckRun"]
@@ -45,6 +45,7 @@ def pull(state="OPEN", *, head=HEAD, draft=False, mergeable="MERGEABLE", merge_s
             "state": state, "isDraft": draft, "author": {"login": "owner"},
             "headRefName": "fix/thing", "headRefOid": head, "baseRefName": "main",
             "mergeable": mergeable, "mergeStateStatus": merge_state, "reviewDecision": review_decision,
+            "latestOpinionatedReviews": {"totalCount": len(opinions), "nodes": list(opinions)},
             "mergeCommit": {"oid": MERGE} if state == "MERGED" else None,
             "mergedAt": None, "closedAt": None,
             "isInMergeQueue": queue_entry is not None, "mergeQueueEntry": queue_entry,
@@ -84,7 +85,7 @@ def item(head, base, state="all_clear", **extra):
 def make_db(path, *, review_head=HEAD, verdict="all_clear", grant_head=None, merge_approval_head=None,
             approval_status="answered", attempts=(), mode="review_fix_merge", stopped=False, claim="held",
             replaced=False, answered_by="owner", review_base=OLD_BASE, repo="owner/repo", outcome=None,
-            options=None, runs=(), approvals=()):
+            options=None, runs=(), approvals=(), claims=()):
     """A database with the platform's own schema (app.models), holding just the rows a test names."""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
@@ -129,6 +130,12 @@ def make_db(path, *, review_head=HEAD, verdict="all_clear", grant_head=None, mer
                 id=row_id, chat_id=chat_id, key=key, status="answered", spec_json=spec, revision=1,
                 answer_json={"selected": ["0"]}, answered_by="owner", answered_revision=1,
                 created_at=datetime(2026, 12, 22, 10)))
+        for index, (work_key, chat_id, claim_state) in enumerate(claims):
+            db.add(models.AgentWorkClaim(
+                id=f"claim-{index}", acquisition_id=f"acq-{index}", owner_id=1, work_key=work_key, summary="publish",
+                owner_chat_id=chat_id, owner_run_id="run-pub",
+                completed_at=datetime(2026, 12, 23, 10) if claim_state == "completed" else None,
+                released_at=datetime(2026, 12, 23, 10) if claim_state == "released" else None))
         recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         for head, state, *armed_at in attempts:
             db.add(models.DirectMergeAttempt(owner_id=1, work_key=f"github:owner/repo:pr:7:{head}:merge",
@@ -339,16 +346,19 @@ def test_an_approval_the_apply_route_would_refuse_never_applies(tmp_path, made, 
 
 
 def test_a_stopped_or_released_run_grants_nothing(tmp_path):
-    _, value, _ = run(tmp_path, db=make_db(tmp_path / "live.db", review_base=BASE))
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "live.db", mode="review_merge", review_base=BASE))
     assert "review run run-1 covers this head, and only its own chat (chat-run) can use it" in value["next_step"]
-    _, value, _ = run(tmp_path, db=make_db(tmp_path / "stopped.db", review_base=BASE, stopped=True))
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "stopped.db", mode="review_merge", review_base=BASE, stopped=True))
     assert [item["applies_to_live_head"] for item in value["approvals"]] == [False]
     assert "needs the owner's approval" in value["next_step"]
 
 
 def test_a_moved_base_blocks_a_run_that_pins_it_and_is_named_for_a_chat_approval(tmp_path):
-    _, value, _ = run(tmp_path, db=make_db(tmp_path / "run.db"))
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "run.db", mode="review_merge"))
     assert value["next_step"].startswith("Blocked: its base moved since the review")
+    # A takeover never merges, so its base may advance: the owner's own Merge decides.
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "takeover.db", mode="review_fix_merge"))
+    assert not value["next_step"].startswith("Blocked:") and "needs the owner's approval" in value["next_step"]
     _, value, _ = run(tmp_path, db=make_db(tmp_path / "chat.db", merge_approval_head=HEAD, mode="review"))
     assert value["next_step"].startswith("Ready:") and "its base moved since the review" in value["next_step"]
 
@@ -496,7 +506,7 @@ def test_a_run_whose_pull_request_was_closed_unmerged_grants_nothing(tmp_path):
 def test_a_run_merges_only_on_its_own_accepted_review(tmp_path):
     # run-1 reviewed the head but may not merge; run-2 may merge but has no review yet.
     db = make_db(tmp_path / "m.db", mode="review", review_base=BASE,
-                 runs=[("review_fix_merge", {"state": "reviewing", "head_sha": HEAD}, HEAD)])
+                 runs=[("review_merge", {"state": "reviewing", "head_sha": HEAD}, HEAD)])
     _, value, _ = run(tmp_path, db=db)
     assert value["review"]["source"] == "review run run-1" and value["review"]["counts"] is True
     second = next(entry for entry in value["approvals"] if entry["source"] == "review run run-2")
@@ -542,12 +552,109 @@ def test_every_check_must_pass_before_a_merge_and_a_cited_message_needs_some(tmp
     assert "covers only the connected account's own pull request" in value["next_step"]
 
 
-def test_a_publication_approval_names_any_documented_action(tmp_path):
-    spec = {"kind": "approval", "prompt": "Publish", "work_key": f"github:contribution:rec-1:update:{HEAD}"}
-    db = make_db(tmp_path / "m.db", review_base=BASE, approvals=[("approval-p", "chat-pub", "publish-rec-1", spec)])
+@pytest.mark.parametrize("claim, label, applies", [
+    ("held", "approved", True),
+    ("completed", "approved, already used", False),
+    ("released", "approved, but its chat no longer holds the action", False),
+    (None, "approved, but its chat no longer holds the action", False),
+])
+def test_a_publication_approval_names_any_documented_action_and_reads_used_once_done(tmp_path, claim, label, applies):
+    key = f"github:contribution:rec-1:update:{HEAD}"
+    spec = {"kind": "approval", "prompt": "Publish", "work_key": key}
+    db = make_db(tmp_path / "m.db", review_base=BASE, approvals=[("approval-p", "chat-pub", "publish-rec-1", spec)],
+                 claims=[(key, "chat-pub", claim)] if claim else [])
     _, value, _ = run(tmp_path, db=db, ledger_files={"rec-1.json": record()})
     publication = next(entry for entry in value["approvals"] if entry["source"] == "publication approval approval-p")
-    assert publication["action"] == "publish this version (update)" and publication["applies_to_live_head"] is True
+    assert publication["action"] == "publish this version (update)"
+    assert publication["status"] == label and publication["applies_to_live_head"] is applies
+    if not applies:
+        text, _, _ = run(tmp_path, db=db, json_out=False, ledger_files={"rec-1.json": record()})
+        line = next(line for line in text.stdout.splitlines() if "publication approval approval-p" in line)
+        assert "for the live head, but not an approval to act on now" in line
+
+
+def test_a_takeovers_all_clear_is_no_merge_grant_and_the_owner_decides(tmp_path):
+    db = make_db(tmp_path / "m.db", mode="review_fix_merge", review_base=BASE)
+    _, value, _ = run(tmp_path, db=db)
+    grant = value["approvals"][0]
+    assert grant["source"] == "review run run-1" and grant["covers_merge"] is False
+    assert grant["pins_reviewed_base"] is False and grant["action"] == "propose repairs; the owner merges"
+    assert value["review"]["counts"] is True
+    step = value["next_step"]
+    assert step.startswith("Ready:") and "guarded merge route may merge" not in step
+    assert "needs the owner's approval" in step and "cite a message the owner typed" in step
+    assert "review run run-1 is a takeover, which never merges" in step
+
+
+def test_only_the_platforms_merging_modes_merge_on_a_runs_own_all_clear():
+    import inspect
+    import re
+    from app.routes import contribution_reviews as routes
+    script = load_script()
+    source = inspect.getsource(routes)
+    # The one route call that merges on a run's own all-clear, and the run modes its condition names.
+    assert source.count("merge_reviewed_target(") == 1
+    call = source.index("merge_reviewed_target(")
+    condition = source.rindex("if body.state == \"all_clear\" and row.mode", 0, call)
+    merging = sorted(re.findall(r'row\.mode == "(\w+)"', source[condition:source.index("\n", condition)]))
+    assert merging == sorted(script.MERGING_MODES)
+    assert "A takeover never merges" in source
+    modes = routes.ReviewPreview.model_fields["mode"].annotation.__args__
+    assert set(script.MERGING_MODES) < set(modes) and "review_fix_merge" not in script.MERGING_MODES
+
+
+def test_a_standing_change_request_blocks_the_review_runs_merge(tmp_path):
+    def opinion(login, state, commit=OLD_HEAD, kind="User"):
+        return {"state": state, "author": {"login": login, "__typename": kind}, "commit": {"oid": commit}}
+    db = make_db(tmp_path / "m.db", mode="review_merge", review_base=BASE)
+    # An older commit's request still stands; a bot's or the author's own never counts.
+    value_in = pull(opinions=[opinion("alice", "CHANGES_REQUESTED"), opinion("ci-bot", "CHANGES_REQUESTED", kind="Bot"),
+                              opinion("owner", "CHANGES_REQUESTED"), opinion("bob", "APPROVED", HEAD)])
+    _, value, _ = run(tmp_path, value_in, db=db)
+    assert value["changes_requested_by"] == ["alice"]
+    assert value["next_step"].startswith("Blocked: alice asked for changes") and "merge is refused" in value["next_step"]
+    text, _, _ = run(tmp_path, value_in, db=db, json_out=False)
+    assert "changes requested by alice" in text.stdout
+    _, value, _ = run(tmp_path, pull(opinions=[opinion("alice", "APPROVED", HEAD)]), db=db)
+    assert value["changes_requested_by"] == [] and value["next_step"].startswith("Ready:")
+    assert "no other agent's job holds the pull request" in value["next_step"]
+    many = pull()
+    many["data"]["repository"]["pullRequest"]["latestOpinionatedReviews"]["totalCount"] = 101
+    _, value, _ = run(tmp_path, many, db=db)
+    assert value["next_step"].startswith("Unknown:") and "standing opinion" in value["next_step"]
+
+
+def test_change_requests_match_the_pr_machine():
+    from app import contribution_pr_facts as facts
+    from app import contribution_pr_machine as machine
+    script = load_script()
+    def node(login, state, commit, kind="User"):
+        return {"state": state, "author": {"login": login, "__typename": kind} if login else None,
+                "commit": {"oid": commit} if commit else None}
+    cases = [
+        [], [node("alice", "CHANGES_REQUESTED", HEAD)], [node("alice", "CHANGES_REQUESTED", OLD_HEAD)],
+        [node("alice", "CHANGES_REQUESTED", None)], [node(None, "CHANGES_REQUESTED", OLD_HEAD)],
+        [node("bot", "CHANGES_REQUESTED", HEAD, "Bot")], [node("Owner", "CHANGES_REQUESTED", HEAD)],
+        [node("alice", "APPROVED", HEAD), node("Bob", "CHANGES_REQUESTED", OLD_HEAD), node("carol", "COMMENTED", HEAD)],
+        [node("alice", "DISMISSED", HEAD)],
+    ]
+    for nodes in cases:
+        reviews = facts.opinions({"latestOpinionatedReviews": {"nodes": nodes}})
+        derived = machine.derive({"head": HEAD, "author": "owner", "reviews": reviews})
+        assert script.change_requests(nodes, "owner") == [*derived["changes_at_head"], *derived["changes_older"]], nodes
+
+
+def test_a_one_tap_key_matches_only_its_own_repository(tmp_path):
+    import sqlite3
+    script = load_script()
+    db = make_db(tmp_path / "m.db", attempts=[(HEAD, "unknown")])
+    con = sqlite3.connect(db)
+    try:
+        # "_" is a LIKE wildcard: owner_repo must not read owner/repo's attempt.
+        assert script.merge_attempts(con, ["owner_repo"], 7) == []
+        assert [item["head_sha"] for item in script.merge_attempts(con, ["owner/repo"], 7)] == [HEAD]
+    finally:
+        con.close()
 
 
 def test_mirrored_constants_match_the_platform():

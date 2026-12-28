@@ -3,6 +3,7 @@
 
 Prints, dated, what an agent needs before any public step on a pull request:
 its state, head and base, how far it is behind its base branch, mergeability,
+writers' change requests still standing,
 required checks grouped by outcome, merge-queue position or last removal, the
 newest independent review this Möbius recorded and whether it still covers the
 live head (a Contribute self-check is shown but never counts as that review),
@@ -48,6 +49,9 @@ query($owner: String!, $name: String!, $number: Int!) {
       id number title url state isDraft author { login }
       headRefName headRefOid baseRefName
       mergeable mergeStateStatus reviewDecision
+      latestOpinionatedReviews(first: 100, writersOnly: true) {
+        totalCount nodes { state author { login __typename } commit { oid } }
+      }
       mergeCommit { oid } mergedAt closedAt
       isInMergeQueue mergeQueueEntry { position state enqueuedAt }
       autoMergeRequest { enabledAt }
@@ -116,6 +120,12 @@ CONTRIBUTION_APPROVAL_KEY = re.compile(r"github:contribution:([A-Za-z0-9_.-]+):(
 # An unconfirmed one-tap merge stops fencing its head this long after it was
 # armed (contribution_review_runs.MERGE_DISPATCH_WINDOW_SECONDS).
 MERGE_DISPATCH_WINDOW_SECONDS = 3600
+# The run modes whose own accepted all-clear may merge (the review route's
+# `row.mode == "review_merge" and body.state == "all_clear"`). A takeover
+# (review_fix_merge) never merges: its all-clear only readies the owner's own
+# Merge. A test pins it against the platform source.
+MERGING_MODES = ("review_merge",)
+TAKEOVER_ACTION = "propose repairs; the owner merges"
 # Chat status approvals: the request key prefix the platform saves them under
 # (ask_chat_status_approval in app/routes/contribution_reviews.py).
 STATUS_KEY_PREFIX = "pr-status-"
@@ -162,6 +172,26 @@ def required_contexts(base):
   return sorted({*(protection["requiredStatusCheckContexts"] or []), *from_rules})
 
 
+def change_requests(reviews, author):
+  """Writers whose standing opinion on GitHub asks for changes, at any commit, as the review run's merge reads it.
+
+  Mirrors the PR machine (contribution_pr_machine.derive and not_ready_to_merge on
+  contribution_pr_facts.opinions; a test pins it): each writer's latest opinionated
+  review, bots and the author left out, and a request of an older commit still stands.
+  """
+  names = {}
+  for node in reviews:
+    if not isinstance(node, dict) or not node.get("state"):
+      continue
+    user = node.get("author") or {}
+    login = user.get("login") or "ghost"
+    if user.get("__typename") == "Bot" or login.lower() == str(author or "").lower():
+      continue
+    if node["state"] == "CHANGES_REQUESTED":
+      names[login.lower()] = login
+  return list(names.values())
+
+
 def read_pull(repo, number):
   owner, name = repo.split("/")
   data = graphql(QUERY, owner=owner, name=name, number=number)
@@ -182,11 +212,13 @@ def read_pull(repo, number):
     entry = pull["mergeQueueEntry"]
     events = [node for node in pull["timelineItems"]["nodes"] if isinstance(node, dict)]
     removals = [node for node in events if node.get("__typename") == "RemovedFromMergeQueueEvent"]
+    opinions = pull["latestOpinionatedReviews"]
+    author = (pull["author"] or {}).get("login")
     facts = {
       "canonical_repo": repository["nameWithOwner"],
       "viewer": (data.get("viewer") or {}).get("login"),
       "pr_id": pull["id"], "title": pull["title"], "url": pull["url"], "state": state,
-      "author": (pull["author"] or {}).get("login"),
+      "author": author,
       "head": {"sha": head, "ref": pull["headRefName"]},
       "checks_commit": commit.get("oid"),
       "base": {"ref": pull["baseRefName"], "sha": ((pull["baseRef"] or {}).get("target") or {}).get("oid")},
@@ -194,6 +226,9 @@ def read_pull(repo, number):
       "default_has_queue": repository["mergeQueue"] is not None,
       "mergeable": pull["mergeable"], "merge_state": pull["mergeStateStatus"],
       "github_review_decision": pull["reviewDecision"],
+      # None when more writers reviewed than were read.
+      "changes_requested_by": (change_requests(opinions["nodes"] or [], author)
+                               if opinions["totalCount"] <= len(opinions["nodes"] or []) else None),
       "merge_commit": (pull["mergeCommit"] or {}).get("oid"),
       "merged_at": pull["mergedAt"], "closed_at": pull["closedAt"],
       "auto_merge": pull["autoMergeRequest"] is not None,
@@ -465,9 +500,11 @@ def run_grant(run, target, outcome, live_head):
   if run["mode"] == "review_fix_merge" and isinstance(successor, dict) and successor.get("head_sha"):
     head = successor["head_sha"]
   item_state = outcome.get("state") or "reviewing"
-  covers_merge = run["mode"] in ("review_merge", "review_fix_merge")
+  # Only a review_merge run merges on its own all-clear. A takeover's repairs are
+  # proposals the owner (or a chat approval) pushes, and the owner merges.
+  covers_merge = run["mode"] in MERGING_MODES
   action = {"review": "private review only", "review_merge": "merge after the owner's Approve verdict",
-            "review_fix_merge": "repair and merge"}.get(run["mode"], run["mode"])
+            "review_fix_merge": TAKEOVER_ACTION}.get(run["mode"], run["mode"])
   waiting = public_merge_blocker(run["mode"], run["options"], outcome)
   settled = next((field for field in MERGE_SETTLEMENTS if outcome.get(field)), None)
   # A run merges only on its own accepted review of the head
@@ -488,7 +525,7 @@ def run_grant(run, target, outcome, live_head):
     status = f"granted (item {item_state})"
   standing = status.startswith("granted (")
   return {"source": f"review run {run['id']}", "chat_id": run["chat_id"], "action": action,
-          "covers_merge": covers_merge, "head_sha": head, "pins_reviewed_base": True, "status": status,
+          "covers_merge": covers_merge, "head_sha": head, "pins_reviewed_base": covers_merge, "status": status,
           "at": run["created_at"],
           "applies_to_live_head": None if live_head is None else (head == live_head and standing)}
 
@@ -595,19 +632,43 @@ def status_approvals(con, pr_id, repos, number, live_head, known_heads):
   return approvals
 
 
+def action_claim(con, chat_id, work_key):
+  """'held', 'used' or 'gone': where the claim an approval was asked under stands for its chat.
+
+  Completing the claim is how the acting chat reports the approved action done
+  (finish_agent_work, which needs the owner's answer first); a released or
+  transferred claim leaves the chat without the action.
+  """
+  row = con.execute("SELECT owner_chat_id, completed_at, released_at FROM agent_work_claims WHERE work_key = ?",
+                    (work_key,)).fetchone()
+  if row is None or row[0] != chat_id or row[2] is not None:
+    return "gone"
+  return "used" if row[1] is not None else "held"
+
+
 def publication_approvals(con, record_ids, live_head):
   approvals = []
   for record_id in record_ids:
     rows = con.execute(
       "SELECT id, chat_id, status, spec_json, answer_json, outcome_json, answered_by, "
       "answered_revision = revision, created_at FROM owner_input_requests "
-      "WHERE spec_json LIKE ? ORDER BY created_at", (f"%github:contribution:{record_id}:%",)).fetchall()
-    for row_id, chat_id, status, spec, answer, outcome, answered_by, current, created_at in rows:
-      match = CONTRIBUTION_APPROVAL_KEY.fullmatch(str(json.loads(spec or "{}").get("work_key") or ""))
+      "WHERE spec_json LIKE ? ORDER BY created_at, id", (f"%github:contribution:{record_id}:%",)).fetchall()
+    keyed = [(row, str(json.loads(row[3] or "{}").get("work_key") or "")) for row in rows]
+    newest = {(row[1], key): row[0] for row, key in keyed}
+    for (row_id, chat_id, status, spec, answer, outcome, answered_by, current, created_at), key in keyed:
+      match = CONTRIBUTION_APPROVAL_KEY.fullmatch(key)
       if not match or match.group(1) != record_id:
         continue
       label, standing = approval_status(status, json.loads(answer or "null"), json.loads(outcome or "null"),
                                         answered_by, current)
+      if standing and newest[chat_id, key] != row_id:
+        label, standing = "approved, but a later request replaced it", False
+      elif standing:
+        claim = action_claim(con, chat_id, key)
+        if claim == "used":
+          label, standing = "approved, already used", False
+        elif claim == "gone":
+          label, standing = "approved, but its chat no longer holds the action", False
       head = match.group(3)
       approvals.append({"source": f"publication approval {row_id}", "chat_id": chat_id,
                         "action": f"publish this version ({match.group(2)})", "covers_merge": False, "head_sha": head,
@@ -640,7 +701,9 @@ def merge_attempts(con, repos, number, now=None):
   now = now or datetime.now(timezone.utc)
   rows = [row for repo in repos for row in con.execute(
     "SELECT work_key, state, armed_at FROM contribution_direct_merge_attempts WHERE work_key LIKE ?",
-    (one_tap_key(repo, number, "%"),))]
+    (one_tap_key(repo, number, "%"),))
+    # LIKE reads "_" in a repository name as any character: keep only this pull request's exact key.
+    if row[0] == one_tap_key(repo, number, row[0].split(":")[-2])]
   # The owner's one-tap merge: only an attempting or unknown one inside its
   # dispatch window may still land (unconfirmed_direct_merge); after it, a new one-tap frees it.
   return [{"source": "one-tap merge", "head_sha": key.split(":")[-2], "state": state, "armed_at": armed_at,
@@ -697,7 +760,7 @@ def snapshot(repo, number, *, db=None, ledger_dir=None):
     checks["rollup_state"] = github.pop("check_rollup")
     value.update({key: github[key] for key in (
       "title", "url", "state", "author", "viewer", "head", "base", "mergeable", "merge_state",
-      "github_review_decision", "merge_commit", "merged_at", "closed_at", "auto_merge", "merge_queue")})
+      "github_review_decision", "changes_requested_by", "merge_commit", "merged_at", "closed_at", "auto_merge", "merge_queue")})
     value["checks"] = checks
     value["behind_by"] = value["ahead_by"] = None
     if github["state"] in ("open", "draft"):
@@ -707,6 +770,8 @@ def snapshot(repo, number, *, db=None, ledger_dir=None):
         value["unknown"].append("more than 100 checks exist and not all were read")
       if not checks["required_list_readable"]:
         value["unknown"].append("the base branch's required-check list is not readable, so checks that never ran cannot be named")
+      if github["changes_requested_by"] is None:
+        value["unknown"].append("more than 100 writers reviewed and not every standing opinion was read")
       if github["mergeable"] not in ("MERGEABLE", "CONFLICTING"):
         value["unknown"].append("GitHub has not finished computing mergeability")
       try:
@@ -807,6 +872,12 @@ def next_step(value):
   moved = review is not None and review["base_moved_since"]
   if moved and applying and all(item.get("pins_reviewed_base") for item in applying):
     blockers.append("its base moved since the review, and the review run that may merge it needs a fresh review of the new base")
+  changes = value.get("changes_requested_by") or []
+  run_only = bool(applying) and all(item["source"].startswith("review run ") for item in applying)
+  if changes and run_only:
+    # The review run's merge asks the PR machine's not_ready_to_merge, which refuses any standing change request.
+    blockers.append(f"{', '.join(changes)} asked for changes and has not approved since, so the review run's "
+                    "merge is refused while that request stands")
   waiting = required["running"] + required["never_ran"]
   if not waiting and rollup in ("PENDING", "EXPECTED"):
     waiting = ["checks that are not required"]
@@ -816,10 +887,15 @@ def next_step(value):
   asked = [item for item in merge_approvals
            if item["status"] == "waiting for the owner" and item["head_sha"] == head]
   own = bool(value.get("author")) and value.get("author") == value.get("viewer")
+  takeovers = [item for item in value.get("approvals") or []
+               if item["source"].startswith("review run ") and not item["covers_merge"]
+               and item["action"] == TAKEOVER_ACTION and item["head_sha"] == head]
   if applying:
     approval = (f"then the guarded merge route may merge head {short(head)}: "
                 f"{applying[-1]['source']} covers this head, and only its own chat "
                 f"({str(applying[-1]['chat_id'])[:8]}) can use it")
+    if run_only:
+      approval += ", while no other agent's job holds the pull request"
   elif asked:
     approval = (f"then merging head {short(head)} waits on {asked[-1]['source']}, already open for the owner "
                 "in that chat, so do not ask again")
@@ -833,6 +909,11 @@ def next_step(value):
     approval = (f"then merging head {short(head)} needs the owner's approval: none recorded here applies to it, "
                 "so once every check on the head passed, cite a message the owner typed in the acting chat "
                 "that covers it, or ask")
+  if takeovers and not applying:
+    approval += (f"; {takeovers[-1]['source']} is a takeover, which never merges: its all-clear only readies "
+                 "the owner's own Merge")
+  if changes and not run_only:
+    approval += f"; {', '.join(changes)} asked for changes and has not approved since"
   if moved:
     approval += ("; its base moved since the review, so a merge that needs a review of the exact base "
                  "(a review run, or a cited message for a pull request in one) needs a fresh one")
@@ -855,7 +936,9 @@ def render(value):
                  f"{short(value['base']['sha'])}{behind}")
     lines.append(f"Merge    GitHub says {str(value['mergeable']).lower()} · state {str(value['merge_state']).lower()}"
                  f" · GitHub review decision {str(value['github_review_decision']).lower()}"
-                 f" · auto-merge {'on' if value['auto_merge'] else 'off'}")
+                 + (f" · changes requested by {', '.join(value['changes_requested_by'])}"
+                    if value.get("changes_requested_by") else "")
+                 + f" · auto-merge {'on' if value['auto_merge'] else 'off'}")
     checks = value["checks"]
     required = checks["required"]
     parts = []
