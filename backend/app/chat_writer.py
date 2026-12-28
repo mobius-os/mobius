@@ -76,6 +76,7 @@ from app.events import (
   TOOL_OUTPUT_INLINE_THRESHOLD,
   build_assistant_message,
   excerpt_tool_output,
+  blocks_have_renderable_content,
   finalize_blocks,
   question_block_key,
 )
@@ -6720,6 +6721,19 @@ class ChatWriterActor:
         if chat.active_assistant_message_id is not None:
           chat.active_assistant_message_id = None
           changed = True
+      # Finalize writes no reply when there is nothing to show (a Stop during a
+      # compaction that opened the turn), so nothing else retires the snapshot
+      # and it would read as an empty reply.
+      live = chat.live_assistant if chat is not None else None
+      if (
+        isinstance(live, dict)
+        and live.get("blocks")
+        and not blocks_have_renderable_content(live["blocks"])
+        and (not cmd.run_token
+             or assistant_message_run_id(live.get("id")) == cmd.run_token)
+      ):
+        chat.live_assistant = None
+        changed = True
       if (
         chat is not None
         and chat.project_id is not None

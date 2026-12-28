@@ -563,13 +563,19 @@ function MsgContentInner({
         )
       }
       if (block.type === 'context_compaction') {
+        const running = block.status === 'running'
+        const live = isActiveAnswer && isStreaming && i === lastEntryIdx
+        // Its turn ended while it ran, so it never took effect. A pause note
+        // after it is that end, not work that proves it finished.
+        const lastWork = finalEntries.findLast(({ item }) => item?.type !== 'error')
+        if (running && !live && i === lastWork?.idx) return null
         return (
           <ContextCompactionMarker
             key={assistantBlockKey(block, i)}
-            running={block.status === 'running'}
-            // Anything after it, or the turn's end, means it is over even when
-            // its own end was never reported.
-            live={isActiveAnswer && isStreaming && i === lastEntryIdx}
+            running={running}
+            // Anything after it means it is over even when its own end was
+            // never reported.
+            live={live}
           />
         )
       }
