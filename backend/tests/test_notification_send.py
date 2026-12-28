@@ -303,6 +303,35 @@ def test_a_failed_save_is_reported_so_the_sender_retries(
   assert sent_pushes == []
 
 
+def test_a_failure_after_the_save_is_not_reported_as_unsaved(
+  client, db, sent_pushes, monkeypatch,
+):
+  """Only a failed save answers 503: a sender retrying a saved, pushed
+  notification without a key would duplicate it."""
+  headers = _app_auth(db, _app(db, "stale-sub-app"))
+
+  def stale_endpoint(_sub, payload):
+    sent_pushes.append(payload)
+    return False
+
+  def cleanup_fails(_session):
+    if sent_pushes:
+      raise OperationalError("DELETE", {}, Exception("database is locked"))
+
+  monkeypatch.setattr("app.push.send_push", stale_endpoint)
+  event.listen(Session, "before_commit", cleanup_fails)
+  try:
+    with pytest.raises(OperationalError):
+      client.post(
+        "/api/notifications/send", headers=headers,
+        json={"title": "Card due", "idempotency_key": "card-11-due"},
+      )
+  finally:
+    event.remove(Session, "before_commit", cleanup_fails)
+
+  assert len(_history(db)) == len(sent_pushes) == 1
+
+
 def test_a_reused_app_id_does_not_inherit_the_old_apps_keys(
   client, db, sent_pushes,
 ):

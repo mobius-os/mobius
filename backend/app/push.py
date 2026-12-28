@@ -165,6 +165,10 @@ def send_push(subscription_info: dict, payload: dict) -> bool:
     raise
 
 
+class NotificationNotSaved(Exception):
+  """The notification's history row was not saved, so nothing was pushed."""
+
+
 @dataclass(frozen=True)
 class _PreparedPush:
   notification_id: str
@@ -288,7 +292,7 @@ def _prepare_owner_notification(
     ).first() is not None:
       return notification_id, None
     raise
-  except Exception:
+  except Exception as exc:
     # Persist failure → SKIP push delivery. Sending a push for a
     # notification that has no history row creates a state-mismatch
     # the user can't reason about (the push exists in their OS but
@@ -310,7 +314,7 @@ def _prepare_owner_notification(
     except Exception:
       pass
     if raise_unsaved:
-      raise
+      raise NotificationNotSaved() from exc
     return notification_id, None
 
   if activity is not None:
@@ -529,8 +533,8 @@ def notify_owner(
   """Save a notification and synchronously deliver its optional Web Push.
   With ``later`` the delivery goes to a worker: for a request whose answer
   matters to someone else, such as a guest joining the owner's project.
-  With ``raise_unsaved`` a failed save raises after its rollback instead of
-  returning an id that has no row."""
+  With ``raise_unsaved`` a failed save raises ``NotificationNotSaved`` after
+  its rollback instead of returning an id that has no row."""
   notification_id, prepared = _prepare_owner_notification(
     db,
     owner_id,

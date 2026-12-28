@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from slowapi import Limiter
 from sqlalchemy import JSON, and_, func, or_
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import activity, models
@@ -22,7 +21,7 @@ from app.deps import (
   require_nondelegated_owner_control,
   require_owner_or_full_access_control,
 )
-from app.push import notify_owner
+from app.push import NotificationNotSaved, notify_owner
 from app.schemas import NotificationOut, NotificationSendRequest
 
 logger = logging.getLogger(__name__)
@@ -151,9 +150,10 @@ def send_notification(
       notification_id=notification_id,
       raise_unsaved=True,
     )
-  except SQLAlchemyError as exc:
+  except NotificationNotSaved as exc:
     # Nothing was saved or pushed. Say so, so the sender retries rather than
-    # treating an id with no row as sent.
+    # treating an id with no row as sent. A failure after the save is not
+    # this: it stays a 500, since a retry without a key would duplicate it.
     raise HTTPException(
       status_code=503, detail="The notification was not saved. Try again.",
     ) from exc
