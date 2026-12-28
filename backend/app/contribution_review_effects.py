@@ -96,7 +96,7 @@ def _is_github_read(args: tuple[str, ...]) -> bool:
     return False
   if args[1:2] == ("graphql",):
     queries = [arg for arg in args if arg.startswith("query=")]
-    return bool(queries) and "--input" not in args and not any(
+    return bool(queries) and not any(arg.startswith("--input") for arg in args) and not any(
       "mutation" in query or query.startswith("query=@") for query in queries)
   if any(arg.startswith(("--method=", "-X")) and arg not in ("-X",) for arg in args):
     return False

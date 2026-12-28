@@ -430,3 +430,24 @@ def test_a_push_refused_after_it_was_armed_drops_the_proposal_and_spends_the_car
   result = apply(db, principal, approval_id, intent)
   assert result["repair"] is None and "checkout changed" in result["blocked"] and "approval" not in result
   assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_a_push_held_by_other_work_hands_the_card_back_only_while_it_still_holds(proposed, monkeypatch, released):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+
+  async def held(*_args, **_kwargs):
+    if released:
+      db.query(models.AgentWorkClaim).filter_by(owner_chat_id=row.chat_id, released_at=None).update(
+        {"released_at": db.get(models.OwnerInputRequest, approval_id).created_at})
+      db.commit()
+    return "Another conversation holds this push."
+
+  monkeypatch.setattr(routes, "_push_repair_once", held)
+  result = apply(db, principal, approval_id, intent)
+  assert result["blocked"] and pushes == []
+  assert ("approval" in result) is not released
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json == ({"status_effect": "spent"} if released else None)

@@ -513,6 +513,7 @@ def test_a_failure_after_a_write_started_keeps_the_card_spent(status_harness, mo
   (("pr", "merge", "1"), False),
   (("api", "-X", "GET", "-X", "POST", "repos/a/b"), False),
   (("api", "graphql", "-f", "query=query{viewer{login}}", "--input", "-"), False),
+  (("api", "graphql", "-f", "query=query{viewer{login}}", "--input=body.json"), False),
 ])
 def test_only_a_recognised_read_leaves_the_watch_unsent(args, read):
   sent = []

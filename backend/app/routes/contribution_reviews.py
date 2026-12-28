@@ -2178,17 +2178,15 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     db.rollback()
     # 502 is the action's own word that its write may have landed: always believed.
     unconfirmed = isinstance(exc, HTTPException) and exc.status_code == 502
-    if unconfirmed or not _chat_action_unsent(db, intent.action, body, watch) or not _still_authorized(authorize):
+    if unconfirmed or not _hand_back(db, row, intent.action, body, watch, authorize):
       raise
-    _unspend_chat_approval(db, row)
     if not isinstance(exc, HTTPException):
       _log.exception("Chat-approved %s of %s#%s failed before anything was sent", intent.action, body.repo, body.number)
       raise HTTPException(503, f"The action failed before it reached GitHub. {APPROVAL_STANDS}") from exc
     detail = ({**exc.detail, "approval": "unspent"} if isinstance(exc.detail, dict)
               else f"{exc.detail} {APPROVAL_STANDS}")
     raise HTTPException(exc.status_code, detail, headers=exc.headers) from exc
-  if intent.action == "repair-push" and _chat_action_unsent(db, intent.action, body, watch):
-    _unspend_chat_approval(db, row)
+  if intent.action == "repair-push" and _hand_back(db, row, intent.action, body, watch, authorize):
     result = {**result, "approval": "unspent"}
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
 
@@ -2197,15 +2195,6 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
 # request or account that changed is refused again, because the approval names the old one.
 APPROVAL_STANDS = ("Nothing was sent to GitHub and the owner's approval is unused: apply it again once "
                    "this clears. If the pull request or account changed, ask again instead.")
-
-
-def _still_authorized(authorize) -> bool:
-  """Whether the approval itself still holds: a withdrawn, replaced or released one is not handed back."""
-  try:
-    authorize()
-  except HTTPException:
-    return False
-  return True
 
 
 def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
@@ -2227,14 +2216,25 @@ def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
   return states == [reviews.REPAIR_PROPOSED]
 
 
-def _unspend_chat_approval(db, row) -> None:
-  """Hand back the spend this apply took; the next apply re-proves every binding."""
+def _hand_back(db, row, action: str, body, watch: WriteWatch, authorize) -> bool:
+  """Undo this apply's spend when nothing was sent and the approval itself still holds.
+
+  A withdrawn, replaced or released approval stays spent. The next apply
+  re-proves every binding.
+  """
+  if not _chat_action_unsent(db, action, body, watch):
+    return False
+  try:
+    authorize()
+  except HTTPException:
+    return False
   db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
     models.OwnerInputRequest.outcome_json.is_not(None)).update(
       # SQL NULL, which the spend's `is_(None)` matches; a bare None would store JSON null.
       {models.OwnerInputRequest.outcome_json: null()}, synchronize_session=False)
   db.commit()
+  return True
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",
