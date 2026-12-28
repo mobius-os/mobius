@@ -2544,7 +2544,7 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
   async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
     db.refresh(row)
     if _review_stop_requested(row):
-      raise HTTPException(409, "This review was stopped. No new evidence admitted.")
+      raise HTTPException(409, f"{_stopped_words(row)}. No new evidence admitted.")
     target = _private_review_target(row, body)
     _assert_independent_reviewer(row, child, target)
     unknown = independent_unknown_keys(body, target)
@@ -2580,7 +2580,7 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
         raise HTTPException(409, "The independent reviewer conversation changed during preflight.")
       db.refresh(row)
       if _review_stop_requested(row):
-        raise HTTPException(409, "This review was stopped during preflight. No new evidence admitted.")
+        raise HTTPException(409, f"{_stopped_words(row)} during preflight. No new evidence admitted.")
       step = _assert_independent_reviewer(row, child, _private_review_target(row, body))
       active = db.query(models.ChatRun.id).filter_by(id=principal.run_id,
         chat_id=principal.chat_id, status="running").first()

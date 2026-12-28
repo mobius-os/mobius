@@ -17,7 +17,9 @@ from app.routes import contribution_reviews as routes
 from tests import owner_input_fixtures as inputs
 from tests.test_contribution_review_admission import owner, refusal, start  # noqa: F401  (fixture)
 from tests.test_contribution_review_runs import ITEM, TARGET, report, setup, snapshot_owning_chat  # noqa: F401  (fixture)
-from tests.test_contribution_review_only_revision import start_private_reviewer, take_up
+from tests.test_contribution_respond_chat_job import respond_chat, working  # noqa: F401  (fixture)
+from tests.test_contribution_review_only_revision import report_clear, start_private_reviewer, take_up
+from tests.test_contribution_review_runs import settle_fixture_review
 
 
 FROZEN = {"provider": "gemini", "model": "gemini-3-pro", "reasoning_effort": "high"}
@@ -271,3 +273,36 @@ def test_the_app_release_route_answers_its_owning_chat_over_http(client, chat, d
   db.expire_all()
   saved = db.get(models.ContributionReviewRun, "app-run").outcomes_json[routes.REVIEW_STOP_KEY]
   assert saved["released_by_owning_chat"] is True
+
+
+def test_a_released_runs_late_reviewer_report_says_its_chat_released_it(setup, monkeypatch):  # noqa: F811
+  db, row, parent, body = take_up(setup, monkeypatch)
+  asyncio.run(routes.take_up_review_only_revision(1, row.id, body, db, parent))
+  child = start_private_reviewer(db, row, parent, body, monkeypatch)
+  assert asyncio.run(routes.release_review(1, row.id, db, parent))["released"] is True
+
+  with pytest.raises(HTTPException) as refused:
+    report_clear(db, row, parent, child, body.head_sha, body.base_sha, monkeypatch)
+
+  assert (refused.value.status_code, refused.value.detail) == (
+    409, "This review was released by its own chat. No new evidence admitted.")
+
+
+def test_releasing_a_run_already_stopped_keeps_the_stop_as_it_was(setup):  # noqa: F811
+  db, row, agent = setup
+  domain.save_outcome(db, row, routes.REVIEW_STOP_KEY, {"state": "requested", "actor": "owner"})
+  assert release(db, agent)["released"] is True
+  db.refresh(row)
+  assert not row.outcomes_json[routes.REVIEW_STOP_KEY].get("released_by_owning_chat")
+  assert routes._stopped_words(row) == "This review was stopped"
+
+
+def test_an_apps_agent_lookup_names_the_respond_chat_holding_the_pr(owner, working):  # noqa: F811
+  db, fixture_run, principal, _ = owner
+  settle_fixture_review(db, fixture_run)
+  working.add(respond_chat(db).id)
+  named = routes._pr_job(db, principal.owner.id, "example/project", 7, app_id=1, name_holder=True)
+  assert named["chat_id"] == "respond-7" and named["held_by"] == "Chat respond-7 holds it."
+  assert machine.job_busy(named) == f"{machine.JOB_BUSY} Chat respond-7 holds it."
+  # The owner's own lookup keeps the plain words.
+  assert "held_by" not in routes._pr_job(db, principal.owner.id, "example/project", 7, app_id=1)
