@@ -121,8 +121,19 @@ saved run is never restarted under changed defaults; repeating the same saved
 request returns its existing run. Starting re-reads each PR and asks the PR
 machine: a review of the owner's own PR is a private check, and `review_merge`
 is refused on it. One agent works on a PR at a time: a start is refused ("An
-agent is already working on this PR.") while another run's agent works on it or
-waits on the owner's answer; a stopped or interrupted run holds nothing.
+agent is already working on this PR.", naming the review run and chat that hold
+it) while another run's agent works on it or waits on the owner's answer; a
+stopped, interrupted or released run holds nothing.
+
+A run is frozen to the model choice it started with. After its chat switches
+provider, model or effort, the run refuses further outcomes ("model choice
+changed"), and Stop from the chat itself would end your own turn. From the
+owning chat, `POST /api/github/review-runs/<run>/release` (an app's run:
+`/api/github/contributions/<app id>/review-runs/<run>/release`) lets go of it: the run admits no
+new evidence, verdict or public action and holds none of its PRs, and the
+chat, its Goal and its cards stay as they are. Releasing records no outcome and
+approves nothing; an attempt already sent keeps its fence until `/observe`
+settles it. Then start a fresh run under the new choice.
 
 ## Execute the returned run
 

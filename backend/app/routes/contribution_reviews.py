@@ -1256,8 +1256,9 @@ def _never_started(db, row) -> bool:
 def _run_job(db, row, repo, number) -> dict | None:
   job = _job_on_pull(_run_view(db, row), repo, number)
   if job and job["state"] == "running" and _never_started(db, row):
-    return {**job, "state": "stalled"}
-  return job
+    job = {**job, "state": "stalled"}
+  # The holder's chat, so a refusal can say where to settle the run (pr_machine.job_busy).
+  return {**job, "chat_id": row.chat_id} if job else None
 
 
 def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None) -> dict | None:
@@ -1393,7 +1394,9 @@ def _parent(db, row, principal):
   frozen = row.options_json or {}
   chat = db.query(models.Chat).populate_existing().filter_by(id=row.chat_id).first()
   if not _frozen_model_matches(frozen, chat):
-    raise HTTPException(409, "The owning conversation's model choice changed. This frozen workflow cannot continue under a different choice.")
+    raise HTTPException(409, "The owning conversation's model choice changed. This frozen workflow cannot "
+                             "continue under a different choice. Release it (POST /api/github/review-runs/"
+                             f"{row.id}/release) and start a fresh run under the new choice.")
 
 
 @router.post("/api/github/review-runs", dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)])
@@ -1483,6 +1486,54 @@ async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get
       _log.exception("repair checkout GC failed after Stop for review run %s", run_id)
   db.refresh(row)
   return {"stopped": parent_stopped and children_stopped, "run": _run_view(db, row)}
+
+
+async def release_review(app_id: int | None, run_id: str, db: Session, principal: Principal):
+  """The owning chat lets go of its own run: its PRs are free for a fresh run.
+
+  The way out when the run can no longer continue (its frozen model choice
+  no longer matches the chat, after a provider or model switch) and Stop
+  would end the caller's own turn. It saves the same revocation Stop saves,
+  so the run admits no new evidence, verdict or public action and holds no
+  PR, whatever model it was frozen with; it records no outcome, authorizes
+  nothing, and leaves the chat, its Goal and its cards as they are. A
+  public attempt already on its way keeps its receipt and fence until
+  /observe settles it.
+  """
+  row = _row(db, app_id, run_id, principal)
+  if principal.delegation_id is not None or principal.chat_id != row.chat_id:
+    raise HTTPException(403, "Only this review's owning conversation may release it. "
+                             "From another chat, stop it instead.")
+  require_account_owner(principal)
+  if not db.query(models.ChatRun.id).filter_by(id=principal.run_id, chat_id=row.chat_id,
+                                               status="running").first():
+    raise HTTPException(409, "This conversation's turn is no longer live. Nothing was released.")
+  async with chat_queue.get_transition_lock(f"review-admission:{run_id}"):
+    db.refresh(row)
+    if not _review_stop_requested(row):
+      reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": "agent",
+                                                      "released_by_owning_chat": True})
+  if row.mode == "review_fix_merge":
+    try:
+      async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
+        db.refresh(row)
+        await settled.run_settled(repair_actions.sweep_checkout_receipts_once)
+    except Exception:
+      _log.exception("repair checkout GC failed after release of review run %s", run_id)
+  db.refresh(row)
+  return {"released": True, "run": _run_view(db, row)}
+
+
+@router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/release", dependencies=[Depends(reject_cross_site)])
+async def app_release_review(app_id: int, run_id: str, db: Session = Depends(get_db),
+                             principal: Principal = Depends(get_agent_run_principal)):
+  return await release_review(app_id, run_id, db, principal)
+
+
+@router.post("/api/github/review-runs/{run_id}/release", dependencies=[Depends(reject_cross_site)])
+async def core_release_review(run_id: str, db: Session = Depends(get_db),
+                              principal: Principal = Depends(get_agent_run_principal)):
+  return await release_review(None, run_id, db, principal)
 
 
 class VerdictDecision(PullIdentity):
@@ -3129,7 +3180,7 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
         # in the same instant is the accepted, narrow race.
         job = _pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id)
         if job and job["state"] != "stalled":
-          raise HTTPException(409, pr_machine.JOB_BUSY)
+          raise HTTPException(409, pr_machine.job_busy(job))
       root_id = parent_root_run_id(db, row.chat_id, require_active=True)
       if not root_id:
         raise HTTPException(409, "The owning review stopped before reviewer admission.")

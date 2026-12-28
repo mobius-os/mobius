@@ -51,12 +51,21 @@ def refusal(db, owner_principal, **kwargs):
   return error.value.status_code, error.value.detail
 
 
+def held_by(run_id, chat_id):
+  """The busy refusal, naming the run and chat that hold the PR."""
+  return (f"An agent is already working on this PR. Review run {run_id} in chat {chat_id} holds it; "
+          "that chat can release its run (POST /api/github/review-runs/<run>/release), or stop it from another chat.")
+
+
+HELD_BY_FIXTURE = held_by("batch", "review-chat")
+
+
 def test_second_run_on_same_pr_is_refused(owner):
   db, fixture_run, principal, started = owner
-  assert refusal(db, principal) == (409, "An agent is already working on this PR.")
+  assert refusal(db, principal) == (409, HELD_BY_FIXTURE)
   settle_fixture_review(db, fixture_run)
   first = start(db, principal)
-  assert refusal(db, principal, request_id="another-request") == (409, "An agent is already working on this PR.")
+  assert refusal(db, principal, request_id="another-request") == (409, held_by(first["run"]["id"], first["run"]["chat_id"]))
   assert start(db, principal)["run"]["id"] == first["run"]["id"]  # The same request still returns its run.
   assert len(started) == 1 and db.query(models.ContributionReviewRun).count() == 2
 

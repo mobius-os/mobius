@@ -202,7 +202,7 @@ def test_a_live_private_reviewer_holds_the_pr_until_it_reports(setup, monkeypatc
   child = start_private_reviewer(db, row, parent, body, monkeypatch)
   monkeypatch.setattr(routes, "_has_next_move", lambda *_: True)
   assert row.outcomes_json[reviews.key(ITEM)]["state"] == "needs_you"
-  assert routes._pr_job(db, row.owner_id, ITEM["repo"], ITEM["number"]) == {"state": "running", "run_id": row.id}
+  assert routes._pr_job(db, row.owner_id, ITEM["repo"], ITEM["number"]) == {"state": "running", "run_id": row.id, "chat_id": row.chat_id}
   # A reviewer that died with nothing left to move the chat holds nothing.
   monkeypatch.setattr(routes, "_has_next_move", lambda *_: False)
   assert routes._pr_job(db, row.owner_id, ITEM["repo"], ITEM["number"])["state"] == "stalled"
@@ -218,7 +218,7 @@ def test_a_private_reviewer_is_refused_while_another_agent_holds_the_pr(setup, m
   monkeypatch.setattr(routes, "_pr_job", lambda *_a, **_k: {"state": "running", "run_id": "other-run"})
   with pytest.raises(HTTPException) as refused:
     start_private_reviewer(db, row, parent, body, monkeypatch)
-  assert (refused.value.status_code, refused.value.detail) == (409, "An agent is already working on this PR.")
+  assert (refused.value.status_code, refused.value.detail) == (409, "An agent is already working on this PR.")  # no chat named
   assert "reviewer_steps" not in row.outcomes_json[reviews.key(ITEM)]
 
 

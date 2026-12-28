@@ -387,6 +387,23 @@ def _open_threads(facts: dict) -> int:
   return facts.get("openThreads") or 0
 
 
+def job_busy(job) -> str:
+  """JOB_BUSY naming the review run and chat that hold the PR, when the job fact says.
+
+  Only the refusal an effect returns (``action_blocker``) names them, so the
+  caller can find the holder; ``decide`` keeps the plain words the app's
+  own machine shows.
+  """
+  job = _record(job) or {}
+  run, chat = job.get("run_id"), job.get("chat_id")
+  if run and chat:
+    return (f"{JOB_BUSY} Review run {run} in chat {chat} holds it; that chat can release "
+            "its run (POST /api/github/review-runs/<run>/release), or stop it from another chat.")
+  if chat:
+    return f"{JOB_BUSY} Chat {chat} holds it."
+  return JOB_BUSY
+
+
 def _job_idle(facts: dict) -> str:
   # A stalled job holds nothing: starting again (or another job) is the way out of it.
   job = _record(facts.get("job"))
@@ -649,4 +666,4 @@ def action_blocker(facts: dict, action_id: str) -> str:
   if action is None:
     role = "author" if facts.get("role") == "author" else "reviewer"
     return f"You can’t do that as the {role} of this PR."
-  return action["reason"]
+  return job_busy(facts.get("job")) if action["reason"] == JOB_BUSY else action["reason"]

@@ -335,7 +335,8 @@ def test_merge_card_is_not_made_while_an_agent_is_working_on_the_pull_request(cl
   respond_chat(db, scope=f"contribute-address:{NAME}#{NUMBER}", pending_question_id="question-1")
   body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
   response = client.post("/api/github/pulls/status-approval", json=body, headers=auth)
-  assert (response.status_code, response.json()["detail"]) == (409, "An agent is already working on this PR.")
+  assert (response.status_code, response.json()["detail"]) == (
+    409, "An agent is already working on this PR. Chat respond-7 holds it.")
   assert db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id).count() == 0
 
 
