@@ -316,9 +316,9 @@ test('every blurred surface keeps the standard backdrop-filter after minificatio
 })
 
 test('inside the composer, cards, menu tiles and hovered subtitles stay distinct from the new fills', () => {
-  // An attached file's card fills almost exactly like the see-through field,
-  // so its edge is drawn from the text colour, as the field's own rim is.
-  assert.match(css, /\n\.chat__pill \.chat__attach-card--file:not\(\.chat__attach-card--error\) \{ border-color: color-mix\(in srgb, var\(--text\) 13%, transparent\); \}/,
+  // An attached file or image card fills almost exactly like the see-through
+  // field, so its edge is drawn from the text colour, as the field's own rim is.
+  assert.match(css, /\n\.chat__pill \.chat__attach-card:not\(\.chat__attach-card--error\) \{ border-color: color-mix\(in srgb, var\(--text\) 13%, transparent\); \}/,
     'a failed upload keeps its danger edge')
   assert.match(css, /\n\.chat__attach-card--error \{\s*border-color: color-mix\(in srgb, var\(--danger\) 55%, transparent\);\s*\}/)
   // The Brain menu's Artifacts row uses the menu's own fill, hover and tile.

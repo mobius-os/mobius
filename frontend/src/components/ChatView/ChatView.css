@@ -4205,10 +4205,10 @@
 .chat__attach-card--error {
   border-color: color-mix(in srgb, var(--danger) 55%, transparent);
 }
-/* In the see-through field the card's fill nearly matches the field's, so its
-   edge is drawn from the text colour, like the field's own rim. A failed
-   upload keeps its danger edge, its only visible error cue. */
-.chat__pill .chat__attach-card--file:not(.chat__attach-card--error) { border-color: color-mix(in srgb, var(--text) 13%, transparent); }
+/* In the see-through field a card's fill nearly matches the field's, so a
+   file or image card's edge is drawn from the text colour, like the field's
+   own rim. A failed upload keeps its danger edge, its only visible error cue. */
+.chat__pill .chat__attach-card:not(.chat__attach-card--error) { border-color: color-mix(in srgb, var(--text) 13%, transparent); }
 
 .chat__attach-card-preview-error {
   width: 100%;

@@ -562,8 +562,8 @@ def test_composed_states_read_at_4_5_on_their_real_backgrounds(mode):
 
 
 @pytest.mark.parametrize("mode", ["dark", "light"])
-def test_an_attached_file_card_keeps_a_visible_edge_in_the_see_through_field(mode):
-  """The card's fill nearly matches the field's, so its edge carries its outline.
+def test_an_attached_card_keeps_a_visible_edge_in_the_see_through_field(mode):
+  """A file or image card's fill nearly matches the field's, so its edge carries its outline.
 
   The edge is drawn from the text colour and must stand out from the field more
   clearly than the theme's --border-light hairline would, and by at least 1.2:1.
@@ -572,7 +572,7 @@ def test_an_attached_file_card_keeps_a_visible_edge_in_the_see_through_field(mod
   chat = "components/ChatView/ChatView.css"
   field = _over(_eval_color(_prop(_rule("index.css", ".drawer, .chat__input-row"), "--composer-fill"), palette),
                 _eval_color("var(--bg)", palette))
-  edge = _over(_eval_color(_prop(_rule(chat, ".chat__pill .chat__attach-card--file:not(.chat__attach-card--error)"), "border-color"), palette),
+  edge = _over(_eval_color(_prop(_rule(chat, ".chat__pill .chat__attach-card:not(.chat__attach-card--error)"), "border-color"), palette),
                _eval_color(field, palette))
   hairline = _over(_eval_color("var(--border-light)", palette), _eval_color(field, palette))
   ratio = _contrast(edge, field)
