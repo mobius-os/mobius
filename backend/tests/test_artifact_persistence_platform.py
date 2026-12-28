@@ -1,6 +1,8 @@
 """Security invariants for publication ownership and artifact persistence."""
 
+import asyncio
 import json
+import logging
 import os
 import shutil
 import stat
@@ -1445,19 +1447,15 @@ def test_a_refused_move_keeps_the_projects_link(client, auth):
 def _guest_headers(client, monkeypatch) -> dict:
   from app.database import SessionLocal
   from app.routes.browser_access import _limiter
-  from tests.browser_access_fixtures import link_grant
+  from tests.browser_access_fixtures import sign_in
 
   _limiter.reset()
   monkeypatch.setattr(get_settings(), "frontend_origin", "https://shared.example")
   client.base_url = "https://shared.example"
   client.headers["Origin"] = "https://shared.example"
   with SessionLocal() as db:
-    _, secret = link_grant(db, db.query(models.Owner).one(), "Guest")
-  response = client.post(
-    "/api/connect/browser-access/session/redeem", json={"invite": secret},
-  )
-  assert response.status_code == 200, response.text
-  return {"Authorization": "Bearer " + response.json()["access_token"]}
+    _, token, _ = sign_in(client, db)
+  return {"Authorization": "Bearer " + token}
 
 
 def _app_frame(client, headers, app_id: int) -> dict:
@@ -1515,3 +1513,130 @@ def test_the_apps_own_token_can_delete_its_published_project(client, auth):
 
   assert response.status_code == 204, response.text
   assert read_publication_record(get_settings(), token).state == "revoked"
+
+
+def _sweep_orphans(db) -> int:
+  return asyncio.run(
+    publication_route.revoke_orphaned_project_publications(get_settings(), db),
+  )
+
+
+def _app_storage(app_id: int) -> Path:
+  return Path(get_settings().data_dir) / "apps" / str(app_id)
+
+
+def test_startup_revokes_links_whose_project_folder_was_already_gone(
+  client, auth, db, caplog,
+):
+  """A folder removed before storage revoked links on delete left its link
+  serving forever; the startup sweep takes it down and keeps the rest."""
+  from types import SimpleNamespace
+
+  from app import startup
+
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-orphan", "<h1>folder gone</h1>")
+  _seed_site(app_id, "tip-kept", "<h1>folder kept</h1>")
+  orphan = _publish(client, auth, app_id, "tip-orphan")
+  kept = _publish(client, auth, app_id, "tip-kept")
+  shutil.rmtree(_app_storage(app_id) / "projects" / "tip-orphan")
+  assert client.get(f"/sites/{orphan}/").status_code == 200
+
+  assert "revoke orphaned project publications" in [
+    task.name for task in startup.DATABASE_STARTUP_TASKS
+  ]
+  with caplog.at_level(logging.WARNING):
+    asyncio.run(startup._revoke_orphaned_project_publications(SimpleNamespace(
+      settings=get_settings(), logger=logging.getLogger("test"),
+    )))
+
+  # Seen at the default level, since the revocation is permanent.
+  assert any(
+    record.levelno == logging.WARNING and "tip-orphan" in record.getMessage()
+    for record in caplog.records
+  )
+  assert read_publication_record(get_settings(), orphan).state == "revoked"
+  assert client.get(f"/sites/{orphan}/").status_code == 404
+  assert read_publication_record(get_settings(), kept).state == "active"
+  assert client.get(f"/sites/{kept}/").status_code == 200
+  assert _sweep_orphans(db) == 0
+  assert read_publication_record(get_settings(), kept).state == "active"
+
+
+def test_orphan_sweep_leaves_links_it_cannot_prove_orphaned(client, auth, db):
+  settings = get_settings()
+  app_id = _create_app(client, auth)
+  nonce = db.query(models.App).filter(models.App.id == app_id).one().token_nonce
+  _seed_site(app_id, "tip-live", "<h1>live</h1>")
+  live = _publish(client, auth, app_id, "tip-live")
+  older = publication.new_publication_record(
+    "ab" * 16, app_id, "0" * 32, "tip-old", state="active",
+  )
+  stopped = publication.new_publication_record(
+    "cd" * 16, app_id, nonce, "tip-stopped", state="revoked",
+  )
+  whole_app = publication.new_publication_record(
+    "ef" * 16, app_id, nonce, None, state="active",
+  )
+  for record in (older, stopped, whole_app):
+    publication.create_publication_record(settings, record)
+
+  deleted_id = _create_app(client, auth, name="artifact-deleted")
+  _seed_site(deleted_id, "tip-deleted", "<h1>deleted app</h1>")
+  deleted = _publish(client, auth, deleted_id, "tip-deleted")
+  shutil.rmtree(_app_storage(deleted_id) / "projects")
+  row = db.query(models.App).filter(models.App.id == deleted_id).one()
+  row.deleted_at = now_naive_utc()
+  db.commit()
+
+  unmounted_id = _create_app(client, auth, name="artifact-unmounted")
+  _seed_site(unmounted_id, "tip-unmounted", "<h1>storage missing</h1>")
+  unmounted = _publish(client, auth, unmounted_id, "tip-unmounted")
+  shutil.rmtree(_app_storage(unmounted_id))
+
+  # A projects folder moved to another disk and linked back, unmounted now.
+  linked_id = _create_app(client, auth, name="artifact-linked")
+  _seed_site(linked_id, "tip-linked", "<h1>projects linked away</h1>")
+  linked = _publish(client, auth, linked_id, "tip-linked")
+  shutil.rmtree(_app_storage(linked_id) / "projects")
+  (_app_storage(linked_id) / "projects").symlink_to(
+    _app_storage(linked_id).parent / "missing-disk" / "projects",
+    target_is_directory=True,
+  )
+
+  assert _sweep_orphans(db) == 0
+
+  states = {
+    token: read_publication_record(settings, token).state
+    for token in (live, older.token, stopped.token, whole_app.token,
+                  deleted, unmounted, linked)
+  }
+  assert states == {
+    live: "active", older.token: "active", stopped.token: "revoked",
+    whole_app.token: "active", deleted: "active", unmounted: "active",
+    linked: "active",
+  }
+
+
+def test_orphan_sweep_retries_a_link_it_failed_to_revoke(
+  client, auth, db, monkeypatch,
+):
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-stuck", "<h1>folder gone</h1>")
+  token = _publish(client, auth, app_id, "tip-stuck")
+  shutil.rmtree(_app_storage(app_id) / "projects" / "tip-stuck")
+  real_replace = publication_route.replace_publication_record
+
+  def _fail(*_args, **_kwargs):
+    raise OSError("simulated registry write failure")
+
+  monkeypatch.setattr(publication_route, "replace_publication_record", _fail)
+  assert _sweep_orphans(db) == 0
+  assert read_publication_record(get_settings(), token).state == "active"
+
+  monkeypatch.setattr(
+    publication_route, "replace_publication_record", real_replace,
+  )
+  assert _sweep_orphans(db) == 1
+  assert read_publication_record(get_settings(), token).state == "revoked"
+  assert client.get(f"/sites/{token}/").status_code == 404
