@@ -3522,39 +3522,49 @@ def _nested_checkouts_under(worktree: Path) -> list[str]:
 
 
 def _is_worktree_of(repo: Path, path: Path) -> bool:
-  """Whether ``path`` is a worktree this clone made, still registered or not.
+  """Whether the folder at ``path`` is certainly a worktree this clone made.
 
-  The candidate sits among the owner's own folders, so its name alone never
-  proves that it may be deleted."""
+  The candidate sits among the owner's own folders, so neither its name nor
+  Git still listing that path proves it may be deleted. Git links a worktree
+  both ways, and both must agree: its ``.git`` names a record of this clone,
+  and that record names this very folder. Anything less is not ours."""
+  if path.is_symlink():
+    return False
+  here = path.parent.resolve() / path.name
   try:
-    link = (path / ".git").read_text(encoding="utf-8", errors="surrogateescape")
+    link = (here / ".git").read_text(encoding="utf-8", errors="surrogateescape")
+    if not link.startswith("gitdir: "):
+      return False
+    record = (here / link.removeprefix("gitdir: ").strip()).resolve()
+    if record.parent != (repo / ".git" / "worktrees").resolve():
+      return False
+    back = (record / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").strip()
   except OSError:
-    link = ""
-  if link.startswith("gitdir: "):
-    admin = Path(link.removeprefix("gitdir: ").strip())
-    if admin.parent.resolve() == (repo / ".git" / "worktrees").resolve():
-      return True
-  # A copy whose .git link was lost is still ours while Git lists it.
-  listed = subprocess.run(
-    ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
-    capture_output=True, check=False, timeout=_GIT_TIMEOUT, env=_scrubbed_git_env(repo),
-  )
-  return b"worktree " + os.fsencode(path.resolve()) in listed.stdout.split(b"\0")
+    return False
+  return (record / back).parent.resolve() == here
 
 
 def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
   """Remove the resolver's copy (the update candidate worktree) whole, only
   while it is this clone's worktree and no Git checkout is inside it
-  (``_nested_checkouts_under``). Otherwise nothing is removed and this returns
-  False: the folder stays where it is."""
-  if os.path.lexists(worktree) and not _is_worktree_of(repo, worktree):
-    log.warning("platform: kept %s; it is not an update copy", worktree)
+  (``_nested_checkouts_under``). True once nothing is left at the path."""
+  if not os.path.lexists(worktree):
+    app_git.remove_overlay_worktree(repo, worktree)  # prunes a stale record
+    return True
+  if not _is_worktree_of(repo, worktree):
+    log.warning("platform: kept %s; it is not certainly an update copy", worktree)
     return False
-  if worktree.is_dir() and (nested := _nested_checkouts_under(worktree)):
+  if nested := _nested_checkouts_under(worktree):
     log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
     return False
   app_git.remove_overlay_worktree(repo, worktree)
-  return True
+  return not os.path.lexists(worktree)
+
+
+def _kept_copy_error(repo: Path, *paths: Path) -> PlatformUpdateError:
+  """Why a resolver's copy was kept, as the error its owner can act on."""
+  nested = any(_is_worktree_of(repo, path) and _nested_checkouts_under(path) for path in paths)
+  return PlatformUpdateError("resolver_nested_checkout" if nested else "update_copy_path_taken")
 
 
 def _remove_resolver_copies(repo: Path) -> bool:
@@ -3566,11 +3576,9 @@ def _remove_resolver_copies(repo: Path) -> bool:
 
 def _clear_for_new_candidate(repo: Path) -> Path:
   """The path for a new candidate, with every earlier one gone; else a refusal."""
-  worktree = _overlay_candidate_path(repo)
   if not _remove_resolver_copies(repo):
-    taken = os.path.lexists(worktree) and not _is_worktree_of(repo, worktree)
-    raise PlatformUpdateError("update_copy_path_taken" if taken else "resolver_nested_checkout")
-  return worktree
+    raise _kept_copy_error(repo, *_overlay_candidate_locations(repo))
+  return _overlay_candidate_path(repo)
 
 
 def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
@@ -6221,7 +6229,7 @@ def _drop_parked_resolution(repo: Path) -> None:
   parked = flag.get("overlay") or {}
   worktree = _parked_worktree(repo, parked)
   if not _remove_resolver_copy(repo, worktree):
-    raise PlatformUpdateError("resolver_nested_checkout")
+    raise _kept_copy_error(repo, worktree)
   CONFLICT_FLAG.unlink(missing_ok=True)
   _restore_working_edits(repo, _local_branch(repo))
   if parked.get("replay"):

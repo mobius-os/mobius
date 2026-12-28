@@ -712,13 +712,53 @@ def test_an_owners_folder_with_the_candidates_name_is_never_deleted(clone_env):
   assert not pu.CONFLICT_FLAG.exists()
 
 
-def test_a_candidate_that_lost_its_git_link_is_still_ours_to_clear(clone_env):
+@pytest.mark.parametrize("fake", ["copied link", "stale registration", "symlink", "other clone"])
+def test_only_a_folder_git_links_both_ways_counts_as_the_update_copy(clone_env, tmp_path, fake):
+  # A copied .git file, a path Git still lists after its worktree went, a link
+  # to another worktree or another clone's worktree must never be deleted.
   origin, platform = clone_env
   candidate = _park_foo_conflict(origin, platform)
-  (candidate / ".git").unlink()
+  assert pu._is_worktree_of(platform, candidate)
+  moved = tmp_path / "moved"
+  if fake == "copied link":
+    link = (candidate / ".git").read_text()
+    _git(platform, "worktree", "move", str(candidate), str(moved))
+    candidate.mkdir()
+    (candidate / ".git").write_text(link)
+  elif fake == "stale registration":
+    candidate.rename(moved)
+    candidate.mkdir()
+    assert candidate in _registered_worktrees(platform)
+  elif fake == "symlink":
+    _git(platform, "worktree", "move", str(candidate), str(moved))
+    candidate.symlink_to(moved)
+  else:
+    _git(platform, "worktree", "move", str(candidate), str(moved))
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", "-q", str(origin), str(other))
+    _git(other, "worktree", "add", "--detach", "-q", str(candidate))
+  (candidate / "mine.txt").write_text("keep me\n")
 
+  assert not pu._is_worktree_of(platform, candidate)
+  with pytest.raises(pu.PlatformUpdateError, match="^update_copy_path_taken$"):
+    pu.abandon_platform_overlay_update(platform)
+  assert (candidate / "mine.txt").read_text() == "keep me\n"
+  assert pu.CONFLICT_FLAG.exists()  # Still parked: moving the folder away lets it go on.
+
+  if candidate.is_symlink():
+    candidate.unlink()
+  else:
+    candidate.rename(tmp_path / "set-aside")
   assert pu.abandon_platform_overlay_update(platform) == "abandoned"
-  assert not candidate.exists()
+
+
+def test_a_copy_that_cannot_be_removed_refuses_a_new_park(clone_env, monkeypatch):
+  origin, platform = clone_env
+  candidate = _park_foo_conflict(origin, platform)
+  monkeypatch.setattr(pu.app_git, "remove_overlay_worktree", lambda *_args: None)
+  with pytest.raises(pu.PlatformUpdateError, match="^update_copy_path_taken$"):
+    pu._clear_for_new_candidate(platform)
+  assert candidate.exists()
 
 
 def test_a_new_park_clears_a_stale_candidate_left_inside_git(clone_env):

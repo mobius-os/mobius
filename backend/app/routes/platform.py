@@ -129,9 +129,9 @@ _PLAN_ERROR_MESSAGES = {
     "then try again; nothing was changed."
   ),
   "update_copy_path_taken": (
-    "A folder named platform-update-candidate already sits beside Möbius's own "
-    "source, and an update did not make it. Move or rename it, then update "
-    "again; nothing was changed."
+    "The folder where an update puts its merge copy (platform-update-candidate, "
+    "beside Möbius's own source) holds something Möbius cannot safely remove. "
+    "Move or rename that folder, then try again; nothing was changed."
   ),
 }
 
