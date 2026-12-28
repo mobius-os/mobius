@@ -88,7 +88,8 @@
 .shared-app__invite-link .m-input { flex: 1; }
 
 .shared-app__access { flex: 1 0 100%; }
-.shared-app__access .share-people { max-height: 40dvh; overflow: auto; margin-top: 0; }
+/* The room at the sides is for the focus ring of the role at the edge. */
+.shared-app__access .share-people { max-height: 40dvh; overflow: auto; margin: 0 -4px; padding-inline: 4px; }
 .shared-app__role { display: inline-flex; align-items: center; gap: 4px; min-height: 34px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
 .shared-app__role:hover { color: var(--text); }
 .shared-app__role-menu { margin: 0; min-width: 148px; padding: 6px; color: var(--text); }
