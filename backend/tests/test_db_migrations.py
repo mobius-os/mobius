@@ -32,7 +32,7 @@ def _new_database(path: Path):
   return eng
 
 
-def test_a_v0_0_4_database_upgrades_to_current_orm(tmp_path, monkeypatch):
+def test_a_floor_database_upgrades_to_current_orm(tmp_path, monkeypatch):
   """The real boot order must close every ORM gap on an existing install.
 
   Fresh databases are insufficient evidence because ``create_all`` creates

@@ -201,5 +201,21 @@ def test_the_floor_is_read_from_data_floor():
   assert guard.floor_ids(guard.FLOOR.read_text(encoding="utf-8"), source="data_floor.py") == (
     FLOOR_MIGRATIONS
   )
-  with pytest.raises(SystemExit):
-    guard.floor_ids("FLOOR_MIGRATIONS = frozenset(compute())\n", source="computed.py")
+  for source in (
+    "FLOOR_MIGRATIONS = frozenset(compute())\n",
+    'FLOOR_MIGRATIONS = frozenset({"a", "b"})\nFLOOR_MIGRATIONS = FLOOR_MIGRATIONS - {"b"}\n',
+    'FLOOR_MIGRATIONS = frozenset({"a", "b"})\nFLOOR_MIGRATIONS -= {"b"}\n',
+  ):
+    with pytest.raises(SystemExit):
+      guard.floor_ids(source, source="unreadable.py")
+
+
+def test_a_floor_id_is_never_registered_again():
+  guard = _migration_guard()
+  floor = frozenset({"0001_initial"})
+  assert guard.floor_entry_error({"0002_above": "two"}, {"0002_above": "two"}, floor) is None
+  # Raising the floor over migrations still registered is the first step.
+  assert guard.floor_entry_error({"0001_initial": "one"}, {"0001_initial": "one"}, floor) is None
+  assert "0001_initial is at the upgrade floor" in guard.floor_entry_error(
+    {"0002_above": "two"}, {"0002_above": "two", "0001_initial": "new"}, floor,
+  )

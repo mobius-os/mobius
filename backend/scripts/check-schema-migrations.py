@@ -80,19 +80,25 @@ def floor_ids(raw: str, *, source: str) -> frozenset[str]:
     module = ast.parse(raw, filename=source)
   except SyntaxError as exc:
     fail(f"cannot parse {source}: {exc}")
-  for node in module.body:
-    if (
-      isinstance(node, ast.Assign)
-      and any(isinstance(t, ast.Name) and t.id == "FLOOR_MIGRATIONS" for t in node.targets)
-    ):
-      try:
-        value = ast.literal_eval(node.value.args[0] if isinstance(node.value, ast.Call) else node.value)
-      except (ValueError, IndexError, AttributeError):
-        break
-      if isinstance(value, (set, frozenset)) and all(isinstance(v, str) for v in value):
-        return frozenset(value)
-      break
-  fail(f"{source} must define FLOOR_MIGRATIONS as a literal frozenset of IDs")
+  # A second binding would change the set the server uses, unseen here.
+  bindings = [
+    node for node in ast.walk(module)
+    if isinstance(node, ast.Name) and node.id == "FLOOR_MIGRATIONS"
+    and not isinstance(node.ctx, ast.Load)
+  ]
+  assigned = [
+    node.value for node in module.body
+    if isinstance(node, ast.Assign) and node.targets == bindings
+  ]
+  if assigned:
+    value = assigned[0]
+    try:
+      value = ast.literal_eval(value.args[0] if isinstance(value, ast.Call) else value)
+    except (ValueError, IndexError):
+      value = None
+    if isinstance(value, (set, frozenset)) and all(isinstance(v, str) for v in value):
+      return frozenset(value)
+  fail(f"{source} must define FLOOR_MIGRATIONS once, as a literal frozenset of IDs")
 
 
 def _dependency_nodes(
@@ -238,6 +244,20 @@ def floor_error(published: frozenset[str], candidate: frozenset[str]) -> str | N
   return None
 
 
+def floor_entry_error(
+  published: dict[str, object], candidate: dict[str, object],
+  floor: frozenset[str],
+) -> str | None:
+  """A floor ID is never registered anew: every database already records it."""
+  dead = [v for v in candidate if v in floor and v not in published]
+  if dead:
+    return (
+      f"migration {dead[0]} is at the upgrade floor and would never run; "
+      "rebase a branch that still has deleted ones, and give new work a new ID"
+    )
+  return None
+
+
 def committed_history_error(
   committed: dict[str, str], candidate: dict[str, tuple[str, str]],
 ) -> str | None:
@@ -333,6 +353,8 @@ def main() -> None:
     )
     if lowered := floor_error(published_floor, candidate_floor):
       fail(lowered)
+    if dead := floor_entry_error(published, candidate, candidate_floor):
+      fail(dead)
     regression = append_only_error(published, candidate, published_floor)
     if regression:
       fail(regression + "; restore it and append a new migration")

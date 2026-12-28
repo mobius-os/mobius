@@ -144,17 +144,11 @@ the additions. Its own search tables are left to it; it reconciles them from
   FTS5) is maintained by triggers on `chat_messages` and `chats.title` for
   every writer. Search reads entry text as bytes and decodes with
   replacement, so an escaped lone surrogate cannot fail a query.
-- Boot checks the transcript triggers (`schema_migrations.TRANSCRIPT_TRIGGERS`,
-  one `sqlite_master` read) while `chats.messages` exists and reinstalls any
-  that are missing from 0087's frozen DDL, logging it. When the detection
-  trigger itself was missing, the same transaction clears every conversion
-  marker, so each chat reads from and re-converts from `chats.messages`,
-  which is exact in every case (this release's mirror or the previous
-  release's newer write): a later table rebuild would otherwise silently
-  stop detecting the previous release's writes. The repair also removes the
-  rows, entries, damage copies and markers of chats deleted while
-  `chats_deleted` was missing, and rebuilds every title entry. A test
-  applies every migration and asserts the triggers remain.
+- Every boot checks the transcript triggers
+  (`schema_baseline.ensure_transcript_triggers`, one `sqlite_master` read) and
+  reinstalls any that are missing, logging it. The repair also removes the
+  rows, entries and damage copies of chats deleted while `chats_deleted` was
+  missing, and rebuilds every title entry.
   Search only reads, applying drawer visibility at query time.
 
 ### The next release's database

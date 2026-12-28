@@ -673,3 +673,24 @@ def test_a_saved_owner_question_notice_is_rebuilt_byte_for_byte():
       "target_kind": row.target_kind, "target_key": row.target_key,
       "outcome": shared}, separators=(", ", ": ")) + "</goal_dependency_result>")
   assert deps.dependency_notice(row) == saved
+
+
+def test_the_delivery_sweep_reads_its_partial_index(client):
+  from sqlalchemy import event
+  from app.database import engine
+
+  statements = []
+
+  def record(_conn, _cursor, statement, parameters, _context, _many):
+    if "FROM goal_dependencies" in statement:
+      statements.append((statement, parameters))
+
+  event.listen(engine, "before_cursor_execute", record)
+  try:
+    deps._select_dependency_deliveries()
+  finally:
+    event.remove(engine, "before_cursor_execute", record)
+  with engine.connect() as conn:
+    statement, parameters = statements[0]
+    plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+  assert any("ix_goal_dependencies_pending_delivery" in row[-1] for row in plan), plan
