@@ -3,8 +3,7 @@
 These tests pin the row write path (one small scalar update per changed chat
 per commit, never a whole-transcript value), transaction lifecycle, search
 entries kept by schema triggers, bounded reads, and the boot-time trigger
-guard. Migration 0123's retirement of ``chats.messages`` is pinned in
-test_transcript_mirror_retirement.py.
+guard.
 """
 
 import json
@@ -210,10 +209,8 @@ def test_title_entries_are_stripped(db):
 
 
 def test_the_search_trigger_matches_the_prose_flag():
-  import inspect
-  from app import schema_migrations
-  assert "prose_flag = 32" in inspect.getsource(schema_migrations._add_transcript_rows)
-  assert rows.PROSE == 32
+  from app import schema_baseline
+  assert schema_baseline._PROSE_FLAG == rows.PROSE
 
 
 # -- Reads --------------------------------------------------------------------
@@ -353,26 +350,8 @@ def test_projections_are_total_over_arbitrary_json():
 
 # -- Schema --------------------------------------------------------------------
 
-def test_the_migration_creates_the_same_transcript_tables_as_the_models(tmp_path):
-  from app.database import Base
-  from app.schema_migrations import _add_transcript_rows
-  import re
-  def schema(eng):
-    with eng.connect() as conn:
-      return sorted(re.sub(r"\s*([(),])\s*", r"\1", " ".join(sql.split())) for (sql,) in conn.exec_driver_sql(
-        "SELECT sql FROM sqlite_master WHERE type IN ('table', 'index') AND tbl_name IN "
-        "('chat_messages', 'chat_transcript_damage') AND sql IS NOT NULL"))
-  by_models = create_engine(f"sqlite:///{tmp_path / 'models.db'}")
-  Base.metadata.create_all(by_models)
-  by_migration = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
-  with by_migration.begin() as conn:
-    conn.exec_driver_sql("CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY, title TEXT, messages JSON NOT NULL)")
-  _add_transcript_rows(by_migration)
-  strip = lambda statements: [s.replace("IF NOT EXISTS ", "") for s in statements]
-  assert strip(schema(by_migration)) == strip(schema(by_models))
 
-
-def test_every_migration_leaves_the_transcript_triggers_in_place(tmp_path):
+def test_a_new_database_has_the_transcript_triggers(tmp_path):
   from app.database import Base
   from app.schema_baseline import TRANSCRIPT_TRIGGERS
   from app.schema_migrations import run_migrations

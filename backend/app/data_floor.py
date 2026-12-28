@@ -3,9 +3,10 @@
 A database proves it reached the floor release's schema when its migration
 ledger holds every ID that release shipped; later IDs, and IDs an install added
 locally, do not matter. Anything older is refused before this version writes to
-it: the migrations that bring older data up to the floor may be deleted
-(COMPATIBILITY.md, "Raising the upgrade floor"). The check reads the data only: Git ancestry
-and version names say nothing about which migrations a database actually ran.
+it: the migrations that brought older data up to the floor are deleted
+(COMPATIBILITY.md, "Raising the upgrade floor"). The check reads the data only:
+Git ancestry and version names say nothing about which migrations a database
+actually ran.
 
 Two places run it. Importing ``app.main`` refuses in every process except the
 server, because that import is how every updater and image judges new code

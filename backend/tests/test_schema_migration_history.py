@@ -159,3 +159,47 @@ def test_full_identity_not_numeric_prefix_owns_a_shipped_migration():
       '_SCHEMA_MIGRATIONS = (("0042_same", first), ("0042_same", second))\n',
       source='duplicate.py',
     )
+
+
+def test_published_migrations_at_the_floor_may_be_deleted_and_the_rest_stay_frozen():
+  guard = _migration_guard()
+  published = {"0001_initial": "one", "0002_floor": "two", "0003_above": "three"}
+  floor = frozenset({"0001_initial", "0002_floor"})
+
+  assert guard.append_only_error(published, {"0003_above": "three"}, floor) is None
+  assert guard.append_only_error(
+    published, {"0002_floor": "two", "0003_above": "three", "0004_new": "four"}, floor,
+  ) is None
+  assert guard.append_only_error(published, {}, floor) == (
+    "published migration 0003_above was removed"
+  )
+  assert guard.append_only_error(published, {"0003_above": "changed"}, floor) == (
+    "published migration 0003_above changed"
+  )
+  # A floor entry that is kept is still frozen.
+  assert guard.append_only_error(
+    published, {"0002_floor": "changed", "0003_above": "three"}, floor,
+  ) == "published migration 0002_floor changed"
+  # Without a published floor nothing may go.
+  assert guard.append_only_error(published, {"0003_above": "three"}) == (
+    "published migration 0001_initial was reordered, removed, or renamed to 0003_above"
+  )
+
+
+def test_the_floor_only_grows():
+  guard = _migration_guard()
+  assert guard.floor_error(frozenset({"a"}), frozenset({"a", "b"})) is None
+  assert guard.floor_error(frozenset({"a", "b"}), frozenset({"b"})) == (
+    "FLOOR_MIGRATIONS lost published ID(s) a; the floor only grows"
+  )
+
+
+def test_the_floor_is_read_from_data_floor():
+  from app.data_floor import FLOOR_MIGRATIONS
+
+  guard = _migration_guard()
+  assert guard.floor_ids(guard.FLOOR.read_text(encoding="utf-8"), source="data_floor.py") == (
+    FLOOR_MIGRATIONS
+  )
+  with pytest.raises(SystemExit):
+    guard.floor_ids("FLOOR_MIGRATIONS = frozenset(compute())\n", source="computed.py")

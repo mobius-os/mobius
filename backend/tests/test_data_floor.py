@@ -88,8 +88,8 @@ def test_the_frozen_ids_are_what_a_database_at_the_floor_holds():
 
 def test_a_database_this_version_creates_meets_the_floor(tmp_path, monkeypatch):
   """A new install's ledger must hold every floor ID, or its next start is
-  refused. Today running each migration records it; a change that deletes
-  migrations must record their IDs another way (COMPATIBILITY.md)."""
+  refused. Their migrations are deleted, so run_migrations records them once
+  the baseline schema is in place (COMPATIBILITY.md)."""
   from sqlalchemy import create_engine
   from app import models
   from app.schema_migrations import run_migrations

@@ -71,10 +71,16 @@ migration history from growing without end.
    The messages follow, and
    `test_the_frozen_ids_are_what_a_database_at_the_floor_holds` checks the IDs.
 3. In a later change, delete for migrations in `FLOOR_MIGRATIONS` only: their
-   functions and entries, their tests, and fixtures older than the floor. Keep
-   the IDs and every ledger row. A new database must still record every floor
-   ID, including after an interrupted first start, or its next start is refused
-   (`test_a_database_this_version_creates_meets_the_floor`).
+   functions, entries and hashes in `migration_history.json`, their tests, and
+   fixtures older than the floor; the history gate allows exactly that. Keep
+   the IDs and every ledger row. Move any schema they made that the models
+   cannot declare into `schema_baseline.py` (declare indexes on the models),
+   and replace `backend/tests/fixtures/schema_v*.sql` with a new database made
+   by the floor release's own boot. `run_migrations` records every floor ID
+   once a new database has its baseline, including after an interrupted first
+   start (`test_a_database_this_version_creates_meets_the_floor`), and
+   `test_schema_baseline.py` checks that a new database matches an upgraded
+   one apart from the leftovers it lists.
 
 ## Earned compatibility
 

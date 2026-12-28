@@ -2,7 +2,6 @@
 from datetime import UTC, datetime, timedelta
 import json
 import pytest
-from sqlalchemy import create_engine, select
 from app import models
 from app.goals import admit_goal, resume_context, update_goal_record
 from app.goal_plans import (
@@ -91,52 +90,6 @@ def test_stale_wakes_cannot_revive_closed_goal(db, chat, status):
   assert goal_identity_for_run_start(db, chat.id, {
     "kind":"continuation", "continuation_reason":"restart",
   }) == (None,None)
-
-
-@pytest.mark.parametrize("attempt_status,task_status,dismissed,expected", [
-  ("failed", "running", False, "open"),
-  ("completed", "pending", False, "open"),
-  ("stopped", "pending", False, "stopped"),
-  ("completed", "completed", False, "completed"),
-  ("completed", "completed", True, "completed"),
-  ("failed", "pending", True, "dismissed"),
-])
-def test_migration_preserves_intent_and_is_idempotent(
-  tmp_path, attempt_status, task_status, dismissed, expected,
-):
-  from app.database import Base
-  from app.schema_migrations import _durable_goal_records, _add_goal_hold
-  engine = create_engine(f"sqlite:///{tmp_path}/upgrade.db")
-  # A frozen minimal predecessor shape: no new Goal table.
-  with engine.begin() as c:
-    c.exec_driver_sql('CREATE TABLE chats (id VARCHAR PRIMARY KEY, dismissed_goal_id VARCHAR)')
-    c.exec_driver_sql("INSERT INTO chats VALUES (?, ?)", ("chat", "original" if dismissed else None))
-  with engine.begin() as c:
-    c.exec_driver_sql("""CREATE TABLE chat_runs (
-      id VARCHAR PRIMARY KEY, chat_id VARCHAR, goal_id VARCHAR, goal_objective TEXT,
-      status VARCHAR, goal_plan_json JSON, goal_plan_revision INTEGER,
-      started_at TIMESTAMP, ended_at TIMESTAMP)""")
-    c.exec_driver_sql("INSERT INTO chat_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
-      "old", "chat", "original", "Entire audit", attempt_status,
-      json.dumps({"tasks":[{"id":"deploy","status":task_status}]}), 7,
-      "2026-09-14 12:00:00", "2026-09-14 12:01:00",
-    ))
-    c.exec_driver_sql("INSERT INTO chat_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
-      "initial", "chat", "original", "Entire audit", "completed", "null", 0,
-      "2026-09-14 11:00:00", "2026-09-14 11:01:00",
-    ))
-  _durable_goal_records(engine)
-  _durable_goal_records(engine)
-  _add_goal_hold(engine)
-  with engine.connect() as c:
-    rows=c.execute(select(*(column for column in models.ChatGoal.__table__.columns
-                        if column.name not in ("completion_run_id", "room_texts")))).mappings().all()
-    assert len(rows)==1
-    assert rows[0]["status"]==expected
-    assert rows[0]["objective"]=="Entire audit"
-    assert rows[0]["revision"]==7
-    assert rows[0]["plan_json"]["tasks"][0]["id"]=="deploy"
-  engine.dispose()
 
 
 def test_earlier_unfinished_scope_remains_visible_in_resume_context(db, chat):

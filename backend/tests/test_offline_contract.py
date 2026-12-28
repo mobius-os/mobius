@@ -14,9 +14,7 @@ from unittest.mock import patch, MagicMock
 from urllib.parse import urlparse
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
 
-from app.schema_migrations import run_migrations
 from app.manifest_contract import ManifestContractError, validate_manifest_offline
 from app.config import get_settings
 from test_app_fixtures import write_git_package
@@ -326,62 +324,3 @@ class TestInstallOfflineContract:
 # ──────────────────────────────────────────────────────────────────────────────
 # Group 3: migration adds the column on an existing apps table
 # ──────────────────────────────────────────────────────────────────────────────
-
-class TestOfflineContractMigration:
-  """run_migrations() adds offline_contract to pre-existing apps tables."""
-
-  def test_column_added_to_legacy_table(self, tmp_path):
-    """Simulates an existing DB that was created before P1-D shipped."""
-    db_path = tmp_path / "legacy.db"
-    eng = create_engine(f"sqlite:///{db_path}")
-    with eng.connect() as conn:
-      conn.execute(text(
-        "CREATE TABLE apps ("
-        "id INTEGER PRIMARY KEY, "
-        "name VARCHAR(255) NOT NULL"
-        ")"
-      ))
-      conn.commit()
-
-    run_migrations(eng)
-
-    inspector = inspect(eng)
-    cols = {c["name"] for c in inspector.get_columns("apps")}
-    assert "offline_contract" in cols
-
-  def test_migration_is_idempotent(self, tmp_path):
-    """Running run_migrations twice must not raise (column already exists)."""
-    db_path = tmp_path / "legacy.db"
-    eng = create_engine(f"sqlite:///{db_path}")
-    with eng.connect() as conn:
-      conn.execute(text(
-        "CREATE TABLE apps ("
-        "id INTEGER PRIMARY KEY, "
-        "name VARCHAR(255) NOT NULL"
-        ")"
-      ))
-      conn.commit()
-
-    run_migrations(eng)
-    run_migrations(eng)  # must not raise
-
-  def test_column_is_nullable_json(self, tmp_path):
-    """Existing rows survive the migration with NULL in the new column."""
-    db_path = tmp_path / "legacy.db"
-    eng = create_engine(f"sqlite:///{db_path}")
-    with eng.connect() as conn:
-      conn.execute(text(
-        "CREATE TABLE apps ("
-        "id INTEGER PRIMARY KEY, "
-        "name VARCHAR(255) NOT NULL"
-        ")"
-      ))
-      conn.execute(text("INSERT INTO apps (id, name) VALUES (1, 'OldApp')"))
-      conn.commit()
-
-    run_migrations(eng)
-
-    with eng.connect() as conn:
-      row = conn.execute(text("SELECT offline_contract FROM apps WHERE id=1")).fetchone()
-    assert row is not None
-    assert row[0] is None  # existing row untouched, new column is NULL

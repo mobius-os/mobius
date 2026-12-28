@@ -9,7 +9,9 @@ sees every chat completely. No updater, deployment controller or database
 
 Both releases have shipped: release 1 (migration 0087) below is kept as the
 record of how a database reaches release 2 (migration 0123), whose section
-ends this document and describes the current code.
+ends this document and describes the current code. Both migrations are below
+the upgrade floor (v0.0.4) and their code is deleted; a new database gets the
+same search table and triggers from `backend/app/schema_baseline.py`.
 
 ## Release 1 (migration 0087)
 
@@ -176,8 +178,8 @@ Release 2 removes it.
 
 ### The migration
 
-`schema_migrations._retire_transcript_mirror`, self-contained like every
-migration, is resumable at each step:
+`_retire_transcript_mirror` (in `schema_migrations.py` up to v0.0.4),
+self-contained like every migration, is resumable at each step:
 
 1. Every chat without a conversion marker is converted, one chat per
    transaction, exactly as release 1's `convert` did (frozen projection, the
@@ -217,7 +219,7 @@ skip, the `ChatTranscriptState` model, the search marker filter and the
 that read it are gone. The commit hook
 updates only `has_messages` and `updated_at`. `TRANSCRIPT_TRIGGERS` no longer
 names `chats_messages_written`; boot checks the permanent triggers always and
-repairs a missing one by rerunning 0087's DDL and then the idempotent 0123.
+reinstalls a missing one from `schema_baseline`, then rebuilds the derived rows.
 `chat_transcript_damage` rows stay. `reflection-evidence.py` counts rows.
 
 ### Rollback
@@ -225,9 +227,9 @@ repairs a missing one by rerunning 0087's DDL and then the idempotent 0123.
 Release 1 serves a database without the column from its rows alone
 (`legacy_present` is false), so rolling back one release stays safe; its
 `create_all` recreates an empty marker table, which it then never consults.
-`scripts/test-transcript-previous-code.py <release-1 ref>` proves this with
-release 1's own code, and the image proof `scripts/test-transcript-rollback.sh`
-does it across real images. A release before 0087 maps the column; its own
+The image proof `scripts/test-transcript-rollback.sh` checks rollback across
+real images. Release 1 is older than the upgrade floor, so it is no longer a
+rollback target for this version. A release before 0087 maps the column; its own
 schema check names it as missing and every chat query fails, so it cannot
 write a chat: it is no longer a rollback target.
 

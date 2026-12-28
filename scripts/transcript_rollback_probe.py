@@ -1,9 +1,7 @@
 """Release-side helper for the transcript rollback proofs.
 
 scripts/test-transcript-rollback.sh and scripts/test-host-helper.sh run it
-inside a Möbius image; scripts/test-transcript-previous-code.py runs it with
-an exported release's backend. Either way it runs a release's own code, so
-each release reads and writes the shared database exactly as that release
+inside a Möbius image, so it runs a release's own code and each release reads and writes the shared database exactly as that release
 does. Commands print JSON. "candidate" means a release that stores
 per-message rows (release 1 kept ``chats.messages`` as their mirror; release
 2 retired that column); "previous" is the release rolled back to, with or

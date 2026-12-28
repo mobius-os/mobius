@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Dependency-free guard for append-only schema-migration history."""
+"""Dependency-free guard for append-only schema-migration history.
+
+Published migrations are frozen: never edited, reordered or renumbered. Only
+those at or below the upgrade floor (``FLOOR_MIGRATIONS`` in
+``backend/app/data_floor.py``, as published) may be deleted, and the floor
+itself only grows (COMPATIBILITY.md, "Raising the upgrade floor").
+"""
 
 from __future__ import annotations
 
@@ -16,19 +22,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "backend" / "app" / "schema_migrations.py"
 SOURCE_REPO_PATH = SOURCE.relative_to(ROOT)
+FLOOR = ROOT / "backend" / "app" / "data_floor.py"
+FLOOR_REPO_PATH = FLOOR.relative_to(ROOT)
 HISTORY = ROOT / "backend" / "tests" / "fixtures" / "migration_history.json"
 HISTORY_FORMAT = 3
 HISTORY_HASH_KIND = "migration-owned-ast-v1"
-
-# These migrations shipped before the repository required migration code to
-# be self-contained. Their source remains immutable, but their historical
-# runtime imports are deliberately not fingerprinted: doing so froze unrelated
-# app_git/model/compiler work and still did not prove history was append-only.
-LEGACY_APP_DEPENDENCIES = frozenset({
-  "0004_app_identity_required",
-  "0005_connectors",
-  "0013_app_hosted_publication",
-})
 
 
 def fail(message: str) -> None:
@@ -74,6 +72,27 @@ def _registry(module: ast.Module) -> list[tuple[str, str]]:
       fail("each registry entry must be a literal (version, function) pair")
     entries.append((item.elts[0].value, item.elts[1].id))
   return entries
+
+
+def floor_ids(raw: str, *, source: str) -> frozenset[str]:
+  """The literal ``FLOOR_MIGRATIONS`` set of one ``data_floor.py``."""
+  try:
+    module = ast.parse(raw, filename=source)
+  except SyntaxError as exc:
+    fail(f"cannot parse {source}: {exc}")
+  for node in module.body:
+    if (
+      isinstance(node, ast.Assign)
+      and any(isinstance(t, ast.Name) and t.id == "FLOOR_MIGRATIONS" for t in node.targets)
+    ):
+      try:
+        value = ast.literal_eval(node.value.args[0] if isinstance(node.value, ast.Call) else node.value)
+      except (ValueError, IndexError, AttributeError):
+        break
+      if isinstance(value, (set, frozenset)) and all(isinstance(v, str) for v in value):
+        return frozenset(value)
+      break
+  fail(f"{source} must define FLOOR_MIGRATIONS as a literal frozenset of IDs")
 
 
 def _dependency_nodes(
@@ -142,8 +161,13 @@ def _app_imports(
   }
 
 
-def inspect_history(raw: str, *, source: str) -> dict[str, tuple[str, str]]:
-  """Validate one source revision and return version -> (function, hash)."""
+def inspect_history(
+  raw: str, *, source: str, published: bool = False,
+) -> dict[str, tuple[str, str]]:
+  """Validate one source revision and return version -> (function, hash).
+
+  Published history is hashed as it is: some entries now at or below the
+  floor shipped before migrations had to be self-contained."""
   try:
     module = ast.parse(raw, filename=source)
   except SyntaxError as exc:
@@ -163,7 +187,7 @@ def inspect_history(raw: str, *, source: str) -> dict[str, tuple[str, str]]:
   for version, function_name in entries:
     dependencies = _dependency_nodes(definitions, function_name)
     runtime_imports = _app_imports(module, dependencies)
-    if runtime_imports and version not in LEGACY_APP_DEPENDENCIES:
+    if runtime_imports and not published:
       fail(
         f"new migration {version} depends on mutable runtime module(s): "
         + ", ".join(sorted(runtime_imports))
@@ -175,9 +199,17 @@ def inspect_history(raw: str, *, source: str) -> dict[str, tuple[str, str]]:
 
 def append_only_error(
   published: dict[str, object], candidate: dict[str, object],
+  floor: frozenset[str] = frozenset(),
 ) -> str | None:
-  """Explain how candidate rewrites published history, or return ``None``."""
-  published_entries = list(published.items())
+  """Explain how candidate rewrites published history, or return ``None``.
+
+  A published entry in ``floor`` (the published upgrade floor) may be deleted;
+  every other one, and any floor entry still present, is frozen in place.
+  """
+  published_entries = [
+    (version, identity) for version, identity in published.items()
+    if version not in floor or version in candidate
+  ]
   candidate_entries = list(candidate.items())
   if candidate_entries[:len(published_entries)] == published_entries:
     return None
@@ -193,6 +225,17 @@ def append_only_error(
     if candidate_identity != identity:
       return f"published migration {version} changed"
   return "published migration history changed"
+
+
+def floor_error(published: frozenset[str], candidate: frozenset[str]) -> str | None:
+  """The floor only grows: an ID leaving it would let older data through."""
+  lowered = sorted(published - candidate)
+  if lowered:
+    return (
+      f"FLOOR_MIGRATIONS lost published ID(s) {', '.join(lowered[:3])}; "
+      "the floor only grows"
+    )
+  return None
 
 
 def committed_history_error(
@@ -242,18 +285,20 @@ def _committed_history() -> dict[str, str]:
   return migrations
 
 
-def _published_source(ref: str) -> str:
+def _published_source(ref: str, path: Path, *, required: bool = True) -> str | None:
   try:
     completed = subprocess.run(
-      ["git", "show", f"{ref}:{SOURCE_REPO_PATH.as_posix()}"],
+      ["git", "show", f"{ref}:{path.as_posix()}"],
       cwd=ROOT,
       text=True,
       capture_output=True,
       check=True,
     )
   except subprocess.CalledProcessError as exc:
+    if not required:
+      return None
     detail = exc.stderr.strip() or exc.stdout.strip() or "not found"
-    fail(f"cannot read published migration source at {ref!r}: {detail}")
+    fail(f"cannot read published {path.as_posix()} at {ref!r}: {detail}")
   return completed.stdout
 
 
@@ -274,12 +319,21 @@ def main() -> None:
   checkout_drift = committed_history_error(_committed_history(), candidate)
   if checkout_drift:
     fail(checkout_drift)
+  candidate_floor = floor_ids(FLOOR.read_text(encoding="utf-8"), source=str(FLOOR_REPO_PATH))
   if args.against:
     published = inspect_history(
-      _published_source(args.against),
+      _published_source(args.against, SOURCE_REPO_PATH),
       source=f"{args.against}:{SOURCE_REPO_PATH}",
+      published=True,
     )
-    regression = append_only_error(published, candidate)
+    # Before the floor existed nothing could be deleted.
+    raw_floor = _published_source(args.against, FLOOR_REPO_PATH, required=False)
+    published_floor = frozenset() if raw_floor is None else floor_ids(
+      raw_floor, source=f"{args.against}:{FLOOR_REPO_PATH}",
+    )
+    if lowered := floor_error(published_floor, candidate_floor):
+      fail(lowered)
+    regression = append_only_error(published, candidate, published_floor)
     if regression:
       fail(regression + "; restore it and append a new migration")
     suffix = f" and {args.against}"

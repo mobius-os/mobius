@@ -1,7 +1,8 @@
 """A new database has the schema an upgraded one has, by meaning.
 
-``create_all`` plus ``schema_baseline`` builds new databases; the frozen
-fixture is a real new database of the upgrade floor release, v0.0.4. Both must
+``create_all`` plus ``schema_baseline`` builds new databases (through
+``run_migrations``); the frozen fixture is a real new database of the upgrade
+floor release, v0.0.4. Both must
 end up with the same tables, columns, types, defaults, keys, indexes, triggers
 and FTS tables, apart from what old migrations left behind that nothing maps.
 """
@@ -97,7 +98,7 @@ def _leftover(key: str) -> bool:
 def _new_database(path: Path) -> Path:
   engine = create_engine(f"sqlite:///{path}")
   models.Base.metadata.create_all(bind=engine)
-  create_baseline_schema(engine)
+  run_migrations(engine)
   engine.dispose()
   return path
 
@@ -123,20 +124,6 @@ def test_a_new_database_matches_a_v0_0_4_database_this_version_upgraded(tmp_path
   # Each listed leftover is really kept by an upgrade and left out of a new database.
   assert LEFTOVERS <= upgraded.keys()
   assert not LEFTOVERS & new.keys()
-
-
-def test_the_baseline_equals_what_the_floor_migrations_built(tmp_path, monkeypatch):
-  """Until they are deleted, running every migration on a new database is the
-  reference the baseline replaces."""
-  monkeypatch.setenv("DATA_DIR", str(tmp_path))
-  migrated = tmp_path / "migrated.db"
-  engine = create_engine(f"sqlite:///{migrated}")
-  models.Base.metadata.create_all(bind=engine)
-  run_migrations(engine)
-  engine.dispose()
-
-  differences = _differences(_schema(_new_database(tmp_path / "new.db")), _schema(migrated))
-  assert {key for key in differences if not _leftover(key)} == set()
 
 
 def test_the_baseline_can_run_again_after_an_interruption(tmp_path):
