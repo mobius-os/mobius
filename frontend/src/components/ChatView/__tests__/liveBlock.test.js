@@ -25,6 +25,12 @@ test('a block may load nothing, except the 3D library when it uses it', () => {
   assert.ok(scene.indexOf('src="https://mobius.test/assets/three.js"') < scene.indexOf('new THREE.Scene'))
 })
 
+test('a block taller or wider than its frame scrolls without drawing a scrollbar', () => {
+  const html = liveDocument('<p>Hi</p>')
+  assert.match(html, /\*\{[^}]*scrollbar-width:none/)
+  assert.match(html, /::-webkit-scrollbar\{display:none\}/)
+})
+
 test('a report is a bounded height, an error, or text for the message box', () => {
   assert.deepEqual(liveReport({ mobiusLive: { height: 9e9 } }), { height: LIVE_HEIGHT.max })
   assert.deepEqual(liveReport({ mobiusLive: { height: 0 } }), { height: LIVE_HEIGHT.min })
