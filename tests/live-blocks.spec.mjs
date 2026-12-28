@@ -67,6 +67,27 @@ test('a live block runs, fits its content, offers text for the message box and s
   await expect(inside.locator('#out')).toHaveText('10 years')
 })
 
+test('a live block drawn again after the page became narrower keeps the height it had', async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 844 })
+  const chat = await openChat(page, live('Text', `<p>${'Some words to read. '.repeat(40)}</p>`))
+  const block = chat.locator('.md-live')
+  const given = () => block.locator('.md-live__view').evaluate(node => node.style.height)
+  await expect.poll(given).not.toBe('160px')
+  const wide = await given()
+  await page.waitForTimeout(700) // no longer opening
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(given).not.toBe(wide)
+  const narrow = await given()
+  await block.getByRole('button', { name: 'Show code' }).click()
+  // Read before its new frame can tell a height.
+  expect(await block.getByRole('button', { name: 'Hide code' }).evaluate(async button => {
+    const figure = button.closest('.md-live')
+    button.click()
+    await null
+    return figure.querySelector('.md-live__view').style.height
+  })).toBe(narrow)
+})
+
 const MORE = '<p id="spot">Point here</p><div id="more"></div>'
 for (const [way, html, change] of [
   ['the reader used it', LOAN, async (inside, page) => {
