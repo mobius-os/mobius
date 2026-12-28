@@ -6,7 +6,6 @@ import Pin from 'lucide-react/dist/esm/icons/pin.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import './Projects.css'
-import { confirmDialog } from '../../lib/confirmDialog.js'
 import useMenuKeys from './useMenuKeys.js'
 import useProjectAppIcon from '../../hooks/useProjectAppIcon.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
@@ -28,6 +27,7 @@ export default function ProjectActions({
   project,
   contextTargetRef,
   disabled = false,
+  deleting = false,
   showTrigger = true,
   onRename,
   onColor,
@@ -92,19 +92,6 @@ export default function ProjectActions({
       document.removeEventListener('keydown', onKey)
     }
   }, [open, close, menuRef])
-
-  async function remove() {
-    close()
-    if (!(await confirmDialog({ title: `Delete “${project.name}”?`, message: 'Files and chats can be recovered for 7 days.', confirmLabel: 'Delete', tone: 'danger' }))) return
-    // The menu comes back with the reason when it could not be deleted.
-    const failed = message => { setError(message); setOpen(true) }
-    setBusy(true)
-    try {
-      if (await onDelete?.(project) === false) failed('This project could not be deleted.')
-    } catch (cause) {
-      failed(cause?.message || 'This project could not be deleted.')
-    } finally { setBusy(false) }
-  }
 
   async function changeColor(color) {
     if (busy) return
@@ -182,7 +169,7 @@ export default function ProjectActions({
               </button>
             )}
             <button type="button" role="menuitem" disabled={busy} onClick={() => { close(); onRename?.(project) }}><Pencil size={16} /> Rename</button>
-            <button type="button" role="menuitem" className="project-menu__danger" disabled={busy} onClick={() => void remove()}><Trash2 size={16} /> Delete project</button>
+            <button type="button" role="menuitem" className="project-menu__danger" disabled={busy || deleting} onClick={() => { close(); onDelete?.() }}><Trash2 size={16} /> {deleting ? 'Deleting…' : 'Delete project'}</button>
           </div>
         </>,
         windowHost,

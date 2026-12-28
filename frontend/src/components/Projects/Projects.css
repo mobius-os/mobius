@@ -79,8 +79,9 @@
 .project-toolbar__menu .m-menu__row { width: 100%; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 0; color: var(--text); background: transparent; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 :is(.project-menu__popover, .project-finder__add-menu, .project-tree__menu, .project-artifacts__menu, .project-toolbar__menu) :is([role^="menuitem"], .project-menu__danger) svg { flex: 0 0 auto; opacity: .85; }
 :is(.project-menu__popover, .project-tree__menu, .project-artifacts__menu) .project-menu__danger { color: var(--danger-text, var(--danger)); }
+.project-menu__popover button:disabled { opacity: .45; cursor: default; }
 @media (hover: hover) and (pointer: fine) {
-  .project-menu__popover button:hover,
+  .project-menu__popover button:hover:not(:disabled),
   .projects-sort__menu button:hover,
   .project-finder__add-menu button:hover,
   .project-tree__menu button:hover,
@@ -300,10 +301,12 @@
 }
 .projects-collection__row { gap: 2px; padding-right: 10px; }
 
-/* The options trigger keeps its slot while hidden, so a pin never shifts
-   under the pointer when the options appear beside it on hover. */
+/* The options trigger keeps its slot while unseen, so a pin never shifts
+   under the pointer when the options appear beside it on hover. Only its
+   opacity changes: a closing menu gives it focus back, which a hidden button
+   cannot take. */
 .projects-collection__row .project-actions > .project-icon-button {
-  visibility: hidden;
+  opacity: 0;
   width: 36px;
   height: 36px;
   border-color: transparent;
@@ -312,8 +315,11 @@
 .projects-collection__row:hover .project-actions > .project-icon-button,
 .projects-collection__row:focus-within .project-actions > .project-icon-button,
 .projects-collection__row .project-actions > .project-icon-button[aria-expanded="true"] {
-  visibility: inherit;
+  opacity: 1;
 }
+/* Why a delete failed: a line of its own under the row. */
+.projects-collection__row:has(> .projects-collection__failed) { flex-wrap: wrap; }
+.projects-collection__failed { flex: 1 0 100%; margin: 0; padding: 0 10px 10px; color: var(--danger-text); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 
 .projects-collection__copy strong { min-width: 0; }
 .projects-collection__rename {
@@ -1098,7 +1104,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
     border: 0;
     background: transparent;
   }
-  .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
+  .projects-collection__row .project-actions > .project-icon-button { opacity: .72; }
   .projects-collection__rename { flex-wrap: wrap; }
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
   .projects-collection__rename > .m-btn { flex: 1; }
@@ -1179,7 +1185,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 /* Section titles are the Möbius sidebar's own (Drawer.css .drawer__label),
    on the rows' edge. */
 .projects-directory .projects-directory__label { margin: 0 0 2px; padding: 6px 10px; color: var(--muted); }
-.projects-collection--rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 28px; }
+.projects-collection--rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 2px 28px; }
 @container projects-directory (max-width: 680px) {
   .projects-collection--rows { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1195,7 +1201,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   /* Without hover, and with a row tap opening the project, focus-within never
      fires — so the options trigger (Pin, Rename, Colour, Delete) stays shown,
      faint, rather than hidden behind a blind tap. */
-  .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
+  .projects-collection__row .project-actions > .project-icon-button { opacity: .72; }
 }
 /* A phone: the title with New project beside it, then the search with Sort at
    its end, then one quiet line per project. Unpin is in the row's ••• menu. */
