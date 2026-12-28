@@ -46,8 +46,10 @@ test('a live block runs, fits its content, offers text for the message box and s
   const inside = block.frameLocator('iframe')
   await expect(inside.locator('#out')).toHaveText('10 years')
   const height = async () => (await block.locator('iframe').boundingBox()).height
+  const given = () => block.locator('.md-live__view').evaluate(node => node.style.height)
+  await expect.poll(given).not.toBe('160px')
+  const own = await given()
   const before = await height()
-  const own = await block.locator('.md-live__view').evaluate(node => node.style.height)
   await inside.locator('#years').fill('30')
   await expect(inside.locator('#out')).toHaveText('30 years')
   await expect.poll(height).toBeGreaterThan(before + 150)
@@ -61,7 +63,7 @@ test('a live block runs, fits its content, offers text for the message box and s
   await block.getByRole('button', { name: 'Show code' }).click()
   await expect(block.locator('.md-code-block')).toContainText('years.oninput')
   await block.getByRole('button', { name: 'Hide code' }).click()
-  expect(await block.locator('.md-live__view').evaluate(node => node.style.height)).toBe(own)
+  expect(await given()).toBe(own)
   await expect(inside.locator('#out')).toHaveText('10 years')
 })
 
