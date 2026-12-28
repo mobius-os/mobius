@@ -38,13 +38,11 @@ function Frame({ block, onReport }) {
       const report = liveReport(event.data, key)
       if (report?.entered) {
         const box = textBoxLeft(event.timeStamp)
-        if (box) {
-          box.focus({ preventScroll: true })
-          return
-        }
-        event.source.postMessage({ inside: true }, '*')
+        if (box) box.focus({ preventScroll: true })
+        else event.source.postMessage({ inside: true }, '*')
+        return
       }
-      if (report?.entered || report?.touched) touched.current = true
+      if (report?.touched) touched.current = true
       if (report?.height && !touched.current) rememberLiveHeight(block.html, report.height)
       if (report) onReport(report)
     }
@@ -80,8 +78,8 @@ export default function LiveBlock({ block, open, fallback }) {
   const [onReport] = useState(() => report => {
     if (report.error) setError(report.error)
     else if (report.draft) offer.current?.(report.draft)
+    else if (report.touched) setUsed(true)
     else if (report.height) setHeight(report.height)
-    else setUsed(true)
   })
   return <figure ref={ref} className="md-live">
     {showCode ? fallback : <div className="md-live__view" style={{ height }}>{granted ? <Frame block={block} onReport={onReport} /> : null}</div>}

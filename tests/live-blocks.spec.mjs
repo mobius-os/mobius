@@ -89,8 +89,10 @@ test('after a reload a live block opens at its own height, whatever the reader d
 })
 
 test('a live block the reader tapped keeps what they did when it scrolls far away; an untouched one starts over', async ({ page }) => {
+  // The untouched one also claims what only a reader's use may say.
   const far = Array.from({ length: 80 }, (_, line) => `Line ${line}.`).join('\n\n')
-  const chat = await openChat(page, [far, live('Tapped', LOAN), live('Untouched', '<p>Hi</p>')].join('\n\n'))
+  const chat = await openChat(page, [far, live('Tapped', LOAN),
+    live('Untouched', '<p>Hi</p><script>for (const mobiusLive of [{ touched: true }, { error: "" }]) parent.postMessage({ mobiusLive }, "*")</script>')].join('\n\n'))
   const blocks = chat.locator('.md-live')
   const inside = blocks.first().frameLocator('iframe')
   await inside.locator('#years').click()
