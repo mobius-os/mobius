@@ -191,8 +191,13 @@ test('the jump to the latest message and the nudges stay on screen above open ro
     const top = () => page.locator('.chat__foot-handoffs').evaluate(el => el.getBoundingClientRect().top)
     const before = await top()
     await page.evaluate(() => window.openChat.nudge(true))
-    await page.waitForFunction(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top >= 0, null, { timeout: 5000 })
-    assert.ok(await page.evaluate(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top) < 24, 'with no room to spare')
+    // The arrow first rises into place, from a little lower down.
+    await settled(page)
+    const [arrow, stack] = await page.evaluate(() => ['.chat__jump-latest', '.chat__floating-actions']
+      .map(selector => document.querySelector(selector).getBoundingClientRect().top))
+    assert.ok(arrow >= 0, `the arrow's whole touch target is on screen (${arrow}px)`)
+    // Each open row may be up to half a pixel off (setLength).
+    assert.ok(Math.abs(stack - 8) < 2, `the full screen keeps its gap at the top (${stack}px)`)
     assert.equal((await row.boundingBox()).y, y)
     await page.evaluate(() => window.openChat.nudge(false))
     await page.waitForFunction(from => Math.abs(document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top - from) < 1, before, { timeout: 5000 })
