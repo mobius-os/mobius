@@ -113,6 +113,12 @@ MERGE_METHODS = (None, "squash", "merge", "rebase")
 # The publication approval work key the contributing skill documents:
 # github:contribution:<record-id>:<action>:<reviewed-head>.
 CONTRIBUTION_APPROVAL_KEY = re.compile(r"github:contribution:([A-Za-z0-9_.-]+):([a-z0-9_.-]+):([0-9a-f]{40})\Z")
+# An unconfirmed one-tap merge stops fencing its head this long after it was
+# armed (contribution_review_runs.MERGE_DISPATCH_WINDOW_SECONDS).
+MERGE_DISPATCH_WINDOW_SECONDS = 3600
+# Chat status approvals: the request key prefix the platform saves them under
+# (ask_chat_status_approval in app/routes/contribution_reviews.py).
+STATUS_KEY_PREFIX = "pr-status-"
 
 
 class ReadError(Exception):
@@ -404,6 +410,10 @@ def merge_settled(item):
   return any(item.get(field) for field in MERGE_SETTLEMENTS)
 
 
+SETTLEMENT_WORDS = {"head_moved": "the head it was to merge moved", "pr_merged": "its pull request was merged",
+                    "pr_closed_unmerged": "its pull request was closed without merging"}
+
+
 def run_merge_attempts(runs):
   """Merge attempts review runs saved, current and archived, newest state per run and head.
 
@@ -459,17 +469,27 @@ def run_grant(run, target, outcome, live_head):
   action = {"review": "private review only", "review_merge": "merge after the owner's Approve verdict",
             "review_fix_merge": "repair and merge"}.get(run["mode"], run["mode"])
   waiting = public_merge_blocker(run["mode"], run["options"], outcome)
+  settled = next((field for field in MERGE_SETTLEMENTS if outcome.get(field)), None)
+  # A run merges only on its own accepted review of the head
+  # (contribution_review_runs.require_independent_clear), never another run's.
+  own_review = accepted_receipt(outcome)
   if run["ended"]:
     status = "granted, but the run was stopped or released"
-  elif item_state == "merged" or merge_settled(outcome):
-    status = f"granted, but its pull request was merged or closed (item {item_state})"
+  elif settled:
+    status = f"granted, but {SETTLEMENT_WORDS[settled]} (item {item_state})"
+  elif item_state == "merged":
+    status = f"granted, but its pull request was merged (item {item_state})"
   elif waiting:
     status = f"granted, but {waiting} (item {item_state})"
+  elif covers_merge and (own_review is None or own_review.get("head_sha") != head):
+    status = (f"granted, but this run has not accepted its own independent all-clear of head {short(head)}, "
+              f"so it cannot merge yet (item {item_state})")
   else:
     status = f"granted (item {item_state})"
   standing = status.startswith("granted (")
   return {"source": f"review run {run['id']}", "chat_id": run["chat_id"], "action": action,
           "covers_merge": covers_merge, "head_sha": head, "pins_reviewed_base": True, "status": status,
+          "at": run["created_at"],
           "applies_to_live_head": None if live_head is None else (head == live_head and standing)}
 
 
@@ -515,13 +535,15 @@ def claim_held(con, chat_id, spec):
     (spec.get("work_key"), spec.get("acquisition"), chat_id)).fetchone() is not None
 
 
-def approval_scope(item, live_head):
+def approval_scope(item, live_head, state=None):
   """Why an approval can or cannot be acted on now, in words.
 
   Only an answered, unused approval for the live head applies. A request still
   waiting for the owner on that head is not about another version, so it must
   not read as one: that invites a second request for the same thing.
   """
+  if state in ("merged", "closed"):
+    return f"the pull request is {state}, so nothing here can be acted on"
   if item["applies_to_live_head"] is None:
     return "applies: unknown"
   if item["applies_to_live_head"]:
@@ -538,7 +560,7 @@ def status_approvals(con, pr_id, repos, number, live_head, known_heads):
   rows = con.execute(
     "SELECT id, chat_id, key, status, spec_json, answer_json, outcome_json, answered_by, "
     "answered_revision = revision, created_at FROM owner_input_requests "
-    "WHERE key LIKE 'pr-status-%' AND spec_json LIKE ? ORDER BY created_at, id", (f"%{pr_id}%",)).fetchall()
+    "WHERE key LIKE ? AND spec_json LIKE ? ORDER BY created_at, id", (STATUS_KEY_PREFIX + "%", f"%{pr_id}%")).fetchall()
   newest = {(chat_id, key): row_id for row_id, chat_id, key, *_ in rows}
   for row_id, chat_id, key, status, spec, answer, outcome, answered_by, current, created_at in rows:
     spec = json.loads(spec or "{}")
@@ -594,13 +616,36 @@ def publication_approvals(con, record_ids, live_head):
   return approvals
 
 
-def merge_attempts(con, repos, number):
+def one_tap_key(repo, number, head):
+  """The owner's one-tap merge work key (contribution_review_runs.merge_work_key; a test pins it)."""
+  return f"github:{repo.lower()}:pr:{number}:{head}:merge"
+
+
+def dispatch_window_open(armed_at, now):
+  """Whether a write armed at ``armed_at`` may still land (dispatch_window_closed, inverted).
+
+  An unreadable arm time stays open: the platform then counts from its own
+  process start, which this script cannot see.
+  """
+  try:
+    armed = datetime.fromisoformat(str(armed_at).replace("Z", "+00:00"))
+  except ValueError:
+    return True
+  if armed.tzinfo is None:
+    armed = armed.replace(tzinfo=timezone.utc)
+  return now.timestamp() < armed.timestamp() + MERGE_DISPATCH_WINDOW_SECONDS
+
+
+def merge_attempts(con, repos, number, now=None):
+  now = now or datetime.now(timezone.utc)
   rows = [row for repo in repos for row in con.execute(
     "SELECT work_key, state, armed_at FROM contribution_direct_merge_attempts WHERE work_key LIKE ?",
-    (f"github:{repo}:pr:{number}:%:merge",))]
-  # The owner's one-tap merge: only an attempting or unknown one may still land (unconfirmed_direct_merge).
+    (one_tap_key(repo, number, "%"),))]
+  # The owner's one-tap merge: only an attempting or unknown one inside its
+  # dispatch window may still land (unconfirmed_direct_merge); after it, a new one-tap frees it.
   return [{"source": "one-tap merge", "head_sha": key.split(":")[-2], "state": state, "armed_at": armed_at,
-           "pending": state in ("attempting", "unknown"), "fences_head": False} for key, state, armed_at in rows]
+           "pending": state in ("attempting", "unknown") and dispatch_window_open(armed_at, now),
+           "fences_head": False} for key, state, armed_at in rows]
 
 
 def read_local(db_path, ledger_dir, repo, number, github):
@@ -625,6 +670,8 @@ def read_local(db_path, ledger_dir, repo, number, github):
     if github:
       approvals += status_approvals(con, github["pr_id"], repos, number, live_head, known_heads)
     approvals += publication_approvals(con, [record["id"] for record in records], live_head)
+    # Oldest first across every kind, so the newest are the ones shown.
+    approvals.sort(key=lambda item: str(item.get("at") or ""))
     return {"independent": independent, "self_checks": self_checks, "reviews": reviews, "approvals": approvals,
             "merge_attempts": merge_attempts(con, names, number) + run_merge_attempts(runs),
             "contribute_records": sorted(record["id"] for record in records)}
@@ -771,7 +818,8 @@ def next_step(value):
   own = bool(value.get("author")) and value.get("author") == value.get("viewer")
   if applying:
     approval = (f"then the guarded merge route may merge head {short(head)}: "
-                f"{applying[-1]['source']} covers this head")
+                f"{applying[-1]['source']} covers this head, and only its own chat "
+                f"({str(applying[-1]['chat_id'])[:8]}) can use it")
   elif asked:
     approval = (f"then merging head {short(head)} waits on {asked[-1]['source']}, already open for the owner "
                 "in that chat, so do not ask again")
@@ -846,11 +894,14 @@ def render(value):
     approvals = value["approvals"]
     lines.append("Approvals" + ("" if approvals else "  none recorded in this Möbius"))
     live = (value.get("head") or {}).get("sha")
-    for item in approvals[-8:]:
+    # The newest eight, plus any older one that still applies to the live head.
+    shown = [item for index, item in enumerate(approvals)
+             if index >= len(approvals) - 8 or item["applies_to_live_head"]]
+    for item in shown:
       lines.append(f"  - {item['status']} · {item['action']} · head {short(item['head_sha'])} · "
-                   f"{approval_scope(item, live)} · {item['source']} (chat {str(item['chat_id'])[:8]})")
-    if len(approvals) > 8:
-      lines.append(f"  ({len(approvals) - 8} older approvals in --json)")
+                   f"{approval_scope(item, live, value.get('state'))} · {item['source']} (chat {str(item['chat_id'])[:8]})")
+    if len(approvals) > len(shown):
+      lines.append(f"  ({len(approvals) - len(shown)} older approvals in --json)")
     for attempt in value.get("merge_attempts") or []:
       lines.append(f"Merge attempt at head {short(attempt['head_sha'])}: {attempt['state']} ({attempt['source']}, "
                    f"armed {attempt['armed_at']}{', may still land' if attempt['pending'] else ''})")

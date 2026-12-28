@@ -2,7 +2,7 @@
 
 import hashlib
 import importlib.util
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -129,9 +129,10 @@ def make_db(path, *, review_head=HEAD, verdict="all_clear", grant_head=None, mer
                 id=row_id, chat_id=chat_id, key=key, status="answered", spec_json=spec, revision=1,
                 answer_json={"selected": ["0"]}, answered_by="owner", answered_revision=1,
                 created_at=datetime(2026, 12, 22, 10)))
-        for head, state in attempts:
+        recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for head, state, *armed_at in attempts:
             db.add(models.DirectMergeAttempt(owner_id=1, work_key=f"github:owner/repo:pr:7:{head}:merge",
-                                             state=state, armed_at="2026-12-21T10:00:00Z"))
+                                             state=state, armed_at=armed_at[0] if armed_at else recent))
         db.commit()
     engine.dispose()
     return path
@@ -276,6 +277,14 @@ def test_an_unsettled_merge_attempt_is_observed_never_resent(tmp_path):
     assert "never send it again" in value["next_step"]
 
 
+def test_a_one_tap_merge_past_its_dispatch_window_no_longer_fences(tmp_path):
+    old = (datetime.now(timezone.utc) - timedelta(seconds=3700)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db = make_db(tmp_path / "m.db", mode="review", review_base=BASE, attempts=[(HEAD, "attempting", old)])
+    _, value, _ = run(tmp_path, db=db)
+    assert value["merge_attempts"][0]["pending"] is False
+    assert "never send it again" not in value["next_step"] and value["next_step"].startswith("Ready:")
+
+
 def test_merged_and_closed_pull_requests_skip_the_compare(tmp_path):
     process, value, calls = run(tmp_path, pull("MERGED"))
     assert calls == ["pull"] and value["next_step"].startswith("Nothing to do: merged as " + MERGE[:12])
@@ -331,7 +340,7 @@ def test_an_approval_the_apply_route_would_refuse_never_applies(tmp_path, made, 
 
 def test_a_stopped_or_released_run_grants_nothing(tmp_path):
     _, value, _ = run(tmp_path, db=make_db(tmp_path / "live.db", review_base=BASE))
-    assert "covers this head" in value["next_step"]
+    assert "review run run-1 covers this head, and only its own chat (chat-run) can use it" in value["next_step"]
     _, value, _ = run(tmp_path, db=make_db(tmp_path / "stopped.db", review_base=BASE, stopped=True))
     assert [item["applies_to_live_head"] for item in value["approvals"]] == [False]
     assert "needs the owner's approval" in value["next_step"]
@@ -478,6 +487,42 @@ def test_a_run_whose_pull_request_was_closed_unmerged_grants_nothing(tmp_path):
     closed = item(HEAD, BASE, pr_closed_unmerged={"attempted_head_sha": HEAD})
     _, value, _ = run(tmp_path, db=make_db(tmp_path / "m.db", review_base=BASE, outcome=closed))
     assert value["approvals"][0]["applies_to_live_head"] is False and "closed" in value["approvals"][0]["status"]
+    moved = item(HEAD, BASE, merge_attempted=True, head_moved={"attempted_head_sha": HEAD})
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "moved.db", review_base=BASE, outcome=moved))
+    status = value["approvals"][0]["status"]
+    assert "the head it was to merge moved" in status and "merged or closed" not in status
+
+
+def test_a_run_merges_only_on_its_own_accepted_review(tmp_path):
+    # run-1 reviewed the head but may not merge; run-2 may merge but has no review yet.
+    db = make_db(tmp_path / "m.db", mode="review", review_base=BASE,
+                 runs=[("review_fix_merge", {"state": "reviewing", "head_sha": HEAD}, HEAD)])
+    _, value, _ = run(tmp_path, db=db)
+    assert value["review"]["source"] == "review run run-1" and value["review"]["counts"] is True
+    second = next(entry for entry in value["approvals"] if entry["source"] == "review run run-2")
+    assert second["applies_to_live_head"] is False and "has not accepted its own" in second["status"]
+    assert "guarded merge route may merge" not in value["next_step"]
+
+
+def test_approvals_on_a_merged_pull_request_read_as_over(tmp_path):
+    text, _, _ = run(tmp_path, pull("MERGED"), json_out=False)
+    approval = next(line for line in text.stdout.splitlines() if line.startswith("  - "))
+    assert "the pull request is merged" in approval and "another version" not in approval
+
+
+def test_the_text_shows_the_newest_approvals_and_any_that_still_apply(tmp_path):
+    body = {"repo": "owner/repo", "number": 7, "head_sha": OLD_HEAD}
+    specs = [(f"approval-{n}", "chat-ask", f"pr-status-{n}",
+              {"kind": "approval", "prompt": "Close owner/repo#7", "github_identity": {"repo": "owner/repo", "pr_id": PR_ID},
+               "platform_status": binding("close", body), "work_key": f"pr-status:{n}", "acquisition": f"c-{n}"})
+             for n in range(10)]
+    db = make_db(tmp_path / "m.db", review_base=BASE, approvals=specs)
+    text, value, _ = run(tmp_path, db=db)
+    assert value["approvals"][0]["source"] == "review run run-1"  # the oldest
+    text, _, _ = run(tmp_path, db=db, json_out=False)
+    shown = [line for line in text.stdout.splitlines() if line.startswith("  - ")]
+    assert len(shown) == 9 and "review run run-1" in shown[0] and "applies to the live head" in shown[0]
+    assert "(2 older approvals in --json)" in text.stdout
 
 
 def test_every_check_must_pass_before_a_merge_and_a_cited_message_needs_some(tmp_path):
@@ -520,6 +565,26 @@ def test_mirrored_constants_match_the_platform():
         assert fields == ({"repo", "number", "head_sha", "method"} if action == "merge" else {"repo", "number", "head_sha"})
     method = routes.DirectMerge.model_fields["method"].annotation
     assert set(script.MERGE_METHODS) - {None} == set(method.__args__[0].__args__)
+    assert script.MERGE_DISPATCH_WINDOW_SECONDS == reviews.MERGE_DISPATCH_WINDOW_SECONDS
+    assert script.one_tap_key("Owner/Repo", 7, HEAD) == reviews.merge_work_key(
+        {"repo": "Owner/Repo", "number": 7, "head_sha": HEAD})
+
+
+def test_chat_status_request_fields_match_the_platform():
+    """The fields the script reads from a saved chat status approval, as the platform writes them."""
+    import inspect
+    from app import contribution_direct_merge, contribution_pull_status
+    from app.routes import contribution_reviews as routes
+    script = load_script()
+    ask = inspect.getsource(routes.ask_chat_status_approval)
+    assert f'key = "{script.STATUS_KEY_PREFIX}" + binding' in ask
+    for line in ('normalized["github_identity"] = sheet["identity"]', 'normalized["platform_status"] = binding',
+                 'normalized["acquisition"] = claim["acquisition_id"]', '"work_key": f"pr-status:{binding}"',
+                 'work_key=spec["work_key"]'):
+        assert line in ask, line
+    # Both identities a status card pins carry the pull request's node id.
+    assert "pr_id" in contribution_pull_status.status_identity({"repo": "r", "pr_id": PR_ID, "actor_id": 1})
+    assert '"pr_id": target["pr_id"]' in inspect.getsource(contribution_direct_merge.merge_identity)
 
 
 MIRROR_ITEMS = [
