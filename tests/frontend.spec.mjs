@@ -12,6 +12,7 @@ import { attachCleanup } from './_chatTracker.mjs'
 import { createChat, sendMessage, waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { mockPendingQuestionState } from './_mockPendingQuestion.mjs'
 import { mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -1139,7 +1140,7 @@ test.describe('Enter key — desktop (no touch)', () => {
     await page.keyboard.press('Enter')
 
     // Should NOT be on empty state — message was sent.
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toBeVisible()
+    await expect(shownTranscript(page)).toBeVisible()
   })
 
   test('10c. Shift+Enter inserts newline on desktop', async ({ page }) => {

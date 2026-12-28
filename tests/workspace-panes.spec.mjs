@@ -26,6 +26,7 @@ import { DRAG_HOLD_HAPTIC_MS, PRESS_MENU_HOLD_MS } from '../frontend/src/compone
 import { settledBox } from './_geometry.mjs'
 import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { seedWorkspace } from './_workspaceSeed.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'
@@ -287,7 +288,7 @@ async function sendInPane(page, chatId, text) {
   await pane.getByRole('textbox', { name: 'Message Möbius…' }).fill(text)
   await waitForComposerSendable(pane)
   await page.keyboard.press('Enter')
-  await expect(pane.locator('.chat__scroll')).toBeVisible({ timeout: 4000 })
+  await expect(shownTranscript(page, pane)).toBeVisible({ timeout: 4000 })
   await page.evaluate(() => new Promise(r =>
     requestAnimationFrame(() => requestAnimationFrame(r))))
 }
@@ -537,7 +538,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
     await expect(page.locator('.shell__chat-view.shell__view--active')).toHaveCount(1)
     await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('inert', '')
     await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('aria-hidden', 'true')
-    await expect(page.locator('.shell__chat-view.shell__view--active .chat__scroll')).toBeVisible()
+    await expect(shownTranscript(page, page.locator('.shell__chat-view.shell__view--active'))).toBeVisible()
 
     await ensureNavigationOpen(page)
     await page.locator('.drawer__item').filter({ hasText: a.title }).click()
@@ -1611,7 +1612,7 @@ test.describe('Workspace view-mode toggle', () => {
     const builderSurface = page.locator(
       `[data-chat-world="builder"][data-chat-id="${a.id}"]`,
     )
-    await expect(standardSurface.locator('.chat__scroll')).toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page, standardSurface)).toBeVisible({ timeout: 15000 })
 
     // The parked Builder owner must keep the rect it will paint. Expanding it
     // to Standard's box before its ownership cleanup changes wrapping and makes
@@ -1627,7 +1628,7 @@ test.describe('Workspace view-mode toggle', () => {
     await page.keyboard.press('Shift+Enter')
     await waitTiled(page)
     const builderScroll = builderSurface.locator('.chat__scroll')
-    await expect(builderScroll).toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page, builderSurface)).toBeVisible({ timeout: 15000 })
 
     // One reader scroll: pointer contact around a scrollTop write. It returns
     // the last saved-position time read in the same task, before the gesture,
