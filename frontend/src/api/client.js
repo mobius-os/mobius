@@ -3,8 +3,8 @@
  * BASE strips the trailing slash from Vite's BASE_URL so paths like
  * /api/chats work regardless of deployment prefix (e.g. /proxy/8001/).
  */
-import { del as idbDel } from 'idb-keyval'
 import * as setupSession from '../lib/setupSession.js'
+import { endSavedQueryCache } from '../lib/queryCacheStore.js'
 import { clearLatchedTokens } from '../lib/appToken.js'
 import { clearAppNavLocations } from '../lib/appNavLocationStore.js'
 import { clearProjectOpenTabs } from '../lib/projectOpenTabs.js'
@@ -301,7 +301,7 @@ function clearOwnerClientState({ preserveChatOutbox }) {
   } catch {}
   return Promise.all([
     clearDurableComposerDrafts().catch(() => {}),
-    idbDel('mobius-query-cache').catch(() => {}),
+    endSavedQueryCache().catch(() => {}),
     delOutboxDb().catch(() => {}),
     ...(preserveChatOutbox
       ? []
@@ -406,7 +406,7 @@ export async function clearAppRuntimeData(appId) {
 
 // The offline outbox and signal queue (mobius-runtime.js) are their OWN
 // IndexedDB databases, not idb-keyval keys — so both must be dropped with
-// deleteDatabase, not idbDel. The outbox holds queued writes and the read-through cache
+// deleteDatabase, not a key delete. The outbox holds queued writes and the read-through cache
 // mirror (the `cache` store in the same DB), both owner-scoped — clearing it
 // on logout keeps the next owner on a shared device from inheriting either.
 // `onblocked` does NOT mean done: an open runtime connection is holding the DB.
