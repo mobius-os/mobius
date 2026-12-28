@@ -47,7 +47,7 @@ def pull(state="OPEN", *, head=HEAD, draft=False, mergeable="MERGEABLE", merge_s
             "baseRef": {"target": {"oid": BASE}, "rules": {"totalCount": len(rules), "nodes": [
                             {"parameters": {"requiredStatusChecks": [{"context": name}]}} if name else {"parameters": {}}
                             for name in rules]},
-                        "branchProtectionRule": None if required is None else {"requiredStatusCheckContexts": list(required)}},
+                        "refUpdateRule": None if required is None else {"requiredStatusCheckContexts": list(required)}},
             "timelineItems": {"nodes": [{"__typename": "RemovedFromMergeQueueEvent", "createdAt": at, "reason": reason}
                                         for at, reason in removals]},
             "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": {"contexts": {
@@ -221,7 +221,9 @@ def test_running_checks_wait_and_unreadable_required_list_is_unknown(tmp_path):
     process, value, _ = run(tmp_path, pull(checks=[check("backend"), check("privacy", status="QUEUED", conclusion=None)]),
                             db=make_db(tmp_path / "m.db", review_base=BASE))
     assert value["next_step"].startswith("Wait for required checks (privacy)")
-    process, value, _ = run(tmp_path, pull(required=None))
+    unread = pull()
+    del unread["data"]["repository"]["pullRequest"]["baseRef"]["refUpdateRule"]
+    process, value, _ = run(tmp_path, unread)
     assert value["checks"]["required_list_readable"] is False and value["next_step"].startswith("Unknown:")
 
 
@@ -320,6 +322,8 @@ def test_a_check_only_a_ruleset_requires_counts(tmp_path):
     _, value, _ = run(tmp_path, pull(rules=("security",), checks=[
         check("backend"), check("privacy"), check("security", required=False)]))
     assert value["checks"]["required"]["never_ran"] == ["security"]  # another source's check with that name
+    _, value, _ = run(tmp_path, pull(required=None, rules=("security",)))  # no branch protection at all
+    assert value["checks"]["required"]["never_ran"] == ["security"] and value["checks"]["required_list_readable"]
     unread = pull()
     unread["data"]["repository"]["pullRequest"]["baseRef"]["rules"]["totalCount"] = 101
     _, value, _ = run(tmp_path, unread)

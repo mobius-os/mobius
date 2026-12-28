@@ -52,7 +52,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       autoMergeRequest { enabledAt }
       baseRef {
         target { oid }
-        branchProtectionRule { requiredStatusCheckContexts }
+        refUpdateRule { requiredStatusCheckContexts }
         rules(first: 100) { totalCount nodes { parameters {
           ... on RequiredStatusChecksParameters { requiredStatusChecks { context } }
         } } }
@@ -132,13 +132,18 @@ def graphql(query, **variables):
 
 
 def required_contexts(base):
-  """Names the base branch requires, from its protection and its rulesets; None when either is unreadable."""
-  protection, rules = base.get("branchProtectionRule"), base.get("rules")
-  if protection is None or rules is None or rules["totalCount"] > len(rules["nodes"]):
+  """Names the base branch requires, from its protection and its rulesets; None when either is unreadable.
+
+  `refUpdateRule` is null only when the branch has no protection rule. `branchProtectionRule`
+  is also null for an account that may not administer the repository.
+  """
+  rules = base.get("rules")
+  if "refUpdateRule" not in base or rules is None or rules["totalCount"] > len(rules["nodes"]):
     return None
+  protection = base["refUpdateRule"] or {"requiredStatusCheckContexts": []}
   from_rules = [check["context"] for rule in rules["nodes"]
                 for check in (rule.get("parameters") or {}).get("requiredStatusChecks") or []]
-  return sorted({*protection["requiredStatusCheckContexts"], *from_rules})
+  return sorted({*(protection["requiredStatusCheckContexts"] or []), *from_rules})
 
 
 def read_pull(repo, number):
