@@ -2,7 +2,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { isSharedBrowserAuth } from '../api/client.js'
 import { authQueries, modelQueries } from './queries.js'
-import useAuthedImageUrl, { forgetAuthedImage } from './useAuthedImageUrl.js'
+import useAuthedImageUrl from './useAuthedImageUrl.js'
+import { forgetAuthedImage } from '../lib/authedImages.js'
 import { accountState, mobiusAccessRequest } from '../lib/mobiusAccount.js'
 import { inMemoryCopy } from '../lib/uploadFile.js'
 
@@ -124,7 +125,7 @@ export const mobiusAccountQueries = {
     body.append('avatar', await inMemoryCopy(file), file.name)
     const next = await mobiusAccessRequest('/identity/avatar', { method: 'POST', body })
     // The account may keep the same avatar address for new bytes.
-    forgetAuthedImage(AVATAR_PATH)
+    forgetAuthedImage(queryClient, AVATAR_PATH)
     await acceptIdentity(queryClient, next)
   },
 }
