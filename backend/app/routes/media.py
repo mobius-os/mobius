@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth_helpers import TokenSource, get_auth_token_source
 from app.config import agent_scratch_root, get_settings
 from app.database import get_db
-from app.deps import resolve_media_or_header_owner
+from app.deps import admits_chat_guests, resolve_media_or_header_owner
 from app.image_previews import display_image_preview
 from app.path_utils import validate_chat_id, validate_path_within_base
 
@@ -70,7 +70,7 @@ def _serve_chat_image(chat_id, filename, token_src, db, *, preview=False):
   return FileResponse(str(file_path), media_type=media_type)
 
 
-@router.get("/{chat_id}/media/{filename:path}")
+@router.get("/{chat_id}/media/{filename:path}", dependencies=[Depends(admits_chat_guests)])
 def serve_chat_media(
   chat_id: str,
   filename: str,
@@ -84,7 +84,7 @@ def serve_chat_media(
   )
 
 
-@router.get("/{chat_id}/scratch-images/{filename:path}")
+@router.get("/{chat_id}/scratch-images/{filename:path}", dependencies=[Depends(admits_chat_guests)])
 def serve_agent_scratch_image(
   chat_id: str,
   filename: str,

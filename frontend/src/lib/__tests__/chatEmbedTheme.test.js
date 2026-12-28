@@ -16,7 +16,7 @@ test('ChatEmbed does not load owner theme/storage before authorization', () => {
 })
 
 test('ChatEmbed applies theme returned by the verified session exchange', () => {
-  const verified = SOURCE.indexOf("!['participant', 'reader'].includes(session.role)")
+  const verified = SOURCE.indexOf("!['participant', 'reader', 'guest'].includes(session.role)")
   const applied = SOURCE.indexOf('applyThemeToDom(')
   const authorized = SOURCE.indexOf('setAuthorized(true)')
   assert.ok(verified !== -1 && applied > verified)

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from sqlalchemy import text as sql
 from sqlalchemy.orm import Session
 
-from app import chat_visibility
+from app import chat_authors, chat_visibility
 from app.chat_message_content import strip_upload_augmentation
 
 # Private-use sentinels around snippet matches. The API converts them to a
@@ -225,6 +225,8 @@ def _rank_results(rows, tokens: list[str], limit: int) -> list[dict]:
       "last_active": _iso_timestamp(result["last_active"]),
       # Archived chats stay findable; the shell labels them.
       "archived": result["archived"],
+      # Resolved after ranking: who wrote a person's matching message.
+      "_author_at": msg_idx if best is not None and role == "user" else None,
     }))
     if len(top_results) > limit:
       heapq.heappop(top_results)
@@ -269,4 +271,19 @@ def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:
   if not tokens or limit <= 0:
     return []
   fts_query = _fts_query(tokens, raw_query)
-  return _rank_results(_visible_rows(_candidate_rows(db, fts_query)), tokens, limit)
+  hits = _rank_results(_visible_rows(_candidate_rows(db, fts_query)), tokens, limit)
+  return [_with_author(db, hit) for hit in hits]
+
+
+def _with_author(db: Session, hit: dict) -> dict:
+  """Name the author of a matching message in a shared chat, so an agent
+  reading search never takes a guest's words for the owner's
+  (``chat_authors``). Other hits are unchanged."""
+  from app import transcript_rows
+  seq = hit.pop("_author_at", None)
+  if seq is None:
+    return hit
+  mark = chat_authors.of(transcript_rows.at(db, hit["id"], seq))
+  if mark is not None:
+    hit["author"] = {"role": mark["role"], "handle": mark["handle"]}
+  return hit

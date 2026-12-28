@@ -2690,7 +2690,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		return data.capability;
 	}
 	async function revokeEmbed(chatId, instanceId) {
-		if (!chatId || !instanceId) return;
+		if (!chatId || !instanceId || !embedUrls.sessions) return;
 		try {
 			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
@@ -3058,6 +3058,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 					if (guidance) msg.guidance = guidance;
 					if (desktopMedia) msg.desktop = desktopMedia.matches;
 					if (opts.focus === true) msg.focus = true;
+					if (typeof opts.viewerHandle === "string" && opts.viewerHandle) msg.viewerHandle = opts.viewerHandle;
 					targetFrame.contentWindow.postMessage(msg, "*");
 				},
 				onAttemptError: (error) => {

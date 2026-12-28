@@ -12,6 +12,7 @@ from app.agent_work_claims import WorkReport
 from app.broadcast import get_broadcast
 from app.database import get_db
 from app.deps import (
+  get_owner_chat_embed_or_guest_principal,
   Principal,
   get_agent_run_principal,
   get_owner_or_chat_embed_principal,
@@ -95,7 +96,7 @@ def _publish(chat_id: str, plan: dict[str, Any]) -> None:
 def get_goal_plan(
   chat_id: str,
   goal_id: str | None = None,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   require_chat_embed_operation(principal, "chat:read")

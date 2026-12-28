@@ -10,7 +10,7 @@ from app import generated_files, models
 from app.auth_helpers import TokenSource, get_auth_token_source
 from app.config import get_settings
 from app.database import get_db
-from app.deps import resolve_media_or_header_owner
+from app.deps import admits_chat_guests, resolve_media_or_header_owner
 from app.path_utils import validate_chat_id
 from app.streaming import AnchoredFileResponse
 
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/api/chats", tags=["generated-files"])
 # keeps an agent-authored payload from changing that reviewed type boundary.
 
 
-@router.get("/{chat_id}/generated-files/{name}")
+@router.get("/{chat_id}/generated-files/{name}", dependencies=[Depends(admits_chat_guests)])
 def serve_generated_file(
   chat_id: str,
   name: str = PathParam(...),

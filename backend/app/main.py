@@ -117,6 +117,7 @@ from app.routes import (
   auth_router, browser_access_router,
   app_chat_router,
   chat_continuity_router, chat_embed_router, chat_logs_router, chat_router,
+  chat_shares_router, chat_public_router, chat_invites_router,
   chats_router, chats_stream_router,
   secure_inputs_router,
   model_relay_router,
@@ -735,6 +736,9 @@ _SECURITY_HEADERS = [
 ]
 _SECURITY_HEADER_NAMES = frozenset(name for name, _ in _SECURITY_HEADERS)
 _X_FRAME_OPTIONS = b"x-frame-options"
+_REFERRER_POLICY = b"referrer-policy"
+_PUBLIC_CHAT_PREFIX = "/api/public-chats/"
+_PUBLIC_CHAT_PAGE = "/view-chat"
 _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
@@ -904,6 +908,16 @@ class _SecurityHeadersMiddleware:
         (name, value) for name, value in _SECURITY_HEADERS
         if name != _X_FRAME_OPTIONS
       ]
+    if path.startswith(_PUBLIC_CHAT_PREFIX) or path == _PUBLIC_CHAT_PAGE:
+      # A shared chat's public link sends no referrer at all (chat_public):
+      # stricter than the platform default, never weaker.
+      response_headers = [
+        (name, b"no-referrer" if name == _REFERRER_POLICY else value)
+        for name, value in response_headers
+      ]
+    if path == _PUBLIC_CHAT_PAGE:
+      # Its contents say this themselves (chat_public.PRIVATE_HEADERS).
+      response_headers.append((b"x-robots-tag", b"noindex, nofollow, noarchive"))
     csp = None
     if not service_surface:
       if opaque_static_embed:
@@ -1366,6 +1380,9 @@ app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
 app.include_router(chat_embed_router)
+app.include_router(chat_shares_router)
+app.include_router(chat_public_router)
+app.include_router(chat_invites_router)
 app.include_router(chats_router)
 app.include_router(chats_stream_router)
 app.include_router(secure_inputs_router)

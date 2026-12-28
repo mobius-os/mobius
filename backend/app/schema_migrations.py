@@ -110,12 +110,50 @@ def _add_notification_progress(eng) -> None:
         conn.execute(text(f"ALTER TABLE notifications ADD COLUMN {name} {kind} NULL"))
 
 
+def _add_chat_embed_guest_member(eng) -> None:
+  """Let a shared chat's guest hold an embedded-chat session. Idempotent.
+
+  ``chat_share_members`` is a new table ``create_all`` makes before
+  migrations run; SQLite adds a nullable referencing column in place."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_embed_grants" not in set(inspector.get_table_names()):
+    return
+  columns = {c["name"] for c in inspector.get_columns("chat_embed_grants")}
+  with eng.begin() as conn:
+    if "chat_share_member_id" not in columns:
+      conn.execute(text(
+        "ALTER TABLE chat_embed_grants ADD COLUMN chat_share_member_id VARCHAR(64) "
+        "REFERENCES chat_share_members(id) ON DELETE CASCADE"
+      ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chat_embed_grants_chat_share_member_id "
+      "ON chat_embed_grants (chat_share_member_id)"
+    ))
+
+
+def _add_chat_run_started_by_guests(eng) -> None:
+  """Mark the turns that are guests' alone, the only ones a guest's Stop may
+  end. Idempotent. Nullable: an older run reads as not one of them."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_runs" not in set(inspector.get_table_names()):
+    return
+  if "started_by_guests" not in {c["name"] for c in inspector.get_columns("chat_runs")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE chat_runs ADD COLUMN started_by_guests BOOLEAN"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
   ("0145_goal_room_texts", _add_goal_room_texts),
   ("0146_chat_run_room", _add_chat_run_room),
   ("0147_notification_progress", _add_notification_progress),
+  ("0145_chat_embed_guest_member", _add_chat_embed_guest_member),
+  ("0146_chat_run_started_by_guests", _add_chat_run_started_by_guests),
 )
 
 

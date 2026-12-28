@@ -4,7 +4,6 @@ import { useQuery } from '@tanstack/react-query'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
-import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import Files from 'lucide-react/dist/esm/icons/files.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import GitFork from 'lucide-react/dist/esm/icons/git-fork.mjs'
@@ -20,6 +19,7 @@ import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
+import { initials, LinkToCopy } from './SharePeopleParts.jsx'
 import './ProjectCollaborationPanel.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -28,10 +28,6 @@ export const COLLABORATOR_INTRO = 'Everyone here works on the same project, and 
 // What sharing does to the owner's own agents (backend project_agent_access),
 // said while the project is still private.
 const SHARING_CHANGES_AGENTS = 'Once someone joins, your agents here stop what they’re doing and start fresh: they work with this project and the web only, and no longer see earlier messages. You still do.'
-
-function initials(name) {
-  return String(name || '?').trim().replace(/^@/, '').split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() || '?'
-}
 
 // A request that answers 204 or an error body: throws the error's message.
 async function okOrThrow(response, prefix) {
@@ -54,24 +50,6 @@ function memberLine(member, ownHandle, name) {
   if (member.online) return 'Online'
   const joined = formatProjectDate(member.joined_at)
   return joined ? `Joined ${joined}` : ''
-}
-
-// A private link to send, shown once: only its digest is kept.
-function LinkToCopy({ url, label }) {
-  const [copied, setCopied] = useState(false)
-  const [error, setError] = useState('')
-  async function copy() {
-    setError('')
-    try { await navigator.clipboard.writeText(url); setCopied(true) }
-    catch { setError('Copy failed. Select the link and copy it manually.') }
-  }
-  return <>
-    <div className="share-link">
-      <input className="m-input" readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
-      <Button variant="outline" size="lg" onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</Button>
-    </div>
-    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
-  </>
 }
 
 // One person with access: the owner, or a member (everyone else is one kind

@@ -443,7 +443,9 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
   }
 
   async function revokeEmbed(chatId, instanceId) {
-    if (!chatId || !instanceId) return
+    // A host whose grants simply expire (a shared chat's guest) names no
+    // sessions route to revoke one early.
+    if (!chatId || !instanceId || !embedUrls.sessions) return
     try {
       await appChatFetch(
         embedUrls.sessions(chatId, instanceId),
@@ -939,6 +941,9 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
           if (guidance) msg.guidance = guidance
           if (desktopMedia) msg.desktop = desktopMedia.matches
           if (opts.focus === true) msg.focus = true
+          // A shared chat's guest names their own @handle, so the frame knows
+          // which bubbles are theirs. Display only; the session is the authority.
+          if (typeof opts.viewerHandle === 'string' && opts.viewerHandle) msg.viewerHandle = opts.viewerHandle
           targetFrame.contentWindow.postMessage(msg, '*')
         },
         onAttemptError: (error) => {

@@ -20,14 +20,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
-from app import models, project_guest_chats
+from app import guest_responses, models, project_guest_chats
 from app.streaming import ClosingStreamingResponse
 from app.broadcast import get_broadcast, get_system_broadcast, publish_system_event
 from app.database import get_db
 from app.deps import (
   revocable_browser_stream,
-  Principal, chat_embed_session_is_active, get_owner_or_chat_embed_principal,
-  get_current_owner, reject_cross_site,
+  Principal, chat_embed_session_is_active, get_owner_chat_embed_or_guest_principal,
+  get_current_owner, is_chat_guest, reject_cross_site,
   require_chat_embed_operation,
 )
 from app.events import SYSTEM_EVENT_TYPES
@@ -320,7 +320,7 @@ def notify(
 @router.get("/api/events/system")
 async def stream_system_events(
   request: Request,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Shell-level SSE: streams system events for the lifetime of the
@@ -349,6 +349,7 @@ async def stream_system_events(
   embed_session_id = (
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )
+  guest = is_chat_guest(principal)
   db.close()
 
   async def generate():
@@ -395,6 +396,10 @@ async def stream_system_events(
         if embedded_chat_id is not None:
           if str(event.get("chatId") or "") != embedded_chat_id:
             continue
+          if guest:
+            event = guest_responses.system_event(event)
+            if event is None:
+              continue
         else:
           unknown = project_guest_chats.event_chat_ids(event) - member_chats.keys()
           if unknown:

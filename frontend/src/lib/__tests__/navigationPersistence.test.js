@@ -167,6 +167,13 @@ test('deep links can open the Projects directory or one project', () => {
   }), { view: 'project', projectId: 'project-7' })
 })
 
+test('a launch on the Shared list boots home, with the sidebar to open on it', () => {
+  const deepLink = parseShellDeepLink({ pathname: '/shell/', search: '?drawer=shared' })
+  assert.deepEqual(deepLink, { view: 'chat', drawer: 'shared' })
+  assert.deepEqual(resolveInitialNav({ deepLink, storedChatId: 'chat-1' }),
+    { view: 'chat', appId: null, chatId: 'chat-1', seedHome: false })
+})
+
 test('return-view is consumed once', () => {
   const store = storage({ 'mobius:return-view': 'settings' })
   assert.deepEqual(consumeReturnView(store), { view: 'settings' })

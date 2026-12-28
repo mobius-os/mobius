@@ -1,0 +1,56 @@
+/* A chat's sharing sheet: the shell's dialog over its pane (or the window, from
+   the sidebar), with project People's rows, avatars and link field (share-*,
+   ProjectCollaborationPanel.css) inside. On a phone it rises from the bottom. */
+.chat-share-sheet {
+  z-index: 60; display: flex; align-items: center; justify-content: center;
+  padding: 20px; box-sizing: border-box; background: rgba(8, 9, 10, .55);
+}
+.chat-share-sheet__card {
+  display: flex; flex-direction: column; width: min(480px, 100%); max-height: 100%;
+  overflow: hidden; color: var(--text); font-family: var(--font);
+}
+.chat-share-sheet__card:focus { outline: none; }
+.chat-share-sheet__head { display: flex; align-items: center; gap: 10px; padding: 12px 8px 6px 20px; }
+.chat-share-sheet__titles { flex: 1; min-width: 0; }
+.chat-share-sheet__titles h2 { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.3; }
+.chat-share-sheet__titles p {
+  margin: 2px 0 0; overflow: hidden; color: var(--muted); font-size: 13px; line-height: 1.4;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.chat-share-sheet__close {
+  display: grid; place-items: center; width: 40px; height: 40px; flex: none;
+  border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer;
+}
+.chat-share-sheet__close:hover { background: var(--surface-2); color: var(--text); }
+.chat-share-sheet__close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.chat-share-sheet__body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 20px 20px; }
+
+.chat-share__section + .chat-share__section { margin-top: 22px; }
+.chat-share__label { margin: 8px 0 10px; font-size: 13px; font-weight: 600; line-height: 1.3; color: var(--muted); }
+.chat-share__intro { margin: 0 0 12px; color: var(--text); font-size: 13.5px; line-height: 1.55; }
+.chat-share__outcome { display: grid; gap: 8px; }
+.chat-share__outcome .share-link { margin-top: 0; }
+.chat-share__outcome--warning .share-note { color: var(--text); }
+.chat-share__refusal { margin: 8px 0 4px; color: var(--text); font-size: 14px; line-height: 1.55; }
+.chat-share__problem { display: grid; justify-items: start; gap: 10px; }
+.chat-share__problem p { margin: 0; color: var(--text); font-size: 14px; line-height: 1.5; }
+.chat-share-sheet .settings-message { margin: 10px 2px 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
+.chat-share-sheet .settings-message--error { color: var(--danger-text, var(--danger)); }
+
+/* The public link: one row with its switch, then the link to copy. */
+.chat-share__link-card { margin-top: 0; }
+.chat-share__switch-row {
+  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px 16px;
+}
+.chat-share__link-body { padding: 0 16px 14px; }
+.chat-share__link-body .share-link { margin-top: 0; }
+.chat-share-sheet .share-people { margin-top: 12px; }
+
+@media (max-width: 480px) {
+  .chat-share-sheet { align-items: flex-end; padding: 12px; }
+  .chat-share-sheet__head { padding-inline-start: 16px; }
+  .chat-share-sheet__body { padding-inline: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-share-sheet * { transition: none !important; }
+}

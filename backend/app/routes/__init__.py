@@ -66,6 +66,9 @@ auth_router = _load("auth")
 chat_router = _load("chat")
 chat_continuity_router = _load("chat_continuity")
 chat_embed_router = _load("chat_embed")
+chat_shares_router = _load("chat_shares")
+chat_public_router = _load("chat_public")
+chat_invites_router = _load("chat_invites")
 chats_router = _load("chats")
 app_chat_router = _load("chats", "app_chat_router")
 chats_stream_router = _load("chats_stream")
@@ -158,6 +161,9 @@ __all__ = [
   "fs_router",
   "chat_router",
   "chat_embed_router",
+  "chat_shares_router",
+  "chat_public_router",
+  "chat_invites_router",
   "chats_router",
   "app_chat_router",
   "chats_stream_router",

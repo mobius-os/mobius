@@ -126,7 +126,14 @@ def is_owner_typed(message: object) -> bool:
     and message.get("_browser_grant_id") is None
     and not message.get("_agent_input")
     and helper_answer_question_id(message) is None
+    # A shared chat's guest is a person, but never the owner.
+    and not _is_guest_row(message)
   )
+
+
+def _is_guest_row(message: object) -> bool:
+  from app.chat_authors import is_guest
+  return is_guest(message)
 
 
 def releases_holds(message: object) -> bool:
@@ -141,8 +148,11 @@ def release_holds(rows: list[Any], released_at: str) -> list[Any]:
   """Return the queue with every hold released. The owner's send is owner
   input now, so each released row is stamped with that time: a Goal a Stop
   paused resumes for it like for a freshly typed message."""
+  # A guest's held row rejoins the queue as the guest's message: releasing it
+  # never makes it the owner's input.
   return [
-    {**{k: v for k, v in row.items() if k != "held"}, "_owner_input_at": released_at}
+    ({k: v for k, v in row.items() if k != "held"} if _is_guest_row(row)
+     else {**{k: v for k, v in row.items() if k != "held"}, "_owner_input_at": released_at})
     if isinstance(row, Mapping) and row.get("held") else row
     for row in rows
   ]
@@ -245,7 +255,9 @@ def not_owner_speech_label(message: Mapping[str, Any] | None) -> str | None:
     return continuation_actor_label(message)
   if isinstance(message, Mapping) and message.get("kind") == SIDE_QUESTION_MESSAGE_KIND:
     return SIDE_QUESTION_LABEL
-  return None
+  # A shared chat's guest wrote it, not the owner (chat_authors).
+  from app.chat_authors import speech_label
+  return speech_label(message)
 
 
 def continuation_reason(message: Mapping[str, Any] | None) -> str:
@@ -278,14 +290,15 @@ def continuation_actor_label(message: Mapping[str, Any] | None) -> str:
 
 
 def undelivered_input(db, chat, superseded_run) -> list[dict]:
-  """The rows of owner input a parked turn was carrying when it never reached the provider.
+  """The input rows a parked turn was carrying when it never reached the provider:
+  the owner's, and in a shared chat its guests' too.
 
   A turn deferred at admission (low memory or storage) is parked before the
-  provider starts, so the provider session never received the owner rows that
+  provider starts, so the provider session never received the rows that
   turn was answering. A control-only continuation would otherwise deliver just
   "resume the interrupted work", and the agent answers the pause instead of the
   request. Walk back from the transcript tail over pause rows of this turn's
-  own never-started attempts (same logical root) and collect the owner rows
+  own never-started attempts (same logical root) and collect the input rows
   between them. Stop at any other run's row, so a stopped or unrelated turn's
   input is never resumed. Product-written user-slot rows (a kept side answer,
   a continuation marker) are context with their own delivery, not requests.
@@ -299,7 +312,9 @@ def undelivered_input(db, chat, superseded_run) -> list[dict]:
   carried: list[dict] = []
   for _seq, row in transcript_rows.reverse_iter(db, chat):
     if row.get("role") == "user":
-      if row.get("content") and not_owner_speech_label(row) is None:
+      # A person's row: the owner's, or a shared chat's guest's (a person
+      # too, so their words resume as well).
+      if row.get("content") and (not_owner_speech_label(row) is None or _is_guest_row(row)):
         carried.append(row)
       continue
     run_id = assistant_message_run_id(row.get("id"))
@@ -375,11 +390,13 @@ def continuation_protocol_source(
     reason, "Resume the interrupted owner work from its saved state."
   )
   if undelivered:
+    # Each in the sender envelope the agent would have received it in.
+    from app.chat_authors import for_agent
     content = "\n\n".join([
       content,
       "That turn paused before it reached you, so you have not seen the input "
       "it was carrying. Respond to it now as the work to resume:",
-      *(row["content"] for row in undelivered),
+      *(for_agent(row) for row in undelivered),
     ])
   source = {
     "role": "user",

@@ -130,6 +130,10 @@ class Principal:
   # Set for the key of one confined app agent run: the role, tools and
   # provider its room was built for (agent_roles.AgentKey).
   app_agent: AgentKey | None = None
+  # Set for a guest of a shared chat (``models.ChatShareMember.id``): a
+  # chat-only embed session that writes in the owner's chat but is never the
+  # owner's input (``is_owner_input_principal``) or typing.
+  chat_guest: str | None = None
 
   @property
   def browser_grant_id(self) -> str | None:
@@ -196,16 +200,24 @@ class PublicAppAccess:
 
 def chat_embed_owner_reader(grant: models.ChatEmbedGrant) -> bool:
   """Whether a grant is the owner's own read-only view of a chat a project
-  member shared (``routes/project_guest_chats``): it names neither an app nor
-  a member."""
-  return grant.app_id is None and grant.project_member_id is None
+  member shared (``routes/project_guest_chats``): it names neither an app, a
+  project member nor a shared chat's guest."""
+  return (
+    grant.app_id is None and grant.project_member_id is None
+    and grant.chat_share_member_id is None
+  )
 
 
 def chat_embed_holder_filter(grant: models.ChatEmbedGrant):
   """The grants held by the same embedder as ``grant``: its app, its member,
   or the owner's reader view."""
+  if grant.chat_share_member_id is not None:
+    return models.ChatEmbedGrant.chat_share_member_id == grant.chat_share_member_id
   if chat_embed_owner_reader(grant):
-    return models.ChatEmbedGrant.app_id.is_(None) & models.ChatEmbedGrant.project_member_id.is_(None)
+    return (
+      models.ChatEmbedGrant.app_id.is_(None) & models.ChatEmbedGrant.project_member_id.is_(None)
+      & models.ChatEmbedGrant.chat_share_member_id.is_(None)
+    )
   if grant.project_member_id is None:
     return models.ChatEmbedGrant.app_id == grant.app_id
   return models.ChatEmbedGrant.project_member_id == grant.project_member_id
@@ -245,6 +257,10 @@ def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
   ).first()
   if chat is None:
     return False
+  if grant.chat_share_member_id is not None:
+    # A shared chat's guest, while they are still in it (chat_shares).
+    from app import chat_shares
+    return grant.role == "guest" and chat_shares.guest_may_enter(db, chat, grant.chat_share_member_id)
   from app import project_guest_chats
   if chat_embed_owner_reader(grant):
     # The owner reads a member's chat only while it stays shared, read-only.
@@ -283,7 +299,10 @@ def _embedder_claims_match(payload: dict, grant: models.ChatEmbedGrant) -> bool:
   the session row it points at."""
   app_id = payload.get("app_id")
   app_nonce = payload.get("app_nonce")
-  if grant.project_member_id is not None or chat_embed_owner_reader(grant):
+  if (
+    grant.project_member_id is not None or grant.chat_share_member_id is not None
+    or chat_embed_owner_reader(grant)
+  ):
     return app_id is None and app_nonce is None
   return (
     isinstance(app_id, int) and isinstance(app_nonce, str)
@@ -450,6 +469,17 @@ def resolve_media_or_header_owner(
         detail="Embedded-chat media session is no longer valid.",
       )
   return owner
+
+
+def media_token_guest(token: str, db: Session) -> str | None:
+  """The shared chat's guest a media token was issued to (their member id),
+  or None. For a token ``resolve_media_or_header_owner`` already accepted."""
+  _, payload = _resolve_owner(token, db)
+  if payload.get("scope") != "chat_embed_media":
+    return None
+  return db.query(models.ChatEmbedGrant.chat_share_member_id).filter(
+    models.ChatEmbedGrant.session_id == payload.get("embed_session"),
+  ).scalar()
 
 
 def get_current_owner(
@@ -691,7 +721,10 @@ def _enforce_chat_embed_scope(
     or not chat_embed_grant_is_latest_consumed(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
-  if grant.project_member_id is None and not chat_embed_owner_reader(grant):
+  if (
+    grant.project_member_id is None and grant.chat_share_member_id is None
+    and not chat_embed_owner_reader(grant)
+  ):
     app = db.query(models.App).filter(
       models.App.id == app_id, models.App.deleted_at.is_(None),
     ).first()
@@ -715,6 +748,7 @@ def _enforce_chat_embed_scope(
     "delegation_id": grant.delegation_id,
     "delegation_chat": grant.delegation_chat,
     "via_agent_chat": grant.via_agent_chat,
+    "chat_guest": grant.chat_share_member_id,
   }
 
 
@@ -1030,6 +1064,10 @@ def get_owner_or_delegated_owner_for_app_token(
 
 def is_owner_input_principal(principal: Principal) -> bool:
   """Whether this principal represents direct human/browser owner input."""
+  if principal.chat_guest is not None:
+    # A shared chat's guest answers questions as any reader may, but never
+    # settles what only the owner settles (approvals, restarts, secrets).
+    return False
   if principal.scope == "chat_embed":
     # An embed opened from a helper's or agent's app token keeps that lineage.
     return principal.delegation_id is None and principal.via_agent_chat is None
@@ -1154,7 +1192,7 @@ def get_delegation_principal(
   return principal
 
 
-def get_chat_view_principal(
+def _chat_view_principal(
   token: str = Depends(_oauth2),
   db: Session = Depends(get_db),
   embed_instance_id: str | None = Header(
@@ -1163,10 +1201,10 @@ def get_chat_view_principal(
 ) -> Principal:
   """Resolve owner/app or a server-verified exact-chat embed principal.
 
-  This dependency is intentionally private to the explicit ChatView route
-  allowlist. Every call site must additionally invoke
-  ``require_chat_embed_operation`` with the operation implemented by that
-  endpoint; exact-chat ownership alone is never enough.
+  Private: routes use ``get_chat_view_principal`` (no shared chat's guest)
+  or ``get_chat_view_principal_with_guests``. Every call site must
+  additionally invoke ``require_chat_embed_operation`` with the operation
+  implemented by that endpoint; exact-chat ownership alone is never enough.
   """
   owner, payload = _resolve_owner(token, db)
   embed = _enforce_chat_embed_scope(payload, db, embed_instance_id)
@@ -1186,7 +1224,82 @@ def get_chat_view_principal(
     delegation_chat=embed["delegation_chat"],
     via_agent_chat=embed["via_agent_chat"],
     browser=BrowserLineage.from_claims(payload),
+    chat_guest=embed["chat_guest"],
   )
+
+
+GUEST_REFUSED = "Only the chat's owner can do this."
+
+
+def get_chat_view_principal(principal: Principal = Depends(_chat_view_principal)) -> Principal:
+  """Owner/app or an exact-chat embed principal, never a shared chat's guest.
+
+  A guest (``Principal.chat_guest``) is refused here, during dependency
+  resolution, so a route is closed to guests unless it declares
+  ``get_chat_view_principal_with_guests`` (or the owner-or-embed variant)
+  where it declares its dependency. The routes that do are listed by
+  ``guest_routes``, which a test holds to the expected table
+  (``test_shared_chat_guest_allow_list``).
+  """
+  if principal.chat_guest:
+    raise HTTPException(status_code=403, detail=GUEST_REFUSED)
+  return principal
+
+
+def admits_chat_guests() -> None:
+  """Marks a route a shared chat's guest may reach. The guest-admitting
+  dependencies depend on it, and a route reached by a media token alone
+  declares it in ``dependencies=``; ``guest_routes`` and the relay read it."""
+
+
+def get_chat_view_principal_with_guests(
+  principal: Principal = Depends(_chat_view_principal),
+  _guests: None = Depends(admits_chat_guests),
+) -> Principal:
+  """``get_chat_view_principal`` that also admits a shared chat's guest."""
+  return principal
+
+
+def _no_app_token(principal: Principal) -> Principal:
+  if principal.scope == "app":
+    raise HTTPException(status_code=403, detail="App token is not valid here.")
+  return principal
+
+
+def get_owner_chat_embed_or_guest_principal(
+  principal: Principal = Depends(get_chat_view_principal_with_guests),
+) -> Principal:
+  """``get_owner_or_chat_embed_principal`` that also admits a shared chat's guest."""
+  return _no_app_token(principal)
+
+
+def guest_routes(app) -> set[tuple[str, str]]:
+  """``(method, path)`` of every route a shared chat's guest may reach: the
+  ones whose dependencies include ``admits_chat_guests``. The one list."""
+  def marked(dependant) -> bool:
+    return any(dep.call is admits_chat_guests or marked(dep) for dep in dependant.dependencies)
+
+  return {
+    (method, path)
+    for path, route in api_routes(app) if marked(route.dependant)
+    for method in route.methods
+  }
+
+
+def api_routes(app) -> list[tuple[str, object]]:
+  """``(full path, APIRoute)`` for every API route of ``app``, through
+  included routers."""
+  from fastapi import routing
+
+  found = []
+  for route in app.routes:
+    if isinstance(route, routing.APIRoute):
+      found.append((route.path, route))
+    elif hasattr(route, "effective_route_contexts"):
+      for ctx in route.effective_route_contexts():
+        if isinstance(ctx.original_route, routing.APIRoute):
+          found.append((ctx.path, ctx.original_route))
+  return found
 
 
 def get_owner_or_chat_embed_principal(
@@ -1198,18 +1311,23 @@ def get_owner_or_chat_embed_principal(
   app tokens during dependency resolution (before path/body validation). The
   dedicated chat-embed principal is the sole scoped exception.
   """
-  if principal.scope == "app":
-    raise HTTPException(status_code=403, detail="App token is not valid here.")
-  return principal
+  return _no_app_token(principal)
 
 
 def require_chat_embed_operation(principal: Principal, operation: str) -> None:
-  """Require one operation only when the caller is a chat-embed session."""
+  """Require one operation only when the caller is a chat-embed session.
+  (Whether a shared chat's guest may reach the route at all is decided by
+  its dependency: ``get_chat_view_principal`` refuses them.)"""
   if principal.scope == "chat_embed" and operation not in principal.operations:
     raise HTTPException(
       status_code=403,
       detail=f"Chat embed operation not allowed: {operation}.",
     )
+
+
+def is_chat_guest(principal: Principal | None) -> bool:
+  """A shared chat's invited person: a person, never the owner or owner input."""
+  return bool(principal is not None and principal.chat_guest)
 
 
 def chat_embed_session_is_active(session_id: str | None) -> bool:

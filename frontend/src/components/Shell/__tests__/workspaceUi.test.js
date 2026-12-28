@@ -218,9 +218,11 @@ test('drawer lists distinguish loading, error, and confirmed empty data', () => 
   assert.match(shell, /chatsStatus=\{chatsStatus\}/)
   assert.match(drawer, /chatsStatus === 'loading' \|\| appsStatus === 'loading'/)
   assert.match(drawer, /chatsStatus === 'error' \|\| appsStatus === 'error'/)
-  assert.match(drawer, /Loading \{showingArchived \? 'archived chats' : 'recents'\}…/)
-  assert.match(drawer, /\{showingArchived \? 'Archived chats' : 'Recents'\} unavailable\./)
+  assert.match(drawer, /Loading \{listWords\.loading\}…/)
+  assert.match(drawer, /\{listWords\.unavailable\} unavailable\./)
+  assert.match(drawer, /\{listWords\.empty\}/)
   assert.match(drawer, /No archived chats\. Archive one from its menu to file it here\./)
+  assert.match(drawer, /Chats you share show here\. Share one from its menu\./)
   assert.match(drawer, /Nothing recent yet/)
 })
 

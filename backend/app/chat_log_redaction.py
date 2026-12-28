@@ -211,7 +211,27 @@ def redact_message(msg: dict) -> dict | None:
   text = scrub_secrets(text).strip()
   if not text:
     return None
-  return {"role": role or "user", "text": text}
+  red = {"role": role or "user", "text": text}
+  if (role or "user") == "user":
+    # Who wrote a user row the owner did not: a shared chat's guest
+    # ("@alice (guest)"), an app, a shared browser's guest. Owner rows carry
+    # nothing, so a reader never files another person's words as hers.
+    author = _not_owner_author(msg)
+    if author:
+      red["author"] = author
+  return red
+
+
+def _not_owner_author(msg: dict) -> str | None:
+  from app.chat_authors import speech_label
+  label = speech_label(msg)
+  if label:
+    return label
+  if msg.get("_initiated_by_app_id") is not None:
+    return "an app"
+  if msg.get("_browser_grant_id") is not None:
+    return "a guest in a shared browser"
+  return None
 
 
 def redact_messages(messages, *, newest: int = MAX_MESSAGES_PER_CHAT,

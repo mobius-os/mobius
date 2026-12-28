@@ -3753,6 +3753,39 @@ async def stop_chat(
   return ChatStopOutcome(stopped_any)
 
 
+async def interrupt_turn_for_guest(chat_id: str, db: Session = None) -> "ChatStopOutcome":
+  """A shared chat's guest pressed Stop. It ends only a turn that is live in
+  this process and is still guests' alone (`guest_may_stop`);
+  anything else (the owner's turn, a Goal's, a wait's, an app's, a parked or
+  resume-pending run, an idle chat) is left exactly as it is. Even then the
+  owner's Goal and queue are not held and her helpers and waits are not
+  cancelled; a question the turn asked is cancelled as the owner's Stop
+  would, so the turn can end."""
+  async with chat_queue.get_transition_lock(chat_id):
+    if not guest_may_stop(chat_id):
+      return ChatStopOutcome(False)
+    return await _stop_chat_for_locked(chat_id, db=db, interrupt_only=True)
+
+
+def guest_may_stop(chat_id: str) -> bool:
+  """Whether a guest's Stop would end the chat's turn: one running in this
+  process now that is still guests' alone. The writer marks a run guests'
+  messages started and clears the mark once anyone else's message is steered
+  into it (`ChatRun.started_by_guests`); a run tied to a Goal, at its start or
+  midway, is the owner's work."""
+  from app.database import SessionLocal
+  from app.run_state import latest_run
+
+  if not registry.get_handles(chat_id):
+    return False
+  with SessionLocal() as state_db:
+    current = latest_run(state_db, chat_id)
+    return bool(
+      current is not None and current.status == "running"
+      and current.started_by_guests and current.goal_id is None
+    )
+
+
 def _global_stop_targets() -> set[str]:
   """Every chat with live work in this process, for the global Stop sweep.
 
@@ -4068,8 +4101,16 @@ async def _stop_chat_for_locked(
   chat_id: str, db: Session = None, *,
   preserve_pending: bool = False,
   actor: str | None = None, actor_id: str | None = None,
+  interrupt_only: bool = False,
 ) -> ChatStopOutcome:
-  """Stop one chat while its per-chat lifecycle transition is exclusive."""
+  """Stop one chat while its per-chat lifecycle transition is exclusive.
+
+  ``interrupt_only`` (a shared chat's guest, `interrupt_turn_for_guest`)
+  ends the running turn and nothing else: no Goal hold (no actor), no queue
+  hold, and secret requests and linked activations stay; the turn's own live
+  question is cancelled as for any Stop, so the turn can end."""
+  if interrupt_only:
+    preserve_pending, actor, actor_id = True, None, None
   stopped_gen = current_run_generation(chat_id)
   # An earlier Stop already fenced this turn and handed it its final save; the
   # turn's terminal transition matches that record against its own generation
@@ -4138,7 +4179,7 @@ async def _stop_chat_for_locked(
   prepared = None
   try:
     prepared = await _await_ack(get_writer().submit(PrepareChatStop(
-      chat_id=chat_id, actor=actor, actor_id=actor_id,
+      chat_id=chat_id, actor=actor, actor_id=actor_id, keep_activations=interrupt_only,
     )))
   except Exception:
     _get_logger().warning(
@@ -4170,9 +4211,12 @@ async def _stop_chat_for_locked(
         "stop_chat_for: queue hold failed or timed out chat_id=%s — leaving "
         "the queue as it was", chat_id, exc_info=True,
       )
+  # A question the turn waits on is cancelled either way, or the turn could
+  # not end; a guest's Stop leaves the owner's secret requests alone.
   questions.cancel(chat_id)
-  from app import secure_inputs
-  secure_inputs.cancel_chat(chat_id)
+  if not interrupt_only:
+    from app import secure_inputs
+    secure_inputs.cancel_chat(chat_id)
   all_stopped = True
   escalated = False
   for handle in handles:
@@ -7197,6 +7241,7 @@ async def _run_chat_impl_with_db(
         db, chat_id, run_token or "",
       )
     )
+    from app.chat_authors import for_agent
     turn_message = next((
       message for message in reversed(
         transcript_rows.history(chat_row) if chat_row is not None else []
@@ -7208,7 +7253,8 @@ async def _run_chat_impl_with_db(
       turn_message=(
         turn_message
         if isinstance(turn_message, dict)
-        and turn_message.get("content") == raw_user_message
+        # Like with like: the stored row as the agent received it.
+        and for_agent(turn_message) == raw_user_message
         else None
       ),
     )
@@ -7247,6 +7293,14 @@ async def _run_chat_impl_with_db(
   # descendants through their delegated assignment instead of inheriting this block.
   if turn_reads.helper_context and room_project is None:
     user_message = f"{turn_reads.helper_context}\n\n{user_message}"
+
+  # A shared chat names its people every turn (chat_authors), so the agent
+  # knows who may write here after any resume, compaction or switch.
+  if run_policy is None and chat_id:
+    from app.chat_authors import people_note
+    people = people_note(db, chat_id)
+    if people:
+      user_message = f"{people}\n\n{user_message}"
 
   # Every agent but a confined app or project agent keeps its chat's note by
   # writing chat-note blocks in its reply text (app.silent_chat_note); its sink

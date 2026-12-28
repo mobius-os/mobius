@@ -65,7 +65,9 @@ def goal_identity_for_run_start(db, chat_id, message):
     DEPENDENCY_RESULT_MESSAGE_KIND,
   )
   message = message or {}
-  content = str(message.get("content") or "")
+  # Only the owner's own words are commands; a guest's row never is.
+  from app.chat_authors import command_text
+  content = command_text(message)
   objective = goal_objective(content)
   if objective is not None:
     return objective, uuid.uuid4().hex

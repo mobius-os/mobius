@@ -101,20 +101,29 @@ def admit_goal(db, chat_id, goal_id, objective, message=None):
   """
   if not goal_id:
     return
+  from app.chat_authors import COMMAND_TEXT, is_guest
   from app.continuations import continuation_reason
+  # A shared chat's guest never creates, reopens or replaces a Goal, whatever
+  # route their words came by: only a row (or a batch) with the owner's own
+  # words in it is owner admission.
+  by_guest = is_guest(message) and not (isinstance(message, dict) and message.get(COMMAND_TEXT))
   goal = db.get(models.ChatGoal, goal_id)
+  if goal is None and by_guest:
+    return
   if goal is None:
     goal = models.ChatGoal(id=goal_id, chat_id=chat_id, objective=objective, status="open")
     db.add(goal)
   elif goal.chat_id != chat_id:
     raise RuntimeError("Goal belongs to another chat")
   reason = continuation_reason(message)
-  owner_admission = message is not None and (
+  owner_admission = message is not None and not by_guest and (
     not message.get("kind") or reason in {"manual", "question_answer"}
   )
   if owner_admission:
     from app.goal_commands import is_goal_continue
-    if goal.status == "stopped" and (reason == "manual" or is_goal_continue(str(message.get("content") or ""))):
+    from app.chat_authors import command_text
+    # A guest's "continue" is not the owner's: it never reopens a held Goal.
+    if goal.status == "stopped" and (reason == "manual" or is_goal_continue(command_text(message))):
       goal.status = "open"
       goal.hold_json = None
       goal.revision += 1

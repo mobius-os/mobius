@@ -1,4 +1,4 @@
-import { Fragment, memo, useMemo } from 'react'
+import { Fragment, memo, useContext, useMemo } from 'react'
 import { useGeneratedFiles } from './hooks/useGeneratedFiles.js'
 import { usePositionedPeerNotes } from './peerTimelineContext.js'
 import {
@@ -59,7 +59,15 @@ import GoalHistoryCard from './GoalHistoryCard.jsx'
 import WaitHistoryCard from './WaitHistoryCard.jsx'
 import { waitWokeItsAnswer } from './waitHistory.js'
 import HelperResultCard from './HelperResultCard.jsx'
+import { ChatGuestContext } from './chatGuestContext.js'
 
+
+// Whether only the chat's owner may answer this card: a sealed secret, a key,
+// or a connected service's approval (`owner_only`, set by the server).
+function ownerOnlyBlock(block) {
+  return !!(block.secure_input || block.key_request
+    || block.questions?.some(question => question.owner_only))
+}
 
 // Answerability is a function of the block + its position + live hint; a
 // legacy Restart card is history and never answerable (questionCardOpen).
@@ -306,6 +314,7 @@ function MsgContentInner({
   // The slot at the top of a reply's first row that holds that block.
   lead,
 }) {
+  const guest = useContext(ChatGuestContext)
   const positionedNotes = usePositionedPeerNotes(activityMessageId || msg.id)
   // One identity per message while its files are unchanged: open image
   // previews and document cards derive from this list. It holds every
@@ -598,15 +607,19 @@ function MsgContentInner({
         // tool/subagent output or a terminal error; openness is identity, not
         // tail position. blockAnswerable scopes to isLastMsg + the live id, and
         // the backend agrees via app.chat.open_question_id.
-        const answerable = !!(
+        const offered = !!(
           onQuestionAnswer && isQuestionAnswerable?.(block)
         )
+        // A shared chat's guest answers the agent's questions; what only the
+        // owner may answer is shown to them, never offered.
+        const ownersToAnswer = offered && guest && ownerOnlyBlock(block)
+        const answerable = offered && !ownersToAnswer
         if (block.secure_input) {
           return (
             <div key={assistantBlockKey(block, i)} className="chat__owner-card" ref={answerable ? pendingQuestionRef : undefined}>
               <SecureInputCard
                 chatId={chatId}
-                interactive={answerable}
+                interactive={offered}
                 block={{
                   ...block.secure_input,
                   request_id: block.question_id,
@@ -640,6 +653,7 @@ function MsgContentInner({
               onPrepareAnswer={answerable ? onQuestionSubmitIntent : undefined}
               onCancelAnswer={answerable ? onQuestionSubmitCancel : undefined}
               disabled={!answerable && !answers}
+              ownersToAnswer={ownersToAnswer}
               pendingCardRef={answerable ? pendingQuestionRef : undefined}
             />
           </div>

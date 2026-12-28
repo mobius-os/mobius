@@ -26,7 +26,7 @@ from app.database import get_db
 from app.deps import (
   Principal,
   get_agent_run_principal,
-  get_owner_or_chat_embed_principal,
+  get_owner_chat_embed_or_guest_principal,
   get_principal,
   require_chat_embed_operation,
 )
@@ -188,7 +188,7 @@ def _withdraw_dependency_chat(dependency_id: str, principal_chat_id: str | None)
 @router.get("/dependencies/{dependency_id}/text")
 def read_dependency_text(
   dependency_id: str,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """The whole claim texts a Goal view showed in part, for its waiting chat."""
