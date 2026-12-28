@@ -3439,12 +3439,16 @@
 /* Keep the primary action's three SVGs mounted in one grid cell. Send → Steer
    stays an immediate swap. Transitions into Stop are deliberately sequential:
    the directional glyph leaves first, then the square settles in, so the two
-   meanings never mix while the shared button shell changes colour. */
+   meanings never mix while the shared button shell changes colour.
+   The cell is pinned to the box: desktop density shrinks the box below the
+   28px Stop, and an auto-sized cell would grow to fit it and push every glyph
+   right and down. */
 .chat__action-glyphs {
   --stop-handoff: 0.1s;
   width: 28px;
   height: 28px;
   display: grid;
+  grid-template: 100% / 100%;
   place-items: center;
 }
 
