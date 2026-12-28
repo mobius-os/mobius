@@ -162,6 +162,25 @@ test('owner-input events project kind while only questions update their durable 
   assert.equal(answered[0].pending_question_id, null)
 })
 
+test('a settled question clears the row handoff that also marks it, not another waiting state', () => {
+  const asked = [{
+    id: 'a', owner_input_kind: 'question', pending_question_id: null,
+    handoff: { kind: 'owner_input', reason: 'saved_card' },
+  }]
+  assert.deepEqual(withChatOwnerInput(asked, 'a', { kind: null })[0].handoff, { kind: 'none', reason: null })
+
+  // A question still open beside a settled secure input keeps the chat waiting.
+  const both = [{ ...asked[0], owner_input_kind: 'secure_input', pending_question_id: 'q' }]
+  assert.equal(withChatOwnerInput(both, 'a', { kind: null })[0].handoff.kind, 'owner_input')
+
+  // Waiting on the owner without a card of its own, as a blocked Wait does.
+  const blockedWait = [{ ...asked[0], owner_input_kind: null }]
+  assert.equal(withChatOwnerInput(blockedWait, 'a', { kind: null })[0].handoff.kind, 'owner_input')
+
+  const resuming = [{ ...asked[0], handoff: { kind: 'automatic', reason: null } }]
+  assert.equal(withChatOwnerInput(resuming, 'a', { kind: null })[0].handoff.kind, 'automatic')
+})
+
 test('owner-input events keep the question id only when they carry one', () => {
   assert.deepEqual(ownerInputChangeFromEvent({
     inputKind: 'secure_input',
