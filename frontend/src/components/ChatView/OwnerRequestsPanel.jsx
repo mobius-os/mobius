@@ -135,8 +135,8 @@ export function newCid() {
  * the owner is still in an unanswered entry.
  *
  * `recorded` lists the requests an answer record in the transcript shows
- * settled (recordedSettlementIds): an answer, a Restart now press or a secure
- * input. This tab's own settlement of them, or its answers still on their way
+ * settled, and each Submit it holds (recordedSettlements): an answer, a
+ * Restart now press or a secure input. This tab's own settlement of them, or its answers still on their way
  * when a read brought their record first, is then no longer drawn, so it is
  * never drawn twice.
  *
