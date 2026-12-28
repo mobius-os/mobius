@@ -317,20 +317,25 @@ async def _add_accepted_trees(payload: Any, db: Session) -> None:
   is anything new to publish. A row without one could not be compared.
   """
   items = payload.get("items") if isinstance(payload, dict) else payload
-  rows: dict[int, dict[str, Any]] = {}
+  # By full identity: a freed app number is reused, so an old listing can
+  # carry the same number as the app installed now.
+  rows: dict[str, dict[str, Any]] = {}
+  app_ids: set[int] = set()
   for item in items if isinstance(items, list) else []:
     if not isinstance(item, dict) or item.get("status") != "live":
       continue
-    match = re.match(r"app:(\d{1,15}):", str(item.get("local_app_id") or ""))
+    local_app_id = str(item.get("local_app_id") or "")
+    match = re.match(r"app:(\d{1,15}):", local_app_id)
     if match:
-      rows[int(match.group(1))] = item
+      rows[local_app_id] = item
+      app_ids.add(int(match.group(1)))
   if not rows:
     return
   apps = [
     app for app in db.query(models.App).filter(
-      models.App.id.in_(rows), models.App.deleted_at.is_(None),
+      models.App.id.in_(app_ids), models.App.deleted_at.is_(None),
     )
-    if _local_app_id(app) == rows[app.id]["local_app_id"]
+    if _local_app_id(app) in rows
   ]
   db.close()  # Release the pooled connection before reading repositories.
   trees = await asyncio.gather(*(
@@ -338,7 +343,7 @@ async def _add_accepted_trees(payload: Any, db: Session) -> None:
   ))
   for app, tree in zip(apps, trees):
     if tree:
-      rows[app.id]["accepted_tree_sha"] = tree
+      rows[_local_app_id(app)]["accepted_tree_sha"] = tree
 
 
 def _publication_timestamp(value: Any) -> float | None:

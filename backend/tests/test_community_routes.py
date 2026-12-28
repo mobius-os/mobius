@@ -378,11 +378,26 @@ async def test_publications_carry_the_accepted_tree_not_unaccepted_edits(
   # The id now belongs to another app, or the listing is not live.
   rows = [row("app:42:older-app")]
   assert await trees() == [None]
+  # Both listed at once: the installed app keeps its field in either order.
+  rows = [row("app:42:pocket-list"), row("app:42:older-app")]
+  assert await trees() == [accepted_tree, None]
+  rows.reverse()
+  assert await trees() == [None, accepted_tree]
   rows = [row("app:42:pocket-list", status="withdrawn")]
   assert await trees() == [None]
   # An unreadable app never costs the owner the whole list.
-  shutil.rmtree(repo / ".git")
   rows = [row("app:42:pocket-list")]
+
+  def refused(*_args, **_kwargs):
+    raise PermissionError("not allowed")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(community_publish.app_git, "is_repo", refused)
+    assert await trees() == [None]
+  with monkeypatch.context() as patch:
+    patch.setattr(community_publish.subprocess, "run", refused)
+    assert await trees() == [None]
+  shutil.rmtree(repo / ".git")
   assert await trees() == [None]
 
 

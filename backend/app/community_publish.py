@@ -1399,10 +1399,11 @@ def read_accepted_tree(app: models.App) -> str | None:
   source may change without a version bump.
   """
   repo = Path(app.source_dir)
-  if not repo.is_dir() or not app_git.is_repo(repo):
-    return None
   try:
+    if not repo.is_dir() or not app_git.is_repo(repo):
+      return None
     commit = _accepted_commit(app, repo)
     return str(_git(repo, "rev-parse", f"{commit}^{{tree}}"))
-  except (CommunityPublicationError, subprocess.TimeoutExpired):
+  # OSError: a folder the server may not open, or Git failing to start.
+  except (CommunityPublicationError, subprocess.TimeoutExpired, OSError):
     return None
