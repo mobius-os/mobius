@@ -430,6 +430,9 @@ def test_a_push_refused_after_it_was_armed_drops_the_proposal_and_spends_the_car
   result = apply(db, principal, approval_id, intent)
   assert result["repair"] is None and "checkout changed" in result["blocked"] and "approval" not in result
   assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}
+  # The proposal is gone, so the agent is never told it still stands or to apply the card again.
+  assert "do not propose it again" not in result["next"] and "apply the same approval" not in result["next"]
+  assert "Propose again only if it still applies." in result["next"] and "checkout changed" in result["next"]
 
 
 @pytest.mark.parametrize("released", [False, True])
@@ -498,3 +501,34 @@ def test_an_owner_tap_whose_checks_cannot_read_github_is_a_clear_503_and_pushes_
   db.refresh(row)
   saved = row.outcomes_json[reviews.key(row.targets_json[0])]["repair_attempts"]
   assert [a["state"] for a in saved if a["id"] == attempt["id"]] == [reviews.REPAIR_PROPOSED]
+
+
+def test_an_owner_tap_refused_after_the_push_was_armed_tells_the_agent_the_proposal_is_gone(proposed, monkeypatch):
+  db, row, principal, attempt, _pushes = proposed
+  notes = []
+
+  async def woken(_db, _row, note):
+    notes.append(note)
+    return True
+
+  monkeypatch.setattr(repairs, "push_repair", lambda *a, **kw: DispatchResult.not_dispatched("The checkout changed."))
+  monkeypatch.setattr(routes, "_resume_run", woken)
+  result = owner_push(db, row, principal, attempt)
+  assert result["repair"] is None and result["resumed"] is True
+  [note] = notes
+  assert "do not propose it again" not in note and "the owner pushes it again" not in note
+  assert "Propose again only if it still applies." in note and "checkout changed" in note
+
+
+def test_a_failure_of_the_checks_before_the_push_is_logged_with_its_cause(proposed, monkeypatch, caplog):
+  db, row, principal, attempt, pushes = proposed
+
+  def unavailable(*_args, **_kwargs):
+    raise OSError("network is unreachable")
+
+  monkeypatch.setattr(reviews, "current_pull", unavailable)
+  with caplog.at_level("WARNING", logger=routes.__name__), pytest.raises(HTTPException):
+    owner_push(db, row, principal, attempt)
+  [record] = [r for r in caplog.records if "checks before a repair push failed" in r.getMessage()]
+  assert record.exc_info and "network is unreachable" in str(record.exc_info[1])
+  assert pushes == []

@@ -2994,8 +2994,10 @@ def _nothing_pushed_yet():
   except ContributionSubmitError as exc:
     if exc.code:
       raise HTTPException(exc.status_code, exc.message) from exc
+    _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
     raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
   except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+    _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
     raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
 
 
@@ -3059,7 +3061,8 @@ def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> st
                               f"{blocked or 'The item summary says why.'} The proposal still stands: do not "
                               f"propose it again. {again}"),
   }.get(attempt.get("state"), f"The owner's push of your repair of {pr} was refused before anything reached "
-                              "GitHub. Read the item's summary, then propose again only if it still applies.")
+                              f"GitHub, and the proposal was dropped. {blocked or 'The item summary says why.'} "
+                              "Propose again only if it still applies.")
 
 
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/repairs/decision",
@@ -3097,7 +3100,8 @@ async def _repair_decided(db, row, original, target, attempt, blocked, *, resume
   if saved is None:
     # A refusal proved before the push released the attempt; its reason is the item's summary.
     blocked = blocked or item.get("summary")
-  note = _repair_resume_note(target, saved or attempt, blocked, owner_tap=resume)
+  # A dropped attempt is gone, whatever state the proposal had before the push.
+  note = _repair_resume_note(target, saved or {**attempt, "state": "released"}, blocked, owner_tap=resume)
   outcome = {"resumed": await _resume_run(db, row, note)} if resume else {"next": note}
   db.refresh(row)
   return {"run": _run_view(db, row), "repair": saved, **outcome, **({"blocked": blocked} if blocked else {})}
