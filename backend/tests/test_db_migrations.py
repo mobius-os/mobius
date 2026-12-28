@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.chat_writer import create_chat
 import app.schema_migrations as migrations
+from app.schema_baseline import TRANSCRIPT_TRIGGERS
 from app.config import get_settings
 from app.schema_migrations import (
   _agent_lifecycle_width_migrations,
@@ -196,7 +197,7 @@ def test_transcript_rows_run_after_the_chat_note_migrations(tmp_path, monkeypatc
     triggers = {name for (name,) in conn.execute(text(
       "SELECT name FROM sqlite_master WHERE type = 'trigger'"))}
     columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
-  assert set(migrations.TRANSCRIPT_TRIGGERS) <= triggers
+  assert set(TRANSCRIPT_TRIGGERS) <= triggers
   assert "messages" not in columns
   with Session(eng) as db:
     assert transcript_rows.read_all(db, "kept") == [{"role": "user", "content": "previous"}]

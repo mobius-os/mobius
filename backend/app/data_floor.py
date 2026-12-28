@@ -4,7 +4,7 @@ A database proves it reached the floor release's schema when its migration
 ledger holds every ID that release shipped; later IDs, and IDs an install added
 locally, do not matter. Anything older is refused before this version writes to
 it: the migrations that bring older data up to the floor may be deleted
-(COMPATIBILITY.md, "Upgrade floor"). The check reads the data only: Git ancestry
+(COMPATIBILITY.md, "Raising the upgrade floor"). The check reads the data only: Git ancestry
 and version names say nothing about which migrations a database actually ran.
 
 Two places run it. Importing ``app.main`` refuses in every process except the
@@ -263,10 +263,18 @@ def _ledger_ids(path: Path) -> set[str] | None:
   no ``-wal`` or ``-shm`` file. A log file means the database is in use or was
   not closed cleanly, so it is read through a read-only connection; SQLite then
   maintains only its shared-memory index, creating ``-shm`` if a crash removed
-  it.
+  it. An immutable read that fails (a writer may have created the log since)
+  is tried once more read-only.
   """
-  has_log = os.path.exists(f"{path}-wal")
-  mode = "mode=ro" if has_log else "mode=ro&immutable=1"
+  if not os.path.exists(f"{path}-wal"):
+    try:
+      return _read_ledger(path, "mode=ro&immutable=1")
+    except sqlite3.DatabaseError:
+      pass
+  return _read_ledger(path, "mode=ro")
+
+
+def _read_ledger(path: Path, mode: str) -> set[str] | None:
   connection = sqlite3.connect(
     f"file:{quote(os.fspath(path))}?{mode}", uri=True, timeout=5,
   )

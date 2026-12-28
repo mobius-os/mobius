@@ -247,6 +247,9 @@ def test_partial_dependency_migration_reuses_acquisition_and_repairs_field(tmp_p
     conn.execute(text(
       "UPDATE agent_work_claims SET acquisition_id='first-generation'"
     ))
+    if missing != "table":  # The release before the field had no index on it.
+      conn.execute(text("DROP INDEX ix_goal_dependencies_pending_claims"))
+      conn.execute(text("DROP INDEX ix_goal_dependencies_pending_delivery"))
     conn.execute(text("DROP TABLE goal_dependencies" if missing == "table" else
                       "ALTER TABLE goal_dependencies DROP COLUMN owner_suppressed_at"))
   schema_migrations._add_goal_dependencies(eng)

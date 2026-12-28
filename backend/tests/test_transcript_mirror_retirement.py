@@ -17,6 +17,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 import app.schema_migrations as migrations
+from app.schema_baseline import TRANSCRIPT_TRIGGERS
 from app import chat_search, models, transcript_rows as rows
 from app.schema_migrations import mapped_schema_gaps, run_migrations
 
@@ -210,7 +211,7 @@ def assert_retired_exactly(eng, expected, legacy_before):
   assert not {"chat_transcript_state", "chat_search_docs", "chat_search_state",
               "chat_search_fts"} & tables
   assert "chats_messages_written" not in triggers
-  assert set(migrations.TRANSCRIPT_TRIGGERS) <= triggers
+  assert set(TRANSCRIPT_TRIGGERS) <= triggers
   with Session(eng) as db:
     for chat_id, messages in expected.items():
       assert canonical(rows.read_all(db, chat_id)) == canonical(messages), chat_id

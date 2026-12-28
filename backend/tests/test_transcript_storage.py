@@ -374,7 +374,8 @@ def test_the_migration_creates_the_same_transcript_tables_as_the_models(tmp_path
 
 def test_every_migration_leaves_the_transcript_triggers_in_place(tmp_path):
   from app.database import Base
-  from app.schema_migrations import TRANSCRIPT_TRIGGERS, run_migrations
+  from app.schema_baseline import TRANSCRIPT_TRIGGERS
+  from app.schema_migrations import run_migrations
   fresh = create_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
   Base.metadata.create_all(fresh)
   run_migrations(fresh)
@@ -386,7 +387,7 @@ def test_every_migration_leaves_the_transcript_triggers_in_place(tmp_path):
 
 
 def test_trigger_repair_removes_what_deleted_chats_left_and_refreshes_titles():
-  from app.schema_migrations import ensure_transcript_triggers
+  from app.schema_baseline import ensure_transcript_triggers
   kept = seed("kept", messages=[{"role": "user", "content": "kept prose"}], title="Old")
   gone = seed("gone", messages=[{"role": "user", "content": "gone prose"}], title="Gone")
   with engine.begin() as conn:

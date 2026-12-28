@@ -228,6 +228,25 @@ def test_a_database_it_cannot_read_is_refused(tmp_path):
   assert path.read_bytes() == b"not a database" * 100
 
 
+def test_an_immutable_read_that_fails_is_tried_once_more_read_only(tmp_path, monkeypatch):
+  """A writer may create the log between the check for it and the read."""
+  from app import data_floor
+
+  path = _database(tmp_path / "v004.db", FLOOR_MIGRATIONS)
+  opened = []
+  connect = sqlite3.connect
+
+  def flaky(target, **kwargs):
+    opened.append(target.rpartition("?")[2])
+    if target.endswith("immutable=1"):
+      raise sqlite3.DatabaseError("database disk image is malformed")
+    return connect(target, **kwargs)
+
+  monkeypatch.setattr(data_floor.sqlite3, "connect", flaky)
+  assert data_floor_refusal(_url(path)) is None
+  assert opened == ["mode=ro&immutable=1", "mode=ro"]
+
+
 def test_a_database_other_than_an_sqlite_file_is_refused():
   refusal = data_floor_refusal("postgresql://mobius:secret@db.internal/mobius")
   assert "other than an SQLite file" in refusal.message
