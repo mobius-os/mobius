@@ -58,7 +58,6 @@ export default function ContinuationCard({ msg, chatId }) {
         {events.map((event, index) => event.type === 'helper'
           ? <li key={`helper-${event.source.activityId || event.source.id}`} className="chat__recovery-helper">
             <HelperResultCard event={event.source} chatId={chatId} />
-            <EventTime ts={event.ts} />
           </li>
           : <li key={index}>
             <span>{event.type === 'pause' ? pauseRecordTitle(event.source)

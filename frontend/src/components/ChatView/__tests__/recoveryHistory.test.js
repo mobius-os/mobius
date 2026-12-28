@@ -2,6 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { combineRecoveryHistory, supersedeResumedPauseBlocks } from '../chatRuntimeState.js'
+import { projectChatActivity } from '../chatActivity.js'
 import { foldPeerActivity } from '../peerTimeline.js'
 
 const pause = (kind = 'usage_limit', extra = {}) => ({ role: 'assistant', blocks: [
@@ -70,6 +71,16 @@ test('a helper launched at the park boundary moves into the restart card exactly
   assert.equal(combined.messages[1].recovery_events[1].source, interrupted)
   assert.equal(combined.positions.has('paused'), false)
   assert.deepEqual(positions.get('paused'), [interrupted], 'the timeline source stays intact')
+})
+
+test('a recompute with a helper in the card reuses the combined resume row', () => {
+  const rows = [restartPaused, { ...resume('restart'), id: 'resumed' }]
+  const event = { ...interrupted, created_at: new Date(75).toISOString() }
+  // Each recompute projects the activity again, as the timeline does while a reply streams.
+  const recompute = () => project(rows, projectChatActivity(rows, [event], 'chat')).messages[1]
+  const first = recompute()
+  assert.deepEqual(first.recovery_events.map(e => e.type), ['pause', 'helper', 'resume'])
+  assert.equal(recompute(), first)
 })
 
 test('a helper the same drain parked just before its parent still joins the card', () => {
