@@ -199,6 +199,19 @@ export function isProviderSwitchBlocking(chatId) {
   return getProviderSwitchState(chatId).status === 'switching'
 }
 
+/** Wait out a switch in progress. False only when that switch failed, so what
+ * was meant for the new provider is not sent to the old one. */
+export function providerSwitchSettled(chatId) {
+  if (!isProviderSwitchBlocking(chatId)) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const unsubscribe = subscribeProviderSwitch(chatId, () => {
+      if (isProviderSwitchBlocking(chatId)) return
+      unsubscribe()
+      resolve(getProviderSwitchState(chatId).status !== 'error')
+    })
+  })
+}
+
 // Test seam: simulates a new document/module while retaining sessionStorage.
 export function resetProviderSwitchMemoryForTests() {
   states.clear()

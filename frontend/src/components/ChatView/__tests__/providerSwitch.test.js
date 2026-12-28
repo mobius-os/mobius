@@ -4,12 +4,15 @@ import test from 'node:test'
 import {
   _providerSwitchMemorySizeForTests,
   beginProviderSwitch,
+  completeProviderSwitch,
+  failProviderSwitch,
   clearProviderSwitch,
   createProviderSwitchId,
   getProviderSwitchState,
   isProviderSwitchBlocking,
   providerSwitchPayload,
   providerSwitchResponseData,
+  providerSwitchSettled,
   resetProviderSwitchMemoryForTests,
   restorableProviderSwitch,
   resolveSwitchEffort,
@@ -240,4 +243,27 @@ test('dormant provider switch states preserve a large working set', () => {
     if (previousStorage === undefined) delete globalThis.sessionStorage
     else globalThis.sessionStorage = previousStorage
   }
+})
+
+test('an answer waits out a provider switch in progress and learns whether it failed', async () => {
+  const chatId = 'answer-during-switch'
+  const request = { chatId, sourceProvider: 'claude', provider: 'codex', switchId: 'answer-1' }
+  assert.equal(await providerSwitchSettled(chatId), true, 'no switch: nothing to wait for')
+  stageProviderSwitch(chatId, request)
+  assert.equal(await providerSwitchSettled(chatId), true, 'an unconfirmed pick changes nothing yet')
+
+  for (const [settle, expected] of [
+    [() => completeProviderSwitch(chatId, request, {}), true],
+    [() => failProviderSwitch(chatId, request, 'No'), false],
+  ]) {
+    beginProviderSwitch(chatId, request)
+    let outcome
+    const settled = providerSwitchSettled(chatId).then(value => { outcome = value })
+    await Promise.resolve()
+    assert.equal(outcome, undefined, 'held while switching')
+    settle()
+    await settled
+    assert.equal(outcome, expected)
+  }
+  clearProviderSwitch(chatId)
 })
