@@ -720,89 +720,9 @@ for _log in /data/cron-logs/*.log; do
   fi
 done
 
-# Generate (or refresh) a service token for cron scripts and sub-agents.
-# Stored outside /data/shared/ so it's not accessible via the storage API.
-# Token lifetime is 90 days; auto-regenerated when within 30 days of expiry.
-# Only runs after first-time setup (requires an owner to exist).
-# The script is one double-quoted shell string: a double quote inside it, even
-# in a comment, ends it there and the rest never runs.
-_token=$(
-  cd "$_serve_workdir" || exit 1
-  $_env_scrub timeout 15 python3 -c "
-from app.auth import create_access_token, decode_access_token
-from app.database import SessionLocal
-from app import models
-from datetime import datetime, UTC, timedelta
-import os, sys, time
-
-owner = None
-queried = False
-last_error = None
-for attempt in range(3):
-    try:
-        with SessionLocal() as db:
-            owner = db.query(models.Owner).first()
-        queried = True
-        break
-    except Exception as exc:
-        last_error = exc
-        if attempt < 2:
-            time.sleep(1)
-if not queried:
-    detail = str(last_error)[:240] if last_error else 'unknown error'
-    print(
-        f'WARNING: service token refresh skipped after database errors: {detail}',
-        file=sys.stderr,
-    )
-    exit(0)
-if not owner:
-    exit(0)
-
-# Check if existing token is still valid with more than 30 days remaining
-# AND not revoked. Signing out everywhere bumps owner.token_epoch, which
-# strands the on-disk service token even though it hasn't expired — so we
-# re-mint when the stored token's epoch is behind the owner's current one.
-# This restart is the documented refresh path for the service token after
-# revocation (see routes/admin.py:sign_out_everywhere).
-token_file = '/data/service-token.txt'
-if os.path.exists(token_file):
-    try:
-        existing = open(token_file).read().strip()
-        payload = decode_access_token(existing)
-        exp = payload.get('exp', 0)
-        remaining = exp - datetime.now(UTC).timestamp()
-        fresh = remaining > 30 * 86400  # more than 30 days left
-        current_epoch = payload.get('epoch') == owner.token_epoch
-        if fresh and current_epoch:
-            exit(0)
-    except Exception:
-        pass  # expired or invalid — fall through to regenerate
-
-token = create_access_token(
-    {'sub': owner.username},
-    expires_delta=timedelta(days=90),
-    token_epoch=owner.token_epoch,
-)
-print(token, end='')
-")
-_token_status=$?
-if [ "$_token_status" -ne 0 ]; then
-  echo "WARNING: service token refresh command failed (exit $_token_status)." >&2
-fi
-if [ -n "$_token" ]; then
-  # Atomic write: tmp + rename. A crash mid-write would otherwise leave
-  # an empty service-token.txt that cron jobs read as an empty token.
-  echo "$_token" > /data/service-token.txt.tmp
-  chown mobius:mobius /data/service-token.txt.tmp 2>/dev/null || true
-  chmod 600 /data/service-token.txt.tmp
-  mv /data/service-token.txt.tmp /data/service-token.txt
-  echo "Service token written/refreshed at /data/service-token.txt"
-fi
-
-# The python block above imports app.database, which opens the SQLite
-# engine as root and creates an empty /data/db/ultimate.db file owned
-# by root. That then breaks uvicorn running as mobius. Re-chown /data/db
-# here so the mobius user can always write.
+# A root-run Python step that imports app.database opens the SQLite engine as
+# root and can leave a root-owned /data/db/ultimate.db, which breaks uvicorn
+# running as mobius. Re-chown /data/db here so the mobius user can always write.
 #
 # /data/logs is included as defense in depth: any root-run step that
 # accidentally touches /data/logs/chat.log (initial logging

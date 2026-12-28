@@ -151,6 +151,27 @@ def write_service_token(username: str, token_epoch: int) -> None:
     Path(temp).unlink(missing_ok=True)
 
 
+def refresh_service_token(username: str, token_epoch: int) -> bool:
+  """Re-mint the saved service token unless it is current and has a month left.
+
+  Runs at every start, once the launcher sign-in is settled: the token names
+  its launcher. Also how it comes back after "sign out everywhere".
+  """
+  try:
+    saved = Path(get_settings().data_dir, "service-token.txt").read_text(encoding="utf-8")
+  except (OSError, ValueError):
+    saved = ""
+  claims = decode_access_token(saved.strip()) or {}
+  month_ahead = (datetime.now(UTC) + timedelta(days=30)).timestamp()
+  if (
+    claims.get("sub") == username and claims.get("epoch") == token_epoch
+    and claims.get("exp", 0) > month_ahead
+  ):
+    return False
+  write_service_token(username, token_epoch)
+  return True
+
+
 def create_agent_token(
   chat_id: str,
   owner_username: str,

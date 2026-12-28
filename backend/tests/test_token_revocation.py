@@ -8,9 +8,15 @@ routes/admin.py:sign_out_everywhere.
 """
 
 from datetime import timedelta
+import logging
+from pathlib import Path
+from types import SimpleNamespace
 
-from app import auth, models
+import pytest
+
+from app import auth, models, startup
 from app import setup_code
+from app.config import get_settings
 from test_app_fixtures import create_local_app
 
 
@@ -220,3 +226,51 @@ def test_service_token_carries_epoch_and_is_revocable(client):
   assert client.get(
     "/api/apps/", headers={"Authorization": f"Bearer {service}"}
   ).status_code == 401
+
+
+@pytest.mark.parametrize("saved, replaced", [
+  ("missing", True), ("unreadable", True), ("no epoch", True), ("signed out", True),
+  ("expiring", True), ("current", False),
+])
+def test_startup_refreshes_the_service_token(client, owner_token, db, saved, replaced):
+  owner = db.query(models.Owner).one()
+  # The epoch the removed fallback read into a token without one.
+  assert owner.token_epoch == 0
+  if saved == "signed out":
+    stale_epoch = 0
+    owner.token_epoch = 1
+    db.commit()
+  else:
+    stale_epoch = None if saved == "no epoch" else 0
+  token_file = Path(get_settings().data_dir, "service-token.txt")
+  before = auth.create_access_token(
+    {"sub": owner.username},
+    expires_delta=timedelta(days=29 if saved == "expiring" else 60), token_epoch=stale_epoch,
+  )
+  if saved == "missing":
+    token_file.unlink(missing_ok=True)
+  else:
+    token_file.write_bytes(b"\xff" if saved == "unreadable" else before.encode())
+
+  startup._refresh_service_token(SimpleNamespace(logger=logging.getLogger("test")))
+
+  after = token_file.read_text(encoding="utf-8").strip()
+  assert (after != before) is replaced
+  assert client.get(
+    "/api/apps/", headers={"Authorization": f"Bearer {after}"},
+  ).status_code == 200
+  if replaced:
+    assert token_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_startup_mints_the_service_token_after_the_launcher_is_settled(client):
+  """The token names its launcher, so it must wait for the final one."""
+  names = [task.name for task in startup.DATABASE_STARTUP_TASKS]
+  assert names.index("settle launcher sessions") < names.index("refresh service token")
+
+
+def test_startup_without_an_owner_mints_no_service_token(client):
+  token_file = Path(get_settings().data_dir, "service-token.txt")
+  token_file.unlink(missing_ok=True)
+  startup._refresh_service_token(SimpleNamespace(logger=logging.getLogger("test")))
+  assert not token_file.exists()
