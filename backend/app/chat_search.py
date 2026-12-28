@@ -3,7 +3,7 @@
 ``chat_search_entries`` holds one row per non-empty title (seq -1) and one
 per prose transcript row, with an external-content FTS5 index. Schema
 triggers keep it current for every writer in the same transaction as the
-change (schema_migrations._add_transcript_rows); search itself never writes.
+change (schema_baseline); search itself never writes.
 Which rows are prose is decided by transcript_rows.attributes. Drawer
 visibility is applied here, at query time, from the chat's current columns.
 """

@@ -236,22 +236,6 @@ async def test_pending_owner_message_prevents_compaction_retry(client, chat, db,
   assert row.pending_messages == pending
 
 
-def test_recovery_attempt_upgrade_is_additive_idempotent_and_preserves_history(tmp_path):
-  from sqlalchemy import create_engine, text
-  from app.schema_migrations import _add_note_recovery_attempted
-  engine = create_engine(f"sqlite:///{tmp_path / 'upgrade.db'}")
-  with engine.begin() as conn:
-    conn.execute(text("CREATE TABLE chat_runs (id TEXT PRIMARY KEY, continuation_json JSON)"))
-    conn.execute(text("INSERT INTO chat_runs VALUES ('old', NULL)"))
-  _add_note_recovery_attempted(engine)
-  with engine.begin() as conn:
-    assert conn.execute(text("SELECT note_recovery_attempted FROM chat_runs")).scalar() == 0
-    conn.execute(text("UPDATE chat_runs SET note_recovery_attempted=1"))
-  _add_note_recovery_attempted(engine)
-  with engine.connect() as conn:
-    assert conn.execute(text("SELECT id, continuation_json, note_recovery_attempted FROM chat_runs")).one() == ("old", None, 1)
-
-
 def test_recovery_of_a_compacted_long_chat_keeps_its_earlier_briefing():
   messages = [
     {"role": "user", "content": "OLD request " + "o" * 1_000},

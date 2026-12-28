@@ -5620,7 +5620,8 @@ const runtimeFeatures = Object.freeze({
 	idleDocument: true,
 	liveRooms: true,
 	navLocation: true,
-	projects: true
+	projects: true,
+	settingsUpdates: true
 });
 function init({ appId, appInstanceId = null, getToken, capabilityContract = null, navLocation = null, waitForNavigationReady = false, frameVisible }) {
 	_visibility.setFrameVisible(frameVisible);

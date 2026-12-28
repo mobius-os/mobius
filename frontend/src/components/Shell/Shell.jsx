@@ -389,7 +389,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     persistWorkspaceSnapshot,
   } = useWorkspaceSession({
     storage: workspaceStorage,
-    legacyStorage: sharedBrowserAccess ? null : tabStorage,
     recoveringFromCrash,
   })
   // Back/Forward can reserve a draft's mobile writing session before the

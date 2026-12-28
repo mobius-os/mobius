@@ -3,8 +3,6 @@
 Keep the provider snapshot beside the derived turn cost. This is also enough
 to repair older records without reading private provider transcripts or
 guessing prices. Unknown baselines and counter regressions stay unknown.
-The historical repair in schema_migrations.py keeps a frozen copy of these
-rules; change both together.
 """
 
 from __future__ import annotations

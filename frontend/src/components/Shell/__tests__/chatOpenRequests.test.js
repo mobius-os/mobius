@@ -204,6 +204,24 @@ test('Back to a reply still being written keeps it in place while the server is 
   assert.equal(await evaluate(attachment), true, 'the unsaved reply is still there')
 })
 
+test('Back to a scrolled-up chat keeps the reply it was writing when the saved copy that has it cannot be shown', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&app-installed&live=target&long')
+  await openSettled('target')
+  const attachment = `document.querySelector('[data-chat-surface="painted"]').textContent.includes('target attachment 1')`
+  const scrollTop = `document.querySelector('[data-chat-surface="painted"] .chat__scroll').scrollTop`
+  const tail = await evaluate(scrollTop)
+  await page.mouse.move(200, 400)
+  await page.mouse.wheel(0, -2500)
+  await until(`${scrollTop} < ${tail} - 2400`)
+  await sleep(600)
+  // The turn ended while the app was open; the saved rows no longer reach the
+  // reader's place, so the chat keeps its own, which lack the finished reply.
+  assert.deepEqual(await goBackFromApp('target', () => evaluate(`window.chatOpen.keepLatestRows('target', 1, {
+    running: false, run_status: 'completed', runtime_revision: 4 }); window.chatOpen.loseServer()`)),
+  { frames: ['app', 'chat'], kept: true })
+  assert.equal(await evaluate(attachment), true, 'the reply is still there')
+})
+
 test('Back to an unsent New Chat, which is not kept mounted, still opens behind the cover', { skip }, async () => {
   await freshVisit('/shell/?chat=target&app-installed')
   await openSettled('target')

@@ -390,46 +390,6 @@ async def test_a_mute_is_its_own_column_and_a_new_show_needs_the_owner_with_noth
     assert requests.needs_owner_chat_ids(session, [chat_id]) == {chat_id}
 
 
-@pytest.mark.asyncio
-async def test_the_migration_keeps_a_mute_saved_in_the_shown_spec(
-  client, auth, chat, db, run_auth, monkeypatch,
-):
-  from sqlalchemy import text
-  from app.database import engine
-  from app.schema_migrations import _add_owner_input_muted_revision
-  chat_id = await _shown_two(db, chat, monkeypatch)
-  with SessionLocal() as session:
-    tone = requests.open_request_by_key(session, chat_id, "tone")
-    target = requests.open_request_by_key(session, chat_id, "release-target")
-    # As the previous release stored them: tone muted at its shown revision,
-    # release-target muted at a revision since replaced.
-    tone.shown_spec_json = {**tone.spec_json, "_muted_revision": 1}
-    target.shown_spec_json = {**target.spec_json, "_muted_revision": 0}
-    session.commit()
-  # The previous release's table, without the column.
-  with engine.begin() as conn:
-    conn.execute(text("ALTER TABLE owner_input_requests DROP COLUMN muted_revision"))
-
-  _add_owner_input_muted_revision(engine)
-  _add_owner_input_muted_revision(engine)
-
-  with SessionLocal() as session:
-    assert requests.open_request_by_key(session, chat_id, "tone").muted_revision == 1
-    assert requests.open_request_by_key(session, chat_id, "release-target").muted_revision == 0
-  view = inputs.shown(chat_id)
-  assert inputs.entry(view, "tone").get("muted") is True
-  assert "muted" not in inputs.entry(view, "release-target")
-
-  # Unmuted since, the request stays unmuted when the migration runs again
-  # (an install that ran it under an earlier version id): the old key is
-  # still in the shown spec, but a table with the column is never copied.
-  assert _mute(client, auth, chat_id, muted=False, keys=("tone",)).status_code == 200
-  _add_owner_input_muted_revision(engine)
-  with SessionLocal() as session:
-    assert requests.open_request_by_key(session, chat_id, "tone").muted_revision is None
-  assert "muted" not in inputs.entry(inputs.shown(chat_id), "tone")
-
-
 def _app_chat(client, owner_token, db, chat):
   """Make the test chat an app's hidden chat; the app's headers."""
   from test_app_fixtures import create_local_app

@@ -11836,6 +11836,82 @@ def test_update_discovery_and_install_resolve_the_same_row(
     assert db.get(models.App, app_id).version == "1.0.0"
 
 
+@pytest.mark.parametrize("fields, code, words", [
+  ({"capabilities": {"future.sense": {"version": 1}}}, "needs_newer_mobius", "Unknown capability `future.sense`"),
+  ({"requires": ["future_power"]}, "needs_newer_mobius", "future_power"),
+  ({"capabilities": {"workspace.screen-control": {"version": 99}}}, "needs_newer_mobius", "needs a newer Möbius"),
+  ({"permissions": {"job_secret_read": True}}, "app_outdated", "has been removed"),
+  # A release built for a newer Möbius also uses values this one does not know.
+  ({"requires": ["future_power"], "agent": {"scope": "future"}}, "needs_newer_mobius", "future_power"),
+  ({"requires": ["future_power"], "permissions": {"shared_memory": "future"}}, "needs_newer_mobius", "future_power"),
+  # Updating Möbius does not help an app that uses something it removed.
+  ({"requires": ["future_power"], "permissions": {"job_secret_read": True}}, "app_outdated", "has been removed"),
+])
+def test_a_release_this_mobius_cannot_run_is_not_offered_and_says_which_side_is_behind(
+  client, auth, tmp_path, bypass_url_validation, fields, code, words,
+):
+  app_id, work, bare = _install_parity_app(client, auth, tmp_path)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**_PARITY_MANIFEST, "version": "2.0.0", **fields}),
+  })
+  with _github_transport({"alice/app-notes": bare}):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+  assert check.status_code == 200, check.text
+  assert check.json()["update_available"] is None
+  rejection = check.json()["candidate_rejected"]
+  assert rejection["code"] == code
+  assert words in rejection["message"]
+  assert preview.status_code == 400, preview.text
+  assert preview.json()["detail"] == rejection
+
+
+@pytest.mark.parametrize("fields", [
+  {"model_provider": {
+    "name": "P", "base_url": "https://[x/v1", "models": [], "default_model": "m", "secret_name": "k",
+  }},
+  {"project_templates": [{"id": "t", "name": "T", "artifact_types": [{"id": ["list"]}]}]},
+])
+def test_a_malformed_release_never_breaks_the_update_check(
+  client, auth, tmp_path, bypass_url_validation, fields,
+):
+  app_id, work, bare = _install_parity_app(client, auth, tmp_path)
+  _publish_clone_files(work, bare, {
+    "mobius.json": json.dumps({**_PARITY_MANIFEST, "version": "2.0.0", **fields}),
+  })
+  with _github_transport({"alice/app-notes": bare}):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+  assert check.status_code == 200, check.text
+  assert check.json()["candidate_rejected"] is None
+
+
+def test_an_up_to_date_app_is_not_rejected_for_what_its_own_release_declares(
+  client, auth, tmp_path, bypass_url_validation, monkeypatch,
+):
+  """A release installed before Möbius removed something stays up to date."""
+  app_id, _work, bare = _install_parity_app(client, auth, tmp_path)
+  monkeypatch.setattr(
+    "app.routes.apps.mobius_mismatch",
+    lambda manifest: pytest.fail("only a release that would be offered is checked"),
+  )
+  with _github_transport({"alice/app-notes": bare}):
+    check = client.get(
+      f"/api/apps/{app_id}/update-check", headers=auth,
+      params={"manifest_url": _PARITY_ALICE + "mobius.json"},
+    )
+  assert check.json()["update_available"] is False, check.text
+  assert check.json()["candidate_rejected"] is None
+
+
 def test_repository_move_is_reported_by_discovery_and_followed_by_reinstall(
   client, auth, db, tmp_path, bypass_url_validation,
 ):
