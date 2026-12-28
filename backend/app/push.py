@@ -276,6 +276,9 @@ def _prepare_owner_notification(
   running = _running_notification(
     db, owner_id, source_type, source_id, tag,
   ) if tag else None
+  if running and running.id == requested_id:
+    # The first try of this send was saved since the check above.
+    return requested_id, None
   # A send that names its id gives it to the running row too, so its retry
   # finds that id above whether it started the row or updated it.
   notification_id = requested_id or (running.id if running else str(uuid.uuid4()))

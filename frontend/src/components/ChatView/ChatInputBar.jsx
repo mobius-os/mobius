@@ -186,7 +186,7 @@ export function PrimaryActionGlyphs({ action }) {
 }
 
 export function PrimaryAction({
-  sending, listening, hasInput, hasUploading, showSteer, steerReady,
+  sending, stopReady = true, listening, hasInput, hasUploading, showSteer, steerReady,
   submissionBlocked, questionBlocked, savesQueued = false, queuedEditBlocked = false, resendsHistory = false,
   onSubmit, onStop, onSteer, onToggleVoice,
 }) {
@@ -233,6 +233,8 @@ export function PrimaryAction({
         onTouchEnd={(e) => { e.preventDefault(); onStop() }}
         onClick={onStop}
         aria-label="Stop"
+        // A disabled button still gets touchend; the caller refuses it.
+        disabled={!stopReady}
       >
         <PrimaryActionGlyphs action="stop" />
       </button>
@@ -298,6 +300,8 @@ export function PrimaryAction({
  *                        second argument as onSubmit
  *   inputRef           — for caller to focus/blur (e.g. dismiss keyboard)
  *   sending            — agent is currently streaming
+ *   stopReady          — false while a returning chat checks its turn: Stop
+ *                        keeps its place but does not act yet
  *   listening          — voice input active
  *   listeningRef       — synchronous mirror of voice input state
  *   onManualVoiceEdit  — rebases live dictation onto an owner-edited value
@@ -309,7 +313,8 @@ export function PrimaryAction({
  *   showSteer          — true as soon as queued work exists for a live turn;
  *                        drives the Steer-vs-Stop identity without waiting for
  *                        the queue persistence round-trip.
- *   steerReady         — false only while a steer tap is already in flight.
+ *   steerReady         — false while a steer tap is already in flight, or
+ *                        while a returning chat checks its turn.
  *   canRequestSteer    — true when the keyboard shortcut may ask the
  *                        existing steer handler to reconcile/steer queued
  *                        messages, even before the visual fast-forward gate
@@ -375,6 +380,7 @@ function ChatInputBar({
   onSubmitSteer,
   inputRef,
   sending,
+  stopReady = true,
   listening,
   listeningRef,
   onManualVoiceEdit,
@@ -1049,6 +1055,7 @@ function ChatInputBar({
             {rightButtons}
             <PrimaryAction
               sending={sending}
+              stopReady={stopReady}
               listening={listening}
               hasInput={hasInput}
               hasUploading={hasBlockingFiles}

@@ -32,6 +32,8 @@ export function readStoredStreamSnapshot(chatId, storage = defaultStorage()) {
       assistantMessageId: typeof parsed.assistantMessageId === 'string'
         ? parsed.assistantMessageId
         : null,
+      // Whose frame it is, so a view can tell its own from its twin's.
+      ...(typeof parsed.turnOwner === 'string' ? { turnOwner: parsed.turnOwner } : {}),
     }
   } catch {
     return { items: [], assistantMessageId: null }

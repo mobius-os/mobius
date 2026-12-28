@@ -117,8 +117,9 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
   `backend/app/schema_migrations.py`; never edit a migration already in the
-  ledger. Test both a fresh database and the frozen previous-release upgrade
-  fixture.
+  ledger. Declare indexes on the model; what it cannot express (triggers, FTS
+  tables) also goes in `schema_baseline.py` for new databases. Test both a
+  fresh database and the frozen v0.0.4 upgrade fixture.
 - **Pane overlays.** A dialog, sheet, preview or viewer opened inside a
   workspace pane belongs to that pane: it mounts in the pane host
   (`frontend/src/components/ui/PaneHost.jsx`: `useOverlayHost()`, `PanePortal`),

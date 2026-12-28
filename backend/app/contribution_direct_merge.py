@@ -116,6 +116,19 @@ def _read_mergeable_pull(gh, cwd, body) -> tuple[dict, dict, dict, dict, dict]:
   return target, repo, pull, checks, facts
 
 
+def waiting_test_runs(gh, cwd, body) -> list[str]:
+  """Names of the workflow runs GitHub holds on this version until a person starts them (a PR opened by a bot, or a
+  first-time contributor). Their checks are not registered yet, so the check result reads as "none" and a required
+  one is only missed when GitHub refuses the merge. A note for the owner, never a gate: an unreadable list is none."""
+  try:
+    answer = _read_object(gh, cwd, f"repos/{body.repo}/actions/runs?head_sha={body.head_sha}&status=action_required&per_page=20")
+  except _READ_FAILURES:
+    return []
+  runs = answer.get("workflow_runs")
+  names = [run.get("name") for run in runs if isinstance(run, dict)] if isinstance(runs, list) else []
+  return sorted({name for name in names if isinstance(name, str) and name})
+
+
 def merge_identity(gh, cwd, target: dict, method: str | None) -> tuple[dict, dict]:
   """What an approval made on a later turn names: the pull request, the method sent (None: the queue)
   and the connected GitHub account; and that account."""

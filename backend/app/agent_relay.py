@@ -109,7 +109,7 @@ def grant_current(db: Session, grant: models.AgentRelayGrant) -> bool:
   Access with no end is not current: only the host said so. Access kept
   here is clamped to ``MAX_ACCESS`` when it is stored
   (``remote_project_access.access_until``), and access stored before then
-  was clamped once on upgrade (``schema_migrations``)."""
+  was clamped once on upgrade (migration 0137)."""
   now = now_naive_utc()
   invites = models.ReceivedProjectInvite
   return db.query(invites.id).filter(

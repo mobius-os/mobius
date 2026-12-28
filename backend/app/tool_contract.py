@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 6
+CONTRACT_REVISION = 7
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -979,7 +979,7 @@ TOOL_DEFINITIONS = {
       "Transfer only for a specific strong reason, naming the observed owner "
       "in expected_owner_chat_id; transfer never grants owner authority. Use "
       "canonical lowercase keys such as "
-      "github:mobius-os/mobius:pr:1079:3134e050:merge."
+      "github:mobius-os/mobius:pr:1079:3134e050:review."
     ),
     "inputSchema": {
       "type": "object", "additionalProperties": False,
@@ -1159,4 +1159,5 @@ REVISION_DIGESTS = {
   4: "921e694698a89841b9fa8282e50b998c6323a44aaf6f71afa6129b12f1613064",
   5: "032bf4c77e42070497b4754a53912a3b6ea31989adfdb6c20aed48145b9df888",
   6: "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
+  7: "3637f21d4bbe6cee81e2d0c1f2958c3c3d8cca28626d55cc8825b6b906782a02",
 }

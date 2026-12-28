@@ -279,6 +279,36 @@ def test_a_result_survives_the_running_row_going_meanwhile(
   )
 
 
+@pytest.mark.parametrize("running", [False, True])
+def test_a_step_retried_while_its_first_try_saves_alerts_once(
+  client, auth, db, sent_pushes, monkeypatch, running,
+):
+  """The first try commits between the retry's two reads."""
+  from app import push
+
+  headers = _app_auth(db, _app(db, "overlap-app"))
+  if running:
+    client.post("/api/notifications/send", headers=headers, json={
+      "title": "Submitted", "tag": "job", "progress": {"steps": STEPS, "current": 1},
+    })
+  step = {"title": "In review", "tag": "job", "idempotency_key": "step-2",
+          "progress": {"steps": STEPS, "current": 2}}
+  lookup = push._running_notification
+
+  def first_try_saves(*args):
+    monkeypatch.setattr(push, "_running_notification", lookup)
+    assert client.post("/api/notifications/send", headers=headers, json=step).status_code == 200
+    client.post("/api/notifications/read-all", headers=auth)
+    return lookup(*args)
+
+  monkeypatch.setattr(push, "_running_notification", first_try_saves)
+  retry = client.post("/api/notifications/send", headers=headers, json=step)
+  (row,) = _rows(client, auth)
+  assert (row["id"], row["title"]) == (retry.json()["id"], "In review")
+  assert row["read_at"] is not None
+  assert [sent["title"] for sent in sent_pushes].count("In review") == 1
+
+
 def test_a_tag_without_progress_still_keeps_every_row(client, auth):
   for title in ("First message", "Second message"):
     client.post("/api/notifications/send", headers=auth, json={"title": title, "tag": "dm:a"})
