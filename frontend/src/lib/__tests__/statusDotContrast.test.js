@@ -25,7 +25,7 @@ const STOCK_LIGHT = `:root[data-theme="light"] {
 // taken whole by brace matching so the test reads what ships.
 async function markerTokens() {
   const css = await readFile(resolve(src, 'index.css'), 'utf8')
-  const start = css.indexOf('@layer mobius-defaults {', css.indexOf('--m-dot-ring:') - 400)
+  const start = css.lastIndexOf('@layer mobius-defaults {', css.indexOf('--m-dot-ring:'))
   assert.ok(start >= 0, 'index.css has the marker token block')
   let depth = 0
   for (let i = css.indexOf('{', start); i < css.length; i += 1) {
@@ -54,6 +54,7 @@ const DOTS = [
   { name: 'update waiting', html: '<span class="settings-item__icon settings-item__icon--dot"></span>', pseudo: '::after' },
   { name: 'updates on', html: '<span class="settings-item__icon settings-item__icon--dot settings-item__icon--dot-on"></span>', pseudo: '::after' },
   { name: 'updates off', html: '<span class="settings-item__icon settings-item__icon--dot settings-item__icon--dot-off"></span>', pseudo: '::after' },
+  { name: 'automatic update needs you', html: '<span class="settings-item__icon settings-item__icon--dot settings-item__icon--dot-waiting"></span>', pseudo: '::after' },
 ]
 const SURFACES = ['var(--bg)', 'var(--surface)', 'var(--surface-2)', 'color-mix(in srgb, var(--text) 5%, var(--surface))']
 

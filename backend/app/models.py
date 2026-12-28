@@ -41,8 +41,9 @@ NONTERMINAL_RUN_STATUSES = ("running", *CONTINUATION_RUN_STATUSES)
 # park the owner may still resume.
 TERMINAL_RUN_STATUSES = frozenset(("completed", "failed", "stopped", "interrupted"))
 # Parks that wait for this installation's own memory, storage or process
-# headroom.
-RESOURCE_PARK_REASONS = frozenset({"memory", "storage", "processes"})
+# headroom. "busy_host" is a project member's wait for memory or processes on
+# the owner's Möbius, whose measurements are not theirs to read or act on.
+RESOURCE_PARK_REASONS = frozenset({"memory", "storage", "processes", "busy_host"})
 # Waits the owner may lift for one warned run (Continue anyway). Never memory:
 # past that floor the kernel kills running work, not only the new turn.
 OWNER_OVERRIDABLE_RESOURCES = frozenset({"storage", "processes"})
@@ -316,6 +317,11 @@ class Chat(Base):
   # `through_count` rows; `fork` names the source provider session and the
   # point in it the branch's first turn copies (None when it cannot).
   branch_origin = Column(JSON, nullable=True, default=None)
+  # Where this chat's agent began in its shared project's room: {"access":
+  # which stretch of sharing, "rows": how many transcript rows came before,
+  # "run" and "cid": its first run and message (absent in older rows)}
+  # (project_agent_access.place_in_room). Any other access makes it stale.
+  room_start = Column(JSON, nullable=True, default=None)
   # Content-addressed system-prompt snapshot selected when this chat starts
   # its first turn. The provider receives the referenced bytes on every API
   # call (provider SDKs are stateless at that boundary), but Möbius never
@@ -398,6 +404,10 @@ class ChatGoal(Base):
   status = Column(String(16), nullable=False, default="open", server_default="open")
   plan_json = Column(JSON, nullable=True)
   hold_json = Column(JSON, nullable=True)
+  # The texts a shared project's own agent wrote in this Goal, the only ones
+  # it may read back (goals.as_agent_reads): {"access": which stretch of
+  # sharing, "texts": {task id, or "" for the Goal: {field: text digest}}}.
+  room_texts = Column(JSON, nullable=True)
   revision = Column(Integer, nullable=False, default=0, server_default="0")
   checkpoint = Column(Text, nullable=True)
   next_action = Column(Text, nullable=True)
@@ -520,6 +530,10 @@ class ChatRun(Base):
   initiated_by_app_id = Column(
     Integer, ForeignKey("apps.id"), nullable=True, default=None
   )
+  # The shared project in whose room this turn's agent ran, or NULL when it had
+  # the owner's whole reach. It decides which peer notes a room may read: only
+  # those its own project's rooms wrote (``agent_coordination``).
+  room_project_id = Column(String(64), nullable=True, default=None)
   # Per-run provider cost. Rows created before usage telemetry remain NULL.
   cost_usd = Column(Float, nullable=True, default=None)
   # Provider session/thread id active for this run. This lets diagnostics
@@ -1548,9 +1562,8 @@ class Project(Base):
   color = Column(String(7), nullable=True, default=None)
   project_type = Column(String(128), nullable=False, default="blank")
   root_path = Column(String(1024), nullable=False, unique=True)
-  # Rolling-upgrade compatibility for projects created by the original
-  # one-primary-chat implementation. Migration 0021 moves that relationship
-  # to Chat.project_id and clears this pointer. New projects leave it NULL.
+  # Unused: chats link to their project through Chat.project_id. Migration
+  # 0021 cleared this column, and nothing fills it.
   chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=True, unique=True, index=True,
   )
@@ -1841,12 +1854,20 @@ class ProjectInvite(Base):
     nullable=False, index=True,
   )
   token_hash = Column(String(64), nullable=False, unique=True, index=True)
+  # "handle": sent to one person's Möbius, named by ``invitee_name``
+  # ("@handle"). "link": spent by whoever opens the link; ``invitee_name`` is
+  # only a label. None: made before this was recorded.
+  kind = Column(String(16), nullable=True)
   invitee_name = Column(String(128), nullable=True)
   role = Column(String(16), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   expires_at = Column(DateTime, nullable=False, index=True)
   consumed_at = Column(DateTime, nullable=True, default=None)
   revoked_at = Column(DateTime, nullable=True, default=None)
+  # Who used it. While it is unused: on a link, the member whose new link it is
+  # (``create_member_link``); on an @handle invitation, the membership of the
+  # same Möbius it was delivered to, which using it replaces
+  # (``project_handle_invites``).
   accepted_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
     nullable=True,
@@ -1877,9 +1898,13 @@ class ReceivedProjectInvite(Base):
   redeem_key_sealed = Column(Text, nullable=True)
   received_at = Column(DateTime, nullable=False, default=now_naive_utc)
   expires_at = Column(DateTime, nullable=False)
-  # pending -> accepted | declined. Removal deletes the row.
+  # pending -> accepted | declined. Removal deletes the row; leaving an
+  # accepted project keeps it as "leaving" until its host has heard
+  # (``remote_project_access``).
   status = Column(String(16), nullable=False, default="pending", index=True)
   responded_at = Column(DateTime, nullable=True)
+  # The project's id on the inviting Möbius, known from its ``/check`` answer
+  # or, from an older one, once accepted.
   remote_project_id = Column(String(64), nullable=True)
   access_token_sealed = Column(Text, nullable=True)
   access_expires_at = Column(DateTime, nullable=True)
@@ -2274,6 +2299,9 @@ class ProjectChange(Base):
   # every file of one multi-file change shares it.
   txn_id = Column(String(64), nullable=True, index=True)
   actor_key = Column(String(72), nullable=False)
+  # Everyone whose edits it holds, when they were typed together and
+  # ``actor_key`` is whoever typed most. NULL for one person's change.
+  author_keys = Column(JSON(none_as_null=True), nullable=True)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 

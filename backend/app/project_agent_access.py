@@ -54,9 +54,13 @@ server.
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Collection
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from app import transcript_rows
 from app.agent_roles import ROOM_HOST, AgentRole, Room, tools_prompt, web_sentence
 
 log = logging.getLogger(__name__)
@@ -84,11 +88,17 @@ def is_shared(db: Any, project_id: str) -> bool:
 def is_confined(db: Any, project: Any) -> bool:
   """Whether the project's agents run in rooms and its Git distrusts the
   repository's own settings: while it is shared, and afterwards until the
-  owner trusts it again. A membership that ended before the owner last
+  owner trusts it again."""
+  return confined_since(db, project) is not None
+
+
+def confined_since(db: Any, project: Any) -> Any:
+  """When the project became confined (naive UTC), or None while it is not:
+  its first member's arrival. A membership that ended before the owner last
   trusted the project no longer counts."""
-  from sqlalchemy import or_
+  from sqlalchemy import func, or_
   from app import models
-  query = db.query(models.ProjectMember.id).filter(
+  query = db.query(func.min(models.ProjectMember.joined_at)).filter(
     models.ProjectMember.project_id == str(project.id),
   )
   if project.trusted_at is not None:
@@ -96,7 +106,172 @@ def is_confined(db: Any, project: Any) -> bool:
       models.ProjectMember.revoked_at.is_(None),
       models.ProjectMember.revoked_at >= project.trusted_at,
     ))
-  return query.first() is not None
+  return query.scalar()
+
+
+def _room_access(db: Any, chat: Any) -> str | None:
+  """Identifies the stretch of sharing a chat's agent is confined under: its
+  project and when that became shared, or None while its agent has the
+  owner's whole reach. A chat an app opened runs in the app's room instead."""
+  from app import models
+  if chat.project_id is None or chat.created_by_app_id is not None:
+    return None
+  since = confined_since(db, db.get(models.Project, chat.project_id))
+  return None if since is None else f"{chat.project_id}@{since.isoformat()}"
+
+
+def room_project_id(db: Any, chat_id: str) -> str | None:
+  """The project in whose room the chat's agent runs now, or None while it has
+  the owner's whole reach. A helper's own chat belongs to no project."""
+  from app import models
+  # Asked for every wait, helper and note: never load the chat itself, only the
+  # project whose room it runs in (``_room_access``).
+  project = db.query(models.Project).join(
+    models.Chat, models.Chat.project_id == models.Project.id,
+  ).filter(models.Chat.id == chat_id, models.Chat.created_by_app_id.is_(None)).first()
+  return str(project.id) if project is not None and is_confined(db, project) else None
+
+
+def holds_background_results(db: Any, chat_id: str) -> bool:
+  """Whether results of the chat's helpers, waits and Goal dependencies are
+  kept from its agent for now, because it runs in a shared project's room.
+
+  A room can start none of them, so whatever is owed there was asked for by an
+  agent with the owner's whole reach, before the project was shared or the chat
+  was added to it, and may hold what only that agent could read. Each result
+  stays owed on its own row and reaches the chat once the owner trusts the
+  project again (``trust``)."""
+  return room_project_id(db, chat_id) is not None
+
+
+def cancel_waits(project_id: str, chat_id: str | None = None) -> None:
+  """Cancel the waits still running in a confined project's chats, or in one of
+  them: each keeps running a check, with the owner's whole reach, for a result
+  ``holds_background_results`` keeps from the chat. A Restart card's own wait
+  stays with its card. For a synchronous caller off the event loop; one that
+  cannot be cancelled is logged, and its result is still held."""
+  from app import models
+  from app.chat_waits import cancel_wait
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    project = db.get(models.Project, project_id)
+    if project is None or not is_confined(db, project):
+      return
+    query = db.query(models.ChatWait).join(
+      models.Chat, models.Chat.id == models.ChatWait.chat_id,
+    ).filter(
+      models.Chat.project_id == project_id,
+      models.Chat.created_by_app_id.is_(None),
+      models.ChatWait.status == "armed",
+      models.ChatWait.kind != "platform_activation",
+    )
+    if chat_id is not None:
+      query = query.filter(models.Chat.id == chat_id)
+    for wait in query.all():
+      try:
+        cancel_wait(db, wait)
+      except Exception:
+        log.exception("a wait of shared project %s could not be cancelled", project_id)
+
+
+def unseen_messages(db: Any, chat: Any, total: int) -> int:
+  """How many of a chat's first messages its agent in the project's room never
+  got, of ``total`` transcript rows: 0 unless its project is confined.
+
+  A room starts without the earlier conversation, because that may hold what
+  an agent read with the owner's whole reach (``chat.py``): what was said
+  before the project was shared or the chat was added to it, or what a branch
+  copied. The chat's first turn in the room saves where that ended
+  (``start_in_room``); until then the agent has been given none of it. A
+  reply stopped by the sharing can be saved late, above that turn's own
+  message, so the place is that message rather than the number saved."""
+  access = _room_access(db, chat)
+  if access is None:
+    return 0
+  start = chat.room_start or {}
+  if start.get("access") != access:
+    return total
+  cid = start.get("cid")
+  asked = transcript_rows.client_message_seq(db, chat, cid) if cid else None
+  return min(start["rows"] if asked is None else asked, total)
+
+
+def runs_before_room(db: Any, chat: Any) -> set[str]:
+  """The chat's runs from before its first one in the room. A reply of theirs
+  saved late can also land below that place."""
+  from app import models
+  first = db.get(models.ChatRun, (chat.room_start or {}).get("run") or "")
+  if first is None:
+    return set()
+  return {run_id for (run_id,) in db.query(models.ChatRun.id).filter(
+    models.ChatRun.chat_id == chat.id, models.ChatRun.id != first.id,
+    models.ChatRun.started_at <= first.started_at,
+  )}
+
+
+def room_runs(db: Any, chat_id: str) -> Any | None:
+  """Selects a chat's runs in the project's room; None while its agent has
+  the owner's whole reach. The room's agent may know only what these asked:
+  before its first turn there is saved it asked nothing."""
+  from sqlalchemy import false, or_, select
+  from app import models
+  chat = db.query(
+    models.Chat.id, models.Chat.project_id, models.Chat.created_by_app_id, models.Chat.room_start,
+  ).filter(models.Chat.id == chat_id).first()
+  access = None if chat is None else _room_access(db, chat)
+  if access is None:
+    return None
+  first = _first_room_run(db, chat) if (chat.room_start or {}).get("access") == access else None
+  runs = select(models.ChatRun.id).where(models.ChatRun.chat_id == chat.id)
+  if first is None:
+    return runs.where(false())
+  return runs.where(or_(
+    models.ChatRun.id == first.id, models.ChatRun.started_at > first.started_at,
+  ))
+
+
+def _first_room_run(db: Any, chat: Any) -> Any | None:
+  """The run that entered the room. A place saved by the 0144 migration does
+  not name it, but starts at its message or its reply."""
+  from app import models
+  from app.chat_message_identity import assistant_message_run_id
+  start = chat.room_start
+  if start.get("run"):
+    return db.get(models.ChatRun, start["run"])
+  for seq in (start["rows"], start["rows"] + 1):
+    row = transcript_rows.at(db, chat.id, seq) or {}
+    if row.get("role") == "assistant":
+      run_id = assistant_message_run_id(row.get("id"))
+      return db.get(models.ChatRun, run_id) if run_id else None
+  return None
+
+
+def place_in_room(
+  db: Any, chat: Any, run_id: str, earlier: int, cid: str | None,
+) -> dict[str, Any] | None:
+  """Where run ``run_id`` enters the project's room: at its own message
+  ``cid``, with ``earlier`` transcript rows before it when the turn was
+  saved; None once the chat has a place there. ``cid`` comes from the writer
+  because a late reply can move those rows at any time after that."""
+  access = _room_access(db, chat)
+  if access is None or (chat.room_start or {}).get("access") == access:
+    return None
+  return {"access": access, "rows": earlier, "run": run_id, "cid": cid}
+
+
+def start_in_room(
+  db: Any, chat_id: str, run_id: str, project_id: str, place: dict[str, Any] | None,
+) -> None:
+  """Run ``run_id``'s agent is about to start in the project's room: at
+  ``place`` (``place_in_room``) when it is the chat's first since the project
+  was shared, or since the chat was added to it."""
+  from app import models
+  db.query(models.ChatRun).filter(models.ChatRun.id == run_id).update(
+    {models.ChatRun.room_project_id: project_id}, synchronize_session=False)
+  chat = db.get(models.Chat, chat_id) if place is not None else None
+  if chat is not None and _room_access(db, chat) == place["access"]:
+    chat.room_start = place
+  db.commit()
 
 
 def trust(db: Any, project: Any) -> None:
@@ -112,6 +287,15 @@ def trust(db: Any, project: Any) -> None:
   sharing_changed(str(project.id))
 
 
+def room_access(db: Any, chat_id: str) -> str | None:
+  """``_room_access`` of the chat with this id, without loading its messages."""
+  from app import models
+  chat = db.query(models.Chat.project_id, models.Chat.created_by_app_id).filter(
+    models.Chat.id == chat_id,
+  ).first()
+  return None if chat is None else _room_access(db, chat)
+
+
 def role_for(db: Any, project: Any) -> AgentRole | None:
   """The role a project's agents run confined by: None (full access) unless
   the project is confined."""
@@ -121,7 +305,6 @@ def role_for(db: Any, project: Any) -> AgentRole | None:
 
 
 def _on_app_source(db: Any, project: Any) -> bool:
-  from pathlib import Path
   from app import models
   from app.routes.projects import _project_root
   root = _project_root(project).resolve()
@@ -156,10 +339,10 @@ async def stop_runs_outside_grant(db: Any, project_id: str) -> bool:
 
 def sharing_changed(project_id: str) -> None:
   """For a synchronous route that just changed who shares a project, or
-  trusted it again: stop its turns running under the other access. A turn
-  that cannot be stopped is still held to the new access by its key from its
-  next request (a locked-down one), or ends with its turn (a full-access
-  one)."""
+  trusted it again: stop its turns running under the other access, and
+  cancel a shared project's waits (``cancel_waits``). A turn that cannot be
+  stopped is still held to the new access by its key from its next request (a
+  locked-down one), or ends with its turn (a full-access one)."""
   from anyio import from_thread
   from app.database import SessionLocal
 
@@ -172,16 +355,25 @@ def sharing_changed(project_id: str) -> None:
       log.warning("a running chat of project %s could not be stopped", project_id)
   except Exception:
     log.exception("stopping project %s's chats after a sharing change failed", project_id)
+  # Once no turn with full access is left to start another.
+  try:
+    cancel_waits(project_id)
+  except Exception:
+    log.exception("cancelling project %s's waits after a sharing change failed", project_id)
 
 
 def system_prompt(
-  role: AgentRole, *, project_name: str, room: Room, context: str, custom: str | None,
-  member: str | None = None,
+  role: AgentRole, *, project_name: str, room: Room, custom: str | None,
+  member: str | None = None, unseen: bool = False,
 ) -> str:
   """The whole system prompt of a confined project agent. Like an app's room
-  agent it gets no constitution, recent chats or Memory, only its reach and
-  the project's own context (instructions, knowledge). ``member`` names the
-  project member whose own chat this is (``project_guest_chats``)."""
+  agent it gets no constitution, recent chats or Memory, only its reach. The
+  project's own context (instructions, knowledge, failed builds) comes with
+  each message instead (``chat``), as in a private project: a provider keeps
+  the prompt a session started with, so there it would never change. ``member``
+  names the project member whose own chat this is (``project_guest_chats``);
+  ``unseen`` says the chat has messages this agent never got
+  (``unseen_messages``)."""
   reach = {
     "read": f"You can read this project's files in {room.data}, but not change them.",
     "write": f"You can read and change this project's files in {room.data}.",
@@ -199,15 +391,25 @@ def system_prompt(
       if PACKAGES in role.tools else "You cannot install packages. "
     )
     + tools_prompt(role, room)
+    + "\n\nA message may carry this chat's Goal, started with /goal. Work until "
+    "its whole outcome is done and checked, then finish it with update_goal "
+    "(complete, or cancel when the person calls it off). A turn that ends "
+    "with the Goal still open and no question waiting is taken as interrupted. "
+    "No skill needs reading for this."
   )
+  if unseen:
+    prompt += (
+      "\n\nThis chat began before you joined it. The person still sees its "
+      "earlier messages, but you were not given them, because the project was "
+      "shared. When they refer to something you cannot find, say so and "
+      "ask for what you need instead of guessing."
+    )
   if member:
     prompt += (
       f"\n\nYou are talking with {member}, a member of this project, in their "
       "own chat; the project's owner does not read it. Your questions and "
       f"approval requests go to {member}."
     )
-  if context and role.spec.data is not None:
-    prompt += "\n\n" + context.strip()
   if custom:
     prompt += "\n\nThis chat's own instructions follow.\n\n" + custom.strip()
   return prompt
@@ -236,20 +438,41 @@ class ProjectRoom(Room):
   guest: bool = False
 
   @classmethod
-  def for_project(cls, role: AgentRole, *, guest: bool = False, **kwargs: Any) -> "ProjectRoom":
+  def for_project(
+    cls, role: AgentRole, *, uploads: Path, guest: bool = False, **kwargs: Any,
+  ) -> "ProjectRoom":
     """``for_run`` plus the download door (starting the exit, so call it
-    off the event loop)."""
+    off the event loop), with the folder of the files its agent was given
+    (``room_files.open_folder``) for the chat's uploads."""
     from app import egress_proxy
     room = cls.for_run(role, **kwargs)
     door = egress_proxy.address() if PACKAGES in role.tools else None
-    return cls(**{**room.__dict__, "door": door, "guest": guest})
+    room = cls(**{**room.__dict__, "door": door, "guest": guest, "uploads": uploads})
+    room._full_mark.unlink(missing_ok=True)  # an earlier turn's
+    return room
+
+  @property
+  def _full_mark(self) -> Path:
+    return self.config / "guest-rooms-full"
+
+  @property
+  def refused_for_fullness(self) -> bool:
+    """Whether this turn's room refused a process because every guest room
+    together had reached its share of the container. The room's supervisor
+    says so, in the folder the agent can only read."""
+    return self._full_mark.exists()
+
+  @property
+  def works_in_copy(self) -> bool:
+    return self.role.spec.data == "write"
 
   @property
   def control_tools(self) -> tuple[str, ...]:
-    from app.platform_tools import PEER_TOOL_NAMES
-    # Every agent in the project knows the others and leaves them notes.
-    tools = tuple(dict.fromkeys((*super().control_tools, *PEER_TOOL_NAMES)))
-    if self.role.spec.data == "write":
+    from app.platform_tools import PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME
+    # Every agent in the project knows the others and leaves them notes. Its
+    # person can give any chat a Goal (/goal), which only the agent can finish.
+    tools = tuple(dict.fromkeys((*super().control_tools, *PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME)))
+    if self.works_in_copy:
       from app.platform_tools import DELETION_TOOL_NAMES
       tools = (*tools, *DELETION_TOOL_NAMES)
     return tools
@@ -257,10 +480,10 @@ class ProjectRoom(Room):
   def fence_args(self) -> list[str]:
     args = super().fence_args()
     extra: list[str] = []
-    if self.role.spec.data == "write":
+    if self.works_in_copy:
       extra += ["--keep-env", PROJECT_COPY_ENV]
     if self.door is not None:
-      if self.data is not None and self.role.spec.data == "write":
+      if self.data is not None and self.works_in_copy:
         # The agent's own copy (agent_workspaces): Möbius never follows a
         # link there, and package managers make them.
         at = next(i for i in range(len(args) - 1)
@@ -270,14 +493,14 @@ class ProjectRoom(Room):
       for name in _PROXY_ENV:
         extra += ["--keep-env", name]
     if self.guest:
-      extra += ["--guest-limits"]
+      extra += ["--guest-limits", "--full-mark", str(self._full_mark)]
     return [*args[:-1], *extra, "--"] if extra else args
 
   def env(self, key: str) -> dict[str, str]:
     """An editing agent's own copy is marked, so Codex's tool hook asks for
     what changed after each step (``routes/project_agent``) only there."""
     env = super().env(key)
-    if self.role.spec.data == "write":
+    if self.works_in_copy:
       env[PROJECT_COPY_ENV] = "1"
     if self.door is not None:
       proxy = f"http://{self.door[0]}:{self.door[1]}"
@@ -291,23 +514,27 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
   """What a project room's key (``agent_roles.AgentKey``) may call beyond an
   app room's, given the run's own chat as a regex. An agent that may change
   files works in its own copy: Codex's tool hook publishes it and hears of
-  others' changes (``routes/project_agent``), and the agent asks before the
-  copy removes many files at once (``deletion_cards``)."""
+  others' changes (``routes/project_agent``), the agent says which file it is
+  working on (a work claim, ``routes/projects``: its own chat's only), and it
+  asks before the copy removes many files at once (``deletion_cards``)."""
   from app.agent_roles import ROLES
   role = ROLES.get(key.role)
   if role is None:
     return []
-  # Every agent in the project, whoever's, sees the others working on it and
-  # leaves them notes (the peer tools, ``agent_coordination``).
-  peers = [
+  # Every agent in the project, whoever's, keeps its own chat's Goal
+  # (``routes/goal_plans``), sees the others working on the project and leaves
+  # them notes (the peer tools, ``agent_coordination``).
+  every_agent = [
+    (frozenset({"POST"}), rf"/api/chats/{chat}/goal/update"),
     (frozenset({"GET"}), r"/api/agent-coordination/room"),
     (frozenset({"POST"}), r"/api/agent-coordination/messages"),
     (frozenset({"GET"}), r"/api/agent-coordination/messages/[^/]+"),
   ]
   if role.data != "write":
-    return peers
+    return every_agent
   return [
-    *peers,
+    *every_agent,
     (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
+    (frozenset({"PUT", "DELETE"}), rf"/api/projects/{re.escape(key.project)}/work-claim"),
     (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
   ]

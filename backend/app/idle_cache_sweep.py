@@ -15,11 +15,13 @@ cold read of an image file came from the host's cache at 1 to 3 GB/s.
   refault from the host's cache.
 * Only while the instance is idle (``instance_idle``), or the file cache has
   grown past a bulge mark: every other large file the instance itself wrote or
-  fetched. Idle matters because a turn, job or build that reads those files
-  next would otherwise pay the volume's price to read them back while it waits;
-  but a cache past the mark is no working set a turn would miss, it is what a
-  test run, build or scan left behind, and holding it for hours is what the
-  bill charges for.
+  fetched. A pass that cannot bring the cache back under the mark moves the mark
+  up to what it left, so a host that simply keeps a large cache does not pay for
+  a full walk on every tick. Idle matters because a turn, job or build that
+  reads those files next would otherwise pay the volume's price to read them
+  back while it waits; but a cache past the mark is no working set a turn would
+  miss, it is what a test run, build or scan left behind, and holding it for
+  hours is what the bill charges for.
 * The main database is the largest single holder: a scan leaves a gigabyte of
   clean pages that nothing reads again. Its working set is cheap to keep and
   costly to refault, so it is advised away only when more than a budget of it is
@@ -60,17 +62,18 @@ from app.resource_pressure import MIB
 
 log = logging.getLogger(__name__)
 
-# Below this a file is not worth an open and a syscall per pass.
-SWEEP_MIN_FILE_BYTES = 64 * 1024
-# Walking the data volume visits a few hundred thousand entries, so the list of
-# large files is rebuilt once an hour; each pass in between advises the
-# remembered files, which costs one open and one syscall apiece. It is rebuilt
-# sooner only when files created since may be what is holding the cache: while
-# it has bulged, and on the first idle pass after a busy one.
+# Walking the data volume visits hundreds of thousands of entries, or over a
+# million, so a child process rebuilds the list of large files once an hour;
+# each pass in between advises the remembered files, which costs one open and
+# one syscall apiece. It is rebuilt sooner only when files created since may be
+# what is holding the cache: on a new bulge, and on the first idle pass after a
+# busy one.
 CANDIDATE_REFRESH_SECONDS = 60 * 60
 DATABASE_IDLE_SECONDS = 30 * 60
 # Busy or not, a file cache this large is mostly residue (a typical busy
-# instance holds well under it), so the working files are advised too.
+# instance holds well under it), so the working files are advised too. What a
+# bulge pass leaves behind is not this pass's to release (small files, pages in
+# use), so the next one waits until the cache has grown this much again.
 BUSY_BULGE_BYTES = 1024 * MIB
 # The database's steady working set is a fraction of this; more than this
 # cached means a scan left it behind. Past it the file is advised away at the
@@ -119,6 +122,7 @@ class IdleCacheSweeper:
     self._idle_since: float | None = None
     self._database_advised_this_stretch = False
     self._was_busy = False
+    self._bulge_mark = BUSY_BULGE_BYTES
 
   def run(self, live_chat_ids: Collection[str]) -> dict[str, Any] | None:
     """One pass, blocking: call it from a worker thread.
@@ -136,9 +140,10 @@ class IdleCacheSweeper:
     before = cgroup_memory_snapshot()
     advice = file_cache.reclaim_accumulated_cache(self._data_dir)
     if advice is None:
+      self._bulge_mark = self._next_bulge_mark(file_cache.cached_file_bytes(), bulged=False)
       log.debug("periodic cache pass skipped: file cache under the floor or unreadable")
       return None
-    bulged = advice["file_cache_before_bytes"] > BUSY_BULGE_BYTES
+    bulged = advice["file_cache_before_bytes"] > self._bulge_mark
     new_files_likely = bulged or (not reasons and self._was_busy)
     self._was_busy = bool(reasons)
     report: dict[str, Any] = {
@@ -149,9 +154,20 @@ class IdleCacheSweeper:
         now, sweep_working=not reasons or bulged, relist=new_files_likely,
       ),
     }
+    self._bulge_mark = self._next_bulge_mark(file_cache.cached_file_bytes(), bulged=bulged)
     report["cgroup_before"], report["cgroup_after"] = before, cgroup_memory_snapshot()
     log.info("%s", pass_summary(report))
     return report
+
+  def _next_bulge_mark(self, remaining: int | None, *, bulged: bool) -> int:
+    """How large the cache must be for the next pass to call it a bulge."""
+    if remaining is None:
+      return self._bulge_mark
+    if remaining <= BUSY_BULGE_BYTES:
+      return BUSY_BULGE_BYTES
+    above_remaining = remaining + BUSY_BULGE_BYTES
+    # A pass that swept sets the mark; between sweeps it only follows the cache down.
+    return above_remaining if bulged else min(self._bulge_mark, above_remaining)
 
   def _release_files(
     self, now: float, *, sweep_working: bool, relist: bool,
@@ -186,10 +202,10 @@ class IdleCacheSweeper:
       or self._listed_at is None
       or now - self._listed_at >= CANDIDATE_REFRESH_SECONDS
     ):
-      self._candidates = {
-        group: file_cache.files_at_least(roots, SWEEP_MIN_FILE_BYTES)
-        for group, roots in sweep_roots(self._data_dir).items()
-      }
+      roots = sweep_roots(self._data_dir)
+      listed = file_cache.files_at_least_in_child(roots, file_cache.WORTH_ADVISING_BYTES)
+      # A failed walk keeps the last list and waits for the next hour like a good one.
+      self._candidates = listed or self._candidates or {group: [] for group in roots}
       self._listed_at = now
     return self._candidates
 

@@ -12,6 +12,7 @@ export default function UnifiedDiff({
   summaryOverrides,
   diffTruncated = false,
   initiallyOpenFirst = false,
+  loadFileDiff = null,
 }) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff])
   return (
@@ -20,6 +21,7 @@ export default function UnifiedDiff({
       summaryOverrides={summaryOverrides}
       diffTruncated={diffTruncated}
       initiallyOpenFirst={initiallyOpenFirst}
+      loadFileDiff={loadFileDiff}
     />
   )
 }

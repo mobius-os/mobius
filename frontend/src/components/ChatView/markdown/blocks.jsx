@@ -9,6 +9,9 @@ import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight
 import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
+import LiveBlock from './LiveBlock.jsx'
+import { part } from '../../AppExtras/part.jsx'
+import { liveBlockFromToken } from './liveBlock.js'
 import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
 
 /**
@@ -99,7 +102,7 @@ function useCodeHtml(code, lang, open) {
   return code.startsWith(latest.code) ? { html: latest.html, rest: code.slice(latest.code.length) } : null
 }
 
-export function CodeBlock({ token }) {
+function PlainCodeBlock({ token }) {
   const lang = token.lang || ''
   const code = token.text || ''
   const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
@@ -151,6 +154,8 @@ export function CodeBlock({ token }) {
     </div>
   )
 }
+
+export const CodeBlock = part('code-block', PlainCodeBlock)
 
 /** A table that cannot fit even with wrapped cells scrolls sideways behind a
  * drawn bar. Native scrollbars cannot carry it: the shell hides them, and
@@ -388,8 +393,12 @@ export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBloc
     case 'code': {
       // Only the owner's assistant replies opt in; peer notes, documents,
       // errors and every other Markdown surface keep the fence as plain code.
-      const block = allowAppBlocks ? appBlockFromToken(token) : null
-      return block ? <AppBlock block={block} onInternalNav={onInternalNav} /> : <CodeBlock token={token} />
+      const code = <CodeBlock token={token} />
+      if (!allowAppBlocks) return code
+      const live = liveBlockFromToken(token)
+      if (live) return <LiveBlock block={live} open={fencedCodeIsOpen(token)} fallback={code} />
+      const block = appBlockFromToken(token)
+      return block ? <AppBlock block={block} onInternalNav={onInternalNav} /> : code
     }
     case 'table': return (
       <Table

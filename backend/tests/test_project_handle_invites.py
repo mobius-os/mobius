@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from app import agent_relay, models
+from app import agent_relay, models, remote_project_access
 from app.config import get_settings
 from app.main import app as api
 from app.routes import project_handle_invites as invites
@@ -308,6 +308,13 @@ def link_invite(client, auth, project, invitee_name=None):
   return response.json()
 
 
+def handle_invite(db, project, handle):
+  """An invitation addressed to ``@handle``, as sending one makes it, without
+  looking the handle up."""
+  from app.routes.projects import _issue_project_invite
+  return _issue_project_invite(db, db.get(models.Project, project["id"]), f"@{handle}", kind="handle")
+
+
 def deliver(client, url, sender="ana"):
   return client.post("/api/project-invites/inbox", json={
     "format": "mobius-project-invite-v1", "from_handle": sender, "invite_url": url,
@@ -336,8 +343,9 @@ def test_only_an_invitation_made_for_this_person_reaches_their_inbox(client, aut
   project = make_project(client, auth)
   # A private link, or an invitation meant for someone else, may be held by
   # anyone; pushing it into this inbox must not read as "@ana invited you".
-  for name in (None, "@bob"):
-    response = deliver(client, link_invite(client, auth, project, name)["join_url"])
+  # (A link's label never starts with @, so it can't pose as one either.)
+  for invite in (link_invite(client, auth, project), link_invite(client, auth, project, "@ana"), handle_invite(db, project, "bob")):
+    response = deliver(client, invite["join_url"])
     assert response.status_code == 403, response.text
   assert db.query(models.ReceivedProjectInvite).count() == 0
   assert db.query(models.Notification).count() == 0
@@ -345,7 +353,7 @@ def test_only_an_invitation_made_for_this_person_reaches_their_inbox(client, aut
 
 def test_repeated_delivery_stores_and_notifies_once(client, auth, db, peers):
   project = make_project(client, auth)
-  url = link_invite(client, auth, project, "@ana")["join_url"]
+  url = handle_invite(db, project, "ana")["join_url"]
   assert deliver(client, url).status_code == 200
   assert deliver(client, url).status_code == 200
   assert db.query(models.ReceivedProjectInvite).count() == 1
@@ -354,7 +362,7 @@ def test_repeated_delivery_stores_and_notifies_once(client, auth, db, peers):
 
 def test_an_invitation_about_to_expire_is_refused(client, auth, db, peers):
   project = make_project(client, auth)
-  invite = link_invite(client, auth, project, "@ana")
+  invite = handle_invite(db, project, "ana")
   db.get(models.ProjectInvite, invite["id"]).expires_at = now_naive_utc() + timedelta(minutes=5)
   db.commit()
   response = deliver(client, invite["join_url"])
@@ -364,7 +372,7 @@ def test_an_invitation_about_to_expire_is_refused(client, auth, db, peers):
 
 def test_check_describes_only_a_live_invitation_and_is_never_cached(client, auth, db, peers):
   project = make_project(client, auth)
-  invite = link_invite(client, auth, project, "@ana")
+  invite = handle_invite(db, project, "ana")
   secret = invite["join_url"].split("#", 1)[1]
   checked = client.post("/api/project-invites/check", json={"invite": secret})
   assert checked.status_code == 200
@@ -380,11 +388,65 @@ def test_accepting_a_withdrawn_invitation_marks_it_expired(client, auth, db, pee
   assert send(client, auth, project).status_code == 200
   db.query(models.ProjectInvite).filter_by(project_id=project["id"]).one().revoked_at = now_naive_utc()
   db.commit()
-  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  # Accepted before this Möbius asked again (``_ask_senders``).
+  invite_id = db.query(models.ReceivedProjectInvite).one().id
   peers["me"] = "bob"
   assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 410
   listed = client.get("/api/project-invites", headers=auth).json()[0]
   assert listed["status"] == "pending" and listed["expired"] is True
+
+
+def _withdraw(client, auth, project):
+  """Ana revokes her waiting invitation, from the project's people."""
+  waiting = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["invites"]
+  gone = client.delete(f"/api/projects/{project['id']}/invites/{waiting[0]['id']}", headers=auth)
+  assert gone.status_code in (200, 204), gone.text
+
+
+def test_a_withdrawn_invitation_leaves_the_list_with_its_notice(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = db.query(models.ReceivedProjectInvite).one().id
+  assert db.query(models.Notification).filter_by(source_id=invite_id).count() == 1
+  _withdraw(client, auth, project)
+  # Reading the list is what asks the sender; its next read has the answer.
+  client.get("/api/project-invites", headers=auth)
+  assert client.get("/api/project-invites", headers=auth).json() == []
+  assert db.query(models.Notification).filter_by(source_id=invite_id).count() == 0
+
+
+def test_a_live_invitation_stays_and_its_sender_is_not_asked_on_every_read(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  peers["calls"].clear()
+  for _ in range(3):
+    assert [row["status"] for row in client.get("/api/project-invites", headers=auth).json()] == ["pending"]
+  assert peers["calls"] == [(HOST, "/api/project-invites/check")]
+
+
+def test_an_invitation_stays_while_its_sender_cannot_be_reached(client, auth, db, peers):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  _withdraw(client, auth, project)
+  db.query(models.ReceivedProjectInvite).one().from_host = "offline.example"
+  db.commit()
+  client.get("/api/project-invites", headers=auth)
+  assert len(client.get("/api/project-invites", headers=auth).json()) == 1
+
+
+def test_an_invitation_an_accept_may_have_spent_is_not_taken_for_withdrawn(client, auth, db, peers):
+  """The accept reached the sender but its answer was lost: the sender now
+  answers for it as for a withdrawn one, yet accepting again still joins."""
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = db.query(models.ReceivedProjectInvite).one().id
+  peers["me"] = "bob"
+  peers["lose_answer"]["/redeem"] = 1
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 502
+  client.get("/api/project-invites", headers=auth)
+  # Nor when it began while the sender was being asked.
+  invites._forget_withdrawn(invite_id)
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
 
 
 def test_a_malformed_redeem_answer_leaves_the_invitation_pending(client, auth, db, peers):
@@ -418,8 +480,9 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
   not this Möbius saw it), a new invitation to the same project starts with
   no grant, no tickets and no recent chats: the host relays again only once
   registered anew, and only after the owner asks for work again under the
-  new invitation. The earlier invitation, still open here until this Möbius
-  learns of the removal, can neither open the new relay nor take it back."""
+  new invitation. The new one takes the place of the earlier invitation here
+  (kept only until its host has heard that it ended),
+  whose late answers can neither open the new relay nor take it back."""
   earlier = models.ReceivedProjectInvite(
     id=str(uuid.uuid4()), delivery_key=str(uuid.uuid4()), role="editor",
     from_handle="ana", from_host=HOST, project_name="Shared garden",
@@ -436,7 +499,7 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
   agent_relay.record_owner_action(earlier.id, "chat-1")
   ticket = agent_relay.create_ticket(db, old, run="run-1", provider="claude", chat="chat-1")
   db.commit()
-  old_id, ticket_id = old.id, ticket.id
+  old_id, ticket_id, earlier_id = old.id, ticket.id, earlier.id
 
   project = make_project(client, auth)
   assert send(client, auth, project).status_code == 200
@@ -446,7 +509,7 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
   )
   peers["me"] = "bob"
   peers["redeem_answer"] = {
-    "access_token": "t" * 40, "project": {"id": "proj-1"},
+    "access_token": "t" * 40, "project": {"id": "proj-1"}, "one_place": True,
     "expires_at": (now_naive_utc() + timedelta(days=30)).isoformat() + "Z",
   }
   assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
@@ -454,11 +517,11 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
   assert agent_relay.grant_for_secret(db, "o" * 40) is None
   assert db.get(models.AgentRelayTicket, ticket_id) is None
   assert db.query(models.AgentRelayChat).filter_by(grant_id=old_id).count() == 0
-  assert db.get(models.ReceivedProjectInvite, earlier.id).status == "accepted"
+  assert db.get(models.ReceivedProjectInvite, earlier_id).status == remote_project_access.LEAVING
 
   # A late answer to the earlier membership's registration is not kept;
   # the new membership's registration is.
-  assert agent_relay._record_secret(earlier.id, "l" * 40) is False
+  assert agent_relay._record_secret(earlier_id, "l" * 40) is False
   assert agent_relay._record_secret(invite_id, "n" * 40) is True
   db.expire_all()
   grant = agent_relay.grant_for_secret(db, "n" * 40)
@@ -467,7 +530,7 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
     agent_relay.create_ticket(db, grant, run="run-2", provider="claude", chat="chat-1")
 
   # Acting in a chat opened under the earlier invitation opens nothing for it.
-  agent_relay.record_owner_action(earlier.id, "chat-1")
+  agent_relay.record_owner_action(earlier_id, "chat-1")
   for chat in ("chat-1", None):
     with pytest.raises(agent_relay.NotOwnersRun):
       agent_relay.create_ticket(db, grant, run="run-2", provider="claude", chat=chat)

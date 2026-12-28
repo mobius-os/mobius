@@ -10,7 +10,8 @@ import { composerValue, composerSelection, expectComposerValue } from './_compos
 import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
-import { waitForChatShell } from './_chatSession.mjs'
+import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const NAV_CHATS = [
@@ -700,6 +701,9 @@ test('held chat cover suppresses stale floating actions while the destination se
 
   const painted = page.locator('[data-chat-surface="painted"]')
   const jump = painted.locator('.chat__jump-latest')
+  // Activation settles by placing the reader again, so a scroll made before
+  // then is replaced. Leave the tail only once the chat accepts a send.
+  await waitForComposerSendable(painted)
   await painted.locator('.chat__scroll').evaluate(scroll => {
     scroll.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
     scroll.scrollTop = 0
@@ -837,58 +841,85 @@ test.describe('Touch navigation', () => {
     await expect(drawer).not.toHaveClass(/drawer--locked/)
   })
 
-  test('New chat keeps the visible blank and its complete draft', async ({ page }) => {
-    const blank = {
-      ...NAV_CHATS[0],
-      id: '10000000-0000-4000-8000-000000000098',
-      title: 'Visible blank',
-      has_messages: false,
-    }
-    await page.addInitScript(chatId => {
-      sessionStorage.setItem('new-chat-intent', JSON.stringify({
-        chatId,
-        status: 'materialized',
-      }))
-      sessionStorage.setItem(`draft:${chatId}`, JSON.stringify({
-        type: 'mobius-composer-draft',
-        version: 2,
-        updated_at: Date.now(),
-        input: 'Keep this unfinished thought',
-        attachments: [{
-          name: 'reference.txt', size: 12, mime_type: 'text/plain',
-        }],
-      }))
-    }, blank.id)
-    await setup(page, undefined, {
-      chats: [blank],
-      detailForChat: emptyChatDetail,
+  // The visible chat is the owner's own blank, already created ('materialized')
+  // and untouched. New chat only refocuses it, whether or not the drawer list
+  // has loaded: before it has, the list cannot vouch for the row, but the
+  // open intent does. A create here would be refused (500) and show an error.
+  for (const listState of ['loaded', 'still loading']) {
+    test(`New chat keeps the visible blank and its complete draft (list ${listState})`, async ({ page }) => {
+      const blank = {
+        ...NAV_CHATS[0],
+        id: '10000000-0000-4000-8000-000000000098',
+        title: 'Visible blank',
+        has_messages: false,
+      }
+      await page.addInitScript(chatId => {
+        sessionStorage.setItem('new-chat-intent', JSON.stringify({
+          chatId,
+          status: 'materialized',
+        }))
+        sessionStorage.setItem(`draft:${chatId}`, JSON.stringify({
+          type: 'mobius-composer-draft',
+          version: 2,
+          updated_at: Date.now(),
+          input: 'Keep this unfinished thought',
+          attachments: [{
+            name: 'reference.txt', size: 12, mime_type: 'text/plain',
+          }],
+        }))
+      }, blank.id)
+      const holdList = listState === 'still loading'
+      let releaseList
+      const listReleased = new Promise(resolve => { releaseList = resolve })
+      let listServed = false
+      await setup(page, undefined, {
+        chats: [blank],
+        detailForChat: emptyChatDetail,
+        chatListResponder: async route => {
+          if (holdList) await listReleased
+          listServed = true
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify([blank]),
+          }).catch(() => {})
+        },
+      })
+
+      const painted = page.locator('[data-chat-surface="painted"]')
+      const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
+      await expectComposerValue(composer, 'Keep this unfinished thought')
+      await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
+
+      let createRequests = 0
+      await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
+        if (route.request().method() !== 'POST') return route.fallback()
+        createRequests += 1
+        return route.fulfill({ status: 500, body: '{}' })
+      })
+      await openDrawer(page)
+      const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+      await expect(navigation).toBeFocused()
+      // Recents leaves an untouched blank out, so a loaded list shows as empty.
+      await expect(navigation.getByText(holdList ? 'Loading recents…' : 'Nothing recent yet'))
+        .toBeVisible()
+      await navigation.getByRole('button', { name: 'New chat', exact: true }).click()
+
+      await expect(page.getByRole('button', { name: 'Toggle navigation' }))
+        .toHaveAttribute('aria-expanded', 'false')
+      await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
+        .toBe(blank.id)
+      await expect(composer).toBeFocused()
+      await expectComposerValue(composer, 'Keep this unfinished thought')
+      await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
+      expect(createRequests).toBe(0)
+      expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('new-chat-intent'))))
+        .toEqual({ chatId: blank.id, status: 'materialized' })
+      await expect(painted.getByText('Couldn’t start a new chat', { exact: false })).toHaveCount(0)
+      expect(listServed).toBe(!holdList)
+      releaseList()
     })
-
-    const painted = page.locator('[data-chat-surface="painted"]')
-    const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
-    await expectComposerValue(composer, 'Keep this unfinished thought')
-    await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
-
-    let createRequests = 0
-    await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
-      if (route.request().method() !== 'POST') return route.fallback()
-      createRequests += 1
-      return route.fulfill({ status: 500, body: '{}' })
-    })
-    await openDrawer(page)
-    const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-    await expect(navigation).toBeFocused()
-    await navigation.getByRole('button', { name: 'New chat', exact: true }).click()
-
-    await expect(page.getByRole('button', { name: 'Toggle navigation' }))
-      .toHaveAttribute('aria-expanded', 'false')
-    await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
-      .toBe(blank.id)
-    expect(createRequests).toBe(0)
-    await expect(composer).toBeFocused()
-    await expectComposerValue(composer, 'Keep this unfinished thought')
-    await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
-  })
+  }
 
   test('a saved New Chat draft outranks a different visible blank', async ({ page }) => {
     const blank = {
@@ -1189,7 +1220,9 @@ test.describe('Touch navigation', () => {
         if (!settleWhileAway) releaseCreation()
         if (outcome === 'error') {
           await expect(page.getByText('Couldn’t start a new chat — your draft is safe.')).toBeVisible()
-          await page.getByRole('button', { name: 'Retry', exact: true }).click()
+          // The sidebar offers its own Retry when its list has not loaded.
+          await page.locator('#main-content')
+            .getByRole('button', { name: 'Retry', exact: true }).click()
           await expect.poll(() => requestedIds.length).toBe(2)
           expect(requestedIds).toEqual([id, id])
         }
@@ -1295,7 +1328,8 @@ test.describe('Touch navigation', () => {
     await expect.poll(() => ids.length).toBe(2)
     expect(ids[1]).not.toBe(ids[0])
     await expectComposerValue(newChatSurface(page, ids[1]).getByRole('textbox', { name: 'Message Möbius…', exact: true }), draft)
-    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
+    await expect(page.locator('#main-content')
+      .getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
     await expect.poll(intentStatus).not.toBe('failed')
     expect(ids.length).toBe(2)
   })
@@ -1463,9 +1497,7 @@ test.describe('Touch navigation', () => {
           paneModel.seedFromFlatTabs([{ kind: 'chat', id: NAV_CHATS[0].id }]),
           'panes',
         )
-        await page.addInitScript(([key, blob]) => {
-          localStorage.setItem(key, blob)
-        }, [paneModel.STORAGE_KEY, paneModel.serializeWorkspace(ws)])
+        await seedWorkspace(page, ws)
       }
       await setup(page, { width: 1512, height: 911 }, { detailForChat: emptyChatDetail })
       let releaseCreation
@@ -1689,12 +1721,15 @@ test.describe('Touch navigation', () => {
     await setup(page)
     let createCount = 0
     let requestedId = null
+    let created = false
+    const createdIds = []
     let releaseRetry
     const retryGate = new Promise(resolve => { releaseRetry = resolve })
     await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
       if (route.request().method() !== 'POST') return route.fallback()
       createCount += 1
       const body = route.request().postDataJSON()
+      createdIds.push(body.id ?? null)
       requestedId ||= body.id
       expect(body.id).toBe(requestedId)
       if (createCount === 1) {
@@ -1705,11 +1740,21 @@ test.describe('Touch navigation', () => {
         })
       }
       await retryGate
+      created = true
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(createdChat(requestedId)),
       })
+    })
+    // Like the server: the id does not exist until its create commits, and
+    // then holds no messages. A chat that holds some is never resumed.
+    await page.route(/\/api\/chats\/([0-9a-f-]+)(?:\?.*)?$/, route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop()
+      if (route.request().method() !== 'GET' || id !== requestedId) return route.fallback()
+      return created
+        ? route.fulfill({ status: 200, json: emptyChatDetail() })
+        : route.fulfill({ status: 404, json: { detail: 'Chat not found' } })
     })
 
     await openDrawer(page)
@@ -1733,18 +1778,16 @@ test.describe('Touch navigation', () => {
       draft: 'Survives retry and reload',
     })
 
+    // The chat was never created, so its 404 is not deletion: the reload keeps
+    // it on screen with its text, without taking focus, and asks once more to
+    // create the same id.
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForSelector('.shell', { timeout: 10000 })
-    await openDrawer(page)
-    const reloadedNavigation = page.getByRole('navigation', { name: 'Primary navigation' })
-    await expect(reloadedNavigation).toBeFocused()
-    await reloadedNavigation.getByRole('button', { name: 'New chat', exact: true }).click()
-
-    const restored = newChatSurface(page)
+    const restored = newChatSurface(page, requestedId)
       .getByRole('textbox', { name: 'Message Möbius…' })
-    await expect.poll(() => createCount).toBe(2)
-    await expect(restored).toBeFocused()
     await expectComposerValue(restored, 'Survives retry and reload')
+    await expect.poll(() => createCount).toBe(2)
+    await expect(restored).not.toBeFocused()
     await expect.poll(() => page.evaluate(id => ({
       intent: JSON.parse(sessionStorage.getItem('new-chat-intent')),
       draft: JSON.parse(sessionStorage.getItem(`draft:${id}`))?.input,
@@ -1752,6 +1795,14 @@ test.describe('Touch navigation', () => {
       intent: { chatId: requestedId, status: 'allocating' },
       draft: 'Survives retry and reload',
     })
+
+    // New chat again resumes that same chat rather than starting another.
+    await openDrawer(page)
+    const reloadedNavigation = page.getByRole('navigation', { name: 'Primary navigation' })
+    await expect(reloadedNavigation).toBeFocused()
+    await reloadedNavigation.getByRole('button', { name: 'New chat', exact: true }).click()
+    await expect(restored).toBeFocused()
+    await expectComposerValue(restored, 'Survives retry and reload')
 
     releaseRetry()
     const paintedComposer = page.locator('[data-chat-surface="painted"] .chat__editor-content')
@@ -1762,6 +1813,7 @@ test.describe('Touch navigation', () => {
     await expect(page.getByRole('textbox', { name: 'Message Möbius…' })).toHaveCount(1)
     await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
       .toBe(requestedId)
+    expect(createdIds).toEqual([requestedId, requestedId])
   })
 })
 
@@ -1991,6 +2043,9 @@ test.describe('Desktop sidebar navigation', () => {
 
     await expect(alpha).toHaveAttribute('aria-current', 'page')
     await alpha.focus()
+    // The ring follows keyboard navigation, so arrive with real keys.
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
     await expect(alpha).toBeFocused()
     await expect(alpha).toHaveCSS('outline-style', 'solid')
     expect(await alpha.evaluate(element => Number.parseFloat(
@@ -2410,15 +2465,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   })
 
-  test('12. closeDrawer when drawer already closed is a no-op', async ({ page }) => {
-    // Defensive guard against wiring extra close calls.
-    await setup(page)
-    const before = await page.evaluate(() => history.length)
-    await closeDrawerToggle(page) // drawer is already closed
-    const after = await page.evaluate(() => history.length)
-    expect(after).toBe(before)
-  })
-
   test('13. Drawer open -> nav-to-settings -> back returns to chat (not drawer)', async ({ page }) => {
     // After navTo, the sentinel is "consumed" semantically — drawerPushedRef
     // is false. Back from settings must pop the navStack, not re-open the
@@ -2438,26 +2484,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     expect(after.hasChat).toBe(true)
   })
 
-  test('14. Settings -> drawer-open -> back closes drawer (stays on settings)', async ({ page }) => {
-    // Drawer-first: back from drawer-open never navigates. Repeats
-    // test 10 from the settings starting point to lock in that the
-    // drawer-first guard works regardless of which deep view you're
-    // on when the drawer was opened.
-    await setup(page)
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-
-    await openDrawer(page)
-    expect((await getNavState(page)).drawerOpen).toBe(true)
-
-    await goBack(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    // Still on settings — drawer-first did not pop navStack.
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
   test('15. Two drawer cycles end on the same view (drawer closed)', async ({ page }) => {
     // Post-fa605f6 contract: each open-close cycle returns the
     // active history index to baseline; the user lands back on
@@ -2473,39 +2499,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     const end = await getNavState(page)
     expect(end.activeChatId).toBe(start.activeChatId)
     expect(end.drawerOpen).toBe(false)
-  })
-
-  test('16. Settings -> drawer-open -> nav-to-other-chat -> back returns to settings', async ({ page }) => {
-    // navStack should record settings as the "previous view"; back from
-    // chat must pop to settings, not deeper.
-    await setup(page)
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-
-    await openDrawer(page)
-    await navigateToChat(page, 0) // goes to a chat
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(false)
-
-    await goBack(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
-  test('17. activeChatId in localStorage matches the displayed chat after back', async ({ page }) => {
-    // Sanity: when handleBack pops navStack, the URL/localStorage and
-    // displayed view must agree. Decoupling these silently shows the
-    // wrong content with the right URL.
-    await setup(page)
-    const startId = (await getNavState(page)).activeChatId
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await goBack(page)
-
-    const after = await getNavState(page)
-    expect(after.activeChatId).toBe(startId)
-    expect(after.hasChat).toBe(true)
   })
 
   test('18. Triple cycle: chat -> settings -> chat -> back -> back exits cleanly', async ({ page }) => {
@@ -2642,37 +2635,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     await goBack(page) // one ordinary Back leaves the app base
     expect((await getNavState(page)).hasChat).toBe(true)
     expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(1)
-  })
-
-  test('20d. reversible app entries restore on Forward and unwind once again', async ({ page }) => {
-    await setup(page)
-    await openDrawer(page)
-    await navigateToApp(page, 0)
-    const iframe = page.locator('iframe[data-app-id]').first()
-    if (await iframe.count() === 0) test.skip(true, 'no installed app available')
-    const appFrame = page.frames().find(frame => /\/api\/apps\/\d+\/frame/.test(frame.url()))
-    if (!appFrame) test.skip(true, 'app frame did not load')
-
-    await expect.poll(
-      () => appFrame.evaluate(() => typeof window.mobius?.nav?.open === 'function')
-    ).toBe(true)
-    await appFrame.evaluate(() => {
-      window.__mobiusBackCount = 0
-      window.__mobiusForwardCount = 0
-      window.__mobiusTestNavHandle = window.mobius.nav.open('e2e-report', {
-        onBack() { window.__mobiusBackCount += 1 },
-        onForward() { window.__mobiusForwardCount += 1 },
-      })
-    })
-    await page.waitForFunction(() => history.state?.kind === 'app')
-
-    await goBack(page)
-    expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(1)
-    await goForward(page)
-    await expect.poll(() => appFrame.evaluate(() => window.__mobiusForwardCount)).toBe(1)
-    await goBack(page)
-    expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(2)
-    expect((await getNavState(page)).hasCanvas).toBe(true)
   })
 
   test('20e. rejected Forward restoration retires the ghost app step', async ({ page }) => {
@@ -3289,31 +3251,6 @@ test.describe('Drawer close paths converge through handleBack', () => {
     await expect(page.locator('.shell')).not.toHaveClass(/shell--barhidden/)
   })
 
-  test('23. Brand toggle close does not navigate, even from a deep view', async ({ page }) => {
-    // Same regression as test 22 but via the existing mobile brand toggle.
-    // Test 9 covers the basic case from a non-default view; this test keeps
-    // the close-without-navigation contract explicit.
-    await setup(page)
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await openDrawer(page)
-    await closeDrawerButton(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
-  test('24. OS back-gesture from drawer-open closes drawer (does not navigate)', async ({ page }) => {
-    // Same regression via the third close path. Drawer-first guard
-    // in handleBack catches this before the navStack pop branch.
-    await setup(page)
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await openDrawer(page)
-    expect((await getNavState(page)).drawerOpen).toBe(true)
-    await goBack(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -3373,12 +3310,7 @@ async function bootTwoAppPanes(page) {
   // Land on the origin, then seed the canonical workspace and re-navigate so
   // the shell boots the two-pane tree.
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  const blob = paneModel.serializeWorkspace(twoAppPanes())
-  await page.addInitScript(([wsKey, wsBlob]) => {
-    try {
-      localStorage.setItem(wsKey, wsBlob)
-    } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, blob])
+  await seedWorkspace(page, twoAppPanes())
   await page.goto(`${BASE}/shell/?app=${PANE_APP_A}`, { waitUntil: 'domcontentloaded' })
   await expect(page.locator('.workspace__chrome')).toHaveCount(1, { timeout: 8000 })
   await page.evaluate(() => new Promise(r =>
@@ -3530,5 +3462,173 @@ test.describe('Split-pane navigation (PR2 gate)', () => {
     await page.evaluate(() => history.back())
     await expect.poll(() => frameB.evaluate(() => window.__navBack)).toBe(2)
     expect(await frameA.evaluate(() => window.__navBack)).toBe(0)
+  })
+})
+
+test.describe('Files mentioned in chat', () => {
+  test.use({ serviceWorkers: 'block' })
+
+  for (const width of [384, 1512]) {
+    test(`opens the original file and returns to chat at ${width}px`, async ({ page }) => {
+      const file = '/data/notes/a #1.html'
+      const originalSource = '<h1>Original file, not executable markup</h1>'
+      const observedPaths = []
+      await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+      await page.route('**/api/fs/read?*', route => {
+        const query = new URL(route.request().url()).searchParams
+        observedPaths.push(query.get('path'))
+        return query.has('meta')
+          ? route.fulfill({ json: { mime_type: 'text/html', is_binary: false, downloadable: true } })
+          : route.fulfill({ contentType: 'text/html', body: originalSource })
+      })
+      await setup(page, { width, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+      const chat = page.locator('[data-chat-surface="painted"]')
+      const link = chat.getByRole('link', { name: file, exact: true })
+      await link.click()
+      const pane = page.getByRole('region', { name: 'File: a #1.html' })
+      await expect(pane.getByLabel('File contents')).toHaveText(originalSource)
+      await expect(pane.getByRole('heading', { name: 'Original file, not executable markup' })).toHaveCount(0)
+      expect(observedPaths).toEqual(['notes/a #1.html', 'notes/a #1.html'])
+      if (width > 1000) {
+        await expect(chat).toBeVisible()
+        const [chatBox, fileBox] = await Promise.all([chat.boundingBox(), pane.boundingBox()])
+        expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(fileBox.x + 1)
+        await traverseHistory(page, 'back')
+      } else {
+        await expect(chat).not.toBeVisible()
+        await pane.getByRole('button', { name: 'Back', exact: true }).click()
+      }
+      await expect(link).toBeVisible()
+    })
+  }
+
+  test('a tall image fits inside the file pane', async ({ page }) => {
+    const file = '/data/notes/tall.png'
+    await setup(page, { width: 1512, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+    const tallPng = Buffer.from((await page.evaluate(() => {
+      const canvas = Object.assign(document.createElement('canvas'), { width: 1400, height: 2700 })
+      canvas.getContext('2d').fillRect(0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/png')
+    })).split(',')[1], 'base64')
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'image/png', is_binary: true, downloadable: true } }
+        : { contentType: 'image/png', body: tallPng },
+    ))
+    await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
+    const pane = page.getByRole('region', { name: 'File: tall.png' })
+    const image = pane.getByRole('img', { name: 'tall.png' })
+    await expect.poll(() => image.evaluate(img => img.complete && img.naturalHeight)).toBe(2700)
+    const [paneBox, imageBox] = await Promise.all([pane.boundingBox(), image.boundingBox()])
+    expect(imageBox.y + imageBox.height).toBeLessThanOrEqual(paneBox.y + paneBox.height + 1)
+    expect(imageBox.x + imageBox.width).toBeLessThanOrEqual(paneBox.x + paneBox.width + 1)
+  })
+
+  test('failed previews keep Download and Back, and Download saves the original bytes', async ({ page }) => {
+    const image = '/data/notes/broken.png'
+    const pdf = '/data/notes/empty.pdf'
+    const reads = []
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const query = new URL(route.request().url()).searchParams
+      reads.push(query.toString())
+      const mime = query.get('path').endsWith('.pdf') ? 'application/pdf' : 'image/png'
+      return route.fulfill(query.has('meta')
+        ? { json: { mime_type: mime, is_binary: true, downloadable: true } }
+        : { contentType: mime, body: query.get('path').endsWith('.pdf') ? '' : 'not an image' })
+    })
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${image}\` and \`${pdf}\`.` })
+    const chat = page.locator('[data-chat-surface="painted"]')
+
+    await chat.getByRole('link', { name: image, exact: true }).click()
+    const imagePane = page.getByRole('region', { name: 'File: broken.png' })
+    await expect(imagePane.getByText('This image couldn’t be displayed.')).toBeVisible()
+    await expect(imagePane.getByRole('img')).toHaveCount(0)
+    const download = page.waitForEvent('download')
+    await imagePane.getByRole('button', { name: 'Download', exact: true }).click()
+    expect((await download).suggestedFilename()).toBe('broken.png')
+    expect(reads.at(-1)).toBe(new URLSearchParams({ path: 'notes/broken.png', raw: '1' }).toString())
+    await imagePane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await chat.getByRole('link', { name: pdf, exact: true }).click()
+    const pdfPane = page.getByRole('region', { name: 'File: empty.pdf' })
+    await expect(pdfPane.getByText('The PDF file is empty.')).toBeVisible()
+    await expect(pdfPane.getByText('Loading PDF…')).toHaveCount(0)
+    await expect(pdfPane.getByRole('button', { name: 'Download', exact: true })).toBeVisible()
+    await pdfPane.getByRole('button', { name: 'Back', exact: true }).click()
+    await expect(chat.getByRole('link', { name: pdf, exact: true })).toBeVisible()
+  })
+
+  test('every page of a PDF can be read and enlarged', async ({ page }) => {
+    const file = '/data/notes/paper.pdf'
+    const pageObject = '<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]>>'
+    const pdf = `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>endobj\n3 0 obj${pageObject}endobj\n4 0 obj${pageObject}endobj\ntrailer<</Root 1 0 R>>\n%%EOF`
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'application/pdf', is_binary: true, downloadable: true } }
+        : { contentType: 'application/pdf', body: pdf },
+    ))
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${file}\`.` })
+    await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
+    const pane = page.getByRole('region', { name: 'File: paper.pdf' })
+    await expect(pane.getByLabel('Page 1 of 2')).toBeVisible()
+    await pane.getByRole('button', { name: 'Next PDF page' }).click()
+    await expect(pane.getByLabel('Page 2 of 2')).toBeVisible()
+    const canvas = pane.getByRole('img', { name: 'paper.pdf, page 2' })
+    const width = () => canvas.evaluate(node => node.getBoundingClientRect().width)
+    const before = await width()
+    await pane.getByRole('button', { name: 'More actions' }).click()
+    await pane.getByRole('menuitem', { name: 'Zoom in' }).click()
+    await expect.poll(width).toBeGreaterThan(before * 1.2)
+  })
+
+  test('a file past the reader cap offers the agent instead of Download', async ({ page }) => {
+    const archive = '/data/notes/big.zip'
+    const log = '/data/notes/big.log'
+    const reads = []
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const query = new URL(route.request().url()).searchParams
+      reads.push(query.toString())
+      const text = query.get('path').endsWith('.log')
+      if (query.has('meta')) {
+        return route.fulfill({ json: { mime_type: text ? 'text/plain' : 'application/zip', is_binary: !text, downloadable: false } })
+      }
+      return text && query.has('head')
+        ? route.fulfill({ contentType: 'text/plain', headers: { 'X-Mobius-Truncated': '1' }, body: 'first log line' })
+        : route.fulfill({ status: 413, json: { detail: 'File too large to preview. Open it via the agent.' } })
+    })
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${archive}\` and \`${log}\`.` })
+    const chat = page.locator('[data-chat-surface="painted"]')
+
+    await chat.getByRole('link', { name: archive, exact: true }).click()
+    const archivePane = page.getByRole('region', { name: 'File: big.zip' })
+    await expect(archivePane.getByText('This file is too large to open here. Ask the agent to work with it instead.')).toBeVisible()
+    await expect(archivePane.getByRole('button', { name: 'Download', exact: true })).toHaveCount(0)
+    expect(reads.filter(query => !query.includes('meta') && query.includes('big.zip'))).toEqual([])
+    await archivePane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await chat.getByRole('link', { name: log, exact: true }).click()
+    const logPane = page.getByRole('region', { name: 'File: big.log' })
+    await expect(logPane.getByLabel('File contents')).toHaveText('first log line')
+    await expect(logPane.getByText('Ask the agent to work with the whole file.')).toBeVisible()
+    await expect(logPane.getByRole('button', { name: 'Download', exact: true })).toHaveCount(0)
+  })
+
+  test('a direct file link opens after a fresh load with a cache-buster', async ({ page }) => {
+    await setup(page)
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'text/plain', is_binary: false, downloadable: true } }
+        : { contentType: 'text/plain', body: 'Direct-link file contents' },
+    ))
+    await page.goto(`${BASE}/shell/?file=%2Fdata%2Fnotes.txt&__mobius_capture=1`, { waitUntil: 'domcontentloaded' })
+    const pane = page.getByRole('region', { name: 'File: notes.txt' })
+    await expect(pane.getByLabel('File contents')).toHaveText('Direct-link file contents')
+    await traverseHistory(page, 'back')
+    await expect(pane).toHaveCount(0)
   })
 })

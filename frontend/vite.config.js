@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import {
   buildStamp, stampDocumentRevisions, PRECACHE_EXCLUDED, UNPRECACHED_WORKERS,
 } from './scripts/precache-policy.mjs'
+import { publicFileRevisions } from './scripts/public-file-revisions.mjs'
 import { shellPreload } from './scripts/shell-preload.mjs'
 
 const DOCUMENT_STAMP = buildStamp()
@@ -67,15 +68,36 @@ function stampFrameRev() {
   }
 }
 
+// Give the shell the content revision of each fixed-name public file it asks
+// for (src/lib/publicFile.js), and put the logo's into the document's own icon
+// link. Build only: the dev server has no service worker keeping old copies.
+function revisionPublicFiles() {
+  let revisions
+  return {
+    name: 'mobius-revision-public-files',
+    apply: 'build',
+    config() {
+      revisions = publicFileRevisions(pathResolve(__dirname, 'public'))
+      return { define: { __PUBLIC_FILE_REVISIONS__: JSON.stringify(revisions) } }
+    },
+    transformIndexHtml: {
+      order: 'pre',
+      handler: html => html.replace(
+        'href="/moebius.png"', `href="/moebius.png?v=${revisions['moebius.png']}"`,
+      ),
+    },
+  }
+}
+
 // Service-worker integration uses `injectManifest` rather than the
 // `generateSW` shortcut: the SW source at `src/sw.js` has hand-written
 // routing and offline behaviour that doesn't fit Workbox's stock
 // recipes, so we keep ownership of the SW and let
 // the plugin only INJECT the precache manifest (`self.__WB_MANIFEST`)
 // into it. That replaces the previous hand-edited `VERSION = 'vN'`
-// constant with build-content-hashed cache names — every Vite
-// build produces a new precache identity, old caches get purged
-// on activate by `cleanupOutdatedCaches`, no manual bumps.
+// constant with a content revision per precache entry: a changed
+// file is fetched again, and activation removes the entries the new
+// build no longer lists, with no manual bumps.
 export default defineConfig({
   cacheDir,
   // Desktop density at whole pixels (scripts/postcss-desktop-density.mjs):
@@ -87,6 +109,7 @@ export default defineConfig({
     // SW-precached shell can rotate the app-frame cache key (see the
     // stampFrameRev definition above).
     stampFrameRev(),
+    revisionPublicFiles(),
     // Signed-in shell loads fetch the Shell route's first-paint chunks from the
     // HTML instead of after the entry runs (scripts/shell-preload.mjs). It
     // writes index.html before VitePWA computes the precache revision.
@@ -182,6 +205,15 @@ export default defineConfig({
   ],
   build: {
     rolldownOptions: {
+      // The SDK's icons come from one index that re-exports every icon, and
+      // its package.json does not say they are free of side effects. Without
+      // this, each icon used anywhere (Settings, Projects) lands in the chunk
+      // the first screen downloads; with it, an icon ships with its users.
+      treeshake: {
+        moduleSideEffects: [
+          { test: /[\\/]apps-sdk-ui[\\/]dist[\\/]es[\\/]components[\\/]Icon[\\/]/, sideEffects: false },
+        ],
+      },
       output: {
         codeSplitting: {
           groups: [

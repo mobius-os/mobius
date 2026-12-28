@@ -64,9 +64,12 @@ export function standardContentSurface({ single, fullBleedKey }) {
  * wrapper for geometry/runtime continuity while CSS replaces its pixels with
  * the same neutral chat-opening surface. Retarget that layer on rapid chat
  * changes so the destination's settlement frame never leaks through.
+ * `presentedChatId` is the chat Standard kept mounted behind the app
+ * (parkedChatOwners): going back to it opens nothing, so nothing is covered.
  */
-export function deriveAppToChatCover(previousSurface, currentSurface, cover) {
+export function deriveAppToChatCover(previousSurface, currentSurface, cover, presentedChatId = null) {
   if (currentSurface?.kind !== 'chat') return null
+  if (presentedChatId != null && String(presentedChatId) === String(currentSurface.id)) return null
 
   if (cover) {
     return {
@@ -134,6 +137,42 @@ export function deriveChatSurfaceOwners({ workspace, baseProjection, projection 
 }
 
 /**
+ * The chats kept mounted, hidden, behind whatever else their surface shows now
+ * (an app, a project). Unmounting one instead made Back rebuild it behind a
+ * blank cover, a visible flash. Each surface keeps only the last chat it
+ * painted, so this adds at most one ChatView per surface. An empty Standard
+ * screen keeps none, and a Builder pane drops its chat with that chat's tab.
+ */
+export function parkedChatOwners({
+  workspace, baseProjection, projection, owners, presentedChatBySurface, unparkableChatId = null,
+}) {
+  const mounted = new Set(owners.map(owner => owner.surfaceKey))
+  const parked = []
+  const park = (world, paneId) => {
+    const chatId = presentedChatBySurface.get(String(paneId))
+    if (chatId == null || String(chatId) === String(unparkableChatId ?? '')) return
+    const surfaceKey = chatSurfaceKey(world, chatId)
+    if (mounted.has(surfaceKey)) return
+    mounted.add(surfaceKey)
+    parked.push({ world, paneId, chatId: String(chatId), surfaceKey })
+  }
+  for (const paneId of new Set([
+    ...(baseProjection?.visibleLeaves || []),
+    ...(projection?.visibleLeaves || []),
+  ])) {
+    if (activeChatOwner(workspace, paneId)) continue
+    const chatId = presentedChatBySurface.get(String(paneId))
+    const tabOpen = workspace.panes[paneId]?.tabs
+      .some(tab => tab.kind === 'chat' && String(tab.id) === String(chatId))
+    if (tabOpen) park(BUILDER_CHAT_WORLD, paneId)
+  }
+  if (workspace.singleScreen && workspace.singleScreen.kind !== 'chat') {
+    park(STANDARD_CHAT_WORLD, SINGLE_SLOT_PANE)
+  }
+  return parked
+}
+
+/**
  * Keep the last painted chat as a same-world cover while a new chat becomes
  * display-ready. A Standard owner never suppresses Builder's cover for the
  * same chat (and vice versa); their layout lifecycles are independent.
@@ -141,7 +180,7 @@ export function deriveChatSurfaceOwners({ workspace, baseProjection, projection 
 export function deriveChatSurfaceLayers(
   owners,
   presentedChatBySurface,
-  { focusedBuilderPaneId = null } = {},
+  { focusedBuilderPaneId = null, parkedOwners = [] } = {},
 ) {
   const desiredByWorld = new Map()
   for (const owner of owners) {
@@ -174,7 +213,7 @@ export function deriveChatSurfaceLayers(
       ))
     : null
 
-  const layers = []
+  const layers = parkedOwners.map(owner => ({ ...owner, role: 'parked' }))
   for (const owner of owners) {
     if (previousFocusedOwner && owner.surfaceKey === previousFocusedOwner.surfaceKey) {
       layers.push({

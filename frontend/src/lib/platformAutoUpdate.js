@@ -17,18 +17,27 @@ export function scheduleRule(schedule) {
   return `Every ${DAY_NAMES[schedule.weekday]} ${at}`
 }
 
+/** The same rule, short enough to share a row's line with the next run. */
+export function scheduleBrief(schedule) {
+  if (!schedule?.enabled) return 'Off'
+  const at = `at ${schedule.time}`
+  if (schedule.frequency === 'daily') return `Daily ${at}`
+  if (schedule.frequency === 'monthly') return `Monthly on the ${ordinal(schedule.day_of_month)} ${at}`
+  return `${DAY_NAMES[schedule.weekday]}s ${at}`
+}
+
 function zonedPart(date, timeZone, options) {
   return new Intl.DateTimeFormat('en-GB', { timeZone, ...options }).format(date)
 }
 
-/** "Sun 6 Dec" in the schedule's own time zone. */
+/** "6 Dec" in the schedule's own time zone. */
 export function runDateLabel(iso, timeZone) {
   const date = iso ? new Date(iso) : null
   if (!date || Number.isNaN(date.getTime())) return ''
-  return `${zonedPart(date, timeZone, { weekday: 'short' })} ${zonedPart(date, timeZone, { day: 'numeric', month: 'short' })}`
+  return zonedPart(date, timeZone, { day: 'numeric', month: 'short' })
 }
 
-/** "Sun 6 Dec at 03:00" in the schedule's own time zone. */
+/** "6 Dec at 03:00" in the schedule's own time zone. */
 export function runTimeLabel(iso, timeZone) {
   const day = runDateLabel(iso, timeZone)
   if (!day) return ''
@@ -48,10 +57,9 @@ export function lastRunSummary(view) {
 const FAILED_OUTCOMES = new Set(['failed', 'checks_failed'])
 
 /** The server's sentence, shortened for a one-line row:
-    "Updated. Your local changes are kept." -> "updated, your changes kept". */
+    "Failed. Nothing changed." -> "failed, nothing changed". */
 export function runOutcomeBrief(text) {
   const brief = String(text || '').trim().replace(/\.\s+(\p{Lu})/gu, (_, c) => `, ${c.toLowerCase()}`).replace(/\.$/, '')
-    .replace(/\byour local changes are kept\b/i, 'your changes kept')
   return brief.charAt(0).toLowerCase() + brief.slice(1)
 }
 

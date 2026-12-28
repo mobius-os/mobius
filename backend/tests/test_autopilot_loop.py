@@ -29,6 +29,7 @@ from app.timeutil import now_naive_utc
 
 from app.routes import github as github_routes
 from app.routes.github import _limiter as _github_limiter
+from tests.publication_confirmation import post_confirmed
 
 # Reuse the proven submit-flow fakes + fixtures-worth of helpers.
 from tests.test_github_routes import (
@@ -282,7 +283,7 @@ def test_full_autopilot_loop_end_to_end(client, owner_token, monkeypatch):
   )
 
   # 1. Submit with autopilot → PR opened + grant stamped + mirror written.
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     # The end-to-end loop exercises a review-ready PR. Draft is now the safe
     # compatibility default, so this test must opt into the public ready stage

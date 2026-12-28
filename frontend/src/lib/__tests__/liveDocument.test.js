@@ -213,6 +213,33 @@ test('a file that cannot be co-edited hands everything back', () => {
   assert.equal(handoff.pending, true)
 })
 
+test('a connection the browser refuses to open ends co-editing instead of throwing, at first or on reconnecting', () => {
+  const { server, FakeSocket } = fakeServer()
+  let refuse = true
+  class RefusingSocket extends FakeSocket {
+    constructor(url) {
+      if (refuse) throw new SyntaxError('bad URL')
+      super(url)
+    }
+  }
+  const first = editor(server, RefusingSocket)
+  assert.equal(first.events.find(([kind]) => kind === 'end')?.[1].reason, 'unavailable')
+
+  // Joined and typing, then the reconnect is refused: the typing is handed back.
+  refuse = false
+  const joined = editor(server, RefusingSocket)
+  server.flush()
+  joined.type(0, 'X')
+  server.queue.length = 0
+  refuse = true
+  server.sockets.at(-1).drop()
+  joined.timers.runAll()
+  const [, handoff] = joined.events.find(([kind]) => kind === 'end')
+  assert.equal(handoff.reason, 'unavailable')
+  assert.equal(handoff.text, 'Xone\ntwo\n')
+  assert.equal(handoff.pending, true)
+})
+
 test('a server without co-editing is given up on after a few refused connections', () => {
   const { server, FakeSocket } = fakeServer()
   const a = editor(server, FakeSocket)
@@ -714,4 +741,42 @@ test('the code editor forwards every connection option the page gives it', async
   for (const option of ['url', 'token', 'renewToken', 'path']) {
     assert.match(call, new RegExp(`\\b${option}: options\\.${option},`), option)
   }
+})
+
+test('typing from before the session answered is reported unconfirmed again once it is up', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  a.type(0, 'early\n')
+  assert.deepEqual(a.events, [['pending', true]])
+  while (!a.events.some(([what]) => what === 'up')) server.queue.shift()()
+  assert.deepEqual(a.events.slice(1), [['up', 'early\none\ntwo\n'], ['pending', true]])
+  server.flush()
+  assert.deepEqual(a.events.at(-1), ['pending', false])
+})
+
+test('an editor that closed can end its session at once, handing back what was not confirmed', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'mine\n')
+  assert.equal(a.doc.confirmed(), 'one\ntwo\n')
+  a.doc.detach()
+  a.doc.stop()
+  a.doc.stop()
+  assert.deepEqual(a.events.filter(([what]) => what === 'end'), [
+    ['end', { reason: 'closed', pending: true, base: 'one\ntwo\n', text: 'mine\none\ntwo\n' }],
+  ])
+  assert.equal(server.sockets[0].closed, true)
+})
+
+test('a newer version reaching the editor before its session is what typing is based on', () => {
+  const { server, FakeSocket } = fakeServer('one\ntwo\nthree\n')
+  let opened = 'one\ntwo\nthree\n'
+  const a = editor(server, FakeSocket, { opened, tokens: { opened: () => opened } })
+  // The file as it was read again, before the session wrote its last line.
+  opened = 'one\ntwo\n'
+  a.type(8, '', 14)
+  server.flush()
+  assert.equal(a.text(), 'one\ntwo\nthree\n')
+  assert.equal(server.text.toString(), 'one\ntwo\nthree\n', 'not taken for a deletion')
 })

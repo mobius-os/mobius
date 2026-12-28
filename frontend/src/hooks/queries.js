@@ -12,6 +12,7 @@ import {
   useChatRowsPresent,
 } from './chatListQuery.js'
 import { waitingPaymentsRefresh, withoutPayment } from '../lib/creditsPayment.js'
+import { readDegradedReason } from '../lib/dataFloor.js'
 
 function jsonOrThrow(res, label) {
   if (!res.ok) throw new Error(`${label} ${res.status}`)
@@ -55,6 +56,7 @@ const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
 const platformAutoUpdateKey = ['platform', 'auto-update']
 const platformVersionKey = ['platform', 'version']
+const platformEditModeKey = ['platform', 'edit-mode']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -71,7 +73,12 @@ function useThemeQuery() {
 
 async function fetchSetupStatus() {
   const res = await api.auth.setup.status()
-  return jsonOrThrow(res, 'setup status fetch failed:')
+  if (!res.ok) {
+    const error = new Error(`setup status fetch failed: ${res.status}`)
+    error.reason = await readDegradedReason(res)
+    throw error
+  }
+  return res.json()
 }
 
 function useSetupStatusQuery({ enabled = true } = {}) {
@@ -99,6 +106,16 @@ async function fetchProviderUsage(provider) {
 // guest session.
 const ownerOnlyUsage = provider => provider === 'mobius' && isSharedBrowserAuth()
 
+// A provider can refuse its usage read for a few minutes. While it does, or an
+// older reading stands in, an open gauge asks again instead of staying blank
+// until the next turn or window focus. The server answers from its own backoff
+// meanwhile, so a refusing service gets no extra probes. Any other missing
+// reading (a plan without limits, say) is not asked for again.
+export const USAGE_RECOVERY_INTERVAL_MS = 60_000
+export function usageRecoveryInterval(snapshot) {
+  return snapshot?.refused || snapshot?.stale ? USAGE_RECOVERY_INTERVAL_MS : false
+}
+
 function useProviderUsageQuery(provider, { enabled = true } = {}) {
   return useQuery({
     queryKey: providerUsageKey(provider),
@@ -108,6 +125,7 @@ function useProviderUsageQuery(provider, { enabled = true } = {}) {
     // server coalesces probes, so this does not poll the rate-limited service.
     staleTime: 0,
     refetchOnWindowFocus: true,
+    refetchInterval: query => usageRecoveryInterval(query.state.data),
     retry: 0,
   })
 }
@@ -324,6 +342,21 @@ function useAppWaitingPaymentsQuery(appId, { enabled = true, visible = true } = 
     enabled: !!appId && enabled,
     queryFn: async () => jsonOrThrow(await api.apps.waitingPayments(appId), 'waiting payments fetch failed:'),
     ...waitingPaymentsRefresh({ pushed, visible }),
+  })
+}
+
+// What the owner can spend, shown beside a price while its Pay sheet is up.
+// Read afresh each time the sheet appears and on a return to the tab, where
+// the owner may have just bought credits. Unreadable, the sheet asks without it.
+function useCreditsBalanceQuery({ enabled = true } = {}) {
+  return useQuery({
+    queryKey: ['credits-balance'],
+    enabled,
+    queryFn: async () => jsonOrThrow(await api.apps.creditsBalance(), 'credits balance fetch failed:'),
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: true,
   })
 }
 
@@ -688,14 +721,41 @@ async function fetchPlatformAutoUpdate() {
   return jsonOrThrow(res, 'automatic update schedule fetch failed:')
 }
 
-function usePlatformAutoUpdateQuery({ enabled = true } = {}) {
+function usePlatformAutoUpdateQuery({ enabled = true, ...refresh } = {}) {
   // Persisted like the status above: the row paints its last-known schedule
-  // at once and refreshes on every Settings visit.
-  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0 })
+  // at once and refreshes on every Settings visit. ``refresh`` lets the
+  // sidebar's dot add its own re-check rules to the same cached read.
+  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0, ...refresh })
+}
+
+// The saved record changed, or may have while the stream was down. A first read
+// still out has no data yet, so an invalidation would join it and keep its older
+// answer: cancel it first.
+async function refreshPlatformAutoUpdate(queryClient) {
+  await queryClient.cancelQueries({ queryKey: platformAutoUpdateKey, exact: true })
+  return queryClient.invalidateQueries({ queryKey: platformAutoUpdateKey, exact: true })
 }
 
 export const platformAutoUpdateQueries = {
-  current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
+  current: {
+    key: platformAutoUpdateKey,
+    useQuery: usePlatformAutoUpdateQuery,
+    refresh: refreshPlatformAutoUpdate,
+  },
+}
+
+async function fetchPlatformEditMode() {
+  const res = await api.platform.editMode()
+  return jsonOrThrow(res, 'edit mode fetch failed:')
+}
+
+function usePlatformEditModeQuery({ enabled = true } = {}) {
+  // Read on every Settings visit: Turn on in a chat changes it too.
+  return useQuery({ queryKey: platformEditModeKey, queryFn: fetchPlatformEditMode, enabled, staleTime: 0 })
+}
+
+export const platformEditModeQueries = {
+  current: { key: platformEditModeKey, useQuery: usePlatformEditModeQuery },
 }
 
 async function fetchPlatformVersion() {
@@ -805,6 +865,7 @@ export const appQueries = {
       queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
     ]),
   },
+  creditsBalance: { useQuery: useCreditsBalanceQuery },
   creditsPayments: {
     useQuery: useAppWaitingPaymentsQuery,
     invalidate: (queryClient, appId) => queryClient.invalidateQueries({
@@ -1008,6 +1069,7 @@ export const ownerQueries = {
 const notificationsListKey = ['notifications', 'history']
 const notificationsUnreadKey = ['notifications', 'unread-count']
 const notificationsNewKey = ['notifications', 'new-count']
+const approvalsKey = ['notifications', 'approvals']
 const NOTIFICATIONS_PREVIEW_SIZE = 8
 
 async function fetchNotificationsPage({ pageParam = null } = {}) {
@@ -1065,6 +1127,18 @@ function useNewCountQuery({ enabled = true } = {}) {
   })
 }
 
+async function fetchOpenApprovals() {
+  const res = await api.chats.openApprovals()
+  // A shared-browser guest has no list of the owner's approvals.
+  if (res.status === 403) return []
+  const data = await jsonOrThrow(res, 'approvals fetch failed:')
+  return Array.isArray(data) ? data : []
+}
+
+function useOpenApprovalsQuery() {
+  return useQuery({ queryKey: approvalsKey, queryFn: fetchOpenApprovals, staleTime: 0 })
+}
+
 export const notificationQueries = {
   list: {
     key: notificationsListKey,
@@ -1081,6 +1155,12 @@ export const notificationQueries = {
     key: notificationsNewKey,
     useQuery: useNewCountQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsNewKey }),
+  },
+  // The chats with approvals open: `[{ chat_id, title, requests }]` (ApprovalsScreen).
+  approvals: {
+    key: approvalsKey,
+    useQuery: useOpenApprovalsQuery,
+    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: approvalsKey }),
   },
 }
 

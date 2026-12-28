@@ -120,9 +120,8 @@ test('an embedded chat offers condensing and its usage only when its session hol
   assert.match(chatViewSource, /useCompactCommands\(\{[\s\S]*?compactionAvailable: canCondense/)
   assert.match(chatViewSource, /onOpenUsage=\{canReadUsage \?/)
   // The summary and the agent's context read the owner's system prompt and
-  // other chats: never offered in an embed.
+  // other chats: never offered in an embed (nor drawn: chatPanels.test.js).
   assert.match(chatViewSource, /onOpenInspector=\{embedded \? undefined/)
   assert.match(chatViewSource, /onOpenSummary=\{embedded \? undefined/)
-  assert.match(chatViewSource, /\{!embedded && showInspector && \(/)
-  assert.match(chatViewSource, /\{!embedded && showSummary && \(/)
+  assert.match(chatViewSource, /<ChatPanels[^>]*embedded=\{embedded\}[^>]*canReadUsage=\{canReadUsage\}/)
 })

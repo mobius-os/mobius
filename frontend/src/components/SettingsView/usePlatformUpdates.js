@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { platformStatusQueries, platformVersionQueries, versionQueries } from '../../hooks/queries.js'
 import { rebuildIsActive, rebuildRequestOutcome } from '../../lib/containerRebuild.js'
-import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
+import { isCurrentApplyProgress, observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
 import { platformStatusFromApply, platformStatusUnavailable } from '../../lib/platformUpdateState.js'
 import { restartCanReload, restartPollDecision } from '../../lib/restartReadiness.js'
 import { inspectShellUpdate, releaseWaitingShellUpdate } from '../../lib/shellUpdate.js'
@@ -80,7 +80,18 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
   const pending = useRef(false)
+  // The Apply this hook started: its plan and the progress timestamp read just
+  // before it was sent (undefined until that read returns). Progress shown in
+  // the row must be this run's, never an earlier run's record.
+  const applyRun = useRef(null)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
+
+  // An attempt's error lasts while the update stays in the state it was reported
+  // in: the first status read after it. Once a later read finds other work moved
+  // the update on, it would sit under a reason it no longer explains. Failing to
+  // read, or finding nothing changed, keeps it.
+  const errorState = useRef(null)
+  useEffect(() => { errorState.current = null }, [error, errorCode])
 
   const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
     try {
@@ -88,6 +99,11 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable update status')
       setPlatform(body)
       cachePlatform(body)
+      const state = JSON.stringify([
+        body.state, body.contained_upstream_sha, body.unfinished_update?.target_sha,
+      ])
+      if (errorState.current === null) errorState.current = state
+      else if (errorState.current !== state && !pending.current) { setError(''); setErrorCode('') }
       return body
     } catch {
       if (!preserveCurrentOnFailure) setPlatform(current => platformStatusUnavailable(current))
@@ -187,7 +203,8 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
     const poll = async () => {
       try {
         const body = await readUpdateProgress()
-        if (!cancelled) setProgress(body)
+        const run = applyRun.current
+        if (!cancelled && run?.after !== undefined && isCurrentApplyProgress(body, run)) setProgress(body)
       } catch { /* Explanatory progress never replaces the mutation's outcome. */ }
       if (!cancelled) timer = window.setTimeout(poll, 500)
     }
@@ -198,7 +215,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
   async function check() {
     if (pending.current || busy) return
     pending.current = true
-    setPhase('checking'); setError(''); setCheckResult('')
+    setPhase('checking'); setError(''); setErrorCode(''); setNotice(''); setCheckResult('')
     const results = await Promise.allSettled([
       (async () => {
         const body = await responseBody(await api.platform.check())
@@ -224,14 +241,20 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
   }
 
   async function execute(plan, kind) {
-    if (pending.current || busy) return { ok: false }
+    // The review has already closed, so the row says why nothing started.
+    if (pending.current || busy) {
+      setNotice('This update did not start because another update action is still running. Review it again once that finishes.')
+      return { ok: false }
+    }
     pending.current = true
+    applyRun.current = kind === 'apply' ? { planId: plan.plan_id, after: undefined } : null
     setPhase(kind === 'rebuild' ? 'rebuilding' : 'applying')
     setError(''); setErrorCode(''); setNotice(''); setProgress(null); setCheckResult('')
     const requestedAt = Date.now()
     const previousOperationId = rebuild?.operation_id
     const before = kind === 'rebuild' ? await health() : null
     const progressBefore = kind === 'apply' ? await readUpdateProgress().catch(() => null) : null
+    if (kind === 'apply') applyRun.current = { planId: plan.plan_id, after: progressBefore?.updated_at ?? null }
     try {
       const body = await responseBody(await (kind === 'rebuild'
         ? api.platform.rebuild(plan) : api.platform.apply(plan)))
@@ -353,7 +376,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
 
   // Until an update is swapped in the live source is untouched, so dropping it
   // is always safe; it is the exit from a resolver that cannot finish.
-  async function cancel({ onRefused } = {}) {
+  async function cancel() {
     if (pending.current || busy) return false
     pending.current = true
     setPhase('cancelling'); setError('')
@@ -361,12 +384,8 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
       await responseBody(await api.platform.cancelUnfinishedUpdate())
       await refreshPlatform()
       return true
-    } catch (cause) {
-      const message = cause.message || 'Could not cancel this update.'
-      setError(message)
-      onRefused?.(message)
-      return false
-    } finally { pending.current = false; setPhase('idle') }
+    } catch (cause) { setError(cause.message || 'Could not cancel this update.'); return false }
+    finally { pending.current = false; setPhase('idle') }
   }
 
   // The owner's decision to keep a new container whose replacement can no
@@ -398,7 +417,8 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
     finally { pending.current = false; setPhase('idle') }
   }
 
-  const clearError = useCallback(() => { setError(''); setErrorCode('') }, [])
+  // A new review or restart leaves the last attempt's message behind.
+  const clearError = useCallback(() => { setError(''); setErrorCode(''); setNotice('') }, [])
 
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, notice, checkResult,

@@ -196,9 +196,9 @@ check may be stale by minutes), then do what you promised and report to the
 owner. If the turn was mid-run when the condition fired, the result queues and
 arrives after the live turn settles and any open owner-input or recovery
 barrier is resolved. A Wait never answers an owner request. The request-list
-card never delays the result; only a barring approval, Restart or secure-input
-card saved by an earlier release holds it until settled. A manual restart-recovery hold still
-requires owner Resume.
+block never delays the result; only a barring saved card (including one saved
+by an earlier release) holds it until settled. A manual restart-recovery hold
+still requires owner Resume.
 A wait declared inside a Goal is delivered only to that same Goal; an unrelated
 turn in the chat cannot consume its result. A stopped or dismissed Goal does not
 automatically resume from it.

@@ -41,7 +41,7 @@ Artifacts (screenshots, summary, chat.log snapshot) land in
 | 2 | Keyboard dismiss | Textarea is `document.activeElement` before send; is **not** after send. Verifies the `_isTouchPrimary` blur path in `ChatView.jsx:770`. |
 | 3 | Queue while streaming | After sending a slow turn + 2 follow-ups, the tray (`[aria-label="Queued messages"]`) shows exactly 2 `[role="listitem"]` rows, and `pending_messages` in the DB matches. |
 | 4 | Provider switching | `POST /api/settings {provider: codex}` flips owner.provider. A new chat sent afterward shows `provider=Codex` in `/data/logs/chat.log`; the Claude baseline chat shows `provider=Claude Code`. |
-| 5 | Cancel queued message | After clicking X on the first queued row, tray shrinks by exactly one and DB `pending_messages` length decreases to match. |
+| 5 | Cancel queued message | After clicking X, then the ✓ it turns into, on the first queued row, tray shrinks by exactly one and DB `pending_messages` length decreases to match. |
 
 ## Soft-keyboard reality check
 

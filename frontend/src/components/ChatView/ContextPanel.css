@@ -1,20 +1,8 @@
-/* /context panel: the Usage inspector's dialog shell around one bar and one
-   row per part. Series colours are the data-viz reference palette's first two
-   slots (validated as a pair for colour-vision deficiency in both themes);
-   text always stays in text tokens. */
-
-.ctx__overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 1000;
-  display: grid;
-  place-items: center;
-  padding: 18px;
-  box-sizing: border-box;
-  background: rgba(0, 0, 0, 0.45);
-}
-
-[data-theme="light"] .ctx__overlay { background: rgba(15, 18, 25, 0.32); }
+/* /context panel: the Usage inspector's frame (overlay, head, close, retry:
+   ChatUsageInspector.css) around one bar and one row per part. Series colours
+   are the data-viz reference palette's first two slots (validated as a pair
+   for colour-vision deficiency in both themes); text always stays in text
+   tokens. */
 
 .ctx {
   --ctx-mobius: #3987e5;
@@ -38,50 +26,6 @@
   box-shadow:
     0 4px 12px rgba(0, 0, 0, 0.08),
     0 1px 3px rgba(0, 0, 0, 0.06);
-}
-
-.ctx__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 18px;
-  border-bottom: 1px solid var(--border);
-}
-
-.ctx__title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 1.25;
-}
-
-.ctx__subtitle {
-  margin: 4px 0 0;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.ctx__close {
-  flex: 0 0 auto;
-  width: 44px;
-  height: 44px;
-  margin: -7px -7px 0 0;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border: 0;
-  border-radius: 9px;
-  background: none;
-  color: var(--muted);
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s;
-}
-
-.ctx__close:hover {
-  background: var(--surface-2);
-  color: var(--text);
 }
 
 .ctx__body {
@@ -114,23 +58,6 @@
 }
 
 .ctx__state--error p { margin: 0; }
-
-.ctx__retry {
-  min-height: 44px;
-  padding: 0 14px;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-2);
-  color: var(--text);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.ctx__retry:disabled { opacity: 0.6; cursor: default; }
 
 .ctx-summary {
   display: flex;
@@ -282,21 +209,14 @@
 }
 
 .ctx__compact:focus-visible,
-.ctx__close:focus-visible,
-.ctx__retry:focus-visible {
+.ctx .cui__close:focus-visible,
+.ctx .cui__retry:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 @media (max-width: 640px) {
-  .ctx__overlay {
-    align-items: end;
-    padding: 10px;
-  }
-
   .ctx { max-height: calc(100% - 20px); }
-
-  .ctx__head { padding: 16px; }
 
   .ctx__body { padding: 14px 16px 16px; }
 

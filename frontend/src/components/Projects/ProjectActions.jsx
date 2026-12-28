@@ -6,6 +6,7 @@ import Pin from 'lucide-react/dist/esm/icons/pin.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import './Projects.css'
+import useProjectAppIcon from '../../hooks/useProjectAppIcon.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 const PROJECT_COLORS = [
@@ -33,6 +34,8 @@ export default function ProjectActions({
 }) {
   // Window-scoped by design (PaneHost.jsx): a menu placed at its trigger's on-screen position.
   const windowHost = useOverlayHost('window').host
+  // An app's own icon hides the project's color, so none is offered.
+  const colorShows = !useProjectAppIcon(project)
   const [open, setOpen] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -51,7 +54,7 @@ export default function ProjectActions({
   const showMenu = useCallback((anchor) => {
     if (disabled) return
     const width = 224
-    const height = 250
+    const height = 290
     setPosition({
       left: Math.max(8, Math.min(anchor.x - width, window.innerWidth - width - 8)),
       top: Math.max(8, Math.min(anchor.y + 7, window.innerHeight - height - 8)),
@@ -167,7 +170,7 @@ export default function ProjectActions({
               </div>
             ) : (
               <>
-                {onColor && (
+                {onColor && colorShows && (
                   <div className="project-actions__color">
                     <span>Color</span>
                     <div className="project-actions__palette" role="group" aria-label="Project color">

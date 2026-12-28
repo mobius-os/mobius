@@ -37,6 +37,14 @@ test('roomy composer images match sent attachment size and corners', () => {
   assert.match(sent, /border-radius:\s*14px/)
 })
 
+test('on a phone a pending picture takes a share of the composer, and the text gives up exactly that', () => {
+  const phone = css.match(/@media \(max-width: 620px\) \{\s*\.chat:not\(\.chat-embed \*\) \.chat__pill--with-attach \{([^}]*)\}/)
+  assert.ok(phone, 'the phone composer sizes its own attachment card')
+  assert.match(phone[1], /--composer-attach-card:[^;]*var\(--composer-budget\)/)
+  assert.doesNotMatch(phone[1], /--composer-text-floor/)
+  assert.match(css, /--composer-reserve:\s*calc\(\s*var\(--composer-attach-card\)/)
+})
+
 test('sent attachments render above message text in both message paths', () => {
   const attachmentNeedle = "msg.role === 'user' && <Attachments"
   const firstAttachments = msgContent.indexOf(attachmentNeedle)

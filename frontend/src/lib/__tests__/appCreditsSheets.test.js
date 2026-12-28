@@ -21,8 +21,9 @@ const PAYMENT = {
   price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
 }
 
-function render(element) {
+function render(element, balance) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false } } })
+  if (balance) client.setQueryData(['credits-balance'], balance)
   try {
     return renderToStaticMarkup(createElement(QueryClientProvider, { client }, element))
   } finally {
@@ -52,6 +53,32 @@ test('Pay is off when the payment sheet first appears', () => {
   // The headline reads like the wallet: the figure, then "in credits".
   assert.match(html, /canvas-credits__figure">£0\.40<\/span><span class="canvas-credits__unit">in credits</)
   assert.doesNotMatch(html, />credits</)
+})
+
+test('a payment the balance cannot cover offers credits instead of Pay', () => {
+  const sheet = (balance, props) => render(createElement(AppCreditsPaymentDialog, {
+    appId: 1, appName: 'Market', payment: PAYMENT, busy: false, error: '',
+    onCancel: noop, onPay: noop, onClose: noop, onAddCredits: noop, ...props,
+  }), { currency: 'gbp', available_micro: 100_000, available: '0.10', ...balance })
+  const short = sheet({})
+  assert.match(short, /You have £0\.10\. You need £0\.30 more\./)
+  assert.match(short, /You can’t pay for this yet/)
+  button(short, 'Add credits')
+  assert.doesNotMatch(short, />Pay £0\.40/)
+
+  // Where Settings can't be opened it says where to go, and Pay stays off.
+  const elsewhere = sheet({}, { onAddCredits: undefined })
+  assert.match(elsewhere, /in Settings under Credits, then come back/)
+  assert.match(button(elsewhere, 'Pay £0.40 in credits'), / disabled=""/)
+
+  const disputed = sheet({ available_micro: 9_000_000, available: '9.00', restriction: 'disputed' })
+  assert.match(disputed, /being disputed/)
+  assert.match(button(disputed, 'Pay £0.40 in credits'), / disabled=""/)
+  assert.doesNotMatch(disputed, />Add credits</)
+
+  const enough = sheet({ available_micro: 9_000_000, available: '9.00' })
+  assert.match(enough, /You have £9\.00 to spend\./)
+  assert.doesNotMatch(button(enough, 'Pay £0.40 in credits'), / disabled=""/)
 })
 
 test('a listing-bound payment names the credits wallet, not a creator handle', () => {
@@ -94,7 +121,7 @@ test('the account page Credits row reads its figure like the wallet', () => {
   const held = row({ balance: '2.25', available: '2.25', currency: 'gbp' })
   assert.match(held, /aria-label="Credits wallet, £2\.25 in credits available"/)
   assert.match(held, /balance-figure">£2\.25<\/span><span class="mobius-account__balance-unit">in credits</)
-  const owed = row({ balance: '-1.25', available: '0.00', currency: 'gbp' })
+  const owed = row({ balance: '0.00', available: '0.00', owed_micro: 1_250_000, owed: '1.25', currency: 'gbp' })
   assert.match(owed, /aria-label="Credits wallet, you owe £1\.25 in credits"/)
   assert.match(owed, /balance-figure">£1\.25<\/span><span class="mobius-account__balance-unit">owed in credits</)
   // Never a bare unit after a currency figure, as in "£2.25 credits".

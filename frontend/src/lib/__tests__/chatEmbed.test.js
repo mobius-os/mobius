@@ -21,8 +21,8 @@ import {
   NS, INIT, GUIDANCE, READY, MESSAGE_SENT, TURN_DONE, ERROR, HEIGHT, AUTH_EXPIRING,
   BOOTSTRAP_READY,
   CONTEXT_RESPONSE_TIMEOUT_MS,
-  isEmbedMessage, embedUrl, makeEmitter, retainEmbedSessionAfterExchangeFailure,
-  sanitizeEmbedGuidance,
+  isEmbedMessage, makeEmitter, retainEmbedSessionAfterExchangeFailure,
+  sanitizeEmbedGuidance, whenFrameHasFocus,
 } from '../chatEmbed.js'
 
 const ORIGIN = 'https://mobius.example'
@@ -145,12 +145,6 @@ test('isEmbedMessage skips the source check when expectedSource is absent', () =
   )
 })
 
-test('embedUrl never serializes chat configuration or bearer material', () => {
-  assert.equal(embedUrl(), '/shell/embed/chat')
-  assert.equal(embedUrl({ chatId: 'abc', capability: 'secret' }), '/shell/embed/chat')
-  assert.equal(embedUrl({ base: '/proxy/8001', chatId: 'x' }), '/proxy/8001/shell/embed/chat')
-})
-
 test('only a failed refresh retains an already-authorized embedded session', () => {
   assert.equal(retainEmbedSessionAfterExchangeFailure(true), true)
   assert.equal(retainEmbedSessionAfterExchangeFailure(false), false)
@@ -212,4 +206,30 @@ test('makeEmitter still fires sticky events live to handlers attached before the
   on('ready', (d) => seen.push(d))
   emit('ready', { chatId: 'c1' })
   assert.deepEqual(seen, [{ chatId: 'c1' }], 'exactly one delivery for an early ready listener')
+})
+
+test('a frame asks for the cursor only once it has focus, and not after a press in it', () => {
+  function frameWithout(focus) {
+    const frame = new EventTarget()
+    frame.document = { hasFocus: () => focus }
+    return frame
+  }
+  let asked = 0
+  const ask = () => { asked += 1 }
+
+  whenFrameHasFocus(ask, frameWithout(true))
+  assert.equal(asked, 1, 'a focused frame asks at once')
+
+  const waiting = frameWithout(false)
+  whenFrameHasFocus(ask, waiting)
+  assert.equal(asked, 1, 'an unfocused one waits')
+  waiting.dispatchEvent(new Event('focus'))
+  waiting.dispatchEvent(new Event('focus'))
+  assert.equal(asked, 2, 'and asks once')
+
+  const pressed = frameWithout(false)
+  whenFrameHasFocus(ask, pressed)
+  pressed.dispatchEvent(new Event('pointerdown'))
+  pressed.dispatchEvent(new Event('focus'))
+  assert.equal(asked, 2, 'a press keeps the cursor where the person put it')
 })

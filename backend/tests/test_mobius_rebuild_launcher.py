@@ -427,7 +427,9 @@ def test_killed_launcher_child_keeps_trial_lock_until_journal(state, monkeypatch
 from pathlib import Path
 base = Path({str(state)!r})
 if sys.argv[1] == 'run':
-    (base / 'child-ready').write_text(str(os.getpid()))
+    # Appear only once whole: the test reads the pid as soon as the file exists.
+    (base / 'child-ready.part').write_text(str(os.getpid()))
+    os.replace(base / 'child-ready.part', base / 'child-ready')
     while not (base / 'release-child').exists():
         time.sleep(0.01)
     (base / 'transaction.json').write_text('{{}}')

@@ -16,7 +16,7 @@ These tests pin the provider-gated branch in
   1. provider + running + flag-on + live turn → steer is called, the
      message remains reserved until the runner-owned cut, a
      `steered_into_turn` event is broadcast at that cut, and the response is
-     `{"status": "steered", "cut_deferred": true}`.
+     `{"status": "steered"}`.
   2. flag OFF → falls back to the queue (the default; deploy-safe).
   3. Claude with the flag on uses its live-client fallback.
   4. steer returns False (no live turn / closed-turn race) → queue.
@@ -32,6 +32,7 @@ from app import transcript_rows
 from app.chat_writer import create_chat
 
 import asyncio
+import json
 from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
 
@@ -256,7 +257,6 @@ def test_steers_into_live_codex_turn_when_flag_on(
     e for e in bc.event_log if e.get("type") == "steered_into_turn"
   ]
   assert len(steered_events) == 1
-  assert steered_events[0]["content"] == "actually use blue"
   assert steered_events[0]["messages"] == [
     {
       "role": "user",
@@ -401,7 +401,6 @@ def test_direct_claude_steer_keeps_reserve_until_deferred_cut(
 
   assert res.status_code == 202, res.text
   assert res.json()["status"] == "steered"
-  assert res.json()["cut_deferred"] is True
   chat = _read_chat(chat_id)
   assert [cid_of(row) for row in chat.pending_messages] == [message_cid]
   assert [
@@ -1439,9 +1438,8 @@ def test_steers_into_live_claude_turn_reserves_durable_pending(
 
   assert res.status_code == 202, res.text
   assert res.json()["status"] == "steered"
-  # The split is deferred, so the response says so and echoes the row as the
+  # The split comes later, so the response echoes the row as the
   # still-queued row it is; the client keeps showing it until the cut.
-  assert res.json()["cut_deferred"] is True
   assert [m["content"] for m in res.json()["pending_messages"]] == [
     "actually use blue"
   ]
@@ -1574,6 +1572,60 @@ def test_claude_runner_splits_steer_at_boundary_not_http_arrival(
   ]
   # The runner consumed the acknowledged attempt (no double-split at end).
   assert all(a.committed for a in _claude_attempts(handle))
+  assert _read_chat(chat_id).pending_messages in (None, [])
+
+
+def test_messages_sent_separately_but_picked_up_together_share_one_batch(
+  client, auth,
+):
+  """Two sends Claude replays at one step reload as one combined message.
+
+  The waiting rows already show as one bubble; without a shared batch they
+  split into two when the cut lands.
+  """
+  from app.broadcast import create_broadcast
+  from app.chat import _ChatEventSink, register_active_sink
+
+  chat_id = "claudetogether"
+  db = SessionLocal()
+  try:
+    db.add(create_chat(
+      id=chat_id, title="Claude chat", provider="claude",
+      messages=[{"role": "user", "content": "Q1", "ts": 1}],
+      agent_settings_json={
+        "model": "claude-opus-4-8", "steer_enabled": True,
+      },
+    ))
+    db.commit()
+  finally:
+    db.close()
+  handle = _make_active_claude_client(chat_id)
+  registry.register(handle)
+  bc = create_broadcast(chat_id)
+  sink = _ChatEventSink(bc, chat_id, run_token="run-together")
+  register_active_sink(chat_id, sink)
+  for content in ("Q2", "Q3"):
+    res = client.post(
+      f"/api/chats/{chat_id}/messages",
+      json={"content": content, "direct_steer": True}, headers=auth,
+    )
+    assert res.json()["status"] == "steered", res.text
+
+  async def _drive_runner():
+    sink.publish({"type": "text", "content": "A1"})
+    await _consume_claude_steers(handle, sink)
+    sink.publish({"type": "text", "content": "A2"})
+    await sink.finalize()
+
+  asyncio.run(_drive_runner())
+
+  messages = _read_messages(chat_id)
+  assert [m.get("content") for m in messages] == ["Q1", "A1", "Q2", "Q3", "A2"]
+  q2, q3 = messages[2:4]
+  assert [q2["provider_batch"], q3["provider_batch"]] == [
+    {"id": q2["cid"], "index": 0, "count": 2},
+    {"id": q2["cid"], "index": 1, "count": 2},
+  ]
   assert _read_chat(chat_id).pending_messages in (None, [])
 
 
@@ -1748,7 +1800,6 @@ def test_codex_steer_publishes_cut_from_handle_owned_settlement(
   assert res.status_code == 202, res.text
   body = res.json()
   assert body["status"] == "steered"
-  assert body["cut_deferred"] is True
   # This route-wiring double settles synchronously, so its echoed queue already
   # reflects the committed cut. The real handle cannot settle under the
   # route-held queue lock; the never-ack regression below pins that deferred
@@ -2007,7 +2058,6 @@ def test_codex_deferred_admission_keeps_one_reserved_row(
 
   assert first.status_code == 202
   assert first.json()["status"] == "steered"
-  assert first.json()["cut_deferred"] is True
   assert retry.status_code == 202
   assert retry.json()["status"] == "queued"
   assert steer_calls == ["keep this"]
@@ -2080,7 +2130,8 @@ def test_codex_never_acknowledged_steer_does_not_lock_send_or_stop():
         timeout=1,
       )
       assert first.status_code == 202
-      assert b'"cut_deferred":true' in first.body
+      accepted = json.loads(first.body)
+      assert accepted["status"] == "steered" and accepted["pending_messages"]
       await asyncio.wait_for(provider_entered.wait(), timeout=1)
 
       # The provider call above is still waiting, yet an ordinary send acquires
@@ -2231,6 +2282,16 @@ def test_stop_wins_steer_race_send_rechecks_idle(
   assert durable[0] in _read_messages(chat.id)
 
 
+def test_steer_cut_that_stored_no_new_row_still_tells_the_client_to_rebase():
+  from app.chat_event_sink import steered_into_turn_event
+
+  event = steered_into_turn_event(
+    [], pending_revision=3, sealed_items=[], next_assistant_message_id="next",
+  )
+  assert event["messages"] == []
+  assert event["next_assistant_message_id"] == "next"
+
+
 def test_steer_cut_preserves_hidden_carrier_and_owner_row_metadata():
   from app.chat_event_sink import steered_into_turn_event
 
@@ -2249,4 +2310,3 @@ def test_steer_cut_preserves_hidden_carrier_and_owner_row_metadata():
   ]
   event["messages"][0]["peer_message_through"]["id"] = "changed"
   assert carrier["peer_message_through"]["id"] == "note-1"
-  assert event["content"] == owner["content"]

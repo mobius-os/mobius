@@ -2,7 +2,12 @@
 import { createContext, useContext } from 'react'
 import { helperTitle } from './helperTitle.js'
 
-// `{ open(target, opener) }`, or null outside a HelperPanelHost.
+// Null outside a HelperPanelHost, else:
+//   open(target, opener, { rise })  shows a helper, or closes it when it is the
+//     one already shown; `rise` grows it out of the card above the composer.
+//   isOpen(target)  whether that helper is the one shown.
+//   collapse()      closes a risen preview, as its list folds.
+//   holdRow()       the shown helper's row is on screen to close it; returns its release.
 export const HelperPanelContext = createContext(null)
 
 export function useHelperPanel() {

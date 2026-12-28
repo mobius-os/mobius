@@ -35,7 +35,12 @@ def _frame_blocks() -> tuple[dict[str, str], dict[str, str]]:
   dark = re.search(r"\n\s*:where\(:root\) \{(.*?)\n\s*\}", html, re.S)
   light = re.search(r':where\(:root\[data-theme="light"\]\) \{(.*?)\}', html, re.S)
   assert dark and light
-  frame_dark = {k: v for k, v in _vars(dark.group(1)).items() if not k.startswith("--mobius-")}
+  # The --m- shape, space and type tokens beside the palette mirror
+  # src/index.css, and scripts/check-app-frame-tokens.mjs compares those.
+  frame_dark = {
+    k: v for k, v in _vars(dark.group(1)).items()
+    if not k.startswith(("--mobius-", "--m-"))
+  }
   return frame_dark, _vars(light.group(1))
 
 
@@ -424,7 +429,18 @@ def _composed_states():
   model_selected_hover = _rule("components/ui/ModelOption.css", ".model-option--selected:hover")
   queued_row = _rule(chat, ".queued__row--in-composer")
   queued_label = _rule(chat, ".queued__in-composer")
-  nudge = _rule("components/ChatView/ChatView.css", ".chat__question-nudge,\n.chat__resume-nudge")
+  # The question nudge wears the composer's shared glass, whose pigment is
+  # declared on the foot; the resume nudge keeps its own accent-tinted fill.
+  nudge = _rule(chat, ".chat__question-nudge,\n.chat__resume-nudge")
+  glass_fill = _prop(_rule(chat, ".chat__pill,\n.chat__plus,\n.chat__question-nudge,\n.chat__jump-latest::before"),
+                     "background-color")
+  m = re.fullmatch(r"var\((--[\w-]+)\)", glass_fill)
+  assert m, f"question nudge fill is not one foot variable: {glass_fill}"
+  question_fill = _prop(_rule(chat, ".chat__foot"), m.group(1))
+  question_hover = _rule(chat, ".chat__question-nudge:hover")
+  # Its own rule, not the shared layout rule whose list it ends.
+  resume = re.search(r"\}\s*\.chat__resume-nudge\s*\{([^}]*)\}", (SRC / chat).read_text(encoding="utf-8")).group(1)
+  resume_hover = _rule(chat, ".chat__resume-nudge:hover")
   receipt = _rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt")
   reveal = _rule("components/ChatView/SecureInputCard.css", ".secure-card--reveal .secure-card__receipt")
   qcard = _rule("components/ChatView/QuestionCard.css", ".qcard")
@@ -456,7 +472,10 @@ def _composed_states():
     # The selected row is a bold title on the selected-tab fill.
     ("active drawer row", _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "color"),
      _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "background"), "var(--bg)"),
-    ("question nudge at rest", _prop(nudge, "color"), _prop(nudge, "background"), "var(--bg)"),
+    ("question nudge at rest", _prop(nudge, "color"), question_fill, "var(--bg)"),
+    ("question nudge hover", _prop(nudge, "color"), _prop(question_hover, "background-color"), "var(--bg)"),
+    ("resume nudge at rest", _prop(nudge, "color"), _prop(resume, "background"), "var(--bg)"),
+    ("resume nudge hover", _prop(resume_hover, "color"), _prop(resume_hover, "background"), "var(--bg)"),
     ("secure receipt (green)",
      _prop(_rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt strong"), "color"),
      _prop(receipt, "background"), "var(--surface)"),

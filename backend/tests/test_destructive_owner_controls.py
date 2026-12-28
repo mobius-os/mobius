@@ -176,6 +176,19 @@ def test_real_delegated_bearer_is_rejected_across_owner_control_surface(
       {"stars": 5, "review_text": "Reviewed comment"},
       idempotency,
     ),
+    ("POST", "/api/community/submissions/next", None, idempotency),
+    (
+      "POST",
+      f"/api/community/submissions/rev_{'0' * 64}/decision",
+      {"commit_sha": "0" * 40, "decision": "approved"},
+      idempotency,
+    ),
+    (
+      "POST",
+      "/api/community/official-apps",
+      {"repository": "mobius-os/app-notes"},
+      idempotency,
+    ),
     (
       "POST",
       "/api/community/editorial/assets",

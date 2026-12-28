@@ -305,9 +305,9 @@ def passed_jobs(repo: str, run_id: int) -> set[str]:
 def require_queue_tested(repo: str, sha: str) -> None:
     """Refuse to publish a stable commit that the merge queue did not test as merged.
 
-    The queue merges as soon as the required checks pass. The rest of its run,
-    the browser suite, may still be running then, and may fail without holding
-    the merge back, so the run's own conclusion proves nothing either way.
+    The queue merges as soon as the required checks pass. A job that is not
+    required may still be running then, and may fail without holding the merge
+    back, so the run's own conclusion proves nothing either way.
     """
     required = required_checks(repo)
     if not required:

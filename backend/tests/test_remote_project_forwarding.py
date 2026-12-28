@@ -111,6 +111,18 @@ def test_the_project_is_read_and_written_on_the_host_with_the_members_token(clie
   assert change is not None and change.actor_key == f"member:{joined['member']}"
 
 
+def test_a_save_sent_again_after_a_lost_answer_is_recognized_by_the_host(client, auth, db, peers, joined):
+  base = f"/api/remote-projects/{joined['invite']}/file"
+  save = {"content": "mine\n", "expected_revision": project_versions.revision_of(b"one\n")}
+  headers = {**auth, "X-Mobius-Transaction": "save-0001"}
+  assert client.put(base, params={"path": "notes.txt"}, headers=headers, json=save).status_code == 200
+  client.put(f"/api/projects/{joined['project']}/file", params={"path": "notes.txt"}, headers=auth, json={
+    "content": "theirs\n", "expected_revision": project_versions.revision_of(b"mine\n"),
+  }).raise_for_status()
+  again = client.put(base, params={"path": "notes.txt"}, headers=headers, json=save)
+  assert (again.status_code, again.json()["content"]) == (200, "theirs\n")
+
+
 def test_the_invitation_is_looked_up_off_the_event_loop(client, auth, peers, joined, monkeypatch):
   # Every remote-project screen goes through this lookup: on the event loop, one
   # slow read under disk pressure would freeze every request and stream.
@@ -157,7 +169,7 @@ def test_ended_access_is_forbidden_not_a_logout(client, auth, db, peers, joined)
   client.delete(f"/api/projects/{joined['project']}/members/{joined['member']}", headers=auth)
   answer = client.get(f"/api/remote-projects/{joined['invite']}", headers=auth)
   assert answer.status_code == 403
-  assert answer.json()["detail"] == "Your access to this project ended."
+  assert answer.json()["detail"] == "Your access to this project ended. Ask @ana to invite you again."
 
 
 def test_an_unreachable_host_is_named(client, auth, db, peers, joined):

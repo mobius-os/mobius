@@ -192,7 +192,7 @@ test('rendering retains a failed Restart attempt before the card-owned request',
   }, { tools: new Map(), positions: new Map() })
 
   assert.match(html, /chat__tool--failed/)
-  assert.match(html, /Asked to restart Möbius/)
+  assert.match(html, /Asking to restart Möbius failed/)
   assert.match(html, /Restart\?/)
 })
 
@@ -380,8 +380,8 @@ test('one reply owns its final References, including a folded source row', () =>
   { tools: new Map(), positions: new Map() })
   assert.equal((html.match(/class="chat__reply"/g) || []).length, 1)
   assert.equal((html.match(/class="chat__sources(?: |")/g) || []).length, 1)
-  assert.ok(html.indexOf('First section') < html.indexOf('chat__activity'))
-  assert.ok(html.indexOf('chat__activity') < html.indexOf('continued after thinking'))
+  assert.ok(html.indexOf('chat__activity') < html.indexOf('First section'), 'the finished reply opens with its block of work')
+  assert.ok(html.indexOf('First section') < html.indexOf('continued after thinking'))
   assert.ok(html.indexOf('continued after thinking') < html.indexOf('chat__sources'))
   assert.match(html, /href="https:\/\/folded.example"/)
   assert.match(html, /data-key="reference-reply"/)

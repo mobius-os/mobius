@@ -80,7 +80,8 @@ check_backend_prereqs() {
     --fast plus focused scripts/wt-pytest.sh tests for local evidence; run
     --backend on a Docker-capable host, or, after explicit owner approval, use
     Contribute to open or update a draft PR and let its hosted checks provide
-    full coverage. The merge queue remains the complete gate."
+    full coverage. Browser tests run only once a day on main, or when
+    you start the Browser tests workflow on a branch."
   fi
   if ! docker compose version >/dev/null 2>&1; then
     die "Docker Compose is not available. Install the compose plugin before --backend."

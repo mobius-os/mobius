@@ -273,12 +273,17 @@ _OWNER_HELPER_REFUSALS = {
   "helper_stopped": "This helper was stopped. Ask its parent chat to start a new one.",
   "helper_cannot_resume": "This helper can't continue. Ask its parent chat to start a new one.",
   "parent_helper_stopped": (
-    "The helper that started this one was stopped. Resume that helper's chat "
-    "first, then message this one."
+    "The helper that started this one was stopped. Open that helper from the "
+    "parent chat and resume it first, then message this one."
   ),
   "helper_awaiting_parent": (
     "This helper is waiting for its parent chat to answer a question. "
     "Message it once that is answered, or stop it."
+  ),
+  "project_shared": (
+    "This helper started before the project was shared, so its result can't "
+    "go to its parent chat. Message it once the project is private and "
+    "trusted again."
   ),
   "followup_owner_unavailable": (
     "This helper's original work has ended, so a new result would have "
@@ -569,13 +574,15 @@ def _sse(data: dict) -> str:
 
 def _content_with_uploads(
   chat: models.Chat, content: str, attachments: list[dict] | None = None,
+  *, exclude: set[str] = frozenset(),
 ) -> str:
   """Returns message content with the session upload notice appended.
 
   It lists the files already sent in this chat plus this message's own
   `attachments`, which it marks, so the agent can tell what a message or
   answer refers to. Unsent drafts (another card's or the composer's) stay out
-  until a message carrying them is admitted.
+  until a message carrying them is admitted, and so do names in `exclude`:
+  files this edit takes off the message, which are drafts again once it saves.
   """
   # Force-steer resends the exact canonical pending-message content. Pending
   # rows already include this hidden upload manifest; appending it again makes
@@ -588,7 +595,7 @@ def _content_with_uploads(
     own = attachment_names(attachments)
     safe_entries = []
     for f in chat.uploads:
-      if is_draft(f) and f.get("name") not in own:
+      if f.get("name") not in own and (is_draft(f) or f.get("name") in exclude):
         continue
       safe = upload_file(chat.id, f.get('name'))
       if safe is not None:
@@ -952,28 +959,19 @@ def _steered_response(
   chat_id: str,
   pending_messages: list[dict],
   pending_revision: int,
-  *,
-  cut_deferred: bool = False,
 ) -> JSONResponse:
   """202 for a message steered into the live turn.
 
-  The live handle has admitted the durable row via `steer()`. Where the message
-  lives right now depends on whether its transcript cut has settled, and
-  `cut_deferred` states which:
-
-  Both providers now return ``cut_deferred=True``: admission is complete, but
-  the row remains in ``pending_messages`` until the live handle receives its
-  provider acknowledgement and publishes the authoritative
-  ``steered_into_turn`` cut. This keeps provider I/O outside the route's queue
-  lock while preserving an exactly-once durable reserve.
+  The live handle has admitted the durable row via `steer()`. The row remains
+  in ``pending_messages`` until the handle receives its provider acknowledgement
+  and publishes the authoritative ``steered_into_turn`` cut. This keeps provider
+  I/O outside the route's queue lock while preserving an exactly-once durable
+  reserve.
   """
-  payload = {
+  return JSONResponse(status_code=202, content={
     "status": "steered", "chat_id": chat_id,
     "pending_messages": pending_messages, "pending_revision": pending_revision,
-  }
-  if cut_deferred:
-    payload["cut_deferred"] = True
-  return JSONResponse(status_code=202, content=payload)
+  })
 
 
 def _not_steered_response(chat_id: str) -> JSONResponse:
@@ -1742,6 +1740,8 @@ async def _send_message_locked(
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
         steer_content = reserved.get("content", "")
+      from app.room_files import steered_into_room
+      steer_content = steered_into_room(db, chat_id, user_msgs, steer_content)
       if body._helper_owner_message:
         # The provider's copy puts the owner's words in the owner block.
         steer_content = owner_message_for_helper(steer_content)
@@ -1783,7 +1783,6 @@ async def _send_message_locked(
         # through this deferred window.
         return _steered_response(
           chat_id, list(chat.pending_messages or []), chat.pending_revision,
-          cut_deferred=True,
         )
       if body.force_steer:
         return _not_steered_response(chat_id)
@@ -2178,6 +2177,9 @@ async def press_restart_request(
   if not is_owner_input_principal(principal):
     raise HTTPException(403, detail="Only the owner can restart Möbius.")
   chat = get_active_chat_for_principal(db, chat_id, principal)
+  from app.restart_util import wait_for_restart_source
+  # Before the chat's locks and the writer, whose own check never waits.
+  await asyncio.to_thread(wait_for_restart_source)
   async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
     try:
       result = await await_ack(get_writer().submit(PressRestartRequest(
@@ -2202,8 +2204,11 @@ async def press_restart_request(
   background = None
   if result["dispatch"]:
     async def execute_restart() -> None:
+      from app.chat_waits import settle_refused_restart
       from app.restart_util import restart_this_worker
-      await restart_this_worker()
+      refusal = await restart_this_worker()
+      if refusal is not None:
+        await settle_refused_restart(request_id, refusal)
     background = BackgroundTask(execute_restart)
   return JSONResponse(status_code=202, content={
     "status": result["status"], **_owner_projection_now(db, chat),
@@ -2298,10 +2303,12 @@ async def update_pending_message(
   principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
-  """Edit text and add uploaded files to a still-queued row, in place.
+  """Edit a still-queued row's text and attached files, in place.
 
   Text and canonical attachment references commit together under the same
-  lock as upload/discard and message admission. Existing files are kept.
+  lock as upload/discard and message admission. Existing files are kept unless
+  `remove_attachments` names them; a name no longer attached is ignored, so a
+  retried edit is safe.
   """
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
@@ -2321,7 +2328,9 @@ async def update_pending_message(
         "pending_revision": chat.pending_revision,
       }
     content = body.content.strip()
-    attachments = list(row.get("attachments") or [])
+    saved = list(row.get("attachments") or [])
+    removing = set(body.remove_attachments)
+    attachments = [item for item in saved if item.get("name") not in removing]
     existing = attachment_names(attachments)
     uploads = {item.get("name"): item for item in (chat.uploads or [])}
     for name in dict.fromkeys(body.add_attachments):
@@ -2332,11 +2341,14 @@ async def update_pending_message(
         attachments.append({key: upload[key] for key in ("name", "size", "mime_type")})
     if not content and not attachments:
       raise HTTPException(status_code=422, detail="Queued message cannot be empty.")
-    content = _content_with_uploads(chat, content, attachments)
+    content = _content_with_uploads(
+      chat, content, attachments,
+      exclude=attachment_names(saved) - attachment_names(attachments),
+    )
     result = await await_ack(get_writer().submit(
       UpdatePending(
         chat_id=chat_id, run_token="", cid=cid, content=content,
-        attachments=attachments if body.add_attachments else None,
+        attachments=attachments if body.add_attachments or removing else None,
         # A guest's rewrite cannot run as the owner's input either.
         owner_input=(
           is_owner_input_principal(principal) and principal.browser is None

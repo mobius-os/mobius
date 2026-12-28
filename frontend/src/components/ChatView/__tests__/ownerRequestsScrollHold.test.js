@@ -58,6 +58,7 @@ class Box {
     return { top, bottom: top + this.offsetHeight, height: this.offsetHeight, left: 0, right: 390, width: 390 }
   }
   matches(selector) {
+    if (selector === '[aria-expanded]') return 'aria-expanded' in this.attrs
     if (selector === '[data-scroll-anchor-key]') return 'data-scroll-anchor-key' in this.attrs
     if (selector === '.chat__msg[data-key]') return String(this.attrs.class || '').split(' ').includes('chat__msg') && 'data-key' in this.attrs
     if (selector === '[data-anchor-entries] [data-scroll-anchor-key]') {
@@ -242,6 +243,9 @@ test('a press on an entry rebases an ordinary hold onto it, following only from 
   // answers start is followed.
   assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, box).targetKey, 'request:title')
   assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, entries.title.children[0]), null)
+  const details = entries.title.append(new Box({ 'aria-expanded': 'false' }))
+  assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, details).targetKey, 'request:title', 'opening its details holds it')
+  entries.title.remove(details)
   assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' },
     Object.create(entries.title.children[2], { tagName: { value: 'INPUT' }, type: { value: 'file' } })), null, 'not a text box')
   assert.equal(entryHoldOnWork(scrollEl, { ...rowHold, questionSubmitBaseMode: null }, box), null)

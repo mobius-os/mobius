@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 from PIL import Image
 
 from app import community_publish, github_app_source, models
@@ -275,13 +276,17 @@ def test_app_listing_forwards_only_known_registry_rankings(monkeypatch):
   assert client.get("/api/community/apps").status_code == 200
   assert client.get("/api/community/apps?sort=updated").status_code == 200
   assert client.get("/api/community/apps?sort=rating").status_code == 422
+  assert client.get("/api/community/apps?category=productivity").status_code == 200
+  assert client.get("/api/community/apps?category=Not%20A%20Slug").status_code == 422
   assert forwarded == [
     ("GET", "/v1/community/apps",
-     {"q": "", "limit": 12, "offset": 0, "sort": "trending"}),
+     {"q": "", "limit": 12, "offset": 0, "sort": "trending", "category": None}),
     ("GET", "/v1/community/apps",
-     {"q": "", "limit": 50, "offset": 0, "sort": None}),
+     {"q": "", "limit": 50, "offset": 0, "sort": None, "category": None}),
     ("GET", "/v1/community/apps",
-     {"q": "", "limit": 50, "offset": 0, "sort": None}),
+     {"q": "", "limit": 50, "offset": 0, "sort": None, "category": None}),
+    ("GET", "/v1/community/apps",
+     {"q": "", "limit": 50, "offset": 0, "sort": None, "category": "productivity"}),
   ]
 
 
@@ -584,6 +589,7 @@ def _ready_listing_files(license: str, **fields) -> list[dict[str, str]]:
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "screenshots": [{"src": "static/store/screen.png", "alt": "Three items."}],
     },
     **fields,
@@ -700,6 +706,8 @@ def _payments_app(
   async def fake_broker(method, path, **_kwargs):
     if path == "/identity":
       return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+    if path == "/v1/community/apps":
+      return {"items": [], "categories": [{"id": "productivity"}]}, 200, {}
     assert (method, path) == ("GET", "/v1/community/payments")
     events.append("payout check")
     answer = answers.pop(0)
@@ -799,6 +807,43 @@ async def test_an_app_with_payments_goes_public_only_for_a_creator_who_can_be_pa
     await _publish_payments_app(db, "0001")
   assert raised.value.status_code == status
   assert raised.value.detail["code"] == code
+  assert community.read_publication_journal("app:42:pocket-list") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("answer", "refused"),
+  [
+    ({"categories": [{"id": "action"}, {"id": "puzzle"}]}, True),
+    ({"categories": [{"id": "action"}, {"id": "productivity"}]}, False),
+    # A Store that sends no list, or doesn't answer, still decides by itself.
+    ({"items": []}, False),
+    (None, False),
+  ],
+)
+async def test_an_app_in_a_category_the_store_does_not_have_stays_off_github(
+  monkeypatch, db, answer, refused,
+):
+  _local_app(db)
+  _payments_app(monkeypatch, [], {"take_payments": False})
+  payments_broker = community.community_broker.request
+
+  async def fake_broker(method, path, **kwargs):
+    if path != "/v1/community/apps":
+      return await payments_broker(method, path, **kwargs)
+    if answer is None:
+      raise community.CommunityBrokerError(502, "central identity request failed")
+    return answer, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "request", fake_broker)
+  if not refused:
+    with pytest.raises(_SourceStarted):
+      await _publish_payments_app(db, "0001")
+    return
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0001")
+  assert (raised.value.status_code, raised.value.detail["code"]) == (400, "listing_incomplete")
+  assert "Choose one of: action, puzzle." in raised.value.detail["message"]
   assert community.read_publication_journal("app:42:pocket-list") is None
 
 
@@ -1137,6 +1182,8 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
       source_locked = False
 
   async def fake_broker(method, path, **kwargs):
+    if path == "/v1/community/apps":
+      return {"items": []}, 200, {}
     assert (method, path) == ("GET", "/identity")
     return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
 
@@ -1208,7 +1255,7 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
       }],
     ),
   )
-  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
+  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {"category": "news"})
   monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
   monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
@@ -1240,6 +1287,74 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
   assert "[mobius-store-source:" in source_commit["message"]
   assert source_commit["parents"] == ["d" * 40]
   assert "local-only-token" not in repr(listed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer_arrives, app_status", [
+  (True, "live"), (False, "live"), (False, "in_review"),
+])
+async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
+  monkeypatch, db, answer_arrives, app_status,
+):
+  _local_app(db)
+  sent = {}
+  registry = {
+    "id": "pub_public_1234", "local_app_id": "app:42:pocket-list",
+    "status": app_status, "repository": "octo-owner/pocket-list",
+    "commit_sha": "e" * 40, "updated_at": "2026-08-29T12:00:00+00:00",
+    "review": {"status": "in_review", "commit_sha": "f" * 40, "version": "1.1.0", "note": ""},
+  }
+
+  async def fake_identity(*_args, **_kwargs):
+    return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+
+  async def fake_source(**_kwargs):
+    return "octo-owner/pocket-list", "c" * 40
+
+  async def fake_prepare(_body, key, *, local_app_id=""):
+    return {"github": {"commit_sha": "f" * 40}, "local_app_id": local_app_id}, key
+
+  async def fake_host(_method, _path, *, body, **_kwargs):
+    sent.update(body)
+    if not answer_arrives:
+      raise HTTPException(503, {"code": "community_unavailable", "message": "No answer."})
+    return JSONResponse({"id": "app_12345678", "status": "in_review"}, 202)
+
+  async def fake_publications(*_args, **_kwargs):
+    return {"items": [registry]}, 200, {}
+
+  monkeypatch.setattr(community.github_auth, "get_token", lambda: "local-only-token")
+  monkeypatch.setattr(community.community_broker, "request", fake_identity)
+  monkeypatch.setattr(
+    community, "build_public_snapshot", lambda _: ("a" * 40, [{"path": "mobius.json"}]),
+  )
+  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
+  monkeypatch.setattr(community, "_publish_local_source", fake_source)
+  monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
+  monkeypatch.setattr(community, "_request", fake_host)
+  monkeypatch.setattr(community, "_broker_result", fake_publications)
+
+  publishing = community.publish_local_app_to_github(
+    community.PublishLocalGitHubAppIn(
+      app_id=42, repository_name="pocket-list", confirm_source_public=True,
+    ),
+    db, None, "store:publish-local:waiting-0001",
+  )
+  if answer_arrives:
+    answer = await publishing
+    assert (answer.status_code, json.loads(answer.body)["status"]) == (202, "in_review")
+  else:
+    with pytest.raises(HTTPException):
+      await publishing
+  assert sent["accepts_review"] is True
+  # Whatever the review decides, the next read shows it.
+  for registry["review"] in (
+    registry["review"],
+    {"status": "rejected", "commit_sha": "f" * 40, "version": "1.1.0", "note": "It does not start."},
+    None,
+  ):
+    listed = await community.list_community_publications(100, 0, None)
+    assert json.loads(listed.body)["items"] == [registry]
 
 
 @pytest.mark.asyncio
@@ -1512,7 +1627,7 @@ async def test_local_app_publish_reuses_identical_managed_main_without_new_write
     community, "build_public_snapshot",
     lambda _: ("a" * 40, [{"path": "mobius.json", "mode": "100644", "content_base64": "e30="}]),
   )
-  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
+  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {"category": "news"})
   monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
   monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
@@ -1605,7 +1720,7 @@ async def test_local_app_update_only_fast_forwards_its_managed_main(
     community, "build_public_snapshot",
     lambda _: ("a" * 40, [{"path": "mobius.json", "mode": "100644", "content_base64": "e30="}]),
   )
-  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
+  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {"category": "news"})
   monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
   monkeypatch.setattr(github_app_source, "github_json", fake_github)
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
@@ -1702,7 +1817,7 @@ def _patch_existing_repository_publication(monkeypatch, github_calls, *, in_hist
     community, "build_public_snapshot",
     lambda _: ("a" * 40, [{"path": "mobius.json", "mode": "100644", "content_base64": "e30="}]),
   )
-  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
+  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {"category": "news"})
   monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
   monkeypatch.setattr(
     github_app_source, "github_json",

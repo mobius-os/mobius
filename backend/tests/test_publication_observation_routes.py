@@ -16,6 +16,7 @@ from app.config import get_settings
 from app.database import SessionLocal, checked_out_connections
 from app.main import app
 from app.routes import github as routes
+from tests.publication_confirmation import post_confirmed, with_confirmation
 from tests.test_github_routes import _app_token, _write_contribution
 
 
@@ -326,7 +327,7 @@ def test_public_owner_cannot_consume_a_crashed_local_settlement(client, observat
   monkeypatch.setattr(routes, "_write_record", crash)
   with pytest.raises(OSError): client.post(f["url"], headers=f["headers"])
   monkeypatch.setattr(routes, "_write_record", original)
-  response = client.post(f["url"].removesuffix("observe") + endpoint, headers=f["headers"], json=body)
+  response = post_confirmed(client, f["url"].removesuffix("observe") + endpoint, headers=f["headers"], json=body)
   assert response.status_code in {400, 409}, response.text
   assert json.loads(receipt_path(f).read_text())["observation_settlement"]
   assert client.post(f["url"], headers=f["headers"]).json()["outcome"] == "settled"
@@ -389,6 +390,8 @@ async def test_public_request_waiting_on_observer_does_not_hold_auth_database_le
     entered.set(); assert finish.wait(5)
     return original(*args)
   monkeypatch.setattr(routes, "observe_publication_effect", proof)
+  send_url = f["url"].removesuffix("observe") + "submit"
+  confirmed = with_confirmation(send_url, None)  # before the observer settles it
   async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
     observing = asyncio.create_task(client.post(f["url"], headers=f["headers"]))
     assert await asyncio.to_thread(entered.wait, 5)
@@ -404,7 +407,7 @@ async def test_public_request_waiting_on_observer_does_not_hold_auth_database_le
         return await self.lock.__aenter__()
       async def __aexit__(self, *exc): return await self.lock.__aexit__(*exc)
     monkeypatch.setattr(routes, "_ready_action_lock", lambda *args: Admission(real_lock(*args)))
-    sending = asyncio.create_task(client.post(f["url"].removesuffix("observe") + "submit", headers=f["headers"]))
+    sending = asyncio.create_task(client.post(send_url, headers=f["headers"], json=confirmed))
     await asyncio.wait_for(queued.wait(), 5)
     assert not sending.done() and checked_out_connections() == 0
     finish.set()

@@ -54,6 +54,14 @@ test('waits without timestamps keep their ordinary fallback labels', () => {
   assert.equal(resource.next, 'checks again automatically')
 })
 
+test('a member waiting for the project owner’s Möbius reads nothing about its processes', () => {
+  const block = { type: 'error', resumable: true, pause: { kind: 'busy_host' } }
+  assert.equal(classifyChatHandoff({ resourcePause: block }), 'automatic')
+  const presented = resourcePausePresentation(block)
+  assert.equal(presented.summary, 'Waiting for room on this project’s Möbius')
+  assert.doesNotMatch(Object.values(presented).join(' '), /process|thread|critical|RAM/)
+})
+
 test('live parent work suppresses the automatic handoff', () => {
   assert.equal(classifyChatHandoff({ authoritativeHandoff: { kind: 'automatic' } }), 'automatic')
   assert.equal(classifyChatHandoff({

@@ -172,7 +172,7 @@ def test_completion_cannot_claim_unrecorded_public_work(db):
     head_sha="f" * 40,
   )
   assert result == {
-    "status": "ok", "escalate": False, "productive": False,
+    "status": "ok", "escalate": False, "productive": False, "attention_key": "k",
   }
   row = autopilot.get_row(db, 1, "rec")
   assert row.rounds_used == 0
@@ -195,6 +195,7 @@ def test_no_change_round_can_settle_exact_attention_without_public_noise(db):
 
   assert result == {
     "status": "ok", "escalate": False, "productive": True,
+    "attention_key": "review:all-clear",
   }
   row = autopilot.get_row(db, 1, "rec")
   assert row.rounds_used == 1
@@ -306,6 +307,31 @@ def test_escalation_blocks_claims_without_revoking_owner_grant(db):
   assert autopilot.escalate(db, 1, "rec") is False
   autopilot.set_enabled(db, 1, "rec", True)
   assert row.state == "idle" and row.blocked_at is None
+
+
+def test_escalating_after_a_push_keeps_the_pushed_head_granted(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  v = autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k", event_at="2026-07-01T00:00:00Z",
+  )
+  assert autopilot.record_action(
+    db, 1, "rec", action="pushed", head_sha="f" * 40, run_id=v["run_id"],
+  )
+  assert autopilot.escalate(db, 1, "rec") is True
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "f" * 40
+  assert row.round_head_sha is None
+
+
+def test_escalating_without_a_push_leaves_the_granted_head_unchanged(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k", event_at="2026-07-01T00:00:00Z",
+  )
+  assert autopilot.escalate(db, 1, "rec") is True
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "abc"
+  assert row.round_head_sha is None
 
 
 def test_stale_lease_reclaim_and_double_stale_escalate(db):

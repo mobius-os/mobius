@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
+import random
 import signal
 import time
 from typing import NamedTuple
@@ -25,6 +27,35 @@ OWNER_TURN_OOM_SCORE_ADJ = 300
 def agent_oom_score_adj(*, owner_turn: bool) -> int:
   """The OOM preference for one agent turn's processes."""
   return OWNER_TURN_OOM_SCORE_ADJ if owner_turn else AGENT_OOM_SCORE_ADJ
+
+
+@functools.cache
+def agent_cpus() -> frozenset[int] | None:
+  """The processors background groups may use; None leaves them unrestricted.
+
+  Nice only orders processes. A container's CPU quota is spent by all of them
+  together, so low-priority test runs could use it up early in every period,
+  and the kernel then stopped the server as well until the next one (43% of
+  periods on 2026-12-24, with requests taking up to a minute). One core of the
+  quota therefore stays out of their reach. Tools that size themselves by
+  processor count (``nproc``, pytest-xdist) see this number too, instead of
+  the whole host's.
+
+  Every group shares one set, because separate sets would add up past the
+  quota. It is drawn at random so containers on one host do not all choose the
+  same processors. A quota of one core or less has none to spare, so only their
+  priority protects the server there.
+  """
+  from app.local_metrics import cpu_quota_cores
+
+  quota = cpu_quota_cores()
+  if quota is None or quota <= 1 or not hasattr(os, "sched_getaffinity"):
+    return None
+  available = sorted(os.sched_getaffinity(0))
+  count = max(1, int(quota) - 1)
+  if count >= len(available):
+    return None
+  return frozenset(random.sample(available, count))
 
 
 def isolated_process_group_id(pid: object) -> int | None:
@@ -49,16 +80,21 @@ def lower_process_group_priority(
 ) -> bool:
   """Give one proven-private process group background priority.
 
-  Background means two things the kernel decides separately: CPU (nice) and
-  which process dies first when the container runs out of memory
-  (``oom_score_adj``, the preferred-victim ``AGENT_OOM_SCORE_ADJ`` unless the
-  caller names another). Setting the group leader before it creates most
-  descendants also makes both values the inherited default for later
-  children. Failure is intentionally non-fatal: isolation and cleanup remain
-  useful even on a runtime without ``setpriority`` or ``/proc`` support.
+  Background means three things the kernel decides separately: CPU order
+  (nice), which processors it may use (``agent_cpus``), and which process dies
+  first when the container runs out of memory (``oom_score_adj``, the
+  preferred-victim ``AGENT_OOM_SCORE_ADJ`` unless the caller names another).
+  Setting the group leader before it creates most descendants also makes all
+  three the inherited default for later children. Failure is intentionally
+  non-fatal: isolation and cleanup remain useful even on a runtime without
+  ``setpriority`` or ``/proc`` support.
   """
   if not isinstance(pgid, int) or isolated_process_group_id(pgid) != pgid:
     return False
+  members = _process_group_members(pgid)
+  # Before the priority: a member's room already runs at nice 19, which this
+  # server may not raise, and that refusal ends the call.
+  _hold_to_agent_cpus(members, logger=logger, label=label)
   try:
     os.setpriority(
       os.PRIO_PGRP,
@@ -73,7 +109,7 @@ def lower_process_group_priority(
       exc,
     )
     return False
-  for pid in _process_group_members(pgid):
+  for pid in members:
     try:
       with open(f"/proc/{pid}/oom_score_adj", "w") as handle:
         handle.write(str(oom_score_adj))
@@ -87,6 +123,34 @@ def lower_process_group_priority(
         "%s OOM preference failed pid=%s pgid=%s: %s", label, pid, pgid, exc,
       )
   return True
+
+
+def _hold_to_agent_cpus(
+  pids: list[int], *, logger: logging.Logger, label: str,
+) -> None:
+  """Keep every thread of ``pids`` on the background processors.
+
+  The kernel keeps this per thread, and a child inherits it from the thread
+  that started it, so setting only the main thread would miss some commands.
+  A thread with a narrower limit of its own (a member's room) keeps to the
+  processors both allow, or takes the shared set when none is in both.
+  """
+  cpus = agent_cpus()
+  if cpus is None:
+    return
+  for pid in pids:
+    try:
+      threads = [int(name) for name in os.listdir(f"/proc/{pid}/task")]
+    except OSError:
+      continue  # exited since the group was listed
+    for thread in threads:
+      try:
+        os.sched_setaffinity(thread, (os.sched_getaffinity(thread) & cpus) or cpus)
+      except ProcessLookupError:
+        continue
+      except OSError as exc:
+        logger.warning("%s processor limit failed pid=%s: %s", label, pid, exc)
+        break
 
 
 def _has_exited(pid: int) -> bool:
@@ -348,6 +412,68 @@ def stop_agent_commands(*, spare_markers: frozenset[str] = frozenset()) -> int:
     1 for pid, ticks in victims
     if _signal_same_process(pid, ticks, signal.SIGKILL)
   )
+
+
+def _processes() -> dict[int, tuple[int, int, int]]:
+  """Every live process: pid -> (parent, session, start_ticks)."""
+  found: dict[int, tuple[int, int, int]] = {}
+  for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+      continue
+    try:
+      with open(f"/proc/{entry}/stat", "rb") as handle:
+        fields = handle.read().rsplit(b") ", 1)[1].split()
+    except (OSError, IndexError):
+      continue
+    if fields[0] != b"Z":
+      found[int(entry)] = (int(fields[1]), int(fields[3]), int(fields[19]))
+  return found
+
+
+# Scans for what a command started between being found and being frozen.
+_STOP_ROUNDS = 5
+
+
+def stop_room_commands(marker: str) -> int:
+  """Freeze, then kill, every command one guest room's run started, whether
+  or not it still carries the run's marker (``env -i`` drops it).
+
+  They are found by position: a guest room's supervisor is its subreaper
+  (``mobius_fence --guest-limits``), so whatever the room starts stays below
+  it, and a command is what left the runtime's session
+  (:func:`_agent_runtime_processes`). Returns how many were killed.
+  """
+  server = os.getpid()
+  sessions = {
+    pid: proc.session for pid, proc in _marked_processes().items()
+    if proc.marker == marker and proc.parent == server
+  }
+  killed: set[tuple[int, int]] = set()
+  for _round in range(_STOP_ROUNDS):
+    processes = _processes()
+
+    def room_of(pid: int) -> int | None:
+      seen = set()
+      while pid in processes and pid not in seen:
+        if pid in sessions:
+          return pid
+        seen.add(pid)
+        pid = processes[pid][0]
+      return None
+
+    victims = [
+      (pid, ticks) for pid, (_parent, session, ticks) in processes.items()
+      if (pid, ticks) not in killed
+      and (root := room_of(pid)) is not None and session != sessions[root]
+    ]
+    if not victims:
+      break
+    for pid, ticks in victims:
+      _signal_same_process(pid, ticks, signal.SIGSTOP)
+    killed.update(
+      (pid, ticks) for pid, ticks in victims if _signal_same_process(pid, ticks, signal.SIGKILL)
+    )
+  return len(killed)
 
 
 def _signal_same_process(pid: int, ticks: int, sig: signal.Signals) -> bool:

@@ -42,6 +42,17 @@ USAGE_QUALITIES = ("final", "partial", "unknown", "missing")
 _AGGREGATE_CALCULATIONS = ("result_aggregate", "thread_delta")
 _LOWER_BOUND_CALCULATIONS = ("last_call_fallback", "helper_call_sum")
 
+# A run's ``usage_json["cost_estimate"]`` says how its ``cost_usd`` was
+# estimated rather than measured for that run alone; absent means measured.
+# - rate_card: priced from token counts at a published rate (Codex);
+# - host_share: a helper's share of what its shared Claude process reported.
+COST_ESTIMATES = ("rate_card", "host_share")
+
+
+def cost_is_estimate(usage: Any) -> bool:
+  """Whether a run's recorded cost is an estimate; see ``COST_ESTIMATES``."""
+  return isinstance(usage, dict) and usage.get("cost_estimate") in COST_ESTIMATES
+
 
 def run_usage_quality(usage: Any, status: str | None) -> str:
   """Classify one durable run's ``usage_json``; see ``USAGE_QUALITIES``.

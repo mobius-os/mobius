@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
-import ArrowRight from 'lucide-react/dist/esm/icons/arrow-right.mjs'
+import ChevronLeft from 'lucide-react/dist/esm/icons/chevron-left.mjs'
+import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
+import FileIcon from 'lucide-react/dist/esm/icons/file.mjs'
+import Minus from 'lucide-react/dist/esm/icons/minus.mjs'
+import MoveHorizontal from 'lucide-react/dist/esm/icons/move-horizontal.mjs'
+import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
+import { ToolbarButton } from './ProjectToolbar.jsx'
 
 export function projectPdfScale(natural, width, height, fit, zoom) {
   const available = Math.max(fit === 'width' ? 240 : 1, width - 28)
@@ -9,16 +14,70 @@ export function projectPdfScale(natural, width, height, fit, zoom) {
   return (fit === 'page' ? Math.min(widthScale, heightScale) : widthScale) * zoom
 }
 
-export default function ProjectPdfPreview({ data, title, defaultFit = 'width', onDownload, controls = false }) {
+// How a PDF is being read: its page, and how large it is drawn. The bar above
+// the document holds the controls (PdfPages, PdfZoom, pdfZoomActions), so the
+// view belongs to whoever draws both. `pages` is null while no document is on
+// screen, so no control outlives the document it is for, and 0 while one loads.
+export function usePdfView(defaultFit = 'width') {
+  const [page, setPage] = useState(1)
+  const [pages, setPages] = useState(null)
+  const [size, setSize] = useState({ fit: defaultFit, zoom: 1 })
+  return { page, setPage, pages, setPages, shown: pages !== null, ...size, setSize }
+}
+
+export function PdfPages({ view: { page, setPage, pages, shown } }) {
+  if (!shown) return null
+  return (
+    <div className="project-toolbar__group">
+      <ToolbarButton label="Previous PDF page" Icon={ChevronLeft} disabled={page <= 1} onClick={() => setPage(page - 1)} />
+      <span className="project-pdf__count" aria-label={pages ? `Page ${page} of ${pages}` : 'Loading PDF…'}>{pages ? `${page} / ${pages}` : '…'}</span>
+      <ToolbarButton label="Next PDF page" Icon={ChevronRight} disabled={!pages || page >= pages} onClick={() => setPage(page + 1)} />
+    </div>
+  )
+}
+
+// Zoom and fit, as the bar's actions: buttons in PdfZoom, and on a narrow bar
+// rows of its ••• menu.
+export function pdfZoomActions({ fit, zoom, setSize, shown }) {
+  if (!shown) return []
+  const step = by => () => setSize(size => ({ ...size, zoom: Math.min(3, Math.max(0.5, Math.round((size.zoom + by) * 100) / 100)) }))
+  const fitTo = value => ({ checked: fit === value && zoom === 1, onClick: () => setSize({ fit: value, zoom: 1 }) })
+  return [
+    { id: 'zoom-in', label: 'Zoom in', Icon: Plus, disabled: zoom >= 3, stay: true, onClick: step(0.25) },
+    { id: 'zoom-out', label: 'Zoom out', Icon: Minus, disabled: zoom <= 0.5, stay: true, onClick: step(-0.25) },
+    { id: 'fit-page', label: 'Fit page', Icon: FileIcon, ...fitTo('page') },
+    { id: 'fit-width', label: 'Fit width', Icon: MoveHorizontal, ...fitTo('width') },
+  ]
+}
+
+export function PdfZoom({ view }) {
+  if (!view.shown) return null
+  const [zoomIn, zoomOut, ...fits] = pdfZoomActions(view)
+  const percent = Math.round(view.zoom * 100)
+  return (
+    <div className="project-toolbar__group project-toolbar__wide" role="group" aria-label="Zoom">
+      <ToolbarButton label={zoomOut.label} Icon={zoomOut.Icon} disabled={zoomOut.disabled} onClick={zoomOut.onClick} />
+      <span className="project-pdf__count" aria-label={`Zoom ${percent} percent`}>{percent}%</span>
+      <ToolbarButton label={zoomIn.label} Icon={zoomIn.Icon} disabled={zoomIn.disabled} onClick={zoomIn.onClick} />
+      {fits.map(({ id, label, Icon, checked, onClick }) => (
+        <ToolbarButton key={id} label={label} aria-pressed={checked} onClick={onClick}>
+          <Icon size={14} aria-hidden="true" /><span className="project-toolbar__word">{label}</span>
+        </ToolbarButton>
+      ))}
+    </div>
+  )
+}
+
+// The document itself. `view` is usePdfView's, held by the bar's owner; a page
+// shown without a bar (a thumbnail) keeps its own.
+export default function ProjectPdfPreview({ data, title, defaultFit = 'width', view = null }) {
   const containerRef = useRef(null)
   const canvasRef = useRef(null)
   const [document, setDocument] = useState(null)
-  const [pageNumber, setPageNumber] = useState(1)
-  const [pageCount, setPageCount] = useState(0)
   const [renderVersion, setRenderVersion] = useState(0)
   const [error, setError] = useState('')
-  const [fit, setFit] = useState(defaultFit)
-  const [zoom, setZoom] = useState(1)
+  const ownView = usePdfView(defaultFit)
+  const { page: pageNumber, setPage: setPageNumber, setPages: setPageCount, fit, zoom } = view || ownView
 
   useEffect(() => {
     if (!data?.byteLength) return undefined
@@ -41,15 +100,18 @@ export default function ProjectPdfPreview({ data, title, defaultFit = 'width', o
       setDocument(nextDocument)
       setPageCount(nextDocument.numPages)
     }).catch(cause => {
-      if (active) setError(cause?.message || 'The PDF could not be rendered.')
+      if (!active) return
+      setError(cause?.message || 'The PDF could not be rendered.')
+      setPageCount(null)
     })
 
     return () => {
       active = false
+      setPageCount(null)
       void loadingTask?.destroy?.()
       void loadedDocument?.destroy?.()
     }
-  }, [data])
+  }, [data, setPageCount, setPageNumber])
 
   useEffect(() => {
     const container = containerRef.current
@@ -107,28 +169,17 @@ export default function ProjectPdfPreview({ data, title, defaultFit = 'width', o
     }
   }, [document, pageNumber, renderVersion, fit, zoom])
 
-  if (error) return (
+  // An empty file never starts loading, so it would otherwise wait forever.
+  const failure = data && !data.byteLength ? 'The PDF file is empty.' : error
+  if (failure) return (
     <div className="project-document__empty" role="alert">
       <h2>Couldn’t render this PDF</h2>
-      <p>{error}</p>
+      <p>{failure}</p>
     </div>
   )
 
   return (
     <div className="project-pdf" aria-label={`${title} PDF preview`}>
-      <div className="project-pdf__toolbar">
-        <button type="button" aria-label="Previous PDF page" disabled={pageNumber <= 1} onClick={() => setPageNumber(page => page - 1)}><ArrowLeft size={16} /></button>
-        <span>{pageCount ? `Page ${pageNumber} of ${pageCount}` : 'Loading PDF…'}</span>
-        <button type="button" aria-label="Next PDF page" disabled={!pageCount || pageNumber >= pageCount} onClick={() => setPageNumber(page => page + 1)}><ArrowRight size={16} /></button>
-        {controls && <>
-          <button type="button" className="project-pdf__text-control" aria-pressed={fit === 'page' && zoom === 1} onClick={() => { setFit('page'); setZoom(1) }}>Fit page</button>
-          <button type="button" className="project-pdf__text-control" aria-pressed={fit === 'width' && zoom === 1} onClick={() => { setFit('width'); setZoom(1) }}>Fit width</button>
-          <button type="button" aria-label="Zoom out" disabled={zoom <= 0.5} onClick={() => setZoom(value => Math.max(0.5, Math.round((value - 0.25) * 100) / 100))}>−</button>
-          <span aria-label={`Zoom ${Math.round(zoom * 100)} percent`}>{Math.round(zoom * 100)}%</span>
-          <button type="button" aria-label="Zoom in" disabled={zoom >= 3} onClick={() => setZoom(value => Math.min(3, Math.round((value + 0.25) * 100) / 100))}>+</button>
-          {onDownload && <button type="button" className="project-pdf__text-control" onClick={onDownload}>Download</button>}
-        </>}
-      </div>
       <div ref={containerRef} className="project-pdf__viewport">
         <canvas ref={canvasRef} role="img" aria-label={`${title}, page ${pageNumber}`} />
       </div>

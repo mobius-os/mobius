@@ -19,11 +19,12 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 const {
-  requestFormKey, savedByApp, replaceWarning, requestSubject, siteLine, shownRequests, distinctAppNames,
+  requestFormKey, savedByApp, replaceWarning, requestSubject, siteLine, shownRequests,
   requestWording, requestAppName, serviceForValue, freeKeyName, newKeyName, hostList, keyHosts, sentToLine,
   usedByLine, usedByRows, lastUseByCaller, usageWhat, approvalBody, BEARER, requestKeySharers, sharersLine,
   deniedGroupNote, deniedRow, renewSites,
 } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
+const { distinctAppNames } = await vite.ssrLoadModule('/src/components/SettingsView/keysQueries.js')
 after(() => vite.close())
 
 const request = ticket => ({ id: '5-weather_api', app: 5, key: 'weather_api', status: 'pending', ticket })

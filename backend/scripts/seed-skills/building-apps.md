@@ -3,7 +3,8 @@
 Advanced extension for Möbius mini-apps. Read it alongside
 `building-apps-quickstart.md` and `visual-testing.md` when work needs packaging,
 services/fetching, privileged storage, embedded agents, device capabilities,
-immersive mode, navigation, or app deletion/recovery.
+immersive mode, navigation, changing Möbius's screens, or
+app deletion/recovery.
 
 This file contains only the advanced contract and deltas from the base
 workflow. For an ordinary local create or straightforward update, the
@@ -207,11 +208,13 @@ of the app's source, so it is reviewed, versioned and published with the code:
   don't pick one for them. Never overwrite or
   delete license text that is already there: a remix must keep its
   upstream copyright notices.
-- `store.category` is optional and places the app on a Store shelf. It is a
-  category id from the Store's own list: lowercase letters, digits and
+- Publishing requires `store.category`, which places the app on a Store shelf.
+  It is a category id from the Store's own list: lowercase letters, digits and
   hyphens, at most 40 characters (`productivity`, not `Productivity`). The
   choice is the owner's, made in the Store editor's category picker, so don't
   pick one for them; the editor treats any other value as no category.
+- `store.keywords` is optional: a short list of words people may search for
+  that the name, tagline and description don't use (`["todo"]` for a planner).
 - Screenshots must be truthful and private: capture the app's real UI in an
   empty, demo, or fixture state, never the owner's own records, names,
   accounts, chats, or machines. Build a small demo state if the app has none.
@@ -394,6 +397,10 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **System packages and other installs.** Anything else the app needs installed
+  in the container, such as a Debian package or a global npm tool, is lost on
+  the next image unless `mobius.json` declares it under `"setup"`. The format
+  and the rule are in `platform-maintenance.md` ("Dependencies").
 - **A model provider (models in the picker for every chat and agent).**
   `"model_provider"` declares one HTTPS provider, its vault key and its models;
   the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
@@ -538,6 +545,12 @@ most 16384.
   with that one intent. That embedded view may open a chat or an app, nothing
   else, and never restores or overwrites the app's saved place in the shell.
   If the app is not installed, the block keeps its snapshot and says so.
+- An ordinary link to one item, `/shell/?app=<slug>&intent=<kind>:<item>`, alone
+  in its paragraph is drawn as a card with the app's icon and name. Two kinds
+  also show a picture, read from the app's own storage: `map:<id>` from
+  `maps/<id>.json` (`center` as `{lat, lon}`, `zoom`, `places`), and
+  `artifact:<id>` from `versions/<id>/v<n>.html`, where `<n>` is
+  `current_version` in `artifacts/<id>.json`.
 - Every block is captioned "From this conversation": its title, facts and
   badges are the agent's words, not status the app verified. The caption is
   hidden only while a passive session shows the app's own confirmation rows.
@@ -839,6 +852,240 @@ there.
 
 ---
 
+### Adding to Möbius's screens
+
+An app can put buttons on chat replies, the message box and the sidebar's item
+menus, draw its own component in a chat, and change parts of Möbius itself
+(below). Declare it in `mobius.json`:
+
+```json
+"contributes": {
+  "actions": [
+    {"id": "save", "title": "Save to Notes", "in": ["message"], "opens": "saver"}
+  ],
+  "components": [
+    {"id": "saver", "title": "Save to Notes"}
+  ]
+}
+```
+
+- An **action** is a button; pressing it opens one of the app's components. It
+  may sit in `message` (the "…" under a finished reply), `composer` (the Brain
+  menu and the `/` menu), and `chat`, `app` and `project` (that item's menu in
+  the sidebar). `title` is what the button says, at most 40 characters: name
+  the result ("Save to Notes").
+- A **component** is what the app draws, in its usual sandboxed frame with the
+  permissions the owner accepted. With `"in": ["reply"]` an agent can also write
+  it into an answer, and with `"in": ["new-chat"]` it draws over a new chat
+  (both below).
+- None of this is a permission of its own, except reading what is typed in a new
+  chat (`chat.draft.read`, below). A Store app that asks for permissions adds
+  nothing until the owner has answered them when first opening it, and that
+  answer covers all of this.
+- A place this Möbius does not know is left out. If a component cannot start or
+  crashes, Möbius shows what was there without it, so never make one the only
+  way to reach something.
+
+**What a component is given:** `component` (its id), `place`, and `data`.
+Opened by an action, `data` is `{action, item}`:
+
+| Where | `item` |
+|---|---|
+| a reply | `{kind: "message", chatId, messageId, text, markdown}`: its words, and the same with formatting |
+| the message box | `{kind: "composer", chatId, draft}` |
+| a chat, app or project | `{kind: "chat" \| "app" \| "project", id, name}` |
+
+In a `reply`, `data` is the block's own. All of it is untrusted text: validate it, and do nothing with an effect until
+the owner acts in the component.
+
+**A component** is drawn by the app's entry module, which must export
+`appBlockSessions`. When `props.blockSession.features` has `component-v1`, draw
+the component instead of the app's screen, and report its size:
+
+```jsx
+export const appBlockSessions = true
+
+export default function App({ appId, blockSession }) {
+  if (!blockSession?.features.includes('component-v1')) return <Screen appId={appId} />
+  const { component, place, data } = blockSession.data
+  return <Saver session={blockSession} item={data.item} />
+}
+
+function Saver({ session, item }) {
+  const root = useRef(null)
+  const [active, setActive] = useState(false)
+  useLayoutEffect(() => {
+    const report = () => session.setState({ view: { height: root.current.offsetHeight, active } })
+    report()
+    const observer = new ResizeObserver(report)
+    observer.observe(root.current)
+    return () => observer.disconnect()
+  }, [session, active])
+  return <div ref={root}>…</div>
+}
+```
+
+- `height`: CSS pixels, 24 to 640. Möbius shows the title in its place until the
+  first report, so report as soon as you can draw. When its usual height is
+  known, declare it as `"height"` on the component and that room is kept from
+  the start. It opens under the reply, or
+  in a small window for the message box and the sidebar.
+- `active: true` while it does something the owner started, such as playing or
+  downloading. One in an answer keeps running when it is scrolled away only
+  while it is active; an idle one there may be let go at any time and starts
+  over from `data`. One an action opened stays until it is closed. An app has at most
+  one active at a time: a new one closes the earlier if an action opened it, and
+  otherwise starts it over, so one in an answer must start idle. Leaving the
+  chat always ends it and closes one an action opened, so save what must survive
+  in the app's storage.
+- `done: true` closes one an action opened; `height` is not needed with it. From the message box, add
+  `insert: "text"` to put text into the owner's draft; only the owner sends it.
+- One the owner opened with a button may start its sound at once; anywhere else
+  a browser wants a tap inside the component first. Be ready for either.
+  Take keyboard focus only in one the owner opened: anywhere else they may be
+  typing a message.
+- `declined: true` when it can draw nothing from what it was given: Möbius shows
+  what was there without it.
+- It may ask the shell to open a chat, an app or Settings, nothing else; one in
+  an answer only right after a press or key in it, so ask first and save after. For an
+  app, itself included: `window.parent.postMessage({type: 'moebius:open-app',
+  appId, intent}, '*')`; the app then gets
+  `{type: 'moebius:app-intent', intent}` as a message from `window.parent`.
+- Draw no outer card, background or page padding: the chat or window it is in
+  shows through.
+- Under a reply Möbius adds nothing around it, so give one an action opened its
+  own Cancel or Done.
+- The same app may be open elsewhere: what a component saves through
+  `window.mobius.storage` reaches the app's other `subscribe()`rs at once.
+
+**A component in an answer.** For something Möbius's own card cannot do (a
+player, a picker), the agent writes a block with `"interaction": "view"`, and
+the app's `reply` component draws its `data`. Prefer an ordinary block or a
+passive session when a card, status or Confirm is enough.
+
+````text
+```mobius-app
+{"app":"example","interaction":"view","intent":"show:reply","title":"Example",
+ "data":{"items":["One","Two"]}}
+```
+````
+
+An app with several `reply` components also names one with `"component"`.
+Without the app, while it waits for the owner's permission, or if the component
+crashes, the block is the ordinary card with its `title` and link. `data` is
+never shown there, and Copy leaves the block out, so write the answer itself in
+the reply. Tell agents in the app's skill when to add the block and what `data`
+holds. For a one-off drawing or calculator an agent needs no app: it writes a
+live block itself.
+
+**Drawing over a new chat.** A component with `"in": ["new-chat"]` (weather, a
+pet, a seasonal touch) covers an empty chat from when something is written until
+it is sent. It is see-through and out of reach: taps, focus and screen readers
+go to the chat, so draw nothing the owner has to use or read. Its `data` is the
+scene, and each change arrives through `blockSession.subscribe(message => …)` as
+a message of type `moebius:app-block-init` with the new scene in
+`message.data.data`:
+
+| Field | |
+|---|---|
+| `width`, `height` | the chat, which your frame fills; everything below is in its CSS pixels |
+| `composer` | `{left, right, top}` of the message box |
+| `picture` | `{x, y, size, src}` of the picture above the greeting (`x`, `y` its centre), or null |
+| `edits`, `empty` | a count that grows as the owner writes, and whether nothing is written |
+| `pointer` | `{x, y, taps}`, a few times a second, or null |
+| `leaving` | the message was sent: finish within two seconds. What is written from then on is another message, which you are told nothing of |
+| `text`, `caret` | only with `"capabilities": {"chat.draft.read": {"version": 1}}`: the words, and `{x, y}` where they are being written, or null |
+
+- Nothing shows until your first `setState({view: {}})`; `{view: {done: true}}`
+  ends it, also when the owner switched it off in your app.
+- It may move the greeting's picture a little, say as something flies through
+  it: `{view: {picture: {turn, scale}}}` with each frame that changes it, in
+  degrees and from 0.8 to 1.25. Leave `picture` out and it stays as you last put
+  it; `{turn: 0, scale: 1}` puts it back, and so does the end of your drawing.
+- Ask for `chat.draft.read` only if what you draw answers the words, and still
+  work without it. `edits` then grows with about every tenth one: where the
+  caret stands and the rhythm of the keys would give the words away.
+- It cannot ask the owner anything, copy, or use the microphone, camera or
+  calls, whatever the app may do on its own screen.
+- At most two drawings run in a chat, one per app (its first such component),
+  in the order of the apps' names; the next app takes the place of one that
+  ends while the owner writes. Each starts as the owner begins to write, goes
+  when the chat leaves the screen, and starts over if the send is refused.
+- It runs beside someone typing: keep a frame's work to a few milliseconds, stop
+  when nothing moves and while `window.mobius.visible` is false, and respect
+  `prefers-reduced-motion`.
+
+### Changing a part of Möbius
+
+When the owner wants Möbius itself to look or work differently (another message
+box, a row above it, a different sidebar or start screen, diagrams in place of
+some code blocks), do it in an app rather than in `/data/platform`: an update
+then never conflicts with it, and the owner undoes it by removing the app.
+
+```json
+"source_files": ["ui/composer.jsx"],
+"contributes": {"parts": [{"part": "composer", "file": "ui/composer.jsx"}]}
+```
+
+```jsx
+import { Button } from 'mobius/page'
+
+export default function Composer({ Original, app, ...props }) {
+  return <>
+    <div style={{ pointerEvents: 'auto' }}>
+      <Button size="sm" onClick={() => props.onInputChange('Plan my day')}>Plan my day</Button>
+    </div>
+    <Original {...props} />
+  </>
+}
+```
+
+| `part` | What it is | Its props are those of |
+|---|---|---|
+| `composer` | the message box | `ChatView/ChatInputBar.jsx` |
+| `drawer` | the sidebar | `Drawer/Drawer.jsx` |
+| `reply` | one whole answer; with `footerPart` `'apart'`, Möbius draws its time and buttons further down, so leave them out | `ChatView/AssistantReply.jsx` |
+| `code-block` | one code block, as `token` (`lang`, `text`) | `ChatView/markdown/blocks.jsx` |
+| `new-chat` | a new chat's greeting | `ChatView/ChatLandingGreeting.jsx` |
+
+(under `/data/platform/frontend/src/components/`)
+
+- The file's default export gets the part's own props, `app`
+  (`{id, slug, name}`), and `Original`: what was there before it. Draw
+  `<Original {...props} />` with something around it, with changed props, or
+  only sometimes. Prefer this: Möbius's own part keeps improving underneath.
+- `"replaces": true` leaves `Original` out: the file draws the whole part, and
+  every later change to Möbius's own has to be carried over by hand.
+- When several apps change one part, they apply in order of app name, each
+  around the one before.
+- Möbius's own part may show for a moment before the app's code is in, and the
+  change draws the part anew, so keep nothing in it that a restart would lose.
+- It runs in Möbius's page with the owner's full access, so only an app made on
+  this Möbius can do it; a Store app's parts are left out. Never put code you
+  have not read in one.
+- It counts as changing Möbius itself. While your turn says that is off, ask
+  with an `edit_mode` request before adding a part, or cite the owner's message
+  when they asked for this change. Keeping an existing one working needs no
+  asking.
+- Import `react` as usual, and `Button`, `Spinner` and `apiFetch(path, options)`
+  (a signed-in `fetch` for `/api`) from `mobius/page`. There is no
+  `window.mobius`; read the app's data with `apiFetch('/storage/apps/<id>/…')`.
+- Above the message box, taps pass through to the chat: give your own controls
+  `pointerEvents: 'auto'`, as here.
+- If it crashes, Möbius's own part shows instead. Code that stopped the page
+  from loading stays off until the app changes, and `/shell/?safe=1` opens
+  Möbius without anything from apps, in that tab, until the owner presses
+  **Turn back on** in the note it shows. Tell the owner that address; from a
+  phone's installed app, open it in the browser.
+- Apply remembers the version of the part the app was written for. When a
+  Möbius update takes away a prop a wrap may use, or changes a part it
+  replaces, an agent is asked in a new chat to compare the versions and fix the
+  app; `apply_app` marks it as checked.
+- What no part covers still means editing `/data/platform` (`mobius-development`).
+  A new part is one line in `app_contributions.PARTS` and `part('name', X)`
+  around a component declared as `function X({ …its props }) {`, which is what an
+  update is compared by (a test checks it).
+
 ## Storage — `window.mobius.storage` is the default
 
 Persist app data through `window.mobius.storage` — injected into EVERY mini-app before your module loads, so make it your DEFAULT (not raw `fetch`). It's a read-through wrapper over the storage API: reads are instant (local cache, revalidated in the background) and keep working offline (last-known value overlaid with pending writes — read-your-writes); writes made offline queue and auto-sync on reconnect. Raw `fetch('/api/storage/...')` inside an app has no offline queue/cache and silently drops offline writes.
@@ -875,6 +1122,8 @@ const { entries: records, complete: recordsComplete } =
 window.mobius.online                        // boolean
 await window.mobius.storage.pendingCount()  // unsynced writes — for sync logic only, never rendered as UI
 ```
+
+`set()`, `setText()`, `setBlob()` and `remove()` resolve `{ synced: true }` once the server accepted the write (removing a path that is already absent counts) and `{ queued: true }` when the server has not accepted it yet: it is saved on this device only and syncs later, or a newer write on the same path replaced it and reports its own outcome. A write the server refuses rejects with an error whose `code` is `'dead_letter'` (with its HTTP `status`), and the local copy returns to the server's value. Catch it where the person acted and tell them; never report a refused delete as done.
 
 Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path; where a lost edit would matter, either store one file per record (`items/<uuid>.json`) so concurrent edits to different records don't clobber, or compare-and-swap a genuinely shared file (below). In the default opaque shell frame, use `window.mobius.storage`: raw IndexedDB/OPFS cannot open under an opaque origin. A future reviewed high-capability/per-app-origin architecture may add those APIs without weakening the shell-origin default; do not restore `allow-same-origin` to get them today.
 
@@ -1249,6 +1498,47 @@ that asks the shell before every one of those taps. No manifest permission is
 needed to ask. For GitHub review and merge flows the platform advertises
 support as `owner_confirm: true` in the `capabilities` of the review-presets
 response; use the sheet when both that key and the function above are present.
+
+## Using one of the owner's devices — `permissions.use_devices`
+
+An app that shows or controls something on a computer paired through Connect (a
+program running there, its files, a home server) declares
+`"permissions": {"use_devices": true}` and a private `service`. Local and Store
+apps may both declare it. Never give a job or a page the owner's token for this.
+
+1. **Choose.** `GET /api/apps/{appId}/devices` answers `{devices: [{device, name,
+   platform, online, allowed}]}`. Let the owner pick one.
+2. **Allow.** Ask the shell, then repeat the request:
+
+   ```js
+   const body = { device }
+   if (await window.mobius.ownerGrant.request('device', {}, body)) {
+     await fetch(`/api/apps/${appId}/devices`, { method: 'POST', headers, body: JSON.stringify(body) })
+   }
+   ```
+
+   `DELETE` with the same body withdraws it, with no confirmation. Offer that.
+3. **Run, from the service only.** With its `APP_TOKEN`, `POST
+   $API_BASE_URL/api/connect/hosts/{device}/exec` with `{cmd}` or `{script,
+   shell}`, plus `cwd` and `timeout` (seconds). It answers `{stdout, stderr,
+   exit_code, outcome}`. `403 device_not_allowed` means step 2 is missing.
+   A service request is ended after 15 seconds while its command carries on, so
+   keep a command you wait for well under that. For anything longer, use
+   `stream: true` with your own `request_id`, as below, so you can follow or
+   cancel it and a retry never runs it twice.
+
+Keep the service's routes narrow ("send this message", "read this chat"): the
+page must never be able to pass a command, a path or a script. Pass its values
+as data (JSON, base64), never spliced into shell text.
+
+**Live views: start one command and follow it.** Connect keeps every command's
+output, so do not poll by running a command every few seconds. Start one with
+`stream: true`, your own `request_id` (16-64 hex characters) and a `timeout` of
+a few minutes, let the script print one JSON line per change, and have the page
+ask the service for `GET …/commands/{request_id}/output?after={next}`. Stop it
+with `POST …/commands/{request_id}/cancel` when the app is hidden. Private
+service requests run one at a time per app, so keep each short and leave `wait`
+at 0.
 
 ## Phone location tracking
 

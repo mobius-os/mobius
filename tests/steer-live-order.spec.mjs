@@ -68,7 +68,7 @@ test('a fetched steer never precedes its still-live sealed assistant, including 
   }, { text, steer: steer.content })
   await page.evaluate(({ oldId, nextId, items, steer }) => window.__emitSteerOrderEvent({
     type: 'steered_into_turn', assistant_message_id: oldId, next_assistant_message_id: nextId,
-    sealed_items: items, items: [], messages: [steer], ts: steer.ts, content: steer.content,
+    sealed_items: items, items: [], messages: [steer],
   }), { oldId, nextId, items, steer })
   await expect(surface.locator('[data-active-assistant="true"]')).toHaveCount(0)
   await expect(surface.locator('.chat__msg--assistant').filter({ hasText: text })).toHaveCount(1)

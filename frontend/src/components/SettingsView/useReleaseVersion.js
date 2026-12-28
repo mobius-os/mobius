@@ -1,4 +1,4 @@
-/** Reads the release channel, running version and local changes, and saves a channel choice. */
+/** Reads the release channel and running version, and saves a channel choice. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
@@ -47,17 +47,11 @@ export default function useReleaseVersion({ active, refreshKey, onChosen }) {
     return true
   }, [queryClient, onChosen])
 
-  // After Return, Restore or Delete: the row and the update status read again.
-  const changed = useCallback(
-    () => Promise.allSettled([platformVersionQueries.current.read(queryClient), onChosen?.()]),
-    [queryClient, onChosen],
-  )
-  const clearError = useCallback(() => setError(''), [])
   const retryRead = useCallback(() => {
     platformVersionQueries.current.read(queryClient).catch(() => {})
   }, [queryClient])
   const view = query.data || null
   const loadError = !view && query.isError ? 'Could not read the version. Open Settings again to retry.' : ''
   const staleNote = staleDetailsNote(view, query.isError && !query.isFetching)
-  return { view, loadError, error, saving, choose, clearError, staleNote, retryRead, changed }
+  return { view, loadError, error, saving, choose, staleNote, retryRead }
 }

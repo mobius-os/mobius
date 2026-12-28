@@ -82,6 +82,11 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
   // finds the draft, never the message being browsed. Null: the box is it.
   const draftAsideRef = useRef(null)
 
+  // Adopting the stored draft is not an edit, so it never writes back. Before
+  // durable hydration answers, the synchronous read can be empty while
+  // IndexedDB holds the draft; writing that back would delete it.
+  const adoptingStoredDraftRef = useRef(false)
+
   const persistDraft = useCallback((boxText, files) => {
     persistComposerDraft(chatId, draftAsideRef.current ?? boxText, files)
   }, [chatId])
@@ -106,7 +111,7 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
     deferUnavailable: isOwnerWorkspace(),
     onFilesChange: nextFiles => {
       draftAttachmentsRef.current = nextFiles
-      persistDraft(inputValueRef.current, nextFiles)
+      if (!adoptingStoredDraftRef.current) persistDraft(inputValueRef.current, nextFiles)
     },
   })
 
@@ -255,7 +260,12 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
       inputValueRef.current = saved.input
       setInputState(saved.input)
     }
-    restoreFiles(saved.attachments)
+    adoptingStoredDraftRef.current = true
+    try {
+      restoreFiles(saved.attachments)
+    } finally {
+      adoptingStoredDraftRef.current = false
+    }
   }, [chatId, restoreFiles])
 
   return {

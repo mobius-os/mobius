@@ -5,6 +5,7 @@ import {
   APPLY_ADMISSION_GRACE_MS,
   APPLY_OBSERVE_INTERVAL_MS,
   APPLY_UNREACHABLE_LIMIT_MS,
+  isCurrentApplyProgress,
   observedApplyResult,
   waitForApplyOutcome,
 } from '../platformApplyObservation.js'
@@ -129,4 +130,16 @@ test('an unconfirmed outcome asks for a fresh review instead of claiming success
   assert.equal(result.ok, false)
   assert.equal(result.errorCode, 'update_plan_stale')
   assert.equal(result.notice, '')
+})
+
+test('the Updates row labels only this run\'s progress, never an earlier run or another plan', () => {
+  const run = { planId: PLAN, after: 5_000 }
+  assert.equal(isCurrentApplyProgress({ plan_id: PLAN, phase: 'testing', active: true, updated_at: 5_001 }, run), true)
+  assert.equal(isCurrentApplyProgress({ plan_id: PLAN, phase: 'finalizing', active: false, updated_at: 5_000 }, run), false,
+    'the record read before Apply is an earlier run of the same plan')
+  assert.equal(isCurrentApplyProgress({ plan_id: 'plan-b', phase: 'building', active: true, updated_at: 9_000 }, run), false)
+  assert.equal(isCurrentApplyProgress(null, run), false)
+  // Without a baseline only this plan's running record can be this run.
+  assert.equal(isCurrentApplyProgress({ plan_id: PLAN, active: true, updated_at: 1 }, { planId: PLAN, after: null }), true)
+  assert.equal(isCurrentApplyProgress({ plan_id: PLAN, active: false, updated_at: 9 }, { planId: PLAN, after: null }), false)
 })

@@ -15,12 +15,8 @@
 
 import { desktopDensityScale, dpx } from '../../lib/desktopDensity.js'
 import * as tabModel from './tabModel.js'
-// The render-time px clamp is shared with the divider drag state machine
-// (splitHelper.makeSplit uses the same function). projectLayout below clamps
-// every split's ratio against 280/200 minimums so a stored ratio can never
-// project a pane below the usable floor (design §2, §4). Importing one pure
-// helper keeps paneModel dependency-free of the DOM while reusing the exact
-// clamp semantics the drag layer commits with.
+// projectLayout below clamps every split's ratio against 280/200 minimums so a
+// stored ratio can never project a pane below the usable floor (design §2, §4).
 import { clampRatio as clampRatioPx } from '../../lib/splitHelper.js'
 // A persisted chat tab or slot is restored and fetched as /api/chats/<id>, so
 // its id must pass the same one-segment check as every shell link.
@@ -157,6 +153,7 @@ function sanitizeTab(raw) {
       ? tabModel.settingsTab()
       : null
   }
+  if (raw.kind === 'file') return tabModel.fileTab(raw.id)
   if (raw.kind === 'artifact') {
     return tabModel.parseArtifactTabId(raw.id) ? tabModel.makeTab('artifact', raw.id) : null
   }
@@ -190,29 +187,8 @@ function sanitizeTabs(tabs) {
 // resolve. Property ABSENCE is preserved by the caller (normalize) as the
 // migration marker; only a PRESENT-but-invalid value collapses to null here.
 function sanitizeSingleScreen(raw) {
-  if (raw == null || typeof raw !== 'object') return null
-  if (raw.kind === 'apps' && String(raw.id) === tabModel.APPS_ID) {
-    return tabModel.appsTab()
-  }
-  if (raw.kind === 'projects' && String(raw.id) === tabModel.PROJECTS_ID) {
-    return tabModel.projectsTab()
-  }
-  if (raw.kind === 'chat' && raw.id != null && isShellLinkId(String(raw.id))) {
-    return { kind: 'chat', id: String(raw.id) }
-  }
-  if (raw.kind === 'app' && Number.isFinite(Number(raw.id))) {
-    return { kind: 'app', id: String(raw.id) }
-  }
-  if (raw.kind === 'project' && raw.id != null && String(raw.id).trim() !== '') {
-    return { kind: 'project', id: String(raw.id) }
-  }
-  if (raw.kind === 'artifact' && tabModel.parseArtifactTabId(raw.id)) {
-    return { kind: 'artifact', id: String(raw.id) }
-  }
-  if (raw.kind === 'remote-chat' && tabModel.parseRemoteChatTabId(raw.id)) {
-    return { kind: 'remote-chat', id: String(raw.id) }
-  }
-  return null
+  if (raw?.kind === 'settings' || (raw?.kind === 'project' && !String(raw.id ?? '').trim())) return null
+  return sanitizeTab(raw)
 }
 
 // Keep the first occurrence of each tab key; later duplicates are dropped.
@@ -578,16 +554,7 @@ export function toggleViewMode(ws) {
 // chat MOUNTED even while it is absent from the tree (design: mount identity is
 // independent of world visibility).
 export function singleScreenKey(ws) {
-  const slot = ws.singleScreen
-  if (!slot || typeof slot !== 'object') return null
-  if (slot.kind === 'app') return `app:${slot.id}`
-  if (slot.kind === 'chat') return `chat:${slot.id}`
-  if (slot.kind === 'apps') return tabModel.APPS_TAB_KEY
-  if (slot.kind === 'projects') return tabModel.PROJECTS_TAB_KEY
-  if (slot.kind === 'project') return `project:${slot.id}`
-  if (slot.kind === 'artifact') return `artifact:${slot.id}`
-  if (slot.kind === 'remote-chat') return `remote-chat:${slot.id}`
-  return null
+  return ws.singleScreen ? tabModel.tabKey(ws.singleScreen) : null
 }
 
 // The content currently selected by a mounted surface owner. Real builder
@@ -629,15 +596,7 @@ function focusedSlotSeed(ws) {
   const tab = activeTab?.kind === 'settings'
     ? [...pane.tabs].reverse().find(candidate => candidate.kind !== 'settings')
     : activeTab
-  if (!tab) return null
-  if (tab.kind === 'app') return { kind: 'app', id: String(tab.id) }
-  if (tab.kind === 'chat') return { kind: 'chat', id: String(tab.id) }
-  if (tab.kind === 'apps') return tabModel.appsTab()
-  if (tab.kind === 'projects') return tabModel.projectsTab()
-  if (tab.kind === 'project') return { kind: 'project', id: String(tab.id) }
-  if (tab.kind === 'artifact') return { kind: 'artifact', id: String(tab.id) }
-  if (tab.kind === 'remote-chat') return { kind: 'remote-chat', id: String(tab.id) }
-  return null
+  return tab ?? null
 }
 
 // Hand the focused Builder selection to Standard on every explicit exit. This is
@@ -693,80 +652,29 @@ function remoteChatRoute(tabId, paneId) {
   }
 }
 
-// The legacy `{view, chatId, appId, paneId}` route describing the FOCUSED pane's
-// active tab — the projection `useNavigation` derives its compatibility triple
-// from (design §1 ownership boundary). Numeric app conversion goes through
-// tabModel.tabNavTarget (hard constraint 3), never an independent parse. An
-// empty focused pane resolves to the empty chat surface. The paneId is always
-// the focused pane so a snapshot route carries its own placement hint.
-export function focusedContentRoute(ws) {
-  const paneId = ws.focusedPaneId
-  const pane = ws.panes[paneId]
-  const activeKey = pane?.activeTabKey
-  if (pane && activeKey) {
-    const tab = pane.tabs.find(t => tabModel.tabKey(t) === activeKey)
-    if (tab) {
-      // Settings carries no chat/app id — the focused pane simply shows the
-      // Settings surface. The derived `activeView` reads 'settings' whether that
-      // is a builder tab (here) OR the global overlay; the render tells them
-      // apart via the SEPARATE settingsOverlayOpen flag, never via this route
-      // (design: the overlay must not be conflated with focused-content-is-Settings).
-      if (tab.kind === 'settings') return { view: 'settings', chatId: null, appId: null, paneId }
-      if (tab.kind === 'apps') return { view: 'apps', chatId: null, appId: null, paneId }
-      if (tab.kind === 'projects') return { view: 'projects', chatId: null, appId: null, projectId: null, paneId }
-      if (tab.kind === 'project') return { view: 'project', chatId: null, appId: null, projectId: String(tab.id), paneId }
-      if (tab.kind === 'artifact') {
-        const parsed = tabModel.parseArtifactTabId(tab.id)
-        return {
-          view: 'artifact', chatId: null, appId: null,
-          projectId: parsed ? parsed.projectId : null,
-          artifactRef: String(tab.id), paneId,
-        }
-      }
-      if (tab.kind === 'remote-chat') return remoteChatRoute(tab.id, paneId)
-      const { view, opts } = tabModel.tabNavTarget(tab)
-      if (view === 'canvas') return { view: 'canvas', chatId: null, appId: opts.appId, paneId }
-      return { view: 'chat', chatId: opts.chatId, appId: null, paneId }
-    }
+// Standard and Builder select a different item, but the same tab identity
+// projects the same restorable route in either world.
+function contentRouteForTab(tab, paneId) {
+  const route = { view: 'chat', chatId: null, appId: null, paneId }
+  if (!tab) return route
+  if (tab.kind === 'artifact') return {
+    ...route, view: 'artifact', artifactRef: tab.id,
+    projectId: tabModel.parseArtifactTabId(tab.id)?.projectId ?? null,
   }
-  return { view: 'chat', chatId: null, appId: null, paneId }
+  if (tab.kind === 'remote-chat') return remoteChatRoute(tab.id, paneId)
+  if (tab.kind === 'projects') return { ...route, view: 'projects', projectId: null }
+  const { view, opts } = tabModel.tabNavTarget(tab)
+  return { ...route, view, ...opts }
 }
 
-// The legacy `{view, chatId, appId, paneId}` route describing the SINGLE world's
-// slot (two-worlds design). Numeric app conversion matches focusedContentRoute
-// (tabModel posture: a finite number). An empty/null slot resolves to the empty
-// chat surface — the single world's home screen (design: a deleted/absent slot is
-// explicit empty, never builder focus). The paneId rides the focused pane only as
-// a placement HINT for a later builder open; single-world nav never reads it.
+export function focusedContentRoute(ws) {
+  const pane = ws.panes[ws.focusedPaneId]
+  const tab = pane?.tabs.find(item => tabModel.tabKey(item) === pane.activeTabKey)
+  return contentRouteForTab(tab, ws.focusedPaneId)
+}
+
 export function singleScreenRoute(ws) {
-  const slot = ws.singleScreen
-  const paneId = ws.focusedPaneId
-  if (slot && slot.kind === 'apps') {
-    return { view: 'apps', chatId: null, appId: null, paneId }
-  }
-  if (slot && slot.kind === 'projects') {
-    return { view: 'projects', chatId: null, appId: null, projectId: null, paneId }
-  }
-  if (slot && slot.kind === 'project') {
-    return { view: 'project', chatId: null, appId: null, projectId: String(slot.id), paneId }
-  }
-  if (slot && slot.kind === 'artifact') {
-    const parsed = tabModel.parseArtifactTabId(slot.id)
-    return {
-      view: 'artifact', chatId: null, appId: null,
-      projectId: parsed ? parsed.projectId : null,
-      artifactRef: String(slot.id), paneId,
-    }
-  }
-  if (slot && slot.kind === 'remote-chat') return remoteChatRoute(slot.id, paneId)
-  if (slot && slot.kind === 'app') {
-    const appId = Number(slot.id)
-    if (Number.isFinite(appId)) return { view: 'canvas', chatId: null, appId, paneId }
-  }
-  if (slot && slot.kind === 'chat') {
-    return { view: 'chat', chatId: slot.id, appId: null, paneId }
-  }
-  return { view: 'chat', chatId: null, appId: null, paneId }
+  return contentRouteForTab(ws.singleScreen, ws.focusedPaneId)
 }
 
 // The legacy triple describing what the CURRENT WORLD shows: the single-screen
@@ -821,6 +729,7 @@ function routeItemKey(route) {
   if (route.view === 'apps') return tabModel.APPS_TAB_KEY
   if (route.view === 'projects') return tabModel.PROJECTS_TAB_KEY
   if (route.view === 'project' && route.projectId != null) return `project:${route.projectId}`
+  if (route.view === 'file' && route.filePath != null) return `file:${route.filePath}`
   if (route.view === 'artifact' && route.artifactRef != null) return `artifact:${route.artifactRef}`
   if (route.view === 'remote-chat' && route.remoteChatRef != null) return `remote-chat:${route.remoteChatRef}`
   if (route.view === 'canvas' && route.appId != null) return `app:${route.appId}`
@@ -1270,6 +1179,19 @@ export function focusPane(ws, paneId) {
   return commit(ws, { ...ws, focusedPaneId: paneId })
 }
 
+// Bring a tab to the front of Builder: open it where no pane holds it yet,
+// then activate it and focus its pane. Standard's one screen is its slot,
+// which navigation sets, so Standard comes back unchanged: opening something
+// never switches the owner into Builder or leaves a tab behind.
+export function revealInBuilder(ws, tab) {
+  if (ws.viewMode === 'single') return ws
+  const key = tabModel.tabKey(tab)
+  const next = paneOf(ws, key) ? ws : openTab(ws, tab)
+  const pane = paneOf(next, key)
+  if (!pane) return next
+  return focusPane(setActiveTab(next, pane.id, key), pane.id)
+}
+
 function setSplitRatio(node, splitId, ratio) {
   if (!isSplit(node)) return null
   if (node.id === splitId) return { ...node, ratio: clampRatio(ratio) }
@@ -1363,13 +1285,6 @@ export function flatten(ws) {
 // never computed in two places. Projection is PURE and NEVER mutates ws: it
 // reads the tree/focus and returns positioned rectangles the flat content
 // wrappers are laid into (no reparenting — a move changes only rect vars).
-
-// True when node contains leafId anywhere beneath it.
-function containsLeaf(node, leafId) {
-  if (typeof node === 'string') return node === leafId
-  if (!isSplit(node)) return false
-  return containsLeaf(node.a, leafId) || containsLeaf(node.b, leafId)
-}
 
 // First in-order leaf id of a subtree — the "representative" a compact/phone
 // pair pulls from the sibling subtree when the sibling is itself a split.

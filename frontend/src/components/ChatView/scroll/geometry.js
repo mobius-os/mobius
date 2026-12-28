@@ -323,12 +323,14 @@ function _isTextField(target) {
  * `mode`: an ordinary hold is rebased onto the owner-requests entry worked
  * in. So is following once the owner works in an entry's text box: the block
  * sits in the conversation, so a turn that writes below it while they type
- * would otherwise scroll the box away. A press on a choice keeps following
+ * would otherwise scroll the box away; and once they open or close an entry's
+ * details, which they are reading. A press on a choice keeps following
  * (it goes on to follow the reply the answers start), and a send pin and a
  * question submission keep theirs. Null when nothing changes. */
 export function entryHoldOnWork(scrollEl, mode, target) {
   if (isQuestionSubmissionMode(mode)) return null
-  if (mode?.kind !== 'ANCHOR_AT' && !(mode?.kind === 'FOLLOW_BOTTOM' && _isTextField(target))) return null
+  const works = _isTextField(target) || Boolean(target?.closest?.('[aria-expanded]'))
+  if (mode?.kind !== 'ANCHOR_AT' && !(mode?.kind === 'FOLLOW_BOTTOM' && works)) return null
   const hold = focusAnchorModeFromScroll(scrollEl, target)
   if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
       && Math.abs(hold.offset - mode.offset) <= 0.5)) return null
@@ -379,7 +381,7 @@ export function anchorModeForElement(scrollEl, target) {
  * overlay, so its native caret reveal can stop underneath it. This derives the
  * required scrollTop without writing it; the controller still commits through
  * its ordinary mode funnel. If the editor is taller than the usable region,
- * its caret-bearing bottom edge wins. */
+ * its caret-bearing bottom edge wins; with `fromTop`, its first line stays. */
 export function modeForInlineEditorReveal({
   scrollEl,
   editor,
@@ -387,6 +389,7 @@ export function modeForInlineEditorReveal({
   visibleBottom,
   gap = 8,
   beforeTypingScrollTop = null,
+  fromTop = false,
 }) {
   if (!scrollEl || !editor
       || !Number.isFinite(visibleTop)
@@ -417,6 +420,7 @@ export function modeForInlineEditorReveal({
   let clientDelta = 0
   if (rect.bottom > bottomLimit) {
     clientDelta = rect.bottom - bottomLimit
+    if (fromTop) clientDelta = Math.max(0, Math.min(clientDelta, rect.top - topLimit))
   } else if (editorHeight <= usableHeight && rect.top < topLimit) {
     clientDelta = rect.top - topLimit
   }

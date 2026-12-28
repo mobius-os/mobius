@@ -8,7 +8,12 @@ that request into a ``streamGenerateContent`` body for Google's Gemini API.
 Gemini's thought signatures must return with the function calls they came
 with. The stream translator stores them in a reasoning item's
 ``encrypted_content``, which the engine replays verbatim (``store`` is false),
-so the relay keeps no state between requests.
+so the relay keeps no state between requests. Gemini rejects the whole request
+when the first call of a step lacks its signature, which would strand the chat
+for good; such a call (from history recorded before the signature travelled
+with it) gets Google's documented validator-skip value. Google documents the
+check for the current turn only, but models also apply it to earlier turns,
+so every unsigned call is covered.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ from typing import Any
 # ``<namespace>.<name>`` and is split back by the stream translator.
 NAMESPACE_SEPARATOR = "."
 SIGNATURE_MARKER = "gemini_signatures"
+# Google's documented stand-in for a signature that history no longer holds.
+SKIP_SIGNATURE = "skip_thought_signature_validator"
 
 # Responses effort -> Gemini thinking level. A model's declared effort levels
 # are its documented thinking levels, so they pass through unchanged; any other
@@ -125,7 +132,24 @@ def _contents(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
       contents[-1]["parts"].extend(parts)
     else:
       contents.append({"role": role, "parts": parts})
+  _sign_unsigned_calls(contents)
   return contents
+
+
+def _sign_unsigned_calls(contents: list[dict[str, Any]]) -> None:
+  """Give every replayed function call a signature Gemini accepts.
+
+  Gemini validates the first call of each step, but replay cannot always tell
+  steps apart: a call left without a result by an interrupted attempt merges
+  with the next step's call into one model content. So every unsigned call is
+  covered, not only the first of each content.
+  """
+  for content in contents:
+    if content["role"] != "model":
+      continue
+    for part in content["parts"]:
+      if "functionCall" in part and not part.get("thoughtSignature"):
+        part["thoughtSignature"] = SKIP_SIGNATURE
 
 
 def _item_parts(

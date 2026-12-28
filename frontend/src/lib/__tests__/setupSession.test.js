@@ -72,20 +72,8 @@ test('getResumeStep clears retired or unknown step values', () => {
   assert.equal(localStorageStub.getItem('setup-step'), null)
 })
 
-test('saveStep writes provider step', () => {
-  setupSession.saveStep('provider')
-  assert.equal(localStorageStub.getItem('setup-step'), 'provider')
-})
-
-test('saveStep is a no-op for "account"', () => {
-  // The 'account' step has no token yet — nothing meaningful to
-  // resume to. Persisting it would just confuse the next visit.
-  setupSession.saveStep('account')
-  assert.equal(localStorageStub.getItem('setup-step'), null)
-})
-
 test('clearResumeStep removes the saved step', () => {
-  setupSession.saveStep('provider')
+  localStorageStub.setItem('setup-step', 'provider')
   setupSession.clearResumeStep()
   assert.equal(localStorageStub.getItem('setup-step'), null)
 })
@@ -124,7 +112,7 @@ test('Safari ITP — storage that throws does not crash any helper', async () =>
   await reloadModule()
   // None of these should throw.
   assert.equal(setupSession.getResumeStep(), null)
-  setupSession.saveStep('provider')
+  localStorageStub.setItem('setup-step', 'provider')
   setupSession.clearResumeStep()
   setupSession.setInProgress(true)
   assert.equal(setupSession.isInProgress(), true)  // module-level let still works

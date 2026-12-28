@@ -10,9 +10,6 @@ import {
   folderState, hostStore, publish, publishFolders,
 } from './hostState.js'
 
-export const SHARED_FOLDER_COMMAND_EVENT = 'shared_folder_command'
-export const SHARED_FOLDER_ACTIVITY_EVENT = 'shared_folder_activity'
-export const SHARED_FOLDER_PAUSE_EVENT = 'shared_folder_pause'
 const CHANNEL_NAME = 'mobius-shared-folders'
 const EDIT_OPERATIONS = new Set(['write', 'move', 'mkdir', 'bin'])
 const ACTIVITY_VISIBLE_MS = 6000

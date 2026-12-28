@@ -7,6 +7,10 @@ and a Stable instance at a release is named by that release. Nothing here
 fetches: each view reads what the last check recorded.
 """
 
+import os
+import subprocess
+import tempfile
+import time
 from contextlib import contextmanager
 
 import pytest
@@ -25,11 +29,9 @@ def _head(platform) -> str:
   return _git(platform, "rev-parse", "HEAD").stdout.strip()
 
 
-def _local(
-  head, comparison, commits=0, files=0, insertions=0, deletions=0, uncommitted=False,
-) -> dict:
+def _local(head, comparison, commits=0, files=0, insertions=0, deletions=0) -> dict:
   return {
-    "head_sha": head, "comparison_sha": comparison, "commits": commits, "uncommitted": uncommitted,
+    "head_sha": head, "comparison_sha": comparison, "commits": commits,
     "files": files, "insertions": insertions, "deletions": deletions, "left_out": [],
   }
 
@@ -87,9 +89,7 @@ def test_an_available_update_is_behind_not_a_local_change(clone_env, published):
   assert view["running"]["sha"] == installed
   assert view["running"]["behind"] == 1
   # The uncommitted file counts as a changed file, not as a change.
-  assert _counts(view) == _local(
-    local, installed, commits=1, files=2, insertions=2, uncommitted=True,
-  )
+  assert _counts(view) == _local(local, installed, commits=1, files=2, insertions=2)
 
   shown = _diff(platform, view)
 
@@ -305,7 +305,7 @@ def test_a_nested_checkout_without_a_commit_is_left_out_and_named(clone_env, pub
 
   assert view["local_unavailable"] is None
   assert _counts(view) == {
-    **_local(installed, installed, files=1, insertions=1, uncommitted=True), "left_out": ["child/", "drafts/inner/"],
+    **_local(installed, installed, files=1, insertions=1), "left_out": ["child/", "drafts/inner/"],
   }
   shown = _diff(platform, view)
   assert [item["path"] for item in shown["files"]] == ["notes.txt"]
@@ -321,3 +321,30 @@ def test_a_nested_checkout_without_a_commit_is_left_out_and_named(clone_env, pub
     _diff(platform, view)
   committed = platform_version.version_view(platform)["local"]
   assert committed["files"] == 2 and committed["left_out"] == ["drafts/inner/"]
+
+
+def test_a_rewrite_in_the_index_tick_is_read_from_disk(clone_env, published):
+  """A tracked file rewritten at the same size, in the very tick the index was
+  written, has a timestamp Git cannot trust ("racily clean"), so it must read
+  the file. Both timestamps are pinned to one past second, so no real clock
+  decides it; ``checkStat minimal`` stands in for a file system too coarse to
+  tell the two writes apart."""
+  _origin, platform = clone_env
+  _git(platform, "config", "core.checkStat", "minimal")
+  path = platform / "backend/app/foo.py"
+  tick = (time.time_ns() // 10**9 - 60) * 10**9
+  path.write_text("VALUE = 'OLD'\n")
+  os.utime(path, ns=(tick, tick))
+  _git(platform, "add", "backend/app/foo.py")
+  _git(platform, "commit", "-q", "-m", "the version the index records")
+  path.write_text("VALUE = 'NEW'\n")
+  os.utime(path, ns=(tick, tick))
+  os.utime(platform / ".git/index", ns=(tick, tick))
+
+  shown = platform_version.version_view(platform)["local"]["tree_sha"]
+
+  with tempfile.TemporaryDirectory() as tmp:  # hashed trusting no stat cache
+    env = {**os.environ, "GIT_INDEX_FILE": f"{tmp}/index"}
+    for args in (("add", "-A", "."), ("write-tree",)):
+      done = subprocess.run(["git", "-C", str(platform), *args], env=env, capture_output=True, text=True, check=True)
+  assert shown == done.stdout.strip()

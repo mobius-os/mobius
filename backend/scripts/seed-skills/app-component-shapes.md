@@ -40,7 +40,9 @@ The blocks share one quiet default so the app's own composition can lead:
   `var(--strong-fg, var(--bg))` circle; `--accent` stays for unread dots,
   count badges, progress, spinners, focus rings and brand marks;
 - every `:hover` sits inside `@media (hover: hover)`, so a tap never leaves a
-  stuck hover state on touch.
+  stuck hover state on touch;
+- text and the control opposite it share one centre line, and controls in one
+  list share a height, text size and outline.
 
 ---
 

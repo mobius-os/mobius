@@ -15,10 +15,6 @@ export function rebuildAwaitingHostHelper(status) {
   return rebuildIsActive(status) && status?.code === 'host_helper_unclaimed'
 }
 
-export function rebuildPollShouldContinue(status) {
-  return status === null || rebuildIsActive(status)
-}
-
 export function rebuildRequestOutcome(status, { reviewedUpdate = false } = {}) {
   const state = typeof status?.state === 'string' ? status.state : ''
   const cutoverAccepted = rebuildIsActive(status) || state === 'succeeded'

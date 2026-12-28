@@ -153,6 +153,7 @@ import {
   readingPositionFor,
   writeReadingPosition,
 } from './scroll/readingPositions.js'
+import { restingFootHeight } from './footHeight.js'
 
 
 // Mount/gesture timing belongs to the browser coordinator, not scroll policy.
@@ -756,12 +757,17 @@ export default function useScrollMode({
     resumeLayoutAfterGestureRef.current?.()
   }, [])
 
-  const captureSendIntent = useCallback(({
+  // The decision a send makes, read without settling anything. An action that
+  // waits before it sends (Fast-forward waits for the queued row's save) reads
+  // it at the press and passes it to captureSendIntent as `previousIntent`: a
+  // live reply can grow under a held view during the wait, and the reader
+  // chose where they were when they pressed. Real movement after the press
+  // starts a newer reader intent, which then decides from current geometry.
+  const readSendIntent = useCallback(({
     canPin = true,
     isFirstUserMsg = false,
     previousIntent = null,
   } = {}) => {
-    transientSearchRevealRef.current = false
     const readerIntentVersion = readerIntentVersionRef.current
     const willPinNow = canPin && shouldPinSend({
       scrollEl: scrollRef.current,
@@ -781,9 +787,15 @@ export default function useScrollMode({
       }),
       readerIntentVersion,
     }
+    return intent
+  }, [scrollRef])
+
+  const captureSendIntent = useCallback((options = {}) => {
+    transientSearchRevealRef.current = false
+    const intent = readSendIntent(options)
     supersedePendingReaderGesture()
     return intent
-  }, [scrollRef, supersedePendingReaderGesture])
+  }, [readSendIntent, supersedePendingReaderGesture])
 
   const sendIntentIsCurrent = useCallback(intent => (
     !!intent
@@ -832,6 +844,24 @@ export default function useScrollMode({
       'send:queue-freeze',
     )
   }, [scrollRef, transitionMode])
+
+  // Resume replaces its own recovery card with a one-line notice and the
+  // resumed reply's first row, which can be shorter. A reader holding a
+  // position at the tail (where the paused-turn nudge lands) would see the
+  // browser clamp the text down by that difference. Take the queued send's
+  // transient submission hold instead: its exact reachability deficit keeps
+  // the visible text still until the reply grows into it or the reader moves.
+  // Follow and pins keep their own layout ownership.
+  const holdForResume = useCallback(() => {
+    if (modeRef.current?.kind !== 'ANCHOR_AT') return modeRef.current
+    settlePendingReaderGestureRef.current?.()
+    supersedePendingReaderGesture()
+    readerLocationExplicitRef.current = true
+    return transitionMode(
+      modeForQueuedSubmission(scrollRef.current, modeRef.current),
+      'resume:hold',
+    )
+  }, [scrollRef, supersedePendingReaderGesture, transitionMode])
 
   const prepareQuestionSubmission = useCallback((questionCard) => {
     // Preserve a real reader scroll that may have positioned the card just
@@ -1166,6 +1196,23 @@ export default function useScrollMode({
     applyExplicitReaderMode(scrollEl, nextMode, 'reader:attention-nudge-question-top')
   }, [applyExplicitReaderMode, revealConversationTail, scrollRef])
 
+  // Part of a reply the reader just opened, or that grew under their hands:
+  // moved only as far as it takes to clear the composer, from its first line.
+  // One already in view leaves the reader's place alone, and so does one that
+  // grew (`grown`) after they scrolled its first line away.
+  const revealOpenedPart = useCallback((partEl, { grown = false } = {}) => {
+    const scrollEl = scrollRef.current
+    const scrollRect = scrollEl?.getBoundingClientRect()
+    if (!scrollRect || !partEl) return
+    const visibleBottom = Math.min(scrollRect.bottom, footRef.current?.getBoundingClientRect().top ?? Infinity)
+    const { top } = partEl.getBoundingClientRect()
+    if (grown && (top < scrollRect.top || top > visibleBottom)) return
+    const nextMode = modeForInlineEditorReveal({
+      scrollEl, editor: partEl, visibleTop: scrollRect.top, visibleBottom, fromTop: true,
+    })
+    if (nextMode) applyExplicitReaderMode(scrollEl, nextMode, 'reader:opened-part')
+  }, [applyExplicitReaderMode, footRef, scrollRef])
+
   // The jump-to-latest control: unlike the question/resume nudges (which only
   // reveal a card as a settled hold), tapping "jump to latest" is an explicit
   // request to RESUME following, matching use-stick-to-bottom's scrollToBottom.
@@ -1449,7 +1496,7 @@ export default function useScrollMode({
         deferLayoutUntilReaderYields(authorityVersion)
         return
       }
-      const composerHeight = footRef.current?.offsetHeight
+      const composerHeight = footRef.current ? restingFootHeight(footRef.current) : undefined
       if (chatRef.current && Number.isFinite(composerHeight)) {
         chatRef.current.style.setProperty('--composer-h', `${composerHeight}px`)
       }
@@ -1889,7 +1936,8 @@ export default function useScrollMode({
     // the block and entries added, reworded or settled around it never move
     // it on screen (focusAnchorModeFromScroll). An ordinary hold is rebased in
     // place, and so is following once they work in an entry's text box (a
-    // turn writing below the block would scroll it away); a press on a choice
+    // turn writing below the block would scroll it away) or open its details;
+    // a press on a choice
     // keeps following, so the reply the answers start is followed. A send pin
     // and a question submission keep theirs.
     const holdWorkedEntry = (event) => {
@@ -2877,6 +2925,7 @@ export default function useScrollMode({
     capturePaginationRequest,
     preparePaginationPrepend,
     restorePaginationPrepend,
+    readSendIntent,
     captureSendIntent,
     commitSendIntent,
     cancelQuestionSubmission,
@@ -2884,12 +2933,14 @@ export default function useScrollMode({
     freezeForegroundReturn,
     freezeQuestionSubmission,
     freezeQueuedSubmission,
+    holdForResume,
     resumeQuestionSubmissionOnResponse,
     resumeFollowAfterEntryAnswer,
     endEntryHoldForSubmit,
     followEntryAnswerResponse,
     revealConversationTail,
     revealPendingQuestion,
+    revealOpenedPart,
     revealAnchor,
     reenterSavedLocation,
     reapplyActiveMode,

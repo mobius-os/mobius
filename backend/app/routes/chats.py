@@ -35,6 +35,7 @@ from app import (
   chat_search,
   drawer_pins,
   models,
+  project_agent_access,
   project_guest_chats,
   providers,
   questions,
@@ -132,6 +133,7 @@ from app.tool_output_storage import (
 )
 from app.usage_metrics import (
   CHAT_TOKEN_FIELDS,
+  cost_is_estimate,
   run_usage_quality,
   summarize_chat_run_tokens,
 )
@@ -438,12 +440,12 @@ class ChatCreate(ChatUpdate):
 def _project_ref_for_chat(db: Session, chat) -> dict | None:
   """Live project membership for one chat, or None.
 
-  Folds both membership shapes the drawer query joins on: the current
-  ``Chat.project_id`` link and the legacy ``Project.chat_id`` primary-chat link
-  a not-yet-backfilled row may still carry. A soft-deleted project is excluded,
-  so its chip never appears.
+  Membership is the chat's ``Chat.project_id`` link, as in the drawer query. A
+  soft-deleted project is excluded, so its chip never appears.
   """
   project_id = getattr(chat, "project_id", None)
+  if not project_id:
+    return None
   row = (
     db.query(
       models.Project.id,
@@ -453,8 +455,7 @@ def _project_ref_for_chat(db: Session, chat) -> dict | None:
     )
     .filter(
       models.Project.deleted_at.is_(None),
-      (models.Project.id == project_id)
-      | (models.Project.chat_id == chat.id),
+      models.Project.id == project_id,
     )
     .first()
   )
@@ -1137,6 +1138,9 @@ def _chat_detail_response(
     # project files activates only for a chat that belongs to a live project.
     "project": _project_ref_for_chat(db, chat),
     "branch_origin": _branch_origin_ref(db, chat),
+    # How many of the first messages a shared project's agent never got
+    # (0: all known); the transcript marks where they end.
+    "agent_unseen_count": project_agent_access.unseen_messages(db, chat, len(coordinates)),
     # Retry the existing delegated attempt, never an independent owner turn;
     # anything else a helper's recovery card needs is done in its parent.
     "helper_delegation_id": (helper or {}).get("delegation_id"),
@@ -1420,13 +1424,11 @@ def list_chats(
   # as every row change (transcript_rows), so this hot query never reads a
   # transcript.
   # Recents now INCLUDES project chats, each carrying its project so the drawer
-  # can render a project chip. The LEFT JOIN attaches the owning live project by
-  # either membership shape — the current ``Chat.project_id`` link OR the legacy
-  # ``Project.chat_id`` primary-chat link a not-yet-backfilled row may still
-  # carry — and its ``deleted_at IS NULL`` guard means a soft-deleted project
-  # never supplies a chip (and its chats are already tombstoned by the cascade,
-  # so they do not appear at all). Project identity columns are labelled to
-  # avoid colliding with the ``Chat.id`` projection.
+  # can render a project chip. The LEFT JOIN attaches the owning live project
+  # through ``Chat.project_id``, and its ``deleted_at IS NULL`` guard means a
+  # soft-deleted project never supplies a chip (and its chats are already
+  # tombstoned by the cascade, so they do not appear at all). Project identity
+  # columns are labelled to avoid colliding with the ``Chat.id`` projection.
   q = db.query(
     models.Chat.id,
     models.Chat.title,
@@ -1450,10 +1452,7 @@ def list_chats(
     models.Project.color.label("project_color"),
   ).outerjoin(
     models.Project,
-    (
-      (models.Chat.project_id == models.Project.id)
-      | (models.Project.chat_id == models.Chat.id)
-    )
+    (models.Chat.project_id == models.Project.id)
     & models.Project.deleted_at.is_(None),
   ).filter(
     models.Chat.deleted_at.is_(None),
@@ -2164,8 +2163,8 @@ def _apply_chat_patch(
     # attached to an update resolver or an auto-filed Goal chat.
     existing = _coerce_agent_settings(chat.agent_settings_json)
     lifecycle = {key: existing[key] for key in (
-      "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
-      "recent_context",
+      "_app_update_resolver_batch", "archive_on_goal_complete",
+      chat_archive.FILE_WHEN_FINISHED, "drawer_hidden", "recent_context",
     ) if key in existing}
     provider = chat.provider or "claude"
     try:
@@ -2310,6 +2309,7 @@ def _apply_chat_patch(
           raise HTTPException(
             status_code=409, detail="Restore this chat before pinning it.",
           )
+        chat_archive.keep_pinned_chat(db, chat)
       elif not superseded:
         chat.pinned_at = None
       db.commit()
@@ -2994,12 +2994,9 @@ def get_chat_agent_context(
     "system_prompt": parts.system_prompt,
     "system_prompt_source": parts.system_prompt_source,
     "system_prompt_origin": parts.system_prompt_origin,
-    # `memory_block` remains as a compatibility alias for an older shell. The
-    # owner-facing name is now precise: this is only bounded recent-chat
-    # continuity, never knowledge-graph memory.
+    # Only bounded recent-chat continuity, never knowledge-graph memory.
     "recent_chats": parts.recent_chats,
     "recent_chat_entries": parts.recent_chat_entries,
-    "memory_block": parts.recent_chats,
     "app_context": parts.app_context,
     "app_report": parts.app_report,
     "compaction_brief": parts.compaction_brief,
@@ -3067,13 +3064,15 @@ def get_chat_usage(
     .all()
   )
   token_summary = summarize_chat_run_tokens(runs)
-  costs = [float(run.cost_usd) for run in runs if run.cost_usd is not None]
+  priced = [run for run in runs if run.cost_usd is not None]
+  costs = [float(run.cost_usd) for run in priced]
 
   return {
     "chat_id": chat_id,
     "coverage": {
       **token_summary["coverage"],
       "runs_with_cost": len(costs),
+      "runs_with_estimated_cost": sum(cost_is_estimate(run.usage_json) for run in priced),
     },
     "totals": {
       **token_summary["totals"],
@@ -3088,6 +3087,7 @@ def get_chat_usage(
         "started_at": run.started_at,
         "ended_at": run.ended_at,
         "cost_usd": run.cost_usd,
+        "cost_estimated": run.cost_usd is not None and cost_is_estimate(run.usage_json),
         **{field: getattr(run, field) for field in CHAT_TOKEN_FIELDS},
         "model_context_window": run.model_context_window,
         "usage": run.usage_json,

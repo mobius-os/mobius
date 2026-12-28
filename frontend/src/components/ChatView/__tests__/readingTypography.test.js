@@ -16,6 +16,8 @@ const STYLES = [
   'components/ChatView/ChatView.css',
   'components/ChatView/markdown.css',
   'components/ChatView/MarkdownComposer.css',
+  'components/ui/IconStrip.css',
+  'components/navigationIcons.css',
   'components/Drawer/Drawer.css',
 ]
 const { skip, launch } = await findChromium('the reading typography test')
@@ -142,8 +144,8 @@ test('drawer selection adds ink without moving glyphs or rows', { skip }, async 
   assert.equal(active.weight, '400')
   assert.equal(active.stroke, '0.6px')
   assert.equal(plain.stroke, '0px')
-  // A primary action keeps its one weight as the current view.
-  assert.equal(settings.stroke, '0px')
+  // Every menu item marks selection the same way, on top of its own weight.
+  assert.equal(settings.stroke, '0.6px')
   assert.equal(active.textWidth, plain.textWidth)
   assert.equal(active.rowHeight, plain.rowHeight)
 
@@ -153,6 +155,34 @@ test('drawer selection adds ink without moving glyphs or rows', { skip }, async 
   assert.equal(phoneActive.weight, '400')
   assert.equal(phoneActive.stroke, '0.6px')
   assert.equal(phonePlain.stroke, '0px')
-  assert.equal(phoneSettings.stroke, '0px')
+  assert.equal(phoneSettings.stroke, '0.6px')
   assert.equal(phoneActive.textWidth, phonePlain.textWidth)
+})
+
+test('drawer rows and section headings start their labels on one line', { skip }, async () => {
+  const icon = (size, className = '') => `<svg class="${className}" width="${size}" height="${size}" viewBox="0 0 24 24"><path d="M2 2h20v20H2z"/></svg>`
+  for (const width of [390, 1440]) {
+    await open({ width })
+    const starts = await page.evaluate(html => {
+      document.querySelector('.drawer').innerHTML = html
+      return [...document.querySelectorAll('[data-label]')].map(label => Math.round(label.getBoundingClientRect().left))
+    }, `
+      <button class="drawer__item drawer__item--new"><span class="drawer__item-icon">${icon(18, 'navigation-action-icon')}</span><span class="drawer__item-text" data-label>New chat</span></button>
+      <section class="drawer__apps-card"><div class="icon-strip__header"><h2 class="icon-strip__title"><button class="drawer__apps-card-open">${icon(16, 'drawer__section-icon')}<span class="drawer__apps-card-name" data-label>Apps</span></button></h2></div></section>
+      <div class="drawer__label drawer__label--section">${icon(16, 'drawer__section-icon')}<span data-label>Pinned</span></div>
+      <div class="drawer__label drawer__tabs"><button class="drawer__tab">${icon(16, 'drawer__section-icon')}<span class="drawer__tab-name" data-label>Recents</span></button></div>`)
+    assert.equal(new Set(starts).size, 1, `${width}px: ${starts}`)
+  }
+})
+
+test('outline glyphs keep their own line under the drawer\'s icon weight, and thicken with their row', { skip }, async () => {
+  await open({ width: 1440 })
+  const [filled, outline, selected] = await page.evaluate(html => {
+    document.querySelector('.drawer').innerHTML = html
+    return [...document.querySelectorAll('circle')].map(shape => parseFloat(getComputedStyle(shape).strokeWidth))
+  }, [['', ''], ['lucide', ''], ['lucide', ' drawer__item--active']].map(([family, active]) => `
+    <button class="drawer__item${active}"><span class="drawer__item-icon"><svg class="${family} navigation-action-icon" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg></span></button>`).join(''))
+  assert.ok(filled < 0.5, `a hairline around a filled glyph: ${filled}`)
+  assert.ok(outline > 1.3, `an outline glyph's whole line: ${outline}`)
+  assert.ok(selected > outline)
 })

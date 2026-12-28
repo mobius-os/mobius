@@ -10,7 +10,7 @@ import {
   sameImageReference,
   savedStepImageReference,
   servedImageReference,
-  toolImageReference,
+  storedImageReference,
   viewedSnapshotReference,
 } from '../toolImageResult.js'
 
@@ -124,12 +124,36 @@ test('a viewed agent-scratch image resolves only for the same chat', () => {
     chatId: 'chat-123',
     filename: 'renders/preview one.png',
   })
-  assert.deepEqual(servedImageReference(JSON.stringify({ path }), 'chat-123'),
-    scratchImageReference(path, 'chat-123'))
   assert.equal(scratchImageReference(path, 'another-chat'), null)
   assert.equal(scratchImageReference(path, ''), null)
   assert.equal(scratchImageReference('/data/agent-scratch-other/chat-123/a.png', 'chat-123'), null)
 })
+
+test('a scratch path is previewed only by a finished view that kept no picture of its own', () => {
+  const input = '/data/agent-scratch/chat-123/shot.png'
+  const file = scratchImageReference(input, 'chat-123')
+  assert.equal(servedImageReference(input, 'chat-123'), null, 'its name may hold another picture by now')
+  const codexView = { input, status: 'done', tool_use_id: 'exec-1' }
+  assert.deepEqual(storedImageReference(codexView, 'chat-123'), file)
+  assert.equal(storedImageReference({ ...codexView, status: 'running' }, 'chat-123'), null,
+    'the agent may still be writing it')
+  assert.equal(storedImageReference({ ...codexView, output_truncated: true }, 'chat-123').kind, 'stored')
+  assert.equal(storedImageReference({ ...codexView, output: 'File not found' }, 'chat-123'), null)
+})
+
+test('a path that climbs out of its folder never becomes a request address', () => {
+  for (const file of [
+    '../../../../api/apps/x.png', 'renders/../../x.png', '..', '.', './a.png', 'a//b.png', 'renders/',
+  ]) {
+    assert.equal(scratchImageReference(`/data/agent-scratch/chat-123/${file}`, 'chat-123'), null, file)
+  }
+  for (const file of ['..', '.']) {
+    assert.equal(chatImageReference(`/data/chats/chat-123/media/${file}`), null, file)
+  }
+  // Dots inside a name are ordinary.
+  assert.equal(scratchImageReference('/data/agent-scratch/chat-123/a..b/..c.png', 'chat-123').filename, 'a..b/..c.png')
+})
+
 test('a base64 image result is an explicit fallback for non-chat paths', () => {
   const output = JSON.stringify({
     type: 'image',
@@ -144,28 +168,38 @@ test('a base64 image result is an explicit fallback for non-chat paths', () => {
     { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' },
   )
   // The tool's own result carries the bytes the provider received.
-  assert.deepEqual(
-    toolImageReference('/tmp/visual.png', output, 'chat-123'),
-    { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' },
-  )
+  for (const input of ['/tmp/visual.png', '/var/tmp/visual.png', '/data/apps/example-app/icon.png']) {
+    assert.deepEqual(
+      storedImageReference({ input, output, status: 'done' }, 'chat-123'),
+      { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' },
+    )
+  }
   // A read that returned text is never shown as an image.
-  assert.equal(toolImageReference('/tmp/visual.png', 'File not found', 'chat-123'), null)
-  assert.deepEqual(
-    toolImageReference('/var/tmp/visual.png', output, 'chat-123'),
-    { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' },
-  )
+  assert.equal(storedImageReference({ input: '/tmp/visual.png', output: 'File not found', status: 'done' }, 'chat-123'), null)
   assert.equal(
     servedImageReference('/data/apps/example-app/icon.png'),
     null,
     'editable app files are not replaced by a potentially different runtime asset',
   )
-  assert.deepEqual(
-    toolImageReference('/data/apps/example-app/icon.png', output),
-    { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' },
-  )
 })
 
-test('chat files win over duplicated base64 and unsafe result types are rejected', () => {
+test('a finished view keeps its own stored picture as a source after its file is gone', () => {
+  const excerpt = '{"type": "image", "source": {"type": "base64", "data": "iVBORw0…'
+  const step = { status: 'done', tool_use_id: 'tu_1', output_truncated: true, output: excerpt }
+  assert.deepEqual(storedImageReference(step, 'chat-123'), { kind: 'stored', chatId: 'chat-123', filename: 'tu_1' })
+  assert.deepEqual(storedImageReference({ ...step, output: undefined }, 'chat-123')?.filename, 'tu_1',
+    'a saved chat loads its steps without the excerpt')
+  assert.equal(storedImageReference({ ...step, status: 'running' }, 'chat-123'), null, 'the full result is not saved yet')
+  assert.equal(storedImageReference({ ...step, output: 'File not found' }, 'chat-123'), null, 'a failed read has no picture')
+  assert.equal(storedImageReference(step, ''), null)
+  // A small result is already complete in the transcript.
+  assert.deepEqual(storedImageReference({
+    status: 'done',
+    output: '{"type":"image","source":{"type":"base64","data":"aGVsbG8=","media_type":"image/png"}}',
+  }, 'chat-123'), { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' })
+})
+
+test('unsafe result types are rejected', () => {
   const unsafe = JSON.stringify({
     type: 'image',
     source: {
@@ -174,10 +208,6 @@ test('chat files win over duplicated base64 and unsafe result types are rejected
       media_type: 'image/svg+xml',
     },
   })
-  assert.deepEqual(
-    toolImageReference('/data/chats/c/media/safe.png', unsafe),
-    { kind: 'chat', chatId: 'c', collection: 'media', filename: 'safe.png' },
-  )
   assert.equal(inlineImageReference(unsafe), null)
   assert.equal(inlineImageReference('{"type":"image"'), null)
 })
@@ -248,9 +278,8 @@ test('a screenshot step renders its recorded chat-media file without its stored 
     filename: 'shot-1791457803253833437.png',
   }
   const step = { savedImage: 'shot-1791457803253833437.png' }
-  // Served means ToolBlock skips the stored-result download entirely.
+  // Served means ToolBlock loads the stored result only when this file fails.
   assert.deepEqual(servedImageReference('app_id=9', 'chat-123', step), saved)
-  assert.deepEqual(toolImageReference('route=/shell/?app=9', undefined, 'chat-123', step), saved)
 })
 
 test('a recorded screenshot name never escapes this chat\'s media', () => {

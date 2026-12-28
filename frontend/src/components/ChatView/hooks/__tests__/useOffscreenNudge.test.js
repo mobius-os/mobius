@@ -27,8 +27,9 @@ function withObserverSpy(run) {
   const original = globalThis.IntersectionObserver
   const created = []
   class SpyObserver {
-    constructor(callback) {
+    constructor(callback, options) {
       this.callback = callback
+      this.options = options
       this.observed = []
       this.disconnected = false
       created.push(this)
@@ -87,6 +88,20 @@ test('observer delivery requires positive visible area', () => {
     isIntersecting: false,
     intersectionRatio: 0,
   }), true)
+})
+
+test('a target behind the cover is offscreen, before and after the observer reports', () => {
+  withObserverSpy(created => {
+    const scrollRef = { current: elementAt(100, 500) }
+    const coverRef = { current: elementAt(400, 500) }
+    const { result, rerender } = renderHook(
+      useOffscreenNudge, scrollRef, true, elementAt(410, 430), coverRef,
+    )
+    assert.equal(result.current, true)
+    assert.equal(created.at(-1).options.rootMargin, '0px 0px -100px 0px')
+    rerender(scrollRef, true, elementAt(370, 390), coverRef)
+    assert.equal(result.current, false, 'just above the cover is in view')
+  })
 })
 
 test('mount computes committed geometry before observer delivery', () => {

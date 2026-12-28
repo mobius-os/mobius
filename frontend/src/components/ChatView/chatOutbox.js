@@ -1,6 +1,7 @@
 import { clear, createStore, del, entries, get, update } from 'idb-keyval'
 import { sendDraftIdentity } from './sendAttemptIdentity.js'
 import { stripAugmentation } from './msgText.js'
+import { attachmentKeys } from './chatAttachmentPayload.js'
 
 // Durable owner intent for the two ordinary chat writes: sending a message and
 // answering a question. useStreamConnection records the complete POST body here
@@ -222,7 +223,9 @@ const ATTACHMENTS_AWAITING_UPLOAD = 'awaiting-upload'
 
 function bodyWithAttachments(body, attachments, files) {
   if (files?.length) return { ...body, attachments: [...attachments, ATTACHMENTS_AWAITING_UPLOAD] }
-  return attachments.length ? { ...body, attachments } : body
+  if (attachments.length) return { ...body, attachments }
+  const { attachments: _none, ...rest } = body
+  return rest
 }
 
 export function outboxUploadedAttachments(record) {
@@ -382,7 +385,9 @@ async function withIdleReplayLock(mutate) {
   }
 }
 
-export async function editLocalIntent(cid, { content, attachments = [], files = [], ...owner } = {}) {
+// `removed` holds attachmentKeys() of the message's own files, counted across
+// its uploaded files and then its local ones, the order its queued row shows.
+export async function editLocalIntent(cid, { content, attachments = [], files = [], removed = [], ...owner } = {}) {
   if (typeof content !== 'string') return { status: 'invalid' }
   return withIdleReplayLock(async () => {
     try {
@@ -397,8 +402,15 @@ export async function editLocalIntent(cid, { content, attachments = [], files = 
           || body.continuation != null
           || stripAugmentation(body.content) !== body.content.trim()
         ) return { status: 'unsupported' }
-        const nextAttachments = [...outboxUploadedAttachments(record), ...attachments]
-        const nextFiles = [...(record.files || []), ...files]
+        const uploaded = outboxUploadedAttachments(record)
+        const local = record.files || []
+        const keys = attachmentKeys([...uploaded, ...local])
+        const nextAttachments = [
+          ...uploaded.filter((_, index) => !removed.includes(keys[index])), ...attachments,
+        ]
+        const nextFiles = [
+          ...local.filter((_, index) => !removed.includes(keys[uploaded.length + index])), ...files,
+        ]
         if (!content.trim() && !nextAttachments.length && !nextFiles.length) return { status: 'invalid' }
         return {
           status: 'saved',

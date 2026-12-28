@@ -1265,9 +1265,18 @@ def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
   now = time.monotonic()
   if cached is None or now >= cached.next_check_at:
     return None
+  if not cached.stale and cached.snapshot.get("state") == "ready":
+    # A reset can fall inside the fresh hold. Let the first reader after
+    # it refresh under the usual lock, without shortening refusal backoff.
+    if not _snapshot_resets_are_current(cached.snapshot):
+      return None
   if cached.stale and not _stale_reading_is_servable(cached, now):
     # Still inside a refusal backoff, but the old reading has expired.
-    return {**_unavailable(cached.snapshot.get("plan_label")), "stale": False}
+    return {
+      **_unavailable(cached.snapshot.get("plan_label")),
+      "stale": False,
+      "refused": cached.consecutive_refusals > 0,
+    }
   snapshot = copy.deepcopy(cached.snapshot)
   snapshot["stale"] = cached.stale
   return snapshot
@@ -1280,15 +1289,38 @@ def _snapshot_resets_are_current(
 ) -> bool:
   """Never carry an observation across a provider allowance reset."""
   current = now or datetime.now(UTC)
-  for window in snapshot.get("windows", []):
-    if not isinstance(window, dict):
-      continue
-    normalized = _reset_iso(window.get("resets_at"))
-    if normalized is None:
-      continue
-    if datetime.fromisoformat(normalized) <= current:
-      return False
-  return True
+  return not any(
+    _window_has_reset(window, current)
+    for window in snapshot.get("windows", [])
+  )
+
+
+def _window_has_reset(window: Any, current: datetime) -> bool:
+  if not isinstance(window, dict):
+    return False
+  normalized = _reset_iso(window.get("resets_at"))
+  return normalized is not None and datetime.fromisoformat(normalized) <= current
+
+
+def _without_past_reset_windows(snapshot: dict[str, Any]) -> dict[str, Any]:
+  """Drop windows a lagging provider still reports from before their reset.
+
+  Only those rows are stale. The other windows and the account facts in the
+  same response (extra usage, reset offers) are current and kept, even when
+  no window survives and the reading is no longer a ready gauge.
+  """
+  current = datetime.now(UTC)
+  windows = [
+    window for window in snapshot.get("windows", [])
+    if not _window_has_reset(window, current)
+  ]
+  if len(windows) == len(snapshot.get("windows", [])):
+    return snapshot
+  return {
+    **snapshot,
+    "state": "ready" if windows else "unavailable",
+    "windows": windows,
+  }
 
 
 async def _provider_snapshot(provider_id: str, data_dir: str) -> dict[str, Any]:
@@ -1385,11 +1417,16 @@ async def read_provider_usage(
       except ProviderUsageRefused as refused:
         refusals = (prior.consecutive_refusals if prior else 0) + 1
         backoff = refused.retry_after or _refusal_backoff(refusals)
-        log.info(
+        log.warning(
           "%s usage read rate-limited; next probe in %.0fs",
           provider_id, backoff,
         )
-        snapshot = _unavailable(_configured_plan_label(provider_id, data_dir))
+        # A refusal passes, unlike a plan with nothing to read; the gauge asks
+        # again only for the former.
+        snapshot = {
+          **_unavailable(_configured_plan_label(provider_id, data_dir)),
+          "refused": True,
+        }
         next_check_at = time.monotonic() + backoff
       if generation == _provider_usage_generation.get(key, 0):
         break
@@ -1401,16 +1438,21 @@ async def read_provider_usage(
 
     now = time.monotonic()
     if snapshot.get("state") == "ready":
-      ready = copy.deepcopy(snapshot)
-      ready["observed_at"] = datetime.now(UTC).isoformat()
-      ready["stale"] = False
+      # A lagging provider may still return a window past its reset. Hold
+      # what remains rather than triggering another request on every poll.
+      # It is still a successful read: even with no gauge left, its account
+      # facts supersede the older reading here and on disk. A saved reading
+      # that is not ready is never restored, so no fallback revives it.
+      observed = copy.deepcopy(_without_past_reset_windows(snapshot))
+      observed["observed_at"] = datetime.now(UTC).isoformat()
+      observed["stale"] = False
       _provider_usage_cache[key] = _CachedProviderUsage(
         observed_at=now,
         next_check_at=next_check_at,
-        snapshot=ready,
+        snapshot=observed,
       )
-      _remember_reading(provider_id, data_dir, ready)
-      return copy.deepcopy(ready)
+      _remember_reading(provider_id, data_dir, observed)
+      return copy.deepcopy(observed)
 
     if snapshot.get("state") == "disconnected":
       _provider_usage_cache.pop(key, None)
@@ -1439,3 +1481,33 @@ async def read_provider_usage(
       consecutive_refusals=refusals,
     )
     return unavailable
+
+
+# Windows that do not limit an ordinary turn on the plan: paid extra usage and
+# third-party apps signed in with the account.
+_NON_TURN_WINDOWS = frozenset({
+  "extra_usage", "seven_day_overage_included", "seven_day_oauth_apps",
+})
+# Windows that limit one model family only.
+_MODEL_FAMILY_WINDOWS = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
+
+
+def usage_confirms_allowance(snapshot: dict[str, Any], model: str | None) -> bool:
+  """Whether a reading is provider evidence that `model` has room to run.
+
+  ``state: ready`` alone only means the read succeeded; a limited account
+  reads ready with a full window. A stale fallback, a refused or unavailable
+  read, or a reading without relevant windows proves nothing. A window this
+  does not recognise counts, so an unknown limit never causes an early retry.
+  """
+  if snapshot.get("state") != "ready" or snapshot.get("stale"):
+    return False
+
+  def limits_model(window: dict[str, Any]) -> bool:
+    family = _MODEL_FAMILY_WINDOWS.get(window["id"])
+    if family is not None:
+      return not model or family in model.lower()
+    return window["id"] not in _NON_TURN_WINDOWS
+
+  windows = [w for w in snapshot.get("windows") or [] if limits_model(w)]
+  return bool(windows) and all(w["used_percent"] < 100 for w in windows)

@@ -22,6 +22,7 @@ left untouched with an explicit normalization error.
 
 import ast
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -39,10 +40,11 @@ import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app import app_git, platform_activation, platform_boot, platform_restart, restart_util
+from app import app_git, chat_archive, platform_activation, platform_boot, platform_restart, restart_util
 from app import platform_update as pu
 from tests.test_app_git import bump_ctime_without_changing_bytes
 
@@ -215,11 +217,6 @@ def clone_env(tmp_path, monkeypatch):
   monkeypatch.setattr(pu, "RECONCILE_PRE_FLAG", tmp_path / ".reconcile-pre")
   monkeypatch.setattr(pu, "OFFLINE_FLAG", tmp_path / ".offline")
   monkeypatch.setattr(pu, "RECONCILE_LOCK", tmp_path / ".reconcile.lock")
-  monkeypatch.setattr(
-    pu,
-    "ACTIVATION_V2_CUTOVER_RECEIPT",
-    tmp_path / ".platform-activation-v2",
-  )
   monkeypatch.setattr(
     pu,
     "UPDATE_PROGRESS_PATH",
@@ -2087,11 +2084,11 @@ def test_a_dirty_edit_that_itself_conflicts_is_parked_and_continued(clone_env, d
   marker = pu._completed_resolver_path(platform)
   assert json.loads(marker.read_text()) == {"target": target, "chat_id": chat.id}
   db.refresh(chat)
-  assert chat.archived_at is None
+  assert not chat_archive.is_marked(chat)
   pu._write_activation_marker(target, [], upstream_sha=target)
   assert not pu.platform_status(platform)["activation"]["required_actions"]
   db.refresh(chat)
-  assert chat.archived_at is not None
+  assert chat_archive.is_marked(chat)
   assert not marker.exists()
 
 
@@ -2736,6 +2733,8 @@ async def test_apply_rebuilds_frontend_but_no_restart_when_update_is_frontend_on
     lambda repo, source_oid: hook_calls.append((repo, source_oid)) or "",
   )
   monkeypatch.setattr(pu, "_rebuild_frontend", fake_rebuild)
+  app_checks = AsyncMock()
+  monkeypatch.setattr("app.app_part_checks.check", app_checks)
 
   res = await pu.apply_platform_update(
     SimpleNamespace(), **_apply_plan(served, new, platform),
@@ -2747,6 +2746,8 @@ async def test_apply_rebuilds_frontend_but_no_restart_when_update_is_frontend_on
   assert res["needs_restart"] is False
   assert calls == [(platform, new)]
   assert hook_calls == [(platform, new)]
+  # No restart follows, so startup's look at apps' parts happens here.
+  app_checks.assert_awaited_once()
 
 
 def test_boot_refreshes_hooks_from_installed_upstream(clone_env, monkeypatch):
@@ -3829,92 +3830,6 @@ def test_marker_coverage_survives_newer_descendant_official_image(
   ) == ["Dockerfile"]
 
 
-def test_legacy_activation_marker_is_normalized_before_current_runtime_reads(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text(
-    '{"target_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-    '"paths":["Dockerfile"]}',
-    encoding="utf-8",
-  )
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  assert pu._read_activation_marker() is None
-  pu._normalize_activation_marker()
-  assert pu._read_activation_marker() == {
-    "version": 2,
-    "target_sha": "a" * 40,
-    "upstream_sha": None,
-    "paths": ["Dockerfile"],
-    "image_paths": [],
-  }
-  assert pu.local_image_changes() == ["Dockerfile"]
-  assert receipt.read_text() == "v2"
-
-
-def test_bare_sha_activation_marker_normalizes_to_backend_restart(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text("b" * 40, encoding="utf-8")
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  pu._normalize_activation_marker()
-
-  assert pu._read_activation_marker() == {
-    "version": 2,
-    "target_sha": "b" * 40,
-    "upstream_sha": None,
-    "paths": ["backend/app"],
-    "image_paths": [],
-  }
-
-
-def test_stale_activation_receipt_cannot_hide_restored_legacy_marker(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text("d" * 40, encoding="utf-8")
-  receipt.write_text("v2", encoding="utf-8")
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  pu._normalize_activation_marker()
-
-  assert pu._read_activation_marker() == {
-    "version": 2,
-    "target_sha": "d" * 40,
-    "upstream_sha": None,
-    "paths": ["backend/app"],
-    "image_paths": [],
-  }
-  assert receipt.read_text(encoding="utf-8") == "v2"
-
-
-def test_invalid_v2_marker_revokes_stale_activation_proof(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  raw = '{"version":2,"target_sha":"' + "e" * 40 + '","paths":["backend/app"]}'
-  marker.write_text(raw, encoding="utf-8")
-  receipt.write_text("v2", encoding="utf-8")
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  pu._normalize_activation_marker()
-
-  assert pu._read_activation_marker() is None
-  assert marker.read_text(encoding="utf-8") == raw
-  assert receipt.exists() is False
-
-
 @pytest.mark.parametrize("payload", [
   {"version": 2, "target_sha": "short", "paths": ["backend/app"], "image_paths": []},
   {"version": 2, "target_sha": "e" * 40, "paths": [], "image_paths": []},
@@ -3929,26 +3844,28 @@ def test_current_activation_reader_rejects_incomplete_or_inconsistent_shapes(
   monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
 
   assert pu._read_activation_marker() is None
+  # Boot clears it, so it can never hold a restart notice open.
+  pu._complete_boot_activation(tmp_path)
+  assert not marker.exists()
 
 
-@pytest.mark.parametrize("raw", [
-  "not-a-sha",
-  '{"version":3,"target_sha":"' + "c" * 40 + '","paths":["Dockerfile"]}',
-])
-def test_activation_cutover_does_not_invent_meaning_for_unknown_markers(
-  tmp_path, monkeypatch, raw,
-):
+def test_boot_keeps_an_activation_marker_it_cannot_read(tmp_path, monkeypatch):
   marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text(raw, encoding="utf-8")
   monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
+  pu._write_activation_marker("e" * 40, ["Caddyfile"])
+  saved = marker.read_bytes()
 
-  pu._normalize_activation_marker()
+  def unreadable(*args, **kwargs):
+    raise OSError(errno.EIO, "read failed")
 
-  assert pu._read_activation_marker() is None
-  assert marker.read_text(encoding="utf-8") == raw
-  assert receipt.exists() is False
+  with monkeypatch.context() as broken:
+    broken.setattr(Path, "read_text", unreadable)
+    assert pu._read_activation_marker() is None
+    with pytest.raises(OSError):
+      pu._complete_boot_activation(tmp_path)
+  # The proxy reload it records is still due once the file reads again.
+  assert marker.read_bytes() == saved
+  assert pu._read_activation_marker()["paths"] == ["Caddyfile"]
 
 
 def test_import_probe_classifier_excludes_constitution_only_change():
@@ -4742,9 +4659,9 @@ def test_offline_boot_clears_stale_restart_flag(clone_env, monkeypatch):
   assert not pu.RESTART_NEEDED_FLAG.exists()
 
 
-# --- conflict flag format round-trips (chat id, legacy) ---------------------
+# --- conflict flag format round-trips (chat id, overlay) --------------------
 
-def test_conflict_flag_roundtrips_chat_id_and_reads_legacy(clone_env):
+def test_conflict_flag_roundtrips_chat_id_and_overlay(clone_env):
   pu._write_conflict_flag(
     "tgt-sha",
     ["backend/app/a.py", "backend/app/b.py"],
@@ -4754,13 +4671,6 @@ def test_conflict_flag_roundtrips_chat_id_and_reads_legacy(clone_env):
     "upstream": "tgt-sha", "chat_id": "chat-42", "overlay": None,
     "paths": ["backend/app/a.py", "backend/app/b.py"],
   }
-  # An older updater's semantic-base line is never mistaken for a path.
-  pu.CONFLICT_FLAG.write_text("tgt-sha\nbase:old-tree\nbackend/app/a.py")
-  legacy = pu._read_conflict_flag()
-  assert legacy["chat_id"] is None
-  assert legacy["overlay"] is None
-  assert legacy["paths"] == ["backend/app/a.py"]
-
   parked = {"worktree": "/x", "sha": "c" * 40, "paths": ["a"], "remaining": []}
   pu._write_conflict_flag("tgt-sha", ["a"], "chat-42", overlay=parked)
   assert pu._read_conflict_flag()["overlay"] == parked
@@ -5448,6 +5358,109 @@ def test_update_preview_caps_large_diff(clone_env):
 
   assert preview["diff_truncated"] is True
   assert len(preview["diff"]) == pu.MAX_PREVIEW_DIFF_CHARS
+
+
+def test_file_left_out_of_a_large_preview_loads_its_own_diff(clone_env, monkeypatch):
+  origin, platform = clone_env
+  monkeypatch.setattr(pu, "MAX_PREVIEW_DIFF_CHARS", 2_000)
+  _advance_origin(origin, edits={
+    "backend/app/a_big.py": "x" * 5_000 + "\n",
+    "backend/app/z small.py": "small = 1\n",
+  }, msg="big and small")
+  pu._fetch(platform)
+  preview = pu.platform_update_preview(platform)
+  assert preview["diff_truncated"] is True
+  assert "z small.py" not in preview["diff"]
+
+  own = pu.preview_file_diff(
+    platform, base=preview["diff_base"], target=preview["target_sha"],
+    path="backend/app/z small.py",
+  )
+
+  assert own["truncated"] is False
+  assert "+small = 1" in own["diff"]
+  assert "a_big.py" not in own["diff"]
+
+
+def test_file_diff_shows_a_renamed_file_as_a_rename(clone_env):
+  origin, platform = clone_env
+  body = "".join(f"line {n}\n" for n in range(40))
+  _advance_origin(origin, edits={"backend/app/before name.py": body}, msg="add")
+  pu._fetch(platform)
+  base = pu._git("rev-parse", "origin/main", repo=platform).stdout.strip()
+  _advance_origin(
+    origin, edits={"backend/app/after name.py": body + "line 40\n"},
+    deletes=["backend/app/before name.py"], msg="rename",
+  )
+  pu._fetch(platform)
+  target = pu._git("rev-parse", "origin/main", repo=platform).stdout.strip()
+
+  own = pu.preview_file_diff(platform, base=base, target=target, path="backend/app/after name.py")
+
+  assert "rename from backend/app/before name.py" in own["diff"]
+  assert "rename to backend/app/after name.py" in own["diff"]
+  assert "new file mode" not in own["diff"]
+  assert "+line 40" in own["diff"]
+
+
+def test_file_diff_reads_at_most_the_cap_from_git(clone_env, monkeypatch):
+  origin, platform = clone_env
+  monkeypatch.setattr(pu, "MAX_PREVIEW_DIFF_CHARS", 1_000)
+  base = pu._git("rev-parse", "HEAD", repo=platform).stdout.strip()
+  _advance_origin(origin, edits={"backend/app/huge.py": "y = 1\n" * 50_000}, msg="huge")
+  pu._fetch(platform)
+  target = pu._git("rev-parse", "origin/main", repo=platform).stdout.strip()
+  reads = []
+  real_popen = pu.subprocess.Popen
+
+  class CountingReader:
+    def __init__(self, stream):
+      self._stream = stream
+
+    def read(self, size=-1):
+      reads.append(size)
+      return self._stream.read(size)
+
+    def __getattr__(self, name):
+      return getattr(self._stream, name)
+
+  class CountingPopen(real_popen):
+    def __init__(self, args, **kwargs):
+      super().__init__(args, **kwargs)
+      if any(str(arg).startswith(":(literal)") for arg in args):
+        self.stdout = CountingReader(self.stdout)
+
+  monkeypatch.setattr(pu.subprocess, "Popen", CountingPopen)
+  own = pu.preview_file_diff(platform, base=base, target=target, path="backend/app/huge.py")
+
+  assert own["truncated"] is True
+  assert len(own["diff"]) == 1_000
+  assert reads == [1_001], "one bounded read, never the whole diff"
+
+
+def test_file_diff_ends_a_git_that_stops_answering(clone_env, monkeypatch):
+  _origin, platform = clone_env
+  head = pu._git("rev-parse", "HEAD", repo=platform).stdout.strip()
+  real_popen = pu.subprocess.Popen
+
+  class StuckPopen(real_popen):
+    def __init__(self, args, **kwargs):
+      if any(str(arg).startswith(":(literal)") for arg in args):
+        args = ["sleep", "60"]
+      super().__init__(args, **kwargs)
+
+  monkeypatch.setattr(pu.subprocess, "Popen", StuckPopen)
+  monkeypatch.setattr(pu, "_GIT_TIMEOUT", 0.2)
+  started = time.monotonic()
+  with pytest.raises(RuntimeError):
+    pu.preview_file_diff(platform, base=head, target=head, path="README.md")
+  assert time.monotonic() - started < 30
+
+
+def test_file_diff_refuses_revisions_the_clone_does_not_hold(clone_env):
+  _origin, platform = clone_env
+  with pytest.raises(pu.PlatformUpdateError):
+    pu.preview_file_diff(platform, base="0" * 40, target="1" * 40, path="README.md")
 
 
 def test_update_preview_reports_exact_total_beyond_rendered_commit_cap(
@@ -10918,12 +10931,14 @@ async def test_concurrent_resumes_of_a_model_less_resolver_open_one_replacement(
   # A contended asyncio.Lock binds to this test's event loop.
   monkeypatch.setattr(pu, "_resolver_creation_lock", asyncio.Lock())
 
-  first, second = await asyncio.gather(
+  taps = await asyncio.gather(
     pu.resume_platform_conflict_resolver(db, platform),
     pu.resume_platform_conflict_resolver(db, platform),
   )
 
   assert spawned == ["replacement-1"]
+  # Each tap reads the parked update on a worker thread, so either may be first.
+  first, second = sorted(taps, key=lambda tap: not tap["created"])
   assert first == {"chat_id": "replacement-1", "created": True, "started": True}
   assert second == {"chat_id": "replacement-1", "created": False, "started": False}
   assert pu._read_conflict_flag()["chat_id"] == "replacement-1"
@@ -11538,7 +11553,7 @@ async def test_overlay_finish_killed_with_its_process_is_retired_not_replayed(
       "PREPARED_UPDATE_PATH", "DEPENDENCY_RECEIPT_PATH", "UPGRADE_FLAG",
       "RESTART_NEEDED_FLAG", "SERVING_SOURCE_FILE", "SERVING_SHA_FILE",
       "ROLLED_BACK_FLAG", "RECONCILE_PRE_FLAG", "OFFLINE_FLAG",
-      "ACTIVATION_V2_CUTOVER_RECEIPT", "BOOT_TRANSACTION_MARKER",
+      "BOOT_TRANSACTION_MARKER",
     )
   }
   pidfile = tmp_path / "runner.pid"
@@ -11711,7 +11726,7 @@ def test_confirmed_resolver_archive_retries_after_activation_clears(
   pending = pu.platform_status(platform)
   db.refresh(chat)
   assert pending["activation"]["required_actions"]
-  assert chat.archived_at is None
+  assert not chat_archive.is_marked(chat)
   assert marker.exists()
 
   pu._write_activation_marker(target, [], upstream_sha=target)
@@ -11722,12 +11737,12 @@ def test_confirmed_resolver_archive_retries_after_activation_clears(
   ))
   pu.platform_status(platform)
   db.refresh(chat)
-  assert chat.archived_at is None and marker.exists()
+  assert not chat_archive.is_marked(chat) and marker.exists()
   monkeypatch.setattr(database, "SessionLocal", real_session)
   complete = pu.platform_status(platform)
   db.refresh(chat)
   assert not complete["activation"]["required_actions"]
-  assert chat.archived_at is not None
+  assert chat_archive.is_marked(chat)
   assert db.get(models.Chat, chat.id).deleted_at is None
   assert not marker.exists()
 
@@ -11748,11 +11763,11 @@ def test_status_filing_skips_a_busy_reconcile_then_files_on_a_later_read(
     busy = pu.platform_status(platform)
   db.refresh(chat)
   assert not busy["activation"]["required_actions"]
-  assert chat.archived_at is None and marker.exists()
+  assert not chat_archive.is_marked(chat) and marker.exists()
 
   pu.platform_status(platform)
   db.refresh(chat)
-  assert chat.archived_at is not None and not marker.exists()
+  assert chat_archive.is_marked(chat) and not marker.exists()
 
 
 _BLOB = bytes(range(256)) * 40
@@ -11975,6 +11990,160 @@ def test_a_worktree_path_that_is_not_text_does_not_block_a_detached_update(clone
   assert pu.platform_update_preview(platform)["actionable"] is True
 
 
+# A Git command that was cut off leaves its index lock behind. The swap takes
+# that lock, for an image update in the new container's boot, so every boot of
+# that image failed until the host rolled the container back.
+
+
+def _leave_index_lock(platform: Path) -> Path:
+  lock = platform / ".git" / "index.lock"
+  lock.touch()
+  return lock
+
+
+def test_starting_an_update_with_a_leftover_git_lock_refuses_with_nothing_changed(
+  clone_env, monkeypatch,
+):
+  monkeypatch.setattr(pu, "_INDEX_LOCK_GRACE_SECONDS", 0)
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  lock = _leave_index_lock(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.platform_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+
+  assert pu.read_prepared_update() is None
+  assert _served_sha(platform) == current
+  assert lock.exists()
+
+
+def test_a_prepared_image_update_is_not_dispatched_with_a_leftover_git_lock(
+  clone_env, monkeypatch,
+):
+  monkeypatch.setattr(pu, "_INDEX_LOCK_GRACE_SECONDS", 0)
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  lock = _leave_index_lock(platform)
+  published = []
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.prepared_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+  assert lock.exists()
+
+  lock.unlink()
+  assert pu.prepared_update_preview(platform)["operation"] == "finish"
+
+
+def _on_each_lock_poll(monkeypatch, act) -> None:
+  """Run ``act`` where the wait for Git sleeps. ``subprocess`` sleeps through
+  the same function while a Git process ends, for its own shorter times."""
+  sleep = pu.time.sleep
+  monkeypatch.setattr(pu.time, "sleep", lambda seconds: (
+    act() if seconds == pu._INDEX_LOCK_POLL_SECONDS else sleep(seconds)))
+
+
+def test_a_git_command_that_finishes_in_time_does_not_refuse_the_update(
+  clone_env, monkeypatch,
+):
+  """Agents run Git in the served checkout all the time: its lock is there
+  for a moment, and must not cost a scheduled update its night."""
+  _origin, platform = clone_env
+  lock = _leave_index_lock(platform)
+  _on_each_lock_poll(monkeypatch, lambda: lock.unlink(missing_ok=True))
+
+  pu.wait_for_swappable_source(platform)
+
+  assert not lock.exists()
+
+
+@pytest.mark.parametrize("head_moves_a_look_later", [False, True])
+def test_a_branch_switched_while_waiting_for_git_refuses_the_dispatch(
+  clone_env, monkeypatch, head_moves_a_look_later,
+):
+  """The Git command waited for may be the one leaving main. It frees the
+  index just before it moves HEAD, so one free look is not enough either."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  lock = _leave_index_lock(platform)
+  published = []
+  steps = [
+    lambda: lock.unlink(),
+    lambda: _git(platform, "checkout", "-b", "work"),
+  ]
+  if not head_moves_a_look_later:
+    release, switch = steps
+    steps = [lambda: (release(), switch())]
+  _on_each_lock_poll(monkeypatch, lambda: steps.pop(0)() if steps else None)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+
+
+@pytest.mark.parametrize("head", [None, "damaged\n"])
+def test_a_checkout_git_cannot_read_is_refused_by_the_check_not_the_wait(
+  clone_env, head,
+):
+  """The wait decides nothing, so it must not fail before the check that says
+  what to do."""
+  _origin, platform = clone_env
+  path = platform / ".git" / "HEAD"
+  path.unlink()
+  if head is not None:
+    path.write_text(head)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.wait_for_swappable_source(platform)
+
+
+def test_the_check_that_decides_never_waits_for_git(clone_env, monkeypatch):
+  """The chat writer runs it, and every other chat's save waits behind it."""
+  _origin, platform = clone_env
+  _leave_index_lock(platform)
+  _on_each_lock_poll(monkeypatch, lambda: pytest.fail("waited"))
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.require_swappable_source(platform)
+
+
+def test_a_git_lock_does_not_block_review_when_nothing_is_offered(clone_env):
+  _origin, platform = clone_env
+  _git(platform, "fetch", "origin")
+  _leave_index_lock(platform)
+
+  assert pu.platform_update_preview(platform)["actionable"] is False
+
+
+def test_the_locked_source_refusal_tells_the_owner_how_to_recover():
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_source_locked"))
+
+  assert detail["code"] == "platform_source_locked"
+  assert detail["message"] == pu.SOURCE_LOCKED_MESSAGE
+  assert "index.lock" in detail["message"]
+
+
 def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
   from app.routes.platform import _plan_error_detail
 
@@ -11995,3 +12164,134 @@ def test_the_held_main_refusal_does_not_tell_the_owner_to_switch_the_source():
   assert detail["code"] == "platform_main_held_elsewhere"
   assert detail["message"] == pu.MAIN_HELD_ELSEWHERE_MESSAGE
   assert "free main" in detail["message"] and "switch" not in detail["message"]
+
+
+# ── A Git checkout made inside Möbius's code is never removed whole ─────────
+
+def _make_checkout(path: Path, committed: bool) -> dict:
+  """A Git checkout at ``path``, with or without a commit, and every file in
+  it, its own Git directory included."""
+  path.mkdir(parents=True)
+  _git(path, "init", "-q")
+  (path / "idea.txt").write_text("not committed yet\n")
+  if committed:
+    _git(path, "add", "idea.txt")
+    _git(path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "idea")
+    (path / "idea.txt").write_text("edited, not committed\n")
+  return _all_files(path)
+
+
+def _all_files(path: Path) -> dict:
+  return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("action", ["finish", "cancel"])
+@pytest.mark.parametrize("place", ["experiments", "frontend/dist/experiments"], ids=["beside the source", "ignored"])
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_a_parked_update_never_removes_a_checkout_made_in_its_resolver_copy(
+  clone_env, committed, place, action,
+):
+  """Finishing or cancelling removes the resolver's copy whole, which would
+  delete a checkout inside it with its history and uncommitted files, and no
+  snapshot holds those. Both refuse and leave it all parked."""
+  origin, platform = clone_env
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LOCAL'"),
+  })
+  _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'UPSTREAM'"),
+  })
+  assert pu.reconcile_clone(platform).status == "conflict"
+  served = _served_sha(platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+  kept = _make_checkout(worktree / place, committed)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^resolver_nested_checkout$"):
+    if action == "finish":
+      pu.continue_platform_overlay_update(platform)
+    else:
+      pu.cancel_unfinished_update(platform)
+
+  assert _all_files(worktree / place) == kept
+  assert _served_sha(platform) == served
+  assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_an_image_revert_stops_rather_than_remove_a_checkout_in_the_resolver_copy(
+  clone_env, tmp_path, committed,
+):
+  """Boot's revert of an image that failed its startup check removes the
+  late-edit resolver's copy. With a checkout inside it boot stops, journal
+  kept, until that checkout is moved out."""
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  kept = _make_checkout(resolver / "experiments", committed)
+  _boot_image(record["snapshot"])
+
+  with pytest.raises(pu.BootTransactionError):
+    pu.settle_prepared_update_for_this_image(platform)
+
+  assert _all_files(resolver / "experiments") == kept
+  assert pu.CONFLICT_FLAG.exists() and pu.RECONCILE_PRE_FLAG.exists()
+  shutil.move(resolver / "experiments", tmp_path / "experiments")
+  assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
+  assert not resolver.exists()
+  assert _all_files(tmp_path / "experiments") == kept
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_boot_stops_before_removing_a_checkout_where_a_file_returns(
+  clone_env, tmp_path, monkeypatch, committed,
+):
+  """An interrupted update removed the tracked file ``box``; a checkout then
+  appeared at ``box/nested/``. Putting the previous source back writes
+  ``box`` over it, and a forced checkout would delete it whole. Boot stops
+  first, journal kept, and recovers once the checkout is moved out."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"box": "a tracked file\n"})
+  assert pu.reconcile_clone(platform).status == "updated"
+  previous = _served_sha(platform)
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'update'\n"}, deletes=["box"])
+
+  def died(*_args, **_kwargs):
+    raise RuntimeError("stopped before the update was proven")
+
+  with monkeypatch.context() as mp:
+    mp.setattr(pu, "_import_probe", died)
+    assert pu.reconcile_clone(platform).status == "error"
+  assert pu.RECONCILE_PRE_FLAG.exists() and not (platform / "box").exists()
+  marked = pu._read_reconcile_pre()
+  kept = _make_checkout(platform / "box/nested", committed)
+
+  with pytest.raises(Exception):
+    pu.boot_guard_clean_served_tree(platform)
+
+  assert pu._read_reconcile_pre() == marked
+  assert _all_files(platform / "box/nested") == kept
+  shutil.move(platform / "box", tmp_path / "box")
+  pu.boot_guard_clean_served_tree(platform)
+  assert _served_sha(platform) == previous
+  assert (platform / "box").read_text() == "a tracked file\n"
+  assert _all_files(tmp_path / "box/nested") == kept
+
+
+def test_changes_saved_by_an_earlier_version_stay_reachable_through_updates(clone_env):
+  """Möbius once kept local changes under ``saved-*`` refs. Nothing makes or
+  restores them now, but an update never drops one, and status names it."""
+  origin, platform = clone_env
+  served = _served_sha(platform)
+  saved = _local_commit(platform, edits={"backend/app/mine.py": "MINE = 1\n"})
+  _git(platform, "reset", "-q", "--hard", served)
+  ref = f"{pu._SET_ASIDE_PREFIX}/saved-20261222T201500000000Z-main-{served[:8]}"
+  _git(platform, "update-ref", ref, saved)
+
+  for turn in range(5):
+    _local_commit(platform, edits={f"local{turn}.txt": f"{turn}\n"})
+    _advance_origin(origin, edits={"upstream.txt": f"{turn}\n"})
+    assert pu.reconcile_clone(platform).status == "updated"
+
+  assert _git(platform, "rev-parse", ref).stdout.strip() == saved
+  assert ref in pu.platform_status(platform)["recovery_refs"]

@@ -159,14 +159,27 @@ export const DIFF_VIEWER_STYLES = `
   align-items: center;
   gap: clamp(6px, 2.5vw, 9px);
   width: 100%;
-  min-height: 44px;
-  padding: 8px clamp(8px, 3vw, 12px);
+  /* A dense scan list: a fine pointer gets compact rows; any touch input
+     keeps a 44px target (below). */
+  min-height: 30px;
+  padding: 4px clamp(8px, 3vw, 10px);
   border: 0;
   background: transparent;
   color: var(--text);
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.file-diff-list__head {
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+}
+
+.file-diff-list__head .file-diff-list__row {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -209,7 +222,7 @@ export const DIFF_VIEWER_STYLES = `
   min-width: 0;
   overflow: hidden;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.3;
 }
 
@@ -255,7 +268,7 @@ export const DIFF_VIEWER_STYLES = `
 }
 
 .file-diff-list__kind {
-  padding: 2px 5px;
+  padding: 1px 5px;
   border-radius: 5px;
   background: color-mix(
     in srgb,
@@ -274,7 +287,7 @@ export const DIFF_VIEWER_STYLES = `
   gap: 6px;
   min-width: 6.5ch;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -343,8 +356,8 @@ export const DIFF_VIEWER_STYLES = `
   align-items: center;
   justify-content: center;
   width: 100%;
-  min-height: 44px;
-  padding: 8px 12px;
+  min-height: 32px;
+  padding: 4px 12px;
   border-right: 0;
   border-bottom: 0;
   border-left: 0;
@@ -353,6 +366,14 @@ export const DIFF_VIEWER_STYLES = `
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
+}
+
+/* Any touch input gets the full 44px target, even beside a fine pointer. */
+@media (any-pointer: coarse) {
+  .file-diff-list__row,
+  .file-diff-list__more {
+    min-height: 44px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

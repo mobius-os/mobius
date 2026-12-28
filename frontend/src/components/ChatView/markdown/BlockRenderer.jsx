@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { MemoBlock } from './blocks.jsx'
 import InlineContent from './InlineContent.jsx'
 import { createAppendTokenizer, inlineTokens } from './markdownParser.js'
@@ -7,30 +7,7 @@ import ImageGallery from './ImageGallery.jsx'
 import AppLinkCard from './AppLinkCard.jsx'
 import { appLinkCardFromParagraph } from './appLinkCard.js'
 import { markdownRangeTokens } from './steerMarkdownRange.js'
-import { terrainFromToken } from './terrainBlock.js'
-import { nativeSceneFromToken } from './nativeScene.js'
 import '../markdown.css'
-
-// A scene whose code cannot download (offline, or a deploy replaced this
-// build) becomes a notice in its reply instead of failing the transcript.
-// Chromium keeps a failed module download for the life of the page, so only a
-// reload can fetch it again.
-function nativeScene(load, name, className = '') {
-  const Block = lazy(() => load().catch(() => ({
-    default: () => (
-      <figure className={`md-orbit ${className}`}>
-        <p className="md-orbit__notice" role="status">Couldn’t load the {name}. Reload the page to try again.</p>
-      </figure>
-    ),
-  })))
-  return { Block, name, className }
-}
-
-const terrainScene = nativeScene(() => import('./TerrainBlock.jsx'), 'terrain')
-const scenes = {
-  'christmas-tree': nativeScene(() => import('./ChristmasTreeBlock.jsx'), 'Christmas tree', 'md-orbit--tree'),
-  ball: nativeScene(() => import('./BallBlock.jsx'), 'ball', 'md-orbit--ball'),
-}
 
 /**
  * InlineMarkdown — one-line agent text such as a choice label: emphasis, code
@@ -98,21 +75,6 @@ export function StandardMarkdown({
           return <div key={i} className="md-owner-blank-lines" aria-hidden="true"
             style={{ '--md-blank-lines': token.blankLines }} />
         }
-        const nativeScenes = allowAppBlocks && !writtenByOwner && !isStreaming
-        const terrain = nativeScenes ? terrainFromToken(token) : null
-        const scene = terrain ? terrainScene : nativeScenes && scenes[nativeSceneFromToken(token)]
-        if (scene) {
-          const { Block, name, className } = scene
-          return (
-            <Suspense key={i} fallback={<div className={`md-orbit ${className} md-orbit--loading`} role="status" aria-label={`Drawing ${name}`} />}>
-              <Block {...terrain} />
-            </Suspense>
-          )
-        }
-        const appCard = appLinkCardFromParagraph(token, globalThis.window?.location?.href)
-        if (appCard) {
-          return <AppLinkCard key={i} card={appCard} onInternalNav={onInternalNav} />
-        }
         if (token.type === 'imageGallery') {
           return (
             <ImageGallery
@@ -122,7 +84,7 @@ export function StandardMarkdown({
             />
           )
         }
-        return (
+        const block = (
           <MemoBlock
             key={i}
             token={token}
@@ -131,6 +93,9 @@ export function StandardMarkdown({
             allowAppBlocks={allowAppBlocks}
           />
         )
+        const appCard = appLinkCardFromParagraph(token, globalThis.window?.location?.href)
+        if (appCard) return <AppLinkCard key={i} card={appCard} onInternalNav={onInternalNav} fallback={block} />
+        return block
       })}
       {isStreaming && (
         <span className="chat__cursor" aria-hidden="true" />

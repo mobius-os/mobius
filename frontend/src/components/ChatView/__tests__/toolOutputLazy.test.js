@@ -2,23 +2,21 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-test('expansion keeps ordinary output bounded and image fallback cancellable', () => {
+test('expansion keeps ordinary output bounded and cancellable, and leaves pictures to their own loader', () => {
   const src = readFileSync(new URL('../ToolBlock.jsx', import.meta.url), 'utf8')
   const genericStart = src.indexOf('function GenericToolBlock')
   const start = src.indexOf('useEffect(() => {', genericStart)
   const end = src.indexOf('// Show the larger bounded preview', start)
   const effect = src.slice(start, end)
 
-  assert.match(effect, /if \(!prepareRequested\) \{\s*setLoadingPreview\(false\)\s*return\s*\}/,
+  assert.match(effect, /if \(!prepareRequested \|\| isImageTool\) \{\s*setLoadingPreview\(false\)\s*return\s*\}/,
     'canceling first-open preparation clears its loading state')
   assert.match(src, /function releaseClosedDetail\(\) \{[\s\S]*setLoadingPreview\(false\)/,
     'closing a visible disclosure releases its transient loading state')
   assert.match(effect, /if \(t\.status === 'running'\) return/,
     'an intermediate sidecar is never read before the matching tool settles')
-  assert.match(effect, /\+ \(isImageTool \? '' : '\?preview=1'\)/,
-    'ordinary expansion stays server-bounded; only a visual image fallback requests its complete envelope')
-  assert.match(effect, /if \(isImageTool && servedImage\) return/,
-    'served images use their protected route without fetching duplicated base64')
+  assert.match(effect, /\?preview=1`/,
+    'ordinary expansion stays server-bounded')
   assert.doesNotMatch(effect, /previewOutput !== null \|\| loadingPreview/,
     'loading state cannot prevent the request it just started from settling')
   const dependencies = effect.match(/\}, \[([^\]]+)\]\)/)?.[1] || ''

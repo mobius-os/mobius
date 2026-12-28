@@ -1,8 +1,9 @@
-// The mounted owner-block suites' shared harness: the real App, served by
-// Vite with one of the in-page fake backends (ownerBlock*.fixture.jsx), in
-// Chromium. As the mounted Shell test: CI installs Playwright's Chromium and
-// must run these; elsewhere CHROME_BIN or an installed Playwright Chromium is
-// used, and without one the suites are skipped (not failed).
+// The mounted owner-block and foot panel suites' shared harness: a fixture
+// from this folder (the real App with an in-page fake backend, or the foot
+// above the composer on its own), served by Vite, in Chromium. As the mounted
+// Shell test: CI installs Playwright's Chromium and must run these; elsewhere
+// CHROME_BIN or an installed Playwright Chromium is used, and without one the
+// suites are skipped (not failed).
 import { before, after } from 'node:test'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createViteServer } from 'vite'

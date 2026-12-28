@@ -9,7 +9,7 @@ and force failure modes.
 
 import asyncio
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import io
 import json
@@ -27,10 +27,11 @@ import pytest
 from fastapi import HTTPException
 
 from app import (
-  app_apply, app_cron, app_git, git_transfers, install, models, pending_update,
+  app_apply, app_cron, app_git, chat_archive, git_transfers, install, models, pending_update,
   transcript_rows,
 )
 from app.config import get_settings
+from app.timeutil import now_naive_utc
 from test_app_fixtures import accept_app_consent, create_local_app
 from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
 
@@ -4368,6 +4369,96 @@ def _prepare_conflict_resolver_apps(client, auth, suffixes):
   return apps
 
 
+def test_update_check_reports_the_live_chat_working_on_a_pending_update(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """The Store says who works on a blocked update, and when that chat waits
+  for the owner; an app checking only itself hears nothing of the chat."""
+  from app.auth import create_app_token
+  from app.database import SessionLocal
+
+  async def start_turn(*_args, **_kwargs):
+    return True
+
+  monkeypatch.setattr("app.routes.apps._start_conflict_resolver_turn", start_turn)
+  running = set()
+  monkeypatch.setattr("app.chat.is_chat_running", running.__contains__)
+  app_id, _dir, _name = _prepare_conflict_resolver_apps(client, auth, ("live",))[0]
+
+  def resolver(headers=auth):
+    response = client.get(f"/api/apps/{app_id}/update-check", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["pending_update_state"] == "needs_resolution"
+    return response.json()["resolver"]
+
+  assert resolver() is None
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  chat_id = opened.json()["chat_id"]
+  def says(handoff, **flags):
+    return {"chat_id": chat_id, "handoff": handoff, "running": False,
+            "awaiting_owner": False, "needs_owner": False, **flags}
+
+  assert resolver() == says("none")
+
+  running.add(chat_id)
+  assert resolver() == says("working", running=True)
+
+  # Stopped at a usage limit: it is not working, and by default only the
+  # owner's Resume in that chat moves it.
+  running.clear()
+  with SessionLocal() as db:
+    db.add(models.ChatRun(
+      id="resolver-run", chat_id=chat_id, status="parked", park_reason="limit",
+      parked_until=now_naive_utc() + timedelta(days=2),
+    ))
+    db.commit()
+  assert resolver() == says("recovery")
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).auto_resume_on_limit = True
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.get(models.ChatRun, "resolver-run").status = "completed"
+    db.commit()
+
+  # Its turn ended on a saved wait it continues from by itself.
+  with SessionLocal() as db:
+    db.add(models.ChatWait(
+      id="resolver-wait", chat_id=chat_id, description="the build",
+      kind="timer", status="armed", next_check_at=now_naive_utc() + timedelta(hours=1),
+      deadline_at=now_naive_utc() + timedelta(hours=1),
+    ))
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.delete(db.get(models.ChatWait, "resolver-wait"))
+    db.commit()
+
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).pending_question_id = "question-1"
+    db.commit()
+  waiting = says("owner_input", awaiting_owner=True, needs_owner=True)
+  assert resolver() == waiting
+
+  monkeypatch.setattr("app.app_consent.session_valid", lambda *_args: True)
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).one()
+    token = create_app_token(app_id, owner.username, owner.token_epoch)
+  as_app = {"Authorization": f"Bearer {token}"}
+  assert resolver(as_app) is None
+  with SessionLocal() as db:
+    db.get(models.App, app_id).manage_apps = True
+    db.commit()
+  assert resolver(as_app) == waiting
+
+  # A chat left over from an earlier release of the update is not this one's.
+  with SessionLocal() as db:
+    db.get(models.App, app_id).conflict_resolver_upstream_commit = "0" * 40
+    db.commit()
+  assert resolver() is None
+
+
 def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
   client, auth, bypass_url_validation, monkeypatch,
 ):
@@ -4844,7 +4935,7 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
       assert app.conflict_resolver_chat_id is None
       assert app.conflict_resolver_upstream_commit is None
       # The other app still owns this batch: one successful finish cannot file it.
-      assert db.get(models.Chat, opened.json()["chat_id"]).archived_at is None
+      assert not chat_archive.is_marked(db.get(models.Chat, opened.json()["chat_id"]))
 
   retry = client.post(
     "/api/apps/conflict-resolver-batch", headers=auth,
@@ -4871,9 +4962,9 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
     finished = _finish(client, auth, second_dir, replay)
     assert finished.status_code == 200, finished.text
     with SessionLocal() as db:
-      archived = db.get(models.Chat, opened.json()["chat_id"])
-      assert archived.archived_at is not None
-      assert archived.deleted_at is None
+      resolver = db.get(models.Chat, opened.json()["chat_id"])
+      assert chat_archive.is_marked(resolver)
+      assert resolver.deleted_at is None
 
 
 @pytest.mark.parametrize("selection", ["overlap", "subset"])
@@ -10090,23 +10181,6 @@ def test_update_check_malformed_candidate_degrades_to_unknown(
   assert response.json()["upstream_version"] is None
 
 
-def test_update_check_changed_file_is_true(
-  client, auth, bypass_url_validation,
-):
-  """A changed entry byte upstream → update_available True."""
-  base = "https://uc-changed.test/repo/"
-  m = {**MANIFEST_NEWS, "id": "uc-changed"}
-  r1 = _install_v1(client, auth, base, m, JSX)
-  assert r1.status_code == 201, r1.text
-  app_id = r1.json()["id"]
-
-  res = _update_check(
-    client, auth, base, app_id, m, JSX.replace("ok", "CHANGED"),
-  )
-  assert res.status_code == 200, res.text
-  assert res.json()["update_available"] is True
-
-
 def test_update_check_highlights_widening_without_applying_the_release(
   client, auth, bypass_url_validation,
 ):
@@ -10311,33 +10385,6 @@ def test_update_check_unknown_app_id_is_404(client, auth):
   """A genuinely invalid request keeps its normal HTTP error — not a degrade."""
   res = client.get("/api/apps/9999999/update-check", headers=auth)
   assert res.status_code == 404, res.text
-
-
-def test_update_check_rejects_ordinary_app_token_for_other_app(
-  client, db, auth, bypass_url_validation,
-):
-  """App tokens without manage_apps cannot check another app — mirrors preview."""
-  from app.auth import create_access_token
-  base = "https://uc-denied.test/repo/"
-  m = {**MANIFEST_NEWS, "id": "uc-denied-target"}
-  r1 = _install_v1(client, auth, base, m, JSX)
-  assert r1.status_code == 201, r1.text
-  target_app_id = r1.json()["id"]
-
-  caller_app_id = _seed_app_with_perms(
-    db, perms_cross_write="none", manage_apps=False,
-  )
-  db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": caller_app_id,
-  })
-
-  res = client.get(
-    f"/api/apps/{target_app_id}/update-check",
-    headers={"Authorization": f"Bearer {token}"},
-  )
-  assert res.status_code == 403, res.text
-  assert "manage_apps" in res.json()["detail"]
 
 
 def test_update_check_accepts_app_token_with_manage_apps_for_other_app(

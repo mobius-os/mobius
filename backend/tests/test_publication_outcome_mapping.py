@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.routes import github as routes
+from tests.publication_confirmation import post_confirmed
 from tests.test_github_routes import (
   _app_token,
   _prepared_new_stack,
@@ -59,7 +60,7 @@ def test_submit_unexpected_failure_is_definite_only_before_a_public_effect(
   _repo, record, _diff = _prepared_real_review(app_id, f"generic-{phase}")
   _quiet_source(monkeypatch)
   monkeypatch.setattr(routes, "_submit_prepared_pr", _crash_after(phase))
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -83,7 +84,7 @@ def test_successful_submit_logs_one_settled_effect(client, owner_token, monkeypa
   _quiet_source(monkeypatch)
   url = "https://github.com/mobius-os/app-demo/pull/5"
   monkeypatch.setattr(routes, "_submit_prepared_pr", lambda *_a, **_k: (url, 5, {}))
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -115,7 +116,7 @@ def test_update_existing_has_submits_uncertainty_branch(
   })
   monkeypatch.setattr(routes, "_assert_reviewed_update_contains_live_head", lambda *_a: None)
   monkeypatch.setattr(routes, "_submit_prepared_pr", _crash_after(phase))
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/update-existing",
     headers={"Authorization": f"Bearer {owner_token}"}, json={},
   )
@@ -142,7 +143,7 @@ def test_partial_stack_success_is_kept_and_only_the_unsent_layer_is_uncertain(
       return "https://github.com/mobius-os/mobius/pull/31", 31, {}
     return _crash_after("branch_published")(record, _diff, attempt_event=attempt_event)
   monkeypatch.setattr(routes, "_submit_prepared_pr", publish)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"record_ids": record_ids, "publication_stage": "draft"},
@@ -174,7 +175,7 @@ def test_armed_screenshot_send_failure_is_unconfirmed_and_keeps_its_receipt(
   _write_contribution(app_id, record["id"], record, diff)
   _quiet_source(monkeypatch)
   monkeypatch.setattr(routes, "_submit_prepared_pr", _crash_after(None))
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -212,8 +213,8 @@ def test_failed_final_ledger_write_is_unconfirmed_and_keeps_the_receipt(
   monkeypatch.setattr(routes, "_submit_prepared_pr", _accepted())
   def full_disk(**_kwargs): raise OSError("no space left on device")
   monkeypatch.setattr(routes, writer, full_disk)
-  response = client.post(
-    f"/api/github/contributions/{app_id}/{record_id}/{route}",
+  response = post_confirmed(
+    client, f"/api/github/contributions/{app_id}/{record_id}/{route}",
     headers={"Authorization": f"Bearer {owner_token}"}, json={},
   )
   assert response.status_code == 503, response.text
@@ -241,8 +242,8 @@ def test_failed_receipt_retirement_never_reports_a_durable_success_as_failed(
   monkeypatch.setattr(routes, "_submit_prepared_pr", _accepted())
   def stuck(_self): raise OSError("read-only file system")
   monkeypatch.setattr(routes._PersonalAttemptOwner, "settle", stuck)
-  response = client.post(
-    f"/api/github/contributions/{app_id}/{record_id}/{route}",
+  response = post_confirmed(
+    client, f"/api/github/contributions/{app_id}/{record_id}/{route}",
     headers={"Authorization": f"Bearer {owner_token}"}, json={},
   )
   assert response.status_code == 200, response.text
@@ -292,7 +293,7 @@ def test_known_screenshot_error_after_upload_is_unconfirmed_and_keeps_its_receip
   record = _screenshot_review(app_id, "known-screenshot")
   _quiet_source(monkeypatch)
   monkeypatch.setattr(routes, "_submit_prepared_pr", _known_after_upload)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -324,7 +325,7 @@ def test_known_error_without_any_possible_effect_keeps_its_precise_answer(
   def refuse(*_a, **_k):
     raise ContributionSubmitError("Upstream moved. Nothing was sent.", code="upstream_conflict")
   monkeypatch.setattr(routes, "_submit_prepared_pr", refuse)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -353,7 +354,7 @@ def test_fresh_signed_preupload_refusal_releases_without_dispatch(
       "repo": _record["plan"]["repo"], "branch": _record["plan"]["branch"]}, {})
     raise ContributionSubmitError("Private fork refused.", code="screenshot_private_fork")
   monkeypatch.setattr(routes, "_submit_prepared_pr", refuse)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -383,7 +384,7 @@ def test_a_normalized_execution_cannot_sign_a_preupload_refusal(
       "repo": _record["plan"]["repo"], "branch": _record["plan"]["branch"]}, {})
     raise AssertionError("an unprovable refusal must not be signed")
   monkeypatch.setattr(routes, "_submit_prepared_pr", refuse)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -484,7 +485,7 @@ def test_partial_stack_known_screenshot_error_keeps_every_possibly_public_layer(
         return "https://github.com/mobius-os/mobius/pull/41", 41, {}
       return _known_after_upload(record, diff)
     monkeypatch.setattr(routes, "_submit_prepared_pr", publish)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"record_ids": record_ids, "publication_stage": "draft"},

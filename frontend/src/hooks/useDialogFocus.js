@@ -7,6 +7,7 @@ const FOCUSABLE = [
   'select:not([disabled])',
   'textarea:not([disabled])',
   'summary',
+  'iframe:not([tabindex="-1"])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(',')
 
@@ -32,6 +33,10 @@ export function dialogSiblingElements(container, boundary = null) {
   while (branch?.parentElement) {
     const parent = branch.parentElement
     for (const element of parent.children) {
+      // Where a confirmation will be drawn over this dialog (lib/confirmDialog
+      // keeps its host between questions). Empty, it has nothing to block;
+      // blocked, the next question asked from here could not be answered.
+      if (element.matches?.('.confirm-dialog__host:empty')) continue
       if (element !== branch && !seen.has(element)) {
         seen.add(element)
         siblings.push(element)

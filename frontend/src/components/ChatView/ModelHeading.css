@@ -1,0 +1,54 @@
+/* The Brain menu's model list and its heading (ModelHeading.jsx). Kept apart
+   from ChatSettingsPanel.css, which loads later with the panel's code. */
+
+.csp {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.csp__label {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+  padding: 0;
+}
+
+.csp__heading {
+  padding: 4px 10px 8px;
+}
+
+/* One reading per line: side by side, they rewrapped whenever a fresh reading
+   changed their length, which moved every model below. */
+.csp__usage-key {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.3;
+}
+
+/* Room for the readings on their way. By default two lines: the allowance and
+   the context. */
+.csp__usage-key--loading { min-height: calc(2 * 1.3em + 5px); }
+/* Codex adds the weekly line. */
+.csp__usage-key--loading[data-provider="codex"] { min-height: calc(3 * 1.3em + 10px); }
+/* Claude also shows when the 5-hour window resets. */
+.csp__usage-key--loading[data-provider="claude"] { min-height: calc(4 * 1.3em + 10px); }
+
+@media (max-width: 480px) {
+  /* Same 10px inset as the group labels below (Recently used). */
+  .csp__heading {
+    padding: 2px 10px 4px;
+  }
+
+  .csp__usage-key {
+    margin-top: 3px;
+  }
+}

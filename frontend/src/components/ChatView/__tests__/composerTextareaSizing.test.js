@@ -10,6 +10,8 @@ import {
   resizeComposerTextarea,
   syncComposerTallState,
   textareaHasWrappedLines,
+  holdTextareaHeightForComposition,
+  releaseTextareaCompositionHold,
 } from '../composerTextareaSizing.js'
 
 function textareaStub({ value = '', scrollHeight = 31, tall = false } = {}) {
@@ -118,6 +120,28 @@ test('attachment class changes preserve measured multiline alignment', () => {
 
   resetComposerTextarea(textarea)
   assert.equal(pill.hasAttribute('data-composer-tall'), false)
+})
+
+test('a composition holds the field at its tallest height until it ends', () => {
+  // Each composition update removes the whole composing text before inserting
+  // its replacement; the field must not collapse in between.
+  const textarea = { offsetHeight: 46, style: { minHeight: '' } }
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '46px')
+  textarea.offsetHeight = 94
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '94px', 'growth raises the floor')
+  textarea.offsetHeight = 70
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '94px', 'a shorter interim result never lowers it')
+  releaseTextareaCompositionHold(textarea)
+  assert.equal(textarea.style.minHeight, '', 'the end of the composition sizes the field to its text')
+})
+
+test('a hidden pane holds nothing', () => {
+  const textarea = { offsetHeight: 0, style: { minHeight: '' } }
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '')
 })
 
 test('ChatView reconciles textarea geometry on value commits and foreground return', () => {

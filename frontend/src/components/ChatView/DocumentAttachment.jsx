@@ -5,6 +5,7 @@ import { apiUrl, apiFetch } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
 import { saveFileAs } from '../../lib/saveFile.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { useSeenOnce } from './hooks/useSeenOnce.js'
 import { MARKDOWN_EXCERPT_BYTES, MARKDOWN_READER_BYTES, readMarkdownPreview } from './markdownPreview.js'
 
 const filePath = (chatId, name) =>
@@ -14,26 +15,6 @@ async function freshFileUrl(chatId, name, preview = false) {
   const token = await mediaTokenParam(chatId)
   if (!token) throw new Error('File access unavailable')
   return `${apiUrl(`/api${filePath(chatId, name)}`)}${token}${preview ? '&preview=true' : ''}`
-}
-
-function useCardVisibility(ref) {
-  const [visible, setVisible] = useState(false)
-  useEffect(() => {
-    const element = ref.current
-    if (!element || typeof IntersectionObserver === 'undefined') {
-      setVisible(true)
-      return undefined
-    }
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        setVisible(true)
-        observer.disconnect()
-      }
-    }, { rootMargin: '180px' })
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [ref])
-  return visible
 }
 
 function stripPreviewMarkup(line) {
@@ -126,7 +107,7 @@ export default function DocumentAttachment({
   const previewButtonRef = useRef(null)
   const collapseButtonRef = useRef(null)
   const focusAfterToggleRef = useRef(false)
-  const visible = useCardVisibility(cardRef)
+  const visible = useSeenOnce(cardRef)
   const isMarkdown = file.mime_type === 'text/markdown'
   const [retry, setRetry] = useState(0)
   const [excerpt, setExcerpt] = useState({ status: 'loading', text: '' })

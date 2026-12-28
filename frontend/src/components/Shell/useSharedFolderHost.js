@@ -1,15 +1,12 @@
 /* Run this tab's shared-folder host for the shell's lifetime, bound to its system stream. */
 import { useEffect } from 'react'
-import {
-  setSharedFolderSubscription,
-  startSharedFolderHost,
-} from '../../lib/sharedFolders/folderHost.js'
+import { withSharedFolderHost } from '../../lib/sharedFolders/deferredHost.js'
 
 export default function useSharedFolderHost(subscriptionId) {
   useEffect(() => {
-    void startSharedFolderHost()
+    void withSharedFolderHost(host => host.startSharedFolderHost())
   }, [])
   useEffect(() => {
-    void setSharedFolderSubscription(subscriptionId)
+    void withSharedFolderHost(host => host.setSharedFolderSubscription(subscriptionId))
   }, [subscriptionId])
 }

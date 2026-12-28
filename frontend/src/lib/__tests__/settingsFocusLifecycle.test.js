@@ -216,3 +216,23 @@ for (const section of ['github', 'google']) {
     view.unmount()
   })
 }
+
+test('the arrival highlight ends even when Settings re-renders with new callbacks', t => {
+  const { runFrames } = stubAnimationFrames(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const node = { scrollIntoView() {}, focus() {} }
+  let highlighted = ''
+  const view = renderHook(({ focusTarget }) => {
+    const setupFocusRefs = useRef({ github: node })
+    useSettingsFocus({ focusTarget, providerReady: true, detailPage: null, setDetailPage() {},
+      setupFocusRefs, setAttentionSection: next => { highlighted = next }, onArrive: () => {} })
+  }, { focusTarget: null })
+  t.after(() => view.unmount())
+  const focusTarget = { section: 'github', nonce: 1 }
+  view.rerender({ focusTarget })
+  runFrames()
+  assert.equal(highlighted, 'github')
+  view.rerender({ focusTarget })
+  t.mock.timers.tick(1800)
+  assert.equal(highlighted, '')
+})

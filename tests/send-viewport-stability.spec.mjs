@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { testChatAgentSettings, mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { waitForComposerSendable } from './_chatSession.mjs'
+import { detailReadsSinceSend, recordRequestOrder } from './_requestOrder.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 // Hold the acknowledgement beyond the keyboard-close transition so the test
@@ -268,7 +269,6 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
   const releaseAcknowledgement = deferred()
   let raceArmed = false
   let running = false
-  let postSendDetailReads = 0
 
   await page.route(new RegExp(`/api/chats/${chat.id}/messages$`), async route => {
     const request = route.request().postDataJSON()
@@ -310,7 +310,6 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
   )
   await page.route(new RegExp(`/api/chats/${chat.id}(?:\\?.*)?$`), route => {
     if (route.request().method() !== 'GET') return route.continue()
-    if (raceArmed) postSendDetailReads += 1
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -328,6 +327,7 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
 
   // The race under test is only engaged on the fresh-send path, never the queued one.
   await mockDeliveryReady(page)
+  await recordRequestOrder(page)
   const readinessProbed = page.waitForResponse(/\/api\/ready$/)
   await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
     waitUntil: 'domcontentloaded',
@@ -402,6 +402,10 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
         : null,
     }
   })
+  // Judged by the order the page made its requests in, not by when the test
+  // pressed Enter or a mock was reached: an idle runtime answer landing just
+  // before the send can still start a harmless detail read.
+  const postSendDetailReads = await detailReadsSinceSend(page, chat.id)
   releaseAcknowledgement.resolve()
 
   expect(

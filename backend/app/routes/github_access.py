@@ -547,7 +547,8 @@ async def _forward_capped(
 ) -> Response:
   """Sends `req` streaming and reads at most _MAX_BYTES (the
   routes/proxy.py idiom — the cap bounds memory BEFORE the body is
-  buffered). Surfaces X-RateLimit-Remaining so callers can self-pace.
+  buffered). Surfaces X-RateLimit-Remaining so callers can self-pace, and
+  ETag so they can ask again for free (`github_rest`).
   Failure details stay generic: the request carries the GitHub token
   in its Authorization header and must never be echoed (INV1)."""
   try:
@@ -561,10 +562,10 @@ async def _forward_capped(
       buf.extend(chunk[:room])
       if len(buf) >= _MAX_BYTES:
         break
-    headers = {}
-    remaining = r.headers.get("x-ratelimit-remaining")
-    if remaining is not None:
-      headers["X-RateLimit-Remaining"] = remaining
+    headers = {
+      name: r.headers[name]
+      for name in ("X-RateLimit-Remaining", "ETag") if name in r.headers
+    }
     return Response(
       content=bytes(buf),
       status_code=r.status_code,
@@ -583,7 +584,11 @@ async def github_rest(
   _: models.Owner = Depends(get_owner_or_app_with_github_access),
 ):
   """Authenticated GET passthrough to api.github.com (INV2: only GET
-  is registered, so the surface is read-only by construction)."""
+  is registered, so the surface is read-only by construction).
+
+  A caller that sends back an answer's ETag as If-None-Match gets a bodyless
+  304 while nothing changed, which GitHub does not count against the hourly
+  allowance: the cheap way to poll."""
   token = github_auth.get_token()
   if not token:
     raise HTTPException(status_code=401, detail="GitHub not connected.")
@@ -597,6 +602,7 @@ async def github_rest(
     )
   if request.url.query:
     target = f"{target}?{request.url.query}"
+  known = request.headers.get("if-none-match")
   async with httpx.AsyncClient(follow_redirects=False, timeout=15) as client:
     try:
       req = client.build_request("GET", target, headers={
@@ -605,6 +611,7 @@ async def github_rest(
           request.headers.get("accept") or "application/vnd.github+json"
         ),
         "User-Agent": "mobius",
+        **({"If-None-Match": known} if known else {}),
       })
     except httpx.InvalidURL:
       # A control character in the captured path (e.g. %00) cannot form a URL.

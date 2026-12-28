@@ -304,7 +304,10 @@ export default function usePendingQueue(initialServerList = [], {
       if (cidOf(m) !== cid) return m
       const next = {
         ...m,
-        ...(serverMsg && typeof serverMsg === 'object' ? serverMsg : {}),
+        // The server row is whole: it leaves `attachments` out once the last
+        // file is removed, so the local list must not survive the merge.
+        ...(serverMsg && typeof serverMsg === 'object'
+          ? { ...serverMsg, attachments: serverMsg.attachments } : {}),
         cid,
         queued: true,
         localOnly: false,

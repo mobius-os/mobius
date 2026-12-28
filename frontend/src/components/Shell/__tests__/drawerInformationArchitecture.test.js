@@ -200,7 +200,7 @@ test('project chats stay out of Recents but keep an explicit pin', () => {
   assert.deepEqual(result.pinned.map(row => row.item.id), ['pinned-in-project'])
 })
 
-test('an archived chat waiting on the owner is in Recents until nothing waits', () => {
+test('an archived chat waiting on the owner stays in Archived, not Recents', () => {
   const archivedRow = {
     id: 'update-resolver', has_messages: true, activity_at: '2026-09-29T10:00:00',
     archived_at: '2026-09-20T08:00:00', pinned_at: '2026-09-02T08:00:00',
@@ -213,17 +213,10 @@ test('an archived chat waiting on the owner is in Recents until nothing waits', 
     { pending_question_id: 'q-legacy-shape' },
   ]) {
     const result = buildDrawerSections([active, { ...archivedRow, ...waiting }], [], [])
-    assert.deepEqual(result.recents.map(row => row.item.id), ['update-resolver', 'active'])
+    assert.deepEqual(result.recents.map(row => row.item.id), ['active'])
     assert.deepEqual(result.pinned, [], 'a stale archived pin never resurfaces in Pinned')
-    assert.deepEqual(result.archived, [])
-    assert.ok(result.recents[0].item.archived_at, 'surfacing never un-archives the row')
+    assert.deepEqual(result.archived.map(row => row.item.id), ['update-resolver'])
   }
-
-  const settled = buildDrawerSections(
-    [active, { ...archivedRow, owner_input_kind: null, pending_question_id: null }], [], [],
-  )
-  assert.deepEqual(settled.recents.map(row => row.item.id), ['active'])
-  assert.deepEqual(settled.archived.map(row => row.item.id), ['update-resolver'])
 })
 
 test('a waiting archived project chat stays in Archived, never out of sight', () => {

@@ -66,6 +66,8 @@ export function recoveryFailure(error) {
   if (error?.code === 'recovery_already_restored') {
     return { terminal: true, message: 'Already restored' }
   }
+  // The other answer to the same question won, in another tab.
+  if (error?.code === 'link_access_settled') return { terminal: true, message: error.message }
   if (error?.status === 404) return { terminal: true, message: 'Recovery no longer available' }
   return { terminal: false, message: error?.message || 'Couldn’t restore this item. Try again.' }
 }

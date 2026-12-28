@@ -3,27 +3,13 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
+import { click, fire, mount, unmountAll } from './mountedRender.js'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
-// `?hook-shim` loads a second copy of the tray whose `react` is the hook shim,
-// so a test can collapse it the way the header tap does and render the result.
-// Server rendering never resolves a bare `react` through plugins, so the
-// import is rewritten.
-const SHIM = '/src/components/ChatView/hooks/__tests__/react-hook-shim.mjs'
-const vite = await createSsrRenderServer({
-  plugins: [{
-    name: 'queued-tray-hook-shim',
-    enforce: 'pre',
-    transform: (code, id) => (
-      id.endsWith('/QueuedMessages.jsx?hook-shim') ? code.replace("from 'react'", `from '${SHIM}'`) : null
-    ),
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: QueuedMessages } = await vite.ssrLoadModule('/src/components/ChatView/QueuedMessages.jsx')
-const { renderHook } = await vite.ssrLoadModule(SHIM)
-const { default: ShimTray } = await vite.ssrLoadModule('/src/components/ChatView/QueuedMessages.jsx?hook-shim')
 const { PrimaryAction } = await vite.ssrLoadModule('/src/components/ChatView/ChatInputBar.jsx')
 const { composerDraftPreview, composerHistoryKeyHint } = await vite.ssrLoadModule('/src/components/ChatView/ComposerHistoryStrip.jsx')
 
@@ -128,26 +114,13 @@ test('screen readers learn that ↑ browses history, and how to move and leave o
 })
 
 
-test('a queued preview never cuts an emoji in half', async () => {
-  const { queuedPreview } = await import('../queuedPreview.js')
-  const text = `a${'😀'.repeat(40)}`
-  const { preview, needsTruncation } = queuedPreview(text)
-
-  assert.equal(needsTruncation, true)
-  assert.ok(preview.endsWith('😀…'), preview)
-  assert.equal(preview.isWellFormed(), true)
-})
-
-
-test('a queued preview keeps short and multi-line text readable', async () => {
+test('a queued preview is the first line of the text, and says when more follows', async () => {
   const { queuedPreview } = await import('../queuedPreview.js')
 
-  assert.deepEqual(queuedPreview('hi'), { preview: 'hi', needsTruncation: false })
-  assert.deepEqual(
-    queuedPreview('first\nsecond'),
-    { preview: 'first …', needsTruncation: true },
-  )
-  assert.equal(queuedPreview('x'.repeat(81)).preview, `${'x'.repeat(80)}…`)
+  assert.deepEqual(queuedPreview('hi'), { preview: 'hi', multiline: false })
+  assert.deepEqual(queuedPreview('first\nsecond'), { preview: 'first …', multiline: true })
+  assert.deepEqual(queuedPreview('\nfirst\n'), { preview: 'first', multiline: false }, 'blank edges are not more text')
+  assert.equal(queuedPreview('x'.repeat(300)).preview.length, 300, 'the row cuts it to its own width')
 })
 
 
@@ -167,7 +140,7 @@ test('a queued message that is only a picture shows its file name, never a blank
   }
 })
 
-test('a queued message with text and files keeps its text and names the files after it', () => {
+test('a queued message with text and files keeps its text and counts the files after it', () => {
   const html = renderToStaticMarkup(createElement(QueuedMessages, {
     items: [{
       cid: 'q1',
@@ -175,7 +148,8 @@ test('a queued message with text and files keeps its text and names the files af
       attachments: [{ name: 'a.png' }, { name: 'b.png' }, { name: 'c.png' }],
     }],
   }))
-  assert.match(html, /queued__text[^>]*>Check this layout[\s\S]*queued__files"[^>]*>[\s\S]*a\.png \+2 more/)
+  assert.match(html, /queued__text[^>]*>Check this layout[\s\S]*queued__files" title="a\.png \+2 more"[^>]*>[\s\S]*aria-hidden="true">3<\/span><span class="chat__sr-only">a\.png \+2 more/,
+    'the count is shown and the names stay reachable')
 })
 
 test('a rejected picture-only message still says it was kept, beside its file', () => {
@@ -231,36 +205,31 @@ test('a queued edit shows the strip only after a failed save, and speaks through
     'a title that ends its own sentence gets no second period')
 })
 
-function findByClass(node, className) {
-  if (Array.isArray(node)) return node.map(child => findByClass(child, className)).find(Boolean)
-  if (!node?.props) return undefined
-  if (node.props.className === className) return node
-  return findByClass(node.props.children, className)
-}
-
 test('a collapsed tray still shows the row open in the chat box and its Stop editing', () => {
   const stops = []
-  const props = { items, inComposerCid: null, onStopEditing: fromKeyboard => stops.push(fromKeyboard) }
-  const tray = renderHook(() => ShimTray(props))
-  const html = () => renderToStaticMarkup(tray.result.current)
-  findByClass(tray.result.current, 'queued__hdr').props.onClick()
-  assert.doesNotMatch(html(), /role="listitem"/, 'collapsing hides the rows')
+  const tray = inComposerCid => createElement(QueuedMessages, {
+    items, inComposerCid, onStopEditing: fromKeyboard => stops.push(fromKeyboard),
+  })
+  const view = mount(tray(null))
+  const rows = () => view.container.querySelectorAll('[role="listitem"]')
+  const header = () => view.container.querySelector('.queued__hdr')
+  click(header())
+  assert.equal(rows().length, 0, 'collapsing hides the rows')
 
-  props.inComposerCid = 'q2'
-  tray.rerender()
-  assert.match(html(), /aria-expanded="false"/, 'the tray stays collapsed')
-  assert.match(html(), /showing only the message in the chat box/, 'and says what it still shows')
-  assert.equal(html().match(/role="listitem"/g)?.length, 1, 'only the row in the chat box')
-  assert.match(html(), /queued__row--in-composer[\s\S]*Also update the changelog[\s\S]*>Stop editing</)
-  const stop = findByClass(tray.result.current, 'queued__in-composer').props
-  stop.onClick({ detail: 1 })
-  stop.onClick({ detail: 0 })
+  view.rerender(tray('q2'))
+  assert.equal(header().getAttribute('aria-expanded'), 'false', 'the tray stays collapsed')
+  assert.match(header().textContent, /showing only the message in the chat box/, 'and says what it still shows')
+  assert.equal(rows().length, 1, 'only the row in the chat box')
+  assert.match(rows()[0].textContent, /Also update the changelog[\s\S]*Stop editing/)
+  const stop = view.container.querySelector('.queued__in-composer')
+  fire(stop, 'onClick', { detail: 1 })
+  fire(stop, 'onClick', { detail: 0 })
   assert.deepEqual(stops, [false, true],
     'reachable while collapsed; only a keyboard press asks for focus back')
 
-  props.inComposerCid = null
-  tray.rerender()
-  assert.doesNotMatch(html(), /role="listitem"/, 'the owner’s collapse holds after the edit')
+  view.rerender(tray(null))
+  assert.equal(rows().length, 0, 'the owner’s collapse holds after the edit')
+  unmountAll()
 })
 
 test('while its save runs, the row says Saving… and Stop editing is disabled', () => {
@@ -272,4 +241,17 @@ test('while its save runs, the row says Saving… and Stop editing is disabled',
   const settled = renderToStaticMarkup(createElement(QueuedMessages, { items, inComposerCid: 'q2' }))
   assert.match(settled, /<button type="button" class="queued__in-composer" title="[^"]*">Stop editing<\/button>/,
     'enabled again once the save settles')
+})
+
+test('one ordinary queued message is a single row; a wait the owner must know about gets the header', () => {
+  const tray = props => renderToStaticMarkup(createElement(QueuedMessages, { items: [items[0]], turnActive: true, ...props }))
+  const single = tray({})
+  assert.doesNotMatch(single, /queued__hdr/)
+  assert.match(single, /class="chat__sr-only">Sends after this turn: <\/span>/, 'the reason is still spoken')
+  assert.match(tray({ items }), /queued__hdr[\s\S]*2 queued/)
+  const opens = tray({ items: [{ ...items[0], attachments: [{ name: 'a.png' }] }, items[1]] })
+  assert.match(opens, /<button[^>]*class="queued__toggle"/)
+  assert.doesNotMatch(opens, /chevron/, 'neither a message that opens nor the header carries an arrow')
+  assert.match(tray({ turnActive: false, online: false }), /queued__hdr[\s\S]*Will send when you reconnect/)
+  assert.match(tray({ items: [{ ...items[0], held: true }] }), /queued__hdr[\s\S]*Waiting for you/)
 })

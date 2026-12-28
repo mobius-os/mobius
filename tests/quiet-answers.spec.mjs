@@ -75,13 +75,10 @@ async function mount(page, { reject = false, acknowledgement = 'response', resta
         detail: 'This question is the only next step for an unfinished Goal.' } })
       if (!block.answers) answerWrites++
       block.answers = body.answers
-      const closesWithoutReply = restart
-        ? body.selected_options?.restart?.[0] === 'restart-option'
-        : body.selected_options?.help?.[0] === '0'
+      const closesWithoutReply = body.selected_options?.help?.[0] === '0'
       block.answer_turn = closesWithoutReply ? 'none' : 'new'
-      if (restart) block.platform_action = { ...block.platform_action, status: body.selected_options?.restart?.[0] === 'restart-option' ? 'restart_requested' : 'responded' }
       if (acknowledgement !== 'response' && attempts.length === 1) return route.fulfill({ status: 503, json: { detail: 'Acknowledgement unavailable; your choice remains retryable.' } })
-      return route.fulfill({ status: 200, json: { status: closesWithoutReply ? 'answered' : 'started', answer_turn: block.answer_turn, running: !closesWithoutReply, answers: block.answers, selected_options: body.selected_options, ...(restart ? { platform_action: block.platform_action } : {}) } })
+      return route.fulfill({ status: 200, json: { status: closesWithoutReply ? 'answered' : 'started', answer_turn: block.answer_turn, running: !closesWithoutReply, answers: block.answers, selected_options: body.selected_options } })
     }
     if (!['GET', 'HEAD'].includes(req.method())) {
       if (url.pathname.includes('upload')) return route.fulfill({ json: [{
@@ -172,38 +169,58 @@ for (const acknowledgement of ['detail', 'replay']) {
   })
 }
 
+// Restarts are owner requests now (#2579): a transcript Restart card is legacy
+// history that migration 0134 closed, and the shell renders every one
+// read-only (questionCardOpen). These cards are saved still offering
+// "Restart now" and the fixture's server still names them the chat's pending
+// question, the worst case: no press, key or typed text on the card may
+// settle a restart, and the owner's draft is untouched.
 for (const restartVersion of [1, 2]) {
-  test(`Restart v${restartVersion} submits its exact action identity without a model turn or lost draft`, async ({ page }) => {
+  test(`a legacy Restart v${restartVersion} card saved open offers no restart authority and keeps the draft`, async ({ page }) => {
     const f = await mount(page, { restart: { version: restartVersion } })
-    await f.card.getByRole('radio', { name: /Restart now/ }).click()
     const beforeStreams = f.streams()
-    // The submit label is version-dependent: QuestionCard's writtenRestartAction
-    // is `restartAction && platformAction?.version === 2`, so only a v2 written
-    // restart relabels the action 'Continue'. A v1 restart keeps 'Submit'.
-    const submitLabel = restartVersion === 2 ? 'Continue' : 'Submit'
-    await f.card.getByRole('button', { name: submitLabel, exact: true }).click()
-    await expect(f.card.getByRole('status')).toContainText('Restart requested')
-    expect(f.attempts).toHaveLength(1)
-    expect(f.attempts[0].selected_options).toEqual({ restart: ['restart-option'] })
+    const restartNow = f.card.getByRole('radio', { name: /Restart now/ })
+    await expect(restartNow).toHaveAttribute('aria-disabled', 'true')
+    // v1 saved Restart now and Not now; v2 shows only its restart option.
+    await expect(f.card.getByRole('radio')).toHaveCount(restartVersion === 1 ? 2 : 1)
+    for (const option of await f.card.getByRole('radio').all()) {
+      await expect(option).toHaveAttribute('aria-disabled', 'true')
+      await expect(option).toHaveAttribute('aria-checked', 'false')
+    }
+    await expect(f.card.getByRole('textbox')).toHaveCount(0)
+    await expect(f.card.getByRole('button', { name: /^(Submit|Continue)$/ })).toHaveCount(0)
+    // Deliver the click and keys straight to the option, past Playwright's
+    // actionability checks: the card itself must refuse them. The option takes
+    // no focus, so locator.press() would type into the composer instead.
+    await restartNow.dispatchEvent('click')
+    await restartNow.dispatchEvent('keydown', { key: 'Enter' })
+    await restartNow.dispatchEvent('keydown', { key: ' ' })
+    await expect(restartNow).toHaveAttribute('aria-checked', 'false')
+    await expect(f.card.getByRole('button', { name: /^(Submit|Continue)$/ })).toHaveCount(0)
+    await expect(f.card.getByText('Restart requested')).toHaveCount(0)
+    expect(f.attempts).toHaveLength(0)
     expect(f.streams()).toBe(beforeStreams)
     await expectComposerValue(f.composer, draft)
     await expect(f.attachment).toBeVisible()
-    await expect(f.surface.getByText('continue', { exact: true })).toHaveCount(0)
   })
-
 }
 
 test('writing Restart now does not grant option authority', async ({ page }) => {
-  const f = await mount(page, { restart: {} })
-  await expect(f.card.getByRole('radio', { name: /Not now/ })).toHaveCount(0)
-  await f.card.getByRole('textbox', { name: `Custom answer for: ${question}` }).fill('Restart now')
-  await f.card.getByRole('button', { name: 'Continue', exact: true }).click()
-  await expect(f.card.getByRole('status')).toContainText('Response sent')
-  expect(f.attempts).toHaveLength(1)
-  expect(f.attempts[0]).not.toHaveProperty('selected_options')
-  expect(f.attempts[0].answers).toEqual({ [question]: 'Restart now' })
-  await expectComposerValue(f.composer, draft)
-  await expect(f.attachment).toBeVisible()
+  // As migration 0134 leaves such a card: expired, and no longer the chat's
+  // pending question, so the composer offers Send. The card has nowhere to
+  // write an answer; words typed in the composer are an ordinary message.
+  const f = await mount(page, { restart: { status: 'expired' } })
+  await expect(f.card.getByRole('radio')).toHaveCount(0)
+  await expect(f.card.getByRole('textbox')).toHaveCount(0)
+  // Remove the draft attachment so the send is the typed words alone.
+  await f.attachment.click()
+  await f.composer.fill('Restart now')
+  await f.surface.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => f.attempts.length).toBe(1)
+  expect(f.attempts[0].content).toBe('Restart now')
+  expect(f.attempts[0].answers).toBeUndefined()
+  expect(f.attempts[0].selected_options).toBeUndefined()
+  await expect(f.card.getByRole('status')).toContainText('Restart request closed')
 })
 
 test('a legacy deferred Restart receipt remains settled without reviving its removed option', async ({ page }) => {
@@ -291,12 +308,12 @@ test('known-offline fresh send stays in its local queue without POST or transcri
   expect(f.attempts[1].cid).toBeTruthy()
 })
 
-for (const mode of ['quiet', 'reply', 'restart']) {
+for (const mode of ['quiet', 'reply']) {
   test(`${mode} answer queues on its card offline, then confirms without touching the draft`, async ({ page }) => {
-    const f = await mount(page, { restart: mode === 'restart' ? {} : null })
+    const f = await mount(page)
     const network = await disconnectAnswerDelivery(page)
-    await f.card.getByRole('radio', { name: mode === 'restart' ? /Restart now/ : mode === 'quiet' ? /No thanks/ : /Yes please/ }).click()
-    await f.card.getByRole('button', { name: mode === 'restart' ? 'Continue' : 'Submit', exact: true }).click()
+    await f.card.getByRole('radio', { name: mode === 'quiet' ? /No thanks/ : /Yes please/ }).click()
+    await f.card.getByRole('button', { name: 'Submit', exact: true }).click()
     await expect(f.card.getByRole('button', { name: 'Queued on this device' })).toBeDisabled()
     await expect(f.card.getByRole('status')).toContainText('saved here')
     expect(network.attempts()).toBe(0)
@@ -315,8 +332,7 @@ for (const mode of ['quiet', 'reply', 'restart']) {
     }
     await network.reconnect()
     await expect.poll(() => f.attempts.length).toBe(1)
-    if (mode === 'restart') await expect(f.card.getByRole('status')).toContainText('Restart requested')
-    else await expect(f.card.getByRole('button', { name: 'Submitted', exact: true })).toBeDisabled()
+    await expect(f.card.getByRole('button', { name: 'Submitted', exact: true })).toBeDisabled()
     await expectComposerValue(f.composer, draft)
     await expect(f.attachment).toBeVisible()
   })
@@ -368,6 +384,7 @@ for (const action of ['edit', 'cancel']) {
       await expect(f.surface.getByRole('button', { name: 'Save queued message' })).toHaveCount(0)
     } else {
       await row.getByRole('button', { name: 'Cancel queued message' }).click()
+      await row.getByRole('button', { name: 'Confirm cancel queued message' }).click()
       await expect(row).toHaveCount(0)
     }
     expect(network.attempts()).toBe(0)
@@ -405,6 +422,7 @@ test('cancellation cannot overtake a claimed background delivery', async ({ page
     await network.reconnect()
     await expect.poll(() => f.attempts.length).toBe(2)
     await row.getByRole('button', { name: 'Cancel queued message' }).click()
+    await row.getByRole('button', { name: 'Confirm cancel queued message' }).click()
     await expect(f.surface.getByText('Delivery is not confirmed yet. Try cancelling after delivery is confirmed.')).toBeVisible()
     expect(f.mutations.some(request => request.method === 'DELETE')).toBe(false)
     await expect(row).toHaveCount(1)
@@ -446,6 +464,7 @@ for (const action of ['edit', 'cancel']) {
         await expect(row).toContainText('CONFIRMED-QUEUE-MESSAGE')
       } else {
         await row.getByRole('button', { name: 'Cancel queued message' }).click()
+        await row.getByRole('button', { name: 'Confirm cancel queued message' }).click()
         await expect(f.surface.getByText('Delivery is not confirmed yet. Try cancelling after delivery is confirmed.')).toBeVisible()
       }
       expect(f.mutations.some(request => request.path.includes('/pending/'))).toBe(false)

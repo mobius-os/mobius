@@ -550,6 +550,11 @@ def read_topup(topup_id: str) -> dict:
   return _call("GET", f"topups/{_path_piece(topup_id, _UUID)}", _paired())
 
 
+def balance() -> dict:
+  """The balance alone, for the Pay sheet: no read of earnings or of Stripe."""
+  return _call("GET", "balance", _paired())
+
+
 def purchase_terms() -> dict:
   """The amounts the credits service sells, its currency, and the waiver rule,
   with the ``pairing`` they were read under."""

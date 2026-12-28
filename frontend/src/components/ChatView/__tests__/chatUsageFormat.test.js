@@ -115,3 +115,15 @@ test('usage coverage labels never present partial numbers as complete', async ()
   )
   assert.match(incompleteUsageNote({ runs_by_quality: { unknown: 1 } }), /^1 turn has/)
 })
+
+test('a cost not measured for its own run says so wherever it shows', async () => {
+  const { formatCostUsd, totalsCostEstimated } = await import('../chatUsageFormat.js')
+  assert.equal(formatCostUsd(0.42, true), 'est. $0.42')
+  assert.equal(formatCostUsd(0.004, true), 'est. <$0.01')
+  assert.equal(formatCostUsd(0.42), '$0.42')
+  assert.equal(formatCostUsd(null, true), null)
+  const totals = { input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 5, cost_usd: 0.91 }
+  assert.match(formatUsageMenuText(totals, { runs_with_estimated_cost: 1 }), /est\. \$0\.91$/)
+  assert.match(formatUsageMenuText(totals, { runs_with_estimated_cost: 0 }), / \$0\.91$/)
+  assert.equal(totalsCostEstimated(undefined), false)
+})

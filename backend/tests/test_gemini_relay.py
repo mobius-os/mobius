@@ -101,11 +101,11 @@ def test_signed_namespaced_call_round_trips_through_replay():
     "functionCall": {"name": "multi_agent_v1.close_agent", "args": {"target": "a1"}},
     "thoughtSignature": "sig-1",
   }]}}]})
-  call, reasoning = events[-1]["response"]["output"]
+  reasoning, call = events[-1]["response"]["output"]
   assert (call["namespace"], call["name"], json.loads(call["arguments"])) == (
     "multi_agent_v1", "close_agent", {"target": "a1"},
   )
-  replay = [call, reasoning, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}]
+  replay = [reasoning, call, {"type": "function_call_output", "call_id": call["call_id"], "output": "ok"}]
   contents = to_gemini_request({"input": replay})["contents"]
   assert contents == [
     {"role": "model", "parts": [{"functionCall": {
@@ -113,6 +113,62 @@ def test_signed_namespaced_call_round_trips_through_replay():
     {"role": "user", "parts": [{"functionResponse": {
       "name": "multi_agent_v1.close_agent", "response": {"output": "ok"}}}]},
   ]
+
+
+def test_a_signature_reaches_the_engine_before_its_call_so_a_cut_off_answer_keeps_it():
+  """The engine runs a call as soon as it is done; if the answer is cut off
+  after that, only items already sent survive, so the signature goes first."""
+  stream = ResponsesStream("gemini-test", {})
+  sent = _events(stream.start() + stream.feed({"candidates": [{"content": {"parts": [
+    {"text": "think", "thought": True},
+    {"functionCall": {"name": "exec_command", "args": {"cmd": "ls"}}, "thoughtSignature": "sig-1"},
+  ]}}]}))
+  done = [e["item"] for e in sent if e["type"] == "response.output_item.done"]
+  assert [item["type"] for item in done] == ["reasoning", "function_call"]
+  assert done[0]["summary"] == [{"type": "summary_text", "text": "think"}]
+  replay = done + [{"type": "function_call_output", "call_id": done[1]["call_id"], "output": "ok"}]
+  first_call = to_gemini_request({"input": replay})["contents"][0]["parts"][0]
+  assert first_call["thoughtSignature"] == "sig-1"
+
+
+def test_thoughts_after_the_last_call_still_close_the_answer():
+  stream = ResponsesStream("gemini-test", {})
+  events = _answer(stream, {"candidates": [{"content": {"parts": [
+    {"functionCall": {"name": "exec_command", "args": {}}, "thoughtSignature": "sig-1"},
+    {"text": "after", "thought": True},
+  ]}, "finishReason": "STOP"}]})
+  output = events[-1]["response"]["output"]
+  assert [item["type"] for item in output] == ["reasoning", "function_call", "reasoning"]
+  assert output[2]["summary"] == [{"type": "summary_text", "text": "after"}]
+  assert "encrypted_content" not in output[2]
+
+
+def _call(call_id: str) -> dict:
+  return {"type": "function_call", "call_id": call_id, "name": "exec_command", "arguments": "{}"}
+
+
+def _result(call_id: str) -> dict:
+  return {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+
+
+def _user(text: str) -> dict:
+  return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+
+
+def test_unsigned_calls_in_every_turn_get_the_validator_skip_value():
+  """History recorded before signatures travelled with their calls must not
+  leave the chat failing every request. Models check earlier turns too, not
+  only the current one Google's documentation names."""
+  contents = to_gemini_request({"input": [
+    _user("earlier"), _call("old"), _result("old"),
+    _user("now"), _call("a"), _call("b"), _result("a"), _result("b"), _call("c"), _result("c"),
+  ]})["contents"]
+  steps = [c["parts"] for c in contents if c["role"] == "model"]
+  assert steps[0][0]["thoughtSignature"] == "skip_thought_signature_validator"
+  assert steps[1][0]["thoughtSignature"] == "skip_thought_signature_validator"
+  assert steps[1][1]["thoughtSignature"] == "skip_thought_signature_validator", \
+    "an interrupted call can merge with the next step's, so every call is covered"
+  assert steps[2][0]["thoughtSignature"] == "skip_thought_signature_validator"
 
 
 def test_blocked_prompt_fails_the_response():

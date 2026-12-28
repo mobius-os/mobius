@@ -18,19 +18,32 @@ function render(element) {
 
 const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
 
-test('not connected: two numbered steps, get the key in AI Studio and paste it, with billing folded', () => {
+test('not connected: two numbered steps with upfront prepaid guidance before the key field and detailed billing folded', () => {
   const html = render(createElement(GeminiConnection))
-  assert.match(text(html), /1 Get your key in Google AI Studio Free, no card\..* Open AI Studio 2 Paste it here .*Save and connect/)
+  assert.match(text(html), /1 Create or copy an API key in Google AI Studio Some models are free to use\..* Open AI Studio/)
+  assert.match(text(html), /Using a prepaid account\? Add at least \$5 in AI Studio to get started, and keep your balance above \$0 to use Gemini\. Add funds/)
+  assert.match(text(html), /2 Paste it here AI Studio API key .*Save and connect/)
   assert.ok(html.includes(`href="${AI_STUDIO.keys}" target="_blank" rel="noopener noreferrer"`))
-  assert.match(text(html), /Optional: turn on billing For Gemini 4 Neon and Carbon, and higher limits/)
-  assert.doesNotMatch(text(html), /Set up billing|Prepay/, 'the billing steps stay folded until opened')
+  assert.ok(html.includes(`href="${AI_STUDIO.billing}" target="_blank" rel="noopener noreferrer"`))
+  assert.ok(html.indexOf('Using a prepaid account?') < html.indexOf('<input'), 'prepaid guidance precedes the key input')
+  assert.doesNotMatch(html, /AIza/, 'placeholder is not format-specific')
+  assert.match(text(html), /How to set up billing For Gemini 4 Neon and Carbon, and higher limits/)
+  assert.doesNotMatch(text(html), /Set up billing/, 'the detailed billing steps stay folded until opened')
+  assert.doesNotMatch(text(html), /Free, no card/, 'does not promise no card when prepaid accounts need funds')
   assert.doesNotMatch(text(html), /Sign in with Google|Agent Platform|Google Cloud/, 'an AI Studio key is the only way to connect')
 })
 
-test('connected: Replace key and Disconnect…, with the billing steps folded', () => {
+test('the key field has a visible label tied to its input', () => {
+  const html = render(createElement(GeminiConnection))
+  const labelFor = html.match(/<label class="gemini-connection__field-label" for="([^"]+)">AI Studio API key<\/label>/)?.[1]
+  assert.ok(labelFor, 'the key field has a visible label')
+  assert.match(html, new RegExp(`<input[^>]*id="${labelFor.replace(/[^\w-]/g, '\\$&')}"[^>]*type="password"`))
+})
+
+test('connected: Replace key, Disconnect…, prepaid balance line, and folded billing steps', () => {
   const html = text(render(createElement(GeminiConnection, { connected: true })))
-  assert.match(html, /Replace key Disconnect… How to turn on billing/)
-  assert.doesNotMatch(html, /Paste it here|Prepay/)
+  assert.match(html, /Replace key Disconnect… On Prepay, Gemini stops working when your balance reaches \$0\. How to set up billing/)
+  assert.doesNotMatch(html, /Paste it here|Set up billing/)
 })
 
 test('the billing steps lead to AI Studio’s projects page, where Google’s Set up billing button is', () => {
@@ -38,6 +51,9 @@ test('the billing steps lead to AI Studio’s projects page, where Google’s Se
   assert.match(text(html), /1 Open your projects in AI Studio .*2 Press “Set up billing” next to your project .*3 Prepay at least \$5/)
   assert.ok(html.includes(`href="${AI_STUDIO.projects}"`))
   assert.match(text(html), /Google AI Pro or Ultra\? Claim your monthly credits/)
+  // A zero Prepay balance stops every key on that billing account, free models included.
+  assert.match(text(html), /On Prepay, every key on that billing account stops working when the balance reaches \$0\./)
+  assert.doesNotMatch(text(html), /Paid models stop when/)
 })
 
 test('the connected rows name the key and link to AI Studio for billing and usage', () => {

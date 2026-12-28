@@ -1,4 +1,4 @@
-/* The × that ends a foot row (Goal Clear, Stop waiting): a tap turns it into a
+/* The × that ends a foot row (Goal Clear, Stop waiting, a queued message): a tap turns it into a
    compact ✓ (Confirm) in the same place, a tap on that acts, and left alone it
    goes back to × after the window. It never grows into a wide "Tap again"
    label; only a running Stop says "Stopping…". These tests hold what the
@@ -11,6 +11,7 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { RowDismissButton } = await vite.ssrLoadModule('/src/components/ChatView/RowDismissButton.jsx')
+const { default: QueuedMessages } = await vite.ssrLoadModule('/src/components/ChatView/QueuedMessages.jsx')
 const { WaitCard } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
 afterEach(unmountAll)
 
@@ -70,6 +71,36 @@ test('a wait that fires while armed disarms, so one tap never withdraws its foll
   assert.match(button().getAttribute('aria-label'), /^Confirm stop follow-up: /)
   click(button())
   assert.equal(cancelled, 1)
+})
+
+test('a queued message goes only on the second tap, and only the one tapped twice', () => {
+  const cancelled = []
+  const view = mount(h(QueuedMessages, {
+    items: [{ cid: 'q1', content: 'Check the dark theme' }, { cid: 'q2', content: 'Update the changelog' }],
+    onCancel: cid => cancelled.push(cid),
+  }))
+  const [first, second] = view.container.querySelectorAll('.queued__cancel')
+  click(first)
+  assert.deepEqual(cancelled, [], 'one tap only arms it')
+  assert.equal(first.getAttribute('aria-label'), 'Confirm cancel queued message')
+  click(second)
+  assert.deepEqual(cancelled, [], 'a tap on another row is that row\'s first')
+  click(second)
+  assert.deepEqual(cancelled, ['q2'])
+})
+
+test('a queued message rejected while armed disarms, so the second tap never discards it', () => {
+  const cancelled = []
+  const tray = extra => h(QueuedMessages, {
+    items: [{ cid: 'q1', content: 'Check the dark theme', ...extra }], onCancel: cid => cancelled.push(cid),
+  })
+  const view = mount(tray())
+  const button = () => view.container.querySelector('.queued__cancel')
+  click(button())
+  view.rerender(tray({ recoveryAvailable: true }))
+  click(button())
+  assert.deepEqual(cancelled, [])
+  assert.equal(button().getAttribute('aria-label'), 'Confirm discard local copy')
 })
 
 test('a held Enter confirms nothing: a repeated Enter keydown cancels its click', () => {

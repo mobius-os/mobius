@@ -801,12 +801,59 @@ def test_status_capability_still_advertises_the_shared_field_constant(
   assert "submitter" not in github_contributions.PUBLICATION_APPROVAL_FIELDS
 
 
-def test_matching_legacy_and_confirmed_sends_are_unaffected_by_certification():
-  """Certification runs only on a refusal; matching or legacy calls pass."""
-  record = {"id": "legacy", "plan": {"action": "pr"}}
-  for expected in (None, {"legacy": _frozen(record)}):
-    assert github_contributions._assert_publication_approval(
-      app_id=1, records=[record], expected=expected, stack=False,
-      phase_actions=frozenset({"pr"}), submitter=_CREATE_SUBMITTER,
-    ) is None
+def test_a_matching_confirmed_send_is_unaffected_by_certification():
+  """Certification runs only on a refusal; a matching confirmation passes."""
+  record = {"id": "matching", "plan": {"action": "pr"}}
+  assert github_contributions._assert_publication_approval(
+    app_id=1, records=[record], expected={"matching": _frozen(record)},
+    stack=False, phase_actions=frozenset({"pr"}), submitter=_CREATE_SUBMITTER,
+  ) is None
 
+
+# --- every publication route requires the confirmation --------------------
+
+
+def _staged_for(route: str, app_id: int) -> list[str]:
+  if route == _SUBMIT_STACK:
+    return _prepared_new_stack(app_id, "unconfirmed-stack")[0]
+  if route == _UPDATE_STACK:
+    return _prepared_existing_pr_update_stack(app_id)[0]
+  record_id = f"unconfirmed-{route}"
+  stage = _prepared_standalone_pr if route == "submit" else _prepared_existing_pr_update
+  stage(app_id, record_id)
+  return [record_id]
+
+
+def _post_without_confirmation(client, app_token, app_id, route, record_ids):
+  """Exactly what an older caller sends: the request, no confirmation."""
+  stack = route in (_SUBMIT_STACK, _UPDATE_STACK)
+  return client.post(
+    f"/api/github/contributions/{app_id}/"
+    + (route if stack else f"{record_ids[0]}/{route}"),
+    headers={"Authorization": f"Bearer {app_token}"},
+    json={"record_ids": record_ids} if stack else {},
+  )
+
+
+@pytest.mark.parametrize(
+  "route", ["submit", "update-existing", _SUBMIT_STACK, _UPDATE_STACK],
+)
+def test_a_send_without_the_confirmed_record_is_refused_before_any_write(
+  client, stack_app, monkeypatch, route,
+):
+  app_id, app_token = stack_app
+  record_ids = _staged_for(route, app_id)
+  before = _record_bytes(app_id, record_ids)
+  calls = _forbid_publication_work(monkeypatch)
+
+  response = _post_without_confirmation(
+    client, app_token, app_id, route, record_ids,
+  )
+
+  assert response.status_code == 400, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "confirmation_required"
+  assert "Update Contribute" in detail["message"]
+  assert calls == []
+  assert _record_bytes(app_id, record_ids) == before
+  assert _attempt_paths_exist(app_id, record_ids) == [False] * len(record_ids)

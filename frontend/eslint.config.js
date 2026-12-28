@@ -6,10 +6,11 @@ const commonRules = {
   ...js.configs.recommended.rules,
   // The codebase intentionally uses catch-and-degrade boundaries extensively.
   'no-empty': ['error', { allowEmptyCatch: true }],
-  // Existing modules still carry some owner-facing extension seams. Enabling
-  // this before those APIs are narrowed would turn static analysis into churn;
-  // correctness checks remain hard failures.
-  'no-unused-vars': 'off',
+  // Unused imports, locals and functions. Arguments and caught errors may stay
+  // for their signature, and exports are never flagged.
+  'no-unused-vars': ['error', {
+    args: 'none', caughtErrors: 'none', ignoreRestSiblings: true, varsIgnorePattern: '^(_|React$)',
+  }],
   'no-useless-escape': 'off',
   'no-useless-assignment': 'off',
   'no-regex-spaces': 'off',
@@ -26,6 +27,7 @@ export default [
       'node_modules/**',
       'public/vendor/**',
       'public/mobius-runtime.js',
+      'public/mobius-ui.js',
       'public/mobius-public-host.js',
       // Vendored upstream build (SoundTouchJS, MPL-2.0) pinned by version and
       // digest in src/lib/speech/speechPitchAsset.js. It stays beside the other
@@ -73,5 +75,10 @@ export default [
       // a prerequisite for correctness linting.
       'react-hooks/exhaustive-deps': 'warn',
     },
+  },
+  {
+    // Tests, and the generated wasm-bindgen glue, may keep unused names.
+    files: ['**/*.{test,hooktest}.{js,mjs}', 'src/**/__tests__/**', 'src/lib/speech/{pocketTtsXn,phonon}Runtime.js'],
+    rules: { 'no-unused-vars': 'off' },
   },
 ]

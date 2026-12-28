@@ -14,9 +14,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app import models, owner_input_requests as requests
+from app import models, owner_input_requests as requests, owner_typed_messages, platform_edit_mode
 from app.database import get_db
-from app.deps import Principal, get_agent_run_principal, refuse_app_agent, reject_cross_site
+from app.deps import (
+  Principal, get_agent_run_principal, get_principal, refuse_app_agent, reject_cross_site,
+  require_account_owner, require_owner_input_principal,
+)
 from app.agent_work_claims import claim_work
 from app.resource_access import get_active_chat_for_principal
 
@@ -27,12 +30,13 @@ class RequestEdit(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
   op: Literal["add", "update", "withdraw", "resolve", "list"]
-  kind: Literal["question", "approval", "restart", "secret"] | None = None
+  kind: Literal["question", "approval", "restart", "secret", "edit_mode"] | None = None
   key: str | None = Field(default=None, max_length=80)
   prompt: str | None = None
   context: str | None = None
   options: list[dict] | None = None
   multiple: bool | None = None
+  links: list[dict] | None = None
   # approval: the exact action it authorises, claimed when the request is added
   work_key: str | None = None
   # secret: the sealed card's prompts and its pre-authored local consumer
@@ -43,18 +47,37 @@ class RequestEdit(BaseModel):
   cwd: str | None = None
   preset: Literal["owner_credentials"] | None = None
   blocks: dict | None = None
+  # withdraw and resolve: why; an edit_mode request's add or update: what
+  # the change is for
   reason: str | None = None
   answer: str | None = None
   source: str | None = None
+  # edit_mode add, with its reason: the owner's own typed message in this
+  # chat that asked for the Möbius change, which settles it for this chat
+  # instead of a card
+  owner_message: owner_typed_messages.OwnerMessageCitation | None = None
 
   def spec(self) -> dict:
     return self.model_dump(
       include={
-        "kind", "prompt", "context", "options", "multiple", "work_key",
+        "kind", "prompt", "context", "options", "multiple", "links", "work_key",
         "title", "description", "fields", "command", "cwd", "preset",
+        # An update names no kind, so its reason is an edit_mode reason
+        # too; any other kind refuses it as a field it does not take.
+        *(("reason",) if self.kind == requests.EDIT_MODE or self.op == "update" else ()),
       },
       exclude_none=True,
     )
+
+
+@router.get("/input-requests/approvals", dependencies=[Depends(require_account_owner)])
+def list_open_approvals(
+  principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+):
+  """The owner's own list of the approvals open in every chat. Never an
+  agent's, an app's or a guest's: each asks and answers inside one chat."""
+  require_owner_input_principal(principal)
+  return requests.open_approvals(db)
 
 
 @router.post("/{chat_id}/input-requests", dependencies=[Depends(reject_cross_site)])
@@ -98,6 +121,10 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
           refuse_app_agent(principal, "change a password or key request")
         if existing_kind == requests.RESTART:
           refuse_app_agent(principal, "change a platform restart request")
+        if existing_kind == requests.EDIT_MODE:
+          refuse_app_agent(principal, "change a request to change Möbius")
+    if body.owner_message is not None:
+      return _edit_mode_by_owner_message(db, chat, run, principal, body, spec)
     if body.op == "add":
       return _add(db, chat, run, principal, body, spec)
     if not body.key:
@@ -150,6 +177,8 @@ def _confined_spec(principal: Principal, chat_id: str, spec: dict) -> dict:
     refuse_app_agent(principal, "ask for a password or key")
   if spec.get("kind") == requests.RESTART:
     refuse_app_agent(principal, "ask to restart Möbius")
+  if spec.get("kind") == requests.EDIT_MODE:
+    refuse_app_agent(principal, "ask to change Möbius")
   prefix = f"{principal.app_agent.subject}:chat:{chat_id}:"
   if isinstance(spec.get("work_key"), str) and not spec["work_key"].startswith(prefix):
     spec = {**spec, "work_key": prefix + spec["work_key"]}
@@ -177,6 +206,8 @@ def _add(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princip
     kind = requests.request_kind(spec)
     if kind == requests.SECRET and chat.created_by_app_id is not None:
       raise requests.RequestError("secure input is available only in owner chats")
+    if kind == requests.EDIT_MODE and platform_edit_mode.agent_may_change_mobius():
+      raise requests.RequestError("changing Möbius itself is already on; no request is needed")
     if kind == requests.RESTART:
       from app import restart_ledger
       if not restart_ledger.current_boot_id():
@@ -207,6 +238,35 @@ def _add(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princip
       _release_unrecorded_claim(db, chat.id, run.id, acquired)
     raise
   return _result(db, chat.id, result, row, revision=True)
+
+
+def _edit_mode_by_owner_message(db: Session, chat: models.Chat, run: models.ChatRun,
+                                principal: Principal, body: RequestEdit, spec: dict) -> dict:
+  """The owner's own typed message in this chat asked for a Möbius change:
+  verify it (as a guarded GitHub action does) and record it, which allows
+  the change in this chat only and leaves the switch as it is."""
+  if body.op != "add" or body.kind != requests.EDIT_MODE:
+    raise requests.RequestError("owner_message is only for adding an edit_mode request")
+  if platform_edit_mode.agent_may_change_mobius():
+    raise requests.RequestError("changing Möbius itself is already on; no request is needed")
+  key = requests.require_valid_key(body.key)
+  try:
+    cited = owner_typed_messages.verify(db, principal, body.owner_message)
+  except HTTPException as exc:
+    raise HTTPException(exc.status_code, (
+      f"{exc.detail} Ask with edit_mode and a reason instead, without owner_message."
+    )) from exc
+  row = requests.record_edit_mode_by_owner_message(
+    db, chat_id=chat.id, run_id=run.id, goal_id=run.goal_id, key=key, spec=spec, cited=cited,
+  )
+  return {
+    **_result(db, chat.id, "allowed_by_owner_message", row),
+    "next_action": (
+      "You may change Möbius in this chat and its helpers. Tell the owner you are "
+      "changing Möbius because they asked, and that changing Möbius stays off for "
+      "other chats (Settings › Customization)."
+    ),
+  }
 
 
 def _release_unrecorded_claim(db: Session, chat_id: str, run_id: str, work_key: str) -> None:

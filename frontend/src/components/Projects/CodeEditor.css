@@ -3,6 +3,17 @@
 .project-code-editor__host { flex: 1; min-height: 0; display: flex; }
 .project-code-editor__host[hidden] { display: none; }
 .project-code-editor__host > .cm-editor { flex: 1; min-width: 0; height: 100%; }
+/* While the editor's code loads, the file reads under this note, laid out as
+   the editor's plain box is (Projects.css), and never takes focus: it does not
+   scroll, so it is not a focusable scroller either. */
+.project-code-editor__loading { margin: 0; padding: 6px clamp(14px, 3vw, 24px) 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.project-code-editor__loading button { margin: -10px 0 -10px 2px; padding: 10px 6px; border: 0; background: none; color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.project-code-editor__reading {
+  flex: 1; min-height: 0; margin: 0; overflow: hidden; padding: clamp(14px, 3vw, 24px);
+  color: var(--text); background: var(--bg); white-space: pre; tab-size: 2;
+  font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.project-code-editor__reading--wrap { white-space: pre-wrap; overflow-wrap: break-word; }
 /* Syntax colours derived from the theme's own, so the editor follows light,
    dark and custom themes (codeEditorSetup.js reads these). */
 .project-code-editor {

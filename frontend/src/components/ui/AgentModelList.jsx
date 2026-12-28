@@ -14,6 +14,7 @@
  * Callers own what a pick means. The list owns how models are found, ordered
  * and shown, including the loading, failed and unverified states.
  */
+import { useState } from 'react'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
 import { orderPickerModels } from '../../lib/modelPickerOrder.js'
@@ -25,7 +26,7 @@ import {
 } from '../../lib/providerAvailability.js'
 import { providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import ModelOption from './ModelOption.jsx'
-import Spinner from './Spinner.jsx'
+import ModelRowsSkeleton from './ModelRowsSkeleton.jsx'
 import { modelEfforts } from './modelEfforts.js'
 import './AgentModelList.css'
 
@@ -34,12 +35,18 @@ import './AgentModelList.css'
  * every picker reads. Rows wait for all three: the registry deliberately
  * contains fallback models for disconnected providers, so rendering it before
  * status settles would leak unusable choices.
+ *
+ * `freshModels` also withholds a cached registry while it is read again, and
+ * after that read failed: once the server refused a model, the cached list may
+ * still offer it.
  */
-export function useAgentModelCatalog() {
+export function useAgentModelCatalog({ freshModels = false } = {}) {
   const registryQuery = modelQueries.registry.useQuery()
   const prefsQuery = modelQueries.prefs.useQuery()
   const providerStatusQuery = authQueries.provider.statuses.useQuery()
-  const registry = registryQuery.data
+  const registry = freshModels && (registryQuery.fetchStatus !== 'idle' || registryQuery.isError)
+    ? undefined
+    : registryQuery.data
   // Last-known preferences stay in use while the server cannot be read.
   const { prefs, unavailable: prefsUnavailable } = modelQueries.prefs.view(prefsQuery)
   const availability = resolveProviderAvailability(providerStatusQuery)
@@ -194,9 +201,14 @@ export default function AgentModelList({
 }) {
   const { registry, prefs, statuses, availability, dataReady } = catalog
   const configuredProviders = availability.configuredProviders
+  // Rows keep the order they first appeared in: a pick, or a newer list from
+  // the server, must not reorder them under the pointer.
+  const [openedOrder, setOpenedOrder] = useState(null)
+  const recentIds = openedOrder ?? prefs?.recent_ids ?? []
+  if (dataReady && !openedOrder) setOpenedOrder(recentIds)
   // A few dozen catalog rows at most: cheaper to derive than to memoize.
   const orderedRows = agentModelRows({
-    registry, prefs, configuredProviders, selection, active, onlyProvider, revealHidden,
+    registry, prefs: { ...prefs, recent_ids: recentIds }, configuredProviders, selection, active, onlyProvider, revealHidden,
   })
 
   return (
@@ -210,20 +222,7 @@ export default function AgentModelList({
                 Retry
               </button>
             </div>
-          ) : (
-            <div className="csp__loading" role="status" aria-live="polite">
-              {catalog.loading && <Spinner size={14} tone="accent" />}
-              <span>Loading models…</span>
-            </div>
-          )}
-          {!catalog.loadFailed && (
-            // Two placeholder rows mirror the typical visible count without
-            // committing to a list that preferences may mostly hide.
-            <div className="csp__skeleton" aria-hidden="true">
-              <div className="csp__skeleton-row" />
-              <div className="csp__skeleton-row" />
-            </div>
-          )}
+          ) : <ModelRowsSkeleton />}
         </>
       )}
       {dataReady && availability.phase === PROVIDER_AVAILABILITY_PHASE.ERROR && (

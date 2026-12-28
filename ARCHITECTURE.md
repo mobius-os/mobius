@@ -222,7 +222,8 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `frontend_watcher.py` | Polling watcher that auto-rebuilds the served frontend clone (`/data/platform/frontend`) on edit — debounced `vite build`, atomic `.dist-next`→`dist` swap |
 | `config.py` | `Settings` via pydantic-settings; reads `.env` |
 | `database.py` | SQLAlchemy engine, pool instrumentation, `SessionLocal`, `Base`, and `get_db`; contains no schema history |
-| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; published migration-owned code is target-branch frozen |
+| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; published migration-owned code above the upgrade floor is target-branch frozen |
+| `data_floor.py` | The upgrade floor: the floor release, its frozen ledger IDs and a read-only check that refuses an older database whenever `app.main` is imported outside the server, and as the first step of lifespan (COMPATIBILITY.md) |
 | `startup.py` | Two-phase boot: process/database preflight first, then writer/reconciliation/database supervisors only after migrations and mapped-shape checks succeed |
 | `models.py` | ORM tables: `Owner`, `Chat`, `ChatRun`, `App`, `PushSubscription`, `Notification` |
 | `schemas.py` | Pydantic request/response models |
@@ -230,7 +231,7 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `deps.py` | FastAPI auth dependencies: `get_current_owner` (owner-only), `get_current_owner_or_app` (owner + app token), `get_principal`, `require_app_permission`, and `reject_cross_site` (CSRF) |
 | `compiler.py` | `compile_jsx()` — calls the Rolldown adapter to compile a JSX string into an ES module |
 | `providers.py` | `BaseProvider` adapters (`ClaudeProvider`, `CodexProvider`) + the `PROVIDERS` registry; identity/auth/env shaping for the SDK runners (`build_env`), and `get_skill_path()`. |
-| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary |
+| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary. A person's mid-turn message cuts Claude's thinking or writing but never a running tool (`_ResponseProgress`) |
 | `codex_sdk_runner.py` | Codex SDK turn runner (Thread/TurnHandle + steer) |
 | `codex_appserver.py` | Small helper module: `codex_sdk_runner.py` imports its one surviving function, `_extract_bash_command`, which pulls the bash command string out of a shell tool item. The SDK runner does its own event/tool classification locally. |
 | `chat.py` | `run_chat()` background task: spawns the turn, publishes events, routes persistence through the actor |
@@ -331,14 +332,19 @@ The shell's `connectivityStore.js` owns reachability, service readiness, and
 restart observation together. A response proves reachability even when the
 service is not ready; delivery requires readiness and no unresolved restart.
 `/api/ready` and `server_restarting` carry the worker's boot identity so an old
-worker cannot acknowledge its own replacement. During a frontend-first
-upgrade, an identity-less legacy restart event can be completed by a ready
-response that includes the new boot-identity field. One response proves both
+worker cannot acknowledge its own replacement. One response proves both
 readiness and identity; there is no secondary health probe or timer fallback.
 
-Boot runs `create_all`, append-only migrations, and `mapped_schema_gaps()` before
-starting any database owner. A migration/initialization failure or remaining
-mapped-shape gap enters one bounded degraded mode: ordinary APIs return a
+Boot first refuses a database older than the upgrade floor (`data_floor.py`):
+the server then stays in degraded mode `data_floor_not_met`, with a message for
+the owner as `detail`, having written nothing to the database and started
+nothing else. The shell explains it from the reason in its setup check or
+`/api/version`. A database it cannot check is refused the same way, as
+`database_not_checked`.
+Otherwise boot runs `create_all`, append-only migrations, and
+`mapped_schema_gaps()` before starting any database owner. A
+migration/initialization failure or remaining mapped-shape gap enters one
+bounded degraded mode: ordinary APIs return a
 deterministic 503, database startup tasks and supervisors do not run, cron
 remains disabled, and static shell plus health, version, browser-bootstrap, and
 the normally authenticated restart surface remain. External Recovery may alter
@@ -360,7 +366,7 @@ not part of the baked boot infrastructure.
 | `settled.py` | Thread work a cancelled caller must wait out. Under a lock, each thread call uses `run_settled`, so a cancel lands at the next call and never starts a new step, such as a public GitHub write. A whole section is settled only where an in-process rollback must run (App Apply, the tombstone purge). A plain `asyncio.to_thread` is allowed only for a read, marked `# unsettled: read-only (<reason>)`. `test_settled.py` lints direct calls in lock blocks; the markers are reviewed claims |
 | `timeutil.py` | `now_naive_utc()` + `SOFT_DELETE_TTL`; SQLite stores naive datetimes (mixing aware/naive `TypeError`s on compare) |
 | `presence.py` | Chat-broadcast presence (`has_watchers(chat_id)`) — `push.notify_owner` uses it to skip a push when a live SSE subscriber is already watching |
-| `questions.py` | The AskUserQuestion pending-future registry + lifecycle (`_pending` dict; `register`/`deliver_answer`/`get`/`claim`/`claim_if`/`cancel`) — both SDK runners insert into it, `POST /messages` resolves, Stop cancels |
+| `questions.py` | The AskUserQuestion pending-future registry + lifecycle (`_pending` dict; `register`/`get`/`claim_if`/`cancel`) — both SDK runners insert into it, `POST /messages` resolves, Stop cancels |
 
 ### Routes (`backend/app/routes/`)
 
@@ -465,21 +471,21 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) is denser than phones: every
-length reads at 0.9 of its phone size. That density is generated at build time,
-not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
-follows each CSS rule that sets px or rem lengths with a desktop copy: the
-rule's declarations from the first scaled one onwards, in order (so a later
-refinement such as `border-top: 0` after `border:` still wins), with px scaled
-by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
-stay centred; hairlines never drop below 1px) and rem kept rem-relative through
-CSS `round()`, so the reader's browser font size still applies. Text and edges
-land on whole pixels and render as crisply as other desktop apps, where the old
-`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
-below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
-a landscape iPad matches the old zoom. rem custom properties scale unrounded
-(Tailwind multiplies `--spacing` before use, and `round()` would break them in
-older browsers).
+Desktop web (the `min-width: 1024px` shell) is denser than phones: CSS lengths
+read at 0.9 of their phone size, and px font sizes of 11px or more stop at
+11px. That density is generated at build time, not applied as a document zoom.
+`frontend/scripts/postcss-desktop-density.mjs` follows each CSS rule that sets
+px or rem lengths with a desktop copy: the rule's declarations from the first
+scaled one onwards, in order (so a later refinement such as `border-top: 0`
+after `border:` still wins), with px scaled by 0.9 and rounded to whole pixels
+(box sizes to even pixels so centred glyphs stay centred; hairlines never drop
+below 1px) and rem kept rem-relative through CSS `round()`, so the reader's
+browser font size still applies. Text and edges land on whole pixels and render
+as crisply as other desktop apps, where the old `zoom: 0.9` painted fractional
+sizes. Rules desktop never matches (max-width below 1024px) and keyframes are
+left alone; touch-only rules are scaled too, so a landscape iPad matches the
+old zoom. rem custom properties scale unrounded (Tailwind multiplies
+`--spacing` before use, and `round()` would break them in older browsers).
 
 The copies are gated on the `mobius-desktop-density` class on `<html>` through
 a zero-specificity `:where()`, and only the shell sets that class, so login,
@@ -528,6 +534,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `AssistantReply.jsx` | Owns one logical reply across hidden committed steers: selects live/saved source rows, retains their keyed anchors and activity, renders their blocks through `MsgContent.jsx`, and places one lazy References disclosure after the reply |
 | `QuestionCard.jsx` | AskUserQuestion UI (gates the turn) |
 | `QueuedMessages.jsx` | Tray of messages queued while a turn streams |
+| `SteerSending.jsx` | "Sending…" for a steered message until the agent's cut: a line under its transcript row, or a foot row while that line is out of view |
 | `CompactionCard.jsx` | Compaction summary affordance |
 | `Attachments.jsx` | File/image attachment previews |
 | `ConnectionStatus.jsx` | SSE reconnection indicator |
@@ -779,7 +786,8 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   anchor deficit through viewport changes until visible response activity or
   newer reader intent releases it (R6). A queued send may retain the minimum
   active-viewport deficit needed to keep the reading position when its composer
-  clears. That deficit and the latest-user deficit combine by maximum, never
+  clears; a manual Resume pressed from a reader hold takes the same hold, so the
+  shorter notice that replaces its recovery card cannot clamp the text. That deficit and the latest-user deficit combine by maximum, never
   addition; queued submission inherits neither question follow intent nor the
   keyboard ceiling. Content growth consumes the room and newer reader intent
   replaces the hold. Neither submission's temporary authority survives restore.
@@ -1171,7 +1179,9 @@ or a particular scroll mode.
   preserves that unrelated live stream.
 - **Steer = separate rows, one turn.** Steered queued messages render as separate
   transcript rows in send order (`insertMessageBatchByTs`), never one stranded
-  after the reply. The agent receives them joined by `\n\n` (clean paragraphs,
+  after the reply. Rows one cut commits together, including separate sends Claude
+  picked up at the same step, share a `provider_batch` and display as one message.
+  The agent receives them joined by `\n\n` (clean paragraphs,
   not a `\n` blob). The request binds to specific queued rows by their stable
   `cid` (`consume_pending_cids`; `_selected_force_steer_pending` selects by cid) —
   the earlier byte-for-byte content match existed only because no shared id
@@ -1218,6 +1228,16 @@ the boot transition; the database owns run identity. An intent merely written
 before a crash/OOM, an acknowledgement skipped by a failed handshake, or an
 acknowledgement left across another boot authorizes nothing. Transcript text is
 presentation, never restart-cause evidence.
+
+A stop the host asks for (a machine reboot, `docker restart`, a redeploy) uses
+the same nonce, stamp and acknowledgement. On SIGTERM the platform stamps its
+live runs and records an intent within the five seconds the container supervisor
+gives a stopping boot. The supervisor, which received the stop signal itself, has the ledger
+accept that intent after the boot ends, and a boot within ten minutes continues
+the chats. A crash or OOM kill sends no stop signal, so its chats still wait for
+a manual Resume, and so do the chats of a second host stop within ten minutes of
+one that was continued: a host that keeps stopping Möbius must not keep
+relaunching the work that may be causing it.
 
 | Event | Durable result | Boot/sweep result |
 |-------|----------------|-------------------|
@@ -1291,14 +1311,27 @@ inherited recovery. Automatic results and parks cannot override held/settled wor
 
 An unfinished Goal retains responsibility until a truthful outcome, answerable
 saved card, or genuine automatic wake. The existing writer/continuation runner
-admits one bounded settlement pass after a clean unhanded ending; another such
-ending records a visible technical recovery failure, not a fabricated outcome.
-No separate Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
-Settlement and Goal labels share `chat_handoffs.goal_handoffs`: typed records
-for that exact Goal's cards, Waits, self-resuming helpers, claim dependencies,
-and eligible parks. A viable pending claim follow or owed automatic outcome
-prevents settlement; a missing or failed source is manual recovery, not a
-healthy handoff. The Goal presentation names the source chat and condition
+admits a bounded settlement follow-up after a clean unhanded ending. Each
+follow-up records how many Goal tasks were complete when it began
+(`continuation_json.goal_follow_up`), and resource, restart and capacity
+retries carry that mark forward. Another follow-up is admitted only when the
+Goal has more completed tasks than that mark; owner input, a manual Resume or
+a new Wait, helper or dependency result starts without a mark. A follow-up that completes no task and ends unhanded
+records a visible technical recovery failure, not a fabricated outcome. There
+is no numeric cap: every further pass is bought by a completed task recorded
+in a new plan revision, the count is a high-water mark (reopening a task does
+not raise it, and plan edits never remove tasks), and Stop, holds, dismissal,
+owner cards and resource admission still win before this seam. No separate
+Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
+Settlement, claim-source checks and Goal labels read one answer,
+`GoalHandoffs.next_step_owner`, built from typed records for that exact Goal's
+cards, Waits, self-resuming helpers, claim dependencies and parks: running,
+owner input, queued work, a Wait, a helper, a dependency or an automatic park
+owns the next step; a manual park, or only a Wait result held for Resume, does
+not, and the owner sees Resume. After a clean ending, `after_clean_end` gives exactly one of owned, a
+follow-up, or the visible unfinished note. A viable pending claim follow or
+owed automatic outcome owns the next step; a missing or failed source is
+manual recovery, not a healthy handoff. The Goal presentation names the source chat and condition
 without implying a polling deadline;
 chat-wide handoff guards conflicting actions without borrowing another task's
 question. Retired revision-budget columns remain inert historical schema.
@@ -1918,8 +1951,14 @@ Settled transcript reads have a separate bounded presentation contract.
 `GET /api/chats/{id}?compact=1` keeps prose, cards, distinctive image-view
 beats, and small collapsed activity metadata, but replaces each multi-step
 thinking/tool run with an `activity` reference into the immutable stored
-message. Repeated steps are bounded by activity variety rather than raw call
-count. Only an explicit disclosure resolves that exact range through
+message. While a run works the shell shows all its work, above a message the
+owner sent meanwhile too; once the run ends the work folds into one block above
+each answer, except a failed service or app call. An `activity` ends at each
+such call and carries its tool and thought counts, so the block holds and
+counts the same steps before and after the reply is saved;
+`backend/tests/fixtures/reply_moments.json` holds the cases both sides are
+tested against. Repeated steps are bounded by activity variety rather than raw
+call count. Only an explicit disclosure resolves that exact range through
 `GET /api/chats/{id}/activity-detail`; the live assistant stays self-contained.
 Mounted runtime reconciliation uses `GET /api/chats/{id}/runtime`, whose ORM
 projection raiseloads every unrequested field. Both projections carry `updated_at` as the
@@ -1983,6 +2022,16 @@ retained `ChatView` surface and scroll controller. App frames remain in the
 global stable-id cache, so moving focus or resizing a pane does not reparent or
 reload an iframe. The global cache cap still applies across visible and retained
 apps.
+
+A surface that shows something else (an app opened from a chat, a project) keeps
+the last chat it painted mounted behind it, hidden and without a stream
+(`parkedChatOwners`), so Back shows that chat in its first frame instead of
+rebuilding it. There is at most one per surface; it goes when another chat is
+painted there, its Builder tab closes, or the chat is deleted. A `ChatView`
+returning from hidden opens its saved window before that first paint, and the
+activation read reconciles beneath it as for any reopened chat. A chat that
+goes off screen closes its panels, options menu, helper preview and picture: a
+modal panel left open there would keep the header and the drawer inert.
 
 ### Placement and interaction
 

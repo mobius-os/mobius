@@ -1,5 +1,6 @@
-/* The compact × that ends a foot row (the Goal, a wait). It rests as a small
-   glyph in a 32px hit area. The first tap arms it: the same footprint shows ✓
+/* The compact × that ends a foot row (the Goal, a wait, a queued message). It
+   rests as a small glyph in a 32px hit area; `className` and `iconSize` match
+   it to other buttons beside it, whose styles then own `[data-armed]`. The first tap arms it: the same footprint shows ✓
    (Confirm), a second tap within TWO_TAP_WINDOW_MS acts, and otherwise it goes
    back to × by itself. While the action runs it says so ("Stopping…"). A
    screen reader hears the arming through a polite status beside the button,
@@ -12,6 +13,7 @@ const keepComposerFocus = event => event.preventDefault()
 
 export function RowDismissButton({
   label, confirmLabel, pendingText, onConfirm, resetKey, disabled = false, busy = false,
+  className, iconSize = 12,
 }) {
   const { armed, tap, onFocus, onBlur } = useTwoTapConfirm(onConfirm, { resetKey, disabled: disabled || busy })
   const pending = busy && pendingText
@@ -20,7 +22,7 @@ export function RowDismissButton({
     <>
       <button
         type="button"
-        className={`chat__row-dismiss${armed ? ' chat__row-dismiss--armed' : ''}`}
+        className={className || `chat__row-dismiss${armed ? ' chat__row-dismiss--armed' : ''}`}
         data-armed={armed || undefined}
         disabled={disabled || busy}
         aria-busy={busy || undefined}
@@ -35,10 +37,10 @@ export function RowDismissButton({
         onBlur={onBlur}
       >
         {armed
-          ? <Check width={12} height={12} aria-hidden="true" />
+          ? <Check width={iconSize} height={iconSize} aria-hidden="true" />
           : pending
             ? <span className="chat__row-dismiss-text">{pendingText}</span>
-            : <X width={12} height={12} aria-hidden="true" />}
+            : <X width={iconSize} height={iconSize} aria-hidden="true" />}
       </button>
       <span className="chat__sr-only" role="status" aria-live="polite">
         {armed ? 'Press again to confirm.' : ''}

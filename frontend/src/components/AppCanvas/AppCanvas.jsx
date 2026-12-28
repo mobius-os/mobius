@@ -74,6 +74,7 @@ import {
 } from '../../lib/previewSwapState.js'
 import { GlobeOffRealTimeSearch } from '@openai/apps-sdk-ui/components/Icon'
 import Spinner from '../ui/Spinner.jsx'
+import { MOBIUS_RUNTIME_URL } from '../../lib/publicFile.js'
 import './AppCanvas.css'
 
 const AppKeyRequestCard = lazy(() => import('./AppKeyRequestCard.jsx'))
@@ -559,10 +560,12 @@ const AppCanvas = forwardRef(function AppCanvas({
   navigationTarget = true,
   pendingIntent = null,
   // Optional transcript block session (see 6b above).
-  blockSession = null, blockEvent = null, blockRefresh = null, onBlockState, onBlockCapability,
+  ownerOpened = false, blockSession = null, blockEvent = null, blockRefresh = null, onBlockState, onBlockCapability,
   shellShortcuts = null,
   onNavPush, onNavPop, onNavReset, onNavForwardResult,
-  onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
+  // Opens where credits are bought, for a Pay sheet the balance can't cover.
+  onAddCredits,
+  onAppFocus, onImmersive, onIntentDelivered, onAppError, onFrameError, onHostRequest,
   onMediaSession, onShellShortcut,
 }, hostRef) {
   // Before app code can play: app frames cannot set the page's audio session.
@@ -783,8 +786,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     },
     tokenIdentity: appTokenIdentity,
     async createStorage(options) {
-      const runtimeUrl = `${import.meta.env.BASE_URL || '/'}mobius-runtime.js`
-      const runtime = await import(/* @vite-ignore */ runtimeUrl)
+      const runtime = await import(/* @vite-ignore */ MOBIUS_RUNTIME_URL)
       return runtime.makeStorage({ ...options, isOnline: getOnlineSnapshot })
     },
     send(source, message) {
@@ -1252,6 +1254,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       // panel becomes visible (existing behaviour).
       if (msg.type === 'moebius:frame-error' && String(msg.appId) === String(appId)) {
         dispatchSwap({ type: 'frame-error', version: srcVersion })
+        if (srcVersion === liveVersionRef.current) onFrameError?.()
         return
       }
       // Token-expiry recovery. The parent-side module broker can read a 401/403
@@ -1610,7 +1613,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     return () => window.removeEventListener('message', onMessage)
   }, [
     appId, appSlug, onNavPush, onNavPop, onNavForwardResult,
-    onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
+    onAppFocus, onImmersive, onIntentDelivered, onAppError, onFrameError, onHostRequest,
     queryClient, supportsImmersiveMenu,
   ])
 
@@ -2307,8 +2310,10 @@ const AppCanvas = forwardRef(function AppCanvas({
               // lets an app open the device share sheet from a tap; the browser
               // still requires that user gesture and shows its own sheet. Pointer
               // lock is a sandbox flag in the frame's response CSP (backend
-              // `app_frame_csp`), not a feature.
-              allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
+              // `app_frame_csp`), not a feature. `ownerOpened`: the press that
+              // opened this frame was the owner asking for it, so it may start
+              // its sound without a second tap inside.
+              allow={`clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *${ownerOpened ? '; autoplay *' : ''}`}
               allowFullScreen
               onLoad={() => handleFrameLoad(v)}
             />
@@ -2337,7 +2342,7 @@ const AppCanvas = forwardRef(function AppCanvas({
           appId={appId} appName={appName} payment={shownPayment}
           busy={paymentBusy} error={paymentError} refusal={paymentRefusal}
           onCancel={() => answerPayment(false)} onPay={() => answerPayment(true)}
-          onClose={() => setPaymentRefusal(null)} />
+          onClose={() => setPaymentRefusal(null)} onAddCredits={onAddCredits} />
       )}
       {keyRequests && visible && (
         <Suspense fallback={null}>

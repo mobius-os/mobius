@@ -546,6 +546,20 @@ def test_project_open_recency_and_pin_are_navigation_state(client, auth, db):
   assert unpinned.json()["last_opened_at"] == recent["last_opened_at"]
 
 
+def test_new_chats_named_by_the_page_are_separate_and_repeatable(client, auth, db):
+  project = client.post("/api/projects", headers=auth, json={"name": "Garden", "template_id": "blank"}).json()["id"]
+  url = f"/api/projects/{project}/chats"
+  ids = [str(uuid.uuid4()) for _ in range(3)]
+  for chat_id in [*ids, ids[0]]:
+    response = client.post(url, headers=auth, json={"id": chat_id})
+    assert (response.status_code, response.json()["id"]) == (201, chat_id)
+  assert {row["id"] for row in client.get(url, headers=auth).json()} == set(ids)
+  # An id that names a chat outside the project is not taken over.
+  elsewhere = client.post("/api/chats", headers=auth, json={"title": "Elsewhere"}).json()["id"]
+  assert client.post(url, headers=auth, json={"id": elsewhere}).status_code == 409
+  assert client.post(url, headers=auth, json={"id": "not-an-id"}).status_code == 422
+
+
 def test_concurrent_project_creation_retry_has_one_row_and_root(client, auth, db):
   body = {
     "name": "Concurrent",

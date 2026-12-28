@@ -6,11 +6,11 @@ import {
 } from 'react'
 
 
-export function isElementOffscreen(scrollEl, element) {
+export function isElementOffscreen(scrollEl, element, covered = 0) {
   if (!scrollEl || !element) return false
   const viewport = scrollEl.getBoundingClientRect()
   const target = element.getBoundingClientRect()
-  return target.bottom <= viewport.top || target.top >= viewport.bottom
+  return target.bottom <= viewport.top || target.top >= viewport.bottom - covered
 }
 
 
@@ -48,11 +48,21 @@ export function useNudgeTargetRef() {
 }
 
 
+// How much of the viewport's bottom the cover lies over.
+function coveredBottom(scrollEl, cover) {
+  if (!cover) return 0
+  return Math.max(0, Math.round(
+    scrollEl.getBoundingClientRect().bottom - cover.getBoundingClientRect().top,
+  ))
+}
+
+
 // `element` is the node to watch — the hook is not given a way to FIND it.
 // Handing it the node makes a stale observer unrepresentable: any swap of the
 // rendering surface changes this identity, so the effect re-binds by
 // construction instead of relying on a caller to enumerate rebind triggers.
-export default function useOffscreenNudge(scrollRef, active, element) {
+// With `coverRef` (the foot), a target behind that element is offscreen too.
+export default function useOffscreenNudge(scrollRef, active, element, coverRef) {
   const [offscreen, setOffscreen] = useState(false)
 
   useLayoutEffect(() => {
@@ -67,18 +77,30 @@ export default function useOffscreenNudge(scrollRef, active, element) {
       return undefined
     }
 
-    // IntersectionObserver reports after paint. Recompute from the committed
-    // geometry first so a newly visible card cannot paint beneath a stale
-    // "tap to answer" cue while that callback is still queued.
-    setOffscreen(isElementOffscreen(scrollEl, element))
+    let observer = null
+    const watch = () => {
+      observer?.disconnect()
+      const covered = coveredBottom(scrollEl, coverRef?.current)
+      // IntersectionObserver reports after paint. Recompute from the committed
+      // geometry first so a newly visible card cannot paint beneath a stale
+      // "tap to answer" cue while that callback is still queued.
+      setOffscreen(isElementOffscreen(scrollEl, element, covered))
 
-    if (typeof IntersectionObserver === 'undefined') return undefined
-    const observer = new IntersectionObserver(entries => {
-      setOffscreen(isIntersectionOffscreen(entries[0]))
-    }, { root: scrollEl, threshold: 0 })
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [active, scrollRef, element])
+      if (typeof IntersectionObserver === 'undefined') return
+      observer = new IntersectionObserver(entries => {
+        setOffscreen(isIntersectionOffscreen(entries[0]))
+      }, { root: scrollEl, rootMargin: `0px 0px ${-covered}px 0px`, threshold: 0 })
+      observer.observe(element)
+    }
+    watch()
+    const cover = coverRef?.current
+    const resize = cover && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(watch) : null
+    resize?.observe(cover)
+    return () => {
+      resize?.disconnect()
+      observer?.disconnect()
+    }
+  }, [active, scrollRef, element, coverRef])
 
   return offscreen
 }

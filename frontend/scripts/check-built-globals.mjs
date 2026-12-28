@@ -53,13 +53,15 @@ const ALLOWED_GLOBALS = new Set([
   'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLCanvasElement', 'HTMLElement',
   'HTMLFormElement', 'HTMLImageElement', 'HTMLInputElement', 'HTMLVideoElement',
   'Image', 'ImageBitmap', 'ImageData', 'ImageDecoder',
-  'indexedDB', 'innerHeight', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
+  'IDBKeyRange', 'indexedDB', 'innerHeight', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
   'MessageChannel', 'MessageEvent', 'MutationObserver', 'navigation',
   'navigator', 'Node', 'NodeFilter', 'Notification', 'OffscreenCanvas', 'Path2D',
   'performance',
   // Used by the opt-in field performance probe (lib/perfProbe.js) to read the
   // browser's own long-animation-frame / longtask / event-timing entries.
   'PerformanceObserver',
+  // The 3D library's file loader (liveThree.js) reports progress with it.
+  'ProgressEvent',
   'queueMicrotask', 'ReadableStream', 'reportError', 'Request',
   'requestAnimationFrame', 'requestIdleCallback', 'ResizeObserver', 'Response',
   'screen', 'sessionStorage', 'setImmediate', 'setInterval', 'setTimeout',

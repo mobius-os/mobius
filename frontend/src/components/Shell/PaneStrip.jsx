@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from 'react'
 import { CollapseSm, ExpandSm, X } from '@openai/apps-sdk-ui/components/Icon'
 import FolderKanban from 'lucide-react/dist/esm/icons/folder-kanban.mjs'
-import Globe2 from 'lucide-react/dist/esm/icons/globe-2.mjs'
+import ProjectArtifactIcon from '../Projects/ProjectArtifactIcon.jsx'
 import * as tabModel from './tabModel.js'
 import { stripH } from './paneModel.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
@@ -120,6 +120,8 @@ export function scrollStripWheel(e) {
 // (tabIndex 0); the rest and every close button are reached via stripKeyDown.
 export function PaneTab({
   tab, label, active, focused = true, revealKey = 0,
+  // An artifact tab's result and its project's type, for its icon.
+  artifact, template,
   tabIndex, dragKey, role, tabId, controlsId,
   onActivate, onClose, onContextMenu,
 }) {
@@ -226,7 +228,7 @@ export function PaneTab({
         onContextMenu={onContextMenu}
       >
         {tab.kind === 'project' && <FolderKanban className="shell__tab-identity" size={14} aria-hidden="true" />}
-        {tab.kind === 'artifact' && <Globe2 className="shell__tab-identity" size={14} aria-hidden="true" />}
+        {tab.kind === 'artifact' && <ProjectArtifactIcon artifact={artifact} template={template} className="shell__tab-identity" size={14} strokeWidth={2} aria-hidden="true" />}
         <span ref={titleRef} className="shell__tab-text">
           <span className="shell__tab-text-inner">{label}</span>
         </span>
@@ -265,7 +267,7 @@ export function PaneFocusButton({ paneId, focused, onToggle }) {
 // pre-focusing on the tab's own pointerdown would advance the workspace ref
 // before navTo snapshots the source route (see WorkspaceChrome.activateTab).
 export function PaneStrip({
-  pane, paneRect, focused, labelForTab,
+  pane, paneRect, focused, labelForTab, resultForTab,
   onActivate, onClose, onFocus, onTabContextMenu,
   viewTransitionStyle = null,
   canFocusPane = false, paneFocused = false, onTogglePaneFocus,
@@ -300,6 +302,7 @@ export function PaneStrip({
             key={key}
             tab={tab}
             label={labelForTab(tab)}
+            {...resultForTab(tab)}
             active={active}
             focused={focused}
             revealKey={revealKey}

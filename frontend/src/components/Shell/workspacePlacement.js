@@ -464,3 +464,33 @@ export function resolveWorkspaceRequests(ws, requests, env = {}) {
   }
   return next
 }
+
+// A clicked file is a foreground destination. Open beside the current surface
+// when there is room; reuse a visible file pane rather than splitting per file.
+export function openLinkedFile(ws, file, contentRect) {
+  const mode = paneModel.modeForRect(contentRect)
+  if (mode === 'phone' && ws.viewMode === 'single') return paneModel.setSingleScreen(ws, file)
+
+  let working = paneModel.setViewMode(ws, 'panes')
+  if (ws.viewMode === 'single' && ws.singleScreen) {
+    // Match the source the owner was actually reading, not old Builder focus.
+    working = paneModel.openTab(working, ws.singleScreen)
+  }
+
+  const itemKey = tabKey(file)
+  const existing = paneModel.paneOf(working, itemKey)
+  if (existing) return paneModel.openTab(working, file, { paneId: existing.id })
+
+  const projected = paneModel.projectLayout(working, mode, contentRect)
+  const filePane = mode !== 'phone' && projected.visibleLeaves.find(id => (
+    working.panes[id]?.activeTabKey?.startsWith('file:')
+  ))
+  if (filePane) return paneModel.openTab(working, file, { paneId: filePane })
+
+  const source = working.panes[working.focusedPaneId]
+  const split = mode !== 'phone' && source?.activeTabKey && tryAutoSplit(
+    working, file, source, { mode, contentRect, projected }, { focus: true, preserveVisible: true },
+  )
+  if (split) return split
+  return ws.viewMode === 'single' ? paneModel.setSingleScreen(ws, file) : paneModel.openTab(ws, file)
+}

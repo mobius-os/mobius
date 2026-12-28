@@ -1,7 +1,8 @@
 # Undo and restore
 
 Use this for path-scoped Git undo in `/data` or `/data/platform`, accidental
-chat deletion, app restoration, and deciding when a full owner-data backup restore is actually required.
+chat deletion, app restoration, local Möbius changes saved by the former Return button in Settings, and
+deciding when a full owner-data backup restore is actually required.
 
 ---
 
@@ -32,6 +33,34 @@ git -C /data restore --source=<good-sha> -- shared/<path>
 
 Review the diff, then commit that exact restored path. Do not roll the whole
 repository backward to repair one file.
+
+## Bring back changes the former Return button saved
+
+For a short time in December 2026, Settings › Updates could return to a clean
+release and save the local changes. The button is gone, but each saved set is
+still a commit in the platform clone, named by its time, channel and release:
+
+```bash
+git -C /data/platform for-each-ref --format='%(refname)' \
+  'refs/mobius/platform-set-aside/saved-*'
+git -C /data/platform diff --stat main...<saved-ref>
+```
+
+Show the partner what a set holds and let them choose it. Merge it in a
+separate worktree, so a conflict never reaches the running code:
+
+```bash
+git -C /data/platform worktree add --detach "$TMPDIR/saved" main
+git -C "$TMPDIR/saved" merge --no-edit <saved-ref>
+# Resolve and commit any conflict here, then run the matching tests.
+git -C /data/platform merge --ff-only "$(git -C "$TMPDIR/saved" rev-parse HEAD)"
+git -C /data/platform worktree remove "$TMPDIR/saved"
+```
+
+If the last merge refuses, `main` moved or an uncommitted edit is in the way:
+keep that work and merge the new `main` into the worktree first. Changes that
+were uncommitted when they were saved come back as a commit. Backend changes
+need a restart. Delete a saved ref only when the partner asks for it.
 
 ## Restore a deleted chat
 

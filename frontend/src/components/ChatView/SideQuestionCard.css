@@ -118,14 +118,17 @@
   padding-top: 2px;
 }
 
+/* Card action size (index.css --card-action-*), at the card's trailing edge. */
 .side-question__button {
-  min-height: 36px;
-  padding: 0 14px;
+  position: relative;
+  min-height: var(--card-action-height);
+  padding: 0 var(--card-action-pad);
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: var(--card-action-radius);
   background: var(--surface);
   color: var(--text);
   font: inherit;
+  font-size: var(--card-action-font);
   font-weight: 500;
   cursor: pointer;
 }
@@ -157,12 +160,13 @@
   filter: none;
 }
 
-/* Touch needs the 44px target on any width — tablets included, where the
-   narrow-width rule below never applies. */
-@media (pointer: coarse) {
-  .side-question__actions .side-question__button { min-height: 44px; }
-}
-
-@media (max-width: 520px) {
-  .side-question__actions .side-question__button { flex: 1; min-height: 44px; }
+/* Touch needs the 44px target on any width, tablets included: the tap area
+   reaches past the drawn button above and below. */
+@media (any-pointer: coarse) {
+  .side-question__actions .side-question__button::after {
+    content: "";
+    position: absolute;
+    /* Outlined: the band starts inside the 1px border. */
+    inset: calc(-1 * var(--card-action-outlined-reach)) 0;
+  }
 }

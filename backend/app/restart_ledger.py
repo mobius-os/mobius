@@ -122,6 +122,24 @@ def request_restart(
   })
 
 
+def request_host_stop_continuation(
+  *, boot_id: str, nonce: str, now: float | None = None,
+) -> None:
+  """Record the chats' pause for a stop the host asked for.
+
+  Only the container supervisor, which received the stop signal itself, can
+  turn this into an accepted restart; after a crash the next boot discards it.
+  """
+  intent_path, _request_path, _ledger_dir = _paths()
+  _atomic_json(intent_path, {
+    "version": PROTOCOL_VERSION,
+    "cause": "host_stop",
+    "nonce": nonce,
+    "source_boot_id": boot_id,
+    "created_at": time.time() if now is None else now,
+  })
+
+
 def publish_cutover_intent(
   *,
   boot_id: str,

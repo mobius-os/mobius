@@ -1162,7 +1162,9 @@ class ContributionStackSubmitRequest(BaseModel):
   record_ids: list[str]
   publication_stage: Literal["draft", "ready"] = "draft"
   # The frozen records the owner confirmed, one per record id, including the
-  # chain's public and deferred context. Omitted only by legacy callers.
+  # chain's public and deferred context. Publication refuses missing or
+  # changed records before its first write (confirmed_publication_records);
+  # the field is optional only so a missing one is a plain 400, not a 422.
   expected_records: list[dict] | None = None
 
 
@@ -1178,8 +1180,8 @@ class ContributionSubmitBody(BaseModel):
   # A ready PR requests review immediately; draft remains the compatibility
   # default for callers that have not yet added that explicit approval copy.
   publication_stage: Literal["draft", "ready"] = "draft"
-  # The frozen record the owner confirmed. Publication refuses any changed
-  # proposal before its first write; omitted only by legacy callers.
+  # The frozen record the owner confirmed. Publication refuses a missing or
+  # changed proposal before its first write (confirmed_publication_records).
   expected_record: dict | None = None
 
 
@@ -1196,7 +1198,7 @@ def _assert_confirmed_publication(
   app_id: int,
   expected_nonce: str | None,
   record_ids: list[str],
-  confirmed: dict[str, dict] | None,
+  confirmed: dict[str, dict],
   stack: bool,
   phase_actions: frozenset[str],
   submitter: str,
@@ -1206,8 +1208,6 @@ def _assert_confirmed_publication(
   ``phase_actions`` and ``submitter`` are exactly the values the caller's
   claim uses, so a refusal certifies the same write phase it would claim.
   """
-  if confirmed is None:
-    return
   if stack and not 2 <= len(record_ids) <= 12:
     raise HTTPException(
       status_code=400,
@@ -3640,7 +3640,8 @@ async def submit_contribution(
       "autopilot": bool(body.autopilot) if body is not None else False,
     }
     existing_record_path, _ = _record_paths(app_id, record_id)
-    allow_resume = _personal_resume_allowed(
+    allow_resume = await settled.run_settled(
+      _personal_resume_allowed,
       app_id=app_id, record_id=record_id, record_path=existing_record_path,
       action_input=action_input,
     )
@@ -4091,7 +4092,8 @@ async def update_existing_contribution(
     _assert_confirmed_publication(db, **approval)
     action_input = {"action": "update_existing"}
     existing_record_path, _ = _record_paths(app_id, record_id)
-    allow_resume = _personal_resume_allowed(
+    allow_resume = await settled.run_settled(
+      _personal_resume_allowed,
       app_id=app_id, record_id=record_id, record_path=existing_record_path,
       action_input=action_input,
     )
@@ -4240,7 +4242,8 @@ async def update_existing_contribution(
         attempt_owner.event("complete", successor_request, record_patch)
 
       else:
-        _assert_reviewed_update_contains_live_head(
+        await settled.run_settled(
+          _assert_reviewed_update_contains_live_head,
           repo_path,
           str(live_target.get("head_sha") or ""),
           str(plan.get("head_sha") or ""),
@@ -4634,7 +4637,8 @@ async def update_contribution_stack(
       _cleanup_durable_complete_attempt(
         cleanup_path, app_id=app_id, record_id=cleanup_id,
       )
-      _personal_resume_allowed(
+      await settled.run_settled(
+        _personal_resume_allowed,
         app_id=app_id, record_id=cleanup_id, record_path=cleanup_path,
         action_input=action_input,
       )
@@ -4705,9 +4709,9 @@ async def update_contribution_stack(
           live_base_sha = ""
           if int(row["stack"].get("position") or 0) > 1:
             try:
-              live_base_sha = str(
-                _upstream_branch_sha(repo_path, repo, live_base_branch) or ""
-              )
+              live_base_sha = str(await settled.run_settled(
+                _upstream_branch_sha, repo_path, repo, live_base_branch,
+              ) or "")
             except (ContributionSubmitError, subprocess.TimeoutExpired, OSError):
               live_base_sha = ""
             if not live_base_sha:
@@ -4717,7 +4721,8 @@ async def update_contribution_stack(
                 code="review_refresh_needed",
                 detail="The current base branch tip could not be verified.",
               )
-          branch_lease_sha = _reviewed_stack_update_lease(
+          branch_lease_sha = await settled.run_settled(
+            _reviewed_stack_update_lease,
             record,
             row["stack"],
             live_base_branch,
@@ -4975,7 +4980,8 @@ async def submit_contribution_stack(
       _cleanup_durable_complete_attempt(
         cleanup_path, app_id=app_id, record_id=cleanup_id,
       )
-      _personal_resume_allowed(
+      await settled.run_settled(
+        _personal_resume_allowed,
         app_id=app_id, record_id=cleanup_id, record_path=cleanup_path,
         action_input=action_input,
       )
@@ -5697,7 +5703,9 @@ async def connect_published_app(
       if relay_record else record
     )
     try:
-      spec = publication_handoff_spec(reviewed_record, db)
+      spec = await settled.run_settled(
+        publication_handoff_spec, reviewed_record, db,
+      )
       spec_error = None
     except ContributionSubmitError as exc:
       spec = None
@@ -5753,7 +5761,8 @@ async def connect_published_app(
     )
     if already_connected:
       async with fs_locks.app_storage_lock(app_id):
-        current_record = _reread_unchanged_record(
+        current_record = await settled.run_settled(
+          _reread_unchanged_record,
           db, app_id, record_id, record_path, expected_nonce,
           relay_record=relay_record,
           relay_merge_sha=relay_merge_sha,
@@ -5895,7 +5904,8 @@ async def connect_published_app(
     # Otherwise a second installer could advance this app after the proof
     # above but before the connection record becomes durable.
     async with fs_locks.app_storage_lock(app_id):
-      current_record = _reread_unchanged_record(
+      current_record = await settled.run_settled(
+        _reread_unchanged_record,
         db, app_id, record_id, record_path, expected_nonce,
         relay_record=relay_record,
         relay_merge_sha=relay_merge_sha,
@@ -6792,9 +6802,11 @@ async def autopilot_complete(
       "Autopilot's follow-up rounds keep failing to complete.",
     )
   elif result["productive"]:
-    # The round answered GitHub's feedback. An escalation is the owner's to clear.
+    # The round answered the GitHub reason it claimed. A different reason that took the
+    # slot meanwhile waits for its own round; an escalation is the owner's to clear.
     await autopilot.clear_ledger_attention(
       app_id, record_id, lifecycle.github_flags(), untyped=True, shown_only=True,
+      key=result["attention_key"],
     )
   await autopilot.mirror_to_ledger(app_id, record_id)
   # The round is over. A copy holding only the published head is regenerable;
@@ -7272,13 +7284,15 @@ async def autopilot_update(
     )
   try:
     repo_path = _safe_repo_path(plan.get("repo_path"))
-    base_sha = _resolve_reviewed_commit(
-      repo_path, plan.get("base_sha"), "base sha",
+    base_sha = await settled.run_settled(
+      _resolve_reviewed_commit, repo_path, plan.get("base_sha"), "base sha",
     )
-    head_sha = _resolve_reviewed_commit(
-      repo_path, plan.get("head_sha"), "head sha",
+    head_sha = await settled.run_settled(
+      _resolve_reviewed_commit, repo_path, plan.get("head_sha"), "head sha",
     )
-    changed_paths = _autopilot_changed_paths(repo_path, base_sha, head_sha)
+    changed_paths = await settled.run_settled(
+      _autopilot_changed_paths, repo_path, base_sha, head_sha,
+    )
   except (ContributionSubmitError, UnicodeError) as exc:
     message = (
       exc.message if isinstance(exc, ContributionSubmitError)
@@ -7410,7 +7424,8 @@ async def autopilot_update(
           await source_locks.enter_async_context(
             fs_locks.source_dir_lock(lock_path)
           )
-        _assert_reviewed_update_contains_live_head(
+        await settled.run_settled(
+          _assert_reviewed_update_contains_live_head,
           repo_path,
           str(live_target.get("head_sha") or ""),
           str(plan.get("head_sha") or ""),

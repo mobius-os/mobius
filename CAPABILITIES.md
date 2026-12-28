@@ -624,6 +624,10 @@ Scripts ship through `source_files`, need a shebang, and support `check` (exit
 0 ready, 1 needs apply, 2 conflict) and idempotent `apply`. The background
 runner uses accepted source as cwd, runs as `mobius` after readiness/update
 settlement, and combines all APT requirements. It does not gate app launches.
+A Store app's scripts and packages are named on its access request, and a pass
+skips the app until the owner accepts it. The permission is read again before
+each of the app's steps, so taking access back during a pass stops the rest of
+them; a step already running finishes.
 Instance declarations use `/data/customizations/mobius.json`. Owner-authenticated
 `GET /api/setup` shows status/running steps; `POST /api/setup/rerun` cancels
 the running step and starts a fresh pass. Instance scripts need no `source_files`. See the
@@ -883,6 +887,34 @@ tile and the shell's prompt and indicator, and closes the call's audio
 context. A call cancelled while a device prompt is open asks for no further
 device.
 
+### Paired devices are allowed one at a time
+
+An app may use a device the owner paired through Connect (a laptop, a server)
+without managing Connect. `permissions.use_devices: true` lets it list the
+devices' names and whether they are online, nothing more. The owner then
+allows one device for one app on the shell's confirm sheet (owner grant
+`device`); the answer is stored on the device's own record under the app's
+installation id. A withdrawal, unpairing the device, taking back the app's
+access or deleting the app ends it, and an app restored from the trash must be
+allowed again. Source:
+`backend/app/routes/app_devices.py`.
+
+- **Only the reviewed service runs commands.** `POST /api/connect/hosts/{id}/exec`
+  and that command's `output` and `cancel` routes accept the app's private
+  service token on an allowed device. The app's frame, its jobs, a public
+  request, a delegated helper and a shared-browser guest are refused, so page
+  code can only ask for what the service's own routes offer. The owner's agents
+  and the app's own agent may call the service like the page, with the same
+  limit.
+- **Only its own commands.** Each command records the installation that started
+  it; the service cannot read, stop or list anyone else's. Pairing, renaming,
+  unpairing and every other Connect route stay with `connect_manage`.
+- **Ending access takes effect at once.** After any of these, the next command
+  is refused and the running ones are asked to stop. The same happens when an
+  update pauses the app for review or drops the permission, but there the
+  owner's answers stay: once the app is accepted, or declares the permission
+  again, it finds the same devices allowed.
+
 ## First-open consent for Store apps
 
 A Store-installed app is dormant until the owner accepts what it asks for, once,
@@ -908,6 +940,11 @@ stages the app. Source: `backend/app/app_consent.py`.
   nonce, storage generation, publications). The first acceptance starts the
   `initialize_on_install` run that install could not; that job should be
   idempotent, because a revoke followed by a new acceptance starts it again.
+  Setup passes skip a dormant app too, so its scripts, system packages and
+  Python environment are restored by the pass that every acceptance queues. The
+  first run of an app that declares `setup` starts at the end of that pass,
+  whether or not its setup succeeded; the acceptance records that it is still
+  due (`first_run_due`), so a restart in between does not lose it.
   Install stages the rest the same way: a dormant app's shared skills are set
   aside (inside `_sync_app_skills` and `restore_app_skills`, so install, update, apply and
   recover all follow it; the tombstone is the one uninstall uses) and come
@@ -924,10 +961,10 @@ stages the app. Source: `backend/app/app_consent.py`.
   the install dialog and the first-open request never keep separate wording.
   `HANDLED_DATA_KEYS` plus a test fail the build when a new contract permission
   has no row.
-- **Not yet covered** (next steps): install-time effects (setup, schedules,
-  skills, the first-run job) still start at install; a Store update's new
-  grants still apply before the owner answers; local and agent-built apps are
-  not gated; there is no Settings screen for revoking.
+- **Not yet covered** (next steps): install-time effects (schedules, skills,
+  the first-run job) still start at install; a Store update's new grants still
+  apply before the owner answers; local and agent-built apps are not gated;
+  there is no Settings screen for revoking.
 
 ## App agent access
 
@@ -1157,6 +1194,17 @@ SHA-256 for every bounded chunk. The shell:
 - purges the app partition on explicit app-data removal and every Möbius cache
   partition on logout.
 
+The Möbius server makes those downloads, so the sites they may come from are
+the grant, as with `network.direct`. The declaration lists `origins`, exact
+HTTPS origins such as `https://models.example.com`; adding one asks the owner
+again. A declaration that omits `origins` uses the app's reviewed
+`network.direct` origins, and with neither the app can download nothing. The
+relay refuses any asset URL, and any redirect hop, that is not on a reviewed
+origin, so list the host a redirect lands on too (a GitHub release download
+ends on `https://release-assets.githubusercontent.com`).
+When it refuses one, the install fails with the capability error
+`origin_not_reviewed`; the owner can review the app's download sites to allow it.
+
 No asset is retained on the server. Browser persistence is best-effort: an app
 must state that installation is per device and browser profile, report whether
 the browser granted persistent storage, and tolerate user-initiated site-data
@@ -1244,6 +1292,38 @@ Admission mirrors passive execution: `AppOut.passive_block_ask` is true only
 when the owner's live grant exists, the immutable applied manifest declares it
 and passive execution itself is admitted. Only then does the session list
 `ask-v1` in its features. Declaring it is a reviewable widening.
+
+An app's own **components** (`contributes.components`,
+`backend/app/app_contributions.py`) use the same session to draw something of
+the app's in a reply, or in a window the owner opened from a button. They are
+not a runtime capability and ask for no permission of their own: admission is
+the accepted contract's `contributes` and the immutable applied manifest's, and
+`AppOut.contributes.frame_digest` names the bundle. The frame is visible and
+takes input, so the app's other grants work in it as in its ordinary view; it
+may navigate only as a view opened in a transcript may, and one in an answer
+only right after a press or key in it. Its session lists
+`component-v1` and carries `{component, place, data}` unread; `data` is
+untrusted, like an intent. It reports a height, which the host bounds, whether
+it is in use, and that it is done. Idle ones share the session frames' cap; one
+in use, or opened from a button, keeps its frame until it stops, is closed or
+its chat leaves the screen, and only one per app may be in use. One placed in
+`new-chat` is drawn over a new chat instead, inert and click-through, while its
+first message is written (`NewChatLayers.jsx`). Its canvas is never `visible`,
+so it reaches no host capability, dialog or clipboard. It is told where things
+are and, roughly, that the owner is writing (`layerScene`); the words, the
+caret and each edit are the separate capability `chat.draft.read`, sent only
+while the accepted contract holds it. As for any capability, a local app's own
+manifest is that acceptance. Nothing written after the first message is sent
+reaches it. What it is told still shows when a line fills and
+when the box is emptied. At most two run in a chat, on the page's own budget: a slow one
+can slow writing, and a determined one could time the page's own work.
+
+**Parts** (`contributes.parts`) are outside this boundary by design: their code
+wraps or replaces a named piece of the shell, in its page and as the owner, and
+no grant can hold it back. Only an app made on this Möbius has any
+(`page_code_allowed`), only the owner's own session can fetch the script
+(`GET /api/apps/{id}/page-code`), and safe mode (`/shell/?safe=1`) leaves every
+contribution out.
 
 Each frame document has a host-assigned generation, echoed by the frame in
 `frame-mounted` and every `app-block-state`. Negotiation, reported state

@@ -18,7 +18,12 @@ from app.manifest_contract import (
   STORE_LISTING_IMAGE_MAX_BYTES,
 )
 from app.manifest_identity import requested_manifest_source
-from app.providers import PROVIDERS, _model_belongs_to_other_provider
+from app.providers import (
+  CLAUDE_COMPACT_WINDOW_MAX,
+  CLAUDE_COMPACT_WINDOW_MIN,
+  PROVIDERS,
+  _model_belongs_to_other_provider,
+)
 from app.update_chat import UpdateAgentChoice
 
 
@@ -373,6 +378,23 @@ class AppOut(BaseModel):
 
   @computed_field
   @property
+  def contributes(self) -> dict | None:
+    """What this app adds to Möbius's screens and changes in them now, with the
+    compiled code that draws each."""
+    from app import app_contributions, app_page_code
+    from app.app_capabilities import frame_component_digest
+
+    active = app_contributions.active(self)
+    if not (active["components"] or active["parts"]):
+      return None
+    return {
+      **active,
+      "frame_digest": frame_component_digest(self),
+      "page_version": app_page_code.page_version(self),
+    }
+
+  @computed_field
+  @property
   def frame_version(self) -> str:
     """The app frame's reload key; see app_compile_contract.app_frame_version."""
     from app.app_compile_contract import app_frame_version
@@ -719,6 +741,22 @@ class UpdateCandidateRejection(BaseModel):
   message: str
 
 
+class UpdateResolverOut(BaseModel):
+  """The chat fitting a pending update around the owner's changes, live now.
+
+  ``handoff`` is the chat list's word for what moves the chat next: "working",
+  "automatic" (it goes on by itself, after a helper, a wait or a limit),
+  "owner_input", "recovery" (the owner has to press Resume there), "blocked",
+  "on_hold", or "none" when nothing will. The flags read as in an app's chat
+  list: ``running`` is a live turn, ``awaiting_owner`` a question the owner
+  has not answered, and ``needs_owner`` one they have not set aside either."""
+  chat_id: str
+  handoff: str
+  running: bool
+  awaiting_owner: bool
+  needs_owner: bool
+
+
 class UpdateCheckOut(BaseModel):
   """Git-native update detection: fetched upstream source vs recorded upstream.
 
@@ -743,6 +781,9 @@ class UpdateCheckOut(BaseModel):
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
   needs_resolution: bool = False
+  # The chat bound to this pending update; null when none was opened for it.
+  # Only the owner and an app manager are told.
+  resolver: UpdateResolverOut | None = None
   upstream_version: str | None = None
   local_version: str | None = None
   # The recorded pristine source base. This is a real upstream Git commit for
@@ -806,6 +847,10 @@ class ChatMessage(BaseModel):
   # single-writer rules in ARCHITECTURE.md (Chat persistence — single-writer actor).
   role: str
   content: str
+  # Set by the chat writer on the message a run starts with: the cid of its
+  # first stored row (of a resumed turn, the first row it carries again), since
+  # the row's position can change while the turn loads.
+  cid: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -1093,10 +1138,12 @@ class SendMessage(BaseModel):
 
 
 class PendingMessageUpdate(BaseModel):
-  # Additions name uploads in this chat; metadata and existing attachments
-  # are taken from the server. Identity and ordering belong to the queue.
+  # Additions name uploads in this chat and removals name files already on the
+  # message; metadata and every other existing attachment are taken from the
+  # server. Identity and ordering belong to the queue.
   content: str
   add_attachments: list[str] = Field(default_factory=list)
+  remove_attachments: list[str] = Field(default_factory=list)
 
 
 class PushKeys(BaseModel):
@@ -1147,6 +1194,8 @@ class NotificationAction(BaseModel):
   completed_at: datetime | None = None
   deleted_at: datetime | None = None
   expires_at: datetime | None = None
+  # What recovering the project did with the people who joined it by link.
+  link_access: Literal["keep", "end"] | None = None
 
   @model_validator(mode="after")
   def require_coherent_action(self):
@@ -1155,6 +1204,8 @@ class NotificationAction(BaseModel):
       "recover_app": "app",
       "recover_project": "project",
     }.get(self.action)
+    if self.link_access is not None and recovery_type != "project":
+      raise ValueError("only recovering a project settles link access")
     has_recovery_fields = any(value is not None for value in (
       self.resource_type, self.resource_id, self.resource_generation,
     ))
@@ -1220,6 +1271,14 @@ class NotificationSendRequest(BaseModel):
   # sender can only ever replace its own notifications. Same shape as a shell
   # app intent (sw-push.js _safeTarget), so an app can reuse its target intent.
   tag: str | None = Field(
+    default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
+  )
+  # A sender that may retry (its own timeout is shorter than delivery) names
+  # the send: while that notification is still in history, repeating a key,
+  # per sender, returns the first send's id without a second row or push.
+  # Dismissing or clearing the row ends that, so the key de-duplicates retries
+  # of one send, not what was ever sent.
+  idempotency_key: str | None = Field(
     default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
   )
 
@@ -1293,6 +1352,11 @@ class SettingsUpdate(BaseModel):
   # to the shared agent-settings.json rather than the frozen Owner
   # model. None means "leave unchanged".
   skills_enabled: bool | None = None
+  # Tokens at which Claude chats compact. Unlike the fields above, an explicit
+  # null is a choice: it returns to Anthropic's default. Omitted leaves it.
+  claude_compact_window: int | None = Field(
+    default=None, ge=CLAUDE_COMPACT_WINDOW_MIN, le=CLAUDE_COMPACT_WINDOW_MAX,
+  )
 
   @field_validator("provider")
   @classmethod
@@ -1326,6 +1390,10 @@ class ModelEntry(BaseModel):
   # it before a chat has a run, so a new chat can show `0 / N` immediately
   # rather than waiting for the first provider event to establish the limit.
   context_window: int | None = None
+  # Where the provider compacts this model's chats now, when that is a setting
+  # of its own rather than the model's window (Claude). A finished run that
+  # recorded a smaller window wins over it.
+  compact_window: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ModelRegistryResponse(BaseModel):

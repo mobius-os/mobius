@@ -37,7 +37,7 @@ def test_promote_adopts_prior_turn_helper_and_counts_handoff(db, chat):
   assert (helper.goal_id, helper.goal_task_id) == (result["goal_id"], "build-task")
   goal = db.get(models.ChatGoal, result["goal_id"])
   assert "helper" not in goal.plan_json["tasks"][0]
-  assert native_goal_handoffs(db, goal).prevents_settlement
+  assert native_goal_handoffs(db, goal).helpers
   plan = serialize_plan(db, run, goal)
   assert "build" in plan["summary"]["completion_blockers"]
   assert any(node["id"] == helper.id for node in plan["delegations"])
@@ -67,7 +67,7 @@ def test_update_adopts_prior_turn_helper(db, chat):
   db.refresh(helper)
   assert helper.goal_id == goal.id and helper.goal_task_id == "build"
   assert helper.notify_parent_on_complete
-  assert native_goal_handoffs(db, goal).prevents_settlement
+  assert native_goal_handoffs(db, goal).helpers
   assert "uncounted_helpers" not in scoped_goal_context(db, goal)
 
 
@@ -442,7 +442,7 @@ async def test_two_turn_writer_settlement_uses_explicit_adoption(db, chat, monke
   )).result(timeout=5)
   assert not isinstance(result, GoalPromotionRejected)
   goal = db.get(models.ChatGoal, result["goal_id"])
-  assert native_goal_handoffs(db, goal).prevents_settlement is (adopted is True)
+  assert bool(native_goal_handoffs(db, goal).helpers) is (adopted is True)
   assert bool(result["uncounted_helpers"]) is (adopted is not True)
   bc = create_broadcast(chat.id)
   sink = ChatEventSink(bc, chat.id, run_token="second-turn")

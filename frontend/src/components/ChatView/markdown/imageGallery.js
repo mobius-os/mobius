@@ -84,3 +84,10 @@ export function gallerySwipeTarget({ deltaX, deltaY, index, items = [] }) {
   }
   return nextIndex
 }
+
+/** What a saved picture is called. A local preview's address is a random id, so
+ * its label names it: for an attached picture that is the file's own name. */
+export function imageDownloadName(src, alt, origin) {
+  const name = src.startsWith('blob:') ? alt : new URL(src, origin).pathname.split('/').pop()
+  return name || 'image.png'
+}

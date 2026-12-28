@@ -111,3 +111,52 @@ test('mounting the tray acknowledges notices already present or arriving during 
   await bell.locator('.notification-bell__badge').waitFor({ state: 'hidden' })
   assert.equal(seen(), 1)
 })
+
+test('a slow history shows no loading words, and is marked busy until it arrives', { skip }, async t => {
+  const { page, bell, panel } = await visit(t, 'allow')
+  const history = Promise.withResolvers()
+  t.after(() => history.resolve())
+  await page.route(url => url.pathname === '/api/notifications', async route => {
+    await history.promise
+    await route.fulfill({ json: [] })
+  })
+  await bell.click()
+  const busy = panel.locator('.notifications__content[aria-busy="true"]')
+  await busy.waitFor()
+  assert.doesNotMatch(await panel.innerText(), /loading/i)
+  history.resolve()
+  await busy.waitFor({ state: 'detached' })
+})
+
+// Search and the shortcut list download when first opened. A download that
+// fails then stays in that dialog's own closable notice; the header lives on.
+for (const [open, module, name] of [
+  ['openSearch', 'GlobalSearch', 'Search'],
+  ['toggleShortcuts', 'KeyboardShortcutsDialog', 'Keyboard shortcuts'],
+]) {
+  test(`${name} downloads on first open, and a failed download stays in its own notice`, { skip }, async t => {
+    const { page, bell, panel } = await visit(t, 'allow')
+    let blocked = true
+    let requests = 0
+    await page.route(`**/${module}.jsx*`, route => {
+      requests += 1
+      return blocked ? route.abort() : route.continue()
+    })
+    await page.waitForFunction(() => window.trayTest)
+    assert.equal(requests, 0)
+    await page.evaluate(action => window.trayTest.openDialog(action), open)
+    const notice = page.getByRole('alert').filter({ hasText: "Couldn't open this panel." })
+    await notice.waitFor()
+    assert.equal(requests, 1)
+    await notice.getByRole('button', { name: 'Close' }).click()
+    await notice.waitFor({ state: 'detached' })
+    await bell.click()
+    await panel.waitFor()
+
+    blocked = false
+    await page.reload()
+    await page.waitForFunction(() => window.trayTest)
+    await page.evaluate(action => window.trayTest.openDialog(action), open)
+    await page.getByRole('dialog', { name }).waitFor()
+  })
+}

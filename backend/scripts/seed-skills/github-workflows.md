@@ -329,9 +329,10 @@ Close, return to draft, request review, request re-review, ask for approval,
 open for review and merge can also be requested from an ordinary owner chat,
 even for a PR outside a review run. Say “needs your explicit approval,” not
 “the agent cannot do this.” Do not treat permission to merge one PR as
-permission to close another. Each card shows the owner's own confirm-sheet
-words and the connected GitHub account, and its apply runs the same guarded
-path as the owner's button.
+permission to close another. Each card shows only the pull request's title,
+its files and lines changed, and what the action itself sends or allows (people asked, an
+exact note, test files added); it pins the exact version and connected GitHub account, and its apply
+runs the same guarded path as the owner's button.
 
 When the owner already approved the action in this conversation, cite
 their message instead of asking again: add `"owner_message": {"chat_id":
@@ -362,8 +363,8 @@ step 1. Read this chat (`GET /api/chats/<id>`: its messages carry their
 
 It then saves the approval already answered by that message (`state:
 "approved_by_owner_message"`, with the cited message's excerpt) and shows
-the owner a read-only record in this chat ("Approved in your message" with
-their words) instead of a card; continue at step 3 at once. Each action
+the owner a read-only line in this chat ("You approved: …", their words
+under it) instead of a card; continue at step 3 at once. Each action
 still needs its own approval, spent once. Older notes that recorded a
 standing approval in a file (such as `/data/shared/standing-approvals.md`)
 are reminders only: cite the owner's message in this chat.

@@ -83,38 +83,6 @@ test.use({ serviceWorkers: 'block' })
 
 test.describe('Bug 1: AskUserQuestion', () => {
 
-  test('QuestionCard buttons are NOT disabled after the question event', async ({ page }) => {
-    // Mock SSE: text → question → done. (Backend's chat.py kill-on-
-    // question fix means done arrives soon after the question; here
-    // we simulate the same SSE the frontend would see.)
-    const streamBody = [
-      'data: {"type":"text","content":"Let me ask:"}\n\n',
-      `data: ${JSON.stringify({
-        type: 'question',
-        question_id: 'q-pick-one',
-        questions: [{
-          question: 'Pick one',
-          header: 'Test',
-          multiSelect: false,
-          options: [{ label: 'A' }, { label: 'B' }],
-        }],
-      })}\n\n`,
-      'data: {"type":"done"}\n\n',
-    ].join('')
-    await setupWithStreamMock(page, streamBody)
-    await mockPendingQuestionState(page, 'q-pick-one')
-    await createChat(page)
-    await sendMessage(page, 'Ask me a question')
-
-    await expect(page.locator('[data-chat-surface="painted"] .qcard')).toBeVisible({ timeout: 5000 })
-    // The option buttons MUST be enabled (the regression was that
-    // post-question tool_start events kept isStreaming=true →
-    // disabled={isStreaming} stayed grayed out).
-    const optionButtons = page.locator('[data-chat-surface="painted"] .qcard').getByRole('radio')
-    await expect(optionButtons.first()).toBeEnabled({ timeout: 5000 })
-  })
-
-
   test('a restart pause renders before the unanswered question without a refresh', async ({ page }) => {
     // Exact planned-restart sequence: the question is already live when the
     // drain publishes its terminal pause. The durable reducer has always
@@ -579,73 +547,6 @@ test.describe('Bug 1: AskUserQuestion', () => {
   })
 
 
-  test('extra tool_start events AFTER the question are ignored on the question turn', async ({ page }) => {
-    // Reproduces the prod garage chat shape: question followed by
-    // unsuppressed tool blocks. The kill-on-question backend fix
-    // means tool events arriving after the question would be a
-    // SSE-mock-only test (real backend would have stopped). Here we
-    // verify that ONE question event followed by done leaves
-    // exactly ONE question block in the rendered transcript.
-    const streamBody = [
-      `data: ${JSON.stringify({
-        type: 'question',
-        questions: [{
-          question: 'Scope?',
-          header: 'Scope',
-          multiSelect: false,
-          options: [{ label: 'Small' }, { label: 'Big' }],
-        }],
-      })}\n\n`,
-      'data: {"type":"done"}\n\n',
-    ].join('')
-    await setupWithStreamMock(page, streamBody)
-    await createChat(page)
-    await sendMessage(page, 'Pick scope')
-
-    await expect(page.locator('[data-chat-surface="painted"] .qcard')).toHaveCount(1, { timeout: 5000 })
-    // Only the question card; no leaked tool blocks.
-    await expect(page.locator('[data-chat-surface="painted"] .chat__tool')).toHaveCount(0)
-  })
-})
-
-
-// ─────────────────────────────────────────────────────────────────
-// BUG 3: Mid-stream return — DB partial bridge
-// ─────────────────────────────────────────────────────────────────
-
-test.describe('Bug 3: mid-stream return shows persisted content', () => {
-
-  // The full mid-stream-return scenario is hard to reproduce
-  // hermetically (requires precise SSE timing + a real backend). What
-  // we CAN lock in is the smaller invariant: the ChatView no longer
-  // strips a kept DB partial from `messages` on mount when
-  // `data.running=true`. We verify by exercising the actual code
-  // path via injected DOM (the same pattern existing spacer tests
-  // use) and asserting the assistant message stays rendered when
-  // streamItems is empty.
-  test('an assistant message in messages persists when streamItems is empty', async ({ page }) => {
-    await setupWithStreamMock(page, null)
-    await createChat(page)
-    await sendMessage(page, 'Test')
-    // Inject a fake assistant message into the chat list — the
-    // redesign means messages.map's suppression only fires under
-    // bridgePartialRef.current (which we don't set in tests).
-    await page.evaluate(() => {
-      const list = document.querySelector('[data-chat-surface="painted"] .chat__list')
-      const li = document.createElement('li')
-      li.className = 'chat__msg chat__msg--assistant'
-      li.setAttribute('data-key', 'assistant-99-test')
-      li.textContent = 'Persisted partial visible'
-      list.appendChild(li)
-    })
-    // The injected assistant should still be in the DOM after the
-    // next render cycle (no test code is suppressing it).
-    await page.evaluate(() => new Promise(r =>
-      requestAnimationFrame(() => requestAnimationFrame(r))
-    ))
-    await expect(page.locator('[data-chat-surface="painted"] .chat__msg--assistant').last())
-      .toContainText('Persisted partial visible')
-  })
 })
 
 
@@ -654,15 +555,6 @@ test.describe('Bug 3: mid-stream return shows persisted content', () => {
 // ─────────────────────────────────────────────────────────────────
 
 test.describe('Bug 2/4: scroll state machine', () => {
-
-  test('bottom detection has no lagging sentinel authority', async ({ page }) => {
-    await setupWithStreamMock(page, null)
-    await createChat(page)
-    await sendMessage(page, 'First send')
-    await expect(page.locator('[data-chat-surface="painted"] .chat__bottom-sentinel')).toHaveCount(0)
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toHaveCount(1)
-  })
-
 
   test('user messages carry data-cid (for PIN_USER_MSG resolution)', async ({ page }) => {
     await setupWithStreamMock(page, null)

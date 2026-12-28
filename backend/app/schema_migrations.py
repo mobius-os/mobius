@@ -8548,6 +8548,137 @@ def _retire_standing_pull_grants(eng) -> None:
     conn.execute(text("DROP TABLE IF EXISTS github_standing_pull_grants"))
 
 
+def _add_project_invite_kind(eng) -> None:
+  """Record whether an invitation was sent to an @handle or is a link. One
+  made before keeps no kind: a link's label could read like a handle."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_invites" not in inspector.get_table_names():
+    return
+  if "kind" not in {c["name"] for c in inspector.get_columns("project_invites")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE project_invites ADD COLUMN kind VARCHAR(16)"))
+
+
+def _add_project_change_authors(eng) -> None:
+  """A change typed together names everyone whose edits it holds. One recorded
+  before stays credited to its actor alone (NULL)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_changes" not in inspector.get_table_names():
+    return
+  if "author_keys" not in {c["name"] for c in inspector.get_columns("project_changes")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE project_changes ADD COLUMN author_keys JSON"))
+
+
+def _add_chat_room_start(eng) -> None:
+  """Save where a chat's agent began in its shared project's room, for chats
+  that already ran in one. Idempotent.
+
+  The room's folder in the chat's folder was made by the first run there, and
+  a reply carries the id of its run. A chat for which that does not settle it
+  stays empty, so all its messages count as unseen until its next turn: too
+  many never tells the room's agent something it must not know."""
+  from sqlalchemy import DateTime, bindparam, inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "chats" not in tables:
+    return
+  chat_folders = Path(os.environ.get("DATA_DIR", "/data")) / "chats"
+  with eng.begin() as conn:
+    if "room_start" not in {c["name"] for c in inspector.get_columns("chats")}:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN room_start JSON"))
+    if not {"projects", "project_members", "chat_runs", "chat_messages"} <= tables:
+      return
+    chats = conn.execute(text(
+      "SELECT c.id, c.project_id, MIN(m.joined_at) AS since FROM chats c "
+      "JOIN projects p ON p.id = c.project_id JOIN project_members m ON m.project_id = p.id "
+      "WHERE c.room_start IS NULL AND c.created_by_app_id IS NULL "
+      "AND (p.trusted_at IS NULL OR m.revoked_at IS NULL OR m.revoked_at >= p.trusted_at) "
+      "GROUP BY c.id, c.project_id"
+    ).columns(since=DateTime)).all()
+    for chat_id, project_id, since in chats:
+      try:
+        made = (chat_folders / chat_id / "agent-rooms").stat().st_mtime
+      except OSError:
+        continue
+      entered = datetime.fromtimestamp(made, UTC).replace(tzinfo=None)
+      # A room from before this share, or of another project the chat left
+      # again (which takes the owner's trust), says nothing about this one.
+      if entered < since or conn.execute(text(
+        "SELECT 1 FROM projects WHERE id != :project AND trusted_at >= :entered"
+      ).bindparams(bindparam("entered", entered, DateTime), project=project_id)).first():
+        continue
+      first_run = conn.execute(text(
+        "SELECT id FROM chat_runs WHERE chat_id = :chat AND started_at <= :entered "
+        "ORDER BY started_at DESC LIMIT 1"
+      ).bindparams(bindparam("entered", entered, DateTime), chat=chat_id)).scalar()
+      rows = conn.execute(text(
+        "SELECT role, message_key FROM chat_messages WHERE chat_id = :chat ORDER BY seq"
+      ), {"chat": chat_id}).all()
+      reply = next((i for i, row in enumerate(rows) if row.message_key == json.dumps(first_run)), None)
+      if reply is None:
+        continue
+      asked = reply > 0 and rows[reply - 1].role == "user"
+      conn.execute(text("UPDATE chats SET room_start = :start WHERE id = :chat"), {
+        "start": json.dumps({"access": f"{project_id}@{since.isoformat()}", "rows": reply - asked}),
+        "chat": chat_id,
+      })
+
+
+def _add_goal_room_texts(eng) -> None:
+  """Record which texts of a Goal a shared project's own agent wrote. Those of
+  existing Goals stay unmarked, so that agent is given none of them."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_goals" not in inspector.get_table_names():
+    return
+  if "room_texts" not in {c["name"] for c in inspector.get_columns("chat_goals")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE chat_goals ADD COLUMN room_texts JSON"))
+
+
+def _add_chat_run_room(eng) -> None:
+  """Record which turns ran in a shared project's room: of earlier ones, all in
+  a member's own chat, and those since a chat's saved place in the room its
+  project still is. Others stay unmarked: no room reads the notes they wrote."""
+  from sqlalchemy import DateTime, inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "chat_runs" not in tables:
+    return
+  with eng.begin() as conn:
+    if "room_project_id" not in {c["name"] for c in inspector.get_columns("chat_runs")}:
+      conn.execute(text("ALTER TABLE chat_runs ADD COLUMN room_project_id VARCHAR(64)"))
+    if not {"chats", "projects", "project_members", "project_guest_chats"} <= tables:
+      return
+    conn.execute(text(
+      "UPDATE chat_runs SET room_project_id = "
+      "(SELECT project_id FROM chats WHERE chats.id = chat_runs.chat_id) "
+      "WHERE chat_id IN (SELECT chat_id FROM project_guest_chats)"
+    ))
+    chats = conn.execute(text(
+      "SELECT c.id, c.project_id, c.room_start, MIN(m.joined_at) AS since FROM chats c "
+      "JOIN projects p ON p.id = c.project_id JOIN project_members m ON m.project_id = p.id "
+      "WHERE c.room_start IS NOT NULL AND c.created_by_app_id IS NULL "
+      "AND (p.trusted_at IS NULL OR m.revoked_at IS NULL OR m.revoked_at >= p.trusted_at) "
+      "GROUP BY c.id, c.project_id, c.room_start"
+    ).columns(since=DateTime)).all()
+    for chat_id, project_id, saved, since in chats:
+      start = json.loads(saved) or {}
+      if start.get("run") and start.get("access") == f"{project_id}@{since.isoformat()}":
+        conn.execute(text(
+          "UPDATE chat_runs SET room_project_id = :project WHERE chat_id = :chat "
+          "AND started_at >= (SELECT started_at FROM chat_runs WHERE id = :run)"
+        ), {"project": project_id, "chat": chat_id, "run": start["run"]})
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8716,6 +8847,11 @@ _SCHEMA_MIGRATIONS = (
   ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
   ("0141_credits_stable_installations", _record_credits_stable_installations),
   ("0142_retire_standing_pull_grants", _retire_standing_pull_grants),
+  ("0142_project_invite_kind", _add_project_invite_kind),
+  ("0143_project_change_authors", _add_project_change_authors),
+  ("0144_chat_room_start", _add_chat_room_start),
+  ("0145_goal_room_texts", _add_goal_room_texts),
+  ("0146_chat_run_room", _add_chat_run_room),
 )
 
 

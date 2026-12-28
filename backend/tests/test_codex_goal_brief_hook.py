@@ -110,7 +110,7 @@ def test_undiscovered_brief_hook_only_loses_in_turn_restore(monkeypatch):
     ))
 
 
-def _run_turn(monkeypatch, *, delegated, refresh, discovery):
+def _run_turn(monkeypatch, *, delegated, refresh, discovery, app_room=None):
   from tests.test_codex_sdk_runner import (
     _FakeBroadcast, _FakeThread, _FakeTurnCompletedNotification, _FakeTurnHandle, _fake_sdk,
   )
@@ -139,7 +139,7 @@ def _run_turn(monkeypatch, *, delegated, refresh, discovery):
   result = asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
     user_message="work", session_id=None, base_env={}, cwd="/tmp", chat_id="chat",
     bc=_FakeBroadcast(), pending_questions={}, db=None,
-    run_policy=SimpleNamespace() if delegated else None, compaction_refresh=refresh,
+    run_policy=SimpleNamespace() if delegated else None, compaction_refresh=refresh, app_room=app_room,
   ))
   return result, captured
 

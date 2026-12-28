@@ -65,6 +65,21 @@ test('copy-link history presents UTC creation and expiry in the local timezone',
   }
 })
 
+test('the review names what a copy never includes, and says nothing when nothing is left out', async () => {
+  const { default: ProjectCopyPanel } = await import('../../components/Projects/ProjectCopyPanel.jsx')
+  const render = preview => {
+    const client = new QueryClient()
+    client.setQueryData(['project-copy', 'project', 'shares'], [])
+    client.setQueryData(['project-copy', 'project', 'preview'], { digest: 'd', files: [{ path: 'index.html', size: 10, selected: true }], ...preview })
+    try { return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ProjectCopyPanel, { project: { id: 'project' } }))) } finally { client.clear() }
+  }
+  const html = render({ left_out: ['.env', 'data/'], left_out_more: true })
+  assert.match(html, /Never included · 2\+/)
+  assert.match(html, /<li>\.env<\/li><li>data\/<\/li><li>and more<\/li>/)
+  assert.doesNotMatch(render({ left_out: [], left_out_more: false }), /Never included/)
+  assert.doesNotMatch(render({}), /Never included/)
+})
+
 test('public copy metadata sends the capability in a body without owner credentials', async () => {
   const originalFetch = globalThis.fetch
   let request

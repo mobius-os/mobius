@@ -17,7 +17,7 @@
 import { useEffect, useRef } from 'react'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { activityHistory, loadOlderActivity } from '../../lib/creditsActivity.js'
-import { activityDays, activityTime } from '../../lib/creditsWallet.js'
+import { activityDays, activityTime, showsActivity } from '../../lib/creditsWallet.js'
 import { ActivityRow } from './WalletSection.jsx'
 import './WalletSection.css'
 
@@ -65,7 +65,7 @@ export default function ActivityWindow({ pairing, currency = null }) {
       </div>
     )
   } else {
-    const entries = history.data.pages.flatMap(page => page?.transactions || [])
+    const entries = history.data.pages.flatMap(page => page?.transactions || []).filter(showsActivity)
     body = entries.length ? (
       <>
         {activityDays(entries).map(day => (

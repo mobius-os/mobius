@@ -30,7 +30,9 @@ BOOLEAN_PERMISSIONS = (
   "credits_manage",
   "railway_manage",
   "channels_manage",
+  "store_review",
   "helper_activity_read",
+  "use_devices",
   "location_history_read",
 )
 # What an app's service may pay for from the owner's credits, as
@@ -917,6 +919,12 @@ def validate_manifest_contract(manifest) -> None:
       normalize_declaration(manifest["agent"])
     except ValueError as exc:
       _fail(str(exc))
+
+  from app import app_contributions
+  try:
+    app_contributions.normalize(manifest)
+  except app_contributions.ContributionError as exc:
+    _fail(str(exc))
 
   permissions = manifest.get("permissions", {})
   if not isinstance(permissions, Mapping):
