@@ -3,7 +3,8 @@
 Base workflow for every local Möbius mini-app create or update. Read it with
 `visual-testing.md` and `notifications.md` in the same initial call. Add
 `building-apps.md` for advanced runtime needs, `cron.md` for schedules, and
-`app-component-shapes.md` only for sheets, tabs, chat, or split panes.
+`app-component-shapes.md` only for a shape the UI kit below does not have, such
+as chat.
 
 This is the complete workflow for a focused app with ordinary JSX,
 app-scoped storage, and no unusual host integration. Add `building-apps.md` to
@@ -133,7 +134,7 @@ export default function App() {
 }
 ```
 
-What the kit has (props are in `frontend/src/appkit/README.md`):
+What the kit has (props are in `/data/platform/frontend/src/appkit/README.md`):
 
 - layout: `AppShell`, `AppHeader`, `PageHeader`, `ContentContainer`,
   `Section`, `Stack`, `Grid`, `SplitPane`, `Toolbar`, `BottomNavigation`.
@@ -221,8 +222,8 @@ A few defaults keep every app readable and operable:
 
 - **Type floor:** meaning-bearing text (labels, status, metadata, controls) is
   at least 12px. Dense domain UI such as instrument scales, map labels or
-  chart ticks may go smaller; name that exception in a CSS comment and check
-  it at rendered size.
+  chart ticks may go smaller; mark that line `mobius-ui: allow` with the reason
+  and check it at rendered size.
 - **Input semantics:** give each field the `type`, `inputMode`,
   `enterKeyHint` and `autoComplete` its meaning implies (for example
   `inputMode="decimal"` for an amount, `autoComplete="off"` for a search box),

@@ -1017,8 +1017,7 @@ async def _apply_source_revision(
         created
         or committed is not None
         or previous_state != _live_runtime_state(app)
-        or previous_bundle is None
-        or Path(published) != Path(previous_bundle)
+        or published != previous_bundle
       )
       if not changed:
         db.rollback()
