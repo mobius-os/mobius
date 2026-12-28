@@ -177,6 +177,40 @@ test('a tap during the refresh for an arrival still shows it, and older rows pag
   await panel.getByText('Older 11', { exact: true }).waitFor()
 })
 
+for (const olderPage of ['loaded', 'still loading']) {
+  test(`with older rows ${olderPage} at closing, a later arrival refreshes only the first page`, { skip }, async t => {
+    const row = title => ({ id: title, title, source_type: 'agent', sent_at: '2026-10-12T12:00:00Z', read_at: null })
+    const rows = Array.from({ length: 12 }, (_, index) => row(`Older ${index}`))
+    const held = Promise.withResolvers()
+    t.after(() => held.resolve())
+    const cursors = []
+    const { page, bell, panel } = await visit(t, 'allow', async url => {
+      const before = url.searchParams.get('before')
+      cursors.push(before)
+      if (before && olderPage === 'still loading') await held.promise
+      const after = rows.findIndex(item => item.id === before) + 1
+      return rows.slice(after, after + 8)
+    })
+    await page.waitForLoadState('networkidle')
+    const older = page.waitForRequest(request => request.url().includes('before='))
+    await bell.click()
+    await older
+    if (olderPage === 'loaded') await panel.getByText('Older 11', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'detached' })
+    held.resolve()
+    await page.waitForLoadState('networkidle')
+    cursors.length = 0
+    await page.evaluate(() => window.trayTest.arrival())
+    await page.waitForLoadState('networkidle')
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 500)))
+    assert.deepEqual(cursors, [null])
+    // The older rows page in again on the next open.
+    await bell.click()
+    await panel.getByText('Older 11', { exact: true }).waitFor()
+  })
+}
+
 // Search and the shortcut list download when first opened. A download that
 // fails then stays in that dialog's own closable notice; the header lives on.
 for (const [open, module, name] of [

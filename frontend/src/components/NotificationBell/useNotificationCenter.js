@@ -12,6 +12,21 @@ function removeHistoryRows(queryClient, isRemoved) {
   })
 }
 
+// The bell keeps history current while the tray is closed, and each refresh
+// asks for every loaded page, so a closed tray keeps only the first one.
+async function keepFirstHistoryPage(queryClient) {
+  const { key } = notificationQueries.list
+  const loaded = queryClient.getQueryData(key)?.pages.length
+  if (!(loaded > 1 || queryClient.isFetching({ queryKey: key }))) return
+  // A fetch under way would write every page back.
+  await queryClient.cancelQueries({ queryKey: key })
+  queryClient.setQueryData(key, history => history && {
+    pages: history.pages.slice(0, 1),
+    pageParams: history.pageParams.slice(0, 1),
+  })
+  await notificationQueries.list.invalidate(queryClient)
+}
+
 // Owns the small amount of state behind the shell notification preview. Keeping
 // this out of Shell is deliberate: notifications can grow into an app later
 // without making navigation, workspace, or pane state aware of that product UI.
@@ -113,8 +128,9 @@ export default function useNotificationCenter(queryClient) {
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
+      void keepFirstHistoryPage(queryClient)
     }
-  }, [open])
+  }, [open, queryClient])
 
   useEffect(() => {
     if (displayed) void acknowledgeNew().catch(() => {})
