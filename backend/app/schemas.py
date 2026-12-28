@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from pathlib import PurePath
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
 from pydantic import (
@@ -1253,6 +1253,23 @@ class NotificationAction(BaseModel):
     return value
 
 
+class NotificationProgress(BaseModel):
+  """Where running work stands: every step's name, and the one it is on."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  steps: list[Annotated[str, Field(min_length=1, max_length=24)]] = Field(
+    min_length=2, max_length=5,
+  )
+  current: int = Field(ge=1)
+
+  @model_validator(mode="after")
+  def require_known_step(self):
+    if self.current > len(self.steps):
+      raise ValueError("current must name one of the steps")
+    return self
+
+
 class NotificationSendRequest(BaseModel):
   # Mini-apps (untrusted code) and public app services can send notifications,
   # and every row is kept in the owner's history, so each field is bounded.
@@ -1278,6 +1295,9 @@ class NotificationSendRequest(BaseModel):
   tag: str | None = Field(
     default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
   )
+  # For work still running: the next send with the same tag updates this
+  # notification in history too, and one without progress is its result.
+  progress: NotificationProgress | None = None
   # A sender that may retry (its own timeout is shorter than delivery) names
   # the send: while that notification is still in history, repeating a key,
   # per sender, returns the first send's id without a second row or push.
@@ -1286,6 +1306,12 @@ class NotificationSendRequest(BaseModel):
   idempotency_key: str | None = Field(
     default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
   )
+
+  @model_validator(mode="after")
+  def require_tag_for_progress(self):
+    if self.progress is not None and self.tag is None:
+      raise ValueError("progress needs a tag, so a later send can update it")
+    return self
 
   @field_validator("icon")
   @classmethod
@@ -1435,6 +1461,7 @@ class NotificationOut(BaseModel):
   # History may contain legacy/app-authored action shapes. Keep the read path
   # tolerant; clients parse executable actions fail-closed.
   actions: list | None
+  progress: dict | None = None
   sent_at: datetime
   clicked_at: datetime | None
   # Null = not yet marked read (shows the panel's unread dot). Owner-only
