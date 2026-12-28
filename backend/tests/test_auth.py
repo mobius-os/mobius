@@ -816,13 +816,13 @@ def test_providers_status_hides_mobius_trial_from_app_principals(
 
   # A shared-browser guest uses the same models, but not the owner's credit.
   from app import models
-  from app.browser_access import BrowserLineage, redeem_invitation
+  from app.browser_access import BrowserLineage, renew_session
   from app.database import SessionLocal
   from tests.browser_access_fixtures import link_grant
   with SessionLocal() as session:
     owner = session.query(models.Owner).one()
-    grant, invitation = link_grant(session, owner, "Guest")
-    _, browser_session, _, _ = redeem_invitation(session, invitation)
+    grant, secret = link_grant(session, owner, "Guest")
+    _, browser_session, _ = renew_session(session, secret)
     guest_token = create_access_token(
       {"sub": owner.username}, token_epoch=owner.token_epoch,
       browser=BrowserLineage(grant.id, browser_session.id),

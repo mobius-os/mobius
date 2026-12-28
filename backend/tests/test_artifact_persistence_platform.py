@@ -1445,19 +1445,15 @@ def test_a_refused_move_keeps_the_projects_link(client, auth):
 def _guest_headers(client, monkeypatch) -> dict:
   from app.database import SessionLocal
   from app.routes.browser_access import _limiter
-  from tests.browser_access_fixtures import link_grant
+  from tests.browser_access_fixtures import sign_in
 
   _limiter.reset()
   monkeypatch.setattr(get_settings(), "frontend_origin", "https://shared.example")
   client.base_url = "https://shared.example"
   client.headers["Origin"] = "https://shared.example"
   with SessionLocal() as db:
-    _, secret = link_grant(db, db.query(models.Owner).one(), "Guest")
-  response = client.post(
-    "/api/connect/browser-access/session/redeem", json={"invite": secret},
-  )
-  assert response.status_code == 200, response.text
-  return {"Authorization": "Bearer " + response.json()["access_token"]}
+    _, token, _ = sign_in(client, db)
+  return {"Authorization": "Bearer " + token}
 
 
 def _app_frame(client, headers, app_id: int) -> dict:

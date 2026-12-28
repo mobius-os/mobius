@@ -7,12 +7,11 @@ import pytest
 from fastapi import HTTPException
 
 from app.browser_access import (
-  BrowserAccessGrant, BrowserAccessInvite, BrowserAccessSession,
-  SESSION_IDLE_TTL, logout_session, redeem_invitation, renew_session,
+  BrowserAccessGrant, BrowserAccessSession,
+  SESSION_IDLE_TTL, logout_session, renew_session,
   BrowserLineage, is_live, revoke_grant,
 )
 from app.models import Owner
-from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 from tests.browser_access_fixtures import link_grant
 
@@ -28,26 +27,25 @@ def _live(db, grant_id, owner_id, session_id=None):
   return is_live(db, BrowserLineage(grant_id, session_id), owner_id)
 
 
+def _session(db, grant):
+  return db.query(BrowserAccessSession).filter_by(grant_id=grant.id).one()
+
+
 def _denied(action):
   with pytest.raises(HTTPException) as error:
     action()
   assert error.value.status_code == 401
 
 
-def test_invitation_is_one_use_and_session_is_idle_expiring_not_grant_expiring(db):
+def test_session_is_idle_expiring_not_grant_expiring(db):
   owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  secret, session, received_grant, received_owner = redeem_invitation(db, invitation)
-  assert received_grant.id == grant.id
-  assert received_owner.id == owner.id
+  grant, secret = link_grant(db, owner, "recipient")
+  session = _session(db, grant)
   assert session.secret_hash != secret
   assert session.idle_expires_at - session.created_at == SESSION_IDLE_TTL
-  _denied(lambda: redeem_invitation(db, invitation))
-  db.query(BrowserAccessInvite).filter_by(grant_id=grant.id).update({
-    BrowserAccessInvite.expires_at: now_naive_utc() - timedelta(days=2),
-  })
-  db.commit()
-  assert renew_session(db, secret)[0].id == grant.id
+  received_grant, _, received_owner = renew_session(db, secret)
+  assert received_grant.id == grant.id
+  assert received_owner.id == owner.id
   assert _live(db, grant.id, owner.id)
   session.idle_expires_at = now_naive_utc() - timedelta(seconds=1)
   db.commit()
@@ -55,24 +53,10 @@ def test_invitation_is_one_use_and_session_is_idle_expiring_not_grant_expiring(d
   assert _live(db, grant.id, owner.id)
 
 
-def test_expired_invitation_never_consumes_or_issues_session(db):
-  owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  invite = db.query(BrowserAccessInvite).filter_by(grant_id=grant.id).one()
-  invite.expires_at = now_naive_utc() - timedelta(seconds=1)
-  db.commit()
-  _denied(lambda: redeem_invitation(db, invitation))
-  db.refresh(invite)
-  assert invite.consumed_at is None
-  assert db.query(BrowserAccessSession).count() == 0
-
-
 def test_revocation_is_idempotent_and_cannot_affect_another_grant(db):
   owner = _owner(db, "owner")
-  grant_a, invite_a = link_grant(db, owner, "a")
-  grant_b, invite_b = link_grant(db, owner, "b")
-  secret_a, _, _, _ = redeem_invitation(db, invite_a)
-  secret_b, _, _, _ = redeem_invitation(db, invite_b)
+  grant_a, secret_a = link_grant(db, owner, "a")
+  grant_b, secret_b = link_grant(db, owner, "b")
   revoked_at = revoke_grant(db, grant_a.id, owner.id).revoked_at
   assert revoked_at is not None
   assert revoke_grant(db, grant_a.id, owner.id).revoked_at == revoked_at
@@ -84,31 +68,19 @@ def test_revocation_is_idempotent_and_cannot_affect_another_grant(db):
 
 def test_owner_epoch_change_invalidates_session_but_not_other_permission(db):
   owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  secret, _, _, _ = redeem_invitation(db, invitation)
+  grant, secret = link_grant(db, owner, "recipient")
   owner.token_epoch += 1
   db.commit()
   _denied(lambda: renew_session(db, secret))
   assert _live(db, grant.id, owner.id)
 
 
-def test_owner_epoch_change_invalidates_unredeemed_invitation(db):
-  owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  owner.token_epoch += 1
-  db.commit()
-  _denied(lambda: redeem_invitation(db, invitation))
-  assert db.query(BrowserAccessSession).count() == 0
-  invite = db.query(BrowserAccessInvite).filter_by(grant_id=grant.id).one()
-  assert invite.consumed_at is None
-
-
 def test_session_liveness_checks_lineage_expiry_epoch_and_logout(db):
   owner = _owner(db, "owner")
   other = _owner(db, "other")
-  grant, invitation = link_grant(db, owner, "recipient")
+  grant, secret = link_grant(db, owner, "recipient")
   other_grant, _ = link_grant(db, owner, "other recipient")
-  secret, session, _, _ = redeem_invitation(db, invitation)
+  session = _session(db, grant)
   assert _live(db, grant.id, owner.id, session.id)
   assert not _live(db, other_grant.id, owner.id, session.id)
   assert not _live(db, grant.id, other.id, session.id)
@@ -124,8 +96,8 @@ def test_session_liveness_checks_lineage_expiry_epoch_and_logout(db):
 
 def test_session_liveness_denies_idle_expiry_and_owner_epoch_change(db):
   owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  _, session, _, _ = redeem_invitation(db, invitation)
+  grant, _ = link_grant(db, owner, "recipient")
+  session = _session(db, grant)
   session.idle_expires_at = now_naive_utc() - timedelta(seconds=1)
   db.commit()
   assert not _live(db, grant.id, owner.id, session.id)
@@ -133,14 +105,6 @@ def test_session_liveness_denies_idle_expiry_and_owner_epoch_change(db):
   owner.token_epoch += 1
   db.commit()
   assert not _live(db, grant.id, owner.id, session.id)
-
-
-def test_revoking_a_link_grant_voids_its_unredeemed_invite(db):
-  owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  revoke_grant(db, grant.id, owner.id)
-  _denied(lambda: redeem_invitation(db, invitation))
-  assert db.query(BrowserAccessSession).count() == 0
 
 
 @pytest.mark.parametrize("claim", [None, "", 123, [], {}, True, "x" * 65])
@@ -152,8 +116,8 @@ def test_malformed_grant_id_claim_fails_closed(claim):
 
 def test_retired_epoch_claim_is_ignored_but_never_stands_alone(db):
   owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  _, session, _, _ = redeem_invitation(db, invitation)
+  grant, _ = link_grant(db, owner, "recipient")
+  session = _session(db, grant)
   # Bearers minted before the epoch retired keep working until revoked.
   legacy = {"browser_grant": grant.id, "browser_grant_epoch": 0, "browser_session": session.id}
   assert BrowserLineage.from_claims(legacy) == BrowserLineage(grant.id, session.id)
@@ -201,29 +165,13 @@ def test_revocation_is_terminal_nothing_clears_revoked_at():
   assert offenders == []
 
 
-def test_wrong_owner_cannot_revoke_and_invite_remains_redeemable(db):
+def test_wrong_owner_cannot_revoke_and_session_stays_renewable(db):
   owner = _owner(db, "owner")
   other = _owner(db, "other")
-  grant, invitation = link_grant(db, owner, "recipient")
+  grant, secret = link_grant(db, owner, "recipient")
   _denied(lambda: revoke_grant(db, grant.id, other.id))
   assert db.get(BrowserAccessGrant, grant.id).revoked_at is None
-  assert redeem_invitation(db, invitation)[2].id == grant.id
-
-
-def test_two_sessions_preloading_same_invite_still_only_redeem_once(db):
-  owner = _owner(db, "owner")
-  grant, invitation = link_grant(db, owner, "recipient")
-  first = SessionLocal()
-  second = SessionLocal()
-  try:
-    assert first.query(BrowserAccessInvite).filter_by(grant_id=grant.id).one()
-    assert second.query(BrowserAccessInvite).filter_by(grant_id=grant.id).one()
-    assert redeem_invitation(first, invitation)[2].id == grant.id
-    _denied(lambda: redeem_invitation(second, invitation))
-    assert db.query(BrowserAccessSession).count() == 1
-  finally:
-    first.close()
-    second.close()
+  assert renew_session(db, secret)[0].id == grant.id
 
 
 def test_browser_tables_migrate_without_current_model_metadata(tmp_path):

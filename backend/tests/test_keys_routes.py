@@ -1547,13 +1547,11 @@ def test_a_guest_minted_app_token_never_borrows_or_asks_for_keys(shared_browser,
   app's token: that token acts for the guest, so it neither borrows the
   owner's key nor asks the owner for one."""
   from app.database import SessionLocal
-  from tests.browser_access_fixtures import link_grant
+  from tests.browser_access_fixtures import sign_in
   client = shared_browser
   with SessionLocal() as session:
-    _grant, invite = link_grant(session, session.query(models.Owner).one(), "Guest")
-  redeemed = client.post("/api/connect/browser-access/session/redeem", json={"invite": invite})
-  assert redeemed.status_code == 200, redeemed.text
-  guest = {"Authorization": "Bearer " + redeemed.json()["access_token"]}
+    _grant, token, _ = sign_in(client, session)
+  guest = {"Authorization": "Bearer " + token}
   weather = _app(db, "weather")
   vault.put_key("paid", {"value": DUMMY, "inject": ASK["inject"],
                          "grants": {"apps": [{"id": weather.id, "install": weather.install_id, "sites": [SITE]}], "agents": False, "sites": []}})
