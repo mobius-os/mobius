@@ -5,6 +5,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedFixture } from './mountedFixture.mjs'
 
+// A .zip holding one plan.md.
+const ZIP = 'UEsDBBQAAAAAAAAAIQBPo5e7BgAAAAYAAAAHAAAAcGxhbi5tZEJlYW5zLlBLAQIUAxQAAAAAAAAAIQBPo5e7BgAAAAYAAAAHAAAAAAAAAAAAAACAAQAAAABwbGFuLm1kUEsFBgAAAAABAAEANQAAACsAAAAAAA=='
 const { skip, open: openPage } = await mountedFixture('projectCreateMenu.fixture.jsx')
 
 async function open({ width = 390, height = 800 } = {}) {
@@ -71,6 +73,33 @@ test('inviting people turns general memory off and holds it there', { skip }, as
   await page.getByRole('button', { name: 'Create and invite' }).click()
   await page.getByRole('dialog', { name: 'Project created' }).waitFor()
   assert.equal(await page.evaluate(() => window.created.generalMemory), false)
+})
+
+test('an imported project is made with the memory choice, which its screen shows', { skip }, async () => {
+  const imports = {
+    'From GitHub': async page => {
+      await page.getByLabel('Repository').fill('garden/beds')
+      await page.getByRole('button', { name: 'Import repository' }).click()
+    },
+    'From your computer': async page => {
+      await page.locator('input[accept^=".zip"]').setInputFiles({ name: 'beds.zip', mimeType: 'application/zip', buffer: Buffer.from(ZIP, 'base64') })
+      await page.getByRole('button', { name: 'Import project' }).click()
+    },
+    'Existing work': page => page.getByRole('button', { name: /Seed list/ }).click(),
+  }
+  for (const [choice, run] of Object.entries(imports)) {
+    const { page } = await open()
+    const memory = page.getByRole('switch', { name: /General memory/ })
+    await memory.click()
+    // Inviting is for a new project only: an import is private, so it stays the owner's choice.
+    await page.getByRole('switch', { name: /Invite people/ }).click()
+    await page.getByRole('button', { name: 'Import' }).click()
+    await page.getByRole('menuitem', { name: choice }).click()
+    assert.ok(!await memory.isChecked() && await memory.isEnabled(), choice)
+    await run(page)
+    await page.waitForFunction(() => window.created)
+    assert.equal(await page.evaluate(() => window.created.generalMemory), false, choice)
+  }
 })
 
 test('the Import menu opens below its button, and above it on a phone', { skip }, async () => {

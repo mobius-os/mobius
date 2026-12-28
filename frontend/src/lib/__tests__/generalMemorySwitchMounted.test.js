@@ -43,6 +43,12 @@ test('a shared project keeps it off, and a member is not shown it', { skip }, as
   assert.equal(await control.getAttribute('aria-checked'), 'false')
   assert.equal(await control.isDisabled(), true)
   await shared.getByText('Everyone here can see this project’s memory.').waitFor()
+  for (const light of [0, 1]) {
+    const page = await memoryPage({ shared: 1, ...(light && { light }) })
+    const [track, row] = await page.evaluate(() => ['[role="switch"]', '.settings-list']
+      .map(part => getComputedStyle(document.querySelector(part)).backgroundColor))
+    assert.notEqual(track, row, light ? 'light' : 'dark')
+  }
   const viewer = await memoryPage({ member: 'viewer' })
   await viewer.getByText('Shared notes agents add to.').waitFor()
   assert.equal(await viewer.getByRole('switch').count(), 0)

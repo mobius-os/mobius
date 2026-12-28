@@ -8,7 +8,12 @@ import ProjectSettings from '../../components/Projects/ProjectSettings.jsx'
 import '../../index.css'
 
 const query = new URLSearchParams(window.location.search)
-if (query.get('light')) document.documentElement.dataset.theme = 'light'
+const light = query.get('light')
+if (light) document.documentElement.dataset.theme = 'light'
+// The stock theme's surfaces, which the server otherwise adds.
+document.head.insertAdjacentHTML('beforeend', `<style>:root { ${light
+  ? '--bg: #ffffff; --surface: #f6f5f3; --surface-2: #e8e6e2; --text: #1c1b1a;'
+  : '--bg: #000000; --surface: #171717; --surface-2: #212121; --text: #f5f5f5;'} }</style>`)
 const member = query.get('member')
 const shared = Boolean(query.get('shared'))
 const general = { enabled: true, locked: shared }
