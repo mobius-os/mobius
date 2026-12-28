@@ -1,7 +1,7 @@
 /* WaitingChip renders what this chat is still owed, above the composer: helpers, waits, and resource holds. */
 
 import { memo, useEffect, useState } from 'react'
-import { ChevronRight, Clock } from '@openai/apps-sdk-ui/components/Icon'
+import { Clock } from '@openai/apps-sdk-ui/components/Icon'
 import FootRise from './FootRise.jsx'
 import WaitingCard from './WaitingCard.jsx'
 import { HelperRowLine } from './HelperResultCard.jsx'
@@ -135,7 +135,6 @@ function HandoffSummary({ label, open, onToggle }) {
         onClick={onToggle}>
         <span className="chat__progress-identity" aria-hidden="true"><Clock width={14} height={14} /></span>
         <span className="chat__wait-text">{label}</span>
-        <ChevronRight className="chat__panel-chevron" width={14} height={14} aria-hidden="true" />
       </button>
     </section>
   )

@@ -299,7 +299,7 @@ test('jump to latest keeps its coarse-pointer target after the desktop-sized bas
 
 // Above the composer, an open long Goal or an open wait must never cover the
 // transcript: the Goal's text scrolls inside itself, and an open wait keeps its
-// line (chevron, Stop) pinned while its details scroll (Armin, 17 Dec 2026).
+// line (its toggle and ×) pinned while its details scroll (Armin, 17 Dec 2026).
 test('the open text of a Goal has a height limit and scrolls inside itself', () => {
   const body = ruleBody('.chat__progress-text')
   assert.match(body, /max-height:\s*min\(/)
