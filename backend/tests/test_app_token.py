@@ -659,3 +659,27 @@ def test_app_token_rejected_after_id_reuse(client, owner_token, db):
   db.commit()
   assert client.get(f"/api/storage/apps/{app_id}/x.json",
                     headers=app_auth).status_code == 401
+
+
+def test_app_token_without_nonce_is_rejected(client, owner_token, db):
+  """An app token must name its installation's nonce; the same token with
+  the nonce works, without it the app is not authenticated at all."""
+  import app.models as models
+  app_id = create_local_app(
+    client, {"Authorization": f"Bearer {owner_token}"}, name="nonce-app",
+  )["id"]
+  owner = db.query(models.Owner).one()
+  row = db.get(models.App, app_id)
+  claims = {"sub": owner.username, "scope": "app", "app_id": app_id}
+  path = f"/api/storage/apps/{app_id}/x.json"
+
+  bound = token_auth.create_access_token(
+    {**claims, "app_nonce": row.token_nonce}, token_epoch=owner.token_epoch,
+  )
+  assert client.put(path, json={"k": 1},
+                    headers={"Authorization": f"Bearer {bound}"}).status_code == 204
+
+  unbound = token_auth.create_access_token(claims, token_epoch=owner.token_epoch)
+  r = client.get(path, headers={"Authorization": f"Bearer {unbound}"})
+  assert r.status_code == 401
+  assert r.json()["detail"] == "App token no longer valid."

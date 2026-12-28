@@ -138,8 +138,8 @@ def test_account_recipient_handle_uses_existing_issuer_hyphen_contract(client, d
 
 def test_cross_site_callback_defers_cookie_switch_until_same_origin_finalization(account_flow, db):
     client, owner, _, _, respond, callback = account_flow
-    previous_grant, invitation = link_grant(db, owner, 'Previous person')
-    previous_secret, previous_session, _, _ = access.redeem_invitation(db, invitation)
+    previous_grant, previous_secret = link_grant(db, owner, 'Previous person')
+    previous_session = db.query(access.BrowserAccessSession).filter_by(grant_id=previous_grant.id).one()
     # Cross-site callback deliberately lacks the old SameSite=Strict cookie.
     respond()
     verified = callback()

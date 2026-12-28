@@ -23,7 +23,7 @@ import app.chat as chat_mod
 import app.claude_sdk_runner as claude_sdk_runner
 from app import auth, chat_queue, delegations, goals, models, providers, questions, schemas, transcript_rows
 from app.broadcast import create_broadcast, remove_broadcast
-from app.browser_access import BrowserLineage, redeem_invitation
+from app.browser_access import BrowserLineage, renew_session
 from app.chat_writer import create_chat
 from app.routes import chats_stream
 from app.timeutil import now_naive_utc
@@ -164,8 +164,8 @@ def _live_run(db, chat_id, run_id):
 
 def _guest_token(db):
   owner = db.query(models.Owner).first()
-  grant, invitation = link_grant(db, owner, "Guest")
-  _secret, session, _grant, _owner = redeem_invitation(db, invitation)
+  grant, secret = link_grant(db, owner, "Guest")
+  _grant, session, _owner = renew_session(db, secret)
   return auth.create_access_token(
     {"sub": owner.username}, token_epoch=owner.token_epoch,
     browser=BrowserLineage(grant.id, session.id),

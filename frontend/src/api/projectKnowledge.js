@@ -14,6 +14,10 @@ export const projectKnowledge = {
   fileFacts: projectId => apiFetch(`${base(projectId)}/notes/file-facts`, { method: 'POST' }),
   // Take a saved fact back before it becomes a note.
   removeFact: (projectId, factId) => apiFetch(`${base(projectId)}/notes/waiting/${factId}`, { method: 'DELETE' }),
+  // The owner lets the project's agents use general memory, or not.
+  setGeneralMemory: (projectId, enabled) => apiFetch(`${base(projectId)}/general-memory`, {
+    method: 'PUT', body: JSON.stringify({ enabled }),
+  }),
   // The owner turns on an imported repository's instructions and skills.
   review: projectId => apiFetch(`${base(projectId)}/review`, { method: 'POST' }),
 }

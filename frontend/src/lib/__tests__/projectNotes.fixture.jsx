@@ -60,6 +60,8 @@ const member = query.get('member')
 const KNOWLEDGE = {
   paths: { instructions: 'AGENTS.md', memory: '.mobius/memory.md', notes: FOLDER, skills: '.mobius/skills' },
   instructions: { path: 'AGENTS.md' }, skills: [], review_pending: false,
+  // The owner's own view carries the General memory switch.
+  ...(!member && { general_memory: { enabled: true, locked: Boolean(query.get('shared')) } }),
 }
 window.saved = {}
 window.fetch = async (url, { method = 'GET', body } = {}) => {

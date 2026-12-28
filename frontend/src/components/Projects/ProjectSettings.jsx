@@ -5,7 +5,7 @@
    that is not a live copy. A member of someone else's project sees what its
    agents know, and who is in it. */
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
@@ -20,6 +20,7 @@ import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { roleAllows } from '../../lib/projectMembership.js'
 import SettingsSubhead from '../SettingsView/SettingsSubhead.jsx'
 import Button from '../ui/Button.jsx'
+import GeneralMemorySwitch from './GeneralMemorySwitch.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { draftName, knowledgeQuery } from './ProjectInstructions.jsx'
@@ -235,7 +236,14 @@ export default function ProjectSettings({
   const page = pages.includes(section) ? section : ''
   const PageIcon = PAGES[page]?.Icon
   const copy = page === 'people' && member ? `The owner decides who is in ${project.name}.` : PAGES[page]?.copy
+  const queryClient = useQueryClient()
   const knowledge = useQuery(knowledgeQuery(project.id)).data
+  // A refresh that began before the save would bring the old choice back.
+  const saveKnowledge = async value => {
+    const { queryKey } = knowledgeQuery(project.id)
+    await queryClient.cancelQueries({ queryKey, exact: true })
+    queryClient.setQueryData(queryKey, value)
+  }
   // Editors holding unsaved text, by file, with the name the question uses.
   const [unsaved, setUnsaved] = useState(() => new Map())
   const onDirtyChange = useCallback((path, name) => setUnsaved(current => {
@@ -276,7 +284,11 @@ export default function ProjectSettings({
             <SettingsSubhead
               title={PAGES[page].title}
               logo={<PageIcon strokeWidth={1.75} />}
-              status={page === 'memory' && (member || project.shared) ? `${copy} Everyone in this project can see them.` : copy}
+              // Only the owner's own view says whether general memory is on; the
+              // switch then says who can see the notes.
+              status={page === 'memory' && knowledge?.general_memory
+                ? <GeneralMemorySwitch key={project.id} project={project} value={knowledge.general_memory} onSaved={saveKnowledge} />
+                : page === 'memory' && (member || project.shared) ? `${copy} Everyone in this project can see them.` : copy}
               onBack={() => onSection('')}
               actions={<div ref={setActionsNode} className="project-settings__actions" />}
             />

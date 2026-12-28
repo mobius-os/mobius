@@ -18,10 +18,14 @@ const reader = page => page.getByRole('dialog')
 const listed = async page => { await page.getByRole('button', { name: 'List', exact: true }).click(); return page }
 
 test('people on a shared project are told that everyone can see the notes', { skip }, async () => {
-  for (const query of [{ shared: 1 }, { member: 'viewer' }]) {
+  // The owner reads it beside the General memory switch.
+  for (const [query, line] of [
+    [{ shared: 1 }, 'Everyone here can see this project’s memory.'],
+    [{ member: 'viewer' }, 'Everyone in this project can see them.'],
+  ]) {
     const page = await memoryPage(query)
     await page.getByText('12 notes · 17 links').waitFor()
-    await page.getByText('Everyone in this project can see them.').waitFor()
+    await page.getByText(line).waitFor()
   }
 })
 
@@ -129,7 +133,7 @@ test('without notes the page says so, and opens the overview to edit', { skip },
 test('on a phone the reader covers the page and nothing runs off the side', { skip }, async () => {
   const page = await memoryPage({ compact: 1 }, PHONE)
   await page.getByText('tap a note').waitFor()
-  await page.getByText('Notes agents add as they work here.').waitFor()
+  await page.getByRole('switch', { name: 'General memory' }).waitFor()
   await listed(page)
   await page.getByRole('button', { name: /The back beds/ }).click()
   const box = await page.locator('.note-reader__panel').boundingBox()
