@@ -3809,6 +3809,29 @@ test.describe('Files mentioned in chat', () => {
     })
   })
 
+  test('chips keep their size while their icons arrive, and work if those never do', async ({ page }) => {
+    let settle
+    const answer = new Promise(resolve => { settle = resolve })
+    await page.route('**/assets/fileKindArt-*.js', async route => (await answer ? route.continue() : route.abort()))
+    await setup(page, { width: 390, height: 844 }, { assistantContent: 'See `/data/a.js`, `/data/b.png` and `/data/c.md`.' })
+    const chips = page.locator('[data-chat-surface="painted"] .file-chip')
+    const icons = chips.locator('.file-kind')
+    const widths = () => chips.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().width))
+    const drawn = () => icons.evaluateAll(nodes => nodes.map(node => node.childElementCount > 0))
+    await expect(icons).toHaveCount(3)
+    expect(await drawn()).toEqual([false, false, true])
+    const waiting = await widths()
+    settle(false)
+    await expect.poll(drawn).toEqual([true, true, true])
+    expect(await widths()).toEqual(waiting)
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(new URL(route.request().url()).searchParams.has('meta')
+      ? { json: { mime_type: 'text/javascript', is_binary: false, downloadable: true } }
+      : { contentType: 'text/javascript', body: 'const a = 1' }))
+    await chips.first().click()
+    await expect(page.getByRole('region', { name: 'File: a.js' })).toContainText('const a = 1')
+  })
+
   test('a direct file link opens after a fresh load with a cache-buster', async ({ page }) => {
     await setup(page)
     await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
