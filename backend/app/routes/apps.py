@@ -35,6 +35,7 @@ from app import (
   providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
+from app.manifest_contract import mobius_mismatch
 from app.manifest_identity import (
   requested_manifest_source, stored_manifest_fetch_url,
 )
@@ -1947,6 +1948,11 @@ async def update_check(
           for key in ("added", "removed", "changed")
         )
       )
+
+  # Discovery reads a release without gating on what it declares; only one that
+  # would be offered has to run here, so an installed app stays "up to date".
+  if update_available and (mismatch := mobius_mismatch(candidate.manifest)):
+    return _unknown({"code": mismatch.code, "message": str(mismatch)})
 
   return schemas.UpdateCheckOut(
     update_available=update_available,

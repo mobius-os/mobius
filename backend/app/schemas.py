@@ -736,8 +736,13 @@ class UpdateCandidateRejection(BaseModel):
   ``repository_moved``: the candidate lives in another repository than the
   app's Git origin, so discovery does not fetch it; reinstalling from the
   Store follows a move the new repository proves.
+  ``needs_newer_mobius``, ``app_outdated``: this Möbius cannot run the release
+  (``manifest_contract.MobiusMismatchError``).
   """
-  code: Literal["identity_mismatch", "repository_moved"]
+  code: Literal[
+    "identity_mismatch", "repository_moved", "needs_newer_mobius",
+    "app_outdated",
+  ]
   message: str
 
 
