@@ -5570,8 +5570,9 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__goal-history-reason { color: var(--text); font-size: 12px; line-height: 1.4; white-space: pre-wrap; }
 .chat__wait-history { --lifecycle-tone: var(--accent); }
 .chat__wait-history--attention { --lifecycle-tone: var(--warning); }
-/* What it waited for happened: good news, nothing the owner must do. */
-.chat__wait-history--met { --lifecycle-tone: var(--green-text, var(--green)); }
+/* What it waited for happened: good news, nothing the owner must do. Only the
+   clock is green, as a completed Goal step's mark is; its words stay quiet. */
+.chat__wait-history--met { --lifecycle-tone: var(--green); }
 .chat__wait-history--stopped { --lifecycle-tone: var(--muted); }
 /* A wake cause opens the answer it started, so its gap sits below it. */
 .chat__wait-history--lead { margin-top: 0; margin-bottom: 10px; }
@@ -6415,8 +6416,8 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   color: var(--muted);
   font-weight: 500;
 }
-/* The same tone as the clock beside it, in every theme. */
-.chat__wait-history:is(.chat__wait-history--attention, .chat__wait-history--met) > .chat__goal-history-copy > .chat__goal-history-kicker {
+/* Words that need the owner share the tone of the clock beside them. */
+.chat__wait-history--attention > .chat__goal-history-copy > .chat__goal-history-kicker {
   color: var(--lifecycle-tone);
 }
 .chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective {
