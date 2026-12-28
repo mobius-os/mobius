@@ -104,8 +104,8 @@ class Principal:
   app_id: int | None
   app_instance_id: str | None = None
   # The installation (``App.install_id``) of the row an app token's nonce was
-  # checked against; None for any other caller and for a token that names no
-  # nonce. The key vault matches app callers by it (routes/keys.py).
+  # checked against; None for any other caller. The key vault matches app
+  # callers by it (routes/keys.py).
   app_install_id: str | None = None
   # The acceptance (``app_consent.session_id``) an app token was admitted
   # under, for a write that re-checks it on a locked row; None otherwise.
