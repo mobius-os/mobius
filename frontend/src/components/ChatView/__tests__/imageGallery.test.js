@@ -1,12 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import {
-  gallerySwipeTarget,
-  groupMarkdownImages,
-  projectResolvedGalleryItems,
-  imageDownloadName,
-} from '../markdown/imageGallery.js'
+import { groupMarkdownImages, projectResolvedGalleryItems } from '../markdown/imageGallery.js'
+import { gallerySwipeTarget, imageDownloadName } from '../markdown/imageViewer.js'
 
 const gallerySource = readFileSync(
   new URL('../markdown/ImageGallery.jsx', import.meta.url),
@@ -290,7 +286,11 @@ test('the compact strip names the gallery without adding cards or pagination dot
 
 test('a saved picture is named after its file, also from a local preview', () => {
   const origin = 'https://example.test'
-  assert.equal(imageDownloadName('/api/chats/c/uploads/garden.png?token=t', 'Garden', origin), 'garden.png')
-  assert.equal(imageDownloadName(`blob:${origin}/3f0c8a52-0000-4000-8000-000000000000`, 'garden.png', origin), 'garden.png')
-  assert.equal(imageDownloadName(`blob:${origin}/3f0c8a52-0000-4000-8000-000000000000`, '', origin), 'image.png')
+  const named = picture => imageDownloadName(picture, origin)
+  assert.equal(named({ src: '/api/chats/c/uploads/garden.png?token=t', alt: 'Garden' }), 'garden.png')
+  for (const src of [`blob:${origin}/3f0c8a52-0000-4000-8000-000000000000`, 'data:image/png;base64,aGVs/bG8=']) {
+    assert.equal(named({ src, alt: 'garden.png' }), 'garden.png')
+    assert.equal(named({ src, alt: '' }), 'image.png')
+    assert.equal(named({ src, alt: 'Before', reference: { kind: 'file', src: '/data/my work/garden.png' } }), 'garden.png')
+  }
 })

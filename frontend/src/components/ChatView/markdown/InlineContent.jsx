@@ -12,6 +12,7 @@ import {
 } from './mediaImageSource.js'
 import { OpenChatPictureContext } from '../chatPicturesContext.js'
 import { pictureKey } from '../toolImageResult.js'
+import { sourceForReference } from '../useToolImagePreview.js'
 import ImageLightbox from './ImageLightbox.jsx'
 import PanePortal from '../../ui/PanePortal.jsx'
 import { usePaneViewerTurn } from '../../ui/PaneHost.jsx'
@@ -395,7 +396,18 @@ export function ExpandableImage({
 
   useEffect(() => {
     setResolvedSrc(null)
+    setPreviewResult(null)
     if (!rawSrc || dimensionError) return
+    const reference = pictureReferenceForSrc(rawSrc)
+    if (reference.kind === 'file') {
+      const request = new AbortController()
+      sourceForReference(reference, request.signal).then(
+        src => { if (!request.signal.aborted) setResolvedSrc(src) },
+        // No address was found, so no <img> will report the failure.
+        () => { if (!request.signal.aborted) setPreviewResult({ src: null, state: 'failed' }) },
+      )
+      return () => request.abort()
+    }
     let cancelled = false
     if (mediaChatId) {
       // Media path: fetch a short-lived media token, never the owner JWT in URL.
