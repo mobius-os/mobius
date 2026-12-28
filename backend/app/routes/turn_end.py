@@ -36,7 +36,8 @@ async def end_codex_turn(
 ):
   """Post-tool rendezvous: interrupt before the completed tool resumes Codex.
 
-  Only a question this exact run recorded, or a key card it saved, ends it.
+  Only a question this exact run recorded, or a key or removal card it
+  saved, ends it.
   """
   from app.runner_registry import RunnerKind, registry
 

@@ -136,7 +136,7 @@ def test_reviewers_without_write_access_can_be_asked_but_never_count_toward_merg
 
 
 def test_a_comment_never_approves_and_one_from_a_bot_or_from_nobody_holding_a_request_changes_nothing():
-  assert machine.not_ready_to_merge(facts([comment("h2")])) == "Nobody but the author has approved it yet."
+  assert machine.not_ready_to_merge(facts([comment("h2")])) == "Nobody has approved it yet."
   assert machine.decide(facts([comment("h2")]))["state"] == "author.commented"
   assert machine.decide(facts([CHANGES, comment("h2", by="kim")]))["state"] == "author.waiting_rereview"
   assert machine.decide(facts([CHANGES, comment("h2", bot=True)]))["state"] == "author.waiting_rereview"

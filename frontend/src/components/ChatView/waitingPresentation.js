@@ -56,27 +56,34 @@ function cadenceLabel(wait) {
 // here is an automatic resource wait on every surface: the live Waiting card,
 // the settled pause record and the continuation marker that resumed it. A
 // kind with `continueAnyway` copy also offers the owner's warned one-turn
-// override (the server's OWNER_OVERRIDABLE_RESOURCES); memory never does.
+// override (the server's OWNER_OVERRIDABLE_RESOURCES); memory never does, nor
+// does a project member's wait, since the Möbius they wait for is not theirs.
 export const RESOURCE_PAUSE_LABELS = {
   memory: {
     summary: 'Waiting for free RAM',
     pressure: 'RAM reached its measured critical boundary',
     paused: 'Paused while RAM was full',
-    resumed: 'RAM freed up — continuing automatically',
+    resumed: 'RAM freed up',
   },
   storage: {
     summary: 'Waiting for storage headroom',
     pressure: 'Storage reached its measured critical boundary',
     paused: 'Paused while storage was low',
-    resumed: 'Storage freed up — continuing automatically',
+    resumed: 'Storage freed up',
     continueAnyway: 'Continue this turn despite low storage—for example, to free space. If the disk fills completely, saving may fail.',
   },
   processes: {
     summary: 'Waiting for process headroom',
     pressure: 'Running processes and threads reached their measured critical boundary',
     paused: 'Paused while processes and threads were near the limit',
-    resumed: 'Processes and threads freed up — continuing automatically',
+    resumed: 'Processes and threads freed up',
     continueAnyway: 'Continue this turn despite the process limit—for example, to find what is holding processes. If the limit is reached, tools may fail to start.',
+  },
+  busy_host: {
+    summary: 'Waiting for room on this project’s Möbius',
+    pressure: 'The Möbius this project runs on is busy with other work',
+    paused: 'Paused while this project’s Möbius was busy',
+    resumed: 'This project’s Möbius has room again',
   },
 }
 
@@ -121,12 +128,16 @@ export function resourcePausePresentation(block, handoff = null) {
   }
 }
 
+/** A shared project's agent gets no result the owner's own agent asked for. */
+export const KEPT_WHILE_SHARED = 'kept until the project is private and trusted again'
+
 const RESUME_BLOCKERS = {
   owner_input: ['waiting for your answer', 'Answer the saved card in this chat; the result remains saved until then'],
   restart: ['waiting for restart', 'Use the pending Restart card; a ready restart releases this follow-up'],
   provider_park: ['waiting for agent availability', 'The existing agent recovery hold must clear before this chat can resume'],
   manual_resume: ['waiting for Resume', 'Resume this chat to release its manual recovery hold'],
   live_turn: ['waiting for current turn', 'The result is saved while this chat finishes its current turn'],
+  project_shared: ['held while the project is shared', `The result is ${KEPT_WHILE_SHARED}`],
   resume_failed: ['follow-up needs attention', 'The follow-up could not start successfully; resume this chat to inspect the saved result'],
 }
 

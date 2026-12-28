@@ -48,6 +48,12 @@ for (const withFile of [false, true]) {
     }] : [], total: delivered ? 1 : 0, offset: 0 })
     await page.route('**/api/**', async route => {
       const url = new URL(route.request().url())
+      // The limits come first, and this chat exists only here: the real server
+      // would answer 404, which settles the queued send as refused.
+      if (url.pathname === `${chatPath}/upload-limits`) {
+        if (!networkUp) return route.abort('internetdisconnected')
+        return route.fulfill({ json: { max_bytes: 1024, max_request_bytes: 2048 } })
+      }
       if (url.pathname === `${chatPath}/uploads` && route.request().method() === 'POST') {
         if (!networkUp) return route.abort('internetdisconnected')
         expect(route.request().postDataBuffer().toString()).toContain('hello')

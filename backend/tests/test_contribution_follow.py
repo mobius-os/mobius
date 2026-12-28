@@ -17,6 +17,7 @@ from app.config import get_settings
 from app.routes import github as publication
 from app.routes.github import _limiter as _github_limiter
 from app.storage_io import atomic_write
+from tests.publication_confirmation import post_confirmed
 from tests.test_contribution_direct_merge import NAME, NUMBER, desk  # noqa: F401  (fixture and constants)
 from tests.test_owner_grants import confirm, declare_owner_confirm
 
@@ -259,7 +260,7 @@ def test_an_ask_mode_round_cannot_restage_in_place(desk, db):
 # Publishing a prepared update under ask-before-push
 
 def _update_existing(desk, headers):
-  return desk.client.post(f"/api/github/contributions/{desk.app_id}/rec1/update-existing", headers=headers)
+  return post_confirmed(desk.client, f"/api/github/contributions/{desk.app_id}/rec1/update-existing", headers=headers)
 
 
 @pytest.fixture

@@ -6,7 +6,6 @@ import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
-  ChevronDown,
   Clock,
   Pause,
   Pin,
@@ -27,6 +26,7 @@ import AppIcon from '../AppIcon.jsx'
 import ListRow from '../ui/ListRow.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
+import UpdateWaitingDot from './UpdateWaitingDot.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
   computePinnedDrag,
@@ -38,7 +38,6 @@ import {
 } from './pinnedReorder.js'
 import {
   drawerCloseWatchdogMs,
-  drawerWidthFromPointerDelta,
   isHorizontalDrawerSwipe,
   restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
@@ -48,6 +47,9 @@ import {
   watchDismissPointerEnd,
 } from '../../lib/drawerLifecycle.js'
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
+import ExtraSheet from '../AppExtras/ExtraSheet.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { part } from '../AppExtras/part.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import {
@@ -55,16 +57,9 @@ import {
   shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
-  recentAt,
 } from './drawerInformationArchitecture.js'
-import {
-  recentsDateGroupContaining,
-  setRecentsGroupCollapsed,
-  useCollapsedRecentsGroups,
-  useGroupRecentsByDate,
-  useLocalDayStart,
-  withRecentsDateHeadings,
-} from './recentsByDate.js'
+import RecentsDateHeading from './RecentsDateHeading.jsx'
+import { useRecentsByDate } from './recentsByDate.js'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
 import {
@@ -79,10 +74,7 @@ import {
   sameDrawerRowWindow,
 } from './drawerRowWindow.js'
 import {
-  clampDesktopSidebarWidth,
   DESKTOP_SIDEBAR_DEFAULT_WIDTH,
-  DESKTOP_SIDEBAR_MAX_WIDTH,
-  DESKTOP_SIDEBAR_MIN_WIDTH,
 } from '../Shell/useDesktopSidebar.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
@@ -123,8 +115,9 @@ function scrollBelowViewport(root) {
   return root.scrollHeight - root.scrollTop - root.clientHeight
 }
 
-export default function Drawer({
+function Drawer({
   open,
+  onInternalNav,
   persistent = false,
   width = DESKTOP_SIDEBAR_DEFAULT_WIDTH,
   onWidthChange,
@@ -196,6 +189,10 @@ export default function Drawer({
   // Truthy when local provider credentials are missing or their status could
   // not be checked. Drives a small warning dot on Settings.
   settingsWarning,
+  // Truthy when the last automatic update left the owner a step to take.
+  // Drives an amber dot on Settings, in the chats' status column. The row
+  // shows one dot: this one outranks the provider dot.
+  updateNeedsOwner,
   // Shared flag raised while a row is being dragged into the workspace. The
   // swipe-to-close handlers stand down for that same pointer stream.
   dragActiveRef,
@@ -216,6 +213,7 @@ export default function Drawer({
   const projectsActive = activeView === 'projects'
     || activeView === 'project'
     || Boolean(activeProjectChatProjectId)
+  const projectsById = useMemo(() => new Map(projects.map(project => [String(project.id), project])), [projects])
   // One source of truth for which row the focused pane is showing, so a chat
   // and an app are selected by the same rule wherever the row is rendered.
   const isRowActive = ({ kind, item }) => (
@@ -257,33 +255,7 @@ export default function Drawer({
   // Recents may be grouped by date (a Settings choice, on by default). The
   // headings are list entries of one row height, so windowing stays exact; a
   // collapsed group's rows are left out of the list, not hidden in place.
-  // The local day is an input too, so the groups roll over at midnight even
-  // when no chat changes and the list keeps the same array.
-  const groupRecentsByDate = useGroupRecentsByDate()
-  const collapsedRecentsGroups = useCollapsedRecentsGroups()
-  const localDay = useLocalDayStart()
-  const groupedRecents = useMemo(() => (
-    groupRecentsByDate
-      ? withRecentsDateHeadings(allRecents, recentAt, localDay, collapsedRecentsGroups)
-      : allRecents
-  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
-
-  // Arriving at a chat opens its date group if that group was collapsed, so the
-  // active row is never hidden. It runs once per chat and group: collapsing the
-  // group again afterwards is the owner's choice and is kept.
-  const openedActiveGroupRef = useRef(null)
-  useEffect(() => {
-    if (!groupRecentsByDate || activeChatId == null) return
-    const chatId = String(activeChatId)
-    const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
-      kind === 'chat' && String(item.id) === chatId
-    ), localDay)
-    if (!group) return
-    const arrival = `${chatId}:${group}`
-    if (openedActiveGroupRef.current === arrival) return
-    openedActiveGroupRef.current = arrival
-    if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
-  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+  const { items: groupedRecents, toggle: toggleRecentsGroup } = useRecentsByDate(allRecents, activeChatId)
   const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
@@ -780,12 +752,11 @@ export default function Drawer({
         if (generation !== pinnedReorderGenerationRef.current) return false
         // Cancel reads started before the transaction committed; a stale response
         // must not overwrite the coherent ranks below.
-        await Promise.all([
-          queryClient.cancelQueries({ queryKey: chatKey }),
-          queryClient.cancelQueries({ queryKey: appKey }),
-          queryClient.cancelQueries({ queryKey: projectKey }),
-        ])
-        if (generation !== pinnedReorderGenerationRef.current) return false
+        const restartListReads = await pins.stopListReads(['chat', 'app', 'project'])
+        if (generation !== pinnedReorderGenerationRef.current) {
+          restartListReads()
+          return false
+        }
         const applyRank = kind => list => (list || []).map(item => {
           const pinnedAt = rank.get(`${kind}:${item.id}`)
           return pinnedAt ? { ...item, pinned_at: pinnedAt } : item
@@ -793,6 +764,7 @@ export default function Drawer({
         queryClient.setQueryData(chatKey, applyRank('chat'))
         queryClient.setQueryData(appKey, applyRank('app'))
         queryClient.setQueryData(projectKey, applyRank('project'))
+        restartListReads()
         setPinnedOrderHandoff(current => (
           current?.generation === generation
             ? {
@@ -1181,6 +1153,7 @@ export default function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
+                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1270,7 +1243,7 @@ export default function Drawer({
                         {tab === 'recents'
                           ? <Clock className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                           : <Archive className="drawer__section-icon" width={16} height={16} aria-hidden="true" />}
-                        {tab === 'recents' ? 'Recents' : 'Archived'}
+                        <span className="drawer__tab-name">{tab === 'recents' ? 'Recents' : 'Archived'}</span>
                         {tab === 'archived' && archivedItems.some(({ item }) => (
                           ownerInputSet.has(item.id) || failedSet.has(item.id)
                         )) && (
@@ -1299,29 +1272,18 @@ export default function Drawer({
                     />
                   )}
                   {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
-                    <h3 key={`heading:${item.id}`} className="drawer__label drawer__label--section drawer__date-label">
-                      <button
-                        type="button"
-                        className="drawer__date-toggle"
-                        aria-expanded={!item.collapsed}
-                        onClick={() => setRecentsGroupCollapsed(item.id, !item.collapsed)}
-                      >
-                        <span className="drawer__date-toggle-text">
-                          {item.label}
-                          <ChevronDown
-                            className="drawer__date-chevron"
-                            width={14}
-                            height={14}
-                            aria-hidden="true"
-                          />
-                        </span>
-                      </button>
-                    </h3>
+                    <RecentsDateHeading
+                      key={`heading:${item.id}`}
+                      label={item.label}
+                      collapsed={item.collapsed}
+                      onToggle={() => toggleRecentsGroup(item)}
+                    />
                   ) : (
                     <DrawerRow
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
+                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1385,6 +1347,7 @@ export default function Drawer({
             <button
               className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
+              aria-describedby={updateNeedsOwner ? 'drawer-update-waiting' : undefined}
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {
                 resetAppsSurfaceUi({ restoreFocus: false })
@@ -1399,12 +1362,17 @@ export default function Drawer({
                   longer valid. No banner, no modal: just a quiet dot
                   that says "look here." Settings already owns the
                   reconnect UI. */}
-              {settingsWarning && (
+              {settingsWarning && !updateNeedsOwner && (
                 <span
                   className="drawer__settings-warning-dot"
                   aria-label="A provider needs attention"
                   title="A provider needs attention"
                 />
+              )}
+              {updateNeedsOwner && (
+                <span className="drawer__status-slot">
+                  <UpdateWaitingDot id="drawer-update-waiting" />
+                </span>
               )}
             </button>
           </div>
@@ -1452,6 +1420,7 @@ export default function Drawer({
         projects={projects}
         actions={rowActions}
         restoreFocusRef={menuRestoreFocusRef}
+        onInternalNav={onInternalNav}
       />
       {installingApp && (
         <LazySurface label="install-sheet" onDismiss={() => setInstallingApp(null)}>
@@ -1476,6 +1445,8 @@ export default function Drawer({
     </>
   )
 }
+
+export default part('drawer', Drawer)
 
 function NowPlaying({ session, app, onOpen, onControl }) {
   const appName = app?.name || 'App'
@@ -1537,6 +1508,8 @@ function NowPlaying({ session, app, onOpen, onControl }) {
 const DrawerRow = memo(function DrawerRow({
   kind,
   item,
+  // Chat rows only: the full record of the chat's project, for its icon.
+  project,
   variant = 'row',
   surface = 'drawer',
   active,
@@ -1575,7 +1548,6 @@ const DrawerRow = memo(function DrawerRow({
           : item.handoff?.reason === 'delegation_barrier'
             ? 'Delegation no longer owns automatic recovery'
             : 'Manual recovery needed'
-  const slug = item.slug
   const wrapRef = useRef(null)
   const itemButtonRef = useRef(null)
   const suppressRowClickRef = useRef(false)
@@ -1949,9 +1921,8 @@ const DrawerRow = memo(function DrawerRow({
           }}
         >
           <ProjectIdentityIcon
-            project={{ id: projectChip.id, name: projectChip.name }}
+            project={project || projectChip}
             size={16}
-            label=""
           />
           <span>{projectChip.name}</span>
         </button>
@@ -1966,6 +1937,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   projects,
   actions,
   restoreFocusRef,
+  onInternalNav,
 }) {
   const importSources = projectQueries.importSources.useQuery(Boolean(menu && item && menu.kind === 'app'))
   const projectAction = projectSourceAction(projects, importSources.data, menu?.kind, menu?.id)
@@ -1976,9 +1948,15 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const archived = kind === 'chat' && !!item?.archived_at
   const name = item ? (kind === 'chat' ? item.title : item.name) : ''
   const label = item ? itemDisplayName(kind, name) : ''
+  const extras = useAppExtras().actions(kind)
+  const [opened, setOpened] = useState(null)
+  // Its window covers whatever it opens, so opening something closes it.
+  const leaveExtra = useCallback((...target) => { setOpened(null); onInternalNav(...target) }, [onInternalNav])
 
   return (
-    <DrawerItemActionMenu
+    <><DrawerItemActionMenu
+      extras={extras}
+      onOpenExtra={extra => setOpened({ extra, item: { kind, id: String(id), name: label } })}
       open={Boolean(menu && item)}
       itemKind={kind}
       itemName={label}
@@ -2003,5 +1981,6 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onDelete={() => actions.remove(kind, id)}
       onDeleteData={() => actions.removeData(id)}
     />
+    {opened && <ExtraSheet scope="window" place={opened.item.kind} {...opened} onInternalNav={leaveExtra} onClose={() => setOpened(null)} />}</>
   )
 })

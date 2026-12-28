@@ -14,6 +14,7 @@ import AutomaticUpdatesRows from './AutomaticUpdatesRows.jsx'
 import VersionRows from './VersionRows.jsx'
 import { ChatPreviewSurface } from '../Shell/AppChatPreview.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
+import { redactDiagnosticText } from '../../lib/diagnosticRedaction.js'
 import { usePaneHost } from '../ui/PaneHost.jsx'
 import useElapsedWhile from '../../hooks/useElapsedWhile.js'
 import { elapsedLabel } from '../ChatView/toolTasks.js'
@@ -41,7 +42,7 @@ function ApplyProgressLabel({ phase }) {
   return <>{UPDATE_PHASE_LABELS[phase] || 'Preparing the update…'} {elapsedLabel(elapsed)}</>
 }
 
-export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
+export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef, sectionRef, attention = false }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
   const automatic = <AutomaticUpdatesRows active={active} />
@@ -51,7 +52,8 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
     platform.release_channel?.channel, platform.release_channel?.version].join(':')
   const versionRows = <VersionRows active={active} refreshKey={versionKey} onChosen={update.refreshStatus} />
   return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
-    inertBoundaryRef={inertBoundaryRef} versionRows={versionRows} automatic={automatic} />{agentPicker}</>
+    inertBoundaryRef={inertBoundaryRef} versionRows={versionRows} automatic={automatic}
+    sectionRef={sectionRef} attention={attention} />{agentPicker}</>
 }
 
 // Rendered with the real controller hook in Settings; an injected snapshot lets
@@ -59,7 +61,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
 // The update's repair chat previews in the pane Settings renders in
 // (PaneHost.jsx), or in `previewHostRef` when given; outside any pane, opening
 // it navigates to the chat instead.
-export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows = null, automatic = null }) {
+export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows = null, automatic = null, sectionRef, attention = false }) {
   const paneHostRef = usePaneHost()
   const previewHostRef = previewHostRefProp || paneHostRef
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
@@ -208,7 +210,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       : !platform ? 'Checking update status…' : platformUpdateStatusLabel(platform)
 
   return (
-    <section className="settings-group" aria-labelledby="platform-updates-title">
+    <section className={`settings-group${attention ? ' settings-setup-target' : ''}`} ref={sectionRef} tabIndex={-1}
+      aria-labelledby="platform-updates-title">
       <div className="settings-group__head">
         <div className="settings-group__heading">
           <h2 id="platform-updates-title" className="settings-group__title">Updates</h2>
@@ -273,6 +276,15 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
             <div className="platform-updates__description">
               <p>{repairReason}</p>
               {(platform?.activation?.guidance || []).map(line => <p key={line}>{line}</p>)}
+              {/* The review closes on Apply, so the row is the only place left
+                  to read what the attempt reported behind the generic reason. */}
+              {update.error && update.error !== repairReason && (
+                <details className="platform-updates__failure">
+                  <summary>Failure details</summary>
+                  {/* Raw output can carry credentials; show it as the repair prompt sends it. */}
+                  <p>{redactDiagnosticText(update.error)}</p>
+                </details>
+              )}
             </div>
           )}
           {confirmRestart === 'primary' && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}

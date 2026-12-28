@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
-  isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
-  closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts,
+  isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds, recordedSettlements,
+  closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts, pickOrReply, replySetAside, takesFiles,
   approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt,
 } from '../ownerRequests.js'
 
@@ -364,11 +364,28 @@ test('an answer on its way is drawn by its record alone once a read brings it be
   local = reduce(local, submitting(all, local))
   const record = { hidden: true, cid: local.cid, owner_answers: [{ key: 'tone', kind: 'question', text: 'Casual',
     asked: { id: tone.id, kind: 'question', prompt: tone.prompt, options: [] } }] }
-  const recorded = new Set(recordedSettlementIds([record]))
+  const recorded = new Set(recordedSettlements([record]))
   const rest = all.filter(request => request !== tone)
   assert.equal(view(rest, local, recorded, new Set([tone.id])).entries.find(entry => entry.id === tone.id), undefined)
   assert.equal(view(all, local, recorded, new Set([tone.id])).entries.find(entry => entry.id === tone.id), undefined,
     'nor again as open, on a list that has not caught up with the record')
+})
+
+// A reply typed to an approval leaves it open, and its record names the same
+// request. The approval sent later is still on its way until its own record.
+test('a record of an earlier reply never stands for the answer on its way, nor closes the request', () => {
+  const answered = (cid, more) => ({ role: 'user', hidden: true, kind: 'continuation', cid,
+    owner_answers: [{ key: 'publish', kind: 'approval', asked: { id: publish.id, kind: 'approval', prompt: publish.prompt }, ...more }] })
+  const earlier = answered('replied-1', { text: 'Who gets the email?', left_open: true })
+  let local = run([{ type: 'pick', request: publish, optionId: '0' }])
+  local = reduce(local, submitting([publish], local))
+  const state = (requests, records) => view(requests, local, new Set(recordedSettlements(records)), new Set([publish.id])).entries[0]?.state
+  assert.equal(state([publish], [earlier]), 'sending')
+  assert.equal(state([], [earlier]), 'sending', 'also once the newer list closed it')
+  assert.equal(state([], [earlier, answered(local.cid, { selected: ['Publish'] })]), undefined, 'its own record takes its place')
+  assert.deepEqual(recordedSettlementIds([earlier]), [])
+  const closed = new Map([[publish.id, publish]])
+  assert.equal(withoutRecorded(closed, [earlier]), closed, 'its trace keeps a source until the record that closed it lands')
 })
 
 // A projection without messages (a runtime read, the stream's event) can close
@@ -452,6 +469,18 @@ test('Select all leaves a decline or a reply alone, and an old tick never covers
   const reordered = { ...one, revision: 2, options: [{ id: '0', label: 'Not now' }, { id: '1', label: 'Merge it' }] }
   assert.equal(canTick(view([reordered, two], local).entries[0]), false, 'a decline of the older wording never turns into a yes')
   assert.equal(canTick(view([one, two], run([])).entries[0]), true)
+})
+
+test('an edit mode request is settled by Turn on or Not now alone: a pick sets a typed reply aside, and it takes no files', () => {
+  const editMode = {
+    id: 'r-edit', key: 'edit-mode', kind: 'edit_mode', revision: 1, prompt: 'Let the agent change Möbius itself?',
+    context: 'Needed to: fix the sidebar', options: [{ id: '0', label: 'Turn on' }, { id: '1', label: 'Not now' }],
+  }
+  assert.equal(pickOrReply(editMode), true)
+  assert.equal(takesFiles(editMode), false)
+  assert.equal(replySetAside(editMode, { selected: ['0'], text: 'Why?' }), true)
+  const local = run([{ type: 'pick', request: editMode, optionId: '0' }])
+  assert.deepEqual(answerItems(view([editMode], local).entries), [{ request_id: 'r-edit', revision: 1, selected: ['0'] }])
 })
 
 test('a pull request the prompt names is linked in it, and every other link is left to list', () => {

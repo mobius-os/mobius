@@ -824,3 +824,15 @@
 }
 .owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .owner-requests__trace-kind { font-weight: 600; }
+/* The action is the record, so its line wraps rather than losing its end. */
+.owner-requests-row--approved .chat__tool-name { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.owner-requests__approved-words {
+  margin: 0;
+  padding: 2px 8px 6px 28px;
+  color: var(--muted);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

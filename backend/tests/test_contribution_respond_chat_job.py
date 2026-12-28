@@ -113,6 +113,18 @@ def test_the_list_names_each_live_respond_chat_and_whether_it_needs_an_answer(ow
     {"repo": "example/project", "number": 8, "chat_id": "respond-8", "state": "needs_answer"}]
 
 
+def test_answered_respond_chats_cost_the_list_no_handoff_each(owner, working, monkeypatch):
+  db, _, principal, _ = owner
+  working.add(respond_chat(db).id)
+  for number in range(20, 25):
+    respond_chat(db, f"answered-{number}", scope=f"contribute-address:example/project#{number}")
+  asked = []
+  exact = routes._chat_handoff
+  monkeypatch.setattr(routes, "_chat_handoff", lambda db, chat: asked.append(chat.id) or exact(db, chat))
+  assert [chat["chat_id"] for chat in listed(db, principal)] == ["respond-7"]
+  assert not [chat_id for chat_id in asked if chat_id.startswith("answered-")]
+
+
 def test_the_job_is_a_respond_job_only_for_an_app(owner, working):
   db, fixture_run, principal, _ = owner
   settle_fixture_review(db, fixture_run)

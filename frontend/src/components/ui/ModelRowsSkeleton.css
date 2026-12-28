@@ -1,0 +1,36 @@
+/* Placeholder model rows (ModelRowsSkeleton.jsx). ModelOption.css owns their
+   size; this file only draws the bars. Opacity pulses rather than shimmers:
+   the list is small enough that more motion reads as distraction. */
+.model-rows-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  pointer-events: none;
+  animation: model-rows-skeleton-pulse 1.6s ease-in-out infinite;
+}
+
+.model-rows-skeleton__bar {
+  width: 58%;
+  border-radius: 4px;
+  /* The bar is glyph-high inside a full text line, so the line keeps its size. */
+  background: linear-gradient(var(--surface-2), var(--surface-2)) center / 100% 0.8em no-repeat;
+}
+.model-rows-skeleton__bar--short { display: inline-block; width: 34%; }
+
+.model-rows-skeleton__status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@keyframes model-rows-skeleton-pulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .model-rows-skeleton { animation: none; } }
+@media (forced-colors: active) {
+  .model-rows-skeleton__bar { forced-color-adjust: none; background-image: linear-gradient(GrayText, GrayText); }
+}

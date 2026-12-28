@@ -41,17 +41,16 @@ async function openGuide(page) {
   return { guide, completionCount: () => completions }
 }
 
-const CATALOG = { schema: 1, apps: [
-  { id: 'memory', name: 'Memory', description: 'Remember things.', manifest_url: 'https://example.com/memory/mobius.json', raw_base: 'https://example.com/memory/' },
-  { id: 'reflection', name: 'Reflection', description: 'Learn from mistakes.', manifest_url: 'https://example.com/reflection/mobius.json', raw_base: 'https://example.com/reflection/' },
+const listing = (repository, id, name) => ({ repository, manifest: { id, name, icon: 'icon.png' } })
+const LISTINGS = { items: [
+  listing('mobius-os/app-memory', 'memory', 'Memory'),
+  // Someone else's app may use the same id; the guide installs ours.
+  listing('someone/app-memory', 'memory', 'Memory'),
 ] }
 
-async function stubCatalog(page) {
-  await page.route(/\/api\/proxy\?/, route => {
-    const source = new URL(route.request().url()).searchParams.get('url')
-    if (source?.endsWith('/catalog.json')) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(CATALOG) })
-    return route.fulfill({ status: 404, body: '' })
-  })
+async function stubStore(page) {
+  await page.route(/\/api\/community\/apps\?/, route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(LISTINGS) }))
+  await page.route(/\/api\/proxy\?/, route => route.fulfill({ status: 404, body: '' }))
 }
 
 async function goToScreen(guide, name) {
@@ -115,7 +114,7 @@ test('short landscape keeps guide actions and dismissal reachable', async ({ pag
 })
 
 test('installing an app installs it directly, with no check or confirmation first', async ({ page }) => {
-  await stubCatalog(page)
+  await stubStore(page)
   const requests = []
   let release
   const held = new Promise(resolve => { release = resolve })
@@ -131,9 +130,24 @@ test('installing an app installs it directly, with no check or confirmation firs
   await expect.poll(() => requests.length).toBe(1)
   // One install request, no preview and no reviewed digest; what an app may do is asked at first open.
   expect(requests[0].path).toBe('install')
-  expect(Object.keys(requests[0].body)).toEqual(['manifest_url'])
+  expect(requests[0].body).toEqual({ manifest_url: 'https://raw.githubusercontent.com/mobius-os/app-memory/main/mobius.json' })
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
   release()
+})
+
+test('the guide asks for the apps again until the Store answers', async ({ page }) => {
+  await stubStore(page)
+  let tries = 0
+  // The newest route answers first; the first request fails.
+  await page.route(/\/api\/community\/apps\?/, route => {
+    tries += 1
+    return tries === 1 ? route.fulfill({ status: 503, body: '' }) : route.fallback()
+  })
+  const { guide } = await openGuide(page)
+  await goToScreen(guide, 'Make it yours')
+  await expect(guide.getByRole('button', { name: 'Install Memory' })).toHaveAttribute('aria-disabled', 'false', { timeout: 15_000 })
+  await expect(guide.getByText('App Store listings are not loading right now.')).toHaveCount(0)
+  expect(tries).toBeGreaterThan(1)
 })
 
 async function stubIdentity(page, identity) {

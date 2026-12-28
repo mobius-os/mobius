@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useContext, useState, useEffect, useRef } from 'react'
 import DOMPurify from 'dompurify'
 import { getToken, isEphemeralAuth, BASE, apiFetch, apiUrl } from '../../../api/client.js'
 import { mediaTokenParam } from '../../../api/mediaToken.js'
@@ -6,9 +6,12 @@ import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
 import {
   getMediaChatId,
+  pictureReferenceForSrc,
   privateChatImageLink,
   previewSrcForChatMedia,
 } from './mediaImageSource.js'
+import { OpenChatPictureContext } from '../chatPicturesContext.js'
+import { pictureKey } from '../toolImageResult.js'
 import ImageLightbox from './ImageLightbox.jsx'
 import PanePortal from '../../ui/PanePortal.jsx'
 import { usePaneViewerTurn } from '../../ui/PaneHost.jsx'
@@ -16,7 +19,12 @@ import { projectFileDownloadTarget, fetchProjectFileDownload } from './projectFi
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import '../../../lib/softKeyboard.js'
 import { saveBlobAs } from '../../../lib/saveFile.js'
-import { isPlainLeftClick } from '../internalLink.js'
+import { isPlainLeftClick, openInternalLink } from '../internalLink.js'
+import { isOwnerWorkspace } from '../../../lib/workspaceStorage.js'
+import {
+  looksLikeFile, workspaceFileHref, workspaceFileLine, workspaceFileLink, workspaceFileReference,
+} from '../../../lib/workspaceFile.js'
+import FileChip from './FileChip.jsx'
 import '../lightbox.css'
 
 const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
@@ -88,7 +96,13 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
   }
 
   if (token.type === 'codespan') {
-    return <code className="md-inline-code">{token.text}</code>
+    const code = <code className="md-inline-code">{token.text}</code>
+    const file = onInternalNav && isOwnerWorkspace() && workspaceFileReference(token.text)
+    if (!file) return code
+    // A path that may be a folder keeps its full name in view.
+    return looksLikeFile(file.path)
+      ? <FileChip {...file} onInternalNav={onInternalNav} />
+      : <WorkspaceFileLink {...file} onInternalNav={onInternalNav}>{code}</WorkspaceFileLink>
   }
 
   if (token.type === 'link') {
@@ -102,6 +116,15 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
           inLink={inLink}
         />
       )
+    }
+    const url = new URL(href, location.origin)
+    const file = url.origin === location.origin && workspaceFileLink(url)
+    if (file) {
+      const opens = onInternalNav && isOwnerWorkspace()
+      const label = <InlineContent tokens={token.tokens} inLink={opens || inLink} />
+      return opens
+        ? <WorkspaceFileLink path={file} line={workspaceFileLine(url)} onInternalNav={onInternalNav}>{label}</WorkspaceFileLink>
+        : label
     }
     const projectDownload = projectFileDownloadTarget(href, location.origin, BASE)
     if (projectDownload) return <ProjectFileDownloadLink target={projectDownload} token={token} />
@@ -144,7 +167,6 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
       >
         <InlineContent
           tokens={token.tokens}
-          onInternalNav={onInternalNav}
           mediaDimensions={mediaDimensions}
           inLink
         />
@@ -187,6 +209,16 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
 
   // Fallback: render raw text.
   return token.raw || token.text || ''
+}
+
+function WorkspaceFileLink({ path, line, onInternalNav, children }) {
+  const href = workspaceFileHref(path, line)
+  return (
+    <a className="md-workspace-file" href={href} title={`Open file: ${path}`}
+      onClick={event => openInternalLink(event, href, onInternalNav)}>
+      {children}
+    </a>
+  )
 }
 
 export function PrivateChatImageLink({ target, token, mediaDimensions }) {
@@ -282,7 +314,7 @@ export function safeImageHref(href) {
 // the owner JWT must not appear there (it would leak into access logs, history,
 // Referer). Other /api/ paths that appear in markdown images (rare) still get the
 // owner token in the URL, but the primary media-serve paths are hardened.
-function resolveStaticImageSrc(href) {
+export function resolveStaticImageSrc(href) {
   // Returns a URL for non-media API paths (or null for invalid hrefs).
   // Appends the owner token for API paths that aren't upload/generated routes —
   // those use the async ExpandableImage path instead.
@@ -334,6 +366,7 @@ export function ExpandableImage({
   const [resolvedSrc, setResolvedSrc] = useState(null)
   const [viewerSrc, setViewerSrc] = useState(null)
   const [previewResult, setPreviewResult] = useState(null)
+  const openChatPicture = useContext(OpenChatPictureContext)
   const historyDismiss = useHistoryDismiss(() => setOpen(false))
   const claimViewer = usePaneViewerTurn()
 
@@ -464,7 +497,10 @@ export function ExpandableImage({
           if (!resolvedSrc) return
           // A gallery refreshes the token of whichever image its viewer shows.
           if (onOpen) onOpen(imageIndex, { href, src: resolvedSrc, alt })
-          else openInlineViewer()
+          else if (openChatPicture) {
+            const reference = pictureReferenceForSrc(rawSrc)
+            openChatPicture({ key: pictureKey(reference), reference, fallback: null, alt, renderedSrc: resolvedSrc })
+          } else openInlineViewer()
         }}
       >
         {content}

@@ -610,6 +610,8 @@
   font-size: 12.5px;
   color: var(--muted);
 }
+/* Alone in the card (LazyKeyQuestionCard.jsx), the line sits evenly in it. */
+.qcard__key-line:only-child { margin-bottom: 0; }
 .qcard .settings-keys__paste { margin-top: 8px; }
 
 /* The Unlock card's note that Möbius, not the agent, drew it (KeyUnlockDetails.jsx). */

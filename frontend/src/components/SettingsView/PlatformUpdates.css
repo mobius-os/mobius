@@ -31,6 +31,7 @@
    wrapped actions sit far enough apart for two targets not to meet. Buttons
    inside a note follow text, so they are 44px tall themselves. */
 @media (pointer: coarse) {
+  .platform-updates__failure summary { min-height: 44px; align-content: center; }
   .platform-updates .settings-item__trail > .settings__btn--sm::after { inset: -7px 0; }
   .platform-updates .platform-updates__description > .settings__btn--sm { min-height: 44px; }
   .platform-updates .platform-updates__actions { row-gap: 14px; }
@@ -39,13 +40,19 @@
 .platform-updates__notes:empty { display: none; }
 .platform-updates__description { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .platform-updates__description p { margin: 0 0 8px; }
+/* What the attempt reported, folded under the plain repair reason. */
+.platform-updates__failure summary { color: var(--text); cursor: pointer; }
+.platform-updates__failure[open] summary { margin-bottom: 8px; }
+.platform-updates__failure summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 /* A status dot on an icon tile: accent for a waiting update, green when
-   automatic updates are on, red when they are off. */
+   automatic updates are on, red when they are off, amber while the last
+   automatic run waits for the owner. */
 .settings-item__icon--dot { position: relative; }
 .settings-item__icon--dot::after { content: ""; position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; color: var(--m-dot-accent, var(--accent)); background: currentColor; box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--surface-2)); }
 .settings-item__icon--dot-on::after { color: var(--m-dot-green, var(--green)); }
 .settings-item__icon--dot-off::after { color: var(--m-dot-danger, var(--danger)); }
+.settings-item__icon--dot-waiting::after { color: var(--m-dot-warning, var(--warning)); }
 
 /* The short actions share one width with centred text, so Review, Restart
    and Edit line up down the right edge. */

@@ -42,6 +42,7 @@ from app.deps import Principal, get_agent_run_principal, get_principal, reject_c
 from app.github_contributions import _validate_submit_app
 from app.manifest_identity import parse_root_manifest, requested_manifest_source
 from app.resource_access import get_active_chat_or_404
+from app.routes import app_devices
 from app.routes import contribution_reviews as routes
 from app.routes import github as publication
 
@@ -131,7 +132,7 @@ def _pull_facts(body, pull: dict) -> list[dict]:
   return [
     _fact("Pull request", f"{body.repo}#{body.number}: {pull.get('title')}"),
     _fact("Author", (pull.get("user") or {}).get("login")),
-    _fact("Merges into", (pull.get("base") or {}).get("ref")),
+    _fact("Branch", f"{pull['head']['ref']} → {pull['base']['ref']}"),
     _fact("Version", body.head_sha[:7]),
   ]
 
@@ -146,7 +147,7 @@ def _chat_card(sheet: dict, identity: dict, title, changes: dict | None = None, 
   The card says what Contribute's own card says, the pull request's title and
   size (`changes`, drawn as its own line), then only what this action itself
   sends or allows (`own`, which owner_input_requests.shown_whole keeps from
-  being cut short).
+  being cut short), or what may stop it (a merge's tests nobody has started).
   The version, branch and account are pinned and checked, not read out.
   """
   if not identity.get("actor_id"):
@@ -178,19 +179,27 @@ def _stat_changes(diff_stat) -> dict | None:
 async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
   body = ask.body
   target, repo, pull, checks, facts = await _read(direct_merge._read_mergeable_pull, body)
+  if chat_approval:
+    # Never ask the owner to approve a merge the merge guard will refuse (UNSTABLE, a working agent, ...).
+    # The owner's own Merge button keeps its sheet: the "Where it stands" line helps them decide.
+    async with routes._chat_status_job(ask.db, ask.principal.owner.id, body.repo, body.number) as job:
+      direct_merge._require_clear(target, repo, pull, checks, {**facts, "job": job()})
   method = direct_merge._method_to_send(body.method, repo, checks)
   verb = MERGE_VERBS[method]
+  waiting = await _read(direct_merge.waiting_test_runs, body)
+  notes = [_fact("Tests not started", f"Someone must press Approve and run on GitHub for: {', '.join(waiting)}. "
+                                      "If the project requires them, GitHub refuses this merge.")] if waiting else []
   sheet = _sheet(f"Merge {body.repo}#{body.number}", [
     *_pull_facts(body, pull), _fact("Method", verb),
     _fact("Result", "Merges on GitHub with your connected account. This cannot be undone."),
-    _standing(facts),
+    _standing(facts), *notes,
   ], verb, "caution")
   if chat_approval:
     identity, _actor = await _read(direct_merge.merge_identity, target, method)
     # The approval pins the method, so its headline names it.
     pr = f"{body.repo}#{body.number}"
     sheet["headline"] = f"{verb} {pr}" if method else f"Add {pr} to the merge queue"
-    return _chat_card(sheet, identity, pull.get("title"), _pull_changes(pull))
+    return _chat_card(sheet, identity, pull.get("title"), _pull_changes(pull), notes)
   return sheet
 
 
@@ -478,6 +487,14 @@ def _connection_bound(ask: Ask) -> BaseModel:
   return app_connections.bound_choice(app_connections.live_app(ask.db, ask.app_id), ask.body)
 
 
+async def _describe_device(ask: Ask) -> dict:
+  return app_devices.confirm_sheet(ask.db, ask.app_id, ask.body)[1]
+
+
+def _device_app(ask: Ask) -> str | None:
+  return app_devices.confirm_sheet(ask.db, ask.app_id, ask.body)[0]
+
+
 # The one list of actions a grant can cover: the owner-tap routes of
 # contribution_reviews.py (Merge, the six status changes, a verdict decision,
 # a repair decision and a repair-scope amendment), Post, and Follow (a first follow-up grant for a sent
@@ -516,6 +533,7 @@ GUARDED = {
   "follow": Guarded(publication.AutopilotToggleBody, _describe_follow, ("record_id",)),
   "connection": Guarded(app_connections.ConnectionChoice, _describe_connection,
                         app_nonce=_connection_app, bound=_connection_bound),
+  "device": Guarded(app_devices.DeviceChoice, _describe_device, app_nonce=_device_app),
 }
 
 

@@ -42,3 +42,9 @@ test('a provisional Send is durable before recovery can retry its allocation', (
   assert.equal(shouldRetryNewChatAllocation({ ...failed, failure: 'queue' }, 4), false)
   assert.equal(shouldRetryNewChatAllocation({ ...failed, materialized: true }, 4), false)
 })
+
+test('a refused model waits for the owner instead of retrying on reconnect', () => {
+  const refused = failedNewChatPresentation({ submitted: true }, 'refused', 3)
+  assert.equal(refused.failure, 'refused')
+  assert.equal(shouldRetryNewChatAllocation(refused, 4), false)
+})

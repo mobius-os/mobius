@@ -2,7 +2,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, isSharedBrowserAuth, jsonOrThrow } from '../../api/client.js'
 import { appQueries } from '../../hooks/queries.js'
-import { distinctAppNames } from '../../lib/keysSettingsText.js'
 
 export const KEYS_QUERY = ['settings', 'keys']
 // Enough history to know when each app last used the key; its page lists fewer.
@@ -52,6 +51,18 @@ export function useVaultRecovery({ enabled = true } = {}) {
     retry: false,
     enabled: enabled && !isSharedBrowserAuth(),
   })
+}
+
+/**
+ * Two installed apps may share a name; a grant or request must still say
+ * which one it is, so a shared name carries the app's number. Kept here, not
+ * with the Keys wording (keysSettingsText.js), because the shell loads this
+ * module at start and that wording only with a key card or Settings › Keys.
+ */
+export function distinctAppNames(apps) {
+  const counts = {}
+  for (const app of apps) counts[app.name] = (counts[app.name] || 0) + 1
+  return apps.map(app => (counts[app.name] > 1 ? { ...app, name: `${app.name} (#${app.id})` } : app))
 }
 
 /** Installed apps by numeric id: names and slugs can be reused. */

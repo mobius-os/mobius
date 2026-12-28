@@ -28,15 +28,16 @@ export default function ContinuationCard({ msg }) {
   const subtitle = {
     manual: 'Interrupted work continued',
     question_answer: 'Your answer continued the interrupted work',
-    restart: 'Server restarted — continuing automatically',
+    restart: 'Server restarted',
     usage_limit: 'Retry check due — trying the provider again',
     ...Object.fromEntries(
       Object.entries(RESOURCE_PAUSE_LABELS).map(([kind, labels]) => [kind, labels.resumed]),
     ),
-    model_capacity: 'Model available again — continuing automatically',
+    model_capacity: 'Model available again',
     goal_handoff: 'Continuing toward the Goal',
+    goal_settlement: 'The Goal was still open',
     helper_answer: 'The parent agent answered this helper’s question — continuing',
-  }[reason] || (!manual ? 'Interrupted work recovered — continuing automatically' : null)
+  }[reason] || (!manual ? 'Interrupted work recovered' : null)
 
   // When the work continued: for a recovery answer or marker row, its own
   // timestamp is the moment the resumed turn started.
@@ -45,12 +46,9 @@ export default function ContinuationCard({ msg }) {
   const causes = [...new Set(pauses.map(event => pauseRecordTitle(event.source)))]
   return (
     <MarkerCard
-      title={Number.isFinite(msg?.ts) ? <>
-        {title}
-        {' · '}
-        <EventTime ts={msg.ts} />
-      </> : title}
+      title={title}
       subtitle={causes.length ? causes.join(' · ') : subtitle}
+      meta={Number.isFinite(msg?.ts) ? <EventTime ts={msg.ts} /> : null}
       icon={<ArrowRotateCw width={14} height={14} aria-hidden="true" />}
     >
       {events.length > 0 && <ol className="chat__recovery-events">

@@ -562,13 +562,13 @@ export default function DrawerAppsStrip({
           <button
             ref={titleRef}
             type="button"
-            className={`drawer__apps-card-open${appsViewActive ? ' drawer__apps-card-open--active' : ''}`}
+            className="drawer__apps-card-open"
             aria-current={appsViewActive ? 'page' : undefined}
             aria-label={`Apps, ${apps.length} installed. Open all apps`}
             onClick={onOpenAll}
           >
-            <Grid className="icon-strip__title-icon" width={16} height={16} aria-hidden="true" />
-            Apps <span className="icon-strip__count">{apps.length}</span>
+            <Grid className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
+            <span className="drawer__apps-card-name">Apps<span className="icon-strip__count">{apps.length}</span></span>
           </button>
         </h2>
         {apps.length > perRow && (

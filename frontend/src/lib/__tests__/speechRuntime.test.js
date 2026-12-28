@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { webcrypto } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import vm from 'node:vm'
 
 import {
   browserSpeechEngine,
@@ -23,8 +25,10 @@ import {
   speechModelLoadSnapshot,
   speechModelPackages,
   speechModels,
+  SPEECH_MODEL_ORIGINS,
   SPEECH_MODEL_STORAGE_LIMITS,
 } from '../speech/speechModels.js'
+import { PHONON_ASSETS } from '../speech/phononModelAssets.js'
 import { POCKET_TTS_V2_ASSETS } from '../speech/speechModelAssets.js'
 import {
   removeSpeechModel,
@@ -36,6 +40,8 @@ import {
 } from '../speech/speechModelStore.js'
 import { openSpeechModelsCapability } from '../speech/speechModelsProviderRuntime.js'
 import { SpeechGenerationOwnership } from '../speech/speechGenerationOwnership.js'
+import { phononSpeaker } from '../speech/phononModel.js'
+import { Model as PhononModel } from '../speech/phononRuntime.js'
 import * as xnRuntime from '../speech/pocketTtsXnRuntime.js'
 
 function runtimeWithWorker() {
@@ -174,32 +180,45 @@ test('a frame reader receives one model chunk at a time', async () => {
 
 test('speech model selection exposes only the public catalog contract', () => {
   const selected = speechModel(DEFAULT_SPEECH_MODEL_ID)
-  assert.equal(selected.id, 'pocket-tts-alba')
+  assert.equal(selected.id, 'phonon-harper')
   assert.equal(selected.engineId, DEFAULT_SPEECH_ENGINE_ID)
   assert.deepEqual(speechModels().map((model) => model.voice), [
-    'Alba', 'Azelma', 'Cosette', 'Eponine', 'Fantine', 'Javert', 'Jean', 'Marius',
+    'Harper', 'Hadley', 'Juniper', 'Everly', 'Miles', 'Trevor', 'Maeve', 'Hugh',
     'Jürgen', 'Giovanni', 'Rafael', 'Lola',
+    'Alba', 'Azelma', 'Cosette', 'Eponine', 'Fantine', 'Javert', 'Jean', 'Marius',
   ])
   assert.equal(speechModel('missing'), null)
   assert.deepEqual(Object.keys(publicSpeechModel(selected)).sort(), [
     'cloned', 'description', 'engine', 'engineId', 'id', 'language', 'name', 'profileBytes',
-    'sampleRate', 'sharedBytes', 'storedBytes', 'voice',
+    'retired', 'sampleRate', 'sharedBytes', 'storedBytes', 'voice',
   ])
   assert.deepEqual(publicSpeechEngine(speechEngine(DEFAULT_SPEECH_ENGINE_ID)), {
     id: DEFAULT_SPEECH_ENGINE_ID,
-    name: 'Pocket TTS · English',
+    name: 'Phonon · English',
     delivery: 'device',
     languages: ['English'],
-    storedBytes: 148_302_091,
+    storedBytes: 64_794_953,
   })
 })
 
-test('speech models download from the public versioned Voice release', () => {
+test('Phonon downloads name an exact commit of its public repositories', () => {
+  for (const asset of Object.values(PHONON_ASSETS)) {
+    assert.match(asset.url, /^https:\/\/huggingface\.co\/gradium\/phonon-(31m-en|voices)\/resolve\/[0-9a-f]{40}\//)
+  }
+})
+
+test('Pocket TTS models download from the public versioned Voice release', () => {
   for (const [file, asset] of Object.entries(POCKET_TTS_V2_ASSETS)) {
     assert.equal(
       asset.url,
       `https://github.com/mobius-os/app-voice/releases/download/models-v2/${file}`,
     )
+  }
+})
+
+test('every speech model url is on a shell-owned reviewed origin', () => {
+  for (const asset of [...Object.values(POCKET_TTS_V2_ASSETS), ...Object.values(PHONON_ASSETS)]) {
+    assert.ok(SPEECH_MODEL_ORIGINS.includes(new URL(asset.url).origin), asset.url)
   }
 })
 
@@ -483,7 +502,7 @@ test('speech playback catalog projects only the active ready voice', async () =>
   assert.deepEqual(active, {
     activeModel: {
       id: DEFAULT_SPEECH_MODEL_ID,
-      name: 'Alba',
+      name: 'Harper',
       language: 'English',
       sampleRate: 24_000,
     },
@@ -657,10 +676,9 @@ test('voices reuse their language engine and keep profile manifests distinct', (
     const [shared, profile] = speechModelPackages(model)
     if (packagesByEngine.has(model.engineId)) assert.equal(shared, packagesByEngine.get(model.engineId))
     else packagesByEngine.set(model.engineId, shared)
-    assert.match(profile.key, new RegExp(model.id.replace('pocket-tts-', '')))
+    assert.match(profile.key, new RegExp(model.id.replace(/^(pocket-tts|phonon)-/, '')))
     assert.deepEqual(speechModelLoadSnapshot(model.id).assetBytes, {
-      tokenizer: shared.assets.find((asset) => asset.id === 'tokenizer').bytes,
-      model: 148_242_752,
+      ...Object.fromEntries(shared.assets.map((asset) => [asset.id, asset.bytes])),
       voice: model.profileBytes,
     })
   }
@@ -687,13 +705,101 @@ test('model store reports a missing shared model and refuses to select it', asyn
     { languages: ['Portuguese'], state: 'missing' },
     { languages: ['Spanish'], state: 'missing' },
   ])
+  assert.deepEqual(catalog.cloningEngines.map(({ id, state }) => ({ id, state })), [
+    { id: 'pocket-tts-xn-q8-english', state: 'missing' },
+    { id: 'pocket-tts-xn-q8-german', state: 'missing' },
+    { id: 'pocket-tts-xn-q8-italian', state: 'missing' },
+    { id: 'pocket-tts-xn-q8-portuguese', state: 'missing' },
+    { id: 'pocket-tts-xn-q8-spanish', state: 'missing' },
+  ])
   assert.equal(catalog.models.length, 12)
+  assert.ok(catalog.models.every((model) => !model.retired))
   assert.ok(catalog.models.every((model) => model.state === 'missing'))
   assert.ok(catalog.models.every((model) => model.profileState === 'missing'))
   await assert.rejects(
     selectSpeechModel(DEFAULT_SPEECH_MODEL_ID, options),
     (error) => error.code === 'not_installed',
   )
+})
+
+test('a downloaded voice that Phonon replaced stays selected and usable', async () => {
+  const storage = memoryStorage({ 'mobius:speech:active-model:v1': 'pocket-tts-alba' })
+  const catalog = await speechModelCatalog({
+    storage, dependencies: readySpeechAssetsFor('pocket-tts-alba'),
+  })
+
+  assert.equal(catalog.activeModelId, 'pocket-tts-alba')
+  assert.deepEqual(
+    catalog.models.filter((model) => model.state === 'ready').map(({ id, retired }) => ({ id, retired })),
+    [{ id: 'pocket-tts-alba', retired: true }],
+  )
+  // The other replaced voices were never downloaded here, so they are gone.
+  assert.equal(catalog.models.length, 13)
+})
+
+test('removing the English cloning engine also removes the replaced voices it was reading', async () => {
+  const chunkUrl = (key) => `https://mobius.test/.mobius/device-assets/speech-v2/${key}/version/voice/0`
+  const kept = chunkUrl(speechModelPackages(speechModel('phonon-harper'))[1].key)
+  const urls = new Set([kept, ...speechModels().filter((model) => model.retired)
+    .flatMap((model) => speechModelPackages(model).map((pkg) => chunkUrl(pkg.key)))])
+  const cache = {
+    async keys() { return [...urls] },
+    async match() { return undefined },
+    async delete(url) { return urls.delete(url) },
+  }
+  await removeSpeechEngine('pocket-tts-xn-q8-english', {
+    storage: memoryStorage(),
+    declaration: { limits: SPEECH_MODEL_STORAGE_LIMITS },
+    dependencies: {
+      cacheStorage: {
+        async keys() { return ['mobius-device-assets-v1-speech-v2'] },
+        async open() { return cache },
+      },
+      cryptoImpl: webcrypto,
+      origin: 'https://mobius.test',
+      storageManager: {},
+    },
+  })
+
+  assert.deepEqual([...urls], [kept])
+})
+
+test('an English recording is cloned by Pocket TTS, not by the engine that reads English', () => {
+  const storage = memoryStorage()
+  const saved = saveSpeechClone({
+    language: 'English', samples: voiceSamples(), sampleRate: 24_000,
+  }, { storage })
+
+  assert.notEqual(saved.engineId, DEFAULT_SPEECH_ENGINE_ID)
+  assert.deepEqual(
+    Object.keys(speechModelLoadSnapshot(saved.id, storage).assetBytes).sort(),
+    ['model', 'tokenizer'],
+  )
+})
+
+test('the served worker starts the engine its manifest needs, beside the binary it was given', async () => {
+  const source = await readFile(new URL('../../../public/speech/pocket-tts-worker.js', import.meta.url), 'utf8')
+  const requestedBinary = async (modelId) => {
+    let context
+    const requested = new Promise((resolve) => {
+      context = vm.createContext({
+        URL, TextDecoder, TextEncoder, WebAssembly, performance, console,
+        postMessage() {},
+        async fetch(url) { resolve(String(url)); throw new Error('stop here') },
+      })
+    })
+    vm.runInContext(source, context)
+    context.onmessage({ data: {
+      type: 'load-start',
+      // Published apps name the Pocket TTS binary for every voice.
+      wasmUrl: 'https://mobius.test/speech/pocket-tts-xn.wasm',
+      assetBytes: { ...speechModelLoadSnapshot(modelId).assetBytes },
+    } })
+    return requested
+  }
+
+  assert.equal(await requestedBinary('phonon-harper'), 'https://mobius.test/speech/phonon-tts.wasm')
+  assert.equal(await requestedBinary('pocket-tts-lola'), 'https://mobius.test/speech/pocket-tts-xn.wasm')
 })
 
 test('removing a language engine clears its active voice and remains safe when already absent', async () => {
@@ -898,4 +1004,59 @@ test('an unwinding generation cannot release the successor that replaced it', ()
   assert.equal(ownership.owns('request-b'), true)
   assert.equal(ownership.release('request-b'), true)
   assert.equal(ownership.owns('request-b'), false)
+})
+
+test('a cancelled passage takes nothing from the one that starts during its pause', async () => {
+  // Like both engines: one generation at a time, and every caller steps it.
+  let generation = []
+  const speaker = {
+    * speak(text) {
+      generation = Array.from({ length: 6 }, (_, index) => `${text}${index}`)
+      while (generation.length) yield generation.shift()
+    },
+  }
+  const ownership = new SpeechGenerationOwnership()
+  const heard = []
+  const read = (requestId) => {
+    ownership.claim(requestId)
+    return ownership.stream(requestId, speaker.speak(requestId), (samples) => heard.push(samples))
+  }
+
+  const first = read('a')
+  // Microtasks only, so the next passage starts while the first one is still
+  // in the pause after its fourth chunk.
+  while (heard.length < 4) await Promise.resolve()
+  ownership.cancel()
+  const second = read('b')
+  await Promise.all([first, second])
+
+  assert.deepEqual(heard, ['a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'b2', 'b3', 'b4', 'b5'])
+})
+
+test('Phonon reads text with nothing to pronounce as silence, and reports any other failure', async (t) => {
+  let failure = 'nothing to synthesize: the text is empty'
+  t.mock.method(PhononModel, 'load', async () => ({
+    add_voice: () => 0,
+    async flush() {},
+    sample_rate: () => 24_000,
+    start_generation() { throw new Error(failure) },
+  }))
+  const speaker = await phononSpeaker({})
+  const read = async (text) => {
+    const chunks = []
+    for await (const samples of speaker.speak(text, 0.3)) chunks.push(samples)
+    return chunks
+  }
+
+  assert.deepEqual(await read('—'), [])
+  failure = 'unknown voice index'
+  await assert.rejects(read('Hello.'), /unknown voice index/)
+})
+
+test('every language, cloning and every voice fit on one device together', () => {
+  const packages = new Map(speechModels().flatMap(speechModelPackages).map((pkg) => [pkg.key, pkg]))
+  const bytes = [...packages.values()].flatMap((pkg) => pkg.assets)
+    .reduce((total, asset) => total + asset.bytes, 0)
+
+  assert.ok(bytes <= SPEECH_MODEL_STORAGE_LIMITS.max_bytes, `${bytes} bytes do not fit`)
 })

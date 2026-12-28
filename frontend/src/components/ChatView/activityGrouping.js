@@ -1,4 +1,9 @@
-import { isDistinctiveActivityTool, isRoutineTool, isViewedImageTool } from './toolActivityLabel.js'
+import {
+  effectiveToolName, isDistinctiveActivityTool, isRoutineTool, isViewedImageTool,
+  serviceCallFailed,
+} from './toolActivityLabel.js'
+import { suppressedQuestionToolIndices } from './streamReducers.js'
+import { withoutViews } from './markdown/replyViews.js'
 
 /** The one display rule for agent work. Everything the agent does or receives
  * while working (tools, including peer messages; thinking; compact activity;
@@ -113,6 +118,159 @@ export function foldAppActivityOperations(entries) {
     }
   }
   return folded
+}
+
+// While the agent works, a reply shows everything as it arrives. Once the run
+// ends, its work folds into one block above the answer (owner choice,
+// 2026-12-25): progress messages, thinking and every step, including pictures
+// it looked at, Memory lookups, messages to and from other agents and helper
+// results. The answer, files, cards and errors are never agent work, so they
+// stay; so does a failed call to a connected service or app, which the owner
+// may need to act on.
+export function staysOutsideReplyFold(item) {
+  return item?.type === 'tool' && !isRoutineTool(item) && serviceCallFailed(item)
+}
+
+export function foldsIntoReplyLine(item) {
+  if (item?.type === 'context_compaction') return true
+  if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item)) return false
+  // The server ends a compact run at such a call (chat_transcript._stands_alone).
+  // A run cached before it did stays as it is.
+  return item.type !== 'activity' || !(item.entries || []).some(entry => staysOutsideReplyFold(entry?.item))
+}
+
+// What a text block says: a view is a control, not prose, though it
+// keeps its place like anything else shown.
+const proseOf = block => (block?.type === 'text' && typeof block.content === 'string' ? withoutViews(block.content) : '')
+// Prose that shows a picture, an app, a live block or a link on its own line
+// (which can draw a card) keeps its place.
+const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|live)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
+
+// Closing up after an answer: thinking, saves, plans, and Goal, Wait, request and
+// claim calls. None of it makes the prose before it a progress note.
+const BOOKKEEPING = new Set([
+  'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'MemoryControl', 'NoteControl', 'TodoWrite',
+])
+
+/** Another agent's message as the chat's activity shows it, not a tool call. */
+export const isTimelineMail = item => item?.type === 'tool' && item.tool === 'PeerMessage'
+  && typeof item.tool_use_id === 'string' && item.tool_use_id.startsWith('peer-')
+
+// What reached the agent while it worked. It folds with the work but is not a
+// step of it, so the block reads the same before the activity read places it.
+const isArrival = item => item.type === 'helper_result' || isTimelineMail(item)
+
+function isBookkeeping(item) {
+  if (item.type === 'activity') {
+    // A saved run lists every kind of step it holds, though not every step.
+    return !item.positioned_entries?.length && !!item.entries?.length
+      && item.entries.every(entry => isBookkeeping(entry?.item || {}))
+  }
+  return item.type === 'thinking' || isRoutineTool(item) || BOOKKEEPING.has(effectiveToolName(item))
+}
+
+// A real answer (a list, a table, several lines or a full paragraph) is not a
+// progress note because a shorter sign-off ("Done.") came after it. A wrong
+// guess here shows a note; it never hides an answer.
+const FULL_PARAGRAPH = 160
+const isFuller = (text, last) => text.length > last.length && (text.length >= FULL_PARAGRAPH || text.includes('\n'))
+
+function foldSteps(item) {
+  if (isArrival(item)) return 0
+  if (item.type !== 'activity') return 1
+  const entries = item.entries || []
+  const tools = Number.isInteger(item.tool_count) ? item.tool_count
+    : entries.filter(entry => entry?.item?.type === 'tool').length
+  // The run's entries keep one thought for all of them.
+  const thoughts = Number.isInteger(item.thinking_count) ? item.thinking_count
+    : entries.filter(entry => entry?.item?.type === 'thinking').length
+  return tools + thoughts
+}
+
+const rowBlocks = message => Array.isArray(message.blocks) && message.blocks.length ? message.blocks
+  : message.content ? [{ type: 'text', content: message.content, markdown_range: message.markdown_range }] : []
+
+/** The one block a finished reply's rows fold into, or null when nothing folds.
+ *  Prose folds only when real work and then more prose follow it: the last
+ *  prose (the answer), a fuller answer before a short sign-off, and prose
+ *  leading into a card, an error or a Goal/Wait/continuation card stay (a note
+ *  whose work a Goal card then closed does not lead into it). Folded
+ *  prose is marked `reply_folded`; work is classified where it is drawn. Pure. */
+export function foldFinishedReply(rows) {
+  const seq = []
+  rows.forEach((row, at) => {
+    const message = row.message
+    if (message.hidden) return
+    if (message.continuation_reason || message.wait_summaries?.length) seq.push({ boundary: true })
+    // A question's own tool call is drawn as its card, never as a step.
+    const blocks = rowBlocks(message)
+    const asCard = suppressedQuestionToolIndices(blocks)
+    blocks.forEach((block, index) => { if (!asCard.has(index)) seq.push({ at, index, block }) })
+    if (message.goal_summaries?.length || message.wait_summaries?.length) seq.push({ boundary: true })
+  })
+  // What the agent wrote between two pieces of real work is one message.
+  const notes = []
+  let last = ''
+  let message = null
+  let steps = 0
+  seq.forEach(({ block, boundary }, i) => {
+    if (boundary) message = null
+    // A timeline marker travels with the work but neither counts as a step
+    // nor separates prose into progress and answer.
+    else if (block?.type === 'context_compaction') return
+    else if (foldsIntoReplyLine(block)) {
+      steps += foldSteps(block)
+      if (message && !isArrival(block) && !isBookkeeping(block)) message.workAfter = true
+    } else if (proseOf(block).trim()) {
+      if (message?.workAfter) {
+        notes.push(message)
+        message = null
+      }
+      message ||= { at: [], text: '', shows: false }
+      message.at.push(i)
+      const prose = proseOf(block)
+      message.shows ||= prose !== block.content
+      message.text = `${message.text}\n${prose}`.trim()
+      last = message.text
+    } else if (block?.type === 'goal_history' && message?.workAfter) {
+      // A note already followed by work
+      // led to that work, not to the Goal card that closed it.
+    } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
+  })
+  if (!steps) return null
+  const marked = new Map()
+  for (const { at, text, shows } of notes) {
+    if (shows || SHOWS_SOMETHING.test(text) || isFuller(text, last)) continue
+    for (const i of at) {
+      const { at: row, index, block } = seq[i]
+      const blocks = marked.get(row) || [...rowBlocks(rows[row].message)]
+      blocks[index] = { ...block, reply_folded: true }
+      marked.set(row, blocks)
+    }
+  }
+  return {
+    rows: rows.map((row, at) => marked.has(at)
+      ? { ...row, message: { ...row.message, blocks: marked.get(at) } } : row),
+    steps,
+    startedAt: rows.find(row => !row.message.hidden).message.ts,
+    endedAt: rows.at(-1).message.run_ended_ts,
+  }
+}
+
+function workedFor(ms) {
+  const seconds = Math.round(ms / 1000)
+  if (seconds < 60) return `${Math.max(1, seconds)}s`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes} min`
+  const rest = minutes % 60
+  return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ''}`
+}
+
+/** "Worked for 2 min · 12 steps"; without both times, "Worked · 12 steps". */
+export function replyFoldLabel({ steps, startedAt, endedAt }) {
+  const count = `${steps} ${steps === 1 ? 'step' : 'steps'}`
+  const timed = Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt > startedAt
+  return timed ? `Worked for ${workedFor(endedAt - startedAt)} · ${count}` : `Worked · ${count}`
 }
 
 // Fold adjacent thinking/tool entries into the exact activity stretches shared

@@ -245,7 +245,7 @@ STATES = {
   "to_confirm": _state("you", "Draft to send", "A draft is ready. Read it, then send it or throw it away", "send_draft"),
   "working": _state("agent", "Agent working", "An agent is working on it"),
   "needs_answer": _state("you", "Agent asks you", "The agent has a question for you", "open_job"),
-  "stalled": _state("you", "Agent stopped", "The agent stopped before it finished. Run it again", "rerun_job"),
+  "stalled": _state("you", "Agent did not finish", "The agent stopped before it finished. Run it again", "rerun_job"),
 
   "author.draft": _state("you", "Draft", "Your PR · a draft. Check it first", "check_my_pr"),
   "author.draft_ready": _state("you", "Ready to open", "Your PR · checked and clean. Open it for review", "open_for_review"),
@@ -413,7 +413,7 @@ def _approval_reason(d: dict) -> str:
     return ""
   if d["approved_older"]:
     return "The approval is for an older version."
-  return "Nobody but the author has approved it yet."
+  return "Nobody has approved it yet."
 
 
 def not_ready_to_merge(facts: dict, d: dict | None = None) -> str:

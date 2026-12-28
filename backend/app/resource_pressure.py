@@ -98,6 +98,17 @@ def _bounded_headroom(
   return min(total_bytes, threshold, ceiling_bytes)
 
 
+def disk_critical_below_bytes(total_bytes: int) -> int:
+  """The free space below which a volume of ``total_bytes`` is critical:
+  every new agent turn waits (``agent_admission``)."""
+  return _bounded_headroom(
+    total_bytes,
+    fraction=_DISK_CRITICAL_FRACTION,
+    floor_bytes=_DISK_CRITICAL_FLOOR,
+    ceiling_bytes=_DISK_CRITICAL_CEILING,
+  )
+
+
 def _memory_facts(snapshot: dict[str, Any]) -> dict[str, Any]:
   """Select the stable cgroup facts used by pressure and future consumers."""
   keys = (
@@ -195,12 +206,7 @@ def _disk_pressure(disk: dict[str, Any]) -> dict[str, Any]:
     floor_bytes=_DISK_CONSTRAINED_FLOOR,
     ceiling_bytes=_DISK_CONSTRAINED_CEILING,
   )
-  critical_below = _bounded_headroom(
-    total,
-    fraction=_DISK_CRITICAL_FRACTION,
-    floor_bytes=_DISK_CRITICAL_FLOOR,
-    ceiling_bytes=_DISK_CRITICAL_CEILING,
-  )
+  critical_below = disk_critical_below_bytes(total)
   exhausted_below = _bounded_headroom(
     total,
     fraction=_DISK_EXHAUSTED_FRACTION,

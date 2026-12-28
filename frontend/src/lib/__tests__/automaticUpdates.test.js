@@ -54,6 +54,16 @@ test('the last run follows the outcome: only its time when it updated, and other
   } finally { controller.view = previous }
 })
 
+test('the icon dot turns amber while the last run waits for the owner, whatever the schedule says', () => {
+  const previous = controller.view
+  const render = view => { controller.view = view; return renderToStaticMarkup(createElement(AutomaticUpdatesRows, { active: true })) }
+  try {
+    assert.match(render({ ...previous, needs_owner: true }), /settings-item__icon--dot settings-item__icon--dot-waiting"/)
+    assert.match(render({ ...previous, needs_owner: true, schedule: { ...schedule, enabled: false } }), /settings-item__icon--dot-waiting"/)
+    assert.match(render({ ...previous, needs_owner: false }), /settings-item__icon--dot-on"/)
+  } finally { controller.view = previous }
+})
+
 test('a turned-off schedule says Off and shows no next run', () => {
   const previous = controller.view
   controller.view = { ...previous, schedule: { ...schedule, enabled: false }, next_run: null }

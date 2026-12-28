@@ -18,7 +18,7 @@ export function deriveWorkspaceVisualState({
   if (modeTransition) return WORKSPACE_VISUAL_TRANSITIONING
   if (!chatPanesVisible) return WORKSPACE_VISUAL_SETTLED
   const paintedHandoff = chatPaneLayers.some(layer => (
-    layer.world === paintedChatWorld && layer.role !== 'active'
+    layer.world === paintedChatWorld && (layer.role === 'held' || layer.role === 'staging')
   ))
   return paintedHandoff ? WORKSPACE_VISUAL_TRANSITIONING : WORKSPACE_VISUAL_SETTLED
 }

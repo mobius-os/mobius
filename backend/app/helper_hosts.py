@@ -78,6 +78,7 @@ PER_TURN_ENV = frozenset({
   "MOBIUS_SUBAGENT_DEPTH", "MOBIUS_DELEGATION_ID", "MOBIUS_SUBAGENT_PROVIDER",
   "MOBIUS_COORDINATION_ENABLED",
   "MOBIUS_AGENT_PROVIDER", "MOBIUS_AGENT_MODEL", "MOBIUS_AGENT_EFFORT",
+  "MOBIUS_HELPER_PROVIDERS",
   "TMPDIR", "TMP", "TEMP",
   "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_SESSION", "AGENT_BROWSER_NAMESPACE",
   "AGENT_BROWSER_SOCKET_DIR",
@@ -90,6 +91,7 @@ PUBLIC_TURN_ENV = frozenset({
   "MOBIUS_DELEGATION_ID", "MOBIUS_SUBAGENT_PROVIDER",
   "MOBIUS_COORDINATION_ENABLED", "TMPDIR", "TMP", "TEMP",
   "MOBIUS_AGENT_PROVIDER", "MOBIUS_AGENT_MODEL", "MOBIUS_AGENT_EFFORT",
+  "MOBIUS_HELPER_PROVIDERS",
 })
 # The control tool server loads a helper turn's identity from this file.
 CALLER_ENV_FILE_ENV = "MOBIUS_CALLER_ENV_FILE"
@@ -156,6 +158,9 @@ class HostKey:
   provider_id: str
   cwd: str
   setup: str  # digest of the host-level configuration (connectors, overrides)
+  # What the process starts with that may change without changing the host's
+  # identity, which names its saved session: an idle host is restarted instead.
+  launch_config: str | None = field(default=None, compare=False)
 
   @property
   def digest(self) -> str:
@@ -261,6 +266,10 @@ class Host:
   def alive(self) -> bool:
     return not self._closed
 
+  def outdated(self, key: HostKey) -> bool:
+    """Idle, and started with another launch setting than ``key`` asks for."""
+    return self._leases == 0 and self.key.launch_config != key.launch_config
+
   async def start(self) -> None:  # pragma: no cover - provider specific
     raise NotImplementedError
 
@@ -299,7 +308,9 @@ class HostManager:
     """Hold one live host for the duration of a helper turn."""
     async with self._lock(key):
       host = self._hosts.get(key)
-      if host is None or not host.alive or host.expired:
+      if (
+        host is None or not host.alive or host.expired or host.outdated(key)
+      ):
         if host is not None:
           # Settled: the lock must outlive the old host's process group.
           with contextlib.suppress(Exception):

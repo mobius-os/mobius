@@ -190,12 +190,8 @@ function _flushEffects() {
   // React completes the cleanup pass for all changed layout effects before
   // running any of their new setups. Interleaving each cleanup/setup masks
   // handoff races when an earlier effect needs a later effect's old bridge.
-  // Effects that call setState would
-  // re-trigger _rerender → run → another flush; the hooks tested here
-  // only mutate refs or re-set the same state inside effects, so the
-  // recursion concern is theoretical. If you hit it, gate _flushEffects
-  // behind a depth counter or move setState callers to
-  // useEffect-with-deferred-flush.
+  // An effect that sets state renders again only once every effect of this
+  // render has run (renderHook's run), as in React.
   const toRun = _pendingEffects.splice(0)
   for (const { slot } of toRun) {
     if (typeof slot.cleanup === 'function') slot.cleanup()

@@ -387,3 +387,12 @@ test('repeated ID-less active steers format every predecessor through its positi
   assert.match(html, /<strong> continue<\/strong>/)
   assert.doesNotMatch(html, /\*\*/)
 })
+
+for (const legacy of [false, true]) test(`selecting a whole reply copies nothing of an app's view (legacy=${legacy})`, () => {
+  const view = JSON.stringify({ app: 'example', interaction: 'view', intent: 'show:reply', title: 'Example', data: { text: 'For the app.' } })
+  const msg = assistant(`**Answer**\n\n\`\`\`mobius-app\n${view}\n\`\`\``)
+  if (legacy) delete msg.blocks
+  const { clipboardData } = copyWholeFragment(msg, 'Answer')
+  assert.equal(clipboardData.getData('text/markdown'), '**Answer**')
+  assert.doesNotMatch(clipboardData.getData('text/html'), /For the app/)
+})

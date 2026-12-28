@@ -2,6 +2,8 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { Check, PinFilled, Search, X } from '@openai/apps-sdk-ui/components/Icon'
 import ArrowUpDown from 'lucide-react/dist/esm/icons/arrow-up-down.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
+import Users from 'lucide-react/dist/esm/icons/users.mjs'
+import Button from '../ui/Button.jsx'
 import ProjectCreateMenu from './ProjectCreateMenu.jsx'
 import ProjectActions from './ProjectActions.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
@@ -9,7 +11,10 @@ import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import ProjectInvitations from './ProjectInvitations.jsx'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
+import { listedProjectChats } from '../../lib/projectChats.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
+// The page title and each row's name and line are Möbius Settings' own.
+import '../SettingsView/SettingsPage.css'
 import './Projects.css'
 
 const SORTS = [
@@ -57,10 +62,14 @@ function directorySections(projects, sort) {
 // sort and creation controls. `liveStates` maps a project id to 'needs' or
 // 'working', built in the shell from the drawer's own chat rows so the live
 // line reads one fresh source rather than the projects list's chats, which is
-// not refetched when a chat is created in another tab.
+// not refetched when a chat is created in another tab. For the same reason
+// each row counts its chats as the project's sidebar lists them, with the
+// drawer's live rows (`liveChatById`) and pins (`pinnedChatIds`) over them.
 export default function ProjectsDirectory({
   projects,
   liveStates = null,
+  liveChatById = null,
+  pinnedChatIds = null,
   templates,
   status,
   onRetry,
@@ -74,7 +83,9 @@ export default function ProjectsDirectory({
   onPin,
   onDelete,
   onOpenRemote,
+  onOpenAccount,
 }) {
+  const openCreateRef = useRef(null)
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState(readSort)
   const visible = useMemo(() => sortProjects(projects.filter(project =>
@@ -96,12 +107,12 @@ export default function ProjectsDirectory({
         <div className="projects-directory__page">
           <header className="projects-directory__header">
             <div className="projects-directory__heading">
-              <h1>Projects</h1>
+              <h1 className="settings-subhead__title">Projects</h1>
               <p>Everything you're making or keeping, with its chats, files and people.</p>
             </div>
             <div className="projects-directory__actions">
               {projects.length > 0 && (
-                <label className="projects-directory__search">
+                <label className="m-input-box projects-directory__search">
                   <Search width={17} height={17} aria-hidden="true" />
                   <input
                     type="search"
@@ -119,7 +130,7 @@ export default function ProjectsDirectory({
                 </label>
               )}
               {projects.length > 1 && <ProjectSortMenu sort={sort} onChange={chooseSort} />}
-              <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
+              <ProjectCreateMenu openRef={openCreateRef} onOpenAccount={onOpenAccount} templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
             </div>
           </header>
           <ProjectInvitations onOpenRemote={onOpenRemote} />
@@ -128,20 +139,20 @@ export default function ProjectsDirectory({
           ) : status === 'error' ? (
             <div className="projects-empty" role="alert">
               <p>Projects are unavailable.</p>
-              <button type="button" onClick={onRetry}>Try again</button>
+              <Button onClick={onRetry}>Try again</Button>
             </div>
           ) : projects.length === 0 ? (
             <div className="projects-empty">
               <ProjectTypeIcon value="blank" size={42} strokeWidth={1.4} aria-hidden="true" />
               <h2>A place to make something.</h2><p>Start with a template, then use project chats to shape it. Files and artifacts stay together.</p>
-              <button type="button" onClick={() => onCreate?.(templates[0] || { key: 'blank', name: 'Blank project' })}>Create a project</button>
+              <Button onClick={() => openCreateRef.current?.()}>Create a project</Button>
             </div>
           ) : visible.length === 0 ? (
-            <div className="projects-empty"><p>No projects match “{query}”.</p><button type="button" onClick={() => setQuery('')}>Clear search</button></div>
+            <div className="projects-empty"><p>No projects match “{query}”.</p><Button variant="outline" onClick={() => setQuery('')}>Clear search</Button></div>
           ) : (
             directorySections(visible, sort).map(section => (
               <section key={section.id} className="projects-directory__section" aria-label={section.title || 'Projects'}>
-                {section.title && <h2 className="projects-directory__label">{section.title}</h2>}
+                {section.title && <h2 className="drawer__label drawer__label--section projects-directory__label">{section.title}</h2>}
                 <div className="projects-collection projects-collection--rows">
                   {section.projects.map(project => (
                     <ProjectDirectoryRow
@@ -149,6 +160,7 @@ export default function ProjectsDirectory({
                       project={project}
                       sort={sort}
                       live={liveStates?.get(String(project.id)) ?? null}
+                      chatCount={listedProjectChats(project.chats, liveChatById, pinnedChatIds).length}
                       onOpen={onOpen}
                       onRename={onRename}
                       onColor={onColor}
@@ -193,8 +205,7 @@ function ProjectSortMenu({ sort, onChange }) {
 
 // "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that
 // way). A phone's row keeps only what fits calmly: "26 chats · 3 Nov 2026".
-function projectSummary(project, sort) {
-  const chats = Array.isArray(project.chats) ? project.chats.length : 0
+function projectSummary(project, sort, chats) {
   const when = formatProjectDate(sort === 'created' ? project.created_at : project.updated_at)
   const rest = [
     chats ? `${chats} chat${chats === 1 ? '' : 's'}` : '',
@@ -207,7 +218,7 @@ function projectSummary(project, sort) {
   </>
 }
 
-function ProjectDirectoryRow({ project, sort, live = null, onOpen, onRename, onColor, onPin, onDelete }) {
+function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen, onRename, onColor, onPin, onDelete }) {
   const [renaming, setRenaming] = useState(false)
   const [value, setValue] = useState(project.name)
   const [busy, setBusy] = useState(false)
@@ -248,33 +259,33 @@ function ProjectDirectoryRow({ project, sort, live = null, onOpen, onRename, onC
   }
 
   return (
-    <div ref={rowRef} className={`projects-collection__row${renaming ? ' projects-collection__row--editing' : ''}`}>
+    <div ref={rowRef} className="projects-collection__row">
       {renaming ? (
         <form className="projects-collection__rename" onSubmit={save}>
           <ProjectIdentityIcon project={project} size={36} />
           <label>
             <span className="sr-only">Project name</span>
-            <input ref={inputRef} value={value} maxLength={256} disabled={busy} onChange={event => setValue(event.target.value)} onKeyDown={event => {
+            <input ref={inputRef} className="m-input" value={value} maxLength={256} disabled={busy} onChange={event => setValue(event.target.value)} onKeyDown={event => {
               if (event.key !== 'Escape' || busy) return
               setValue(project.name)
               setRenaming(false)
             }} />
             {error && <small role="alert">{error}</small>}
           </label>
-          <button type="submit" disabled={busy || !value.trim()}>Save</button>
-          <button type="button" disabled={busy} onClick={() => { setValue(project.name); setRenaming(false) }}>Cancel</button>
+          <Button type="submit" size="sm" disabled={busy || !value.trim()}>Save</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => { setValue(project.name); setRenaming(false) }}>Cancel</Button>
         </form>
       ) : (
         <button type="button" className="projects-collection__main" onClick={() => onOpen(project)}>
           <ProjectIdentityIcon project={project} size={44} />
           <span className="projects-collection__copy">
-            <span className="projects-collection__title"><strong>{project.name}</strong></span>
+            <span className="projects-collection__title"><strong className="settings-item__title">{project.name}</strong>{project.shared && <Users className="projects-collection__shared" size={14} role="img" aria-label="Shared" />}</span>
             {live === 'working' ? (
-              <small className="projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
+              <small className="settings-item__sub projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
             ) : live === 'needs' ? (
-              <small className="projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
+              <small className="settings-item__sub projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
             ) : (
-              <small>{projectSummary(project, sort)}</small>
+              <small className="settings-item__sub">{projectSummary(project, sort, chatCount)}</small>
             )}
           </span>
         </button>

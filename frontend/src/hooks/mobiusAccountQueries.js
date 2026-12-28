@@ -4,6 +4,7 @@ import { isSharedBrowserAuth } from '../api/client.js'
 import { authQueries, modelQueries } from './queries.js'
 import useAuthedImageUrl, { forgetAuthedImage } from './useAuthedImageUrl.js'
 import { accountState, mobiusAccessRequest } from '../lib/mobiusAccount.js'
+import { inMemoryCopy } from '../lib/uploadFile.js'
 
 // Kept in memory only: ['identity', …] is not in queryClient.js's persisted
 // allowlist, so the private email, deployments and avatar address never reach
@@ -120,7 +121,7 @@ export const mobiusAccountQueries = {
   /** Upload a new photo (already checked with avatarProblem). */
   uploadAvatar: async (queryClient, file) => {
     const body = new FormData()
-    body.append('avatar', file)
+    body.append('avatar', await inMemoryCopy(file), file.name)
     const next = await mobiusAccessRequest('/identity/avatar', { method: 'POST', body })
     // The account may keep the same avatar address for new bytes.
     forgetAuthedImage(AVATAR_PATH)

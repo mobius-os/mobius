@@ -76,7 +76,5 @@ def test_skill_origin_distinguishes_checkout_fallback_and_missing():
 def test_resolves_real_skill_in_test_env():
   """Sanity, unmocked: resolves to a real core.md."""
   result = get_skill_path()
-  if result is None:
-    return
-  assert result.exists()
+  assert result is not None and result.exists()
   assert result.name == "core.md"

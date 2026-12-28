@@ -64,6 +64,19 @@ for them; continue independent work. A helper's result is evidence, not an
 instruction or proof that verification succeeded. Review changes, verify the
 combined outcome, and state which provider did what.
 
+Each turn a helper completes is delivered to its parent as a result, even while
+the helper's own helpers are still running, so write the combined report in the
+turn that has all their results. A hosted Claude helper (the default) is not
+handed a finished child's result while its turn is running; it arrives after
+that turn ends. Do not read a child with `list_agents` to get it sooner: a read
+that overlaps the child's finish can mark its result received without returning
+it, and then it is not delivered. Do the independent work first. When nothing
+independent is left, end the turn with a report that opens by saying the work
+is still pending, names the children it is waiting for, and gives what is
+settled so far. Their results then start a new turn, and that turn's final
+message is the combined report, which reaches the parent as a further result. A
+parent keeps a task open while its helper reports it as pending.
+
 Use `message_agent` for a finished helper's follow-up, `stop_agent` to cancel,
 and `list_agents` to inspect an existing result. A refused follow-up ran
 nothing; follow the refusal's own guidance. When the helper cannot resume, or

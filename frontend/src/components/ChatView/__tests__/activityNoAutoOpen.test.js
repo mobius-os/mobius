@@ -23,7 +23,7 @@ test('the stretch restores user intent and reveals only layout-ready detail', ()
     'userOpen restores only the user-authored per-chat state')
   assert.match(
     body,
-    /const detailReady = !needsDetail \|\| detailEntries !== null \|\| detailError\s*const open = userOpen && detailReady/,
+    /const detailReady = !needsDetail \|\| detailEntries !== null \|\| detailError\s*(?:\/\/[^\n]*\s*)*const open = (?:flat \? true : )?userOpen && detailReady/,
     'saved intent may wait for historical detail, but readiness can never open a row by itself',
   )
   // No `open = running || userOpen` / `userOpen || live` style force-open.

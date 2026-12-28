@@ -54,6 +54,7 @@ from app.github_contribution_git import (
 from app.github_contributions import (
   ContributionSubmitError,
   _assert_pending_equivalence_preflight,
+  _assert_publication_approval,
   _claim_record,
   _equivalence_source_repo,
   _record_pending_equivalence_locked,
@@ -61,6 +62,7 @@ from app.github_contributions import (
   _safe_repo_path,
   _settle_equivalence,
   _validate_submit_app,
+  confirmed_publication_records,
 )
 from app.net_utils import rate_limit_client
 from app.storage_io import atomic_write
@@ -120,6 +122,9 @@ class RelaySubmitIn(BaseModel):
   confirm_publication: Literal[True]
   public_identity: Literal["anonymous"] = "anonymous"
   submitter: Literal["contribute-button"] = "contribute-button"
+  # The frozen record the owner confirmed. Publication refuses a missing or
+  # changed proposal before its first write (confirmed_publication_records).
+  expected_record: dict | None = None
 
 
 class RelayWithdrawIn(BaseModel):
@@ -896,6 +901,13 @@ def _reviewed_public_metadata(record: dict) -> tuple[str, str]:
   )
 
 
+def _without_relay_publication(record: dict) -> dict:
+  return {
+    key: value for key, value in record.items()
+    if key not in _RELAY_PUBLICATION_FIELDS
+  }
+
+
 def _record_after_definitive_relay_rejection(
   record: dict,
   *,
@@ -915,9 +927,7 @@ def _record_after_definitive_relay_rejection(
     "updated_at": now_iso(),
   }
   prepared.pop("last_submit_error_detail", None)
-  for key in _RELAY_PUBLICATION_FIELDS:
-    prepared.pop(key, None)
-  return prepared
+  return _without_relay_publication(prepared)
 
 
 def _relay_failure(
@@ -1646,6 +1656,10 @@ async def submit_through_mobius(
   principal: Principal = Depends(get_principal),
 ):
   expected_nonce = _validate_submit_app(app_id, principal, db)
+  confirmed = confirmed_publication_records(
+    [record_id],
+    [body.expected_record] if body.expected_record is not None else None,
+  )
   db.close()
   resume_error = None
   saved_request = None
@@ -1675,8 +1689,14 @@ async def submit_through_mobius(
         "This exact review already reached the relay. Check its status or "
         "withdraw its draft instead of publishing it again.",
       )
+    # A fresh claim and a resumed one both publish only the proposal the owner
+    # confirmed. A resume keeps its own attempt witness for the retry itself.
+    _assert_publication_approval(
+      app_id=app_id, records=[current], expected=confirmed, stack=False,
+      phase_actions=frozenset({"pr"}), submitter=body.submitter,
+    )
     try:
-      current = _recover_rejected_relay_claim(
+      recovered = _recover_rejected_relay_claim(
         app_id=app_id,
         record_id=record_id,
         record_path=record_path,
@@ -1687,6 +1707,11 @@ async def submit_through_mobius(
         exc.status_code,
         {"code": exc.code or "relay_claim_receipt_invalid", "message": exc.message},
       ) from exc
+    if recovered is not current:
+      # Consuming a broker-proven rejection resets only the relay's own
+      # publication fields; the confirmation follows that same reset.
+      confirmed = {record_id: _without_relay_publication(confirmed[record_id])}
+    current = recovered
     resuming_relay_claim = (
       current.get("submission_mode") == "mobius-bot"
       and (
@@ -1762,6 +1787,7 @@ async def submit_through_mobius(
         expected_nonce=expected_nonce,
         submitter=body.submitter,
         before_claim_write=own_relay_claim,
+        confirmed=confirmed,
       )
     db.close()
     claim_guard = _relay_guard(claimed)

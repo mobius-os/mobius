@@ -773,6 +773,9 @@ def escalate(db: Session, app_id: int, record_id: str) -> bool:
     )
     .values({
       **_release_values(),
+      # A head this round pushed through the server-mediated /update is public and proven;
+      # keep the grant covering it, as complete_round does.
+      **({"granted_head_sha": row.round_head_sha} if row.round_head_sha else {}),
       # Keep the exact interrupted event so recovery can settle it without
       # replaying the same warning. Its run_id is still irrevocably released.
       "attention_key": row.attention_key,

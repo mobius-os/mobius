@@ -24,6 +24,7 @@ import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import * as tabModel from '../frontend/src/components/Shell/tabModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -94,10 +95,7 @@ async function bootSeededWorkspace(page, viewport, ws, messages = []) {
   // Some mode exits materialize a provider-backed empty chat. Pin its quota
   // boundary without changing the workspace geometry under test.
   await installMockProviderUsage(page)
-  const blob = paneModel.serializeWorkspace(ws)
-  await page.addInitScript(([key, raw]) => {
-    try { localStorage.setItem(key, raw) } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, blob])
+  await seedWorkspace(page, ws)
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.shell', { timeout: 10000 })
   const notNow = page.getByRole('button', { name: /not now/i })
@@ -935,16 +933,27 @@ test('v2 auto-return flips the descriptor and the tree atomically (no lagging fr
 // logo it stays compressed (~.84) and springs back so its first full-size frame lands
 // at completion. A standalone keyboard/swipe flip never synthesizes compression.
 
-// Press-and-hold the brand past the ~450ms threshold, then release. A completed hold
-// consumes its trailing click, so this never also opens the drawer.
-async function pressHoldLogo(page, holdMs = 650) {
+// Press the brand, keep it down while `held` runs, then release.
+async function pressLogo(page, held) {
   const box = await page.getByLabel('Toggle navigation').boundingBox()
   const cx = box.x + box.width / 2
   const cy = box.y + box.height / 2
   await page.mouse.move(cx, cy)
   await page.mouse.down()
-  await page.waitForTimeout(holdMs)
+  await held()
   await page.mouse.up()
+}
+
+// Press-and-hold the brand until the mode flips, then release. The hold charges per
+// PAINTED frame (HOLD_FRAME_CHARGE_MS), so a busy machine needs longer than the
+// ~450ms threshold: wait for the flip, never for a fixed time. A completed hold
+// consumes its trailing click, so this never also opens the drawer.
+async function pressHoldLogo(page) {
+  const before = await builderActive(page)
+  await pressLogo(page, () => Promise.all([
+    page.waitForTimeout(650),
+    page.waitForFunction(was => !!document.querySelector('.shell__brand--builder') !== was, before),
+  ]))
 }
 
 // Sample the logo across a beat: install BEFORE the trigger. Records, on every frame,
@@ -1029,7 +1038,7 @@ test('round4-1: an EARLY logo release is a tap — mode unchanged, no compressio
   const before = await builderActive(page)
   // A press well under the ~450ms threshold releases as a tap (opens the drawer),
   // never a mode flip, and never emits is-beat-held.
-  await pressHoldLogo(page, 150)
+  await pressLogo(page, () => page.waitForTimeout(150))
   await page.waitForTimeout(200)
   expect(await beatHeldNow(page)).toBe(false)
   expect(await builderActive(page)).toBe(before)
@@ -1055,37 +1064,29 @@ test('round4-1: reduced motion keeps direct hold feedback but releases without a
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await bootSeededWorkspace(page, WIDE, twoPaneBuilder({ kind: 'chat', id: 'aaa' }))
   await expect.poll(() => builderActive(page)).toBe(true)
-  await page.evaluate(() => {
-    const root = document.documentElement
-    window.__reducedMotionBeatSeen = false
-    window.__reducedMotionObserver = new MutationObserver(() => {
-      if (root.dataset.modeViewTransition) window.__reducedMotionBeatSeen = true
-    })
-    window.__reducedMotionObserver.observe(root, { attributes: true, attributeFilter: ['class'] })
-  })
-  const box = await page.getByLabel('Toggle navigation').boundingBox()
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-  await page.mouse.down()
-  await page.waitForTimeout(325)
-  const heldScale = await page.evaluate(() => parseFloat(
-    getComputedStyle(document.querySelector('.shell__logo')).scale,
-  ))
-  expect(heldScale, 'the user-controlled hold still gives immediate compression feedback').toBeLessThan(0.96)
-  // Cross the 450ms completion threshold. Under reduced motion the mode commits and
-  // the scale returns to 1 in that same frame; the old 160ms release failed here.
-  await page.waitForTimeout(150)
-  const result = await page.evaluate(() => {
-    window.__reducedMotionObserver?.disconnect()
-    return {
-      builder: !!document.querySelector('.shell__brand--builder'),
-      beatHeld: !!document.querySelector('.shell__brand.is-beat-held'),
-      beatSeen: !!window.__reducedMotionBeatSeen,
-      scale: parseFloat(getComputedStyle(document.querySelector('.shell__logo')).scale),
+  // Record every painted frame of the press, up to the first one in the new mode.
+  const sampler = page.evaluate(() => new Promise((resolve) => {
+    const seen = { heldScale: 1, beatHeld: false, beatSeen: false, releasedScale: null }
+    const tick = () => {
+      const scale = parseFloat(getComputedStyle(document.querySelector('.shell__logo')).scale)
+      if (document.querySelector('.shell__brand.is-beat-held')) seen.beatHeld = true
+      if (document.documentElement.dataset.modeViewTransition) seen.beatSeen = true
+      if (!document.querySelector('.shell__brand--builder')) {
+        seen.releasedScale = scale
+        resolve(seen)
+        return
+      }
+      seen.heldScale = Math.min(seen.heldScale, scale)
+      requestAnimationFrame(tick)
     }
-  })
-  await page.mouse.up()
-  expect(result.builder, 'the hold still flips the mode').toBe(false)
-  expect(result.beatSeen, 'reduced motion arms no transition descriptor').toBe(false)
-  expect(result.beatHeld, 'reduced motion never hands compression to a beat').toBe(false)
-  expect(Math.abs(result.scale - 1), 'release is immediate under reduced motion').toBeLessThan(0.02)
+    requestAnimationFrame(tick)
+  }))
+  await pressHoldLogo(page)
+  const r = await sampler
+  expect(r.heldScale, 'the user-controlled hold still gives immediate compression feedback').toBeLessThan(0.96)
+  // The mode commits and the scale returns to 1 in the same frame; the old 160ms
+  // release failed here.
+  expect(Math.abs(r.releasedScale - 1), 'release is immediate under reduced motion').toBeLessThan(0.02)
+  expect(r.beatSeen, 'reduced motion arms no transition descriptor').toBe(false)
+  expect(r.beatHeld, 'reduced motion never hands compression to a beat').toBe(false)
 })

@@ -258,6 +258,9 @@ def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
           "and say so") in asking
   assert "An approval, restart or secret is settled only by the owner, never by you" in asking
   assert "includes a **Not now** choice." in asking
+  # An ordinary card cannot be spent on a pull request's status, so the owner would be asked twice.
+  assert ("only the card `github-workflows` makes (\"Chat-approved actions\") can be applied, "
+          "so read it first and never write your own") in asking
   assert ("After a decline, release its claim with `finish_agent_work(..., release=true)`; "
           "a withdrawal releases it for you") in asking
   # Policy the tool description no longer repeats.
@@ -358,7 +361,8 @@ def test_goal_routing_rechecks_phase_transitions_and_prefers_platform_tool():
   assert "first-class `promote_goal(objective:" in planning_normalized
   assert "Use the script only when the tool is absent" in planning_normalized
   assert "A refusal is an answer; do not retry it through the script" in planning_normalized
-  assert "one targeted settlement continuation in the existing runner" in planning_normalized
+  assert "gets a targeted settlement continuation in the existing runner" in planning_normalized
+  assert "Another follows only after that pass completed a checklist task" in planning_normalized
   assert "Terminal settlement" not in planning_normalized
   assert "turns are not a budget" in planning_normalized
   assert "With no arguments it returns the full plan" in planning_normalized
@@ -636,18 +640,6 @@ def test_secure_input_is_a_sealed_request_that_never_ends_the_turn():
   # Credentials never pass through the chat or the model.
   assert "record a secret request (read `secure-input`) so it never enters the transcript or the LLM API" in core
   assert 'never say "paste it here"' in core
-
-
-def test_recording_an_owner_request_is_an_ordinary_tool_call():
-  """Recording a request no longer ends the turn, so the old rule that a card
-  request must be the turn's lone final call is retired with it."""
-  repo = Path(__file__).resolve().parents[2]
-  core = " ".join((repo / "skill" / "core.md").read_text(
-    encoding="utf-8",
-  ).split())
-
-  assert "Never batch or parallelize a card request" not in core
-  assert "Owner-input cards remain separate and last" not in core
 
 
 def test_owned_app_skill_summaries_expose_complete_initial_read_sets():

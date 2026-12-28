@@ -14,7 +14,7 @@
 #
 # Design note: this is a GATE, not a full CI replacement. It mirrors the
 # fast CI jobs (frontend-unit, syntax) so a red push is caught in seconds
-# instead of minutes — but e2e + the full backend suite still run in CI.
+# instead of minutes — but the full backend suite still runs in CI.
 
 set -uo pipefail
 
@@ -264,7 +264,7 @@ fi
 # runner approval, and create_all-based tests can mask a missing upgrade. Any
 # change to the ORM or migration owner must prove that published functions are
 # untouched and version numbers are append-only before it leaves the machine.
-if changed_match '^(backend/app/models\.py|backend/app/schema_migrations\.py|backend/scripts/check-schema-migrations\.py|backend/tests/fixtures/schema_[0-9]+\.sql)$'; then
+if changed_match '^(backend/app/models\.py|backend/app/schema_migrations\.py|backend/app/schema_baseline\.py|backend/app/data_floor\.py|backend/scripts/check-schema-migrations\.py|backend/tests/fixtures/(schema_v[0-9_]+\.sql|migration_history\.json))$'; then
   if python3 backend/scripts/check-schema-migrations.py --against origin/main \
       >"$PP_TMP/schema" 2>&1; then
     ok "schema migration history is append-only"

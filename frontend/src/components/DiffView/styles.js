@@ -171,6 +171,17 @@ export const DIFF_VIEWER_STYLES = `
   cursor: pointer;
 }
 
+.file-diff-list__head {
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+}
+
+.file-diff-list__head .file-diff-list__row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .file-diff-list__row:hover,
   .file-diff-list__more:hover {

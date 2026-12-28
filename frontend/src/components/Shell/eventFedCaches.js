@@ -4,6 +4,7 @@ import {
   chatAppArtifactQueries,
   modelQueries,
   notificationQueries,
+  platformAutoUpdateQueries,
   settingsQueries,
   themeQueries,
 } from '../../hooks/queries.js'
@@ -18,6 +19,7 @@ export function invalidateEventFedCachesAfterReconnect(queryClient) {
     // A missed model_providers_changed would leave Settings' background draft
     // holding a turned-off provider's placeholder row.
     queryClient.invalidateQueries({ queryKey: settingsQueries.owner.key, exact: true }),
+    platformAutoUpdateQueries.current.refresh(queryClient),
     appSourceQueries.invalidate(queryClient),
     chatAppArtifactQueries.invalidateAll(queryClient),
     notificationQueries.approvals.invalidate(queryClient),

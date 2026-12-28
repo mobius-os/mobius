@@ -434,7 +434,9 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix=f"recovery-docker-{token}-") as temporary:
             root = Path(temporary)
-            (root / "Dockerfile").write_text('''FROM python:3.12-alpine
+            base_image = "python:3.12-alpine"
+            command(str(ROOT / "scripts/docker-pull.sh"), "-q", base_image, timeout=300)
+            (root / "Dockerfile").write_text(f"FROM {base_image}\n" + '''\
 ARG ROLE
 LABEL recovery-proof-role=${ROLE}
 COPY restart_ledger.py /app/runtime/restart_ledger.py

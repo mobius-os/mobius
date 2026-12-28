@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
-import { QueryClient } from '@tanstack/query-core'
+import { QueryClient, QueryObserver } from '@tanstack/query-core'
 import { renderHook, useSyncExternalStore } from '../../ChatView/hooks/__tests__/react-hook-shim.mjs'
 
 const key = ['platform', 'auto-update']
 const env = { client: null, api: { platform: {} } }
-const queries = { current: { key, useQuery: () => {
+const refresh = async client => {
+  await client.cancelQueries({ queryKey: key, exact: true })
+  return client.invalidateQueries({ queryKey: key, exact: true })
+}
+const queries = { current: { key, refresh, useQuery: () => {
   const client = env.client
   const state = useSyncExternalStore(callback => client.getQueryCache().subscribe(callback), () => client.getQueryState(key))
   return {
@@ -329,4 +333,64 @@ test('retry after a lost reply does not rewrite a save that took in another tab\
   assert.equal(await hook.result.current.save(), true)
   assert.equal(writes.length, 1, 'Retry reads back exactly what the first Save wrote, so it writes nothing')
   assert.equal(hook.result.current.draft, null)
+})
+
+// A run that finishes while an answer is on its way: the shell re-reads the view
+// on the server's event, then the older answer arrives.
+const finishRunDuring = method => {
+  const call = env.api.platform[method]
+  env.api.platform[method] = async (...args) => {
+    const reply = await call(...args)
+    env.api.platform[method] = call
+    server = { ...server, needs_owner: true, last_run: { text: 'Review the update.' } }
+    await env.client.fetchQuery({ queryKey: key })
+    return reply
+  }
+}
+
+for (const [name, method, edit, elsewhere] of [
+  ['a saved schedule', 'saveAutoUpdate', { time: '05:00' }, {}],
+  ['a schedule changed elsewhere', 'autoUpdate', { weekday: 0 }, { frequency: 'monthly', day_of_month: 15 }],
+  ['a schedule already saved', 'autoUpdate', { time: '05:00' }, { time: '05:00' }],
+]) {
+  test(`${name} keeps the run state read while its answer was on the way`, async () => {
+    hook.result.current.beginEdit()
+    hook.result.current.change(edit)
+    server.schedule = { ...server.schedule, ...elsewhere }
+    finishRunDuring(method)
+    await hook.result.current.save()
+    const shown = env.client.getQueryData(key)
+    assert.equal(shown.needs_owner, true, 'the dot stays on')
+    assert.equal(shown.last_run.text, 'Review the update.')
+    assert.deepEqual(shown.schedule, server.schedule)
+    assert.equal(shown.next_run, server.next_run)
+  })
+}
+
+test('a save re-reads run state the cancelled read would have shown, and a failed read does not fail the save', async t => {
+  t.after(new QueryObserver(env.client, { queryKey: key, staleTime: Infinity }).subscribe(() => {}))
+  const persist = env.api.platform.saveAutoUpdate
+  env.api.platform.saveAutoUpdate = async schedule => {
+    const reply = await persist(schedule)
+    server = { ...server, needs_owner: true }
+    return reply
+  }
+  hook.result.current.beginEdit()
+  hook.result.current.change({ time: '05:00' })
+  assert.equal(await hook.result.current.save(), true)
+  await tick()
+  assert.equal(env.client.getQueryData(key).needs_owner, true)
+
+  const read = env.api.platform.autoUpdate
+  env.api.platform.saveAutoUpdate = async schedule => {
+    env.api.platform.autoUpdate = async () => { throw new Error('Offline') }
+    return persist(schedule)
+  }
+  hook.result.current.beginEdit()
+  hook.result.current.change({ time: '06:00' })
+  assert.equal(await hook.result.current.save(), true)
+  await tick()
+  env.api.platform.autoUpdate = read
+  assert.equal(hook.result.current.error, '')
+  assert.equal(env.client.getQueryData(key).schedule.time, '06:00')
 })

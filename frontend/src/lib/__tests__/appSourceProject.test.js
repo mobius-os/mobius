@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   appSourceProjectId,
   projectImportSource,
+  linkedProjectApp,
   linkedProjectAppId,
   parseAppSourceProjectId,
 } from '../appSourceProject.js'
@@ -41,4 +42,13 @@ test('typing that saved itself never publishes the running app; a finished actio
   assert.deepEqual(calls, [])
   await onSourceChanged('upload.png')
   assert.deepEqual(calls, ['publish'])
+})
+
+test('a linked Project finds its app, and nothing while the app is not visible', () => {
+  const app = { id: 123, name: 'Rezervacije' }
+  const linked = { template: { imported_from: { kind: 'app', id: '123', management: 'linked' } } }
+  assert.equal(linkedProjectApp(linked, [{ id: 1 }, app]), app)
+  assert.equal(linkedProjectApp(linked, [{ id: 1 }]), null)
+  assert.equal(linkedProjectApp(linked, undefined), null)
+  assert.equal(linkedProjectApp({ id: 'plain' }, [app]), null)
 })

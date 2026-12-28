@@ -56,15 +56,15 @@ function openOnPhone(requestedTab) {
 
 // An artifact's icon in the sidebar.
 const artifactTile = (container, name) => container.querySelectorAll('.icon-strip__tile').find(tile => tile.getAttribute('aria-label').startsWith(name)) || null
-// The line under the project's name in the phone's bar: what is in front.
-const inFrontTitle = container => container.querySelector('.project-workspace__bar').querySelector('.project-nav__in-front')?.textContent || ''
+// The title under Back in the phone's bar: what is in front.
+const inFrontTitle = container => container.querySelector('.project-workspace__bar').querySelector('strong')?.textContent || ''
 
 function button(container, label) {
   return container.querySelectorAll('button').find(node => node.getAttribute('aria-label') === label) || null
 }
 
 // The bar's one button on the left: Back, one step at a time.
-const barBack = container => container.querySelector('.project-workspace__bar').querySelector('.project-nav__home')
+const barBack = container => container.querySelector('.project-workspace__bar').querySelector('.back-link')
 
 test('a phone’s bar has one button on its left, which steps back from what is open to the project’s list, then out', () => {
   let left = 0
@@ -77,20 +77,21 @@ test('a phone’s bar has one button on its left, which steps back from what is 
   const bar = container.querySelector('.project-workspace__bar')
   const label = () => barBack(container).getAttribute('aria-label')
   assert.equal(bar.querySelectorAll('button').length, 2, 'Back and search, no menu beside them')
-  assert.equal(bar.querySelector('.project-nav__title').textContent, PROJECT.name)
+  assert.equal(barBack(container).textContent, PROJECT.name, 'Back says where it goes')
   assert.equal(inFrontTitle(container), 'Site')
   assert.equal(label(), `Back to ${PROJECT.name}`)
   click(barBack(container))
   assert.ok(drawerShown(container), 'the project’s own list')
-  assert.equal(inFrontTitle(container), '', 'which nothing is in front of')
+  assert.equal(inFrontTitle(container), PROJECT.name, 'which the project titles')
+  assert.equal(barBack(container).textContent, '', 'beside the chevron alone')
   click(container.querySelectorAll('.project-nav__row').find(row => row.textContent === 'Files'))
   assert.match(container.querySelector('.project-nav').className, /is-in/)
-  assert.ok(!container.querySelector('.project-nav__back'), 'Files has no second way back')
+  assert.equal(container.querySelectorAll('.back-link').length, 1, 'Files has no second way back')
   assert.equal(label(), `Back to ${PROJECT.name}`)
   click(barBack(container))
   assert.doesNotMatch(container.querySelector('.project-nav').className, /is-in/)
   assert.equal(left, 0)
-  assert.equal(label(), 'All projects')
+  assert.equal(label(), 'Back to Projects')
   click(barBack(container))
   assert.equal(left, 1)
 })
@@ -185,13 +186,28 @@ test('a reload brings the sidebar back at Changes', () => {
   }
 })
 
-test('Settings opens over a phone’s drawer, so closing it returns there', () => {
-  const { container } = openOnPhone({ tab: 'results', key: 1 })
+test('Settings opens as a page in front of a phone’s drawer; Back leaves its page, then returns to the drawer', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [])
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+  const history = shellHistory()
+  const { container } = mount(h(ProjectWorkspace, { project: PROJECT, inFront: true, requestedTab: { tab: 'results', key: 1 }, onBack() {} }), {
+    wrap: node => historyWrap(history)(h(QueryClientProvider, { client }, node)),
+  })
+  const drawer = () => /is-open/.test(container.querySelector('.project-nav-overlay').className)
+  const title = () => container.querySelector('h1')?.textContent
   click(barBack(container))
-  const overlay = container.querySelector('.project-nav-overlay')
-  assert.match(overlay.className, /is-open/)
   click(button(container, 'Project settings'))
-  assert.match(container.querySelector('.project-nav-overlay').className, /is-open/, 'the drawer stays beneath Settings')
+  assert.equal(drawer(), false)
+  assert.equal(title(), 'Settings')
+  click(container.querySelectorAll('.settings-item').find(row => /^People/.test(row.textContent)))
+  assert.equal(title(), 'People')
+  history.back()
+  assert.equal(title(), 'Settings')
+  assert.equal(drawer(), false)
+  history.back()
+  assert.equal(drawer(), true)
+  assert.equal(history.deadBacks, 0)
 })
 
 // A reload's saved place for PROJECT, for the length of `run`.
@@ -278,7 +294,7 @@ test('with two projects side by side, Ctrl+P opens only the focused one’s find
   const wrap = historyWrap(history)
   mount(h('div', null, pane(PROJECT, true), pane(other, false)), { wrap: node => wrap(h(QueryClientProvider, { client }, node)) })
   // The finder draws over the page (a portal on the body).
-  const finders = () => document.body.querySelectorAll('.project-quick-open').length
+  const finders = () => document.body.querySelectorAll('.global-search').length
   const before = history.entries.length
   keyOnWindow({ key: 'p', ctrlKey: true, preventDefault() {} })
   assert.equal(finders(), 1, 'one finder')
@@ -294,7 +310,7 @@ test('a reload after the last item went from under the drawer comes back on the 
   click(barBack(container))
   await deleteChat()
   assert.ok(drawerShown(container), 'the drawer stays open')
-  assert.deepEqual(JSON.parse(saved.get('mobius:project-open:project-1')), { tabs: [], activeTab: '', files: null, drawer: true })
+  assert.deepEqual(JSON.parse(saved.get('mobius:project-open:project-1')), { tabs: [], activeTab: '', files: null, drawer: true, newChats: [] })
   unmountAll()
   const reloaded = openRestored({ onStartChat })
   assert.ok(drawerShown(reloaded.container), 'the reload shows the drawer again')

@@ -1543,6 +1543,17 @@ def get_owner_or_app_with_connect_manage(
   )
 
 
+def get_connect_manager_before_a_wait(
+  owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The same check, for a route that then waits on another machine, for up to
+  a command's whole run, and holds no database connection meanwhile. ``owner``
+  leaves the session, so such a route must not use it there."""
+  db.close()
+  return owner
+
+
 def require_account_owner(principal: Principal = Depends(get_principal)) -> None:
   """The owner's own accounts (the Möbius account's profile, sign-in email,
   deployments and credit; the GitHub connection; their public Store
@@ -1677,6 +1688,35 @@ def get_owner_or_app_with_channels_manage(
     detail=(
       "This app needs permissions.channels_manage=true in its manifest "
       "to manage or post to your outside channels."
+    ),
+  )
+
+
+def get_owner_or_app_with_store_review(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The owner or their top-level agent, or an app holding ``store_review``.
+
+  Its own permission, so the app that reviews for the Store does not also get
+  to install and remove apps. mobius.you still answers only the one Möbius
+  named as the Store's reviewer.
+  """
+  require_account_owner_control(principal)
+  if principal.app_id is None:
+    return principal.owner
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data") if isinstance(contract.get("data"), dict) else {}
+  if data.get("store_review") is True:
+    return principal.owner
+  raise HTTPException(
+    status_code=403,
+    detail=(
+      "This app needs permissions.store_review=true in its manifest "
+      "to review apps for the App Store."
     ),
   )
 

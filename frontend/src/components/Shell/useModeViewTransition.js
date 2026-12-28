@@ -8,8 +8,6 @@ import { prefersReducedMotion } from './useLogoModeGesture.js'
 // raster behind the old snapshot without consuming the visible motion clock.
 
 export const MODE_WORKSPACE_TRANSITION_NAME = 'mode-workspace'
-export const MODE_NAVIGATION_BAR_TRANSITION_NAME = 'mode-navigation-bar'
-export const MODE_NAVIGATION_DRAWER_TRANSITION_NAME = 'mode-navigation-drawer'
 
 function ident(value) {
   const token = String(value ?? 'surface').replace(/[^a-zA-Z0-9_-]/g, '-')

@@ -43,11 +43,11 @@ export const takesFiles = request => request.kind === 'question' || request.kind
 
 /**
  * Whether a picked option and the owner's own reply exclude each other: on
- * an approval, a restart and a one-choice question the answer is either one
+ * an approval, a restart, an edit mode request and a one-choice question the answer is either one
  * option or the reply (typed text and files), never both, so typed text never
  * rides along with an approval or a restart. Several choices take both.
  */
-export const pickOrReply = request => request.kind === 'approval' || request.kind === 'restart'
+export const pickOrReply = request => ['approval', 'restart', 'edit_mode'].includes(request.kind)
   || (request.kind === 'question' && !request.multiple)
 
 /**
@@ -162,14 +162,17 @@ function openState(request, local) {
  * commit that clears it draws its record where it was (AnsweredBlock). A
  * Restart now press or a secure input this tab settled stays where it was,
  * even after the projection drops it, until a record in the transcript shows
- * it (`recorded`, request ids).
+ * it (`recorded`, recordedSettlements: settled requests by id, and an answer
+ * on its way by its own Submit's cid, since an earlier answer may have left
+ * the same request open).
  */
 export function ownerRequestsView(requests, local, recorded = EMPTY, sending = EMPTY) {
   const open = (requests || []).filter(request => request?.id)
-  const holds = held => Boolean(held) && !(LEAVES_WHEN_RECORDED.has(held.status) && recorded.has(held.request.id))
+  const isRecorded = held => recorded.has(held.status === SENDING ? held.cid : held.request.id)
+  const holds = held => Boolean(held) && !(LEAVES_WHEN_RECORDED.has(held.status) && isRecorded(held))
   // Its record stands for an answer on its way, even on a list that has not
   // caught up with it.
-  const recordedSend = id => local.held[id]?.status === SENDING && recorded.has(id)
+  const recordedSend = id => local.held[id]?.status === SENDING && isRecorded(local.held[id])
   const shown = new Set()
   const entries = open.filter(request => !recordedSend(request.id)).map(request => {
     const held = local.held[request.id]
@@ -354,7 +357,7 @@ export function ownerRequestsReducer(state, action) {
         // Shown as sent: what was sent, never a reply set aside.
         const sent = sentPart(entry)
         held[entry.id] = {
-          request: entry.request, index: entry.index, status: SENDING, answer: sent.answer,
+          request: entry.request, index: entry.index, status: SENDING, cid: action.cid, answer: sent.answer,
           files: sent.files.filter(file => file.status === 'done'),
         }
       }
@@ -494,7 +497,7 @@ export function answeredBlockView(answers, attachments = []) {
       index,
       request,
       state: SENT,
-      ...(pressed ? { restartStatus: item.restart } : {}),
+      ...(pressed ? { restartStatus: item.restart, restartReason: item.restart_reason } : {}),
       answer: { selected: pressed ? [RESTART_OPTION.id] : chosen, text: typeof item.text === 'string' ? item.text : '' },
       // A file names the request it answers; older records only its name.
       files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)
@@ -510,15 +513,21 @@ export const isAnswerRecord = msg => Boolean(msg?.hidden)
   && ((Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0)
     || (Array.isArray(msg.owner_unanswered) && msg.owner_unanswered.length > 0))
 
+/** Whether a record is an approval the owner gave in a message they typed,
+ * spent by a reply while it worked (`stage_owner_message_record`). */
+export const isMessageApproval = msg => isAnswerRecord(msg) && msg.continuation_reason === 'owner_message_approval'
+
 /** The ids the records in `messages` name: with `closures`, every request
  * they settle or close (an answer of any kind, an unanswered closure);
  * otherwise only those settled in a way the block no longer draws (an
- * answer, a confirmed Restart now press, a secure input). */
+ * answer, a confirmed Restart now press, a secure input). A reply that left
+ * its request open (`left_open`: words typed to an approval) does neither. */
 function recordIds(messages, closures) {
   const ids = new Set()
   for (const msg of messages || []) {
     if (!isAnswerRecord(msg)) continue
     for (const item of msg.owner_answers || []) {
+      if (item?.left_open) continue
       const settles = closures || item?.kind !== 'restart' || typeof item.restart === 'string'
       if (settles && item?.asked?.id) ids.add(String(item.asked.id))
     }
@@ -533,6 +542,13 @@ function recordIds(messages, closures) {
  * input (whose settlement writes its own record). */
 export function recordedSettlementIds(records) {
   return [...recordIds(records, false)].sort()
+}
+
+/** What the block no longer draws because `records` show it: the settled
+ * requests (recordedSettlementIds) and each recorded Submit's cid. */
+export function recordedSettlements(records) {
+  const cids = (records || []).filter(msg => isAnswerRecord(msg) && msg.cid).map(msg => String(msg.cid))
+  return [...recordedSettlementIds(records), ...cids]
 }
 
 /** Shown requests a newer projection closed, kept (by id) until the record
@@ -766,6 +782,9 @@ export function askedItem(request) {
  * Where each answer record is drawn (index of the row it follows). A record
  * carries the reply site where the block was answered. Its saved position
  * is the fallback for older records or when that reply is outside this page.
+ * An approval given in a message answered no block: it stays where it was
+ * saved, just above the reply that used it. The site it was saved with is the
+ * last finished reply, which is above the message that approved it.
  */
 export function recordPlaces(messages, { rootOf }) {
   const places = new Map()
@@ -778,7 +797,7 @@ export function recordPlaces(messages, { rootOf }) {
     lastByRoot.set(root, i)
   })
   messages.forEach((msg, i) => {
-    if (!isAnswerRecord(msg)) return
+    if (!isAnswerRecord(msg) || isMessageApproval(msg)) return
     const askedRun = typeof msg.owner_block_run_id === 'string' ? msg.owner_block_run_id : null
     if (askedRun) {
       const target = lastByRoot.get(askedRun) ?? -1

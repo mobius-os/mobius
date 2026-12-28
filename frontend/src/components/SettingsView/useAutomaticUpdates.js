@@ -102,6 +102,17 @@ export default function useAutomaticUpdates({ active }) {
       // owner's edited fields and this device's zone on a fresh schedule,
       // preserving every unknown server field. Never optimistically publish a draft.
       await queryClient.cancelQueries({ queryKey: key, exact: true })
+      const seen = queryClient.getQueryData(key)
+      // An answer can be older than a run that finished while it was on its way.
+      // It settles the schedule; run state read since this Save began stays, and a
+      // fresh read (which may fail without failing the Save) has the last word.
+      const publish = async answer => {
+        await queryClient.cancelQueries({ queryKey: key, exact: true })
+        queryClient.setQueryData(key, latest => latest && latest !== seen
+          ? { ...latest, schedule: answer.schedule, next_run: answer.next_run }
+          : answer)
+        void platformAutoUpdateQueries.current.refresh(queryClient)
+      }
       const current = await readBody(await api.platform.autoUpdate(), 'Could not refresh the schedule. Try saving again.')
       const wanted = intended(draft)
       // Never save a schedule other than the one the sheet showed. When the fresh
@@ -110,8 +121,7 @@ export default function useAutomaticUpdates({ active }) {
       // review it before saving again.
       const fresh = { ...current.schedule, ...draft.patch, timezone: draft.zone }
       if (scheduleRule(fresh) !== scheduleRule(wanted)) {
-        await queryClient.cancelQueries({ queryKey: key, exact: true })
-        queryClient.setQueryData(key, current)
+        await publish(current)
         if (mounted.current && started === session.current) {
           // Keep the zone this editor saves in, so the refreshed sheet shows the
           // same time zone the next Save writes.
@@ -128,8 +138,7 @@ export default function useAutomaticUpdates({ active }) {
       // write (the fresh copy with the edits on top), not with the opening draft:
       // a field changed in another tab is part of what the first Save wrote.
       if (sameSchedule(current.schedule, fresh)) {
-        await queryClient.cancelQueries({ queryKey: key, exact: true })
-        queryClient.setQueryData(key, current)
+        await publish(current)
         if (mounted.current && started === session.current) {
           setSavedAt(Date.now())
           editorRef.current = null
@@ -140,8 +149,7 @@ export default function useAutomaticUpdates({ active }) {
       const schedule = fresh
       const body = await readBody(await api.platform.saveAutoUpdate(schedule), 'Möbius could not save the schedule. Try again.')
       // A read begun during the PUT must not land after the saved response.
-      await queryClient.cancelQueries({ queryKey: key, exact: true })
-      queryClient.setQueryData(key, body)
+      await publish(body)
       if (mounted.current && started === session.current) {
         setSavedAt(Date.now())
         editorRef.current = null

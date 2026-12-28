@@ -54,3 +54,11 @@
 @media (prefers-reduced-motion: reduce) {
   .surface-loading__dot { animation: none; }
 }
+
+/* Most panels open at once: the "Opening…" line appears only when one does
+   not, so a quick open never flashes it. */
+.lazy-panel-status[role="status"] { animation: lazy-panel-status-late 0s linear 600ms both; }
+@keyframes lazy-panel-status-late {
+  from { visibility: hidden; }
+  to { visibility: visible; }
+}

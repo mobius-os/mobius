@@ -192,6 +192,17 @@ test('confirmQueued can replace optimistic content with the server canonical row
   assert.equal(list[0].position, 2)
 })
 
+test('confirming an edit that removed the last file clears the row\'s file list', () => {
+  const { result } = renderHook(usePendingQueue)
+  result.current.add(fixtureMsg({ cid: 'edited', attachments: [{ name: 'photo.png' }] }))
+  result.current.confirmQueued('edited', { ts: 5 })
+  assert.equal(result.current.pendingMessagesRef.current[0].attachments.length, 1, 'a bare acknowledgement keeps the files')
+  result.current.confirmQueued('edited', { serverMsg: { role: 'user', cid: 'edited', ts: 5, content: 'text only' } })
+  const [row] = result.current.pendingMessagesRef.current
+  assert.equal(row.attachments, undefined)
+  assert.equal(row.content, 'text only')
+})
+
 test('promoteByCid returns the matching entry and removes it', () => {
   const { result } = renderHook(usePendingQueue)
   result.current.add(fixtureMsg({ cid: 'a', ts: 1 }))
@@ -540,6 +551,17 @@ test('confirming one cid leaves a concurrently-queued row alone', () => {
     list.every(m => m.serverTs === true),
     'both rows are server-confirmed, so fast-forward stays available on both',
   )
+})
+
+test('confirmedQueue hands over confirmed rows, and never over a newer cached queue', () => {
+  const { result } = renderHook(usePendingQueue)
+  result.current.hydrate([{ role: 'user', content: 'saved', ts: 42, cid: 'saved' }], { revision: 4 })
+  result.current.add(fixtureMsg({ cid: 'unsent', ts: 500 }), { inFlight: true })
+  const handed = result.current.confirmedQueue(4)
+  assert.deepEqual(handed.pending_messages.map(row => row.cid), ['saved'])
+  assert.equal(handed.pending_revision, 4)
+  assert.ok(result.current.confirmedQueue(undefined), 'a cache without a queue takes this one')
+  assert.equal(result.current.confirmedQueue(5), null)
 })
 
 // Exercise the real IndexedDB owner, not a second in-memory approximation of

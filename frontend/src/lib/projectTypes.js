@@ -7,7 +7,8 @@ export function projectTypeKind(value) {
 export function defaultProjectName(template) {
   const name = String(template?.name || '').trim()
   if (!name || template?.key === 'blank') return 'Untitled project'
-  return `Untitled ${name.toLowerCase()}`
+  // A name with its own capitals, like LaTeX, keeps them.
+  return `Untitled ${name.replace(/\S+/g, word => (/\p{Lu}/u.test(word.slice(1)) ? word : word.toLowerCase()))}`
 }
 
 // One word for a type's tile, where "Type" is already said: "App project" is
@@ -24,10 +25,6 @@ export function globalProjectTemplates(templates) {
   return [...rows.filter(t => t.source_app_id == null), ...rows.filter(t => t.source_app_id != null)]
 }
 
-export function projectAppTemplates(templates) {
-  return globalProjectTemplates(templates).filter(t => t.source_app_id != null)
-}
-
 export function normalizeProjectColor(value) {
   return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
     ? value.toLowerCase()
@@ -41,5 +38,6 @@ export function projectIdentityTone(value) {
   return {
     kind: projectTypeKind(value),
     accent: custom || 'var(--text)',
+    tinted: custom != null,
   }
 }

@@ -61,7 +61,7 @@ def test_plain_foreign_question_is_one_handoff_and_one_exact_goal_continuation(d
   row = _follow(db, chat)
   assert _follow(db, chat).id == row.id
   handoff = goal_handoffs(db, db.get(models.ChatGoal, "dependent-goal"))
-  assert handoff.prevents_settlement and not handoff.owner_input
+  assert handoff.next_step_owner.owned and not handoff.owner_input
   from app.chat_writer import PromotePending
   from app import transcript_rows
   response = get_writer().submit(PromotePending(chat_id=chat.id, run_token="must-not-settle",
@@ -256,20 +256,6 @@ def test_deleted_source_history_keeps_outcome_without_implying_receipt(db, chat)
   assert history[0]["source_deleted"] and history[0]["received_run_id"] is None
   assert history[0]["outcome"]["kind"] == "answered"
   assert history[0]["disposition"] == "retired_by_goal_outcome"
-
-
-def test_saved_decision_schema_upgrade_is_repeatable_without_history_adoption(tmp_path):
-  from sqlalchemy import create_engine, inspect, text
-  from app.schema_migrations import _add_saved_decision_cards
-  engine = create_engine(f"sqlite:///{tmp_path / 'cards.db'}")
-  models.Base.metadata.create_all(engine)
-  with engine.begin() as conn:
-    conn.execute(text("DROP TABLE saved_decision_cards"))
-  _add_saved_decision_cards(engine)
-  _add_saved_decision_cards(engine)
-  assert "saved_decision_cards" in inspect(engine).get_table_names()
-  with engine.connect() as conn:
-    assert conn.execute(text("SELECT count(*) FROM saved_decision_cards")).scalar_one() == 0
 
 
 @pytest.mark.parametrize("invalid", ["goalless", "held", "helper", "wrong_card"])

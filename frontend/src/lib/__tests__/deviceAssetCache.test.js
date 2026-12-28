@@ -62,12 +62,12 @@ class MemoryCacheStorage {
   async delete(name) { return this.values.delete(name) }
 }
 
-function runProvider(provider, input, { events = [], ready = [] } = {}) {
+function runProvider(provider, input, { events = [], ready = [], declaration = DECLARATION } = {}) {
   return new Promise((resolve, reject) => {
     let control
     control = provider.open({
       input,
-      declaration: DECLARATION,
+      declaration,
       channel: {
         ready(value) { ready.push(value) },
         event(name, value, transfer) {
@@ -99,6 +99,133 @@ test('device package validation applies reviewed package and chunk limits', () =
     () => normalizeDeviceAssetPackage(tooLarge, DECLARATION),
     (error) => error.code === 'invalid_request' && /chunk/.test(error.message),
   )
+})
+
+function offlineProvider(cacheStorage, fetchRange) {
+  return createDeviceAssetCacheProvider({
+    appId: 61,
+    cacheStorage,
+    cryptoImpl: webcrypto,
+    origin: 'https://mobius.test',
+    fetchRange,
+  })
+}
+
+test('downloads may only come from the reviewed origins', async () => {
+  const reviewed = { ...DECLARATION, download_origins: ['https://assets.example', 'https://cdn.example:8443'] }
+  const fetched = []
+  const fetchRange = async ({ url, offset }) => {
+    fetched.push(url)
+    return new Response(offset === 0 ? 'hello' : ' world')
+  }
+
+  for (const url of [
+    'https://attacker.example/c?d=secret',
+    'https://assets.example.attacker.example/model.bin',
+    'https://assets.example:8443/model.bin',
+    'https://cdn.example/model.bin',
+  ]) {
+    const input = packageInput()
+    input.package.assets[0].url = url
+    await assert.rejects(
+      runProvider(offlineProvider(new MemoryCacheStorage(), fetchRange), input, { declaration: reviewed }),
+      (error) => error.code === 'invalid_request' && /reviewed origins/.test(error.message),
+      url,
+    )
+  }
+  assert.deepEqual(fetched, [], 'nothing was requested from an unreviewed host')
+
+  const nonDefaultPort = packageInput()
+  nonDefaultPort.package.assets[0].url = 'https://CDN.example:8443/model.bin'
+  const installed = await runProvider(
+    offlineProvider(new MemoryCacheStorage(), fetchRange),
+    nonDefaultPort,
+    { declaration: reviewed },
+  )
+  assert.equal(installed.state, 'ready')
+})
+
+test('an app with an empty reviewed origin list can download nothing', async () => {
+  await assert.rejects(
+    runProvider(
+      offlineProvider(new MemoryCacheStorage(), async () => new Response('hello')),
+      packageInput(),
+      { declaration: { ...DECLARATION, download_origins: [] } },
+    ),
+    (error) => error.code === 'invalid_request',
+  )
+})
+
+test('a relay refusal for an unreviewed host reads as such, other failures stay download_failed', async () => {
+  const refusal = () => new Response(
+    JSON.stringify({ detail: { code: 'origin_not_reviewed', message: 'secret server text' } }),
+    { status: 403, headers: { 'Content-Type': 'application/json' } },
+  )
+  const install = (respond) => runProvider(
+    offlineProvider(new MemoryCacheStorage(), async () => respond()),
+    packageInput(),
+  )
+
+  // The initial URL and a redirect hop both arrive as the same coded 403.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(install(refusal), (error) => {
+      assert.equal(error.code, 'origin_not_reviewed')
+      assert.match(error.message, /not in the app's reviewed download sites/)
+      assert.doesNotMatch(error.message, /secret server text/)
+      return true
+    })
+  }
+
+  for (const response of [
+    () => new Response('Forbidden', { status: 403 }),
+    () => new Response(JSON.stringify({ detail: 'Only the app itself.' }), { status: 403 }),
+    () => new Response(
+      JSON.stringify({ detail: { code: 'origin_not_reviewed' } }),
+      { status: 500 },
+    ),
+    () => new Response('boom', { status: 500 }),
+  ]) {
+    await assert.rejects(
+      install(response),
+      (error) => error.code === 'download_failed' && /source returned (403|500)/.test(error.message),
+    )
+  }
+})
+
+test('a verified package stays usable and removable after its host leaves the grant', async () => {
+  const cacheStorage = new MemoryCacheStorage()
+  const chunks = [Buffer.from('hello'), Buffer.from(' world')]
+  const input = packageInput(chunks)
+  const granted = { ...DECLARATION, download_origins: ['https://assets.example'] }
+  const removed = { ...DECLARATION, download_origins: ['https://elsewhere.example'] }
+  const fetched = []
+  const fetchRange = async ({ offset }) => {
+    fetched.push(offset)
+    return new Response(chunks[offset === 0 ? 0 : 1])
+  }
+  const provider = offlineProvider(cacheStorage, fetchRange)
+  await runProvider(provider, input, { declaration: granted })
+  assert.equal(fetched.length, 2)
+
+  assert.equal((await runProvider(provider, { ...input, operation: 'status' }, { declaration: removed })).state, 'ready')
+  const readEvents = []
+  const read = await runProvider(
+    provider,
+    { ...input, operation: 'read' },
+    { declaration: removed, events: readEvents },
+  )
+  assert.equal(read.state, 'ready')
+  assert.deepEqual(readEvents.map(({ value }) => Buffer.from(value.bytes).toString()), ['hello', ' world'])
+
+  const cleared = await runProvider(provider, { ...input, operation: 'remove' }, { declaration: removed })
+  assert.equal(cleared.state, 'missing')
+  assert.equal(fetched.length, 2, 'status, read and remove never fetched')
+
+  await assert.rejects(
+    runProvider(provider, input, { declaration: removed }),
+    (error) => error.code === 'invalid_request' && /reviewed origins/.test(error.message),
+  )
+  assert.equal(fetched.length, 2, 'a missing chunk is not fetched from a removed host')
 })
 
 test('status does not create browser storage before an explicit install', async () => {

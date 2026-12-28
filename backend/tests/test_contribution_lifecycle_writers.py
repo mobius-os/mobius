@@ -82,7 +82,7 @@ def claiming(ledger, monkeypatch):
     hooked = []
     claimed, _, _ = gc._claim_record(
       app_id=7, record_id=record["id"], db=None, expected_nonce=None, expected_action=expected_action,
-      before_claim_write=lambda *args: hooked.append(args),
+      before_claim_write=lambda *args: hooked.append(args), confirmed={record["id"]: record},
     )
     return claimed, path, hooked
 
@@ -442,7 +442,8 @@ def stack_claiming(ledger, monkeypatch):
       ledger.put(record)
     monkeypatch.setattr(gc, "_validate_stack_records", lambda rows, **kwargs: [
       {"record": row, "stack": {"base_branch": "main"}} for row in rows])
-    return gc._claim_stack_records(app_id=7, record_ids=[r["id"] for r in records], db=None, expected_nonce=None)
+    return gc._claim_stack_records(app_id=7, record_ids=[r["id"] for r in records], db=None, expected_nonce=None,
+                                   confirmed={r["id"]: r for r in records})
 
   return claim
 

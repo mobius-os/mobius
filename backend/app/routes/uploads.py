@@ -24,6 +24,7 @@ from app.deps import (
 from app.image_previews import display_image_preview
 from app.path_utils import validate_chat_id, validate_path_within_base
 from app.resource_access import get_active_chat_for_principal
+from app.storage_io import MAX_REQUEST_BODY_BYTES
 from app.upload_lifecycle import is_draft, remove_upload_files, take_expired_drafts
 
 router = APIRouter(prefix="/api/chats", tags=["uploads"])
@@ -54,13 +55,13 @@ def upload_limit(
   principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
-  """Expose the effective original-file cap to every chat attachment picker."""
+  """Expose the effective per-file and whole-request caps to every chat uploader."""
   validate_chat_id(chat_id)
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
   require_chat_embed_operation(principal, "chat:uploads")
   get_active_chat_for_principal(db, chat_id, principal)
-  return {"max_bytes": _MAX_UPLOAD_BYTES}
+  return {"max_bytes": _MAX_UPLOAD_BYTES, "max_request_bytes": MAX_REQUEST_BODY_BYTES}
 
 
 def _safe_filename(filename: str) -> str:

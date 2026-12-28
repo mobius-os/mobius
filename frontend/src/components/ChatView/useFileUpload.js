@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { getDeliveryReadySnapshot } from '../../lib/connectivityStore.js'
 import { getAuthHeaders, getAuthSessionCacheKey, apiUrl, chatPath } from '../../api/client.js'
+import { inMemoryCopy } from '../../lib/uploadFile.js'
 
 /**
  * Hook encapsulating file upload state and API calls for chat attachments.
@@ -302,11 +303,13 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         continue
       }
       try {
+        const copy = await inMemoryCopy(admitted[i])
+        if (store.discardedIds.has(chip.id)) continue
         if (retireStaleChips()) return
         // Multipart: the browser sets Content-Type with the boundary, so no
         // Content-Type header is sent here (apiFetch also leaves FormData alone).
         const fd = new FormData()
-        fd.append('files', admitted[i])
+        fd.append('files', copy, admitted[i].name)
         const res = await fetch(apiUrl(`/api${chatPath(chatId)}/uploads`), {
           method: 'POST',
           headers: getAuthHeaders(),

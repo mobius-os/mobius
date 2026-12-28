@@ -112,6 +112,22 @@ test('mounting the tray acknowledges notices already present or arriving during 
   assert.equal(seen(), 1)
 })
 
+test('a slow history shows no loading words, and is marked busy until it arrives', { skip }, async t => {
+  const { page, bell, panel } = await visit(t, 'allow')
+  const history = Promise.withResolvers()
+  t.after(() => history.resolve())
+  await page.route(url => url.pathname === '/api/notifications', async route => {
+    await history.promise
+    await route.fulfill({ json: [] })
+  })
+  await bell.click()
+  const busy = panel.locator('.notifications__content[aria-busy="true"]')
+  await busy.waitFor()
+  assert.doesNotMatch(await panel.innerText(), /loading/i)
+  history.resolve()
+  await busy.waitFor({ state: 'detached' })
+})
+
 // Search and the shortcut list download when first opened. A download that
 // fails then stays in that dialog's own closable notice; the header lives on.
 for (const [open, module, name] of [

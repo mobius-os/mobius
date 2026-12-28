@@ -135,8 +135,8 @@ export function newCid() {
  * the owner is still in an unanswered entry.
  *
  * `recorded` lists the requests an answer record in the transcript shows
- * settled (recordedSettlementIds): an answer, a Restart now press or a secure
- * input. This tab's own settlement of them, or its answers still on their way
+ * settled, and each Submit it holds (recordedSettlements): an answer, a
+ * Restart now press or a secure input. This tab's own settlement of them, or its answers still on their way
  * when a read brought their record first, is then no longer drawn, so it is
  * never drawn twice.
  *
@@ -606,11 +606,20 @@ const ASIDE_NOTE = 'Not sent: an option is picked. Type here to send this reply 
  * read-only, once sent. A plain render function, so the panel's own tree
  * holds the controls.
  */
-// What a pressed restart came to, as its record shows it once Möbius restarted.
+// What a pressed restart came to, as its record shows it once it is known.
 const RESTARTED_NOTES = {
   activated: 'Möbius restarted',
   activation_uncertain: 'Restart not confirmed; the agent is checking the outcome',
+  restart_refused: 'Not restarted; nothing was stopped. The agent is checking why',
 }
+// Why, for the refusals that name one.
+const RESTART_REFUSED_NOTES = {
+  platform_source_locked: 'Not restarted: Git had Möbius’s own source locked. The agent is checking it',
+  platform_source_off_main: 'Not restarted: Möbius’s own source is on a work branch. The agent is checking it',
+}
+const restartedNote = entry => RESTARTED_NOTES[entry.restartStatus]
+  && ((entry.restartStatus === 'restart_refused' && RESTART_REFUSED_NOTES[entry.restartReason])
+    || RESTARTED_NOTES[entry.restartStatus])
 
 export const entryClass = (entry, checklist) => `qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}${checklist.includes(entry) ? ' owner-requests__entry--check' : ''}`
 
@@ -755,7 +764,7 @@ export function answerEntry({
     ...(state === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
     ...(state === RESTART_REQUESTED || entry.restartStatus === RESTART_REQUESTED
       ? { description: 'Requested. Restarts once work finishes.' } : {}),
-    ...(entry.restartStatus && RESTARTED_NOTES[entry.restartStatus] ? { description: RESTARTED_NOTES[entry.restartStatus] } : {}),
+    ...(restartedNote(entry) ? { description: restartedNote(entry) } : {}),
   }
   const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'
@@ -820,7 +829,7 @@ export function answerEntry({
             answered={!editable}
             canSubmit={canSubmit}
             placeholder={request.kind === 'restart' ? 'Or tell me what you’d like to do instead…'
-              : request.kind === 'approval' ? 'Or reply without deciding…'
+              : request.kind === 'approval' || request.kind === 'edit_mode' ? 'Or reply without deciding…'
                 : options.length ? 'Something else…' : 'Type your answer…'}
             onChange={text => dispatch({ type: 'type', request, text })}
             onPasteFiles={withFiles && editable && !locked ? onPasteFiles : undefined}
@@ -978,6 +987,37 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
 }
 
 const TRACE_KIND_NAMES = { approval: 'Approval', restart: 'Restart', secret: 'Secure input' }
+
+/**
+ * An approval the owner gave in a message they typed: one quiet line naming
+ * the action, with their words on request. Nothing was asked or tapped, so it
+ * is not drawn as an answered block; one message can cover several actions,
+ * and its words would repeat under each. Leave to change Möbius counts in this
+ * chat only, so its line says that instead of claiming an approval.
+ */
+export function MessageApprovalRecord({ chatId, rowKey, answers }) {
+  const [open, setOpen] = useDisclosureState(chatId, rowKey)
+  const detailId = useId()
+  return (
+    <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside owner-requests-row--approved" data-key={rowKey}>
+      {answers.map((answer, i) => (
+        <div key={answer.key || i} className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
+          <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={`${detailId}-${i}`}
+            onClick={event => {
+              preserveTogglePosition(event.currentTarget)
+              setOpen(value => !value)
+            }}>
+            <span className="chat__tool-icon" data-tool-kind="approved" aria-hidden="true"><ActivityTypeIcon kind="approved" /></span>
+            <span className="chat__tool-name">{answer.kind === 'edit_mode' ? answer.selected[0] : 'You approved'}: {answer.prompt}</span>
+          </button>
+          <p id={`${detailId}-${i}`} className="owner-requests__approved-words" hidden={!open}>
+            In your message: {answer.text}
+          </p>
+        </div>
+      ))}
+    </li>
+  )
+}
 
 /**
  * The quiet, read-only mark a question leaves at the reply that first asked

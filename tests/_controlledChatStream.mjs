@@ -1,5 +1,7 @@
 // route.fulfill() ends its response even without `done`. Use a real open body
 // for scenarios whose assertions must run before either SSE termination or EOF.
+// A null `text` opens the body with catch-up only, so the turn stays at its
+// first, empty moment until the test emits.
 export async function installControlledChatStream(page, text) {
   await page.addInitScript(initialText => {
     const nativeFetch = window.fetch.bind(window)
@@ -37,7 +39,7 @@ export async function installControlledChatStream(page, text) {
           if (signal?.aborted) return abort()
           signal?.addEventListener('abort', abort, { once: true })
           fixture.emit({ type: 'catch_up_done' })
-          fixture.emit({ type: 'text', content: initialText })
+          if (initialText != null) fixture.emit({ type: 'text', content: initialText })
         },
         cancel() {
           fixture.open = false

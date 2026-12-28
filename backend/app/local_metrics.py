@@ -125,6 +125,11 @@ def _cpu_quota_cores(groups: dict[str, list[Path]]) -> float | None:
   return min(limits) if limits else None
 
 
+def cpu_quota_cores() -> float | None:
+  """The container's CPU allowance in cores, or None when it has none."""
+  return _cpu_quota_cores(_container_cgroups())
+
+
 def _cpu_limit(groups: dict[str, list[Path]]) -> tuple[float, bool]:
   """vCPU the container may use, and whether that is the whole host.
 

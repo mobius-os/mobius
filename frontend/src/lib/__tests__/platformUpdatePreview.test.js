@@ -5,8 +5,6 @@ import {
   retiredLocalCopies,
   shortSha,
   summarizePreview,
-  isTrivialUpdate,
-  hasReviewableChanges,
 } from '../platformUpdatePreview.js'
 
 test('shortSha truncates and tolerates junk', () => {
@@ -54,19 +52,6 @@ test('summarizePreview is safe on empty/absent fields', () => {
   })
   // Fully undefined input must not throw.
   assert.equal(summarizePreview(undefined).fileCount, 0)
-})
-
-test('isTrivialUpdate is true only when no files changed', () => {
-  assert.equal(isTrivialUpdate({ files: [] }), true)
-  assert.equal(isTrivialUpdate({}), true)
-  assert.equal(isTrivialUpdate({ files: [{ path: 'a', status: 'M' }] }), false)
-})
-
-test('hasReviewableChanges: files OR commits make it reviewable', () => {
-  assert.equal(hasReviewableChanges({ files: [], commits: [] }), false)
-  assert.equal(hasReviewableChanges({ files: [{ path: 'a' }], commits: [] }), true)
-  // A version bump with commits but no tree delta is still worth listing.
-  assert.equal(hasReviewableChanges({ files: [], commits: [{ sha: 'a' }] }), true)
 })
 
 test('retiredLocalCopies links each replaced local copy to its merged platform PR', () => {

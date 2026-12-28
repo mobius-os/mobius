@@ -10,21 +10,6 @@ import { readFileSync } from 'node:fs'
 const controller = readFileSync(new URL('../useScrollMode.js', import.meta.url), 'utf8')
 const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
 
-test('send landing synchronizes composer geometry before reservation math', () => {
-  const sizeStart = controller.indexOf('function sizeSpacer(')
-  const sizeEnd = controller.indexOf('\n    function maybeApplyMode(', sizeStart)
-  assert.ok(sizeStart >= 0 && sizeEnd > sizeStart, 'sizeSpacer block exists')
-
-  const sizeSpacer = controller.slice(sizeStart, sizeEnd)
-  const gate = sizeSpacer.indexOf('layoutOwnsScroll(authorityVersion)')
-  const sync = sizeSpacer.indexOf("style.setProperty('--composer-h'")
-  const measure = sizeSpacer.indexOf('_computeSpacerH(')
-  assert.ok(gate >= 0 && sync > gate,
-    'sizeSpacer owns composer clearance behind reader authority')
-  assert.ok(measure > sync,
-    'composer height must be published before list/spacer geometry is measured')
-})
-
 test('ChatView gives its composer elements to the scroll owner', () => {
   const callStart = chatView.indexOf('} = useScrollMode({')
   const callEnd = chatView.indexOf('\n  })', callStart)

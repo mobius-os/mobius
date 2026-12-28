@@ -1,7 +1,6 @@
 // Leaving a project from its Settings, in Chromium. The question draws over the
-// Settings window that asked it and can be answered every time, also once an
-// earlier question was cancelled and the window reopened: the window blocks
-// the page behind it, never the place its own questions appear in.
+// Settings page that asked it and can be answered every time, also once an
+// earlier question was cancelled and Settings reopened.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell } from '../../ChatView/__tests__/mountedShellHarness.js'
@@ -26,8 +25,8 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       await ask()
       await question.getByRole('button', { name: 'Cancel' }).click()
       await question.waitFor({ state: 'detached' })
-      await page.keyboard.press('Escape')
-      await page.locator('.project-settings__overlay').waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: 'Close settings' }).click()
+      await page.getByRole('button', { name: 'Leave', exact: true }).waitFor({ state: 'detached' })
 
       await ask()
       // It takes the keyboard, not only the pointer.

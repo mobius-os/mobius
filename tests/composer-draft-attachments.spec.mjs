@@ -82,7 +82,7 @@ test('an uploaded attachment survives a chat switch and remains sendable', async
     .toEqual(['draft-note.txt'])
 })
 
-test('a sent image keeps one geometry while its media token resolves', async ({ page }) => {
+test('a sent image shows at once and keeps one geometry while its media token resolves', async ({ page }) => {
   await page.setViewportSize({ width: 1512, height: 861 })
   await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route =>
     route.fulfill({ status: 204, body: '' }))
@@ -119,17 +119,25 @@ test('a sent image keeps one geometry while its media token resolves', async ({ 
     }),
   )
 
+  // Only an uploaded picture lends its preview to the sent message; one sent
+  // before delivery is ready waits for its saved copy.
+  const deliveryReady = await watchDeliveryReady(page)
   await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
     waitUntil: 'domcontentloaded',
   })
   const paintedChat = page.locator('[data-chat-surface="painted"]')
   const composer = paintedChat.getByRole('textbox', { name: 'Message Möbius…' })
   await expect(composer).toBeVisible({ timeout: 8000 })
+  await deliveryReady()
+  const uploaded = page.waitForResponse(response =>
+    response.request().method() === 'POST'
+    && new URL(response.url()).pathname === `/api/chats/${chat.id}/uploads`)
   await paintedChat.locator('input[data-attach="composer"]').setInputFiles({
     name: 'send-geometry.svg',
     mimeType: 'image/svg+xml',
     buffer: Buffer.from(imageSvg),
   })
+  expect((await uploaded).ok()).toBe(true)
   await expect(paintedChat.getByRole('button', { name: 'Remove send-geometry.svg' }))
     .toBeVisible({ timeout: 8000 })
   const composerCard = await paintedChat.locator('.chat__attach-card--image')
@@ -145,7 +153,10 @@ test('a sent image keeps one geometry while its media token resolves', async ({ 
   const userRow = paintedChat.locator('.chat__msg--user').last()
   const frame = userRow.locator('.chat__attach-thumb-frame')
   await expect(frame).toBeVisible()
-  await expect(frame.locator('img')).toHaveCount(0)
+  // The message box's own preview fills the frame before the uploaded copy may
+  // be read.
+  await expect(frame.locator('img')).toBeVisible()
+  await expect(frame.locator('img')).toHaveAttribute('src', /^blob:/)
 
   const before = await userRow.evaluate(row => {
     const scroll = row.closest('.chat__scroll')

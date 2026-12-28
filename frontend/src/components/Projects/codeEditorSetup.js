@@ -105,6 +105,13 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, wrap = f
   ]
   const stateFor = (text, more = {}) => EditorState.create({ doc: toEditorText(text, style), extensions: [...extensions, wrapExtension(), separator()], ...more })
   const view = new EditorView({ parent, state: stateFor(doc) })
+  // CodeMirror reads a selection the browser made itself (touch handles, the
+  // context menu's Select all, assistive technology) only when the browser's
+  // selectionchange event arrives, a task later, and an update dispatched in
+  // between drops that pending read and puts the old selection back. Before
+  // applying someone else's edit or cursor, read it the way that event would
+  // (CodeMirror's DOM observer; no public API does this).
+  const readInput = () => view.observer?.flush?.()
   const setLanguage = async nextExt => {
     currentExt = nextExt
     const support = await languageFor(nextExt)
@@ -136,6 +143,7 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, wrap = f
       }
       style = nextStyle
       next = toEditorText(next, style)
+      readInput()
       const current = view.state.doc.toString()
       if (next === current) return
       applyingOutside = true
@@ -151,7 +159,8 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, wrap = f
       state: () => view.state,
       dispatch: spec => view.dispatch(spec),
       enable: extension => view.dispatch({ effects: live.reconfigure(extension) }),
-      showPeers: peers => showPeers(view, peers),
+      showPeers: peers => { readInput(); showPeers(view, peers) },
+      readInput,
       // The session's style: true when the editor must start again from
       // the session's text (it splits lines differently).
       lineBreakChanges(next) {

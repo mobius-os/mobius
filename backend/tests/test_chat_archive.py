@@ -583,36 +583,6 @@ def test_project_chats_report_archive_state(client, auth, db):
 # ── Migration ──────────────────────────────────────────────────────────────
 
 
-def test_archive_migration_upgrades_an_existing_chats_table_idempotently(tmp_path):
-  from sqlalchemy import create_engine, inspect, text
-  from app import schema_migrations
-
-  eng = create_engine(f"sqlite:///{tmp_path / 'pre-archive.db'}")
-  with eng.begin() as conn:
-    conn.execute(text(
-      "CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY, title VARCHAR(256), "
-      "updated_at DATETIME, activity_at DATETIME, pinned_at DATETIME, "
-      "deleted_at DATETIME, created_by_app_id INTEGER, has_messages BOOLEAN, "
-      "pending_question_id VARCHAR(64), project_id VARCHAR(64), "
-      "agent_settings_json JSON)"
-    ))
-    conn.execute(text("INSERT INTO chats (id, title) VALUES ('old', 'Old chat')"))
-  schema_migrations._add_chat_drawer_covering_index(eng)
-
-  schema_migrations._add_chat_archive(eng)
-  schema_migrations._add_chat_archive(eng)
-
-  inspector = inspect(eng)
-  assert "archived_at" in {column["name"] for column in inspector.get_columns("chats")}
-  indexes = {index["name"] for index in inspector.get_indexes("chats")}
-  assert "ix_chats_drawer_v2" in indexes
-  assert "ix_chats_drawer" not in indexes
-  with eng.connect() as conn:
-    assert conn.execute(text(
-      "SELECT archived_at FROM chats WHERE id = 'old'"
-    )).scalar() is None
-
-
 # ── Question cards in archived chats ───────────────────────────────────────
 
 

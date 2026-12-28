@@ -85,16 +85,3 @@ export function mergeChatDiffEntries(authoritative, live) {
   }
   return merged
 }
-
-export function summarizeChatDiffs(entries) {
-  const paths = new Set()
-  for (const entry of Array.isArray(entries) ? entries : []) {
-    for (const file of entry?.preview?.files || []) {
-      if (file?.path) paths.add(file.path)
-    }
-  }
-  return {
-    updateCount: Array.isArray(entries) ? entries.length : 0,
-    fileCount: paths.size,
-  }
-}

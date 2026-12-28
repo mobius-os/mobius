@@ -11,11 +11,20 @@ import {
   _pinnedUserEl,
   bottomAnchorModeFromScroll,
 } from './geometry.js'
+import { readingPositionFor } from './readingPositions.js'
 
 /** Restored-open activity is part of the reading layout, not a new toggle.
  * Coordinate validation and reveal must wait for its complete or failed read. */
 export function readingLayoutPending(scrollEl) {
   return !!scrollEl?.querySelector?.('[data-reading-layout-pending="true"]')
+}
+
+/** Whether a chat's saved reading place still resolves in a transcript that
+ * stayed mounted, for a view returning from hidden. The cache alone cannot say:
+ * the row of a reply still being written is not saved yet. */
+export function savedReadingRowMounted(chatId, scrollEl) {
+  const saved = readingPositionFor(chatId)
+  return saved?.kind === 'ANCHOR_AT' && !!_anchorEl(scrollEl, saved)
 }
 
 /** Whether a conversation row follows `row` in the transcript. */

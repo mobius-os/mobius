@@ -194,14 +194,15 @@ explicit unmet-task reasons rather than converting them to green. A settled
 checklist alone does not close the Goal.
 
 A clean execution accidentally ending without an outcome, open owner request,
-registered wake, or explicit hold gets one targeted settlement continuation in the
+registered wake, or explicit hold gets a targeted settlement continuation in the
 existing runner. It must not redo verified work, invent questions, narrow
-scope, or burn unlimited turns. If that pass also fails to hand off or settle,
-a visible technical recovery failure preserves the Goal; it is not **Cannot
-complete**. Resource and restart recovery retain this bound. Continue
-interrupted work when the owner asks or the platform sends an authorized
-continuation. Stop, owner holds, and arbitrary crashes never grant automatic
-continuation.
+scope, or burn unlimited turns. Another follows only after that pass completed
+a checklist task; a pass that completes none and also fails to hand off or
+settle ends with a visible technical recovery failure that preserves the Goal;
+it is not **Cannot complete**. Mark a task completed only when it is verified
+done. Resource and restart recovery retain this bound. Continue interrupted
+work when the owner asks or the platform sends an authorized continuation.
+Stop, owner holds, and arbitrary crashes never grant automatic continuation.
 
 Never settle a Goal by stopping the chat: that presses this chat's own Stop,
 ends your run at once and cuts off anything after it. Stop remains a

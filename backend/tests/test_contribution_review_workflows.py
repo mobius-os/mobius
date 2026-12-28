@@ -663,6 +663,13 @@ def test_independent_review_brief_bounds_parallel_tests_to_the_container_quota()
   assert "focused tests" in brief
 
 
+def test_independent_reviewer_brief_makes_the_reviewer_remove_its_own_worktree():
+  row = SimpleNamespace(id="run-1", app_id=None, options_json={}, outcomes_json={})
+  brief = " ".join(domain.independent_brief(
+    row, {**TARGET, "base_sha": "b" * 40, "head_sha": "h" * 40}).split())
+  assert "Remove any worktree or clone you make for this review" in brief
+
+
 @pytest.mark.parametrize("mode,build", [
   ("review", lambda row: domain.brief(row)),
   ("review_fix_merge", lambda row: domain.takeover_brief(row)),

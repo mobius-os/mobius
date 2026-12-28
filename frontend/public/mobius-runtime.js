@@ -9,18 +9,18 @@ var __esmMin = (fn, res, err) => () => {
 		throw err = [e], e;
 	}
 };
-var __exportAll = (all, no_symbols) => {
-	let target = {};
+var __exportAll = (all, flags) => {
+	let target = Object.setPrototypeOf({}, null);
 	for (var name in all) {
 		__defProp(target, name, {
 			get: all[name],
 			enumerable: true
 		});
 	}
-	if (!no_symbols) {
+	if (!(flags & 1)) {
 		__defProp(target, Symbol.toStringTag, { value: "Module" });
 	}
-	return target;
+	return flags & 2 ? target : Object.preventExtensions(target);
 };
 
 // src/runtime/network.js
@@ -89,6 +89,8 @@ const SIGNAL_DB_VERSION = 1;
 const LIST_DB_VERSION = 1;
 const LIST_CACHE_WRITE_CONCURRENCY = 8;
 const MAX_WRITE_OUTCOMES = 200;
+const KEPT_WRITE_OUTCOMES = 100;
+const awaitedOutcomes = /* @__PURE__ */ new Set();
 const MAX_CONFLICT_CONTEXT_BYTES = 65536;
 const CONFLICT_CONTEXT_BATCH_KIND = "mobius-conflict-context-batch";
 const MAX_PENDING_SIGNALS = 500;
@@ -96,6 +98,8 @@ const MAX_PENDING_SIGNAL_BYTES = 2097152;
 const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
+const CHANGE_DELIVERY = Object.freeze({ origin: "change" });
+const READ_DELIVERY = Object.freeze({ origin: "read" });
 const MAX_BLOB_BYTES = 26214400;
 const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
 const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u;
@@ -414,6 +418,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	const belongsToInstance = (record) => record && record.appId === appId && (appInstanceId ? record.appInstanceId === appInstanceId : !record.appInstanceId);
 	const belongsToSignalInstance = (record) => record && record.appId === appId && (appInstanceId ? record.appInstanceId === appInstanceId : !record.appInstanceId);
+	const keysFrom = (prefix) => IDBKeyRange.bound(prefix, prefix + "￿");
 	function outcomeKey(writeId) {
 		return appId + ":" + instanceKey + ":" + String(writeId);
 	}
@@ -435,31 +440,36 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			conflictContext: op.conflictContext ?? null,
 			status: extra.status,
 			version: extra.version,
-			refusedValue: op.method === "DELETE" ? null : op.data,
+			refusedValue: (state === "conflict" || state === "rejected") && op.method !== "DELETE" ? op.data : null,
 			ts: Date.now(),
 			consumed: false
 		};
 	}
 	function putOutcomeInStore(store, outcome) {
 		store.put(outcome);
+		const own = keysFrom(outcomeKey(""));
+		store.count(own).onsuccess = (e) => {
+			if (e.target.result > MAX_WRITE_OUTCOMES) dropOldOutcomes(store, own);
+		};
+	}
+	function dropOldOutcomes(store, own) {
 		const seen = [];
-		store.openCursor().onsuccess = (e) => {
+		store.openCursor(own).onsuccess = (e) => {
 			const cursor = e.target.result;
 			if (cursor) {
-				const v = cursor.value;
-				if (belongsToInstance(v)) seen.push({
-					key: v.key,
-					ts: v.ts || 0,
-					state: v.state,
-					consumed: v.consumed
+				const { key, ts, state, consumed } = cursor.value;
+				seen.push({
+					key,
+					ts: ts || 0,
+					state,
+					consumed
 				});
 				cursor.continue();
 				return;
 			}
-			if (seen.length <= MAX_WRITE_OUTCOMES) return;
 			seen.sort((a, b) => a.ts - b.ts);
-			const disposable = seen.filter(({ state, consumed }) => consumed === true || state === "confirmed" || state === "superseded");
-			for (const old of disposable.slice(0, seen.length - MAX_WRITE_OUTCOMES)) store.delete(old.key);
+			const disposable = seen.filter(({ key, state, consumed }) => !awaitedOutcomes.has(key) && (consumed === true || state === "confirmed" || state === "superseded"));
+			for (const old of disposable.slice(0, seen.length - KEPT_WRITE_OUTCOMES)) store.delete(old.key);
 		};
 	}
 	function recordWriteOutcome(outcome) {
@@ -519,7 +529,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	function replayDeadLetters(cb) {
 		withStore(OUTCOME_STORE, "readwrite", (store) => {
-			store.openCursor().onsuccess = (e) => {
+			store.openCursor(keysFrom(outcomeKey(""))).onsuccess = (e) => {
 				const cursor = e.target.result;
 				if (!cursor) return;
 				const rec = cursor.value;
@@ -588,7 +598,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	function listPendingConflicts() {
 		return withStore(OUTCOME_STORE, "readonly", (store, box) => {
 			box.value = [];
-			store.openCursor().onsuccess = (e) => {
+			store.openCursor(keysFrom(outcomeKey(""))).onsuccess = (e) => {
 				const cursor = e.target.result;
 				if (!cursor) return;
 				const rec = cursor.value;
@@ -622,6 +632,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					const queued = {
 						...op,
 						...combined == null ? {} : { conflictContext: combined },
+						...existing.some((prior) => prior.method === "DELETE" || prior.replacesDelete) ? { replacesDelete: true } : {},
 						appId,
 						appInstanceId,
 						ts: Date.now()
@@ -825,7 +836,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		});
 	}
 	function cacheConfirmVersion(path, expectedVer, serverVersion) {
-		if (!serverVersion || expectedVer == null) return Promise.resolve(false);
+		if (serverVersion === void 0 || expectedVer == null) return Promise.resolve(false);
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const get = store.get(cacheKey(path));
@@ -841,7 +852,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function cacheDelete(path, kind = null, ver = nextVer()) {
+	function cacheDelete(path, kind, ver, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store) => {
 			store.put({
 				key: cacheKey(path),
@@ -853,6 +864,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				contentType: null,
 				present: false,
 				ver,
+				serverVersion: serverVersion || null,
 				ts: Date.now()
 			});
 		});
@@ -863,7 +875,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			else store.delete(cacheKey(path));
 		});
 	}
-	function cacheCompareSet(path, expectedVer, fresh, kind, contentType) {
+	function cacheCompareSet(path, expectedVer, fresh, kind, contentType, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const g = store.get(cacheKey(path));
@@ -880,6 +892,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 						contentType,
 						present: fresh !== null,
 						ver: nextVer(),
+						serverVersion: serverVersion || null,
 						ts: Date.now()
 					});
 					box.value = true;
@@ -887,7 +900,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function cacheRepairLegacy(path, fresh, kind, contentType) {
+	function cacheRepairLegacy(path, fresh, kind, contentType, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const g = store.get(cacheKey(path));
@@ -904,6 +917,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 						contentType,
 						present: fresh !== null,
 						ver: nextVer(),
+						serverVersion: serverVersion || null,
 						ts: Date.now()
 					});
 					box.value = true;
@@ -973,11 +987,17 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return next;
 	}
 	const subscribers = /* @__PURE__ */ new Map();
-	function notify(path, data) {
+	let siblings = !bridgeSubscribe && typeof BroadcastChannel === "function" ? new BroadcastChannel(`mobius:app-storage:${appId}:${instanceKey}`) : null;
+	siblings?.unref?.();
+	siblings?.addEventListener("message", ({ data: path }) => {
+		for (const cb of subscribers.get(path) || []) cb.reload();
+	});
+	function notify(path, data, info = CHANGE_DELIVERY) {
+		if (info === CHANGE_DELIVERY) siblings?.postMessage(path);
 		const set = subscribers.get(path);
 		if (!set) return;
 		for (const cb of [...set]) try {
-			cb(data);
+			cb(data, info);
 		} catch (e) {}
 	}
 	async function send(op) {
@@ -1011,13 +1031,25 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		].includes(res.status) && !err.conflict;
 		throw err;
 	}
+	async function sendQueued(op) {
+		try {
+			return await send(op);
+		} catch (e) {
+			if (!e.conflict || !op.replacesDelete || !op.ifMatch) throw e;
+			return send({
+				...op,
+				ifMatch: null,
+				ifNoneMatch: true
+			});
+		}
+	}
 	async function drainInner() {
 		if (!onlineNow()) return;
 		const ops = await listOps();
 		for (const op of ops) try {
-			const sent = await send(op);
+			const sent = await sendQueued(op);
 			await recordWriteOutcome(outcomeFromOp(op, "confirmed", { version: sent && sent.version }));
-			await cacheConfirmVersion(op.path, op.ver, sent && sent.version);
+			await cacheConfirmVersion(op.path, op.ver, op.method === "DELETE" ? null : sent.version);
 			await deleteOp(op.seq);
 		} catch (e) {
 			if (e && e.conflict) {
@@ -1026,9 +1058,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await deleteOp(op.seq);
 				dispatchConflict(conflict);
 				if (onlineNow()) try {
-					const fresh = await fetchValue(op.path, op.kind || "json");
+					const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || "json", true);
 					const ct = fresh instanceof Blob ? fresh.type : null;
-					if (op.ver != null ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct) : await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct)) {
+					if (op.ver != null ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct, version) : await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct, version)) {
 						await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 						notify(op.path, fresh);
 					}
@@ -1042,14 +1074,14 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await deleteOp(op.seq);
 				dispatchDeadLetter(rejected);
 				if (onlineNow()) try {
-					const fresh = await fetchValue(op.path, op.kind || "json");
+					const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || "json", true);
 					const ct = fresh instanceof Blob ? fresh.type : null;
 					if (op.ver != null) {
-						if (await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct)) {
+						if (await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct, version)) {
 							await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 							notify(op.path, fresh);
 						}
-					} else if (await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct)) {
+					} else if (await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct, version)) {
 						await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 						notify(op.path, fresh);
 					}
@@ -1090,15 +1122,12 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function effectiveValue(path, fallback) {
 		return overlayPending(await listOps(), path, fallback);
 	}
-	function get(path) {
-		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "json") : getDirect(path, "json"));
+	function read(path, kind, options) {
+		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, kind, options) : getDirect(path, kind));
 	}
-	function getText(path) {
-		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "text") : getDirect(path, "text"));
-	}
-	function getBlob(path) {
-		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "blob") : getDirect(path, "blob"));
-	}
+	const get = (path) => read(path, "json");
+	const getText = (path) => read(path, "text");
+	const getBlob = (path) => read(path, "blob");
 	async function plainWrite(method, path, write) {
 		let op;
 		try {
@@ -1110,7 +1139,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		if (op.direct) return op.direct.durability === "queued" || op.direct.queued ? { queued: true } : { synced: true };
 		const result = await settle(path, op.writeId);
 		if (result.rejected) throw refusedWriteError(method, path, op.writeId, result);
-		return result.queued || result.superseded ? { queued: true } : { synced: true };
+		return result.synced ? { synced: true } : { queued: true };
 	}
 	function set(path, data) {
 		return plainWrite("set", path, async () => await hasIndexedDb() ? writeLocal(path, data, "json", null) : { direct: await writeDirect("set", path, data, "json", null) });
@@ -1304,10 +1333,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return null;
 		}
 	}
-	function listCacheRecords() {
+	function listCacheRecords(base) {
 		return withStore(CACHE_STORE, "readonly", (store, box) => {
 			box.value = [];
-			store.openCursor().onsuccess = (e) => {
+			store.openCursor(keysFrom(cacheKey(base))).onsuccess = (e) => {
 				const cursor = e.target.result;
 				if (!cursor) return;
 				const v = cursor.value;
@@ -1323,8 +1352,8 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	async function listCachePresent() {
-		return (await listCacheRecords()).filter((record) => record.present);
+	async function listCachePresent(base) {
+		return (await listCacheRecords(base)).filter((record) => record.present);
 	}
 	async function listWithStatusInner(prefix, options = {}) {
 		const norm = (prefix || "").replace(/^\/+|\/+$/g, "");
@@ -1367,7 +1396,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			seq: listingMutationSeq,
 			at: Date.now()
 		};
-		const cacheVersionsAtStart = new Map((await listCacheRecords()).map((record) => [record.path, record.ver ?? null]));
+		const cacheVersionsAtStart = new Map((options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]));
 		const server = await listServer(norm, options);
 		let complete = false;
 		let source = "derived";
@@ -1404,7 +1433,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				source = complete ? "cache" : "derived";
 				updatedAt = snapshot.updatedAt || null;
 			}
-			for (const c of await listCachePresent()) addDerived(c.path, c, !complete);
+			for (const c of await listCachePresent(base)) addDerived(c.path, c, !complete);
 		}
 		for (const op of await listOps()) if (op.method === "DELETE") {
 			const rest = restUnder(op.path);
@@ -1431,7 +1460,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const version = canonicalStorageVersion(res.headers && typeof res.headers.get === "function" ? res.headers.get("ETag") || res.headers.get("etag") || void 0 : void 0);
 		if (res.status === 404) return {
 			value: null,
-			version: void 0
+			version: null
 		};
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		let value;
@@ -1463,21 +1492,21 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				return;
 			}
 			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version);
-			notify(path, data);
+			notify(path, data, READ_DELIVERY);
 		}).catch(() => {});
 	}
-	async function getInner(path, kind = "json") {
+	async function getInner(path, kind = "json", { revalidate = true } = {}) {
 		const cached = await cacheGet(path);
 		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow() && !await hasPendingWrite(path);
 		if (cached && !staleBlobTombstone) {
 			if (cached.present !== false) assertReadKind(path, cached.kind, kind);
-			if (kind !== "blob" && onlineNow()) scheduleRevalidate(path, kind);
+			if (revalidate && kind !== "blob" && onlineNow()) scheduleRevalidate(path, kind);
 			return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path);
 		}
 		if (onlineNow()) try {
-			const data = await fetchValue(path, kind);
+			const { value: data, version } = await fetchValueWithVersion(path, kind, true);
 			const ct = kind === "blob" ? data instanceof Blob ? data.type : null : kind === "text" ? "text/plain;charset=utf-8" : null;
-			await cachePut(path, data, kind, ct);
+			await cachePut(path, data, kind, ct, nextVer(), version);
 			return finalizeRead(await effectiveValue(path, data), kind, ct, path);
 		} catch (e) {}
 		return finalizeRead(await effectiveValue(path, null), kind, null, path);
@@ -1587,7 +1616,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const prev = await cacheGet(path);
 		const kind = prev ? prev.kind : null;
 		const ver = nextVer();
-		await cacheDelete(path, kind, ver);
+		await cacheDelete(path, kind, ver, prev?.serverVersion);
 		let queued;
 		try {
 			queued = await enqueue({
@@ -1612,9 +1641,18 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		};
 	}
 	async function settle(path, writeId) {
+		const awaited = writeId && outcomeKey(writeId);
+		if (awaited) awaitedOutcomes.add(awaited);
+		try {
+			return await settledResult(path, writeId);
+		} finally {
+			awaitedOutcomes.delete(awaited);
+		}
+	}
+	async function settledResult(path, writeId) {
 		await drainNow();
-		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const ops = await listOps();
+		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const stillQueued = writeId ? ops.some((op) => op.ver === writeId || op.seq === writeId) : ops.some((op) => op.path === path);
 		if (outcome && (outcome.state === "rejected" || outcome.state === "conflict")) return {
 			rejected: true,
@@ -1628,16 +1666,20 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			path: outcome.path,
 			writeId: outcome.writeId
 		};
-		if (stillQueued) return {
-			queued: true,
-			path,
-			writeId
-		};
-		return {
+		if (outcome) return {
 			synced: true,
 			path,
 			writeId,
-			version: outcome && outcome.version
+			version: outcome.version
+		};
+		return stillQueued ? {
+			queued: true,
+			path,
+			writeId
+		} : {
+			unconfirmed: true,
+			path,
+			writeId
 		};
 	}
 	function throwIfAborted(signal) {
@@ -1699,6 +1741,12 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			writeId: op.writeId,
 			retryable: false
 		});
+		if (result.unconfirmed) throw new DurableWriteError(`mobius.storage.durableWrite: the result for ${path} is no longer known; read it before saving again`, {
+			code: "unconfirmed",
+			path,
+			writeId: op.writeId,
+			retryable: true
+		});
 		return {
 			durability: result.queued ? "queued" : "synced",
 			path,
@@ -1738,7 +1786,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function subscribeWith(path, cb, getter, kind = "json") {
+	function subscribeWith(path, cb, kind) {
 		if (bridgeSubscribe) {
 			const detachBridge = bridgeSubscribe(kind, path, cb);
 			let active = true;
@@ -1759,15 +1807,18 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			subscribers.set(path, set);
 		}
 		let delivered = false;
-		const wrapped = (v) => {
+		const wrapped = (v, info) => {
 			delivered = true;
-			cb(v);
+			cb(v, info);
 		};
+		wrapped.reload = () => read(path, kind, { revalidate: false }).then((v) => {
+			if (set.has(wrapped)) wrapped(v, CHANGE_DELIVERY);
+		}).catch(() => {});
 		set.add(wrapped);
-		getter(path).then((v) => {
+		read(path, kind).then((v) => {
 			if (set.has(wrapped) && !delivered) {
 				delivered = true;
-				cb(v);
+				cb(v, READ_DELIVERY);
 			}
 		}).catch(() => {});
 		return () => {
@@ -1824,13 +1875,13 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		list,
 		listWithStatus,
 		subscribe(path, cb) {
-			return subscribeWith(path, cb, get, "json");
+			return subscribeWith(path, cb, "json");
 		},
 		subscribeText(path, cb) {
-			return subscribeWith(path, cb, getText, "text");
+			return subscribeWith(path, cb, "text");
 		},
 		subscribeBlob(path, cb) {
-			return subscribeWith(path, cb, getBlob, "blob");
+			return subscribeWith(path, cb, "blob");
 		},
 		async pendingCount() {
 			if (await hasIndexedDb()) return (await listOps()).length;
@@ -1857,6 +1908,8 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				clearTimeout(_signalRetryTimer);
 				_signalRetryTimer = null;
 			}
+			siblings?.close();
+			siblings = null;
 			subscribers.clear();
 			deadLetterListeners.clear();
 			conflictListeners.clear();
@@ -1963,6 +2016,10 @@ function createUseDocument(storage, reactProvider = null) {
 				value: initialValue,
 				base: null,
 				version: null,
+				opSeq: 0,
+				refreshSeq: 0,
+				readFloor: 0,
+				writeTicket: null,
 				chain: Promise.resolve()
 			};
 		}, [path, enabled]);
@@ -1979,7 +2036,7 @@ function createUseDocument(storage, reactProvider = null) {
 			status: enabled ? "loading" : "idle",
 			lastError: null
 		}));
-		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
+		const showValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
 			owner.value = value;
 			setState((previous) => previous.controller === owner ? {
 				controller: owner,
@@ -1988,20 +2045,29 @@ function createUseDocument(storage, reactProvider = null) {
 				lastError
 			} : previous);
 		}, []);
+		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
+			owner.readFloor = owner.opSeq;
+			showValue(owner, value, status, lastError);
+		}, [showValue]);
 		const refresh = React.useCallback(async () => {
 			if (!enabled) return controller.value;
+			const seq = ++controller.opSeq;
+			controller.refreshSeq = seq;
+			const superseded = () => seq !== controller.refreshSeq || seq <= controller.readFloor;
 			try {
 				const loaded = storage.getWithVersion ? await storage.getWithVersion(path, "json") : {
 					value: await storage.get(path),
 					version: void 0
 				};
+				if (superseded()) return controller.value;
 				const next = loaded.value == null ? initialValue : loaded.value;
 				const reconciled = reconcileIdentity(controller.value, next, identity);
 				controller.base = reconciled;
 				controller.version = loaded.version || null;
-				setValue(controller, reconciled, "ready", null);
+				showValue(controller, reconciled, "ready", null);
 				return reconciled;
 			} catch (e) {
+				if (superseded()) throw e;
 				setState((previous) => previous.controller === controller ? {
 					controller,
 					value: controller.value,
@@ -2021,7 +2087,7 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			onError,
-			setValue
+			showValue
 		]);
 		React.useEffect(() => {
 			let alive = true;
@@ -2034,14 +2100,19 @@ function createUseDocument(storage, reactProvider = null) {
 			});
 			if (!enabled) return void 0;
 			refresh().catch(() => {});
-			const unsub = storage.subscribe(path, (next) => {
+			const unsub = storage.subscribe(path, (next, info) => {
 				if (!alive) return;
 				const value = next == null ? initialValue : reconcileIdentity(controller.value, next, identity);
 				controller.base = value;
-				setValue(controller, value, "ready", null);
+				if (info && info.origin === "read") showValue(controller, value, "ready", null);
+				else if (controller.writeTicket != null) {
+					controller.readFloor = Math.max(controller.readFloor, controller.writeTicket);
+					showValue(controller, value, "ready", null);
+				} else setValue(controller, value, "ready", null);
 			});
 			return () => {
 				alive = false;
+				controller.readFloor = controller.opSeq;
 				if (unsub) unsub();
 			};
 		}, [
@@ -2051,14 +2122,14 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			refresh,
-			setValue
+			setValue,
+			showValue
 		]);
 		const update = React.useCallback((fn) => {
 			if (!enabled) return Promise.reject(/* @__PURE__ */ new Error("useDocument is idle; provide a document path before updating"));
 			const run = async () => {
 				let attempt = 0;
-				const previous = controller.value;
-				const mine = fn(previous);
+				const mine = fn(controller.value);
 				setValue(controller, mine, "saving", null);
 				for (;;) {
 					const base = controller.base;
@@ -2079,6 +2150,8 @@ function createUseDocument(storage, reactProvider = null) {
 						merged: reconciled,
 						path
 					}) : makeConflictContext;
+					controller.writeTicket = ++controller.opSeq;
+					controller.readFloor = controller.writeTicket;
 					try {
 						const result = await storage.durableWrite(path, reconciled, {
 							kind: "json",
@@ -2086,11 +2159,13 @@ function createUseDocument(storage, reactProvider = null) {
 							...mode === "cas" && !version ? { ifNoneMatch: true } : {},
 							...conflictContext === void 0 ? {} : { conflictContext }
 						});
+						controller.writeTicket = null;
 						controller.base = reconciled;
 						controller.version = result.version || version || null;
-						setValue(controller, reconciled, result.durability === "queued" ? "saving" : "ready", null);
+						showValue(controller, reconciled, result.durability === "queued" ? "saving" : "ready", null);
 						return result;
 					} catch (e) {
+						controller.writeTicket = null;
 						if (e && e.code === "conflict" && mode === "cas" && attempt < maxRetries) {
 							attempt += 1;
 							continue;
@@ -2125,7 +2200,8 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			onError,
-			setValue
+			setValue,
+			showValue
 		]);
 		const setDoc = React.useCallback((next) => update(() => next), [update]);
 		const visibleState = state.controller === controller ? state : {
@@ -2981,6 +3057,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 					if (quickActions && quickActions.length > 0) msg.quickActions = quickActions;
 					if (guidance) msg.guidance = guidance;
 					if (desktopMedia) msg.desktop = desktopMedia.matches;
+					if (opts.focus === true) msg.focus = true;
 					targetFrame.contentWindow.postMessage(msg, "*");
 				},
 				onAttemptError: (error) => {
@@ -4970,7 +5047,7 @@ function makeKeys() {
 		const viewportWidth = root.clientWidth || window.innerWidth;
 		let bottom = viewportHeight;
 		let right = viewportWidth;
-		let room = Infinity;
+		let room = 1e400;
 		const rootStyle = getComputedStyle(root);
 		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
 		let inViewport = true;
@@ -5093,7 +5170,7 @@ function makeKeys() {
 		}
 		if (spots.size > 0 && typeof requestAnimationFrame === "function") loop = requestAnimationFrame(check);
 	}
-	function pixels(value, maximum = Infinity) {
+	function pixels(value, maximum = 1e400) {
 		return Number.isFinite(value) ? Math.min(maximum, Math.max(0, Math.round(value))) : 0;
 	}
 	function reveal(element, height, from, to) {
@@ -5543,7 +5620,8 @@ const runtimeFeatures = Object.freeze({
 	idleDocument: true,
 	liveRooms: true,
 	navLocation: true,
-	projects: true
+	projects: true,
+	settingsUpdates: true
 });
 function init({ appId, appInstanceId = null, getToken, capabilityContract = null, navLocation = null, waitForNavigationReady = false, frameVisible }) {
 	_visibility.setFrameVisible(frameVisible);

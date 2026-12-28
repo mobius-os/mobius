@@ -1,3 +1,4 @@
+import { workspaceFileLink } from './workspaceFile.js'
 import { isShellLinkId } from './notificationTarget.js'
 import { isSharedBrowserRoute } from './sharedBrowserWorkspace.js'
 import { settingsSectionOrNull } from './settingsSections.js'
@@ -92,6 +93,10 @@ export function parseShellDeepLink(location = globalThis.location) {
   if (/^\/shell\/?$/.test(path) || isSharedBrowserRoute(path)) {
     try {
       const params = new URLSearchParams(location?.search || '')
+      if (!isSharedBrowserRoute(path)) {
+        const filePath = workspaceFileLink({ pathname: path, searchParams: params })
+        if (filePath) return { view: 'file', filePath }
+      }
       const app = params.get('app')
       const chat = params.get('chat')
       const project = params.get('project')

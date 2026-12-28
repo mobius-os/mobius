@@ -12,13 +12,21 @@ import { beginEmbedBootstrap } from './lib/chatEmbedBootstrap.js'
 import { startInstallPromptCapture } from './lib/installPrompt.js'
 import { readInstallPass, withoutInstallPass } from './lib/installPassUrl.js'
 import { safeReturnPath } from './lib/safeReturnPath.js'
-import { clearSignInMarks, recordSignInRedirect, shouldRedirectToMobiusSignIn } from './lib/mobiusSignIn.js'
+import {
+  clearSignInMarks,
+  recordSignInRedirect,
+  rememberSignInReturn,
+  shouldRedirectToMobiusSignIn,
+  takeSignInReturn,
+} from './lib/mobiusSignIn.js'
 import { rememberProjectCopyRequest } from './lib/projectCopies.js'
 import { readStandaloneBoot } from './lib/standaloneBoot.js'
 import { isNativeSignOutAvailable } from './lib/nativeSession.js'
 import { shellReloadNavigationTransitionIsActive } from './lib/shellReloadNavigationTransition.js'
 import { opensDegradedRepairChat } from './lib/errorRecovery.js'
+import { DATA_FLOOR_COPY, refusesOldData } from './lib/dataFloor.js'
 import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
+import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
 
 // These flows are mutually exclusive. Keep setup, login, the full shell, and
@@ -269,6 +277,12 @@ function AppRoot() {
         if (!data?.access_token) throw new Error('MOBIUS_LOGIN_HANDOFF_FAILED')
         setToken(data.access_token)
         clearSignInMarks()
+        // Navigation reads its link when the page loads, so load the link itself.
+        const link = takeSignInReturn()
+        if (link) {
+          window.location.replace(link)
+          return
+        }
         removeSplash()
         try {
           const current = new URL(window.location.href)
@@ -291,6 +305,14 @@ function AppRoot() {
       cancelled = true
     }
   }, [status])
+
+  // Another tab signed in while this one was at mobius.you, so there is nothing
+  // to finish here, but this tab still has its own link to open.
+  useEffect(() => {
+    if (!hasToken || !mobiusLoginSignal) return
+    const link = takeSignInReturn()
+    if (link) window.location.replace(link)
+  }, [hasToken, mobiusLoginSignal])
 
   useEffect(() => {
     if (status === 'mobius-login-error') removeSplash()
@@ -352,6 +374,7 @@ function AppRoot() {
         // Navigate only once the mark that prevents a repeat is stored.
         if (recordSignInRedirect()) {
           mobiusRedirectStarted.current = true
+          rememberSignInReturn(window.location)
           setStatus('mobius-redirect')
           window.location.replace(api.auth.mobius.startUrl())
           return
@@ -365,6 +388,11 @@ function AppRoot() {
     }
   }, [hasToken, setupStatusQuery.isError, setupStatusQuery.isSuccess, setupStatusQuery.data])
 
+  // Neither sign-in nor the shell can work on data this version refused.
+  const oldDataRefused = refusesOldData({
+    setupError: setupStatusQuery.error,
+    version: servedVersionQuery.data,
+  })
   // A token proves that we may load the shell, not that the restored workspace
   // has a frame worth showing. Shell owns that final visual boundary for chats;
   // standalone apps keep their established post-cache-restoration handoff.
@@ -379,11 +407,11 @@ function AppRoot() {
     : null
   useEffect(() => {
     if (!hasToken || status !== 'shell' || isRestoring) return
-    const showingDegradedNotice = Boolean(degradedVariant)
+    const showingDegradedNotice = Boolean(degradedVariant) || oldDataRefused
     if (STANDALONE_APP || shellVisualReady || showingDegradedNotice) {
       void removeSplashWhenOwnedFontsReady()
     }
-  }, [hasToken, isRestoring, shellVisualReady, status, degradedVariant])
+  }, [hasToken, isRestoring, shellVisualReady, status, degradedVariant, oldDataRefused])
 
   if (status === 'loading' || isRestoring) {
     return <RouteLoading />
@@ -402,6 +430,14 @@ function AppRoot() {
       title="Choose the account for this Möbius"
       message="This instance belongs to a different Möbius account. Try again and choose the account that owns it."
       onRetry={retryMobiusLogin}
+    />
+  )
+  if (oldDataRefused) return (
+    // Going back to an earlier version changes the shell too: load it afresh.
+    <StartupError
+      title={DATA_FLOOR_COPY.title}
+      message={DATA_FLOOR_COPY.message}
+      onRetry={() => window.location.reload()}
     />
   )
   if (status === 'setup-error') return (
@@ -451,7 +487,7 @@ function AppRoot() {
     <Suspense fallback={<RouteLoading />}>
       {STANDALONE_APP
         ? <StandaloneApp initialApp={STANDALONE_APP} />
-        : <Shell onInitialVisualReady={markShellVisualReady} />}
+        : <AppExtrasProvider><Shell onInitialVisualReady={markShellVisualReady} /></AppExtrasProvider>}
     </Suspense>
   )
 }

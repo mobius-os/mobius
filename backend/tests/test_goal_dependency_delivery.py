@@ -515,46 +515,6 @@ def test_success_receipt_withdraws_only_its_stale_queue_not_owner_work(db, chat)
   assert [msg["cid"] for msg in chat.pending_messages] == ["owner-followup"]
 
 
-@pytest.mark.parametrize("event", ["completion", "transfer", "ambiguous_old_revision", "ordinary_interrupt", "quiet_backlog"])
-def test_legacy_claim_carrier_cutover_never_retires_transfer_or_ordinary_interrupt(db, chat, event):
-  import json
-  from app.schema_migrations import _retire_legacy_claim_notice_carriers
-  owner = models.Owner(username="legacy-owner", hashed_password="unused")
-  db.add(owner)
-  db.flush()
-  claim = models.AgentWorkClaim(id="legacy-claim", owner_id=owner.id,
-    owner_chat_id=chat.id, owner_run_id="legacy-source", work_key="legacy:action",
-    summary="Action", revision=2,
-    completed_at=None if event == "transfer" else now_naive_utc())
-  db.add(claim)
-  note = models.AgentCoordinationMessage(id="old-notice", room_kind="workspace", room_id=str(owner.id),
-    from_chat_id=chat.id, to_chat_id=chat.id, from_run_id="work-claim:legacy-claim",
-    send_id="revision:1" if event == "ambiguous_old_revision" else "revision:2",
-    send_target_key=chat.id, delivery="interrupt", kind="handoff", body="Claim event")
-  db.add(note)
-  ids = [note.id]
-  if event in {"ordinary_interrupt", "quiet_backlog"}:
-    ordinary = models.AgentCoordinationMessage(id="ordinary", room_kind="workspace", room_id=str(owner.id),
-      from_chat_id=chat.id, to_chat_id=chat.id, from_run_id="ordinary-run", send_id="send",
-      send_target_key=chat.id, delivery="interrupt" if event == "ordinary_interrupt" else "next_turn", body="Keep this note")
-    db.add(ordinary)
-    ids.append(ordinary.id)
-  db.commit()
-  message = {"role": "user", "hidden": True, "kind": "peer_message", "cid": "peer-steer:"+ids[-1],
-    "peer_message_through": {"id": ids[-1], "created_at": now_naive_utc().isoformat()},
-    "content": "<agent_coordination>" + json.dumps({"self_chat_id": chat.id,
-      "messages": [{"id": identity} for identity in ids]}) + "</agent_coordination>", "ts": 1}
-  should_retire = event in {"completion", "quiet_backlog"}
-  get_writer().submit(AppendPending(chat_id=chat.id, run_token="", user_msg=message)).result(timeout=5)
-  _retire_legacy_claim_notice_carriers(db.get_bind())
-  _retire_legacy_claim_notice_carriers(db.get_bind())  # interrupted ledger write is safe
-  db.refresh(chat)
-  assert bool(chat.pending_messages) is not should_retire
-  assert db.query(models.AgentCoordinationMessage).count() == len(ids)
-  # No peer cursor is falsely acknowledged and no durable note is erased.
-  assert not db.query(models.ChatRun).filter(models.ChatRun.peer_message_through_id.is_not(None)).count()
-
-
 def test_provider_success_receipts_exact_dependency_and_kept_side_question_together(db, chat):
   from app import transcript_rows
   from app.chat_writer import AppendSideQuestion
@@ -572,7 +532,7 @@ def test_provider_success_receipts_exact_dependency_and_kept_side_question_toget
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_sweep", ["wait", "dependency"])
 async def test_supervisor_wait_and_dependency_sweeps_survive_each_others_failure(monkeypatch, failed_sweep):
-  from app import broadcast as broadcasts, chat_waits
+  from app import agent_coordination, broadcast as broadcasts, chat_waits
   from tests.test_runtime_supervisors import _supervisors
   broadcast = broadcasts.SystemBroadcast()
   monkeypatch.setattr(broadcasts, "get_system_broadcast", lambda: broadcast)
@@ -588,6 +548,12 @@ async def test_supervisor_wait_and_dependency_sweeps_survive_each_others_failure
       raise RuntimeError("dependency sweep broke")
   monkeypatch.setattr(chat_waits, "sweep_due_waits", waits)
   monkeypatch.setattr(deps, "deliver_pending_dependencies", dependencies)
+  # The loop's next pass also runs the claim-revocation sweep, a real
+  # database write in a worker thread; under load it can outlast the wait for
+  # the next tick. It is not one of the two sweeps under test.
+  async def revocations():
+    pass
+  monkeypatch.setattr(agent_coordination, "recover_work_claim_revocations", revocations)
   supervisors = _supervisors()
   spawn = supervisors._spawn
   def only_wait_loop(name, coroutine):
@@ -639,6 +605,7 @@ def test_source_reconciliation_shares_visited_edges_across_diamond_branches(db, 
   from collections import Counter
   from types import SimpleNamespace
   from app import chat_handoffs
+  from app.chat_handoffs import NextStepOwner
   from app.chat_writer import create_chat
   from app.goal_dependency_sources import dependency_source_blocker
   claims = {}
@@ -663,7 +630,7 @@ def test_source_reconciliation_shares_visited_edges_across_diamond_branches(db, 
   visits = Counter()
   def native(_db, goal):
     visits[goal.id] += 1
-    return SimpleNamespace(progress_owned=False)
+    return SimpleNamespace(next_step_owner=NextStepOwner("none"))
   monkeypatch.setattr(chat_handoffs, 'native_goal_handoffs', native)
   assert dependency_source_blocker(db, db.get(models.GoalDependency, 'edge-0')) == 'owner_not_progressing'
   assert visits['goal-e'] == 1  # Shared leaf edge, not a fresh traversal per branch.
@@ -706,3 +673,24 @@ def test_a_saved_owner_question_notice_is_rebuilt_byte_for_byte():
       "target_kind": row.target_kind, "target_key": row.target_key,
       "outcome": shared}, separators=(", ", ": ")) + "</goal_dependency_result>")
   assert deps.dependency_notice(row) == saved
+
+
+def test_the_delivery_sweep_reads_its_partial_index(client):
+  from sqlalchemy import event
+  from app.database import engine
+
+  statements = []
+
+  def record(_conn, _cursor, statement, parameters, _context, _many):
+    if "FROM goal_dependencies" in statement:
+      statements.append((statement, parameters))
+
+  event.listen(engine, "before_cursor_execute", record)
+  try:
+    deps._select_dependency_deliveries()
+  finally:
+    event.remove(engine, "before_cursor_execute", record)
+  with engine.connect() as conn:
+    statement, parameters = statements[0]
+    plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+  assert any("ix_goal_dependencies_pending_delivery" in row[-1] for row in plan), plan

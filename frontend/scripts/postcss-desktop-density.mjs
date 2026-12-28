@@ -40,7 +40,6 @@ const EVEN_PROPS = new Set([
   'width', 'height', 'min-width', 'min-height', 'inline-size', 'block-size',
   'min-inline-size', 'min-block-size', 'flex-basis', 'flex',
 ])
-const GATE = `:where(html.${DESKTOP_DENSITY_CLASS})`
 // Text never drops below the smallest step of the type scale (11px):
 // 11px stays 11px and 12px becomes 11px, instead of 10px and 11px.
 const TEXT_PROPS = new Set(['font-size', 'font'])

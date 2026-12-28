@@ -100,6 +100,17 @@ test('a handle saved from the guide also refreshes the saved Settings summary', 
   })
 })
 
+test('a new photo is uploaded from memory: Safari sends nothing for a File on disk', async t => {
+  const queryClient = seeded()
+  t.mock.method(globalThis, 'fetch', async () => Response.json(accountWithPhoto()))
+  const append = t.mock.method(FormData.prototype, 'append')
+  await mobiusAccountQueries.uploadAvatar(queryClient, new File(['photo'], 'me.png', { type: 'image/png' }))
+  const [field, value, name] = append.mock.calls[0].arguments
+  assert.deepEqual([field, name, value.type], ['avatar', 'me.png', 'image/png'])
+  assert.equal(value instanceof File, false)
+  assert.equal(await value.text(), 'photo')
+})
+
 test('any identity read refreshes the saved summary, with Settings not open', async t => {
   const queryClient = seeded()
   setShimQueryClient(queryClient)

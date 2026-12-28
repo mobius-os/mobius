@@ -16,6 +16,7 @@ from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
+from app import app_contributions
 from app.manifest_contract import (
   MANIFEST_MAX_BYTES, PUBLIC_SERVICE_REQUESTS_PER_MINUTE, SERVICE_REQUEST_MAX_BYTES,
   accepted_service_max_bytes, accepted_service_route_limits,
@@ -294,6 +295,8 @@ def public_access_declaration_from_contract(
 # its own integer version, so adding (say) camera v2 never forces every storage
 # or microphone consumer onto a new global runtime version.
 NETWORK_DIRECT_CAPABILITY = "network.direct"
+DEVICE_ASSET_CAPABILITY = "device.asset-cache"
+_ASSET_ORIGINS_KEY = "download_origins"
 _DIRECT_ORIGIN_LIMIT = 8
 _ICE_SERVER_LIMIT = 4
 _PUBLIC_HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
@@ -348,6 +351,21 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "default_limits": {},
     "hard_limits": {},
   },
+  # The words themselves, for a component drawn over a new chat; without it
+  # one is told only that something was typed (`appExtras.js` layers).
+  "chat.draft.read": {
+    "version": 1,
+    "kind": "session",
+    "title": "Read what you type in a new chat",
+    "description": (
+      "See the words of a new chat's first message while you write it, so "
+      "what this app draws there can react to them."
+    ),
+    "risk": "messages",
+    "lifecycle": "active_frame",
+    "default_limits": {},
+    "hard_limits": {},
+  },
   "device.storage": {
     "version": 1,
     "kind": "invoke",
@@ -360,7 +378,12 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "default_limits": {"max_bytes": 64 * 1024},
     "hard_limits": {"max_bytes": (1024, 1024 * 1024)},
   },
-  "device.asset-cache": {
+  # The server fetches each file for the shell, so the sites it may contact are
+  # the grant, like `network.direct`'s: the manifest's `origins` names them
+  # (every redirect hop must stay on one), and an omitted list falls back to
+  # the app's own `network.direct` origins, read when needed (see
+  # `device_asset_origins`) so nothing is reachable that was not reviewed.
+  DEVICE_ASSET_CAPABILITY: {
     "version": 1,
     "kind": "session",
     "title": "Store large files on this device",
@@ -379,6 +402,14 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
       "max_asset_bytes": (1 * 1024 * 1024, 1 * 1024 * 1024 * 1024),
       "max_chunk_bytes": (256 * 1024, 16 * 1024 * 1024),
     },
+    # Exact HTTPS origins (`_normalize_direct_origins`); see the note above.
+    # Stored in the contract as `download_origins`, not `origins`: a release
+    # that predates this grant re-parses every stored contract on a metadata
+    # edit and refuses an `origins` list on this capability, which would stop
+    # the owner renaming the app after a rollback. It ignores unknown keys.
+    "origins": "https",
+    "origins_optional": True,
+    "origins_key": _ASSET_ORIGINS_KEY,
   },
   "device.speech-models": {
     "version": 1,
@@ -605,8 +636,12 @@ def normalize_runtime_capabilities(manifest: dict[str, Any]) -> dict[str, Any]:
       "limits": limits,
     }
     if definition.get("origins"):
-      normalize_origins = _ORIGIN_NORMALIZERS[definition["origins"]]
-      entry["origins"] = normalize_origins(capability_id, raw.get("origins"))
+      omitted = raw.get("origins") is None and definition.get("origins_optional")
+      if not omitted:
+        normalize_origins = _ORIGIN_NORMALIZERS[definition["origins"]]
+        entry[definition.get("origins_key", "origins")] = normalize_origins(
+          capability_id, raw.get("origins"),
+        )
     elif "origins" in raw:
       raise ValueError(f"Capability `{capability_id}` does not take origins.")
     normalized[capability_id] = entry
@@ -779,7 +814,9 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
       "credits_manage": bool(perms.get("credits_manage", False)),
       "railway_manage": bool(perms.get("railway_manage", False)),
       "channels_manage": bool(perms.get("channels_manage", False)),
+      "store_review": bool(perms.get("store_review", False)),
       "helper_activity_read": bool(perms.get("helper_activity_read", False)),
+      "use_devices": bool(perms.get("use_devices", False)),
       "location_history_read": bool(perms.get("location_history_read", False)),
     },
     "background": (
@@ -799,6 +836,9 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     "runtime": normalize_runtime_capabilities(manifest),
     "public": normalize_public_access(manifest),
   }
+  contributes = app_contributions.normalize(manifest)
+  if contributes is not None:
+    contract["contributes"] = contributes
   if perms.get("spend_credits"):
     contract["data"]["spend_credits"] = sorted(perms["spend_credits"])
   if perms.get("check_credits_charges"):
@@ -813,6 +853,12 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     # Freeze the reviewed declaration; editable source is never consulted by
     # the model picker or a running agent.
     contract["model_provider"] = deepcopy(manifest["model_provider"])
+  setup = {
+    key: list(items) for key, items in (manifest.get("setup") or {}).items() if items
+  }
+  if setup:
+    # Present only when declared, so other apps keep their review digest.
+    contract["setup"] = setup
   if isinstance(service, dict):
     accepted_service = {
       "id": service.get("id", manifest.get("id")),
@@ -884,23 +930,52 @@ def runtime_declaration_from_contract(
           del declaration[capability_id]
           continue
       declaration[capability_id]["origins"] = origins
+  # A grant's origins stored under another key are the manifest's `origins`
+  # again when the declaration is rebuilt.
+  cache_origins = _granted_origins(contract, DEVICE_ASSET_CAPABILITY, _ASSET_ORIGINS_KEY)
+  if cache_origins and DEVICE_ASSET_CAPABILITY in declaration:
+    declaration[DEVICE_ASSET_CAPABILITY]["origins"] = cache_origins
   return declaration
+
+
+def _granted_origins(
+  contract: dict[str, Any] | None, capability_id: str, key: str = "origins",
+) -> list[str]:
+  """The HTTPS origins a contract's grant for ``capability_id`` names under
+  ``key``, if any."""
+  runtime = contract.get("runtime") if isinstance(contract, dict) else None
+  grant = runtime.get(capability_id) if isinstance(runtime, dict) else None
+  if not isinstance(grant, dict) or grant.get("version") != 1:
+    return []
+  origins = grant.get(key)
+  if not isinstance(origins, list):
+    return []
+  # Re-validate: a stored contract is data, and this feeds a CSP header or the
+  # device-asset relay's host check.
+  try:
+    return _normalize_direct_origins(capability_id, origins)
+  except ValueError:
+    return []
 
 
 def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:
   """The outside origins a contract's ``network.direct`` grant names, if any."""
-  runtime = contract.get("runtime") if isinstance(contract, dict) else None
-  grant = runtime.get(NETWORK_DIRECT_CAPABILITY) if isinstance(runtime, dict) else None
-  if not isinstance(grant, dict) or grant.get("version") != 1:
-    return []
-  origins = grant.get("origins")
-  if not isinstance(origins, list):
-    return []
-  # Re-validate: a stored contract is data, and this feeds a CSP header.
-  try:
-    return _normalize_direct_origins(NETWORK_DIRECT_CAPABILITY, origins)
-  except ValueError:
-    return []
+  return _granted_origins(contract, NETWORK_DIRECT_CAPABILITY)
+
+
+def named_asset_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The download sites a contract's asset grant names itself, if any."""
+  return _granted_origins(contract, DEVICE_ASSET_CAPABILITY, _ASSET_ORIGINS_KEY)
+
+
+def device_asset_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The origins the device-asset relay may fetch for this contract's app.
+
+  A grant that names none falls back to its reviewed ``network.direct``
+  sites, read here rather than copied into the contract; with neither,
+  nothing is reachable.
+  """
+  return named_asset_origins(contract) or direct_network_origins(contract)
 
 
 def agent_tools_from_contract(contract: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -922,6 +997,8 @@ def contract_from_app_state(
   tools: list[dict[str, Any]] | None = None,
   model_provider: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
   agent_access: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
+  setup: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
+  contributes: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
 ) -> dict[str, Any]:
   """Build an accurate contract for an owner-authored local app.
 
@@ -970,9 +1047,11 @@ def contract_from_app_state(
       "credits_manage": bool(contract_grants.get("credits_manage", False)),
       "railway_manage": bool(contract_grants.get("railway_manage", False)),
       "channels_manage": bool(contract_grants.get("channels_manage", False)),
+      "store_review": bool(contract_grants.get("store_review", False)),
       "helper_activity_read": bool(
         contract_grants.get("helper_activity_read", False)
       ),
+      "use_devices": bool(contract_grants.get("use_devices", False)),
       "location_history_read": bool(
         contract_grants.get("location_history_read", False)
       ),
@@ -1024,7 +1103,17 @@ def contract_from_app_state(
     )
   if isinstance(agent_access, dict):
     manifest["agent"] = agent_access
+  if setup is _PRESERVE_ACCEPTED:
+    accepted = getattr(app, "capability_contract", None)
+    setup = accepted.get("setup") if isinstance(accepted, dict) else None
+  if isinstance(setup, dict):
+    manifest["setup"] = setup
   contract = contract_from_manifest(manifest)
+  if contributes is _PRESERVE_ACCEPTED:
+    accepted = getattr(app, "capability_contract", None)
+    contributes = accepted.get("contributes") if isinstance(accepted, dict) else None
+  if isinstance(contributes, dict):
+    contract["contributes"] = deepcopy(contributes)
   if accepted_transfer is not None:
     for key in _TRANSFER_LIMIT_FIELDS:
       contract["service"].pop(key, None)
@@ -1122,6 +1211,9 @@ def _semantic_contract(contract: dict[str, Any]) -> dict[str, Any]:
   normalized = deepcopy(contract)
   normalized.pop("schema", None)
   normalized.pop("offline", None)
+  # Buttons and frames the app adds to Möbius's screens reach nothing its other
+  # grants do not, and it gets what a button is on only when the owner uses it.
+  normalized.pop("contributes", None)
 
   data = normalized.get("data")
   chat_logs = data.get("chat_logs") if isinstance(data, dict) else None
@@ -1146,6 +1238,14 @@ def _semantic_contract(contract: dict[str, Any]) -> dict[str, Any]:
   public = normalized.get("public")
   if isinstance(public, dict) and "storage" in public:
     public["storage"] = storage_grant(public.get("storage"))
+
+  # Compare the sites asset downloads may reach, not just the ones the grant
+  # names: dropping an explicit list falls back to `network.direct`'s sites,
+  # which can be wider.
+  runtime = normalized.get("runtime")
+  cache = runtime.get(DEVICE_ASSET_CAPABILITY) if isinstance(runtime, dict) else None
+  if isinstance(cache, dict):
+    cache[_ASSET_ORIGINS_KEY] = device_asset_origins(normalized)
 
   def prune_closed(value: Any) -> Any:
     if isinstance(value, dict):
@@ -1283,13 +1383,13 @@ _BOOLEAN_GRANTS = {
   "data.manage_skills", "data.github_access", "data.github_connect",
   "data.connections_manage", "data.connect_manage", "data.identity_manage",
   "data.credits_manage", "data.railway_manage", "data.channels_manage",
-  "data.helper_activity_read",
+  "data.store_review", "data.helper_activity_read", "data.use_devices",
   "data.location_history_read", "public.storage.read",
 }
 
 _LIST_GRANTS = {
   "agent.skills", "agent.tools", "data.spend_credits",
-  "data.check_credits_charges", "public.network",
+  "data.check_credits_charges", "public.network", "setup.steps", "setup.apt",
 }
 
 
@@ -1398,7 +1498,7 @@ def _widens(path: str, before: Any, after: Any, after_leaves: dict) -> bool:
     suffix = path.removeprefix(prefix)
     if suffix == "reason":
       return False  # Explanatory copy grants no additional access.
-    if suffix == "origins":
+    if suffix == definition.get("origins_key", "origins"):
       # Dropping a site narrows the grant, down to none (media.call may name no
       # call server); any new site widens it.
       if after is None or after == []:
@@ -1432,11 +1532,11 @@ class _RuntimeManifestUnavailable(Exception):
 
 
 @lru_cache(maxsize=512)
-def _applied_passive_admission(
+def _applied_block_admission(
   app_id: int, runtime_revision: str, compiled_path: str,
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, frozenset[str]]:
   """Digest of one immutable (runtime revision, compiled bundle) pair, and
-  whether that revision also declares chat.blocks.ask.
+  which ways of running in a chat block that revision declares.
 
   Both inputs are content addressed, so the answer can never change for this
   key: a new Apply produces a new revision and bundle name. The editable source
@@ -1448,53 +1548,76 @@ def _applied_passive_admission(
 
   digest = app_bundle_digest(app_id, compiled_path)
   if digest is None:
-    return None, False
+    return None, frozenset()
   try:
     root = runtime_parent(app_id) / runtime_revision
     if not root.is_dir():
       raise _RuntimeManifestUnavailable
     manifest_path = root / "mobius.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
-      return None, False
+      return None, frozenset()
     with manifest_path.open("rb") as handle:
       raw = handle.read(MANIFEST_MAX_BYTES + 1)
     if len(raw) > MANIFEST_MAX_BYTES:
-      return None, False
-    declared = normalize_runtime_capabilities(json.loads(raw))
+      return None, frozenset()
+    manifest = json.loads(raw)
+    runtime = normalize_runtime_capabilities(manifest)
+    components = app_contributions.normalize(manifest)
   except (AppliedRuntimeUnavailable, OSError) as exc:
     raise _RuntimeManifestUnavailable from exc
   except (ValueError, TypeError, AttributeError):
-    return None, False
-  passive = declared.get(PASSIVE_BLOCK_CAPABILITY)
-  if not passive or passive["version"] != 1:
-    return None, False
-  ask = declared.get(PASSIVE_ASK_CAPABILITY)
-  return digest, bool(ask and ask["version"] == 1)
+    return None, frozenset()
+  declared = {
+    name for name in (PASSIVE_BLOCK_CAPABILITY, PASSIVE_ASK_CAPABILITY)
+    if runtime.get(name, {}).get("version") == 1
+  }
+  if _has_frame_component(components):
+    declared.add(FRAME_COMPONENTS)
+  return digest, frozenset(declared)
 
 
-def _granted(app: Any, capability: str) -> bool:
+# How a chat block may run an app, beside the runtime capabilities above.
+FRAME_COMPONENTS = "contributes.frame"
+
+
+def _has_frame_component(contributes: dict[str, Any] | None) -> bool:
+  return bool((contributes or {}).get("components"))
+
+
+def _granted(app: Any, name: str) -> bool:
   contract = getattr(app, "capability_contract", None)
+  if name == FRAME_COMPONENTS:
+    return _has_frame_component(app_contributions.from_contract(contract))
   runtime = contract.get("runtime") if isinstance(contract, dict) else None
-  grant = runtime.get(capability) if isinstance(runtime, dict) else None
+  grant = runtime.get(name) if isinstance(runtime, dict) else None
   return isinstance(grant, dict) and type(grant.get("version")) is int and grant["version"] == 1
 
 
-def _passive_admission(app: Any) -> tuple[str | None, bool]:
-  if not _granted(app, PASSIVE_BLOCK_CAPABILITY):
-    return None, False
+def _block_admission(app: Any) -> tuple[str | None, frozenset[str]]:
+  """The bundle a chat block may run for this app, and in which ways: both the
+  owner's live grant and the applied revision's own declaration are needed."""
   revision = getattr(app, "runtime_revision", None)
   compiled = getattr(app, "compiled_path", None)
-  if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) \
+  wanted = {
+    name for name in (PASSIVE_BLOCK_CAPABILITY, PASSIVE_ASK_CAPABILITY, FRAME_COMPONENTS)
+    if _granted(app, name)
+  }
+  if not wanted or not isinstance(revision, str) \
+      or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) \
       or not isinstance(compiled, str) or not compiled:
-    return None, False
+    return None, frozenset()
   try:
-    return _applied_passive_admission(int(app.id), revision, compiled)
+    digest, declared = _applied_block_admission(int(app.id), revision, compiled)
   except _RuntimeManifestUnavailable:
-    return None, False
+    return None, frozenset()
+  allowed = declared & wanted
+  if PASSIVE_BLOCK_CAPABILITY not in allowed:
+    allowed -= {PASSIVE_ASK_CAPABILITY}
+  return (digest, allowed) if allowed else (None, frozenset())
 
 
-def passive_block_module_digest(app: Any) -> str | None:
-  """Admit passive execution only for accepted, applied opt-in app code.
+def block_module_digest(app: Any) -> str | None:
+  """The compiled code a chat block's frame may run, or None for none.
 
   Local Store capability acceptance may precede source Apply, so neither that
   acceptance nor the editable manifest alone proves the served revision opted
@@ -1502,14 +1625,21 @@ def passive_block_module_digest(app: Any) -> str | None:
   immediate) and the immutable applied declaration, and return the compiled
   content address the frame verifies before evaluating module bytes.
   """
-  return _passive_admission(app)[0]
+  return _block_admission(app)[0]
+
+
+def passive_block_module_digest(app: Any) -> str | None:
+  """Admit passive execution (``chat.blocks.passive``) of that bundle."""
+  digest, allowed = _block_admission(app)
+  return digest if PASSIVE_BLOCK_CAPABILITY in allowed else None
 
 
 def passive_block_ask(app: Any) -> bool:
-  """Admit host-drawn asks on this app's passive blocks.
+  """Admit host-drawn asks on this app's passive blocks."""
+  return PASSIVE_ASK_CAPABILITY in _block_admission(app)[1]
 
-  Exactly as for passive execution: the owner's live chat.blocks.ask grant,
-  the applied revision's own declaration, and passive admission itself.
-  """
-  digest, declared = _passive_admission(app)
-  return bool(digest) and declared and _granted(app, PASSIVE_ASK_CAPABILITY)
+
+def frame_component_digest(app: Any) -> str | None:
+  """Admit the app's own frame components (``app_contributions``)."""
+  digest, allowed = _block_admission(app)
+  return digest if FRAME_COMPONENTS in allowed else None

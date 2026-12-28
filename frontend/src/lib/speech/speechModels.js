@@ -1,14 +1,27 @@
+import { PHONON_ASSETS } from './phononModelAssets.js'
 import { POCKET_TTS_V2_ASSETS } from './speechModelAssets.js'
 
+// Two engines share this catalogue. Phonon reads English: its download is less
+// than half the size of Pocket TTS's and it starts speaking several times
+// sooner. Pocket TTS reads the other languages, because Phonon's models for
+// them may not be used commercially, and it makes every cloned voice, because
+// Phonon can only clone through its maker's online service.
 const LANGUAGE_SPECS = Object.freeze([
-  Object.freeze({ id: 'english', label: 'English', voice: 'alba', voiceLabel: 'Alba' }),
+  Object.freeze({ id: 'english', label: 'English' }),
   Object.freeze({ id: 'german', label: 'German', voice: 'juergen', voiceLabel: 'Jürgen' }),
   Object.freeze({ id: 'italian', label: 'Italian', voice: 'giovanni', voiceLabel: 'Giovanni' }),
   Object.freeze({ id: 'portuguese', label: 'Portuguese', voice: 'rafael', voiceLabel: 'Rafael' }),
   Object.freeze({ id: 'spanish', label: 'Spanish', voice: 'lola', voiceLabel: 'Lola' }),
 ])
 
-const ENGLISH_VOICES = Object.freeze([
+const PHONON_VOICES = Object.freeze([
+  ['harper', 'Harper'], ['hadley', 'Hadley'], ['juniper', 'Juniper'], ['everly', 'Everly'],
+  ['miles', 'Miles'], ['trevor', 'Trevor'], ['maeve', 'Maeve'], ['hugh', 'Hugh'],
+])
+
+// The English voices Phonon replaced. A device that already downloaded one
+// keeps it until its owner removes it; nobody is offered it any more.
+const RETIRED_ENGLISH_VOICES = Object.freeze([
   ['alba', 'Alba'], ['azelma', 'Azelma'], ['cosette', 'Cosette'], ['eponine', 'Eponine'],
   ['fantine', 'Fantine'], ['javert', 'Javert'], ['jean', 'Jean'], ['marius', 'Marius'],
 ])
@@ -18,8 +31,8 @@ const MAX_CLONE_PCM_BYTES = 24_000 * 8 * 2
 const MIN_CLONE_SIGNAL_RMS = 0.001
 const MIN_CLONE_SIGNAL_RANGE = 0.005
 
-function asset(file, id) {
-  const value = POCKET_TTS_V2_ASSETS[file]
+function asset(assets, file, id) {
+  const value = assets[file]
   if (!value) throw new Error(`Missing speech asset: ${file}`)
   return Object.freeze({ id, ...value })
 }
@@ -28,8 +41,8 @@ function enginePackage(language) {
   return Object.freeze({
     key: `pocket-tts-v2-${language.id}-q8-cloning-engine-v1`,
     assets: Object.freeze([
-      asset(`${language.id}-tokenizer.model`, 'tokenizer'),
-      asset(`${language.id}-q8.gguf`, 'model'),
+      asset(POCKET_TTS_V2_ASSETS, `${language.id}-tokenizer.model`, 'tokenizer'),
+      asset(POCKET_TTS_V2_ASSETS, `${language.id}-q8.gguf`, 'model'),
     ]),
   })
 }
@@ -37,63 +50,122 @@ function enginePackage(language) {
 function profilePackage(languageId, voiceId) {
   return Object.freeze({
     key: `pocket-tts-v2-${languageId}-${voiceId}-profile-v1`,
-    assets: Object.freeze([asset(`${languageId}-${voiceId}.safetensors`, 'voice')]),
+    assets: Object.freeze([asset(POCKET_TTS_V2_ASSETS, `${languageId}-${voiceId}.safetensors`, 'voice')]),
   })
 }
 
 export const SPEECH_MODEL_PARTITION = 'speech-v2'
+// The shell picks every speech-model URL, so these hosts are shell-owned rather
+// than reviewed per app. The relay separately accepts only the catalog's exact
+// files (`_SPEECH_MODEL_URLS`, `_PHONON_URLS`) and never reads this list.
+export const SPEECH_MODEL_ORIGINS = Object.freeze(['https://github.com', 'https://huggingface.co'])
 export const SPEECH_MODEL_STORAGE_LIMITS = Object.freeze({
-  max_bytes: 768 * 1024 * 1024,
+  // Room for every engine and voice at once. The Voice app declares the same
+  // amount, which is what a download is checked against.
+  max_bytes: 1024 * 1024 * 1024,
   max_asset_bytes: 256 * 1024 * 1024,
   max_chunk_bytes: 8 * 1024 * 1024,
 })
 
-const engines = Object.freeze(LANGUAGE_SPECS.map((language) => {
+const packageBytes = (pkg) => pkg.assets.reduce((total, item) => total + item.bytes, 0)
+
+const pocketEngines = Object.freeze(LANGUAGE_SPECS.map((language) => {
   const pkg = enginePackage(language)
   return Object.freeze({
     id: `pocket-tts-xn-q8-${language.id}`,
     name: `Pocket TTS · ${language.label}`,
     delivery: 'device',
     languages: Object.freeze([language.label]),
-    storedBytes: pkg.assets.reduce((total, item) => total + item.bytes, 0),
+    storedBytes: packageBytes(pkg),
     package: pkg,
   })
 }))
 
+const phononPackage = Object.freeze({
+  key: 'phonon-31m-english-q8-engine-v1',
+  assets: Object.freeze([
+    asset(PHONON_ASSETS, 'tokenizer.json', 'tokenizer'),
+    asset(PHONON_ASSETS, 'model.q8.gguf', 'model'),
+    asset(PHONON_ASSETS, 'config.json', 'config'),
+  ]),
+})
+const phononEngine = Object.freeze({
+  id: 'phonon-31m-q8-english',
+  name: 'Phonon · English',
+  delivery: 'device',
+  languages: Object.freeze(['English']),
+  storedBytes: packageBytes(phononPackage),
+  package: phononPackage,
+})
+
+// One engine per language reads the offered voices, and one per language
+// clones. They are the same engine everywhere but in English.
+const engines = Object.freeze([
+  phononEngine,
+  ...pocketEngines.filter((engine) => engine.languages[0] !== 'English'),
+])
+const allEngines = Object.freeze([phononEngine, ...pocketEngines])
+const cloningEngineFor = (language) => pocketEngines.find((engine) => engine.languages[0] === language)
+
 export const DEFAULT_SPEECH_ENGINE_ID = engines[0].id
 
-const voiceSpecs = Object.freeze([
-  ...ENGLISH_VOICES.map(([id, label]) => ({ languageId: 'english', language: 'English', id, label })),
-  ...LANGUAGE_SPECS.slice(1).map((item) => ({
-    languageId: item.id, language: item.label, id: item.voice, label: item.voiceLabel,
-  })),
-])
-
-const builtInModels = Object.freeze(voiceSpecs.map((voice) => {
-  const engine = engines.find((item) => item.languages[0] === voice.language)
-  const profile = profilePackage(voice.languageId, voice.id)
-  const profileBytes = profile.assets[0].bytes
+function builtInModel({ id, label, language, engine, engineLabel, profile, retired = false }) {
+  const profileBytes = packageBytes(profile)
   return Object.freeze({
-    id: `pocket-tts-${voice.id}`,
-    name: voice.label,
+    id,
+    name: label,
     engineId: engine.id,
-    engine: 'Pocket TTS v2 · Q8',
-    voice: voice.label,
-    language: voice.language,
-    description: `Private, on-device ${voice.language} voice.`,
+    engine: engineLabel,
+    voice: label,
+    language,
+    description: `Private, on-device ${language} voice.`,
     sampleRate: 24_000,
     temperature: 0.3,
     sharedBytes: engine.storedBytes,
     profileBytes,
     storedBytes: engine.storedBytes + profileBytes,
     packages: Object.freeze([engine.package, profile]),
+    retired,
   })
-}))
+}
+
+const phononModel = ([id, label]) => builtInModel({
+  id: `phonon-${id}`,
+  label,
+  language: 'English',
+  engine: phononEngine,
+  engineLabel: 'Phonon 31M · Q8',
+  profile: Object.freeze({
+    key: `phonon-english-${id}-profile-v1`,
+    assets: Object.freeze([asset(PHONON_ASSETS, `${id}.safetensors`, 'voice')]),
+  }),
+})
+
+const pocketModel = (languageId, language, id, label, options) => builtInModel({
+  id: `pocket-tts-${id}`,
+  label,
+  language,
+  engine: cloningEngineFor(language),
+  engineLabel: 'Pocket TTS v2 · Q8',
+  profile: profilePackage(languageId, id),
+  ...options,
+})
+
+const builtInModels = Object.freeze([
+  ...PHONON_VOICES.map(phononModel),
+  ...LANGUAGE_SPECS.filter((item) => item.id !== 'english')
+    .map((item) => pocketModel(item.id, item.label, item.voice, item.voiceLabel)),
+  ...RETIRED_ENGLISH_VOICES
+    .map(([id, label]) => pocketModel('english', 'English', id, label, { retired: true })),
+])
 
 export const DEFAULT_SPEECH_MODEL_ID = builtInModels[0].id
 
+/** The engine that reads each language's offered voices. */
 export function speechEngines() { return engines }
-export function speechEngine(engineId) { return engines.find((engine) => engine.id === engineId) || null }
+/** The engine that clones a voice in each language. */
+export function cloningSpeechEngines() { return pocketEngines }
+export function speechEngine(engineId) { return allEngines.find((engine) => engine.id === engineId) || null }
 
 function profileStorageError(message, cause, code = 'storage_corrupt') {
   const error = new Error(message, cause ? { cause } : undefined)
@@ -208,7 +280,7 @@ function pcmFingerprint(value) {
 
 function clonedModel(profile) {
   const language = LANGUAGE_SPECS.find((item) => item.id === profile.languageId)
-  const engine = engines.find((item) => item.languages[0] === language.label)
+  const engine = cloningEngineFor(language.label)
   const profileBytes = encodedPcmBytes(profile.pcm16Base64)
   return Object.freeze({
     id: `pocket-tts-clone-${language.id}`,
@@ -366,6 +438,7 @@ export function publicSpeechModel(model) {
     voice: model.voice, language: model.language, description: model.description,
     sampleRate: model.sampleRate, sharedBytes: model.sharedBytes,
     profileBytes: model.profileBytes, storedBytes: model.storedBytes, cloned: Boolean(model.cloned),
+    retired: Boolean(model.retired),
   } : null
 }
 

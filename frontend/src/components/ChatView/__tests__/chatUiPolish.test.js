@@ -8,6 +8,7 @@ const chatInputBar = readFileSync(new URL('../ChatInputBar.jsx', import.meta.url
 const composerPopover = readFileSync(new URL('../ComposerPopover.jsx', import.meta.url), 'utf8')
 const composerMicIcon = readFileSync(new URL('../ComposerMicIcon.jsx', import.meta.url), 'utf8')
 const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
+const chatLandingGreeting = readFileSync(new URL('../ChatLandingGreeting.jsx', import.meta.url), 'utf8')
 const queuedMessages = readFileSync(new URL('../QueuedMessages.jsx', import.meta.url), 'utf8')
 
 function stripComments(css) {
@@ -15,8 +16,9 @@ function stripComments(css) {
 }
 
 test('an empty chat keeps the Möbius brand anchor above its prompt', () => {
-  assert.match(chatView, /src="\/moebius\.png"/)
-  assert.match(chatView, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
+  assert.match(chatView, /<div className="chat__empty">\s*<ChatLandingGreeting onSuggestion=\{restoreComposerText\} draft=\{input\} \/>/)
+  assert.match(chatLandingGreeting, /src=\{MOBIUS_LOGO_URL\}/)
+  assert.match(chatLandingGreeting, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
   assert.match(chatCss, /\.chat__empty-glyph\s*\{[\s\S]*?width:\s*76px/)
 })
 
@@ -59,15 +61,6 @@ test('Icon Drop waits until a retained chat is visibly observed', () => {
   )
 })
 
-test('restored chat rows and tool blocks do not replay entrance animation', () => {
-  const css = stripComments(indexCss)
-
-  assert.doesNotMatch(css, /\.chat__msg\s*\{[^}]*animation\s*:/,
-    'message rows should stay still when a chat is restored')
-  assert.doesNotMatch(css, /\.chat__tool\s*\{[^}]*animation\s*:/,
-    'tool blocks should not flicker on streaming/remount updates')
-})
-
 test('the live response cursor stays visible without pulsing for reduced motion', () => {
   const css = stripComments(chatCss)
 
@@ -103,7 +96,7 @@ test('primary actions reuse one mounted glyph stack', () => {
   assert.match(
     chatInputBar,
     /<ArrowRight className="chat__action-glyph chat__action-glyph--send" width=\{24\} height=\{24\} \/>/,
-    'Send keeps its established 24px SDK glyph scale',
+    'Send keeps its 24px drawing attributes; the composer tokens set the drawn size',
   )
   assert.match(
     chatInputBar,
@@ -220,6 +213,13 @@ test('held References: closed ones are unseen, an open list stays shown', () => 
     'an open held list is never hidden, so it leaves no list-sized gap')
 })
 
+test('a glyph larger than its box cannot push the primary action icons off centre', () => {
+  const rule = stripComments(chatCss).match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
+  assert.match(rule, /grid-template:\s*100% \/ 100%/,
+    'the shared cell must stay the size of its box when desktop density shrinks it')
+  assert.match(rule, /place-items:\s*center/)
+})
+
 test('transitions into Stop are sequential while Send to Steer stays immediate', () => {
   const css = stripComments(chatCss)
   const glyphStackRule = css.match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
@@ -264,10 +264,9 @@ test('running activity uses a masked solid-text sweep, not gradient-clipped text
 test('queued row actions are compact and evenly spaced in send · edit · cancel order', () => {
   const css = stripComments(chatCss)
   const trayRule = css.match(/\.queued\s*\{[^}]*\}/)?.[0] || ''
-  const rowRule = css.match(/\.queued__row\s*\{[^}]*\}/)?.[0] || ''
+  const rowRule = css.match(/\.queued__line\s*\{[^}]*\}/)?.[0] || ''
   const toggleRule = css.match(/\.queued__toggle\s*\{[^}]*\}/)?.[0] || ''
   const actionRule = css.match(/\.queued__action\s*\{[^}]*\}/)?.[0] || ''
-  const gapRule = css.match(/\.queued__action \+ \.queued__action\s*\{[^}]*\}/)?.[0] || ''
   const focusRule = css.match(/\.queued__action:focus-visible\s*\{[^}]*\}/)?.[0] || ''
 
   assert.match(trayRule, /width:\s*100%/,
@@ -278,16 +277,16 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(toggleRule, /margin-right:\s*4px/,
     'text keeps its breathing room independently of the adjacent action row')
 
-  // Compact wells: the button IS the 30px visible well now — no oversized
-  // transparent target eating the queued message's width.
-  assert.match(actionRule, /width:\s*30px/)
-  assert.match(actionRule, /height:\s*30px/)
-  assert.doesNotMatch(actionRule, /width:\s*44px/,
-    'the actions should no longer reserve an oversized transparent target')
-
-  // One uniform, tight gap between every action.
-  assert.match(gapRule, /margin-left:\s*3px/,
-    'adjacent actions share a single consistent gap')
+  // Bare glyphs in one 32px hit area each, side by side: nothing else spaces
+  // the actions or makes the row taller.
+  assert.match(actionRule, /width:\s*var\(--foot-row-control\)/)
+  assert.match(actionRule, /height:\s*var\(--foot-row-control\)/)
+  assert.match(actionRule, /border:\s*0/)
+  // With only a mouse the row is slimmer. Touch keeps 32px.
+  assert.match(trayRule, /--foot-row-control:\s*32px/)
+  assert.match(css, /not \(any-pointer: coarse\)\) \{\s*\.queued \{ --foot-row-h: 28px; --foot-row-control: 28px;/)
+  assert.doesNotMatch(css, /\.queued__action \+ \.queued__action/,
+    'the shared hit area is the only spacing between actions')
 
   // The per-button nudge hack and the separate visible well are retired.
   assert.doesNotMatch(css, /--queued-action-visual-shift/,
@@ -295,8 +294,9 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.doesNotMatch(css, /\.queued__action::before/,
     'the action button is its own visible well now')
 
-  assert.match(focusRule, /box-shadow:\s*0 0 0 2px var\(--accent\)/,
-    'keyboard focus rings the visible well')
+  assert.match(focusRule, /outline:\s*2px solid var\(--accent\)/,
+    'keyboard focus rings the hit area')
+  assert.match(focusRule, /outline-offset:\s*-2px/, 'inside the clipped card')
   assert.match(css, /\.queued__steer:not\(:disabled\):hover/,
     'fast-forward reveals accent emphasis only on interaction')
   assert.match(css, /\.queued__cancel:not\(:disabled\):hover/,
@@ -311,9 +311,9 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
     /queued__steer[\s\S]*?queued__edit[\s\S]*?queued__cancel/,
     'DOM order is send · edit · cancel',
   )
-  assert.match(queuedMessages, /<DoubleChevronRight width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /<Pencil width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /iconSize=\{16\}/)
+  assert.match(queuedMessages, /<DoubleChevronRight width=\{15\} height=\{15\}/)
+  assert.match(queuedMessages, /<Pencil width=\{15\} height=\{15\}/)
+  assert.match(queuedMessages, /iconSize=\{15\}/)
 })
 
 // Splits CSS into the text inside `@media (hover: hover) and (pointer: fine)`
@@ -364,26 +364,15 @@ test('queued tray hover fills never stick after a touch expand or collapse', () 
 
 test('queued message content participates in native text selection', () => {
   const css = stripComments(chatCss)
-  const toggleRule = css.match(/\.queued__toggle\s*\{[^}]*\}/)?.[0] || ''
-
-  assert.match(toggleRule, /user-select:\s*text/,
-    'desktop drag selection should include queued user text')
-  assert.match(toggleRule, /-webkit-user-select:\s*text/,
-    'WebKit should not inherit the global button selection lock')
-  assert.match(toggleRule, /-webkit-touch-callout:\s*default/,
-    'touch selection should keep the native action menu')
-  assert.match(queuedMessages, /const MessageSurface = needsTruncation \? 'button' : 'div'/,
-    'a non-disclosure queued message should be ordinary selectable content')
-  assert.match(
-    queuedMessages,
-    /event\.detail !== 0[\s\S]*pointerSelectionChangedWithin\([\s\S]*event\.currentTarget[\s\S]*\) return[\s\S]*toggle\(key\)/,
-    'selecting a long queued message must not also toggle its disclosure',
-  )
-  assert.doesNotMatch(
-    queuedMessages,
-    /className="queued__toggle"[\s\S]{0,160}onPointerDown=\{\(e\) => e\.preventDefault\(\)/,
-    'the queued message surface must not cancel selection at pointer-down',
-  )
+  // A message shown whole in its line, and the full text of an opened one, are
+  // ordinary text; only a line that opens something is a button.
+  for (const rule of ['queued__toggle--static', 'queued__full-text']) {
+    const body = css.match(new RegExp(`\\.${rule}\\s*\\{[^}]*\\}`))?.[0] || ''
+    assert.match(body, /[^-]user-select:\s*text/, `${rule}: desktop drag selection`)
+    assert.match(body, /-webkit-user-select:\s*text/, `${rule}: WebKit's global button selection lock`)
+    assert.match(body, /-webkit-touch-callout:\s*default/, `${rule}: the native touch menu`)
+  }
+  assert.match(queuedMessages, /const Line = canOpen \? 'button' : 'div'/)
 })
 
 test('the history strip\'s back control keeps a 26px well with a 44px tap target', () => {

@@ -201,20 +201,3 @@ def test_unlink_retains_retry_until_remote_command_stop_is_confirmed(client, aut
     assert grant.revoked_at is not None
     assert grant.remote_status == ("revoked" if directory_status == 204 else "cleanup_pending")
     assert db.get(models.IdentityAccountLink, owner.id) is not None
-
-
-def test_account_migration_preserves_legacy_grant_and_is_idempotent(tmp_path):
-    from sqlalchemy import create_engine, inspect, text
-    from app.schema_migrations import _add_browser_account_grants
-    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE browser_access_grants (id VARCHAR(64) PRIMARY KEY, label TEXT, epoch INTEGER)"))
-        conn.execute(text("INSERT INTO browser_access_grants VALUES ('legacy', 'Existing recipient', 4)"))
-    _add_browser_account_grants(engine)
-    _add_browser_account_grants(engine)
-    with engine.connect() as conn:
-        row = conn.execute(text("SELECT id, label, epoch, kind, issuer, subject FROM browser_access_grants")).one()
-        assert tuple(row) == ('legacy', 'Existing recipient', 4, 'invitation', None, None)
-    pending = {c['name'] for c in inspect(engine).get_columns('browser_account_pending')}
-    assert pending == set(access.BrowserAccountPending.__table__.columns.keys())
-    engine.dispose()

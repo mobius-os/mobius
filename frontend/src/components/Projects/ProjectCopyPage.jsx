@@ -1,6 +1,7 @@
 /* A public copy link explains independent ownership before sending the recipient to their Möbius. */
 import { useEffect, useState } from 'react'
 import { copyByteLabel, projectCopyDestination, readPublicProjectCopy } from '../../lib/projectCopies.js'
+import Button from '../ui/Button.jsx'
 import './ProjectCopy.css'
 
 export default function ProjectCopyPage() {
@@ -28,15 +29,15 @@ export default function ProjectCopyPage() {
   return <main className="project-copy-page"><article className="project-copy">
     <h1>{copy ? `Make ${copy.name} your own` : 'A project to make your own'}</h1>
     {!copy && !error && <p role="status">Checking the copy link…</p>}
-    {error && <div role="alert"><p className="project-copy__error">{error}</p><button onClick={() => setAttempt(value => value + 1)}>Check again</button></div>}
+    {error && <div role="alert"><p className="project-copy__error">{error}</p><Button variant="outline" onClick={() => setAttempt(value => value + 1)}>Check again</Button></div>}
     {copy && <>
       <p>Save an editable copy in your own Möbius. Change it however you like—the original project won’t change, and you won’t receive its later updates.</p>
       <p>No GitHub account needed.</p>
       <details><summary>{copy.files.length} project files · {copyByteLabel(copy.total_bytes)}</summary><div className="project-copy__files">{copy.files.map(file => <div key={file.path}><span>{file.path}</span><small>{copyByteLabel(file.size)}</small></div>)}</div></details>
       <section><h2>Where is your Möbius?</h2><p>Enter the address you normally use to open your own Möbius. You’ll review this copy there before saving anything.</p>
-        <form onSubmit={continueToMobius}><label htmlFor="project-copy-destination">Your Möbius address</label><input id="project-copy-destination" type="url" inputMode="url" autoComplete="url" required placeholder="https://your-mobius.example" value={address} onChange={event => { setAddress(event.target.value); setAddressError('') }} />
+        <form onSubmit={continueToMobius}><label htmlFor="project-copy-destination">Your Möbius address</label><input id="project-copy-destination" className="m-input" type="url" inputMode="url" autoComplete="url" required placeholder="https://your-mobius.example" value={address} onChange={event => { setAddress(event.target.value); setAddressError('') }} />
           {addressError && <p className="project-copy__error" role="alert">{addressError}</p>}
-          <button className="project-copy__primary" type="submit">Continue to my Möbius</button>
+          <Button type="submit" size="lg">Continue to my Möbius</Button>
         </form>
       </section>
       <p className="project-copy__boundary">Only save projects from someone you trust. Nothing is installed or run by opening this link. This is a separate copy, not an invitation to work on the original.</p>

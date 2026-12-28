@@ -61,12 +61,59 @@ Then start Möbius and free space. While storage is critical, Möbius defers
 every new turn; use **Continue anyway** on a chat paused for storage to let
 its agent run and free the space.
 
+If Möbius still will not start, or no agent can run, free more from the shell.
+Take these steps in order and stop as soon as Möbius starts and a chat can run
+a turn: the agent can then find what else can go.
+
+1. **Project build downloads.** Skip this while a project is building. The next
+   build fetches them again.
+
+   ```bash
+   find /data/run/project-build-cache -mindepth 1 -delete
+   ```
+
+2. **One chat's browser data.** It includes website sign-ins made in that
+   chat's browser. List the profiles and the browsers now running:
+
+   ```bash
+   du -h --max-depth=1 /data/agent-browser-profiles | sort -h
+   pgrep -af agent-browser-profiles
+   ```
+
+   Delete only a `chat-` folder followed by a full chat id, for a chat that is
+   not running and whose folder is in no line of the second list. Any other
+   name, `chat-qa` for example, is a named session: keep it. If you cannot tell,
+   skip this step.
+
+   ```bash
+   rm -rf /data/agent-browser-profiles/chat-<chat-id>
+   ```
+
+3. **One chat's working files.** These can include code changes saved nowhere
+   else, also in a chat that waits for the owner's answer. Look inside first and
+   copy anything still needed off the server.
+
+   ```bash
+   du -h --max-depth=1 /data/agent-scratch | sort -h
+   ls -lA /data/agent-scratch/<chat-id>
+   ```
+
+   Then, for a chat that is not running:
+
+   ```bash
+   rm -rf /data/agent-scratch/<chat-id>
+   ```
+
+Delete nothing else by hand. Everything else under `/data` can be the only copy
+of something: chats, apps, sign-ins, keys, published sites, backups or
+unpublished work.
+
 ## Host-owned container replacement
 
 A container recreation is not an ordinary server restart. Use the Settings
 replacement controller; never `docker restart` or force-recreate the container
-by hand, because that bypasses the handoff that parks active chats and falls
-back to manual Resume after boot.
+by hand, because that bypasses the handoff that lets active chats pause
+cleanly and verifies the replacement.
 
 ---
 

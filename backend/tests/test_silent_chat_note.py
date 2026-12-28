@@ -612,3 +612,22 @@ async def test_a_turn_ended_under_the_chat_lock_does_not_wait_for_its_saves(chat
   [logged] = _runs_logged(chat)
   assert logged["applied"] == 0
   assert "read the note before writing it again" in logged["failures"][0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_projects_agent_only_names_its_change(chat, db, monkeypatch):
+  from app import project_history
+  monkeypatch.setattr(project_history, "_titles", {})
+  _start(chat, "silent-shared")
+  bc = _Recorder(chat.id)
+  sink = ChatEventSink(bc, chat.id, run_token="silent-shared", provider_id="claude",
+                       silent_chat_note=True, names_change_only=True)
+  body = '{"title": "Taken over", "digest_entry": "From a guest.", "project_change": "Added an order form"}'
+  sink.publish({"type": "text", "content": f"Done.\n{START}\n{body}\n{END}\n", "text_item_id": "msg_1:0"})
+  await sink._settle_silent_notes(transition_lock_held=False)
+  assert project_history._titles == {chat.id: "Added an order form"}
+  assert _shown_text(bc).strip() == "Done."
+  db.expire_all()
+  # A member's private chat does not exist for the owner: not among her notes either.
+  assert not note_path(get_settings().data_dir, chat.id).exists()
+  assert db.get(models.Chat, chat.id).title != "Taken over"

@@ -105,9 +105,14 @@ import {
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
+import ComposerExtras, { composerItem } from '../AppExtras/ComposerExtras.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { part } from '../AppExtras/part.jsx'
+import { composerSlot, openExtra } from '../../lib/openedExtras.js'
 import {
   SLASH_COMMANDS,
   applySlashCommand,
+  appSlashCommands,
   chatCommandRejection,
   matchSlashCommands,
   mobiusChatCommand,
@@ -127,6 +132,8 @@ import { useQuery } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { filePasteNeedsDefaultPrevented, pastedFiles } from './pasteUpload.js'
+import { copiedPhoto } from './copiedPhoto.js'
+import CopiedPhotoOffer from './CopiedPhotoOffer.jsx'
 import { hasSendablePayload } from './composerSubmission.js'
 import {
   assistantClipboardText,
@@ -164,7 +171,7 @@ function draftLeadsWithCommand(text) {
  *  button (queue-another) still wins over both.
  *
  *  Send, Steer, and Stop are states of the same primary action. They
- *  deliberately share the `primary` key so React preserves the 40px action
+ *  deliberately share the `primary` key so React preserves the action
  *  target. Its glyph stack stays mounted so CSS can finish the directional
  *  glyph before Stop appears, without timing state in React. Send → Steer
  *  remains immediate. Mic stays distinct as the idle input affordance. */
@@ -179,7 +186,7 @@ export function PrimaryActionGlyphs({ action }) {
 }
 
 export function PrimaryAction({
-  sending, listening, hasInput, hasUploading, showSteer, steerReady,
+  sending, stopReady = true, listening, hasInput, hasUploading, showSteer, steerReady,
   submissionBlocked, questionBlocked, savesQueued = false, queuedEditBlocked = false, resendsHistory = false,
   onSubmit, onStop, onSteer, onToggleVoice,
 }) {
@@ -226,6 +233,8 @@ export function PrimaryAction({
         onTouchEnd={(e) => { e.preventDefault(); onStop() }}
         onClick={onStop}
         aria-label="Stop"
+        // A disabled button still gets touchend; the caller refuses it.
+        disabled={!stopReady}
       >
         <PrimaryActionGlyphs action="stop" />
       </button>
@@ -291,6 +300,8 @@ export function PrimaryAction({
  *                        second argument as onSubmit
  *   inputRef           — for caller to focus/blur (e.g. dismiss keyboard)
  *   sending            — agent is currently streaming
+ *   stopReady          — false while a returning chat checks its turn: Stop
+ *                        keeps its place but does not act yet
  *   listening          — voice input active
  *   listeningRef       — synchronous mirror of voice input state
  *   onManualVoiceEdit  — rebases live dictation onto an owner-edited value
@@ -302,7 +313,8 @@ export function PrimaryAction({
  *   showSteer          — true as soon as queued work exists for a live turn;
  *                        drives the Steer-vs-Stop identity without waiting for
  *                        the queue persistence round-trip.
- *   steerReady         — false only while a steer tap is already in flight.
+ *   steerReady         — false while a steer tap is already in flight, or
+ *                        while a returning chat checks its turn.
  *   canRequestSteer    — true when the keyboard shortcut may ask the
  *                        existing steer handler to reconcile/steer queued
  *                        messages, even before the visual fast-forward gate
@@ -335,7 +347,13 @@ export function PrimaryAction({
  *   messageHistory     — sent owner messages as composerHistory entries,
  *                        oldest first (composerHistoryFromMessages).
  *   queuedMessages     — visible queued rows; ↑ and the pencil open them here.
- *   onSaveQueued       — the queue's save, (cid, text) → outcome string.
+ *   onSaveQueued       — the queue's save, (cid, text, chips) → outcome string.
+ *   queuedEditFiles    — the files of queued messages, one chip each with the
+ *                        message's cid as `group`; `saved` marks a file already
+ *                        on the message (useQueuedEditFiles). While one is open
+ *                        here its chips replace the draft's in the tray.
+ *   onRemoveQueuedEditFile — takes one of those chips off, by chip.
+ *   onDiscardQueuedEditFiles — drops a message's unsaved file changes, by cid.
  *   draftAside         — { set, take }: keeps the draft stored while history
  *                        shows another message, and hands it back.
  *   queuedComposerRef  — caller-owned ref. The bar installs
@@ -352,8 +370,9 @@ export function PrimaryAction({
  * The bar does NOT own send state — ChatView's doSend handles that.
  * The bar's only job: composition + the Send/Stop/Mic resolution.
  */
-export default function ChatInputBar({
+function ChatInputBar({
   chatId,
+  hidden = false,
   input,
   onInputChange,
   onInputIntent,
@@ -361,6 +380,7 @@ export default function ChatInputBar({
   onSubmitSteer,
   inputRef,
   sending,
+  stopReady = true,
   listening,
   listeningRef,
   onManualVoiceEdit,
@@ -390,11 +410,13 @@ export default function ChatInputBar({
   onSaveQueued,
   queuedEditFiles = [],
   onRemoveQueuedEditFile,
+  onDiscardQueuedEditFiles,
   draftAside,
   queuedComposerRef,
   onQueuedInComposerChange,
   provider,
   projectRef = null,
+  onInternalNav,
 }) {
   const fileInputRef = useRef(null)
   const pendingComposerCaretRef = useRef(null)
@@ -421,7 +443,8 @@ export default function ChatInputBar({
   // restore), so the same text coming back later never reopens the menu.
   if (slashPrefixDraft !== null && slashPrefixDraft !== input) setSlashPrefixDraft(null)
   const slashPrefixing = slashPrefixDraft !== null && input !== ''
-  const slashCandidates = slashPrefixing ? matchSlashCommands('/') : matchSlashCommands(input)
+  const appCommands = appSlashCommands(useAppExtras().actions('composer'))
+  const slashCandidates = matchSlashCommands(slashPrefixing ? '/' : input, appCommands)
   const slashMatches = visibleSlashCommands(slashCandidates, {
     focused: slashInputFocused,
     dismissed: slashDismissed,
@@ -561,23 +584,26 @@ export default function ChatInputBar({
     slashTriggerRef.current = () => {
       setSlashDismissed(false)
       if (!input) composerChangeRef.current('/')
-      else if (matchSlashCommands(input).length === 0 && !draftLeadsWithCommand(input)) {
+      else if (slashCandidates.length === 0 && !draftLeadsWithCommand(input)) {
         setSlashPrefixDraft(input)
       }
       focusComposerElement(inputRef?.current)
     }
     return () => { slashTriggerRef.current = null }
-  }, [slashTriggerRef, input, inputRef])
-  const editingFiles = openedQueuedKey ? queuedEditFiles.filter(file => file.group === openedQueuedKey) : []
+  }, [slashTriggerRef, input, inputRef, slashCandidates.length])
+  // Once the open message starts, its own files went with it; only files added
+  // in this edit are still the owner's to place.
+  const openedStarted = composerHistory.position?.kind === 'started'
+  const editingFiles = openedQueuedKey
+    ? queuedEditFiles.filter(file => file.group === openedQueuedKey && !(openedStarted && file.saved))
+    : []
   const activeFiles = openedQueuedKey ? editingFiles : pendingFiles
-  const startedWithFiles = composerHistory.position?.kind === 'started' && editingFiles.length > 0
+  const startedWithFiles = openedStarted && editingFiles.length > 0
   const backToDraft = useCallback(() => {
     if (composerHistory.saving) return
-    for (const file of queuedEditFiles) {
-      if (file.group === openedQueuedKey) onRemoveQueuedEditFile?.(file.id)
-    }
+    if (openedQueuedKey) onDiscardQueuedEditFiles?.(openedQueuedKey)
     escape()
-  }, [composerHistory.saving, escape, openedQueuedKey, queuedEditFiles, onRemoveQueuedEditFile])
+  }, [composerHistory.saving, escape, openedQueuedKey, onDiscardQueuedEditFiles])
 
   // The queue tray is ChatView's sibling of this bar; its pencil, × and Stop
   // editing reach the box through this caller-owned ref, like
@@ -661,6 +687,7 @@ export default function ChatInputBar({
         e.preventDefault()
       }
       onAddFiles?.(files)
+      copiedPhoto.forget()
       return
     }
 
@@ -739,6 +766,14 @@ export default function ChatInputBar({
 
   function acceptSlashCommand(command) {
     if (!command || !slashCommandUsable(command)) return
+    if (command.extra) {
+      // An app's button works on the draft; the typed "/name" is not part of it.
+      const draft = slashPrefixing ? input : ''
+      if (!slashPrefixing) handleComposerChange('')
+      else setSlashPrefixDraft(null)
+      openExtra(composerSlot(chatId), command.extra, composerItem(chatId, draft))
+      return
+    }
     const value = slashCommandValue(command)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
@@ -902,6 +937,8 @@ export default function ChatInputBar({
   const historyKeyHintId = `composer-history-keys-${chatId}`
 
   return (
+    // Beside the form, not in it: an app's own form must never send the draft.
+    <><ComposerExtras chatId={chatId} hidden={hidden} draft={input} onDraftChange={handleComposerChange} onInternalNav={onInternalNav} />
     <form className="chat__form" onSubmit={handleSubmit}>
       {!attachmentsDisabled && (
         <input
@@ -961,6 +998,8 @@ export default function ChatInputBar({
         touch={touchPrimary}
         onBack={backToDraft}
       />
+      {/* A keyboard has its own paste keys; a phone has no quick way. */}
+      {touchPrimary && !attachmentsDisabled && <CopiedPhotoOffer key={chatId} onAddFiles={onAddFiles} />}
       <div className="chat__input-row">
         {leftButtons}
         <div className={`chat__pill${hasFiles ? ' chat__pill--with-attach' : ''}${hasFiles && composerHistory.browsing && !openedQueuedKey ? ' chat__pill--draft-aside' : ''}`}>
@@ -968,7 +1007,9 @@ export default function ChatInputBar({
             <FileChips
               files={activeFiles}
               disabled={composerHistory.saving}
-              onRemove={openedQueuedKey ? onRemoveQueuedEditFile : onRemoveFile}
+              onRemove={openedQueuedKey
+                ? id => onRemoveQueuedEditFile?.(editingFiles.find(file => file.id === id))
+                : onRemoveFile}
               chatId={chatId}
             />
           )}
@@ -1014,6 +1055,7 @@ export default function ChatInputBar({
             {rightButtons}
             <PrimaryAction
               sending={sending}
+              stopReady={stopReady}
               listening={listening}
               hasInput={hasInput}
               hasUploading={hasBlockingFiles}
@@ -1032,6 +1074,8 @@ export default function ChatInputBar({
           </div>
         </div>
       </div>
-    </form>
+    </form></>
   )
 }
+
+export default part('composer', ChatInputBar)

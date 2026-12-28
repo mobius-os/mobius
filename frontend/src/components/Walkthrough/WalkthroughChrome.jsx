@@ -3,6 +3,7 @@
 import { PrimaryActionGlyphs } from '../ChatView/ChatInputBar.jsx'
 import ComposerMicIcon from '../ChatView/ComposerMicIcon.jsx'
 import { AppsNavIcon, NewChatNavIcon, ProjectsNavIcon, SearchNavIcon, SettingsNavIcon } from '../navigationIcons.js'
+import { MOBIUS_LOGO_URL, publicFileUrl } from '../../lib/publicFile.js'
 
 /* The composer's round button as the real chat shows it: a microphone when idle, an arrow once there
    is something to send, and the red stop square while the agent is working. Decorative here. */
@@ -19,8 +20,8 @@ export function ComposerAction({ kind }) {
 export function MobiusMenu() {
   return <nav className="wt-menu" aria-hidden="true">
     <div className="wt-menu__brand">
-      <img className="shell__logo" src="/moebius.png" alt="" width="28" height="28" draggable={false} />
-      <img className="wt-menu__pumpkin" src="/walkthrough/halloween-mobius.svg" alt="" width="28" height="28" draggable={false} />
+      <img className="shell__logo" src={MOBIUS_LOGO_URL} alt="" width="28" height="28" draggable={false} />
+      <img className="wt-menu__pumpkin" src={publicFileUrl('walkthrough/halloween-mobius.svg')} alt="" width="28" height="28" draggable={false} />
       <span className="shell__wordmark">Möbius</span>
       <span className="wt-menu__search"><SearchNavIcon width={20} height={20} /></span>
     </div>

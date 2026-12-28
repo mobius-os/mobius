@@ -117,6 +117,11 @@ written exactly as before and the engine only logs where it would differ.
 ## Tests
 
 The required PR checks live in `.github/workflows/test.yml`; the commands below mirror them.
+A pull request runs only the suites its files can affect
+(`scripts/ci-test-scope.sh`); the merge queue runs all of them. The browser
+suite is not a pull request or merge queue check:
+`.github/workflows/browser-tests.yml` runs it on `main` once a day and keeps one
+issue open while it fails.
 After protected merges, `.github/workflows/main-image.yml` publishes the
 prebuilt `ghcr.io/mobius-os/mobius:main` Railway image without repeating the
 test suite.
@@ -124,17 +129,22 @@ test suite.
 ## Stable releases
 
 `stable` is a protected branch that receives reviewed releases of `main`. A
-release is a version tag on it. Instances do not read Stable releases yet.
+release is a version tag on it. New self-hosted installs follow Stable; the
+owner chooses Latest or Stable in Settings › Updates › Version. Instances on
+Railway follow `main`.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.
+   Neither its checks nor the queue run the browser suite: look at the latest
+   Browser tests run on `main` first, or for a release branch start that
+   workflow on it.
 2. Add it to the merge queue. The queue tests the merged tree and adds it as a
    merge commit, so `stable` keeps the history of `main`. `main-image.yml`
    publishes the image of the commit that `stable` points at after the queue's
    update and records the digest that passed its launcher proof. It publishes
    only when every check that the rules of `stable` require passed in the
-   queue's test run of that exact commit; jobs that are not required, such as
-   the browser suite, neither hold it back nor count. When the
+   queue's test run of that exact commit; jobs that are not required neither
+   hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
 3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
@@ -216,29 +226,34 @@ append-only function in `backend/app/schema_migrations.py`; never edit a
 function already registered in `_SCHEMA_MIGRATIONS`, because upgraded
 installations have recorded that exact history and will not run it again.
 Migration numbers strictly increase: after rebasing, renumber concurrent work
-rather than creating two entries with the same numeric prefix.
+rather than creating two entries with the same numeric prefix. Declare indexes
+and constraints on the model; schema SQLAlchemy cannot express (FTS tables,
+triggers) goes in `backend/app/schema_baseline.py` for new databases, plus a
+migration for existing ones.
 
-Test both a fresh database and an upgrade whose ledger already contains every
-earlier migration. `backend/tests/fixtures/schema_0013.sql` is deliberately
-frozen previous-release input; never regenerate it from current metadata,
-which would make a missing `ALTER TABLE` invisible. Advance that fixture only
-as an explicit release-baseline change. The upgrade contract runs production's
-`create_all` → migrations order twice, requires an idempotent ledger, and then
-requires `mapped_schema_gaps()` to be empty.
+Test both a fresh database and an upgrade from the upgrade floor.
+`backend/tests/fixtures/schema_v0_0_4.sql` is a real new database of the floor
+release with its ledger, deliberately frozen; never regenerate it from current
+metadata, which would make a missing `ALTER TABLE` invisible. It changes only
+when the floor is raised (COMPATIBILITY.md, "Raising the upgrade floor"). The
+upgrade contract runs production's `create_all` → migrations order twice,
+requires an idempotent ledger, and then requires `mapped_schema_gaps()` to be
+empty; `test_schema_baseline.py` requires a new database to match the upgraded
+one by meaning.
 
 The history gate compares migration-owned code with the target branch itself:
 published functions and their local helpers cannot change, and new versions
-can only append. New migrations must also be self-contained; importing mutable
-runtime ``app`` modules makes historical behavior drift with unrelated code.
-Three named legacy migrations predate that boundary and are grandfathered,
-but no new exception should be added. Before sharing any schema change, run
-the dependency-free history gate against the branch you will target and the
-fast contracts; before landing it, run the full backend suite:
+can only append. Only migrations whose IDs the target branch lists in
+`FLOOR_MIGRATIONS` may be deleted, and that list only grows. New migrations
+must also be self-contained; importing mutable runtime ``app`` modules makes
+historical behavior drift with unrelated code. Before sharing any schema
+change, run the dependency-free history gate against the branch you will
+target and the fast contracts; before landing it, run the full backend suite:
 
 ```bash
 python3 backend/scripts/check-schema-migrations.py --against origin/main
 scripts/test.sh --fast
-scripts/wt-pytest.sh backend/tests/test_db_migrations.py -q
+scripts/wt-pytest.sh backend/tests/test_db_migrations.py backend/tests/test_schema_baseline.py -q
 ```
 
 A boot whose migrations fail or whose mapped tables/columns remain incomplete
@@ -309,13 +324,23 @@ returning always preserves the exact visible anchor and never restores
 auto-scroll to a newer tail. New send and lifecycle paths must use the shared
 state machine rather than deriving intent from geometry alone.
 
-**End-to-end (Playwright).** Comprehensive browser checks run in GitHub for pull
-requests. For broad or risky work, select **Draft** in Contribute and use
-**Send PR** (or **Update PR**). Contribute publishes the exact reviewed branch
-and opens or updates a draft pull request; it does not merge anything. Let the
-hosted pull-request checks run, then use **Request review** once they are green.
-From another checkout whose branch is already on GitHub, the equivalent manual
-command is:
+**End-to-end (Playwright).** The browser suite runs on `main` once a day. When a
+change edits a browser test or could break one, start the Browser tests workflow
+on its branch before merging. It runs only in `mobius-os/mobius`, not in a fork:
+
+```bash
+gh workflow run browser-tests.yml -R mobius-os/mobius --ref <branch>
+```
+
+For broad or risky work, select **Draft** in Contribute and use **Send PR** (or
+**Update PR**). Contribute publishes the exact reviewed branch and opens or
+updates a draft pull request; it does not merge anything. Let the hosted
+pull-request checks run, then use **Request review** once they are green. To run
+those checks, which include no browser test, on a branch already in your fork:
+
+```bash
+gh workflow run test.yml -R <your-login>/mobius --ref <branch>
+```
 
 Forks inherit every workflow file from upstream even though Contribute enables
 only `test.yml`. Therefore `test.yml` is the sole fork-runnable workflow: every
@@ -333,10 +358,6 @@ sync a proven-behind fork when the Tests workflow needs its current default
 branch, then push the exact reviewed commit. Existing partial credentials are
 rejected before any GitHub write so the owner can reconnect once through the
 same path.
-
-```bash
-gh workflow run test.yml -R <your-login>/mobius --ref <branch>
-```
 
 Do not point raw Playwright, an auth setup, or a preview proxy at a live Möbius
 backend. For a rare local reproduction, first commit the exact revision, then

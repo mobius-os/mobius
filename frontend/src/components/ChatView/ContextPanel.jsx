@@ -7,6 +7,7 @@ import { chatQueries } from '../../hooks/queries.js'
 import { formatRoundedTokenCount } from './brainUsage.js'
 import { contextBreakdown, suggestsCompaction } from './contextBreakdown.js'
 import useContextTokens from './hooks/useContextTokens.js'
+import './ChatUsageInspector.css'
 import './ContextPanel.css'
 
 const PROVIDER_LABELS = { claude: 'Claude', codex: 'Codex', mobius: 'Möbius' }
@@ -129,7 +130,7 @@ export default function ContextPanel({
         <p>The context breakdown couldn’t load. Check your connection and try again.</p>
         <button
           type="button"
-          className="ctx__retry"
+          className="cui__retry"
           onClick={() => sizes.refetch()}
           disabled={sizes.isFetching}
         >
@@ -156,7 +157,7 @@ export default function ContextPanel({
   }
 
   return (
-    <div className="ctx__overlay" role="presentation" onClick={() => onClose?.()}>
+    <div className="cui__overlay" role="presentation" onClick={() => onClose?.()}>
       <div
         ref={dialogRef}
         className="ctx"
@@ -166,16 +167,16 @@ export default function ContextPanel({
         tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
-        <header className="ctx__head">
+        <header className="cui__head">
           <div>
-            <h2 id="ctx-title" className="ctx__title">Context</h2>
-            <p className="ctx__subtitle">What fills this chat’s context window.</p>
+            <h2 id="ctx-title" className="cui__title">Context</h2>
+            <p className="cui__subtitle">What fills this chat’s context window.</p>
           </div>
           {onClose && (
             <button
               ref={closeRef}
               type="button"
-              className="ctx__close"
+              className="cui__close"
               onClick={onClose}
               aria-label="Close context"
             >

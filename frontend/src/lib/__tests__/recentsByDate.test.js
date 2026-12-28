@@ -10,6 +10,7 @@ import {
   setRecentsGroupCollapsed,
   startOfLocalDay,
   useLocalDayStart,
+  useRecentsByDate,
   withRecentsDateHeadings,
 } from '../../components/Drawer/recentsByDate.js'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
@@ -86,6 +87,14 @@ test('unknown stored group names are ignored', () => {
   assert.deepEqual([...readCollapsedRecentsGroups(store)], ['week'])
 })
 
+test('a list with its own key remembers its collapsed groups apart from the sidebar\'s', () => {
+  const store = memoryStore()
+  setRecentsGroupCollapsed('earlier', true, store)
+  setRecentsGroupCollapsed('week', true, store, 'projects')
+  assert.deepEqual([...readCollapsedRecentsGroups(store)], ['earlier'])
+  assert.deepEqual([...readCollapsedRecentsGroups(store, 'projects')], ['week'])
+})
+
 test('the group holding a given chat is found so it can be opened for the active chat', () => {
   const rows = sampleRows()
   assert.equal(recentsDateGroupContaining(rows, e => e.item.stamp, e => e.item.id === 2, now), 'week')
@@ -138,4 +147,30 @@ test('the local day value rolls over at midnight and when the page is shown agai
   page.dispatchEvent(new Event('visibilitychange'))
   view.rerender()
   assert.equal(view.result.current, new Date(2026, 10, 28).getTime())
+})
+
+test('coming back to a chat opens its collapsed group again; collapsing it while the chat stays open is kept', t => {
+  const saved = { document: globalThis.document, localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage') }
+  globalThis.document = new EventTarget()
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: memoryStore() })
+  let view
+  t.after(() => {
+    view?.unmount()
+    globalThis.document = saved.document
+    if (saved.localStorage) Object.defineProperty(globalThis, 'localStorage', saved.localStorage)
+    else delete globalThis.localStorage
+  })
+  const entries = [{ kind: 'chat', item: { id: 'old', activity_at: '2020-01-01T00:00:00Z' } }]
+  const shown = () => view.result.current.items.map(entry => entry.item.id)
+  view = renderHook(active => useRecentsByDate(entries, active), 'old')
+  assert.deepEqual(shown(), ['earlier', 'old'])
+  view.result.current.toggle(view.result.current.items[0].item)
+  view.rerender('old')
+  assert.deepEqual(shown(), ['earlier'], 'the owner collapsed it')
+  // Another tab in front, then the same chat again.
+  view.rerender(null)
+  assert.deepEqual(shown(), ['earlier'])
+  view.rerender('old')
+  view.rerender('old')
+  assert.deepEqual(shown(), ['earlier', 'old'])
 })
