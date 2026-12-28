@@ -79,7 +79,9 @@ export default function ProjectInvitations({ onOpenRemote }) {
       await jsonOrThrow(await api.projects.openReceivedProject(row.id), 'Open failed:')
     ).url))
   const decline = row => act(row, 'decline', async () => {
-    await jsonOrThrow(await api.projects.declineReceivedInvite(row.id), 'Decline failed:')
+    const response = await api.projects.declineReceivedInvite(row.id)
+    // Its sender withdrew it meanwhile.
+    if (!response.ok && response.status !== 404) await jsonOrThrow(response, 'Decline failed:')
   })
   const remove = row => act(row, 'remove', () => removeReceivedInvite(row))
   const leave = row => act(row, 'leave', () => leaveReceivedProject(row))
