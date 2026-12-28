@@ -484,6 +484,7 @@ export function answeredBlockView(answers, attachments = []) {
       prompt: String(asked?.prompt || item.prompt || ''),
       ...(asked?.context ? { context: String(asked.context) } : {}),
       ...(asked?.changes ? { changes: asked.changes } : {}),
+      ...(Array.isArray(asked?.batch) ? { batch: asked.batch } : {}),
       ...(asked?.whole ? { whole: true } : {}),
       ...(Array.isArray(asked?.links) ? { links: asked.links } : {}),
       options,

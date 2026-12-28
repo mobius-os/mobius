@@ -253,7 +253,10 @@ _SENDS_RE = re.compile(r"^(Asking|Note, exactly as posted|Test files added): ", 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
   """Whether the owner must see all of a request's context before a tick: a
-  GitHub approval that sends or allows something of its own."""
+  GitHub approval that sends or allows something of its own, or a batch-merge
+  card whose material content is the list of pull requests it merges."""
+  if spec.get("batch"):
+    return True
   return bool(spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or ""))
 
 
@@ -1832,6 +1835,8 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
           **({"links": links} if links else {}),
           # The counts the platform read for a GitHub approval (contribution_owner_grants).
           **({"changes": spec["changes"]} if spec.get("changes") else {}),
+          # A batch-merge card's per-PR rows (title, repo#number, method, size).
+          **({"batch": spec["batch"]} if spec.get("batch") else {}),
           **({"whole": True} if shown_whole(spec) else {}),
           "options": [dict(option) for option in field.get("options", [])],
           **({"multiple": True} if field.get("multiple") else {}),
@@ -1841,7 +1846,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
 def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
   """An `owner_requests` entry as an answer's record keeps it: what was
   asked and the options offered, never a secret's fields or state."""
-  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "changes", "whole", "links", "options", "multiple",
+  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "changes", "batch", "whole", "links", "options", "multiple",
                                       "asking_run_id")
           if name in entry}
 

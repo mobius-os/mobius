@@ -699,6 +699,7 @@ export function checklistEntry(props) {
       <div className="owner-requests__check-body">
         {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
         {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
+        {request.batch && <RequestBatch batch={request.batch} />}
         <div className="owner-requests__check-foot">
           {requestChanges(request)}
           {requestLinks(links, onInternalNav)}
@@ -728,6 +729,29 @@ function requestChanges({ changes }) {
       <span className="owner-requests__added">+{changes.added.toLocaleString()}</span>{' '}
       <span className="owner-requests__removed">−{changes.removed.toLocaleString()}</span>
     </div>
+  )
+}
+
+/** The pull requests a "merge all" approval covers: one row each, with the
+ * pull request, its merge method and how much it changes, so the owner sees
+ * the whole list before the one tap approves them all. */
+export function RequestBatch({ batch }) {
+  if (!Array.isArray(batch) || batch.length === 0) return null
+  return (
+    <ul className="owner-requests__batch">
+      {batch.map((pr, index) => (
+        <li className="owner-requests__batch-pr" key={`${pr.pr || index}`}>
+          <div className="owner-requests__batch-head">
+            <span className="owner-requests__batch-ref">{pr.pr}</span>
+            {pr.title && <span className="owner-requests__batch-title">{pr.title}</span>}
+          </div>
+          <div className="owner-requests__batch-foot">
+            {pr.method && <span className="owner-requests__batch-method">{pr.method}</span>}
+            {requestChanges(pr)}
+          </div>
+        </li>
+      ))}
+    </ul>
   )
 }
 
@@ -777,6 +801,7 @@ export function answerEntry({
       {!nested && entryHead(entry)}
       {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} /></div>}
       {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
+      {!nested && request.batch && <RequestBatch batch={request.batch} />}
       {!nested && requestChanges(request)}
       {!nested && requestLinks(links, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,

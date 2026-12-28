@@ -296,6 +296,28 @@ def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(c
   assert [merge["sha"] for merge in github.merges] == [SHA]
 
 
+def test_merge_approval_is_not_spent_while_github_recomputes_mergeability(client, chat, db, monkeypatch):
+  """A transient UNKNOWN (GitHub still recomputing after a base move) must refuse
+  without burning the owner's one-use yes, which still works once it settles."""
+  auth = inputs.start_run(db, chat.id, f"merge-pending-{chat.id}")
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "method": "squash"}}
+  approval_id = ask(client, auth, body)          # card minted while mergeability is clear
+  owner_answer(db, approval_id)
+  github.checks["mergeable"] = "UNKNOWN"          # GitHub starts recomputing after a base move
+  pending = apply(client, auth, approval_id, body)
+  assert pending.status_code == 409
+  assert "ask again" in pending.json()["detail"]
+  assert github.merges == []                       # nothing was sent
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json is None  # the yes is not spent
+  github.checks["mergeable"] = "MERGEABLE"         # the recompute settles
+  done = apply(client, auth, approval_id, body)    # the same yes still works
+  assert done.status_code == 200, done.text
+  assert done.json()["state"] == "merged"
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
 def test_merge_card_is_not_made_for_a_pull_request_the_merge_guard_will_refuse(client, chat, db, monkeypatch):
   auth = inputs.start_run(db, chat.id, f"merge-unstable-{chat.id}")
   github = StatusGitHub()
@@ -398,3 +420,218 @@ def test_merge_card_refuses_a_method_other_than_the_one_shown(client, chat, db, 
     github.checks["isMergeQueueEnabled"] = True
   assert apply(client, auth, approval_id, body).status_code == 409
   assert github.merges == [] and github.enqueues == []
+
+
+# ---------------------------------------------------------------------------
+# "Merge all": one card, several already-eligible pull requests, each still
+# merged through the exact guarded single-merge path, presented once.
+# ---------------------------------------------------------------------------
+
+BATCH_URL = "/api/github/pulls/status-approval/batch-merge"
+
+
+def ask_batch(client, auth, merges):
+  return client.post(BATCH_URL, json={"merges": merges}, headers=auth)
+
+
+def apply_batch(client, auth, approval_id, merges):
+  return client.post(f"/api/github/pulls/status-approval/{approval_id}/apply-batch-merge",
+                     json={"merges": merges}, headers=auth)
+
+
+def merge_payloads(numbers, method="squash"):
+  return [{"repo": NAME, "number": n, "head_sha": SHA, "method": method} for n in numbers]
+
+
+def batch_seams(monkeypatch):
+  """Per-PR control of the three live seams the batch endpoints call: the ask-time
+  eligibility read (_merge_precheck), the apply-time transient recompute check
+  (_merge_mergeability_pending) and the guarded single merge (merge_exact_pull).
+  Keeps the batch orchestration — which PRs land on the card, which merge, when the
+  one yes is spent — under test without re-faking all of GitHub for several PRs."""
+  state, merged = {}, []
+  default_reason = "GitHub has not cleared this pull request for a normal merge; check its rules or merge queue."
+
+  def add(number, *, method="squash", title=None, changes=None, eligible=True,
+          exclude_reason=default_reason, pending_at_ask=False, pending_at_apply=False,
+          refuse=None, identity=None, identity_now="same"):
+    ident = identity or {"repo": NAME, "pr_id": f"PR_{number}", "method": method, "actor_id": 42}
+    state[number] = {"method": method, "title": title or f"PR {number}", "changes": changes,
+                     "eligible": eligible, "exclude_reason": exclude_reason,
+                     "pending_at_ask": pending_at_ask, "pending_at_apply": pending_at_apply,
+                     "refuse": refuse, "identity": ident,
+                     "identity_now": ident if identity_now == "same" else identity_now, "merged": False}
+    return state[number]
+
+  async def precheck(db, principal, body):
+    st = state[body.number]
+    if st["pending_at_ask"]:
+      raise HTTPException(409, routes.reviews.MERGEABILITY_PENDING)
+    if not st["eligible"]:
+      raise HTTPException(409, st["exclude_reason"])
+    pull = {"title": st["title"]}
+    if st["changes"]:
+      pull.update(changed_files=st["changes"]["files"], additions=st["changes"]["added"],
+                  deletions=st["changes"]["removed"])
+    return st["method"], st["identity"], pull
+
+  async def pending(cwd, body):
+    return bool(state[body.number]["pending_at_apply"])
+
+  async def merge(gh, cwd, body, authorize, db, owner_id, *, pr_job, expected_identity=None, guard=None):
+    authorize()
+    st = state[body.number]
+    if st["merged"]:
+      raise HTTPException(409, "This pull request is already merged.")
+    if expected_identity is not None and st["identity_now"] != expected_identity:
+      raise HTTPException(409, "The repository, pull request, merge method or connected GitHub "
+                               "account changed. Nothing was sent.")
+    if st["refuse"]:
+      raise HTTPException(409, st["refuse"])
+    st["merged"] = True
+    merged.append(body.number)
+    return {"state": "merged", "merge_sha": "c" * 40, "method": body.method,
+            "repo": body.repo, "number": body.number, "head_sha": body.head_sha}
+
+  monkeypatch.setattr(routes, "_merge_precheck", precheck)
+  monkeypatch.setattr(routes, "_merge_mergeability_pending", pending)
+  monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", merge)
+  return state, add, merged
+
+
+def states_by_number(response):
+  return {row["number"]: row["state"] for row in response["results"]}
+
+
+def test_batch_card_merges_a_single_eligible_pull_through_the_real_guarded_path(client, chat, db, monkeypatch):
+  """The real wiring: live eligibility read, real merge_exact_pull with its
+  DirectMergeAttempt, and the one owner yes spent once."""
+  auth = inputs.start_run(db, chat.id, f"batch-real-{chat.id}")
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  merges = merge_payloads([NUMBER])
+  asked = ask_batch(client, auth, merges)
+  assert asked.status_code == 200, asked.text
+  data = asked.json()
+  approval_id = data["approval_id"]
+  assert data["eligible"] == merges and data["excluded"] == []
+  card = db.get(models.OwnerInputRequest, approval_id).spec_json
+  assert card["prompt"] == "Merge 1 pull request"
+  assert [row["pr"] for row in card["batch"]] == [f"{NAME}#{NUMBER}"]
+  assert card["batch_merges"][0]["github_identity"] == {
+    "repo": NAME, "pr_id": TARGET["pr_id"], "method": "squash", "actor_id": 42}
+  assert apply_batch(client, auth, approval_id, merges).status_code == 403  # not answered yet
+  owner_answer(db, approval_id)
+  done = apply_batch(client, auth, approval_id, merges)
+  assert done.status_code == 200, done.text
+  assert done.json()["spent"] is True
+  assert states_by_number(done.json()) == {NUMBER: "merged"}
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+  # Re-apply after full success is a no-op: the yes is spent, nothing merges twice.
+  assert apply_batch(client, auth, approval_id, merges).status_code == 409
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
+def test_batch_card_lists_only_eligible_pulls_and_reports_the_rest(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"batch-elig-{chat.id}")
+  _state, add, _merged = batch_seams(monkeypatch)
+  add(17, title="One", changes={"files": 3, "added": 40, "removed": 15})
+  add(18, eligible=False, exclude_reason="This pull request is still a draft.")
+  add(19, pending_at_ask=True)
+  asked = ask_batch(client, auth, merge_payloads([17, 18, 19])).json()
+  assert [pr["number"] for pr in asked["eligible"]] == [17]
+  reasons = {entry["number"]: entry["reason"] for entry in asked["excluded"]}
+  assert reasons == {18: "This pull request is still a draft.", 19: routes.reviews.MERGEABILITY_PENDING}
+  card = db.get(models.OwnerInputRequest, asked["approval_id"]).spec_json
+  assert [row["pr"] for row in card["batch"]] == [f"{NAME}#17"]
+  assert card["batch"][0]["method"] == "Squash and merge"
+  assert card["batch"][0]["changes"] == {"files": 3, "added": 40, "removed": 15}
+  assert [entry["payload"]["number"] for entry in card["batch_merges"]] == [17]
+
+
+def test_no_card_is_minted_when_no_pull_is_eligible(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"batch-none-{chat.id}")
+  _state, add, _merged = batch_seams(monkeypatch)
+  add(17, eligible=False, exclude_reason="This pull request is still a draft.")
+  asked = ask_batch(client, auth, merge_payloads([17])).json()
+  assert asked["state"] == "no_eligible_pulls"
+  assert [entry["number"] for entry in asked["excluded"]] == [17]
+  assert db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id).count() == 0
+
+
+def test_one_owner_yes_merges_all_eligible_pulls_once(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"batch-all-{chat.id}")
+  _state, add, merged = batch_seams(monkeypatch)
+  for number in (17, 18, 19):
+    add(number)
+  merges = merge_payloads([17, 18, 19])
+  approval_id = ask_batch(client, auth, merges).json()["approval_id"]
+  assert apply_batch(client, auth, approval_id, merges).status_code == 403  # not answered yet
+  owner_answer(db, approval_id)
+  done = apply_batch(client, auth, approval_id, merges)
+  assert done.status_code == 200, done.text
+  assert done.json()["spent"] is True
+  assert states_by_number(done.json()) == {17: "merged", 18: "merged", 19: "merged"}
+  assert sorted(merged) == [17, 18, 19]
+  # Re-apply after full success merges nothing again.
+  assert apply_batch(client, auth, approval_id, merges).status_code == 409
+  assert sorted(merged) == [17, 18, 19]
+
+
+def test_partial_failure_merges_the_rest_and_the_yes_reapplies_for_a_transient_pending(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"batch-partial-{chat.id}")
+  state, add, merged = batch_seams(monkeypatch)
+  add(17, refuse="GitHub still requires a review or has requested changes.")  # a hard refusal mid-batch
+  add(18, pending_at_apply=True)  # only transiently recomputing
+  add(19)  # merges
+  merges = merge_payloads([17, 18, 19])
+  approval_id = ask_batch(client, auth, merges).json()["approval_id"]
+  owner_answer(db, approval_id)
+  first = apply_batch(client, auth, approval_id, merges)
+  assert first.status_code == 200, first.text
+  assert states_by_number(first.json()) == {17: "refused", 18: "retry-pending", 19: "merged"}
+  assert first.json()["spent"] is False          # a transient PR keeps the owner's yes
+  assert merged == [19]
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json is None
+  # The transient settles; re-applying merges only the PR not yet merged.
+  state[18]["pending_at_apply"] = False
+  second = apply_batch(client, auth, approval_id, merges)
+  assert second.status_code == 200, second.text
+  second_states = states_by_number(second.json())
+  assert second_states[18] == "merged" and second_states[17] == "refused"
+  assert second_states[19] == "refused"          # already merged, so a no-op refusal
+  assert second.json()["spent"] is True          # nothing transient now; the yes is spent
+  assert sorted(merged) == [18, 19]
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}
+
+
+def test_identity_drift_on_one_pull_refuses_only_that_one(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"batch-drift-{chat.id}")
+  _state, add, merged = batch_seams(monkeypatch)
+  add(17)
+  add(18, identity_now={"repo": NAME, "pr_id": "PR_18", "method": "squash", "actor_id": 999})
+  add(19)
+  merges = merge_payloads([17, 18, 19])
+  approval_id = ask_batch(client, auth, merges).json()["approval_id"]
+  owner_answer(db, approval_id)
+  done = apply_batch(client, auth, approval_id, merges)
+  assert done.status_code == 200, done.text
+  assert states_by_number(done.json()) == {17: "merged", 18: "refused", 19: "merged"}
+  assert done.json()["spent"] is True
+  assert sorted(merged) == [17, 19]
+
+
+def test_apply_refuses_a_batch_other_than_the_one_approved(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"batch-bind-{chat.id}")
+  _state, add, merged = batch_seams(monkeypatch)
+  add(17)
+  add(18)
+  merges = merge_payloads([17, 18])
+  approval_id = ask_batch(client, auth, merges).json()["approval_id"]
+  owner_answer(db, approval_id)
+  assert apply_batch(client, auth, approval_id, merge_payloads([17])).status_code == 403
+  assert apply_batch(client, auth, approval_id, merge_payloads([17, 18], method="merge")).status_code == 403
+  assert merged == []
+  # The exact approved batch still applies.
+  assert apply_batch(client, auth, approval_id, merges).status_code == 200
+  assert sorted(merged) == [17, 18]

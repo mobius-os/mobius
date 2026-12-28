@@ -218,6 +218,21 @@
 .owner-requests__added { color: var(--green-text, var(--green)); }
 .owner-requests__removed { color: var(--danger-text, var(--danger)); }
 
+/* The list of pull requests a "merge all" card merges: one row each, so the
+   whole set is seen before the single tap approves them. */
+.owner-requests__batch { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.owner-requests__batch-pr {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 6px 8px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px;
+  background: var(--surface-2, transparent);
+}
+.owner-requests__batch-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.owner-requests__batch-ref { font-variant-numeric: tabular-nums; color: var(--muted); font-size: .85em; }
+.owner-requests__batch-title { font-weight: 500; }
+.owner-requests__batch-foot { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; font-size: .85em; }
+.owner-requests__batch-method { color: var(--muted); }
+.owner-requests__batch-foot > .owner-requests__changes { margin: 0; }
+
 /* The pages a request is about: underlined links in the text colour, with a
    touch-sized band. */
 .owner-requests__links {

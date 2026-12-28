@@ -1997,6 +1997,19 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
                                               expected_identity=identity, pr_job=pr_job)
 
 
+async def _merge_mergeability_pending(cwd, body) -> bool:
+  """Read-only pre-burn check: True only when GitHub's async mergeability verdict
+  is still pending (UNKNOWN) for the exact head, so spending a one-use approval now
+  would waste it on a transient state. Any read failure or refusal returns False
+  and lets the authoritative guarded merge make the real decision."""
+  try:
+    _target, _repo, _pull, checks, _facts = await asyncio.to_thread(
+      direct_merge._read_mergeable_pull, _gh, cwd, body)
+  except HTTPException:
+    return False
+  return reviews.mergeability_pending(checks)
+
+
 @router.post("/api/github/pulls/status-approval", dependencies=[Depends(reject_cross_site)])
 async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depends(get_db),
                                    principal: Principal = Depends(get_agent_run_principal)):
@@ -2152,6 +2165,16 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
         released_at=None, completed_at=None).first():
       raise HTTPException(409, "This status approval's work is no longer held by this chat.")
   authorize()
+  if intent.action == "merge":
+    # A one-use merge approval must not be spent while GitHub is still recomputing
+    # mergeability (a transient UNKNOWN right after a base move): that is not a block,
+    # and refusing it later would waste the owner's yes. Check it read-only before the
+    # burn and refuse without spending, so the owner can simply approve again in a
+    # moment. Any other state falls through to the guarded merge below, which does its
+    # own fresh clear check and still owns the authoritative refusal and no-replay.
+    cwd = Path(get_settings().data_dir) / "platform"
+    if await _merge_mergeability_pending(cwd, body):
+      raise HTTPException(409, reviews.MERGEABILITY_PENDING)
   burned = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
     models.OwnerInputRequest.outcome_json.is_(None)).update(
@@ -2165,6 +2188,218 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
                                     row.spec_json["github_identity"], authorize, owner_message=cited,
                                     merge_guard=merge_guard)
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
+
+
+# ---------------------------------------------------------------------------
+# "Merge all": one owner card, several already-eligible pull requests, each
+# still merged through the exact guarded path a single merge runs today.
+#
+# The one-approval-per-action guard is preserved, only presented once: the card
+# lists every currently-eligible PR and pins each PR's merge_identity, and the
+# apply merges each one through direct_merge.merge_exact_pull (whose own
+# DirectMergeAttempt gives per-PR no-double-merge). A PR that is ineligible or
+# still recomputing is left off the card and reported to the agent as excluded;
+# one bad PR never blocks the rest. The owner's one yes is spent only once every
+# listed PR has reached a terminal state, so a transient-pending PR leaves the
+# approval re-appliable (the single-merge transient-UNKNOWN rule, per PR).
+# ---------------------------------------------------------------------------
+
+
+class BatchMergeIntent(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  # Each entry is exactly one DirectMerge (repo, number, head_sha, optional method).
+  merges: list[DirectMerge] = Field(min_length=1, max_length=20)
+
+
+def _batch_binding(bodies: list[DirectMerge]) -> str:
+  """The exact ordered set of per-PR merges this approval covers; the apply
+  recomputes it from the resent list and refuses a different set."""
+  return owner_grants.sha256_json(
+    {"v": 1, "action": "batch-merge", "merges": [b.model_dump(mode="json") for b in bodies]})
+
+
+def _batch_reason(exc: HTTPException) -> str:
+  detail = exc.detail
+  if isinstance(detail, dict):
+    return detail.get("message") or detail.get("code") or str(detail)
+  return str(detail)
+
+
+async def _merge_precheck(db, principal, body: DirectMerge) -> tuple[str | None, dict, dict]:
+  """Live eligibility read for one PR of a batch merge card, exactly as
+  ``_describe_merge`` does for a single chat-approved merge: the exact head is
+  the open, clear pull request, the merge queue does not hold it, and no agent
+  is working on it. Returns the method to send, the pinned merge_identity and
+  the pull. Raises HTTPException when the PR is ineligible or still recomputing
+  mergeability (left off the card and reported as excluded)."""
+  cwd = Path(get_settings().data_dir) / "platform"
+  target, repo, pull, checks, facts = await asyncio.to_thread(
+    direct_merge._read_mergeable_pull, _gh, cwd, body)
+  if reviews.mergeability_pending(checks):
+    raise HTTPException(409, reviews.MERGEABILITY_PENDING)
+  async with _chat_status_job(db, principal.owner.id, body.repo, body.number) as job:
+    direct_merge._require_clear(target, repo, pull, checks, {**facts, "job": job()})
+  method = direct_merge._method_to_send(body.method, repo, checks)
+  identity, _actor = await asyncio.to_thread(direct_merge.merge_identity, _gh, cwd, target, method)
+  return method, identity, pull
+
+
+async def _batch_eligibility(db, principal, body: DirectMerge) -> tuple[dict | None, str | None]:
+  """One PR's place on the card, or why it is excluded. Never raises for an
+  ineligible PR: a single bad pull request must not block the rest."""
+  from app.routes import contribution_owner_grants as sheets
+  try:
+    method, identity, pull = await _merge_precheck(db, principal, body)
+  except HTTPException as exc:
+    return None, _batch_reason(exc)
+  changes = sheets._pull_changes(pull)
+  row = {"pr": f"{body.repo}#{body.number}", "title": pull.get("title"),
+         "method": sheets.MERGE_VERBS[method], **({"changes": changes} if changes else {})}
+  return {"payload": body.model_dump(mode="json"), "github_identity": identity, "row": row}, None
+
+
+def _batch_prompt(count: int) -> str:
+  return f"Merge {count} pull request" + ("" if count == 1 else "s")
+
+
+def _batch_context(count: int) -> str:
+  pulls = "pull request" if count == 1 else "pull requests"
+  return (f"Merges {count} {pulls} on GitHub with your connected account, one after another. "
+          "This cannot be undone.")
+
+
+@router.post("/api/github/pulls/status-approval/batch-merge", dependencies=[Depends(reject_cross_site)])
+async def ask_batch_merge_approval(intent: BatchMergeIntent, db: Session = Depends(get_db),
+                                   principal: Principal = Depends(get_agent_run_principal)):
+  """Ask the owner, with one platform-written card, to merge several already-eligible
+  pull requests. Each listed PR pins its own merge_identity and is merged through the
+  same guarded path a single merge uses; ineligible or still-recomputing PRs are left
+  off the card and returned as ``excluded`` with a reason. No card is minted when none
+  are eligible."""
+  _chat_status_actor(db, principal)
+  bodies = list(intent.merges)
+  seen: set[tuple[str, int]] = set()
+  for body in bodies:
+    pair = (body.repo.lower(), body.number)
+    if pair in seen:
+      raise HTTPException(422, "A pull request is listed more than once.")
+    seen.add(pair)
+  eligible: list[tuple[DirectMerge, dict]] = []
+  excluded: list[dict] = []
+  for body in bodies:
+    entry, reason = await _batch_eligibility(db, principal, body)
+    if entry is not None:
+      eligible.append((body, entry))
+    else:
+      excluded.append({"repo": body.repo, "number": body.number, "head_sha": body.head_sha, "reason": reason})
+  if not eligible:
+    return {"state": "no_eligible_pulls", "excluded": excluded}
+  binding = _batch_binding([body for body, _ in eligible])
+  key = "pr-status-batch-" + binding
+  spec = {"kind": "approval", "prompt": _batch_prompt(len(eligible)),
+          "options": [{"label": "Merge all these pull requests"}, {"label": "Not now"}],
+          "work_key": f"pr-status:batch-merge:{binding}"}
+  payloads = [entry["payload"] for _, entry in eligible]
+  from app.agent_work_claims import claim_work
+  async with chat_queue.get_transition_lock(f"pr-status-ask:batch:{binding}"):
+    _chat_status_actor(db, principal)
+    existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
+    if existing is not None:
+      return {"approval_id": existing.id, "state": "waiting_for_owner",
+              "work_key": spec["work_key"], "eligible": payloads, "excluded": excluded}
+    try:
+      normalized = owner_input_requests.normalize_spec({**spec, "context": None})
+      normalized["context"] = _batch_context(len(eligible))
+      normalized["platform_status"] = binding
+      # The owner-visible list of PR rows, and the per-PR merge payloads + pinned
+      # identities the apply replays, in the same order the binding covers.
+      normalized["batch"] = [entry["row"] for _, entry in eligible]
+      normalized["batch_merges"] = [
+        {"payload": entry["payload"], "github_identity": entry["github_identity"]}
+        for _, entry in eligible]
+      owner_input_requests.require_can_add(db, principal.chat_id, normalized)
+      claim = claim_work(db, owner_id=principal.owner.id, chat_id=principal.chat_id,
+                         run_id=principal.run_id, work_key=spec["work_key"], summary=spec["prompt"])
+    except ValueError as exc:
+      raise HTTPException(409, str(exc)) from exc
+    if claim["state"] in {"completed", "held_by_peer"}:
+      return {**claim, "excluded": excluded}
+    normalized["acquisition"] = claim["acquisition_id"]
+    row = models.OwnerInputRequest(id=str(uuid.uuid4()), chat_id=principal.chat_id,
+      goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id, key=key, revision=1,
+      spec_json=normalized, blocks_json={}, status="open")
+    db.add(row)
+    db.commit()
+    return {"approval_id": row.id, "state": "waiting_for_owner", "work_key": spec["work_key"],
+            "eligible": payloads, "excluded": excluded}
+
+
+@router.post("/api/github/pulls/status-approval/{approval_id}/apply-batch-merge",
+             dependencies=[Depends(reject_cross_site)])
+async def apply_batch_merge_approval(approval_id: str, intent: BatchMergeIntent,
+                                     db: Session = Depends(get_db),
+                                     principal: Principal = Depends(get_agent_run_principal)):
+  """Merge every pull request the owner approved on this exact batch card, each one
+  through the single-merge guarded path. The owner's one yes is spent only once every
+  listed PR is terminal; a PR still recomputing mergeability is skipped as retry-later
+  and leaves the approval re-appliable, so the yes is not wasted. Per-PR no-double-merge
+  is guaranteed by merge_exact_pull's DirectMergeAttempt, so a re-apply after a partial
+  failure re-runs only the PRs that have not yet merged."""
+  _chat_status_actor(db, principal)
+  binding = _batch_binding(list(intent.merges))
+  row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
+  if (row is None or row.status != "answered" or row.answered_by not in owner_input_requests.OWNER_APPROVERS
+      or row.answered_revision != row.revision or (row.spec_json or {}).get("platform_status") != binding
+      or (row.answer_json or {}).get("selected") != ["0"] or not (row.spec_json or {}).get("batch_merges")):
+    raise HTTPException(403, "The owner has not approved this exact batch merge.")
+  if row.outcome_json is not None:
+    raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
+
+  def authorize():
+    _chat_status_actor(db, principal)
+    newest = db.query(models.OwnerInputRequest.id).filter_by(
+      chat_id=principal.chat_id, key=row.key).order_by(
+        models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
+    if not newest or newest.id != approval_id:
+      raise HTTPException(409, "A later request superseded this approval.")
+    if not db.query(models.AgentWorkClaim.id).filter_by(
+        owner_id=principal.owner.id, owner_chat_id=principal.chat_id,
+        work_key=row.spec_json["work_key"], acquisition_id=row.spec_json["acquisition"],
+        released_at=None, completed_at=None).first():
+      raise HTTPException(409, "This status approval's work is no longer held by this chat.")
+
+  authorize()
+  cwd = Path(get_settings().data_dir) / "platform"
+  results: list[dict] = []
+  any_transient = False
+  for entry in row.spec_json["batch_merges"]:
+    body = DirectMerge(**entry["payload"])
+    pr = {"repo": body.repo, "number": body.number, "head_sha": body.head_sha}
+    # A one-use yes must not be spent on a PR GitHub is still recomputing: skip it
+    # read-only and keep the approval re-appliable, exactly as a single merge does.
+    if await _merge_mergeability_pending(cwd, body):
+      any_transient = True
+      results.append({**pr, "state": "retry-pending", "reason": reviews.MERGEABILITY_PENDING})
+      continue
+    try:
+      answer = await direct_merge.merge_exact_pull(
+        _gh, cwd, body, authorize, db, principal.owner.id,
+        pr_job=partial(_chat_status_job, db, principal.owner.id, body.repo, body.number),
+        expected_identity=entry["github_identity"])
+      results.append({**pr, "state": answer["state"], "merge_sha": answer.get("merge_sha"),
+                      "method": answer.get("method")})
+    except HTTPException as exc:
+      results.append({**pr, "state": "unconfirmed" if exc.status_code == 502 else "refused",
+                      "reason": _batch_reason(exc)})
+  # Spend the owner's yes only when nothing is left transiently pending; otherwise
+  # leave it answered and re-appliable so a settled retry still merges under it.
+  if not any_transient:
+    db.query(models.OwnerInputRequest).filter(
+      models.OwnerInputRequest.id == row.id,
+      models.OwnerInputRequest.outcome_json.is_(None)).update(
+        {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False)
+    db.commit()
+  return {"results": results, "spent": not any_transient}
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",

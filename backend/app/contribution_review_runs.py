@@ -304,6 +304,19 @@ def merge_blocker(target, repo, pull, pr) -> str | None:
   return checks_blocker(pr)
 
 
+MERGEABILITY_PENDING = ("GitHub is still working out whether this pull request can merge "
+                        "(it recomputes this after the base branch moves). Nothing was sent and "
+                        "your approval was not used \u2014 ask again in a few seconds.")
+
+
+def mergeability_pending(pr) -> bool:
+  """GitHub computes `mergeable` asynchronously and reports UNKNOWN while it is
+  still doing so, typically for a short window right after the base branch moves.
+  That is transient, not a block: a one-use merge approval must not be spent on
+  it. `pr` is the pull-check read from `pull_checks`."""
+  return pr.get("mergeable") == "UNKNOWN"
+
+
 def checks_blocker(pr) -> str | None:
   """Gate on the head commit's check rollup.
 
