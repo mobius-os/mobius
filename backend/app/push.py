@@ -219,6 +219,7 @@ def _prepare_owner_notification(
   actions: list[dict] | None = None,
   tag: str | None = None,
   notification_id: str | None = None,
+  raise_unsaved: bool = False,
 ) -> tuple[str, _PreparedPush | None]:
   """Persist and announce one notification, returning optional push work.
 
@@ -265,10 +266,12 @@ def _prepare_owner_notification(
   db.add(notif)
   from app.app_activity import mark_from_notification
   try:
+    # Sessions do not autoflush: flush the insert here so a concurrent
+    # duplicate surfaces as the IntegrityError below.
+    db.flush()
     # App background jobs already attribute their success/failure notification
     # to the app. Make that canonical completion edge own the drawer dot too,
     # rather than requiring every cron script to remember a parallel signal.
-    # Its first query flushes the insert, so it sits inside the race handling.
     activity = mark_from_notification(
       db, source_type=source_type, source_id=source_id,
     )
@@ -294,7 +297,8 @@ def _prepare_owner_notification(
     # Log loudly so the agent can find it in chat.log and react
     # (e.g. re-emit a question via the chat surface, or surface a
     # banner). The caller's path (chat-turn loop) is not broken —
-    # the function still returns an id and the runner continues.
+    # the function still returns an id and the runner continues, unless
+    # the caller asked with ``raise_unsaved`` to tell its sender to retry.
     logger.error(
       "notify_owner: persist FAILED — push SKIPPED for consistency "
       "(owner=%s source_type=%s source_id=%s title=%r). "
@@ -305,6 +309,8 @@ def _prepare_owner_notification(
       db.rollback()
     except Exception:
       pass
+    if raise_unsaved:
+      raise
     return notification_id, None
 
   if activity is not None:
@@ -518,10 +524,13 @@ def notify_owner(
   tag: str | None = None,
   notification_id: str | None = None,
   later: bool = False,
+  raise_unsaved: bool = False,
 ) -> str:
   """Save a notification and synchronously deliver its optional Web Push.
   With ``later`` the delivery goes to a worker: for a request whose answer
-  matters to someone else, such as a guest joining the owner's project."""
+  matters to someone else, such as a guest joining the owner's project.
+  With ``raise_unsaved`` a failed save raises after its rollback instead of
+  returning an id that has no row."""
   notification_id, prepared = _prepare_owner_notification(
     db,
     owner_id,
@@ -534,6 +543,7 @@ def notify_owner(
     actions=actions,
     tag=tag,
     notification_id=notification_id,
+    raise_unsaved=raise_unsaved,
   )
   if prepared is not None:
     if later:

@@ -1,6 +1,12 @@
 """POST /api/notifications/send: per-sender budgets and source-scoped tags."""
 
+from contextlib import contextmanager
+from datetime import UTC, datetime
+
 import pytest
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app import auth as auth_mod
 from app import models
@@ -221,37 +227,105 @@ def test_idempotency_keys_are_scoped_to_the_sender(
   assert len(ids) == len(_history(db)) == len(sent_pushes) == 3
 
 
+@contextmanager
+def _before_notification_flush(action):
+  """Run ``action`` once, just before a session first flushes a new
+  notification, with that pending row."""
+  fired = []
+
+  def listener(session, _context, _instances):
+    pending = next(
+      (row for row in session.new if isinstance(row, models.Notification)), None,
+    )
+    if pending is not None and not fired:
+      fired.append(pending)
+      action(pending)
+
+  event.listen(Session, "before_flush", listener)
+  try:
+    yield fired
+  finally:
+    event.remove(Session, "before_flush", listener)
+
+
+@pytest.mark.parametrize("with_activity", [False, True])
 def test_a_concurrent_duplicate_loses_to_the_saved_row(
-  client, db, sent_pushes, monkeypatch,
+  client, db, sent_pushes, with_activity,
 ):
   """The primary key, not a prior lookup, decides: a duplicate committed after
-  this send checked for one makes this send attach to it without a push."""
-  from app.app_activity import mark_from_notification
+  this send checked for one makes this send attach to it without a push,
+  whether or not the competing send already marked the app's activity."""
   from app.database import SessionLocal
 
-  headers = _app_auth(db, _app(db, "racing-app"))
+  app = _app(db, f"racing-app-{with_activity}")
+  headers = _app_auth(db, app)
   send = {"title": "Card due", "idempotency_key": "card-9-due"}
 
-  def commit_competing_row_first(session, **kwargs):
-    pending = next(
-      row for row in session.new if isinstance(row, models.Notification)
-    )
+  def commit_competing_row(pending):
     with SessionLocal() as other:
       other.add(models.Notification(
         id=pending.id, owner_id=pending.owner_id, source_type="app",
         source_id=pending.source_id, title="Card due",
       ))
+      if with_activity:
+        other.add(models.AppActivityState(
+          app_id=app.id, activity_at=datetime.now(UTC), unseen=True,
+        ))
       other.commit()
-    return mark_from_notification(session, **kwargs)
 
-  monkeypatch.setattr(
-    "app.app_activity.mark_from_notification", commit_competing_row_first,
-  )
-  response = client.post("/api/notifications/send", headers=headers, json=send)
+  with _before_notification_flush(commit_competing_row) as fired:
+    response = client.post("/api/notifications/send", headers=headers, json=send)
 
+  assert fired
   assert response.status_code == 200, response.text
   assert [row.id for row in _history(db)] == [response.json()["id"]]
   assert sent_pushes == []
+
+
+@pytest.mark.parametrize("sender", ["app", "owner"])
+def test_a_failed_save_is_reported_so_the_sender_retries(
+  client, auth, db, sent_pushes, sender,
+):
+  """An id with no row would tell a retrying sender to stop."""
+  headers = _app_auth(db, _app(db, "locked-app")) if sender == "app" else auth
+
+  def database_is_locked(_pending):
+    raise OperationalError("INSERT", {}, Exception("database is locked"))
+
+  with _before_notification_flush(database_is_locked):
+    response = client.post(
+      "/api/notifications/send", headers=headers,
+      json={"title": "Card due", "idempotency_key": "card-10-due"},
+    )
+
+  assert response.status_code == 503, response.text
+  assert _history(db) == []
+  assert sent_pushes == []
+
+
+def test_a_reused_app_id_does_not_inherit_the_old_apps_keys(
+  client, db, sent_pushes,
+):
+  """A purged app's notifications stay in history after its id is reused."""
+  old = _app(db, "purged-app")
+  send = {"title": "Daily", "idempotency_key": "daily"}
+  first = client.post("/api/notifications/send", headers=_app_auth(db, old), json=send)
+  app_id = old.id
+  db.delete(old)
+  db.commit()
+  new = models.App(
+    id=app_id, slug="new-app", source_dir="/tmp/mobius-tests/new-app",
+    name="new-app", description="", jsx_source="export default function App(){}",
+    compiled_path="/tmp/app.js",
+  )
+  db.add(new)
+  db.commit()
+  db.refresh(new)
+  second = client.post("/api/notifications/send", headers=_app_auth(db, new), json=send)
+
+  assert first.status_code == second.status_code == 200, second.text
+  assert first.json()["id"] != second.json()["id"]
+  assert len(_history(db)) == len(sent_pushes) == 2
 
 
 @pytest.mark.parametrize("key", ["", "has space", "k" * 129, "a/b"])

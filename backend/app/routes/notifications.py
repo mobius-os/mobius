@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from slowapi import Limiter
 from sqlalchemy import JSON, and_, func, or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import activity, models
@@ -129,23 +130,33 @@ def send_notification(
     # A retry with the same key names the same row, so the primary key admits
     # one insert and one delivery even while the first request is running.
     # The sender is part of the name: two apps choosing one key never collide.
+    # So is the app's installation, because a purged app's id can be reused
+    # while its notifications stay in history.
     notification_id = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
       "mobius:notification", principal.owner.id, _sender(principal),
-      body.idempotency_key,
+      principal.app_install_id, body.idempotency_key,
     ])))
-  notification_id = notify_owner(
-    db,
-    principal.owner.id,
-    title=body.title,
-    body=body.body,
-    source_type=source_type,
-    source_id=source_id,
-    icon=body.icon,
-    target=body.target,
-    actions=actions_list,
-    tag=body.tag,
-    notification_id=notification_id,
-  )
+  try:
+    notification_id = notify_owner(
+      db,
+      principal.owner.id,
+      title=body.title,
+      body=body.body,
+      source_type=source_type,
+      source_id=source_id,
+      icon=body.icon,
+      target=body.target,
+      actions=actions_list,
+      tag=body.tag,
+      notification_id=notification_id,
+      raise_unsaved=True,
+    )
+  except SQLAlchemyError as exc:
+    # Nothing was saved or pushed. Say so, so the sender retries rather than
+    # treating an id with no row as sent.
+    raise HTTPException(
+      status_code=503, detail="The notification was not saved. Try again.",
+    ) from exc
   return {"id": notification_id}
 
 

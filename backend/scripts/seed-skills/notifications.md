@@ -82,7 +82,8 @@ clears the notification, the same key sends it again. So never rely on a key
 to avoid re-sending something on a schedule; track that in the app's own data.
 Keys belong to the sender, so two apps never collide, and each retry still
 counts against the sender's rate limit. Without a key, every retry is a
-separate notification.
+separate notification. A `503` means nothing was saved or pushed: retry it
+with the same key.
 
 ---
 
