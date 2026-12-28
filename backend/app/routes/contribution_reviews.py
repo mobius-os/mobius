@@ -1428,7 +1428,8 @@ def _parent(db, row, principal):
   if not _frozen_model_matches(frozen, chat):
     raise HTTPException(409, "The owning conversation's model choice changed. This frozen workflow cannot "
                              f"continue under a different choice. Release it (POST {reviews.run_endpoint(row)}/release) "
-                             "and start a fresh run under the new choice.")
+                             "and start a fresh run under the new choice. Releasing also ends every decision still "
+                             "waiting for the owner on this run, such as a proposed verdict.")
 
 
 @router.post("/api/github/review-runs", dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)])
@@ -1537,6 +1538,9 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
   refused afterwards. Unlike Stop it cancels none of the run's reviewer or
   repair helpers: they finish on their own, and their late reports are
   refused. Its repair checkouts are left to the supervisor's periodic sweep.
+  The run also gives up its request id, so starting the same selection again
+  (the review script derives the id from it) makes a fresh run rather than
+  returning this one.
   """
   row = _row(db, app_id, run_id, principal)
   if principal.delegation_id is not None or principal.chat_id != row.chat_id:
@@ -1549,9 +1553,16 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
     if not db.query(models.ChatRun.id).filter_by(id=principal.run_id, chat_id=row.chat_id,
                                                  status="running").first():
       raise HTTPException(409, "This conversation's turn is no longer live. Nothing was released.")
+    # Committed with the stop record (alone when the run was already stopped):
+    # start_reviews returns the run holding a request id, and the same selection
+    # must start fresh rather than revive this one. A refused write rolls back both.
+    row.request_id = f"released-{row.id}"
+    db.flush()
     if not _review_stop_requested(row):
       reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": "agent",
                                                       "released_by_owning_chat": True})
+    else:
+      db.commit()
   db.refresh(row)
   return {"released": True, "run": _run_view(db, row)}
 
@@ -3013,7 +3024,8 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
     repo, pull = await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
     facts = await asyncio.to_thread(pr_facts.read_facts, _gh, cwd, target, repo, pull,  # unsettled: read-only (GitHub reviews and checks)
       actor_id=row.github_actor_id,
-      job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id))
+      job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id,
+                  name_holder=approval is not None))  # an agent applies a card; the owner's tap keeps plain words
     pr_facts.require_allowed(facts, "finish_it" if facts["role"] == "author" else "take_over")
     # Proved again on the proposal's own base: a target branch that only advanced since
     # does not stale it. The pushed head still needs its own fresh review and checks.

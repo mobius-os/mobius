@@ -20,6 +20,7 @@ from tests.test_contribution_review_runs import ITEM, TARGET, report, setup, sna
 from tests.test_contribution_respond_chat_job import respond_chat, working  # noqa: F401  (fixture)
 from tests.test_contribution_review_only_revision import report_clear, start_private_reviewer, take_up
 from tests.test_contribution_review_runs import settle_fixture_review
+from tests.test_chat_approved_review_actions import answer, apply, ask, owner as owner_hands, proposed, push_intent  # noqa: F401
 
 
 FROZEN = {"provider": "gemini", "model": "gemini-3-pro", "reasoning_effort": "high"}
@@ -243,6 +244,55 @@ def test_the_owning_chat_starts_a_fresh_run_after_releasing_its_frozen_one(owner
   fresh = start(db, agent, request_id="after-release",
                 chat_approval={"context": "The owner asked for a review of this PR in this chat."})
   assert fresh["run"]["id"] != row.id and fresh["run"]["chat_id"] == row.chat_id
+
+
+def test_starting_the_same_selection_again_after_a_release_makes_a_fresh_run(owner, setup):  # noqa: F811
+  """The review script derives the request id from the selection and model, so away and back reuses it."""
+  db, row, _owner_principal, _ = owner
+  _db, _row, agent = setup
+  approved = {"chat_approval": {"context": "The owner asked for a review of this PR in this chat."}}
+  switched(db, row)
+  release(db, agent)
+  snapshot_owning_chat(db, agent)
+  first = start(db, agent, request_id="same-selection", **approved)
+  release(db, agent, run_id=first["run"]["id"])  # on the same model, or after switching away and back
+  again = start(db, agent, request_id="same-selection", **approved)
+  assert again["run"]["id"] not in (first["run"]["id"], row.id)
+  fresh = db.get(models.ContributionReviewRun, again["run"]["id"])
+  assert not routes._review_stop_requested(fresh) and fresh.request_id == "same-selection"
+  released = db.get(models.ContributionReviewRun, first["run"]["id"])
+  assert routes._review_stop_requested(released) and released.request_id == f"released-{released.id}"
+
+
+def test_the_refusal_after_a_model_switch_says_what_releasing_ends(setup):  # noqa: F811
+  db, row, agent = setup
+  switched(db, row)
+  with pytest.raises(HTTPException) as refused:
+    routes._parent(db, row, agent)
+  assert refused.value.status_code == 409 and f"Release it (POST {APP_RELEASE})" in refused.value.detail
+  assert "Releasing also ends every decision still waiting for the owner on this run" in refused.value.detail
+
+
+def test_a_chat_approved_repair_push_names_who_holds_the_pr_and_the_owners_tap_does_not(proposed, monkeypatch):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  holder = "Review run other in chat other-chat holds it."
+
+  def held(*_args, name_holder=False, **_kwargs):
+    return {"kind": "review", "state": "running", "run_id": "other", **({"held_by": holder} if name_holder else {})}
+
+  monkeypatch.setattr(routes, "_pr_job", held)
+  with pytest.raises(HTTPException) as refused:
+    apply(db, principal, approval_id, intent)
+  assert refused.value.status_code == 409 and f"{machine.JOB_BUSY} {holder}" in refused.value.detail
+  decision = routes.RepairDecision(repo=ITEM["repo"], number=ITEM["number"], head_sha=attempt["from_sha"],
+                                   attempt_id=attempt["id"], decision="push")
+  with pytest.raises(HTTPException) as tapped:
+    asyncio.run(routes.decide_repair(None, row.id, decision, db, owner_hands(principal)))
+  assert tapped.value.status_code == 409 and tapped.value.detail == machine.JOB_BUSY
+  assert pushes == []
 
 
 def test_a_chat_status_approval_names_the_review_run_that_holds_the_pr(setup):  # noqa: F811
