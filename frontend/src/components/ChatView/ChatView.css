@@ -601,7 +601,6 @@
   min-height: 0;
   height: 24px;
   padding: 0 6px;
-  margin-left: 6px;
   grid-column: -2;
   justify-self: start;
 }
@@ -2079,13 +2078,13 @@
   white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 16px;
 }
 
 .chat__sources-count {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  line-height: 1;
+  line-height: 16px;
   opacity: .78;
 }
 
