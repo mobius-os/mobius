@@ -541,7 +541,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `streamReducers.js` | Stream-event reducers |
 | `chatRuntimeState.js` | Pure queue/stream branch helpers (`canFastForwardQueue`, referenced by the steer contract below) |
 | `streamPromotion.js` | Pure helpers sealing live stream items into the exact identity-owned durable assistant row on promote/steer (`promoteAssistantStream`, `streamItemsHaveRenderableContent`) — ChatView owns *when* promotion happens, this owns *how* |
-| `streamSnapshotCache.js` | Versioned `sessionStorage` cache of the visible streaming items plus their assistant-message identity (the R4 leave-and-return restore) |
+| `streamSnapshotCache.js` | Versioned `sessionStorage` cache of the visible streaming items plus their assistant-message identity (the R4 leave-and-return restore, and the handover between a chat's Standard and Builder copies) |
 | `msgText.js` | Strips `<agent_experience>` blocks + the hidden attachment manifest from message text |
 | `useStreamConnection.js` | SSE connection, text buffering, typewriter drain, sleep/wake reconnect |
 | `useScrollMode.js` | Scroll-mode state machine |
@@ -2032,6 +2032,14 @@ returning from hidden opens its saved window before that first paint, and the
 activation read reconciles beneath it as for any reopened chat. A chat that
 goes off screen closes its panels, options menu, helper preview and picture: a
 modal panel left open there would keep the header and the drawer inert.
+
+A chat open in both Standard and Builder has a `ChatView` mounted in each, and
+the hidden one is not updated. On a switch the copy leaving hands over what only
+it knows (its live frame, running state and queue) in layout cleanups, and the
+copy arriving takes that and the cached runtime in layout effects of the same
+commit, so its first painted frame is current. The activation read still follows
+and stays the authority: Stop and Steer keep their place but do nothing until it
+settles.
 
 ### Placement and interaction
 
