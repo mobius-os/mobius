@@ -85,3 +85,18 @@ test('a line of escaped dollars lexes in linear time', () => {
   assert.deepEqual(tokens.at(-1), ['inlineKatex', 'x^2'])
   assert.ok(elapsed < 200, `lexing took ${Math.round(elapsed)} ms`)
 })
+
+test('prices with punctuation or units leave the next bracketed formula intact', () => {
+  for (const prefix of ['Costs $5, plus tax (', 'It is $5. See the rate (', 'Costs $5/month (', 'Costs $5k (', '($5) each (', 'Costs $5 [']) {
+    const end = prefix.endsWith('[') ? ']' : ')'
+    assert.deepEqual(lexed(prefix + '$x$' + end), [
+      ['text', prefix], ['inlineKatex', 'x'], ['text', end],
+    ])
+  }
+})
+
+test('an interval ending in a reversed bracket still closes before punctuation', () => {
+  for (const formula of ['0 \\in ]-1,1[', '1 \\notin [0,1[']) {
+    assert.deepEqual(lexed('$' + formula + '$.'), [['inlineKatex', formula], ['text', '.']])
+  }
+})
