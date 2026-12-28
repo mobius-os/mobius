@@ -96,8 +96,12 @@ async function fetchSettings() {
   return jsonOrThrow(res, 'settings fetch failed:')
 }
 
+// Providers whose next read is the owner pressing Refresh: the server may hold
+// an idle provider's reading for minutes otherwise.
+const usageRefreshes = new Set()
+
 async function fetchProviderUsage(provider) {
-  const res = await api.settings.providerUsage(provider)
+  const res = await api.settings.providerUsage(provider, { refresh: usageRefreshes.delete(provider) })
   return jsonOrThrow(res, 'provider usage fetch failed:')
 }
 
@@ -840,6 +844,10 @@ export const settingsQueries = {
   providerUsage: {
     keyFor: providerUsageKey,
     useQuery: useProviderUsageQuery,
+    refresh: (queryClient, provider) => {
+      usageRefreshes.add(provider)
+      return queryClient.refetchQueries({ queryKey: providerUsageKey(provider) })
+    },
     reset: (queryClient, provider) => queryClient.resetQueries({
       queryKey: provider ? providerUsageKey(provider) : providerUsageRootKey,
     }),

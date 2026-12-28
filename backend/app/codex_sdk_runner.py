@@ -2999,6 +2999,9 @@ async def run_codex_sdk_turn(
       )
   finally:
     ownership.release()
+    # Before the chat reports the turn done, which is when open gauges reread.
+    from app.provider_usage import provider_usage_due
+    provider_usage_due(provider_id, data_dir)
     from app.file_cache import reclaim_provider_cache
     await reclaim_provider_cache("codex")
 

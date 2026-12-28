@@ -55,6 +55,10 @@ _PROVIDER_TIMEOUT_SECONDS = 12.0
 # parallel chats and browsers converge on this read. Claude's usage service
 # rate-limits it; one reading per half minute is ample for a gauge.
 _PROVIDER_USAGE_FRESH_SECONDS = 30.0
+# Reading Codex's allowance starts its whole app-server process, so while
+# nothing here spends it the reading is held longer. A finished turn or an
+# explicit refresh ends the longer hold (`provider_usage_due`).
+_PROVIDER_USAGE_IDLE_SECONDS = {"codex": 5 * 60.0}
 _PROVIDER_USAGE_STALE_SECONDS = 10 * 60.0
 # When a provider refuses the read (HTTP 429 without a usable Retry-After), the
 # next probe waits this long, doubling per consecutive refusal up to the stale
@@ -115,6 +119,7 @@ def _refusal_backoff(refusals: int) -> float:
 _provider_usage_cache: dict[tuple[str, str], _CachedProviderUsage] = {}
 _provider_usage_locks: dict[tuple[str, str], asyncio.Lock] = {}
 _provider_usage_generation: dict[tuple[str, str], int] = {}
+_provider_usage_due_at: dict[tuple[str, str], float] = {}
 _claude_reset_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
 
@@ -124,6 +129,22 @@ def forget_provider_usage(provider_id: str, data_dir: str) -> None:
   _provider_usage_generation[key] = _provider_usage_generation.get(key, 0) + 1
   _provider_usage_cache.pop(key, None)
   _last_reading_path(data_dir, provider_id).unlink(missing_ok=True)
+
+
+def provider_usage_due(provider_id: str, data_dir: str) -> None:
+  """Hold the current reading, or one still in flight, no longer than usual.
+
+  For a turn that just spent allowance, and for a caller that needs the
+  freshest reading. It never shortens the ordinary fresh window or a refusal
+  backoff, so many turns ending together still share one probe.
+  """
+  key = _cache_key(provider_id, data_dir)
+  _provider_usage_due_at[key] = time.monotonic()
+  cached = _provider_usage_cache.get(key)
+  if cached is not None and not cached.stale and cached.snapshot.get("state") == "ready":
+    cached.next_check_at = min(
+      cached.next_check_at, cached.observed_at + _PROVIDER_USAGE_FRESH_SECONDS,
+    )
 
 
 def provider_allowance_changed(provider_id: str, data_dir: str) -> None:
@@ -1385,9 +1406,10 @@ async def read_provider_usage(
   from chat authentication. A recent successful observation is safer and more
   useful than erasing the gauge after one failed probe, but it must never live
   past either the stale bound or a provider reset. Every answer is held until
-  its entry's ``next_check_at``: the fresh window after a read, or a growing
-  backoff after the provider refuses the read, so parallel chats and browsers
-  never turn one refusal into a sustained rate limit.
+  its entry's ``next_check_at``: the fresh window after a read (longer for an
+  idle Codex), or a growing backoff after the provider refuses the read, so
+  parallel chats and browsers never turn one refusal into a sustained rate
+  limit.
   """
   key = _cache_key(provider_id, data_dir)
   held = None if force_refresh else _held_usage(key)
@@ -1411,6 +1433,7 @@ async def read_provider_usage(
     for attempt in range(2):
       generation = _provider_usage_generation.get(key, 0)
       refusals = 0
+      started_at = time.monotonic()
       try:
         snapshot = await _provider_snapshot(provider_id, data_dir)
         next_check_at = time.monotonic() + _PROVIDER_USAGE_FRESH_SECONDS
@@ -1446,6 +1469,10 @@ async def read_provider_usage(
       observed = copy.deepcopy(_without_past_reset_windows(snapshot))
       observed["observed_at"] = datetime.now(UTC).isoformat()
       observed["stale"] = False
+      if _provider_usage_due_at.get(key, -math.inf) < started_at:
+        next_check_at = max(
+          next_check_at, now + _PROVIDER_USAGE_IDLE_SECONDS.get(provider_id, 0.0),
+        )
       _provider_usage_cache[key] = _CachedProviderUsage(
         observed_at=now,
         next_check_at=next_check_at,

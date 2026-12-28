@@ -733,6 +733,51 @@ async def test_provider_usage_never_reuses_a_snapshot_past_its_reset(
 
 
 @pytest.mark.asyncio
+async def test_idle_codex_usage_is_held_until_a_turn_or_a_refresh(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  clock = [1000.0]
+  monkeypatch.setattr(provider_usage.time, "monotonic", lambda: clock[0])
+  probes = []
+  turn_ends_during_probe = [False]
+
+  async def probe(provider_id, _data_dir):
+    probes.append(provider_id)
+    clock[0] += 3
+    if turn_ends_during_probe[0]:
+      provider_usage.provider_usage_due(provider_id, str(tmp_path))
+    return {"state": "ready", "windows": [{"used_percent": len(probes)}]}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+
+  async def used(provider_id="codex"):
+    reading = await provider_usage.read_provider_usage(provider_id, str(tmp_path))
+    return reading["windows"][0]["used_percent"]
+
+  assert await used() == 1
+  clock[0] += 290
+  assert await used() == 1
+
+  # A turn just ended, so the next look asks Codex again. Another ends while
+  # Codex is being asked, and may be missing from that answer.
+  provider_usage.provider_usage_due("codex", str(tmp_path))
+  turn_ends_during_probe[0] = True
+  assert await used() == 2
+  turn_ends_during_probe[0] = False
+  clock[0] += 20
+  assert await used() == 2, "many readers still share the ordinary window"
+  clock[0] += 11
+  assert await used() == 3
+  clock[0] += 301
+  assert await used() == 4
+
+  # Only Codex is slow to ask; Claude keeps the ordinary window.
+  assert await used("claude") == 5
+  clock[0] += 31
+  assert await used("claude") == 6
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("next_state", ["ready", "refused", "unavailable"])
 async def test_usage_reset_inside_fresh_hold(monkeypatch, tmp_path, next_state):
   from app import provider_usage
@@ -943,6 +988,13 @@ def test_settings_provider_usage_endpoint(client, auth, monkeypatch):
   assert response.status_code == 200
   assert response.json() == expected
   assert seen == ["codex"]
+
+  due = []
+  monkeypatch.setattr(provider_usage, "provider_usage_due", lambda provider, _dir: due.append(provider))
+  client.get("/api/settings/provider-usage/codex", headers=auth)
+  assert due == []
+  client.get("/api/settings/provider-usage/codex?refresh=true", headers=auth)
+  assert due == ["codex"]
 
 
 def test_settings_provider_usage_rejects_unknown_provider(client, auth):

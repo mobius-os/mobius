@@ -307,9 +307,13 @@ def get_settings_view(
 @settings_router.get("/provider-usage/{provider_id}")
 async def get_provider_usage(
   provider_id: str,
+  refresh: bool = False,
   principal: Principal = Depends(get_owner_principal),
 ) -> dict:
   """Returns one connected provider's current plan allowance windows.
+
+  `refresh` is the owner asking now: it skips the longer hold of an idle
+  provider, never the short one that keeps many readers on one probe.
 
   Möbius's allowance is the owner's own account credit, so a shared-browser
   guest never reads it, as with the balance in providers/status."""
@@ -317,10 +321,10 @@ async def get_provider_usage(
     raise HTTPException(status_code=404, detail="Unknown provider.")
   if provider_id == "mobius":
     require_account_owner(principal)
-  return await provider_usage.read_provider_usage(
-    provider_id,
-    get_app_settings().data_dir,
-  )
+  data_dir = get_app_settings().data_dir
+  if refresh:
+    provider_usage.provider_usage_due(provider_id, data_dir)
+  return await provider_usage.read_provider_usage(provider_id, data_dir)
 
 
 class RedeemResetBody(BaseModel):
