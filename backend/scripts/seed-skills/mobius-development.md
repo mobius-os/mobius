@@ -223,10 +223,12 @@ Before any public step on a pull request (update, ready, merge, re-review),
 run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
 instead of rebuilding its state by hand. It reads, never writes, and prints
 the state, head and base, commits behind, mergeability, required checks by
-outcome, merge-queue position or last removal, the newest review recorded here
-and whether it covers the live head, the approvals recorded here and whether
-each still applies, and a next-step line. That line grants no approval and
-says unknown when a read failed; the guarded routes still decide.
+outcome, merge-queue position or last removal, the newest independent review
+recorded here and whether it covers the live head (a Contribute self-check is
+shown but never counts), merge attempts already saved for the head, the
+approvals recorded here and whether each still applies, and a next-step line.
+That line grants no approval and says unknown when a read failed; the guarded
+routes still decide.
 
 ## Preparing a change for upstream
 

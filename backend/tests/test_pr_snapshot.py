@@ -2,10 +2,10 @@
 
 import hashlib
 import importlib.util
+from datetime import datetime
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 
 import pytest
@@ -31,8 +31,13 @@ def check(name, status="COMPLETED", conclusion="SUCCESS", required=True):
 
 
 def pull(state="OPEN", *, head=HEAD, draft=False, mergeable="MERGEABLE", merge_state="CLEAN", checks=None,
-         required=("backend", "privacy"), queue_entry=None, removals=(), review_decision=None, rules=(None,), **extra):
+         required=("backend", "privacy"), queue_entry=None, removals=(), review_decision=None, rules=(None,),
+         rollup="derived", **extra):
     nodes = [check("backend"), check("privacy"), check("lint", required=False)] if checks is None else checks
+    if rollup == "derived":  # GitHub's overall state across every check, as the fixture's checks imply
+        runs = [node for node in nodes if node["__typename"] == "CheckRun"]
+        rollup = ("FAILURE" if any(node["conclusion"] in ("FAILURE", "CANCELLED") for node in runs)
+                  else "PENDING" if any(node["status"] != "COMPLETED" for node in runs) else "SUCCESS")
     return {"data": {"viewer": {"login": "owner"}, "repository": {
         "nameWithOwner": "Owner/Repo", "defaultBranchRef": {"name": "main"}, "mergeQueue": {"id": "MQ"},
         "pullRequest": {
@@ -50,8 +55,8 @@ def pull(state="OPEN", *, head=HEAD, draft=False, mergeable="MERGEABLE", merge_s
                         "refUpdateRule": None if required is None else {"requiredStatusCheckContexts": list(required)}},
             "timelineItems": {"nodes": [{"__typename": "RemovedFromMergeQueueEvent", "createdAt": at, "reason": reason}
                                         for at, reason in removals]},
-            "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": {"contexts": {
-                "totalCount": len(nodes), "nodes": nodes}}}}]},
+            "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": None if rollup is None else {
+                "state": rollup, "contexts": {"totalCount": len(nodes), "nodes": nodes}}}}]},
             **extra,
         }}}}
 
@@ -64,53 +69,75 @@ def binding(action, body):
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def receipt(head, base, state="all_clear", *, rid="receipt-1", delegation="reviewer-1", tests_passed=True, **extra):
+    return {"id": rid, "head_sha": head, "base_sha": base, "state": state, "tests_passed": tests_passed,
+            "delegation_id": delegation, **extra}
+
+
+def item(head, base, state="all_clear", **extra):
+    """A review-run item whose run accepted one independent receipt for its head and base."""
+    first = receipt(head, base, state)
+    return {"state": state, "head_sha": head, "reviewed_base_sha": base, "independent_receipt_id": first["id"],
+            "tests_passed": True, "independent_reviews": [first], **extra}
+
+
 def make_db(path, *, review_head=HEAD, verdict="all_clear", grant_head=None, merge_approval_head=None,
             approval_status="answered", attempts=(), mode="review_fix_merge", stopped=False, claim="held",
-            replaced=False, answered_by="owner", review_base=OLD_BASE, repo="owner/repo"):
-    con = sqlite3.connect(path)
-    con.executescript("""
-      CREATE TABLE apps (id INTEGER, slug TEXT, deleted_at TEXT);
-      CREATE TABLE contribution_review_runs (id TEXT, mode TEXT, chat_id TEXT, created_at TEXT,
-        targets_json TEXT, outcomes_json TEXT);
-      CREATE TABLE owner_input_requests (id TEXT, chat_id TEXT, key TEXT, status TEXT, spec_json TEXT,
-        answer_json TEXT, outcome_json TEXT, created_at TEXT, answered_by TEXT, revision INTEGER, answered_revision INTEGER);
-      CREATE TABLE agent_work_claims (work_key TEXT, acquisition_id TEXT, owner_chat_id TEXT, released_at TEXT, completed_at TEXT);
-      CREATE TABLE contribution_direct_merge_attempts (work_key TEXT, state TEXT, armed_at TEXT);
-    """)
-    if review_head:
-        target = {"repo": repo, "number": 7, "head_sha": grant_head or review_head, "base_sha": review_base,
-                  "approval": {"source": "chat", "chat_id": "chat-run"}}
-        outcome = {"state": verdict, "head_sha": review_head, "reviewed_base_sha": review_base,
-                   "independent_reviews": [{"head_sha": review_head, "base_sha": review_base, "state": verdict}]}
-        con.execute("INSERT INTO contribution_review_runs VALUES (?,?,?,?,?,?)", (
-            "run-1", mode, "chat-run", "2026-12-20 10:00:00",
-            json.dumps([target]), json.dumps({
-                f"{repo}#7": outcome, **({"_review_stop": {"state": "requested"}} if stopped else {})})))
-    if merge_approval_head:
-        body = {"repo": "owner/repo", "number": 7, "head_sha": merge_approval_head, "method": None}
-        spec = {"kind": "approval", "prompt": "Add owner/repo#7 to the merge queue",
-                "github_identity": {"repo": "owner/repo", "pr_id": PR_ID}, "platform_status": binding("merge", body),
-                "work_key": "pr-status:x", "acquisition": "claim-1"}
-        answered = approval_status == "answered"
-        rows = [("approval-1", approval_status, "2026-12-21 10:00:00")]
-        if replaced:
-            rows.append(("approval-2", "withdrawn", "2026-12-21 11:00:00"))
-        for row_id, status, at in rows:
-            con.execute("INSERT INTO owner_input_requests VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
-                row_id, "chat-ask", "pr-status-x", status, json.dumps(spec),
-                json.dumps({"selected": ["0"]}) if answered else None, None, at,
-                answered_by if answered else None, 1, 1 if answered else None))
-        con.execute("INSERT INTO agent_work_claims VALUES (?,?,?,?,?)", (
-            "pr-status:x", "claim-1", "chat-ask", "2026-12-21 12:00:00" if claim == "released" else None, None))
-    for head, state in attempts:
-        con.execute("INSERT INTO contribution_direct_merge_attempts VALUES (?,?,?)",
-                    (f"github:owner/repo:pr:7:{head}:merge", state, "2026-12-21T10:00:00Z"))
-    con.commit()
-    con.close()
+            replaced=False, answered_by="owner", review_base=OLD_BASE, repo="owner/repo", outcome=None,
+            options=None, runs=(), approvals=()):
+    """A database with the platform's own schema (app.models), holding just the rows a test names."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app import models
+
+    engine = create_engine(f"sqlite:///{path}")
+    models.Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        def add_run(run_id, run_mode, outcome_value, at, *, head=None, stop=False, run_options=None):
+            target = {"repo": repo, "number": 7, "head_sha": head, "base_sha": review_base,
+                      "approval": {"source": "chat", "chat_id": "chat-run"}}
+            db.add(models.ContributionReviewRun(
+                id=run_id, owner_id=1, request_id=run_id, mode=run_mode, github_actor_id="1",
+                options_json=run_options, targets_json=[target], chat_id="chat-run", created_at=at,
+                outcomes_json={f"{repo}#7": outcome_value, **({"_review_stop": {"state": "requested"}} if stop else {})}))
+
+        if review_head:
+            add_run("run-1", mode, outcome if outcome is not None else item(review_head, review_base, verdict),
+                    datetime(2026, 12, 20, 10), head=grant_head or review_head, stop=stopped, run_options=options)
+        for index, (run_mode, outcome_value, head) in enumerate(runs, start=2):
+            add_run(f"run-{index}", run_mode, outcome_value, datetime(2026, 12, 20, 10 + index), head=head)
+        if merge_approval_head:
+            body = {"repo": "owner/repo", "number": 7, "head_sha": merge_approval_head, "method": None}
+            spec = {"kind": "approval", "prompt": "Add owner/repo#7 to the merge queue",
+                    "github_identity": {"repo": "owner/repo", "pr_id": PR_ID}, "platform_status": binding("merge", body),
+                    "work_key": "pr-status:x", "acquisition": "claim-1"}
+            answered = approval_status == "answered"
+            rows = [("approval-1", approval_status, datetime(2026, 12, 21, 10))]
+            if replaced:
+                rows.append(("approval-2", "withdrawn", datetime(2026, 12, 21, 11)))
+            for row_id, status, at in rows:
+                db.add(models.OwnerInputRequest(
+                    id=row_id, chat_id="chat-ask", key="pr-status-x", status=status, spec_json=spec, revision=1,
+                    answer_json={"selected": ["0"]} if answered else None, created_at=at,
+                    answered_by=answered_by if answered else None, answered_revision=1 if answered else None))
+            db.add(models.AgentWorkClaim(
+                id="claim-row", acquisition_id="claim-1", owner_id=1, work_key="pr-status:x", summary="status",
+                owner_chat_id="chat-ask", owner_run_id="run-ask",
+                released_at=datetime(2026, 12, 21, 12) if claim == "released" else None))
+        for row_id, chat_id, key, spec in approvals:
+            db.add(models.OwnerInputRequest(
+                id=row_id, chat_id=chat_id, key=key, status="answered", spec_json=spec, revision=1,
+                answer_json={"selected": ["0"]}, answered_by="owner", answered_revision=1,
+                created_at=datetime(2026, 12, 22, 10)))
+        for head, state in attempts:
+            db.add(models.DirectMergeAttempt(owner_id=1, work_key=f"github:owner/repo:pr:7:{head}:merge",
+                                             state=state, armed_at="2026-12-21T10:00:00Z"))
+        db.commit()
+    engine.dispose()
     return path
 
 
-def run(tmp_path, value=None, *, db=None, json_out=True, compare=COMPARE):
+def run(tmp_path, value=None, *, db=None, json_out=True, compare=COMPARE, ledger_files=None):
     value = pull() if value is None else value
     (tmp_path / "pull.json").write_text(value if isinstance(value, str) else json.dumps(value))
     (tmp_path / "compare.json").write_text(json.dumps(compare))
@@ -134,6 +161,8 @@ print(text)
     db = db or make_db(tmp_path / f"mobius-{len(list(tmp_path.glob('mobius-*.db')))}.db")
     ledger = tmp_path / "ledger"
     ledger.mkdir(exist_ok=True)
+    for name, record in (ledger_files or {}).items():
+        (ledger / name).write_text(json.dumps(record))
     env = {**os.environ, "FIXTURES": str(tmp_path), "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
     command = [str(SCRIPTS / "pr-snapshot.sh"), *(["--json"] if json_out else []), "--db", str(db),
                "--ledger-dir", str(ledger), "owner/repo", "7"]
@@ -220,7 +249,7 @@ def test_required_checks_are_grouped_and_a_failure_blocks(tmp_path):
 def test_running_checks_wait_and_unreadable_required_list_is_unknown(tmp_path):
     process, value, _ = run(tmp_path, pull(checks=[check("backend"), check("privacy", status="QUEUED", conclusion=None)]),
                             db=make_db(tmp_path / "m.db", review_base=BASE))
-    assert value["next_step"].startswith("Wait for required checks (privacy)")
+    assert value["next_step"].startswith("Wait for checks (privacy)")
     unread = pull()
     del unread["data"]["repository"]["pullRequest"]["baseRef"]["refUpdateRule"]
     process, value, _ = run(tmp_path, unread)
@@ -272,7 +301,7 @@ def test_text_output_is_dated_and_names_the_review_and_approvals(tmp_path):
     process, _, _ = run(tmp_path, db=db, json_out=False)
     lines = process.stdout.splitlines()
     assert lines[0].startswith("owner/repo#7 · open · as of 20")
-    assert any(line.startswith("Review   all_clear at " + HEAD[:12]) and "matches the live head" in line for line in lines)
+    assert any(line.startswith("Review   independent all_clear at " + HEAD[:12]) and "matches the live head" in line for line in lines)
     assert any("applies to the live head" in line for line in lines)
     assert lines[-1].startswith("Next step: Ready:") and lines[-1].endswith("grants no approval.")
 
@@ -318,7 +347,7 @@ def test_a_moved_base_blocks_a_run_that_pins_it_and_is_named_for_a_chat_approval
 def test_a_check_only_a_ruleset_requires_counts(tmp_path):
     _, value, _ = run(tmp_path, pull(rules=(None, "security")))
     assert value["checks"]["required"]["never_ran"] == ["security"]
-    assert value["next_step"].startswith(("Wait for required checks (security)", "Blocked:"))
+    assert value["next_step"].startswith(("Wait for checks (security)", "Blocked:"))
     _, value, _ = run(tmp_path, pull(rules=("security",), checks=[
         check("backend"), check("privacy"), check("security", required=False)]))
     assert value["checks"]["required"]["never_ran"] == ["security"]  # another source's check with that name
@@ -346,3 +375,207 @@ def test_status_binding_matches_the_platform_chat_status_binding():
         intent = ChatStatusIntent(action=action, payload=payload)
         platform = _chat_status_binding(intent, CHAT_STATUS_MODELS[action].model_validate(payload))
         assert script.match_status_binding(platform, ["owner/repo"], 7, [OLD_HEAD, HEAD]) == (action, HEAD)
+
+
+def record(record_id="rec-1", *, state="all_clear", head=HEAD, number=7, repo="owner/repo", updated="2026-12-22T10:00:00Z",
+           reviewed_at="2026-12-22T10:00:00Z"):
+    return {"id": record_id, "type": "pr", "repo": repo, "number": number, "updated_at": updated,
+            "plan": {"head_sha": head, "base_sha": BASE},
+            "quality_review": {"state": state, "reviewed_head_sha": head, "reviewed_at": reviewed_at, "chat_id": "chat-self"}}
+
+
+def test_a_contribute_self_check_never_counts_as_the_review(tmp_path):
+    db = make_db(tmp_path / "none.db", review_head=None)
+    _, value, _ = run(tmp_path, db=db, ledger_files={"rec-1.json": record()})
+    assert value["review"] is None and value["self_check"]["verdict"] == "all_clear"
+    assert value["self_check"]["kind"] == "self_check" and value["self_check"]["counts"] is False
+    assert value["next_step"].startswith("Blocked: no independent review") and "self-check does not count" in value["next_step"]
+    # A self-check recorded after an independent needs-you of the same head cannot hide it.
+    db = make_db(tmp_path / "needs.db", verdict="needs_you", review_base=BASE)
+    _, value, _ = run(tmp_path, db=db, ledger_files={"rec-1.json": record(reviewed_at="2026-12-28T10:00:00Z")})
+    assert value["review"]["kind"] == "independent" and value["review"]["verdict"] == "needs_you"
+    assert "says needs_you" in value["next_step"]
+
+
+def test_an_unfinished_self_check_carries_no_verdict(tmp_path):
+    db = make_db(tmp_path / "m.db", review_base=BASE)
+    text, value, _ = run(tmp_path, db=db, ledger_files={"rec-1.json": record(state="reviewing")})
+    assert value["self_check"]["verdict"] is None and value["self_check"]["state"] == "reviewing"
+    text, _, _ = run(tmp_path, db=db, json_out=False, ledger_files={"rec-1.json": record(state="reviewing")})
+    assert "self-check reviewing (in progress, no verdict yet)" in text.stdout
+
+
+def test_ledger_records_keep_this_pull_requests_newest_record_only(tmp_path):
+    script = load_script()
+    ledger = tmp_path / "ledger"
+    ledger.mkdir()
+    for name, value in {"rec-1.json": record(updated="2026-12-22T10:00:00Z"),
+                        "rec-1.record.json": record(state="changes_needed", updated="2026-12-23T10:00:00Z"),
+                        "rec-2.json": record("rec-2", number=70), "rec-3.json": record("rec-3", repo="owner/other"),
+                        "misnamed.json": record("rec-4"), "broken.json": '{"number": 7, "repo": "owner/repo"'}.items():
+        (ledger / name).write_text(value if isinstance(value, str) else json.dumps(value))
+    found = script.ledger_records(ledger, ["owner/repo"], 7)
+    assert [(item["id"], item["quality_review"]["state"]) for item in found] == [("rec-1", "changes_needed")]
+
+
+def test_a_review_run_merge_attempt_of_the_live_head_is_observed_never_resent(tmp_path):
+    pending = {**item(HEAD, BASE), "state": "merge_unknown", "merge_attempted": True,
+               "merge_armed_at": "2026-12-21T10:00:00Z"}
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "pending.db", review_base=BASE, outcome=pending))
+    assert "already sent (review run run-1)" in value["next_step"] and "never send it again" in value["next_step"]
+    removed = item(HEAD, BASE, "needs_you", merge_attempted=True, queue_removal={"head_sha": HEAD})
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "removed.db", review_base=BASE, outcome=removed))
+    assert value["next_step"].startswith("Blocked: review run run-1 already attempted a merge of head")
+    archived = item(HEAD, BASE, merge_attempts=[{"head_sha": HEAD, "state": "queued", "merge_attempted": True,
+                                                 "queue_removal": {"head_sha": HEAD}}])
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "archived.db", review_base=BASE, outcome=archived))
+    assert "already attempted a merge of head" in value["next_step"]
+
+
+def test_only_an_accepted_action_receipt_counts_as_the_independent_review(tmp_path):
+    private = item(HEAD, BASE)
+    private["independent_reviews"][0]["purpose"] = "private_review"
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "private.db", review_base=BASE, outcome=private))
+    assert value["review"] is None and "no independent review" in value["next_step"]
+    untested = item(HEAD, BASE)
+    untested["independent_reviews"][0]["tests_passed"] = False
+    unaccepted = {**item(HEAD, BASE), "state": "reviewing", "independent_receipt_id": None}
+    for name, outcome in (("untested", untested), ("unaccepted", unaccepted)):
+        _, value, _ = run(tmp_path, db=make_db(tmp_path / f"{name}.db", review_base=BASE, outcome=outcome))
+        assert value["review"]["counts"] is False and "has not accepted the independent all-clear" in value["next_step"]
+    # A later run's independent needs-you on the same head outranks an older accepted all-clear.
+    later = item(HEAD, BASE, "needs_you")
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "later.db", review_base=BASE, runs=[("review", later, HEAD)]))
+    assert value["review"]["source"] == "review run run-2" and "says needs_you" in value["next_step"]
+
+
+def test_the_exact_binding_decides_whether_an_approval_is_a_merge(tmp_path):
+    body = {"repo": "owner/repo", "number": 7, "head_sha": HEAD}
+    spec = {"kind": "approval", "prompt": "Close owner/repo#7, superseded by the merge of another",
+            "github_identity": {"repo": "owner/repo", "pr_id": PR_ID}, "platform_status": binding("close", body),
+            "work_key": "pr-status:y", "acquisition": "claim-2"}
+    db = make_db(tmp_path / "m.db", mode="review", review_base=BASE, approvals=[("approval-9", "chat-ask", "pr-status-y", spec)])
+    _, value, _ = run(tmp_path, db=db)
+    close = next(entry for entry in value["approvals"] if entry["source"] == "chat approval approval-9")
+    assert close["covers_merge"] is False and close["head_sha"] == HEAD
+
+
+@pytest.mark.parametrize("proposal, applies", [
+    ({"event": "APPROVE", "state": "proposed"}, False),
+    ({"event": "APPROVE", "state": "posted", "dismissed_on_github": True}, False),
+    ({"event": "COMMENT", "state": "posted"}, False),
+    ({"event": "APPROVE", "state": "posted"}, True),
+])
+def test_a_review_merge_grant_applies_only_after_the_owners_approval_is_posted(tmp_path, proposal, applies):
+    db = make_db(tmp_path / "m.db", mode="review_merge", review_base=BASE,
+                 options={"post_review": True, "propose_verdict": True}, outcome=item(HEAD, BASE, verdict_proposal=proposal))
+    _, value, _ = run(tmp_path, db=db)
+    assert value["approvals"][0]["applies_to_live_head"] is applies
+    assert ("guarded merge route may merge" in value["next_step"]) is applies
+
+
+def test_a_run_whose_pull_request_was_closed_unmerged_grants_nothing(tmp_path):
+    closed = item(HEAD, BASE, pr_closed_unmerged={"attempted_head_sha": HEAD})
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "m.db", review_base=BASE, outcome=closed))
+    assert value["approvals"][0]["applies_to_live_head"] is False and "closed" in value["approvals"][0]["status"]
+
+
+def test_every_check_must_pass_before_a_merge_and_a_cited_message_needs_some(tmp_path):
+    db = make_db(tmp_path / "m.db", mode="review", review_base=BASE)
+    failing = [check("backend"), check("privacy"), check("lint", conclusion="FAILURE", required=False)]
+    _, value, _ = run(tmp_path, pull(checks=failing), db=db)
+    assert value["next_step"].startswith("Blocked: a check that is not required failed")
+    running = [check("backend"), check("privacy"), check("lint", status="IN_PROGRESS", conclusion=None, required=False)]
+    _, value, _ = run(tmp_path, pull(checks=running), db=db)
+    assert value["next_step"].startswith("Wait for checks (checks that are not required)")
+    _, value, _ = run(tmp_path, pull(checks=[], required=(), rollup=None), db=db)
+    assert "approval card" in value["next_step"] and "none registered is not enough" in value["next_step"]
+    _, value, _ = run(tmp_path, db=db)
+    assert value["next_step"].startswith("Ready:") and "cite a message the owner typed" in value["next_step"]
+    others = pull(author={"login": "someone-else"})
+    _, value, _ = run(tmp_path, others, db=db)
+    assert "covers only the connected account's own pull request" in value["next_step"]
+
+
+def test_a_publication_approval_names_any_documented_action(tmp_path):
+    spec = {"kind": "approval", "prompt": "Publish", "work_key": f"github:contribution:rec-1:update:{HEAD}"}
+    db = make_db(tmp_path / "m.db", review_base=BASE, approvals=[("approval-p", "chat-pub", "publish-rec-1", spec)])
+    _, value, _ = run(tmp_path, db=db, ledger_files={"rec-1.json": record()})
+    publication = next(entry for entry in value["approvals"] if entry["source"] == "publication approval approval-p")
+    assert publication["action"] == "publish this version (update)" and publication["applies_to_live_head"] is True
+
+
+def test_mirrored_constants_match_the_platform():
+    from app import contribution_review_runs as reviews
+    from app import owner_input_requests
+    from app.routes import contribution_reviews as routes
+    script = load_script()
+    assert script.RUN_STOP_KEY == routes.REVIEW_STOP_KEY
+    assert script.OWNER_APPROVERS == tuple(owner_input_requests.OWNER_APPROVERS)
+    assert script.MERGE_SETTLEMENTS == tuple(reviews.MERGE_SETTLEMENTS)
+    assert script.PRIVATE_REVIEW == reviews.PRIVATE_REVIEW
+    # Every hashable chat status action pins exactly the pull request (and, for a merge, a method).
+    for action in script.HASHABLE_ACTIONS:
+        fields = set(routes.CHAT_STATUS_MODELS[action].model_fields)
+        assert fields == ({"repo", "number", "head_sha", "method"} if action == "merge" else {"repo", "number", "head_sha"})
+    method = routes.DirectMerge.model_fields["method"].annotation
+    assert set(script.MERGE_METHODS) - {None} == set(method.__args__[0].__args__)
+
+
+MIRROR_ITEMS = [
+    {}, {"state": "merging"}, {"state": "merge_unknown"}, {"state": "queued"}, {"state": "merged"},
+    {"state": "all_clear"}, {"state": "needs_you", "merge_attempted": True},
+    {"state": "merge_unknown", "pr_merged": {"head_sha": HEAD}}, {"merge_attempted": True, "head_moved": {}},
+    {"state": "queued", "pr_closed_unmerged": {"attempted_head_sha": HEAD}},
+]
+
+
+def test_merge_attempt_rules_match_the_platform():
+    from app import contribution_review_runs as reviews
+    script = load_script()
+    for entry in MIRROR_ITEMS:
+        assert script.merge_attempted(entry) == reviews.merge_attempted(entry), entry
+        assert script.merge_settled(entry) == reviews.merge_settled(entry), entry
+
+
+def test_public_merge_blocker_matches_the_platform():
+    from types import SimpleNamespace
+    from app import contribution_review_runs as reviews
+    script = load_script()
+    options = [None, {}, {"post_review": True}, {"post_review": True, "propose_verdict": True}]
+    items = [{}, {"public_review": {"state": "posted"}}, {"public_review": {"state": "unknown"}},
+             *({"verdict_proposal": {"event": event, "state": state, "dismissed_on_github": dismissed}}
+               for event in ("APPROVE", "COMMENT", "REQUEST_CHANGES")
+               for state in ("proposed", "posted", "discarded", "unknown") for dismissed in (False, True))]
+    for mode in ("review", "review_merge", "review_fix_merge"):
+        for frozen in options:
+            for entry in items:
+                platform = reviews.public_merge_blocker(SimpleNamespace(mode=mode, options_json=frozen), entry)
+                assert (script.public_merge_blocker(mode, frozen or {}, entry) is None) == (platform is None), (mode, frozen, entry)
+
+
+def test_the_accepted_receipt_matches_the_platforms_all_clear_receipt():
+    from fastapi import HTTPException
+    from app.routes.contribution_reviews import _all_clear_receipt
+    script = load_script()
+    base = item(HEAD, BASE)
+    private = item(HEAD, BASE)
+    private["independent_reviews"][0]["purpose"] = "private_review"
+    superseded = item(HEAD, BASE)
+    superseded["independent_reviews"].append(receipt(HEAD, OLD_BASE, "needs_you", rid="receipt-2"))
+    other_reviewer = item(HEAD, BASE)
+    other_reviewer["independent_reviews"].append(receipt(HEAD, BASE, "needs_you", rid="receipt-2", delegation="reviewer-2"))
+    untested = item(HEAD, BASE)
+    untested["independent_reviews"][0]["tests_passed"] = False
+    cases = [base, private, superseded, other_reviewer, untested, {**base, "state": "needs_you"},
+             {**base, "head_sha": OLD_HEAD}, {**base, "independent_receipt_id": "missing"},
+             {**base, "independent_receipt_id": None}, item(HEAD, BASE, "needs_you")]
+    for entry in cases:
+        mine = script.accepted_receipt(entry)
+        target = {"head_sha": HEAD, "base_sha": BASE}
+        try:
+            platform = _all_clear_receipt(entry, target)
+        except HTTPException:
+            platform = None
+        expected = mine if mine and mine["head_sha"] == HEAD and mine["base_sha"] == BASE else None
+        assert platform is expected, entry
