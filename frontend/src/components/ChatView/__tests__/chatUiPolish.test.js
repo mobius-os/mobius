@@ -96,7 +96,7 @@ test('primary actions reuse one mounted glyph stack', () => {
   assert.match(
     chatInputBar,
     /<ArrowRight className="chat__action-glyph chat__action-glyph--send" width=\{24\} height=\{24\} \/>/,
-    'Send keeps its established 24px SDK glyph scale',
+    'Send keeps its 24px drawing attributes; the composer tokens set the drawn size',
   )
   assert.match(
     chatInputBar,
@@ -211,6 +211,13 @@ test('held References: closed ones are unseen, an open list stays shown', () => 
     'only a closed held disclosure is hidden, like the other working-footer controls')
   assert.doesNotMatch(css, /\.chat__sources--held\s*\{[^}]*visibility/,
     'an open held list is never hidden, so it leaves no list-sized gap')
+})
+
+test('a glyph larger than its box cannot push the primary action icons off centre', () => {
+  const rule = stripComments(chatCss).match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
+  assert.match(rule, /grid-template:\s*100% \/ 100%/,
+    'the shared cell must stay the size of its box when desktop density shrinks it')
+  assert.match(rule, /place-items:\s*center/)
 })
 
 test('transitions into Stop are sequential while Send to Steer stays immediate', () => {

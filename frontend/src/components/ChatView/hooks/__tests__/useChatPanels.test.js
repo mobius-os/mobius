@@ -28,6 +28,16 @@ test('show and hide keep their identity, so callbacks built on them stay stable'
   assert.equal(result.current.hide, hide)
 })
 
+test('a chat that goes off screen closes them all, and they stay closed on its return', () => {
+  const { result, rerender } = renderHook(useChatPanels, false)
+  result.current.show('summary')
+  result.current.show('changes')
+  rerender(true)
+  assert.deepEqual(result.current.open, {})
+  rerender(false)
+  assert.deepEqual(result.current.open, {})
+})
+
 test('repeating a request leaves the open set as it was', () => {
   const { result } = renderHook(useChatPanels)
   result.current.hide('summary')

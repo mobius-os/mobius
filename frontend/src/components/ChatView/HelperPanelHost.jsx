@@ -26,7 +26,7 @@ const viewableTarget = (target, embedded) => embedded && target?.kind === 'chat'
   : target
 
 export default function HelperPanelHost({
-  chatId = null, hostRef, composerRef, embedded = false, onInternalNav, children,
+  chatId = null, hidden = false, hostRef, composerRef, embedded = false, onInternalNav, children,
 }) {
   // { id, target, opener, host, hostChatId, rise, enter, closing } | null.
   // `opener` is the row the reader tapped, recorded at the tap: a preview
@@ -69,8 +69,9 @@ export default function HelperPanelHost({
     isOpen: row => openKey !== null && viewableTarget(row, embedded)?.key === openKey,
   }), [open, collapse, holdRow, openKey, embedded])
   // A preview belongs to the chat it was opened in: switching this view to
-  // another chat closes it (and stops its reads) rather than reviving it later.
-  if (opened && opened.hostChatId !== chatId) setOpened(null)
+  // another chat, or taking the chat off screen, closes it (and stops its
+  // reads) rather than reviving it later.
+  if (opened && (hidden || opened.hostChatId !== chatId)) setOpened(null)
   const shown = opened?.hostChatId === chatId ? opened : null
   return <HelperPanelContext.Provider value={value}>
     {children}

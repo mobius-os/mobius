@@ -5,10 +5,13 @@ Transport failures after dispatch remain unknown and must be observed, not retri
 """
 from dataclasses import dataclass
 import json
+import logging
 import re
 from typing import Generic, Literal, TypeVar
 
 from app.contribution_errors import ContributionSubmitError
+
+_log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -48,6 +51,23 @@ def _gh_http_status(detail: str) -> int | None:
   return int(next(group for group in match.groups() if group)) if match else None
 
 
+# gh prints GitHub's own sentence, then the status: "gh: Pull Request is not mergeable (HTTP 405)".
+_GH_SENTENCE = re.compile(r"(?im)^gh:\s*(.+?)\s*\(HTTP\s+4[0-9]{2}\)\s*$")
+# Words that only name the status again: the owner learns nothing from them.
+_SAYS_NOTHING = {"validation failed", "forbidden", "not found", "bad request", "unprocessable entity"}
+_REASON_CHARS = 300
+
+
+def _refused_because(sentence: str) -> str | None:
+  """GitHub's sentence in the words the owner reads, on one bounded line, or None when it explains nothing.
+
+  Only for a refusal already proved: the words never decide whether something was sent."""
+  reason = " ".join("".join(char if char.isprintable() else " " for char in sentence).split())
+  if not reason or reason.lower().rstrip(".") in _SAYS_NOTHING:
+    return None
+  return "GitHub refused: " + (reason if len(reason) <= _REASON_CHARS else reason[:_REASON_CHARS - 1].rstrip() + "…")
+
+
 def _proved_graphql_refusal(errors: list[dict], data, status: int | None) -> bool:
   """Require typed refusal and no successful mutation field before releasing."""
   safe_status = status is None or 200 <= status < 300 or (400 <= status < 500 and status not in (408, 429))
@@ -82,7 +102,10 @@ def classify_dispatch_error(exc: Exception) -> DispatchResult:
     if status is None and exc.status_code != 409:
       status = exc.status_code
     if status is not None and 400 <= status < 500 and status not in (408, 429):
-      return DispatchResult.not_dispatched(f"GitHub refused the request (HTTP {status}); no effect was applied.")
+      sentence = _GH_SENTENCE.search(detail)
+      return DispatchResult.not_dispatched(
+        (sentence and _refused_because(sentence.group(1)))
+        or f"GitHub refused the request (HTTP {status}); no effect was applied.")
   return DispatchResult.unknown("GitHub did not confirm the request. Reconcile without retry.")
 
 
@@ -110,9 +133,12 @@ def graphql_mutation_result(response) -> dict:
                    (item.get("extensions") is None or isinstance(item["extensions"], dict))
                    for item in errors)):
       raise ContributionSubmitError("GitHub returned malformed GraphQL errors.", code="graphql_response_invalid_shape")
+    _log.warning("GitHub answered a GraphQL mutation with errors: %.2000s", json.dumps(errors))
     status = _gh_http_status(getattr(response, "stderr", "") or "")
     if _proved_graphql_refusal(errors, result.get("data"), status):
-      raise NotDispatched("GitHub rejected the GraphQL mutation without applying it.")
+      raise NotDispatched(_refused_because(errors[0]["message"])
+                          or "GitHub rejected the GraphQL mutation without applying it.")
+    # Its words stay in the log: this error's text is read again to classify it, and provider words must not.
     raise ContributionSubmitError("GitHub did not establish whether the GraphQL mutation applied.",
                                   code="graphql_response_uncertain")
   if getattr(response, "returncode", 0):

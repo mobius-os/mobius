@@ -16,7 +16,7 @@ A ``before_commit`` hook keeps each changed chat's ``has_messages`` and
 The rows are the only copy (TRANSCRIPT_STORAGE_DESIGN.md): migration 0123
 retired the previous release's whole-transcript ``chats.messages`` column.
 Search entries and purge cleanup are maintained by schema triggers (see
-``schema_migrations._add_transcript_rows``) and need no code here.
+``schema_baseline``) and need no code here.
 """
 
 from __future__ import annotations

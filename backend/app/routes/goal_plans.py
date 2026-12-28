@@ -497,7 +497,7 @@ async def update_goal(
     # Completion settled the Goal's claims and fired Waits in the same commit;
     # wake claim followers and withdraw now-stale resume notices.
     from app.goals import settle_after_goal_completion
-    await settle_after_goal_completion(chat_id)
+    await settle_after_goal_completion(chat_id, record["goal_id"])
   elif record is not None and record.get("status") == "stopped":
     from app.agent_coordination import settle_claims_with_owner
     await settle_claims_with_owner(chat_id)

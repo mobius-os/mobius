@@ -1278,6 +1278,14 @@ class NotificationSendRequest(BaseModel):
   tag: str | None = Field(
     default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
   )
+  # A sender that may retry (its own timeout is shorter than delivery) names
+  # the send: while that notification is still in history, repeating a key,
+  # per sender, returns the first send's id without a second row or push.
+  # Dismissing or clearing the row ends that, so the key de-duplicates retries
+  # of one send, not what was ever sent.
+  idempotency_key: str | None = Field(
+    default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
+  )
 
   @field_validator("icon")
   @classmethod

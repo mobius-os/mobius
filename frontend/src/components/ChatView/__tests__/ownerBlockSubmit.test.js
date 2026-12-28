@@ -177,6 +177,28 @@ for (const [device, viewport, mobile] of FOLD_SIZES) {
   })
 }
 
+// A typed reply leaves an approval open, and its record names the same request.
+// That record is no answer to it: the approval pressed later stays drawn, as
+// sent, until its own record takes its place.
+for (const [device, viewport, mobile] of FOLD_SIZES) {
+  test(`an approval replied to before stays drawn from its Submit to its own record (${device})`, { skip }, async () => {
+    const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
+    try {
+      const page = await context.newPage()
+      await openAndAnswer(page, 'one=1&replied=1&delay=600&start=300&script=text@900', { every: false })
+      await page.evaluate(() => {
+        window.blockFrames.start()
+        document.querySelector('.owner-requests-row .qcard__submit').click()
+      })
+      await page.waitForFunction(() => window.blockFrames.frames.some(frame => frame.records === 2 || frame.streamText), null, { timeout: 20000 })
+      await settled(page)
+      const frames = (await page.evaluate(() => window.blockFrames.stop())).slice(1)
+      const shown = frames.map(frame => `${frame.records}+${frame.publishState || '-'}`)
+      assert.deepEqual([...new Set(shown)], ['1+sending', '2+-'], 'the sent approval beside the older reply, then its record in its place')
+    } finally { await context.close() }
+  })
+}
+
 test('a failed Submit folds on the press and brings every entry back as it was, with the error (desktop)', { skip }, async () => {
   const context = await shell.browser.newContext({ viewport: FOLD_SIZES[1][1] })
   try {

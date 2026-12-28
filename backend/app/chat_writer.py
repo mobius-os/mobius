@@ -1094,16 +1094,15 @@ class AppendSteeredUserMessage(_Command):
   continuation as a fresh assistant rather than merging it into the
   pre-steer text. The `ts` is made unique against both the transcript and
   the pending queue so it can't collide with a sibling message's React key.
-  Returns `{"stored", "stored_messages", "pending"}` — the last stored
-  message for legacy callers, every stored message with final unique ts, and
-  the remaining pending queue after any consumed queued messages are removed.
+  Returns `{"stored_messages", "pending", "pending_revision"}` — every stored
+  message with final unique ts, and the remaining pending queue after any
+  consumed queued messages are removed.
   """
 
   chat_id: str = ""
   run_token: str = ""
   # Placement only; the steer command intentionally keeps run_token empty.
   reply_segment_id: str | None = None
-  user_msg: dict = field(default_factory=dict)
   user_msgs: list[dict] = field(default_factory=list)
   consume_pending_cids: list[str] = field(default_factory=list)
   active_model: str | None = None
@@ -5271,8 +5270,6 @@ class ChatWriterActor:
         "AppendSteeredUserMessage: chat not found or deleted"
       )
     raw_user_msgs = list(cmd.user_msgs or [])
-    if not raw_user_msgs and cmd.user_msg:
-      raw_user_msgs = [cmd.user_msg]
     if not raw_user_msgs:
       raise _PersistFailed("AppendSteeredUserMessage had no user messages")
 
@@ -5400,7 +5397,6 @@ class ChatWriterActor:
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendSteeredUserMessage did not persist")
     return {
-      "stored": stored_messages[-1] if stored_messages else None,
       "stored_messages": stored_messages,
       "pending": list(chat.pending_messages or []),
       "pending_revision": chat.pending_revision,
@@ -5851,8 +5847,9 @@ class ChatWriterActor:
     # Like a Wait's, a helper's queued result leaves the queue of a chat that
     # now runs in a shared project's room; it stays owed on its own row.
     held_results = holds_background_results(db, cmd.chat_id)
+    from app.agent_coordination import without_carriers_kept_from_room
     runnable = [
-      row for row in pending
+      row for row in without_carriers_kept_from_room(db, cmd.chat_id, pending)
       if row.get("delivery_status") != "rejected"
       if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)

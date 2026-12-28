@@ -17,7 +17,10 @@
  *   or is still in flight does not suppress it: a later landing read is newer
  *   and simply overwrites the applied rows.
  * A failed scoped read, including one over the server's id bound, becomes a
- * list read. cancel() is final.
+ * list read. So does one that never settles: a phone can suspend with a
+ * request open and wake with it dead, and since every later refresh waits for
+ * the read in flight, each read is aborted after `readTimeoutMs`. `readRows`
+ * must pass its signal to the request. cancel() is final.
  */
 export function createChatRowRefresh({
   readRows,
@@ -27,6 +30,7 @@ export function createChatRowRefresh({
   listReadMark,
   listReadCoveredSince,
   batchMs = 250,
+  readTimeoutMs = 15_000,
   schedule = setTimeout,
   unschedule = clearTimeout,
 }) {
@@ -51,7 +55,7 @@ export function createChatRowRefresh({
         return
       }
       const mark = listReadMark()
-      const rows = await readRows(ids)
+      const rows = await readRows(ids, AbortSignal.timeout(readTimeoutMs))
       const superseded = listReadCoveredSince(mark)
       const current = ids.filter(id => !superseded(id))
       if (!cancelled && current.length > 0) applyRows(current, rows)

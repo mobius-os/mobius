@@ -221,7 +221,10 @@ outcome stays complete even when a separate upstream choice remains.
   when appropriate. Prefer few requests: merge related decisions into one
   request with options.
 - An approval (`kind: approval`) names its exact action as `work_key` and
-  includes a **Not now** choice.
+  includes a **Not now** choice. Merging, closing, readying, drafting or
+  requesting review on a GitHub pull request is the exception: only the card
+  `github-workflows` makes ("Chat-approved actions") can be applied, so read it
+  first and never write your own.
   After a decline, release its claim with `finish_agent_work(..., release=true)`;
   a withdrawal releases it for you.
 - **Never leave an invisible wait.** An unfinished Goal remains your

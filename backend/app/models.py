@@ -227,6 +227,19 @@ class Chat(Base):
       "ix_chats_prompt_unsnapshotted", "created_at", "id",
       sqlite_where=text("system_prompt_snapshot_id IS NULL"),
     ).ddl_if(dialect="sqlite"),
+    # Covering indexes: the drawer (routes/chats) and an app's chat list
+    # (GET /api/app-chats) read only these columns, so SQLite answers them
+    # from the index without reading the wide rows.
+    Index(
+      "ix_chats_drawer_v2", "deleted_at", "id", "title", "updated_at",
+      "activity_at", "pinned_at", "archived_at", "created_by_app_id",
+      "has_messages", "pending_question_id", "project_id", "agent_settings_json",
+    ).ddl_if(dialect="sqlite"),
+    Index(
+      "ix_chats_app_list", "created_by_app_id", "deleted_at", "id", "title",
+      "title_locked", "created_at", "updated_at", "activity_at", "has_messages",
+      "pending_question_id", "provider", "agent_settings_json", "agent_access",
+    ).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
@@ -530,6 +543,10 @@ class ChatRun(Base):
   initiated_by_app_id = Column(
     Integer, ForeignKey("apps.id"), nullable=True, default=None
   )
+  # The shared project in whose room this turn's agent ran, or NULL when it had
+  # the owner's whole reach. It decides which peer notes a room may read: only
+  # those its own project's rooms wrote (``agent_coordination``).
+  room_project_id = Column(String(64), nullable=True, default=None)
   # Per-run provider cost. Rows created before usage telemetry remain NULL.
   cost_usd = Column(Float, nullable=True, default=None)
   # Provider session/thread id active for this run. This lets diagnostics
@@ -1558,9 +1575,8 @@ class Project(Base):
   color = Column(String(7), nullable=True, default=None)
   project_type = Column(String(128), nullable=False, default="blank")
   root_path = Column(String(1024), nullable=False, unique=True)
-  # Rolling-upgrade compatibility for projects created by the original
-  # one-primary-chat implementation. Migration 0021 moves that relationship
-  # to Chat.project_id and clears this pointer. New projects leave it NULL.
+  # Unused: chats link to their project through Chat.project_id. Migration
+  # 0021 cleared this column, and nothing fills it.
   chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=True, unique=True, index=True,
   )
@@ -2177,6 +2193,16 @@ class OwnerInputRequest(Base):
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
+_PENDING_CLAIM = (
+  "target_kind='claim_acquisition' AND resolved_at IS NULL AND result_disposition IS NULL "
+  "AND withdrawn_at IS NULL AND owner_suppressed_at IS NULL"
+)
+_PENDING_DELIVERY = (
+  "resolved_at IS NOT NULL AND result_disposition IS NULL AND withdrawn_at IS NULL "
+  "AND owner_suppressed_at IS NULL"
+)
+
+
 class GoalDependency(Base):
   """One Goal's durable subscription to an exact external acquisition/card.
 
@@ -2192,6 +2218,11 @@ class GoalDependency(Base):
           "target_acquisition_id", unique=True,
           sqlite_where=text("target_kind = 'claim_acquisition' AND result_disposition IS NULL AND withdrawn_at IS NULL"),
           postgresql_where=text("target_kind = 'claim_acquisition' AND result_disposition IS NULL AND withdrawn_at IS NULL")),
+    # Live claim sources and owed results, without scanning follow history.
+    Index("ix_goal_dependencies_pending_claims", "id",
+          sqlite_where=text(_PENDING_CLAIM), postgresql_where=text(_PENDING_CLAIM)),
+    Index("ix_goal_dependencies_pending_delivery", "waiting_chat_id", "id",
+          sqlite_where=text(_PENDING_DELIVERY), postgresql_where=text(_PENDING_DELIVERY)),
   )
 
   id = Column(String(64), primary_key=True)

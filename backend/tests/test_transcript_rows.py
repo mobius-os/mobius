@@ -197,12 +197,12 @@ def test_in_turn_steer_uses_identity_metadata_not_historical_bodies(db, provider
   event.listen(engine, "before_cursor_execute", record)
   try:
     stored = chat_writer.get_writer().submit(chat_writer.AppendSteeredUserMessage(
-      chat_id=chat.id, run_token="", user_msg={"role": "user", "cid": "new-cid",
-                                             "ts": 1, "content": "new steer"},
+      chat_id=chat.id, run_token="", user_msgs=[{"role": "user", "cid": "new-cid",
+                                               "ts": 1, "content": "new steer"}],
     )).result(timeout=5)
   finally:
     event.remove(engine, "before_cursor_execute", record)
-  assert stored["stored"]["ts"] == 131
+  assert stored["stored_messages"][-1]["ts"] == 131
   assert not any("chat_messages.body" in sql for sql in statements if sql.lstrip().startswith("select"))
   assert len([sql for sql in statements if sql.lstrip().startswith("insert into chat_messages")]) == 1
   db.expire_all()

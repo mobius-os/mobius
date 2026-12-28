@@ -83,34 +83,6 @@ def test_soft_deleted_projects_chat_is_absent_from_recents(client, auth):
   assert chat["id"] not in rows
 
 
-def test_legacy_primary_chat_shows_with_project_chip(client, auth, db):
-  # A pre-migration project keeps its primary chat via Project.chat_id, with the
-  # chat's own project_id still NULL. The drawer join's legacy branch must still
-  # attach the chip.
-  chat = create_chat(
-    id=str(uuid.uuid4()), title="Legacy primary", messages=[],
-  )
-  db.add(chat)
-  db.commit()
-  project = models.Project(
-    id=str(uuid.uuid4()),
-    name="LegacyProj",
-    project_type="blank",
-    root_path=f"projects/{uuid.uuid4()}",
-    chat_id=chat.id,
-    template_snapshot_json={},
-  )
-  db.add(project)
-  db.commit()
-
-  rows = _recents_by_id(client, auth)
-  assert chat.id in rows
-  assert rows[chat.id]["project"] == {
-    "id": project.id, "name": "LegacyProj", "root_path": project.root_path,
-    "color": None,
-  }
-
-
 def test_ordinary_chat_has_no_project_chip(client, auth, db):
   chat = create_chat(id=str(uuid.uuid4()), title="Plain chat", messages=[])
   db.add(chat)

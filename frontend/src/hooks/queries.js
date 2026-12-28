@@ -12,6 +12,7 @@ import {
   useChatRowsPresent,
 } from './chatListQuery.js'
 import { waitingPaymentsRefresh, withoutPayment } from '../lib/creditsPayment.js'
+import { readDegradedReason } from '../lib/dataFloor.js'
 
 function jsonOrThrow(res, label) {
   if (!res.ok) throw new Error(`${label} ${res.status}`)
@@ -72,7 +73,12 @@ function useThemeQuery() {
 
 async function fetchSetupStatus() {
   const res = await api.auth.setup.status()
-  return jsonOrThrow(res, 'setup status fetch failed:')
+  if (!res.ok) {
+    const error = new Error(`setup status fetch failed: ${res.status}`)
+    error.reason = await readDegradedReason(res)
+    throw error
+  }
+  return res.json()
 }
 
 function useSetupStatusQuery({ enabled = true } = {}) {

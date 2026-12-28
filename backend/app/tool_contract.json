@@ -1,6 +1,6 @@
 {
- "revision": 7,
- "digest": "03c2affd280c97ad73643f2076b5fc5a3cd22a3ef642cd32eca1e9ceb0270d50",
+ "revision": 8,
+ "digest": "cb947020e704746afddd6c755d3eaf9e32cb08e2b894635da44f49acf0b9f801",
  "tools": [
   {
    "name": "spawn_agent",
@@ -1131,7 +1131,7 @@
   },
   {
    "name": "claim_agent_work",
-   "description": "Atomically claim convergent work that needs no owner approval (an owner_input approval claims its own work_key). The first chat wins; a later caller gets the owner; a Goal follows that exact acquisition only when the response confirms a dependency was created. That Goal resumes when eligible on completion or release, without polling or a peer interrupt. A helper or Goal-less chat cannot own that automatic follow. Do not duplicate claimed work. Transfer only for a specific strong reason, naming the observed owner in expected_owner_chat_id; transfer never grants owner authority. Use canonical lowercase keys such as github:mobius-os/mobius:pr:1079:3134e050:merge.",
+   "description": "Atomically claim convergent work that needs no owner approval (an owner_input approval claims its own work_key). The first chat wins; a later caller gets the owner; a Goal follows that exact acquisition only when the response confirms a dependency was created. That Goal resumes when eligible on completion or release, without polling or a peer interrupt. A helper or Goal-less chat cannot own that automatic follow. Do not duplicate claimed work. Transfer only for a specific strong reason, naming the observed owner in expected_owner_chat_id; transfer never grants owner authority. Use canonical lowercase keys such as github:mobius-os/mobius:pr:1079:3134e050:review.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,

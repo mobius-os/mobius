@@ -1,7 +1,6 @@
 /* ProgressRail renders the shared compact status sequence above the composer. */
 
 import { useState } from 'react'
-import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import FootRise from './FootRise.jsx'
 import { RowDismissButton } from './RowDismissButton.jsx'
 
@@ -51,7 +50,6 @@ function ProgressStep({ item, expanded, onToggle, onClear, onAction }) {
       onClick={onToggle}
     >
       {label}
-      <ChevronRight className="chat__panel-chevron" width={14} height={14} aria-hidden="true" />
     </button>
   )
 

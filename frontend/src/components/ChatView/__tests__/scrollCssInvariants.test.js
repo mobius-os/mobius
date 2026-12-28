@@ -153,48 +153,46 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the field and Brain share one see-through frost and one lift that only its pigment changes on focus', () => {
-  const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+test('the field and Brain share one see-through glass and one finish whose rim alone brightens on focus', () => {
+  const shared = css.match(/\n\.chat__pill,\n\.chat__plus,\n\.chat__question-nudge,\n\.chat__jump-latest::before \{([^}]*)\}/)?.[1] || ''
   const indexCss = readFileSync(join(dir, '..', '..', '..', 'index.css'), 'utf8')
-  // Typing (focus or a draft) thickens the field so the typed words read in
-  // front of the transcript; at rest it stays the see-through tint (owner, 17 Dec).
-  assert.match(css, /\.chat__pill:is\(:focus-within, :not\(:has\(\.cm-placeholder\)\)\) \{\s*--composer-fill: color-mix\(in srgb, var\(--bg\) 88%, transparent\);\s*\}/)
+  assert.ok(shared, 'the field, Brain and the controls floating above them share one rule')
+  // The field is the selected drawer row's see-through pigment, and it stays so
+  // while typing: the chat still reads through it (owner, 28 Dec).
+  assert.match(ruleBody('.chat__pill'), /background-color: var\(--composer-fill\);/)
+  assert.match(indexCss, /\.drawer, \.chat__input-row \{\s*--composer-fill: color-mix\(in srgb, var\(--surface-2\) 60%, transparent\);/,
+    'the composer field and a selected drawer row share one frosted pigment')
+  assert.match(shared, /background-color: var\(--composer-glass\);/)
+  assert.match(ruleBody('.chat__foot'), /--composer-glass: color-mix\(in srgb, var\(--surface-2\) 86%, transparent\);/)
+  assert.doesNotMatch(css, /\.chat__pill:[^{]*(focus-within|cm-placeholder)[^{]*\{[^}]*(--composer-fill|background)/,
+    'typing or a draft never thickens the field')
   assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
   assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
-  assert.match(shared, /background-color: var\(--composer-fill\);/)
-  assert.match(indexCss, /\.drawer, \.chat__input-row \{\s*--composer-fill: color-mix\(in srgb, var\(--surface-2\) \d+%, transparent\);/,
-    'the composer and a selected drawer row share one frosted pigment')
-  assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
   // The chat text behind the field stays readable: a hairline blur only softens
-  // its edges, and the tint is the page colour so it dims that text.
-  const blur = Number(css.match(/--composer-backdrop-blur: (\d+(?:\.\d+)?)px;/)?.[1])
+  // its edges.
+  const blur = Number(shared.match(/backdrop-filter: blur\((\d+(?:\.\d+)?)px\);/)?.[1])
   assert.ok(blur > 0 && blur <= 1, `composer blur ${blur}px hides the text behind the field`)
-  assert.match(shared, /--composer-fill: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   // Desktop pointers carry the tint only: under the shell zoom Chrome drew
   // ghost copies of nearby buttons with a backdrop filter on.
-  const sharedAt = css.indexOf('.chat__pill,\n.chat__plus {\n  --composer-shadow-color:')
+  const sharedAt = css.indexOf('\n.chat__pill,\n.chat__plus,\n.chat__question-nudge,')
   const desktopAt = css.search(/@media \(min-width: 1024px\) \{\s*\.chat__pill,\s*\.chat__plus \{ backdrop-filter: none; \}\s*\}/)
   assert.ok(sharedAt >= 0 && desktopAt > sharedAt, 'the desktop no-blur override follows the shared rule, so it wins')
   assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
-  // One lift: the shared raised edge plus one exterior shadow, neutral at rest.
+  // One finish: the rim is an inset shadow over a transparent border, and the
+  // shadows take the theme's pigment, so dark mode never glows and light mode
+  // is never smudged with black.
   assert.match(shared, /border-color: transparent;/)
-  assert.match(shared, /--composer-shadow-color: var\(--composer-shadow-tone\);/)
-  assert.match(shared, /box-shadow: var\(--lift-edge\), 0 2px 14px color-mix\(in srgb, var\(--composer-shadow-color\) \d+%, transparent\);/,
-    'both float at rest with one exterior shadow')
-  assert.match(indexCss, /--lift-edge: inset 0 1px 0 var\(--surface-rim-light\), inset 0 0 0 1px var\(--surface-rim\);/)
-  // The shadow's pigment is the theme's: a light pigment on a dark page is a
-  // white-grey glow, so dark mode casts black and only light derives from text.
-  assert.match(css, /--composer-shadow-tone: var\(--lift-shadow-tone\);/)
+  assert.match(shared, /--rim-strength: 13%;/)
+  assert.match(shared, /inset 0 0 0 1px color-mix\(in srgb, var\(--text\) var\(--rim-strength\), transparent\)/)
+  assert.equal(shared.match(/var\(--lift-shadow-tone\)/g)?.length, 2, 'the lower edge and the exterior shadow')
+  assert.doesNotMatch(shared, /rgb\(0 0 0/, 'no hard-coded black shadow')
   assert.match(indexCss, /:root \{[^}]*--lift-shadow-tone: rgb\(0 0 0\);/, 'dark mode casts a black shadow, never a glow')
   assert.match(indexCss, /\[data-theme="light"\] \{[^}]*--lift-shadow-tone: color-mix\(in oklab, var\(--text\) 87%, var\(--bg\)\);/,
     'light mode keeps its neutral grey shadow')
-  // Focus changes only that shadow's pigment, at the neutral tone's lightness,
-  // and on the field or Brain, never both.
-  assert.match(css, /--composer-focus-color: oklch\(from color-mix\(in oklab, var\(--composer-shadow-tone\) \d+%, var\(--accent\)\) l [\d.]+ h\);/,
-    'focus keeps the neutral shadow’s perceptual lightness and takes the accent hue')
+  // Focus only brightens the rim, on the field or Brain, never both.
   const brainOwnsFocus = String.raw`\.chat__plus:is\(\.chat__plus--active, :focus-visible\)`
   assert.match(css, new RegExp(
-    String.raw`\.chat__input-row:not\(:has\(${brainOwnsFocus}\)\) \.chat__pill:focus-within,\s*${brainOwnsFocus} \{\s*--composer-shadow-color: var\(--composer-focus-color\);\s*\}`,
+    String.raw`\.chat__input-row:not\(:has\(${brainOwnsFocus}\)\) \.chat__pill:focus-within,\s*${brainOwnsFocus} \{\s*--rim-strength: 21%;\s*\}`,
   ))
   assert.doesNotMatch(css, /\.chat__pill:focus-within \{[^}]*(border-color|box-shadow):/,
     'focus never adds a ring or recolours the border')
@@ -206,13 +204,41 @@ test('the field and Brain share one see-through frost and one lift that only its
     'focusing the editor must not switch the Brain surface')
 })
 
+test('the field and Brain are one size, and every composer control keeps a full touch target', () => {
+  // Written at phone scale; the desktop density step draws 36/32/20/30.
+  const tokens = css.match(/\n:root \{\s*--composer-height: 40px;[^}]*\}/)?.[0] || ''
+  assert.match(tokens, /--composer-slot: 36px;/)
+  assert.match(tokens, /--composer-icon: 22px;/)
+  assert.match(tokens, /--composer-brain: 33px;/)
+  assert.match(css, /@media \(max-width: 620px\) \{\s*:root \{\s*--composer-height: 44px;\s*--composer-brain: 34px;\s*\}\s*\}/)
+  assert.match(ruleBody('.chat__pill'), /min-height: var\(--composer-height\);/)
+  assert.match(ruleBody('.chat__plus'), /width: var\(--composer-height\);\s*height: var\(--composer-height\);/)
+  assert.match(ruleBody('.chat__action'), /width: var\(--composer-slot\);\s*height: var\(--composer-slot\);/)
+  // The drawn controls are smaller than a thumb; their invisible targets are not.
+  const hit = ruleBody('.chat__action::after,\n.chat__plus::after')
+  assert.match(hit, /position: absolute;/)
+  assert.match(hit, /width: 44px;\s*height: 44px;/)
+  assert.match(css, /\n\.chat__plus::after \{ width: 48px; height: 48px; \}/)
+  assert.match(ruleBody('.chat__action'), /position: relative;/)
+  assert.match(ruleBody('.chat__plus'), /position: relative;/)
+})
+
+test('on a phone every full-width foot row reaches as far past the column as the field', () => {
+  // The foot's own side padding gives way, so no row can be left 4px inside
+  // the field's edges, including rows added later.
+  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat:is\(:not\(\.chat-embed \*\), \.chat-embed--project \*\) \.chat__foot \{\s*--composer-outset: 4px;\s*padding-inline: calc\(12px - var\(--composer-outset\)\);\s*\}\s*\}/)
+  assert.doesNotMatch(css, /margin-inline: calc\(-1 \* var\(--composer-outset\)\)/,
+    'no single row widens itself past the others')
+  assert.doesNotMatch(ruleBody('.chat__photo-offer'), /composer-outset/,
+    'the photo offer sits in the widened column, so it needs no correction')
+})
+
 test('in dark mode the Brain and mic share one light grey; the send arrow keeps its accent contrast colour', () => {
   assert.match(css, /:root \{\s*--composer-ink: color-mix\(in srgb, var\(--text\) \d+%, var\(--bg\)\);\s*\}/,
     'defined on :root so controls reused outside the composer row resolve it')
   assert.match(ruleBody('.chat__send'), /color: var\(--accent-fg\);/)
   assert.match(ruleBody('.chat__mic'), /color: light-dark\(var\(--muted\), var\(--composer-ink\)\);/)
   assert.match(ruleBody('.chat__brain-usage'), /color: light-dark\(var\(--text\), var\(--composer-ink\)\);/)
-  assert.match(css, /\n\.chat__plus \{\s*width: 48px;\s*height: 48px;/)
 })
 
 test('every error card keeps its icon on the title line', () => {
@@ -289,17 +315,17 @@ test('every blurred surface keeps the standard backdrop-filter after minificatio
   assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
 })
 
-test('jump to latest keeps its coarse-pointer target after the desktop-sized base rule', () => {
-  const base = css.indexOf('\n.chat__jump-latest {')
-  const touch = css.match(/@media \(pointer: coarse\)\s*\{\s*\.chat__jump-latest \{\s*width: 44px;\s*height: 44px;/)
-  assert.ok(base >= 0)
-  assert.ok(touch, 'touch target must be 44 by 44')
-  assert.ok(touch.index > base, 'the touch rule must win the cascade')
+test('jump to latest keeps a 44px touch target around its smaller disc', () => {
+  // The button is the target at every pointer; its ::before draws the disc.
+  const button = ruleBody('.chat__jump-latest')
+  assert.match(button, /width: 44px;\s*height: 44px;/)
+  assert.match(css, /\n\.chat__jump-latest::before \{[^}]*width: var\(--composer-disc\);\s*height: var\(--composer-disc\);/)
+  assert.doesNotMatch(css, /\.chat__jump-latest \{[^}]*width: (?!44px)\d+px/, 'no rule shrinks the target')
 })
 
 // Above the composer, an open long Goal or an open wait must never cover the
 // transcript: the Goal's text scrolls inside itself, and an open wait keeps its
-// line (chevron, Stop) pinned while its details scroll (Armin, 17 Dec 2026).
+// line (its toggle and ×) pinned while its details scroll (Armin, 17 Dec 2026).
 test('the open text of a Goal has a height limit and scrolls inside itself', () => {
   const body = ruleBody('.chat__progress-text')
   assert.match(body, /max-height:\s*min\(/)

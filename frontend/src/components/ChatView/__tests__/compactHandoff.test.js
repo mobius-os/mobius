@@ -23,7 +23,7 @@ test('a held Goal uses the existing expandable panel with one continuation actio
   assert.match(html, /Goal · On hold/)
   assert.match(html, /Continue this work/)
   assert.match(html, /aria-expanded="false"/)
-  assert.match(html, /chat__panel-chevron/)
+  assert.doesNotMatch(html, /chevron/)
   assert.doesNotMatch(html, /chat__handoff|role="alert"/)
   assert.equal(goalContinuationHandoff({ ...goal, resumable: false }), null)
 })
@@ -136,7 +136,7 @@ test('a Wait row is one line that stops from its own two-tap ×, while blocked d
   // Beside the composer a wait stays one line: the summary, then a compact ×
   // like the Goal's that acts only on a second tap. No labelled Stop button.
   assert.match(html, /<div class="chat__wait-line"><button[^>]+chat__wait-summary[\s\S]*?<\/button><button type="button" class="chat__row-dismiss" aria-label="Stop waiting: Deployment ready"/)
-  assert.doesNotMatch(html, /chat__wait-action|chat__wait-cancel|<dl/)
+  assert.doesNotMatch(html, /chat__wait-action|chat__wait-cancel|<dl|chevron/)
   const expanded = render(h(WaitCard, { ...props, expanded: true, wait }))
   assert.equal((expanded.match(/Stop waiting/g) || []).length, 2, 'the × label and its title, no second Stop in the details')
   assert.doesNotMatch(expanded, /chat__wait-cancel/)
@@ -188,6 +188,7 @@ test('one or many helpers start folded and reveal individually openable conversa
   const asking = row({ delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' })
   persistDisclosureOpen('parent-chat', 'foot-handoffs', false)
   assert.match(html, /class="chat__wait-card chat__helper-list"/)
+  assert.doesNotMatch(html, /chevron|chat__subagent-open"/, 'neither the summary nor a helper row carries an arrow')
   assert.equal((html.match(/chat__helper-row/g) || []).length, 1)
   // Status only: the projection has no live step or start time to tick from.
   assert.match(html, /aria-label="review-copy: Claude · Working\. Open its conversation"/)
