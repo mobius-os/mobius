@@ -2,14 +2,16 @@
 files them into its linked notes, and Möbius checks what it proposes."""
 
 import asyncio
+import contextlib
 import json
+import sqlite3
 from datetime import datetime, timedelta
 
 import pytest
 
 from app import (
   compaction, models, platform_tools, project_facts, project_filing, project_knowledge,
-  project_notes, project_retention,
+  project_notes, project_retention, project_writes, storage_io,
 )
 from app.chat_context import _build_app_context
 from app.chat_writer import create_chat
@@ -439,6 +441,69 @@ def test_a_shared_projects_chats_are_not_looked_over(client, auth, db, model):
   _wrote(db, pid, (now_naive_utc(), "Between me and my agent."))
   _file(pid)
   assert asked == []
+
+
+PRIVATE = "Between me and my agent."
+
+
+@pytest.mark.parametrize("trusted_again", [False, True])
+@pytest.mark.parametrize("private", [
+  _answer(notes=[{"id": "prices-in-km", "title": "t", "text": PRIVATE}]),
+  json.dumps({"facts": [{"fact": 1, "note": None, "why": PRIVATE}], "notes": [], "remove": [], "overview": None}),
+], ids=["note", "left out"])
+def test_chats_read_before_the_project_was_shared_are_not_filed_after(
+  client, auth, db, model, monkeypatch, trusted_again, private,
+):
+  asked, _answers = model
+  pid = _project(client, auth)["id"]
+  _saved(db, pid, PRICE)
+  _wrote(db, pid, (now_naive_utc() - timedelta(minutes=1), PRIVATE))
+
+  async def shared_meanwhile(prompt, **_choice):
+    asked.append(prompt)
+    if len(asked) > 1:
+      return _answer()
+    member_id, _headers = _member(client, auth, pid)
+    if trusted_again:
+      db.get(models.ProjectMember, member_id).revoked_at = now_naive_utc()
+      db.get(models.Project, pid).trusted_at = now_naive_utc()
+      db.commit()
+    return private
+  monkeypatch.setattr(compaction, "run_text", shared_meanwhile)
+  _file(pid)
+  assert len(asked) == 2 and PRIVATE in asked[0] and PRIVATE not in asked[1]
+  assert "Tourists argued" in (_root(db, pid) / project_notes.NOTES / "prices-in-km.md").read_text()
+  assert _waiting(db, pid) == [] and project_facts.left_out(db, pid) == []
+  assert not project_filing.failed(db, pid)
+
+
+@pytest.mark.parametrize("joins", [True, False])
+def test_nobody_joins_between_the_last_check_and_the_notes(client, auth, db, model, monkeypatch, joins):
+  """The check sees who joined while the change was prepared, and from then on
+  joining waits until the notes are written."""
+  _asked, answers = model
+  pid = _project(client, auth)["id"]
+  path = _root(db, pid) / project_notes.NOTES / "n.md"
+  _wrote(db, pid, (now_naive_utc() - timedelta(minutes=1), PRIVATE))
+  answers.append(_answer(facts=0, notes=[{"id": "n", "title": "t", "text": PRIVATE}]))
+  plan, atomic_write, joining_waited = project_writes.plan, storage_io.atomic_write, []
+
+  def planned(writes):
+    if joins:
+      _member(client, auth, pid)
+    return plan(writes)
+
+  def written(target, *args, **options):
+    if target == path:
+      with contextlib.closing(sqlite3.connect(db.get_bind().url.database, timeout=0)) as other:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+          other.execute("BEGIN IMMEDIATE")
+      joining_waited.append(True)
+    return atomic_write(target, *args, **options)
+  monkeypatch.setattr(project_writes, "plan", planned)
+  monkeypatch.setattr(storage_io, "atomic_write", written)
+  _file(pid)
+  assert path.exists() == (not joins) and joining_waited == ([] if joins else [True])
 
 
 def test_filing_is_due_once_a_night_in_the_owners_time_zone(client, auth, db):
