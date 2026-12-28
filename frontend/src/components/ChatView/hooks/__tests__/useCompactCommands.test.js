@@ -269,7 +269,7 @@ test('the progress deadline also cancels a shared-browser read without a transpo
   t.after(() => { globalThis.fetch = originalFetch })
   const transports = []
   globalThis.fetch = (url, options) => {
-    if (url.endsWith('/browser-access/session/redeem')) return Promise.resolve(response({
+    if (url.endsWith('/browser-access/session/account/finalize')) return Promise.resolve(response({
       access_token: 'fixture-guest', token_type: 'bearer', expires_in: 900,
       grant: { id: 'fixture-grant' },
     }))
@@ -280,7 +280,7 @@ test('the progress deadline also cancels a shared-browser read without a transpo
     return pending.promise
   }
   client.beginSharedBrowserAuth()
-  await client.redeemSharedBrowserInvite('fixture-invite')
+  await client.finalizeSharedBrowserAccount('fixture-flow')
   api.chats.compactProgress = (chatId, options) => client.apiFetch(`/chats/${chatId}/compact-progress`, options)
   t.mock.timers.enable({ apis: ['setTimeout'] })
   hook.rerender({ ...props, serverCompactingKind: 'compact' })

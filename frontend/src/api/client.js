@@ -43,10 +43,9 @@ let ephemeralInstanceId = null
 let ephemeralSessionGeneration = 0
 // A shared-browser session is not an owner or an opaque chat embed. Its bearer
 // lives only in this document. The HttpOnly cookie behind renewal changes only
-// when this browser redeems an invitation or finalizes an account sign-in, and
-// renewal never rewrites it. Tabs therefore need no shared coordination: the
-// last sign-in wins and every other tab sees SHARED_ACCESS_GRANT_CHANGED on its
-// next renewal.
+// when this browser finalizes an account sign-in, and renewal never rewrites
+// it. Tabs therefore need no shared coordination: the last sign-in wins and
+// every other tab sees SHARED_ACCESS_GRANT_CHANGED on its next renewal.
 let sharedBrowserEnabled = false
 let sharedBrowserToken = null
 let sharedBrowserGrantId = null
@@ -117,11 +116,6 @@ async function sharedBrowserSessionRequest(path, body) {
 function signInSharedBrowser(path, body) {
   endSharedBrowserAuthority()
   return sharedBrowserSessionRequest(path, body)
-}
-
-export function redeemSharedBrowserInvite(invite) {
-  if (!sharedBrowserEnabled || !invite) throw new Error('SHARED_ACCESS_INVALID_INVITE')
-  return signInSharedBrowser('session/redeem', { invite })
 }
 
 export function finalizeSharedBrowserAccount(pendingId) {

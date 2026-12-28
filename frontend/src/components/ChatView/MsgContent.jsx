@@ -9,6 +9,7 @@ import {
 } from './activityPosition.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { TailMessageContext } from './markdown/appBlockChat.js'
+import { MessageFilesContext } from './markdown/FileChip.jsx'
 import { markdownImageHrefs } from './markdown/markdownParser.js'
 import { safeImageHref } from './markdown/InlineContent.jsx'
 import ActivityStretch from './ActivityStretch.jsx'
@@ -21,6 +22,7 @@ import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity } 
 import QuestionCard from './QuestionCard.jsx'
 import LazyKeyQuestionCard from './LazyKeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
+import { filesNamedIn } from '../../lib/workspaceFile.js'
 import { questionCardOpen } from './questionOpen.js'
 import SecureInputCard from './SecureInputCard.jsx'
 import Attachments, { attachmentIsGalleryImage, generatedImageHref } from './Attachments.jsx'
@@ -83,8 +85,15 @@ function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnsw
  * formatting. Each rendered text block carries `data-markdown-block`. */
 function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
   // The one wrapper every message body shares also tells its app blocks
-  // whether this is the chat's last message (appBlockChat.js).
-  const body = <TailMessageContext.Provider value={tail === true}>{children}</TailMessageContext.Provider>
+  // whether this is the chat's last message (appBlockChat.js), and its file
+  // chips which other files the message names.
+  const files = useMemo(() => filesNamedIn([msg, ...(msg.blocks || []).filter(block => block.type === 'text')]
+    .map(part => part.content || '').join('\n')).join('\n'), [msg])
+  const body = (
+    <TailMessageContext.Provider value={tail === true}>
+      <MessageFilesContext.Provider value={files}>{children}</MessageFilesContext.Provider>
+    </TailMessageContext.Provider>
+  )
   if (msg.role !== 'assistant' && msg.role !== 'user') return body
 
   function markdownForBlock(element) {

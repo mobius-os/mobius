@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 // browser without Web Locks.
 if (globalThis.navigator) Object.defineProperty(globalThis.navigator, 'locks', { configurable: true, value: undefined })
 
-test('redeem, one 401 renewal, and failed renewal stay memory-only', async () => {
+test('sign-in, one 401 renewal, and failed renewal stay memory-only', async () => {
   const owner = new Map([['token', 'owner-bearer']])
   const ownerAccesses = []
   globalThis.localStorage = {
@@ -21,9 +21,9 @@ test('redeem, one 401 renewal, and failed renewal stay memory-only', async () =>
   let failRenewal = false
   globalThis.fetch = async (url, options) => {
     calls.push({ url, options })
-    if (url.endsWith('/browser-access/session/redeem')) {
+    if (url.endsWith('/browser-access/session/account/finalize')) {
       assert.equal(options.credentials, 'same-origin')
-      assert.deepEqual(JSON.parse(options.body), { invite: 'one-use-secret' })
+      assert.deepEqual(JSON.parse(options.body), { pending_id: 'one-use-flow' })
       assert.equal(options.headers.Authorization, undefined)
       return new Response(JSON.stringify({ access_token: 'guest-1', token_type: 'bearer', grant: { id: 'g1', label: 'Friend' }, expires_in: 900 }), { status: 200 })
     }
@@ -41,7 +41,7 @@ test('redeem, one 401 renewal, and failed renewal stay memory-only', async () =>
   }
   const client = await import('../../api/client.js')
   client.beginSharedBrowserAuth()
-  await client.redeemSharedBrowserInvite('one-use-secret')
+  await client.finalizeSharedBrowserAccount('one-use-flow')
   assert.equal(client.getToken(), 'guest-1')
   assert.equal((await client.apiFetch('/chats')).status, 200)
   assert.equal(client.getToken(), 'guest-2')
@@ -63,7 +63,7 @@ test('renewal cannot silently switch an active tab to another grant', async () =
     removeItem: () => assert.fail('owner delete'),
   }
   globalThis.fetch = async url => {
-    const grant = url.endsWith('/redeem') ? 'grant-A' : 'grant-B'
+    const grant = url.endsWith('/finalize') ? 'grant-A' : 'grant-B'
     return new Response(JSON.stringify({
       access_token: `token-${grant}`, token_type: 'bearer',
       grant: { id: grant, label: grant }, expires_in: 900,
@@ -71,7 +71,7 @@ test('renewal cannot silently switch an active tab to another grant', async () =
   }
   const client = await import('../../api/client.js')
   client.beginSharedBrowserAuth()
-  await client.redeemSharedBrowserInvite('grant-A-invite')
+  await client.finalizeSharedBrowserAccount('grant-A-flow')
   await assert.rejects(client.renewSharedBrowserSession(), /SHARED_ACCESS_GRANT_CHANGED/)
   assert.equal(client.getToken(), null)
   assert.equal(owner.get('token'), 'owner-bearer')
@@ -82,7 +82,7 @@ test('leave targets the current grant and reports a cookie mismatch for retry', 
   globalThis.window = { dispatchEvent() {} }
   let logoutAttempts = 0
   globalThis.fetch = async (url, options) => {
-    if (url.endsWith('/redeem')) return new Response(JSON.stringify({
+    if (url.endsWith('/finalize')) return new Response(JSON.stringify({
       access_token: 'grant-A-token', token_type: 'bearer',
       grant: { id: 'grant-A', label: 'A' }, expires_in: 900,
     }), { status: 200 })
@@ -94,7 +94,7 @@ test('leave targets the current grant and reports a cookie mismatch for retry', 
     return new Response(null, { status: logoutAttempts === 1 ? 409 : 204 })
   }
   const client = await import('../../api/client.js')
-  await client.redeemSharedBrowserInvite('another-invite')
+  await client.finalizeSharedBrowserAccount('another-flow')
   await assert.rejects(client.leaveSharedBrowserSession(), /SHARED_ACCESS_LOGOUT_FAILED/)
   assert.equal(client.getToken(), null)
   assert.equal(await client.leaveSharedBrowserSession(), true)
@@ -106,7 +106,7 @@ test('theme reads use one-use cache keys so an older SW cannot replay a revoked 
   globalThis.window = { dispatchEvent() {} }
   const themeUrls = []
   globalThis.fetch = async url => {
-    if (url.endsWith('/session/redeem')) return new Response(JSON.stringify({
+    if (url.endsWith('/session/account/finalize')) return new Response(JSON.stringify({
       access_token: 'guest-token', token_type: 'bearer',
       grant: { id: 'grant-theme', label: 'Theme' }, expires_in: 900,
     }), { status: 200 })
@@ -117,7 +117,7 @@ test('theme reads use one-use cache keys so an older SW cannot replay a revoked 
     assert.fail(`unexpected URL ${url}`)
   }
   const client = await import('../../api/client.js')
-  await client.redeemSharedBrowserInvite('theme-invite')
+  await client.finalizeSharedBrowserAccount('theme-flow')
   await client.apiFetch('/theme')
   await client.apiFetch('/theme')
   assert.equal(themeUrls.length, 2)
@@ -133,12 +133,12 @@ test('A mutation and stale success never cross into B authority', async () => {
   let aStarted
   const started = new Promise(resolve => { aStarted = resolve })
   const waiting = new Promise(resolve => { releaseA = resolve })
-  let redeems = 0
+  let signIns = 0
   const mutations = []
   globalThis.fetch = async (url, options) => {
-    if (url.endsWith('/redeem')) {
-      redeems += 1
-      return new Response(JSON.stringify({ access_token: redeems === 1 ? 'A' : 'B', token_type: 'bearer', grant: { id: redeems === 1 ? 'A' : 'B' }, expires_in: 900 }), { status: 200 })
+    if (url.endsWith('/finalize')) {
+      signIns += 1
+      return new Response(JSON.stringify({ access_token: signIns === 1 ? 'A' : 'B', token_type: 'bearer', grant: { id: signIns === 1 ? 'A' : 'B' }, expires_in: 900 }), { status: 200 })
     }
     if (url.endsWith('/api/chats')) {
       mutations.push(options.headers.Authorization)
@@ -148,17 +148,17 @@ test('A mutation and stale success never cross into B authority', async () => {
     }
     assert.fail(`unexpected ${url}`)
   }
-  await client.redeemSharedBrowserInvite('A')
+  await client.finalizeSharedBrowserAccount('A')
   const oldMutation = client.apiFetch('/chats', { method: 'POST', body: '{}' })
   await started
-  await client.redeemSharedBrowserInvite('B')
+  await client.finalizeSharedBrowserAccount('B')
   releaseA()
   await assert.rejects(oldMutation, /SHARED_ACCESS_SUPERSEDED/)
   assert.deepEqual(mutations, ['Bearer A'])
   assert.equal(client.getToken(), 'B')
 })
 
-test('successful old-grant response is rejected after B redeem', async () => {
+test('successful old-grant response is rejected after B signs in', async () => {
   globalThis.location = { pathname: '/shell/shared' }
   globalThis.window = { dispatchEvent() {} }
   const client = await import('../../api/client.js')
@@ -167,53 +167,24 @@ test('successful old-grant response is rejected after B redeem', async () => {
   let oldStarted
   const started = new Promise(resolve => { oldStarted = resolve })
   const waiting = new Promise(resolve => { releaseOld = resolve })
-  let redeems = 0
+  let signIns = 0
   globalThis.fetch = async url => {
-    if (url.endsWith('/redeem')) {
-      redeems += 1
-      const grant = redeems === 1 ? 'A' : 'B'
+    if (url.endsWith('/finalize')) {
+      signIns += 1
+      const grant = signIns === 1 ? 'A' : 'B'
       return new Response(JSON.stringify({ access_token: grant, token_type: 'bearer', grant: { id: grant }, expires_in: 900 }), { status: 200 })
     }
     oldStarted()
     await waiting
     return new Response('{}', { status: 200 })
   }
-  await client.redeemSharedBrowserInvite('A')
+  await client.finalizeSharedBrowserAccount('A')
   const oldRead = client.apiFetch('/old')
   await started
-  await client.redeemSharedBrowserInvite('B')
+  await client.finalizeSharedBrowserAccount('B')
   releaseOld()
   await assert.rejects(oldRead, /SHARED_ACCESS_SUPERSEDED/)
   assert.equal(client.getToken(), 'B')
-})
-
-test('hash clear invalidates a pending redeem without installing or logging it out', async () => {
-  globalThis.location = { pathname: '/shell/shared' }
-  globalThis.window = { dispatchEvent() {} }
-  const client = await import('../../api/client.js')
-  client.beginSharedBrowserAuth()
-  let releaseA
-  let aStarted
-  const started = new Promise(resolve => { aStarted = resolve })
-  const waiting = new Promise(resolve => { releaseA = resolve })
-  const calls = []
-  globalThis.fetch = async url => {
-    if (url.endsWith('/redeem')) {
-      calls.push('redeem:A')
-      aStarted()
-      await waiting
-      return new Response(JSON.stringify({ access_token: 'A', token_type: 'bearer', grant: { id: 'A' }, expires_in: 900 }), { status: 200 })
-    }
-    assert.fail(`unexpected ${url}`)
-  }
-  const old = client.redeemSharedBrowserInvite('A')
-  const rejected = assert.rejects(old, /SHARED_ACCESS_SUPERSEDED/)
-  await started
-  client.clearSharedBrowserSession() // New #invite arrived; B not accepted yet.
-  releaseA()
-  await rejected
-  assert.deepEqual(calls, ['redeem:A'])
-  assert.equal(client.getToken(), null)
 })
 
 test('a renewal that loses to a newer sign-in neither installs nor ends it', async () => {
@@ -227,25 +198,25 @@ test('a renewal that loses to a newer sign-in neither installs nor ends it', asy
   const calls = []
   globalThis.fetch = async (url, options) => {
     calls.push(url.replace(/.*browser-access\//, ''))
-    if (url.endsWith('/session/redeem')) {
-      const grant = JSON.parse(options.body).invite
+    if (url.endsWith('/session/account/finalize')) {
+      const grant = JSON.parse(options.body).pending_id
       return new Response(JSON.stringify({ access_token: grant, token_type: 'bearer', grant: { id: grant }, expires_in: 900 }), { status: 200 })
     }
     assert.ok(url.endsWith('/session'))
     renewalStarted()
     return new Promise(resolve => { finishRenewal = resolve })
   }
-  await client.redeemSharedBrowserInvite('A')
+  await client.finalizeSharedBrowserAccount('A')
   for (const status of [401, 200]) {
     const renewal = client.renewSharedBrowserSession()
     assert.equal(client.renewSharedBrowserSession(), renewal)
     await started
-    await client.redeemSharedBrowserInvite('B')
+    await client.finalizeSharedBrowserAccount('B')
     finishRenewal(new Response(JSON.stringify({ access_token: 'stale', token_type: 'bearer', grant: { id: 'A' }, expires_in: 900 }), { status }))
     await assert.rejects(renewal, status === 401 ? /SHARED_ACCESS_ENDED/ : /SHARED_ACCESS_SUPERSEDED/)
     assert.equal(client.getToken(), 'B')
   }
-  assert.deepEqual(calls, ['session/redeem', 'session', 'session/redeem', 'session', 'session/redeem'])
+  assert.deepEqual(calls, ['session/account/finalize', 'session', 'session/account/finalize', 'session', 'session/account/finalize'])
 })
 
 test('account finalization is spent once and never installs after its tab moved on', async () => {

@@ -2238,17 +2238,17 @@ mobius.you handle: account grants pin a verified issuer and subject. The feature
 requires the configured HTTPS origin.
 
 Link invitations (`kind="invitation"`: an owner-labelled grant plus a hashed,
-one-use, one-day link) are retired: nothing creates or re-issues them.
-Existing link grants still list, keep their sessions and revoke like account
-grants, and a link issued before the upgrade can still be redeemed until it
-expires. Recipients are re-invited by handle.
+one-use, one-day link) are retired: nothing creates, re-issues or redeems
+them, so a link still unused when an installation upgrades stops working.
+Existing link grants still list, keep the sessions they already opened and
+revoke like account grants. Recipients are re-invited by handle.
 
 `routes/browser_access.py` owns grant listing, account invitations, revocation
 and the same-origin cookie exchange. A 15-minute bearer stays in memory; the
 renewal credential is HttpOnly/Secure/SameSite=Strict and path-confined to the
 session routes. Signing in atomically retires the previous session presented by
 its cookie.
-Only a sign-in (invite redemption or account finalization) writes that cookie,
+Only a sign-in (account finalization) writes that cookie,
 with a long fixed lifetime; renewal returns a bearer and never rewrites it, so a
 late renewal response cannot overwrite a newer sign-in. The server-side idle
 expiry is the authority. When two tabs sign this browser in, the last one wins

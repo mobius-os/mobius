@@ -9,6 +9,7 @@ from starlette.requests import Request
 
 from app import account_browser_access as account, browser_access as access, models
 from app.config import get_settings
+from app.database import SessionLocal
 from tests.browser_access_fixtures import link_grant
 
 
@@ -71,6 +72,26 @@ def test_account_pending_binds_cookie_state_epoch_and_replay(db, monkeypatch):
   access.revoke_grant(db, grant.id, owner.id)
   _denied(lambda: access.renew_session(db, secret))
   _denied(lambda: account.start(db, grant.id))
+
+
+def test_two_db_sessions_preloading_one_verified_proof_sign_in_once(db, monkeypatch):
+  _, grant = _grant(db, monkeypatch)
+  cookie, url = account.start(db, grant.id)
+  state = parse_qs(urlsplit(url).query)["state"][0]
+  pending, _ = account.pending_for_callback(db, state, cookie)
+  account.mark_verified(db, pending.id, datetime.now(timezone.utc) + timedelta(seconds=30))
+  first, second = SessionLocal(), SessionLocal()
+  try:
+    # Held, so each session still sees its own unconsumed copy when it signs in.
+    preloaded = [session.get(access.BrowserAccountPending, pending.id) for session in (first, second)]
+    assert [row.consumed_at for row in preloaded] == [None, None]
+    assert account.complete(first, pending.id)[2].id == grant.id
+    assert preloaded[1].consumed_at is None
+    _denied(lambda: account.complete(second, pending.id))
+    assert db.query(access.BrowserAccessSession).count() == 1
+  finally:
+    first.close()
+    second.close()
 
 
 def test_account_pending_rechecks_owner_epoch(db, monkeypatch):
@@ -351,8 +372,7 @@ def test_account_origin_rejects_unsafe_config(monkeypatch, invalid):
 def test_callback_requires_same_origin_finalize_and_redirects_without_code(client, db, monkeypatch):
   from app.routes import browser_access as routes
   owner, grant = _grant(db, monkeypatch)
-  _, old_invite = link_grant(db, owner, "old browser")
-  old_secret, _, _, _ = access.redeem_invitation(db, old_invite)
+  _, old_secret = link_grant(db, owner, "old browser")
   client.cookies.set("mobius_shared_browser", old_secret,
     path="/api/connect/browser-access/session")
   client.base_url = "https://shared.example"
@@ -379,7 +399,11 @@ def test_callback_requires_same_origin_finalize_and_redirects_without_code(clien
     "pending_id": pending_id,
   }, headers={"Origin": "https://shared.example"})
   assert finalized.status_code == 200, finalized.text
-  assert any("mobius_shared_browser=" in value for value in finalized.headers.get_list("set-cookie"))
+  # Only signing in writes the refresh cookie; its lifetime is fixed and long.
+  cookie = next(value.lower() for value in finalized.headers.get_list("set-cookie")
+                if value.startswith("mobius_shared_browser="))
+  assert "httponly" in cookie and "secure" in cookie and "samesite=strict" in cookie
+  assert "max-age=34560000" in cookie
   _denied(lambda: access.renew_session(db, old_secret))
   assert client.get("/api/connect/browser-access/session/account/callback", params={
     "code": "c" * 32, "state": state,

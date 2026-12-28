@@ -32,11 +32,12 @@ item or when a completed item should be visible now.
 Kind `settings` takes the partner to Settings instead, focused on a section:
 `ai-providers` (connecting Claude, Codex or Möbius), `background-agents`,
 `customization` (colors and layout, and whether the agent may change Möbius
-itself), `github`, or `models`; omit the id for Settings itself. It opens in the
-foreground, so use it when they asked to see it or accepted your offer to open
-it. Opening only navigates: signing in, entering credentials, disconnecting and
-every other change there stay the partner's own taps, so say what to tap rather
-than implying it is done. The matching push target is `/shell/?settings=SECTION`.
+itself), `github`, `models`, or `updates` (Möbius's own updates); omit the id for
+Settings itself. It opens in the foreground, so use it when they asked to see it
+or accepted your offer to open it. Opening only navigates: signing in, entering
+credentials, disconnecting and every other change there stay the partner's own
+taps, so say what to tap rather than implying it is done. The matching push
+target is `/shell/?settings=SECTION`.
 
 ---
 
@@ -58,7 +59,8 @@ prose without a request sends nothing and is not a way to wait for the owner.
 Call `notify_owner` with `title` and `body`. It defaults `target` to this chat;
 pass `/shell/?app=APP_ID` to open an app or `/shell/?settings=SECTION` for a
 Settings section, and up to two `actions`
-(`{action, title, target}`, e.g. `open_app` and `open_chat`).
+(`{action, title, target}`, e.g. `open_app` and `open_chat`). The bell shows
+the same buttons, so add one only when it says more than tapping the row does.
 
 Optional `tag` (1-128 chars of `A-Z a-z 0-9 _ . : -`, the same shape as a
 target `intent`) groups pushes about the same thing: a newer push replaces the
@@ -66,9 +68,21 @@ older one on the device instead of stacking. Using the target's intent as the
 tag (`"target": "/shell/?app=ID&intent=dm:alice.example"`, `"tag":
 "dm:alice.example"`) groups notifications per destination. The server scopes
 the tag to the sender, so it can never replace another app's notifications.
-Every send still gets its own history row. An app's push is not sent while the
+Every send still gets its own history row, except while work is running (below).
+An app's push is not sent while the
 shell is visibly showing that app; the bell still records it. Sends are
 rate-limited per sender (each app, each agent chat, the owner).
+
+For work whose steps the owner waits on, `POST /api/notifications/send` also
+takes `progress`: `{"steps": ["Submitted", "In review", "Live"], "current": 2}`
+(2 to 5 short names, counted from 1) with a `tag`. The bell draws the steps,
+and the next send with that tag from the same app or chat updates the same row.
+Send the result without `progress`: it ends the bar and keeps the row. Let the
+tag name one run (its version or job id): under a fixed tag, a run that never
+sent its result has its row taken over by the next one. A device can't draw a
+bar in a push, so say the step in the text too. With an `idempotency_key`
+(below), give every step and the result its own key, and stop retrying one step
+before sending the next.
 
 An app or script that calls `POST /api/notifications/send` itself and may
 retry (the endpoint answers only after delivering the push, which can take

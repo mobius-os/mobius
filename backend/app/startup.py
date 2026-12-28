@@ -636,6 +636,17 @@ def _sweep_contribution_git_scratch(_context: StartupContext) -> None:
   sweep_scratch_root()
 
 
+async def _revoke_orphaned_project_publications(context: StartupContext) -> None:
+  from app.routes.app_publication import revoke_orphaned_project_publications
+
+  with SessionLocal() as db:
+    revoked = await revoke_orphaned_project_publications(context.settings, db)
+  if revoked:
+    context.logger.warning(
+      "revoked %d public link(s) whose project folder was gone", revoked,
+    )
+
+
 async def _reconcile_compiled_bundles(context: StartupContext) -> None:
   from app.compiler import (
     reap_orphaned_bundles,
@@ -958,6 +969,10 @@ DATABASE_STARTUP_TASKS = (
   StartupTask("reap staging bundles", _reap_staging_bundles),
   StartupTask("sweep app Git transfers", _sweep_git_transfers),
   StartupTask("sweep contribution Git scratch", _sweep_contribution_git_scratch),
+  StartupTask(
+    "revoke orphaned project publications",
+    _revoke_orphaned_project_publications,
+  ),
   StartupTask(
     "reconcile compiled bundles",
     _reconcile_compiled_bundles,
