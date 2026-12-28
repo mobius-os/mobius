@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from app import contribution_review_repairs as repairs, contribution_review_runs as reviews, models
 from app import owner_input_requests as requests
 from app.chat_writer import create_chat
+from app.contribution_errors import ContributionSubmitError
 from app.contribution_review_effects import DispatchResult
 from app.deps import Principal
 from app.routes import contribution_owner_grants as grants
@@ -361,3 +362,59 @@ def test_prepare_and_proposal_rederive_exact_amended_scope(removed, monkeypatch)
   assert seen == [("prepare", sorted(EXTRA), ["owned.py"]), ("proposal", sorted(EXTRA))]
   assert proposed["scope_extension"] == sorted(EXTRA)
   assert row.targets_json[0]["allowed_files"] == ["owned.py"]
+
+
+@pytest.mark.parametrize("failure", [
+  ContributionSubmitError("HTTP 503: Service Unavailable (https://api.github.com/repos/example/project/pulls/7)"),
+  OSError("network is unreachable"),
+])
+def test_a_github_read_failure_before_the_push_is_a_clear_503_and_pushes_nothing(proposed, monkeypatch, failure):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+
+  reads = reviews.current_pull
+
+  def unavailable(*_args, **_kwargs):
+    raise failure
+
+  monkeypatch.setattr(reviews, "current_pull", unavailable)
+  with pytest.raises(HTTPException) as caught:
+    apply(db, principal, approval_id, intent)
+  assert caught.value.status_code == 503 and caught.value.detail.startswith(routes.REPAIR_READ_FAILED)
+  # Nothing was pushed, so the same approval pushes the same proposal once GitHub answers.
+  assert routes.APPROVAL_STANDS in caught.value.detail and pushes == []
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json is None
+  monkeypatch.setattr(reviews, "current_pull", reads)
+  assert apply(db, principal, approval_id, intent)["repair"]["state"] == "pushed"
+  assert refused(apply, db, principal, approval_id, intent) == 409 and pushes == [1]
+
+
+def test_a_named_refusal_before_the_push_keeps_its_own_words(proposed, monkeypatch):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+
+  def refuses(*_args, **_kwargs):
+    raise ContributionSubmitError("The checkout has uncommitted changes.", code="working_changes")
+
+  monkeypatch.setattr(reviews, "current_pull", refuses)
+  with pytest.raises(HTTPException) as caught:
+    apply(db, principal, approval_id, intent)
+  assert caught.value.status_code == 409 and caught.value.detail.startswith("The checkout has uncommitted changes.")
+  assert pushes == []
+
+
+def test_an_unconfirmed_push_spends_the_card_and_is_never_replayed(proposed, monkeypatch):
+  db, row, principal, attempt, pushes = proposed
+  intent = push_intent(row, attempt)
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  monkeypatch.setattr(repairs, "push_repair",
+                      lambda *a, **kw: pushes.append(1) or DispatchResult.unknown("no answer"))
+  result = apply(db, principal, approval_id, intent)
+  assert result["repair"]["state"] == "push_unknown" and "approval" not in result
+  assert db.get(models.OwnerInputRequest, approval_id).outcome_json == {"status_effect": "spent"}
+  assert refused(apply, db, principal, approval_id, intent) == 409 and pushes == [1]

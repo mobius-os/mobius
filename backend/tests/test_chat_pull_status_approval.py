@@ -7,6 +7,8 @@ from fastapi import HTTPException
 
 from app import models, owner_input_requests as requests
 from app.chat_writer import create_chat
+from app.contribution_errors import ContributionSubmitError
+from app.contribution_review_effects import NotDispatched, WriteWatch
 from app.routes import contribution_owner_grants as sheets
 from app.routes import contribution_reviews as routes
 from tests import owner_input_fixtures as inputs
@@ -396,9 +398,7 @@ def test_merge_card_refuses_a_changed_account_or_version_without_writing(client,
   monkeypatch.setattr(routes, "_gh", changed_account)
   assert apply(client, auth, approval_id, body).status_code == 409
   monkeypatch.setattr(routes, "_gh", github)
-  # The refused card is spent; a fresh one is refused when the version moved.
-  approval_id = ask(client, auth, body)
-  owner_answer(db, approval_id)
+  # Nothing was sent, so the card stands; it is still refused once the version moved.
   github.pull["head"] = {"sha": "e" * 40}
   assert apply(client, auth, approval_id, body).status_code == 409
   assert github.merges == []
@@ -419,3 +419,111 @@ def test_merge_card_refuses_a_method_other_than_the_one_shown(client, chat, db, 
     github.checks["isMergeQueueEnabled"] = True
   assert apply(client, auth, approval_id, body).status_code == 409
   assert github.merges == [] and github.enqueues == []
+
+
+def _merge_card(client, chat, db, monkeypatch, label):
+  auth = inputs.start_run(db, chat.id, f"{label}-{chat.id}")
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "method": "squash"}}
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+  return auth, github, body, approval_id
+
+
+def _outcome(db, approval_id):
+  db.expire_all()
+  return db.get(models.OwnerInputRequest, approval_id).outcome_json
+
+
+def test_a_busy_pull_request_leaves_the_merge_card_usable_once(client, chat, db, monkeypatch):
+  auth, github, body, approval_id = _merge_card(client, chat, db, monkeypatch, "merge-busy")
+  monkeypatch.setattr(routes, "_pr_job", lambda *a, **kw: {"kind": "review", "state": "running", "run_id": "stale"})
+  busy = apply(client, auth, approval_id, body)
+  assert busy.status_code == 409 and routes.APPROVAL_STANDS in busy.text
+  assert github.merges == [] and _outcome(db, approval_id) is None
+  monkeypatch.setattr(routes, "_pr_job", lambda *a, **kw: None)
+  merged = apply(client, auth, approval_id, body)
+  assert merged.status_code == 200 and merged.json()["state"] == "merged"
+  assert apply(client, auth, approval_id, body).status_code == 409  # spent by the merge
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
+def test_a_failed_github_read_leaves_the_merge_card_usable(client, chat, db, monkeypatch):
+  auth, github, body, approval_id = _merge_card(client, chat, db, monkeypatch, "merge-read")
+
+  def down(cwd, *args, **kwargs):
+    raise OSError("network is unreachable")
+
+  monkeypatch.setattr(routes, "_gh", down)
+  failed = apply(client, auth, approval_id, body)
+  assert failed.status_code >= 400 and routes.APPROVAL_STANDS in failed.text
+  assert _outcome(db, approval_id) is None
+  monkeypatch.setattr(routes, "_gh", github)
+  assert apply(client, auth, approval_id, body).status_code == 200
+
+
+def test_a_request_github_received_and_refused_spends_the_card(client, chat, db, monkeypatch):
+  """The owner keeps the approval only for failures before anything is sent."""
+  auth = inputs.start_run(db, chat.id, f"refused-{chat.id}")
+  github = StatusGitHub()
+  github.answers["close"] = ContributionSubmitError("gh: Validation Failed (HTTP 422)")
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "close", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+  refused = apply(client, auth, approval_id, body)
+  assert refused.status_code in (409, 502) and routes.APPROVAL_STANDS not in refused.text
+  assert [name for name, _sent in github.writes_seen] == ["close"]
+  assert _outcome(db, approval_id) == {"status_effect": "spent"}
+  assert apply(client, auth, approval_id, body).status_code == 409
+  assert len(github.writes_seen) == 1
+
+
+def test_a_failure_after_a_write_started_keeps_the_card_spent(status_harness, monkeypatch):
+  client, _chat, db, auth, _calls = status_harness
+  body = intent("close")
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+  monkeypatch.setattr(routes, "_gh", lambda *a, **kw: None)
+
+  async def lost(gh, cwd, *args, **kwargs):
+    gh(cwd, "api", "--method", "PATCH", "repos/acme/widgets/pulls/17")
+    raise RuntimeError("lost after dispatch")
+
+  monkeypatch.setattr(routes.pull_status, "change_pull_status", lost)
+  with pytest.raises(RuntimeError):
+    apply(client, auth, approval_id, body)
+  assert _outcome(db, approval_id) == {"status_effect": "spent"}
+  assert apply(client, auth, approval_id, body).status_code == 409
+
+
+@pytest.mark.parametrize("args, read", [
+  (("api", "repos/a/b/pulls/1"), True),
+  (("api", "--method", "GET", "repos/a/b", "-f", "per_page=1"), True),
+  (("api", "graphql", "-f", "query=query($id:ID!){node(id:$id){id}}", "-f", "id=1"), True),
+  (("api", "graphql", "-f", "query=mutation($id:ID!){x(id:$id){id}}"), False),
+  (("api", "graphql", "-F", "query=@file"), False),
+  (("api", "graphql"), False),
+  (("api", "--method", "PUT", "repos/a/b/pulls/1/merge"), False),
+  (("api", "-XPATCH", "repos/a/b"), False),
+  (("api", "--method=DELETE", "repos/a/b"), False),
+  (("api", "repos/a/b/issues/1/comments", "-f", "body=hi"), False),
+  (("api", "repos/a/b/issues/1/comments", "--input", "-"), False),
+  (("pr", "merge", "1"), False),
+])
+def test_only_a_recognised_read_leaves_the_watch_unsent(args, read):
+  sent = []
+  watch = WriteWatch(lambda cwd, *a, **kw: sent.append(a))
+  watch(None, *args)
+  assert sent == [args] and watch.close_unsent() is read
+
+
+def test_a_closed_watch_never_sends_a_late_write():
+  sent = []
+  watch = WriteWatch(lambda cwd, *a, **kw: sent.append(a))
+  assert watch.close_unsent() is True
+  with pytest.raises(NotDispatched):
+    watch(None, "api", "--method", "PUT", "repos/a/b/pulls/1/merge")
+  watch(None, "api", "user")
+  assert sent == [("api", "user")]

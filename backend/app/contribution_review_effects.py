@@ -3,10 +3,12 @@
 Only a refusal known to precede remote dispatch may release an exact claim.
 Transport failures after dispatch remain unknown and must be observed, not retried.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
 import re
+import threading
 from typing import Generic, Literal, TypeVar
 
 from app.contribution_errors import ContributionSubmitError
@@ -86,6 +88,47 @@ def _proved_graphql_refusal(errors: list[dict], data, status: int | None) -> boo
   return all(isinstance(item.get("path"), list) and item["path"]
              and isinstance(item["path"][0], str) and item["path"][0] in data
              for item in errors)
+
+
+def _is_github_read(args: tuple[str, ...]) -> bool:
+  """Whether a `gh` command can only read. Anything not recognised counts as a write."""
+  if args[:1] != ("api",):
+    return False
+  if args[1:2] == ("graphql",):
+    queries = [arg for arg in args if arg.startswith("query=")]
+    return bool(queries) and not any("mutation" in query or query.startswith("query=@") for query in queries)
+  if any(arg.startswith(("--method=", "-X")) and arg not in ("-X",) for arg in args):
+    return False
+  method = next((args[index + 1].upper() for index, arg in enumerate(args[:-1]) if arg in ("--method", "-X")), None)
+  # gh sends POST by default as soon as a field or a body is given.
+  carries_body = any(arg.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for arg in args)
+  return method == "GET" or (method is None and not carries_body)
+
+
+class WriteWatch:
+  """A `gh` runner that knows whether one action has started a write.
+
+  An owner's one-use approval may be handed back only when nothing was sent.
+  ``close_unsent`` answers that and, in the same step, refuses every later
+  write through this runner, so work left running after a failure can never
+  send something on an approval that is usable again.
+  """
+
+  def __init__(self, gh: Callable):
+    self._gh, self._lock, self._sent, self._closed = gh, threading.Lock(), False, False
+
+  def __call__(self, cwd, *args, **kwargs):
+    if not _is_github_read(args):
+      with self._lock:
+        if self._closed:
+          raise NotDispatched("The action had already ended, so nothing was sent.")
+        self._sent = True
+    return self._gh(cwd, *args, **kwargs)
+
+  def close_unsent(self) -> bool:
+    with self._lock:
+      self._closed = not self._sent
+      return self._closed
 
 
 def classify_dispatch_error(exc: Exception) -> DispatchResult:
