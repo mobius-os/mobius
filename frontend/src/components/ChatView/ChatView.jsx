@@ -3,6 +3,7 @@ import NewChatLayers from '../AppExtras/NewChatLayers.jsx'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { DraftContext } from './draftContext.js'
+import { ChatReaderContext } from './chatReaderContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { useOwnerRequestsHeld } from './ownerRequestsStore.js'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
@@ -1484,6 +1485,7 @@ export default function ChatView({
     settleStreamingPin,
     composerEdited,
     paneResized,
+    reader,
     pinning,
     following,
     followLatest,
@@ -7552,6 +7554,7 @@ export default function ChatView({
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <DraftContext.Provider value={readOnly ? null : appendToComposer}>
+        <ChatReaderContext.Provider value={reader}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <RevealInChatContext.Provider value={revealOpenedPart}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
@@ -7712,6 +7715,7 @@ export default function ChatView({
         </ul>
         </RevealInChatContext.Provider>
         </PeerTimelineContext.Provider>
+        </ChatReaderContext.Provider>
         </DraftContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>
