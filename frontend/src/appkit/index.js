@@ -14,6 +14,7 @@ export { KIT_CSS } from './styles.js'
 export { AppShell, AppHeader, PageHeader, ContentContainer, Section, Stack, Grid } from './layout.jsx'
 export { Button, IconButton, Field, Input, Textarea, SearchField, Select, Checkbox, RadioGroup, Radio, Switch, Slider, SegmentedControl, Tabs, Tab, TabPanel } from './controls.jsx'
 export { Card, List, ListRow, AppIcon, Badge, StatusIndicator } from './content.jsx'
+export { Modal, BottomSheet, ConfirmDialog, Popover, DropdownMenu, ContextMenu, Tooltip } from './overlays.jsx'
 export { Alert, Spinner, EmptyState, ErrorState, LoadingState } from './feedback.jsx'
 
 /* The component list, for a catalogue and checks. */
@@ -21,5 +22,6 @@ export const COMPONENTS = {
   layout: ['AppShell', 'AppHeader', 'PageHeader', 'ContentContainer', 'Section', 'Stack', 'Grid'],
   controls: ['Button', 'IconButton', 'Field', 'Input', 'Textarea', 'SearchField', 'Select', 'Checkbox', 'RadioGroup', 'Radio', 'Switch', 'Slider', 'SegmentedControl', 'Tabs'],
   content: ['Card', 'List', 'ListRow', 'AppIcon', 'Badge', 'StatusIndicator'],
+  overlays: ['Modal', 'ConfirmDialog', 'BottomSheet', 'Popover', 'DropdownMenu', 'ContextMenu', 'Tooltip'],
   feedback: ['Alert', 'Spinner', 'EmptyState', 'ErrorState', 'LoadingState'],
 }

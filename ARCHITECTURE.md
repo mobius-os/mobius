@@ -2172,7 +2172,9 @@ row rather than a previous partial while its authoritative GET revalidates, unle
 the write misses the deadline below. Both this write and the throttled one use
 `shouldPersistQuery`, which skips a query still on its first fetch: TanStack would
 dehydrate its in-flight Promise, IndexedDB cannot clone that, and one such entry
-would fail the whole write. The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
+would fail the whole write. Both go through `lib/queryCacheStore.js`, which keeps one
+IndexedDB record per query and, in one transaction, writes only those that changed.
+The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
 blocked by another browser lifecycle transaction, and a best-effort cache write must
 never strand an owner-requested refresh. The write may still finish after the deadline.
 
