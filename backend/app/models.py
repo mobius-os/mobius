@@ -2646,6 +2646,10 @@ class Notification(Base):
   icon = Column(Text, nullable=True)
   target = Column(Text, nullable=True)
   actions = Column(JSON, nullable=True)
+  tag = Column(String(128), nullable=True)
+  # {"steps": [...], "current": n} while the work it reports is running; the
+  # next send with this tag then updates the row (see push.py).
+  progress = Column(JSON(none_as_null=True), nullable=True)
   sent_at = Column(DateTime, default=lambda: datetime.now(UTC))
   clicked_at = Column(DateTime, nullable=True)
   # Explicitly marked read in the notification panel (individually or in bulk).

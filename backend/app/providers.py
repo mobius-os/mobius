@@ -246,7 +246,7 @@ def _load_agent_settings(data_dir: str) -> dict:
       try:
         settings = json.loads(path.read_text())
         return settings if isinstance(settings, dict) else {}
-      except (json.JSONDecodeError, OSError):
+      except (ValueError, OSError):
         pass
     return {}
 

@@ -22,7 +22,7 @@ function stubAnimationFrames(t) {
 }
 
 for (const page of ['account', 'provider']) {
-  for (const section of ['github', 'ai-providers', 'models']) {
+  for (const section of ['github', 'ai-providers', 'models', 'updates']) {
     test(`Settings request for ${section} leaves the retained ${page} page before focusing`, t => {
       const { runFrames } = stubAnimationFrames(t)
       const focused = []
@@ -39,7 +39,7 @@ for (const page of ['account', 'provider']) {
         const setupFocusRefs = useRef({})
         // React commits the updated page after the navigation effect's setters.
         mounted = !detailPage
-        setupFocusRefs.current = mounted ? { github: node, 'ai-providers': node } : {}
+        setupFocusRefs.current = mounted ? { github: node, 'ai-providers': node, updates: node } : {}
         useSettingsFocus({ focusTarget, providerReady: true, detailPage, setDetailPage,
           setupFocusRefs, setAttentionSection })
       }, { focusTarget: null })

@@ -776,6 +776,16 @@ def test_agent_settings_merge_refuses_a_file_it_cannot_read(tmp_path):
   assert json.loads(path.read_text()) == {"model": "gpt-5.5"}
 
 
+@pytest.mark.parametrize("damaged", [b'{"model": "x",}', b"[]", b"\xff\xfe"])
+def test_damaged_agent_settings_read_as_empty(tmp_path, damaged):
+  from app import providers
+
+  path = tmp_path / "shared" / "agent-settings.json"
+  path.parent.mkdir(parents=True)
+  path.write_bytes(damaged)
+  assert providers._load_agent_settings(str(tmp_path)) == {}
+
+
 def test_settings_save_reports_an_unreadable_agent_settings_file(client, auth):
   """The owner is told the save failed and the broken file is left as it was."""
   from app.config import get_settings as _gs
