@@ -1,7 +1,8 @@
 // A project's Memory page with linked notes, for projectNotesMounted.test.js.
 // `?compact=1` lays it out as on a phone, `?notes=0` has only the overview,
 // `?light=1` uses the light theme, `?shared=1` shares the project and `?member=viewer` is a read-only member.
-// `?waiting=1` has two facts waiting to be filed, `?left=1` two left out.
+// `?waiting=1` has two facts waiting to be filed, `?left=1` two left out,
+// and with `?failed=1` the last filing failed.
 // `window.saved` holds what the page wrote; `window.discussed` the note a chat
 // was asked for.
 import { createRoot } from 'react-dom/client'
@@ -63,7 +64,7 @@ const KNOWLEDGE = {
 window.saved = {}
 window.fetch = async (url, { method = 'GET', body } = {}) => {
   const target = new URL(String(url), window.location.href)
-  if (target.pathname.endsWith('/knowledge/notes')) return Response.json({ nodes, edges, truncated: false, waiting, left_out: leftOut, filing: false, filing_failed: false })
+  if (target.pathname.endsWith('/knowledge/notes')) return Response.json({ nodes, edges, truncated: false, waiting, left_out: leftOut, filing: false, filing_failed: Boolean(query.get('failed')) })
   if (target.pathname.endsWith('/knowledge/notes/file-facts')) {
     if (window.refuse) return Response.json({ detail: 'Not now.' }, { status: 503 })
     waiting = []

@@ -50,10 +50,10 @@ def save_fact(
       409, "This project's memory is off until its owner turns it on in Settings > Instructions.",
     )
   try:
-    project_facts.save(db, project.id, chat.id, body.fact)
+    saved = project_facts.save(db, project.id, chat.id, body.fact)
   except project_facts.CannotSave as exc:
     raise HTTPException(409, str(exc)) from exc
-  return {"saved": True}
+  return {"saved": saved, "changed": saved != body.fact.strip()}
 
 
 @router.post(

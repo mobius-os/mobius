@@ -152,6 +152,14 @@ test('facts not filed yet can be read, and the owner has them filed now', { skip
   assert.equal(await viewer.getByRole('button', { name: 'Do it now' }).count(), 0)
 })
 
+test('a filing that failed says so, also when only chats were left to look through', { skip }, async () => {
+  const chats = await memoryPage({ failed: 1 })
+  await chats.getByText('couldn’t look through this project’s chats').waitFor()
+  const facts = await memoryPage({ failed: 1, waiting: 1 })
+  await facts.getByText('The last try didn’t work.').waitFor()
+  assert.equal(await facts.getByText('couldn’t look through this project’s chats').count(), 0)
+})
+
 test('facts left out of the notes can be read with the reason', { skip }, async () => {
   const page = await memoryPage({ left: 1, compact: 1 }, PHONE)
   await page.getByText('2 saved facts recently left out of the notes').click()

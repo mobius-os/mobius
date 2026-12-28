@@ -1511,11 +1511,17 @@ def _call_notify_owner(arguments: dict[str, Any]) -> str:
 
 
 def _call_remember_for_project(arguments: dict[str, Any]) -> str:
-  _agent_api_call("POST", "/api/agent/project-facts", {"fact": arguments["fact"]})
-  return (
+  saved = _agent_api_call("POST", "/api/agent/project-facts", {"fact": arguments["fact"]})
+  answer = (
     "Saved for this project. Its other chats see it from their next message, "
     "and it is filed into the project's notes overnight."
   )
+  if saved["changed"]:
+    answer += (
+      f" What looked like a key was taken out: {saved['saved']!r}. If it was something "
+      "else, such as a long file path, save it again in shorter pieces."
+    )
+  return answer
 
 
 class _PageText(HTMLParser):

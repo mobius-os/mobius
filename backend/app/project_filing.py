@@ -54,6 +54,7 @@ ACTOR_KEY, ACTOR_NAME = "agent:project-memory", "Project memory"
 
 _NOTE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 _FRONTMATTER = ("title", "description", "type", "topics", "topic", "updated")
+_FRONTMATTER_KEY = re.compile(r"([^\s:#-][^:]*):(?:\s|$)")
 
 _RULES = """\
 You keep a project's shared memory: small linked notes that let later work in \
@@ -105,7 +106,8 @@ there are; make a new one only when several notes would share it, or there is \
 none yet.
 - Everyone on the project reads these notes. Leave out private facts about a \
 person (health, family, money), also when a fact mentions them as a reason: \
-keep the part the work needs, without them.
+keep the part the work needs, without them. Never write a key, token or \
+password, nor a "[redacted-...]" mark that stands where one was.
 - Write in the language the project's notes use, or else the facts'.
 
 The overview is what every agent here reads first: what the project is and \
@@ -210,18 +212,30 @@ def _line(value: object, limit: int) -> str:
   return " ".join(value.split())[:limit] if isinstance(value, str) else ""
 
 
+def _unknown_frontmatter(text: str) -> str:
+  """The frontmatter lines that are not Möbius's own, as they were written: a
+  value may go on over the lines after its key, as a list does."""
+  from app.skills import split_frontmatter
+  kept, keep = [], True
+  for line in split_frontmatter(text)[0].splitlines():
+    key = _FRONTMATTER_KEY.match(line)
+    if key:
+      keep = key[1].strip() not in _FRONTMATTER
+    if keep and line.strip():
+      kept.append(f"{line}\n")
+  return "".join(kept)
+
+
 def _note_file(note: dict, *, topics: list[str], updated: str, before: str | None) -> str:
   """One note's file. Frontmatter Möbius does not know stays as it was."""
-  from app.skills import _parse_frontmatter
-  kept = _parse_frontmatter(before)[0] if before else {}
   front = {
     **({"type": "topic"} if note["type"] == "topic" else {}),
     "title": note["title"], "description": note["description"],
     **({"topics": f"[{', '.join(topics)}]"} if topics else {}),
     "updated": updated,
-    **{key: value for key, value in kept.items() if key not in _FRONTMATTER},
   }
   head = "".join(f"{key}: {value}\n" for key, value in front.items() if value)
+  head += _unknown_frontmatter(before or "")
   text = note["text"].strip()
   return f"---\n{head}---\n" + (f"\n{text}\n" if text else "")
 
@@ -439,24 +453,35 @@ def _messages(
   most, and how far that reads.
 
   None in a shared project: there a chat may be private to one person, and
-  only what an agent saved on purpose may reach everyone. None either while
-  files from outside await the owner's review."""
-  from app import project_agent_access
+  only what an agent saved on purpose may reach everyone. Once it is private
+  and trusted again, only what came after that counts, and never a member's
+  chat, which stays when it was shared. None either while files from outside
+  await the owner's review. What looks like a key is taken out."""
+  from app import project_agent_access, project_guest_chats
+  from app.chat_log_redaction import scrub_secrets
+  from app.chat_message_content import strip_upload_augmentation
   state = project_knowledge.load_state(Path(get_settings().data_dir), project.id)
   if project_agent_access.is_confined(db, project) or project_knowledge.review_pending(project, state):
     return [], since
+  if project.trusted_at is not None:
+    since = max(since, _ms(project.trusted_at))
   message, chat = models.ChatMessage, models.Chat
-  bodies = db.query(message.body).join(chat, chat.id == message.chat_id).filter(
+  bodies = project_guest_chats.exclude(
+    db.query(message.body).join(chat, chat.id == message.chat_id),
+  ).filter(
     chat.project_id == project.id, chat.deleted_at.is_(None),
     chat.updated_at >= _from_ms(since), message.role == "user",
   )
   found = []
   for (body,) in bodies:
     at, text = body.get("ts"), body.get("content")
-    if not isinstance(at, int) or at <= since or not isinstance(text, str) or not text.strip():
+    if not isinstance(at, int) or at <= since or not isinstance(text, str):
+      continue
+    text = scrub_secrets(strip_upload_augmentation(text)).strip()
+    if not text:
       continue
     if body.get("continuation_reason") == "question_answer" or not (body.get("kind") or body.get("hidden")):
-      found.append((at, text.strip()))
+      found.append((at, text))
   found.sort()
   taken, room, read_until = [], MESSAGES_CHARS, since
   for at, text in found[:most]:
@@ -471,15 +496,19 @@ def _messages(
 
 async def _file(work: _Work) -> bool:
   """File one batch; whether that worked. Raises ``ExpectedRevisionChanged``
-  when someone changed a note meanwhile."""
+  when someone changed a note meanwhile, so that trying again reads it anew."""
   book = await asyncio.to_thread(_Book.read, work.root)
   try:
     files, left_out = await _ask_each(book, work)
     if files:
       await _land(work.project_id, work.root, book, files)
-  except project_mutations.ExpectedRevisionChanged:
-    raise
   except Exception as exc:
+    if isinstance(exc, project_mutations.ExpectedRevisionChanged):
+      # A file that is there but cannot be read (not text, or past the notes'
+      # limit) reads the same again, and would fail the same way every time.
+      again = await asyncio.to_thread(_Book.read, work.root)
+      if again.texts.get(exc.path) != book.texts.get(exc.path):
+        raise
     log.warning(
       "filing %d facts and %d messages for project %s failed: %s",
       len(work.facts), len(work.messages), work.project_id, exc or type(exc).__name__,
@@ -576,8 +605,8 @@ def _tonight(now: datetime, zone: ZoneInfo) -> datetime:
 
 
 def due(now: datetime) -> list[str]:
-  """Projects not filed yet tonight that have had something new since the
-  last time: a saved fact, or a chat that was used."""
+  """Projects not filed yet tonight whose last time failed, or that have had
+  something new since: a saved fact, or a chat that was used."""
   project, filing = models.Project, models.ProjectFiling
   fact, chat = models.ProjectFact, models.Chat
   with SessionLocal() as db:
@@ -587,7 +616,8 @@ def due(now: datetime) -> list[str]:
       filing, filing.project_id == project.id,
     ).filter(
       project.deleted_at.is_(None), before < tonight,
-      exists().where(fact.project_id == project.id, fact.saved_at <= tonight)
+      filing.failed.is_(True)
+      | exists().where(fact.project_id == project.id, fact.saved_at <= tonight)
       | exists().where(
         chat.project_id == project.id, chat.deleted_at.is_(None),
         chat.created_at <= tonight, chat.updated_at > before,

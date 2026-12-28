@@ -667,7 +667,8 @@ TOOL_DEFINITIONS = {
       "make sense on their own months from now. Keep names, amounts and dates "
       "exact, with absolute dates. Record what people said or decided, not what you proposed. "
       "Everyone on the project can read it, so leave out private facts about a "
-      "person. Not for progress reports, small fixes, or what the files already say."
+      "person, and any key, token or password. Not for progress reports, small "
+      "fixes, or what the files already say."
     ),
     "inputSchema": {
       "type": "object",
@@ -1193,5 +1194,5 @@ REVISION_DIGESTS = {
   6: "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
   7: "3637f21d4bbe6cee81e2d0c1f2958c3c3d8cca28626d55cc8825b6b906782a02",
   8: "cb947020e704746afddd6c755d3eaf9e32cb08e2b894635da44f49acf0b9f801",
-  9: "7772db19cfa37215ac7e5dd26d4233e0f357ff1c330c286514221f44485855e4",
+  9: "be612cb3631b9c64bff9d640efb73325ff32225dd77a52de5051ead0edb737aa",
 }

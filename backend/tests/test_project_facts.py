@@ -18,6 +18,7 @@ from app.timeutil import now_naive_utc
 from tests.test_app_tools import _agent_auth, _run
 from tests.test_project_knowledge import _member, _project, _read, _root, _write, set_member_role
 
+KEY = "sk-ant-api03-Zk4Qw7Rt9Yp2Lm5Nb8Vc"
 PRICE = "Prices are only in KM, because tourists argued about euros."
 
 
@@ -103,6 +104,7 @@ def test_an_agent_saves_for_its_own_chats_project_and_the_next_chat_sees_it(clie
   assert _save(client, db, "inside", "x" * 2_001).status_code == 409
   assert _save(client, db, "outside", PRICE).status_code == 409
   assert _save(client, db, "inside", PRICE, headers=auth).status_code == 403
+  assert _save(client, db, "inside", PRICE).json() == {"saved": PRICE, "changed": False}
 
   _chat(db, "next", pid)
   block, env = _build_app_context(db, "next", get_settings().data_dir)
@@ -115,6 +117,15 @@ def test_an_agent_saves_for_its_own_chats_project_and_the_next_chat_sees_it(clie
   assert "remember_for_project" not in project_knowledge.agent_block(
     _read(db, pid), root=_root(db, pid), for_owner=False, saves=False,
   )
+
+
+def test_a_key_in_a_fact_is_not_saved_and_the_agent_is_told(client, auth, db):
+  pid = _project(client, auth)["id"]
+  _chat(db, "inside", pid)
+  _run(db, chat_id="inside", run_id="run-inside")
+  answer = _save(client, db, "inside", f"Orders come from the shop, with api_key={KEY}.").json()
+  assert answer["changed"] and answer["saved"] == _waiting(db, pid)[0]
+  assert KEY not in answer["saved"] and "Orders come from the shop" in answer["saved"]
 
 
 def test_the_newest_waiting_facts_are_shown_when_they_do_not_all_fit(client, auth, db):
@@ -140,7 +151,8 @@ def test_facts_become_notes_in_moebius_own_format(client, auth, db, model):
 
   # A change updates that note, and what it does not know it keeps.
   path = _root(db, pid) / note.path
-  path.write_text(path.read_text().replace("---\ntitle", "---\nowner: Sam\ntitle", 1))
+  theirs = 'owner: "Sam: stall"\ntags:\n  - money\n- stall\n'
+  path.write_text(path.read_text().replace("---\ntitle", f"---\n{theirs}title", 1).replace("topics: [stall]", "topics:\n  - stall"))
   _saved(db, pid, "Euros are fine now.", saved_at=datetime(2026, 4, 2, 12))
   answers.append(_answer(notes=[{
     "id": "prices-in-km", "title": "Euros are fine too", "description": "d", "topics": ["stall"],
@@ -148,7 +160,8 @@ def test_facts_become_notes_in_moebius_own_format(client, auth, db, model):
   }], overview="A bakery stall that takes euros."))
   _file(pid)
   text = path.read_text()
-  assert "owner: Sam" in text and "updated: 2026-04-02" in text and "Until 2026-04-02" in text
+  assert theirs in text and text.count("topics:") == 1 and "\n  - stall" not in text
+  assert "updated: 2026-04-02" in text and "Until 2026-04-02" in text
   assert _read(db, pid).memory == "A bakery stall that takes euros.\n"
 
 
@@ -315,6 +328,27 @@ def test_a_note_edited_while_the_model_was_reading_is_never_overwritten(client, 
   assert not project_filing.failed(db, pid)  # the next check tries again
 
 
+def test_a_file_that_cannot_be_read_is_a_failed_night_not_an_endless_retry(client, auth, db, model, monkeypatch):
+  _asked, answers = model
+  for name, path, change in (
+    ("Not text", project_knowledge.MEMORY, {"overview": "A bakery stall."}),
+    ("Past the limit", f"{project_notes.NOTES}/zz.md", {"notes": [{"id": "zz", "title": "t", "text": "x"}]}),
+  ):
+    monkeypatch.setattr(project_notes, "NOTES_MAX", 1)
+    pid = _project(client, auth, name)["id"]
+    _write(client, auth, pid, f"{project_notes.NOTES}/aa.md", "First.\n")
+    _write(client, auth, pid, path, "Theirs.\n")
+    if path == project_knowledge.MEMORY:
+      (_root(db, pid) / path).write_bytes(b"\xff\xfe")
+    before = (_root(db, pid) / path).read_bytes()
+    _saved(db, pid, PRICE, saved_at=now_naive_utc() - timedelta(days=2))
+    answers.append(_answer(**change).replace('"note": "prices-in-km"', '"note": null'))
+    _file(pid)
+    assert project_filing.failed(db, pid) and _waiting(db, pid) == [PRICE]
+    assert pid not in project_filing.due(now_naive_utc())
+    assert (_root(db, pid) / path).read_bytes() == before
+
+
 def test_a_large_memory_is_first_asked_which_notes_it_needs(client, auth, db, model, monkeypatch):
   asked, answers = model
   pid = _project(client, auth)["id"]
@@ -354,6 +388,48 @@ def test_what_a_chats_model_did_not_save_is_found_in_what_the_owner_wrote(client
   assert "prices-in-km" in {note.id for note in project_notes.read(_root(db, pid))[0]}
   _file(pid)
   assert len(asked) == 1  # nothing new, so no model is asked
+
+
+def test_the_model_sees_no_key_and_no_server_path_of_what_the_owner_wrote(client, auth, db, model):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  upload = "\n\n[Files in this session:\n- menu.pdf → /data/chats/talk/uploads/menu.pdf (application/pdf, 5 KB)]"
+  _wrote(db, pid, (now_naive_utc(), f"Read the menu with api_key={KEY}{upload}"))
+  answers.append(_answer(facts=0))
+  _file(pid)
+  assert "Read the menu" in asked[0][0]
+  assert KEY not in asked[0][0] and "/data/chats" not in asked[0][0]
+
+
+def test_trusted_again_a_project_is_looked_over_from_then_on_without_members_chats(client, auth, db, model):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  member_id, _headers = _member(client, auth, pid)
+  now = now_naive_utc().replace(microsecond=0)
+  _wrote(db, pid, (now - timedelta(minutes=5), "While it was shared."), (now, "Private again."))
+  _wrote(db, pid, (now, "A member's words."), chat_id="theirs")
+  db.add(models.ProjectGuestChat(chat_id="theirs", member_id=member_id, shared_at=now))
+  db.get(models.ProjectMember, member_id).revoked_at = now - timedelta(minutes=3)
+  db.get(models.Project, pid).trusted_at = now - timedelta(minutes=2)
+  db.commit()
+  answers.append(_answer(facts=0))
+  _file(pid)
+  assert "Private again." in asked[0][0]
+  assert "While it was shared." not in asked[0][0] and "A member's words." not in asked[0][0]
+
+
+def test_a_failed_night_with_only_messages_is_tried_again_and_shown(client, auth, db, model):
+  _asked, answers = model
+  pid = _project(client, auth)["id"]
+  _wrote(db, pid, (now_naive_utc(), "Rows of kind T are tastings."))
+  answers += ["no json", "no json"]
+  _file(pid)
+  assert _view(client, auth, pid)["filing_failed"]
+  week = now_naive_utc() + timedelta(days=7)
+  assert project_filing.due(week) == [pid]
+  answers.append(_answer(facts=0))
+  _file(pid)
+  assert not _view(client, auth, pid)["filing_failed"] and project_filing.due(week) == []
 
 
 def test_a_shared_projects_chats_are_not_looked_over(client, auth, db, model):

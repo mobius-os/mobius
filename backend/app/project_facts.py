@@ -18,6 +18,7 @@ from datetime import timedelta
 from sqlalchemy.orm import Session
 
 from app import models
+from app.chat_log_redaction import scrub_secrets
 from app.timeutil import now_naive_utc
 
 FACT_MAX_CHARS = 2_000
@@ -30,19 +31,22 @@ class CannotSave(Exception):
   """Why a fact was not saved, in words for the agent."""
 
 
-def save(db: Session, project_id: str, chat_id: str, text: str) -> None:
-  fact = text.strip()
+def save(db: Session, project_id: str, chat_id: str, text: str) -> str:
+  """Save the fact and return it as saved: everyone on the project reads it and
+  a Git push includes the notes, so what looks like a key is taken out."""
+  fact = scrub_secrets(text).strip()
   if not fact:
     raise CannotSave("Say the fact to remember.")
   if len(fact) > FACT_MAX_CHARS:
     raise CannotSave(f"Save one fact of at most {FACT_MAX_CHARS} characters; split this up.")
   held = waiting(db, project_id)
   if any(row.text == fact for row in held):
-    return
+    return fact
   if len(held) >= WAITING_MAX:
     raise CannotSave("Too many facts are waiting to be filed. Do not save more now.")
   db.add(models.ProjectFact(project_id=project_id, chat_id=chat_id, text=fact))
   db.commit()
+  return fact
 
 
 def waiting(db: Session, project_id: str) -> list[models.ProjectFact]:

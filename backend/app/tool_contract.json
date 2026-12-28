@@ -1,6 +1,6 @@
 {
  "revision": 9,
- "digest": "7772db19cfa37215ac7e5dd26d4233e0f357ff1c330c286514221f44485855e4",
+ "digest": "be612cb3631b9c64bff9d640efb73325ff32225dd77a52de5051ead0edb737aa",
  "tools": [
   {
    "name": "spawn_agent",
@@ -563,7 +563,7 @@
   },
   {
    "name": "remember_for_project",
-   "description": "Save one fact that later work in this project will need, so nobody has to say it again; Möbius files it into the project's shared notes. Call it in the same turn the fact comes up, once per fact: a decision or rule and its reason, a change to an earlier one and what it replaces, what something in the project means or how it must be read or counted, how people here want things done, a lesson learned, a question left open. Doing the task does not save the reason behind it. Lead with the fact, then why, in words that make sense on their own months from now. Keep names, amounts and dates exact, with absolute dates. Record what people said or decided, not what you proposed. Everyone on the project can read it, so leave out private facts about a person. Not for progress reports, small fixes, or what the files already say.",
+   "description": "Save one fact that later work in this project will need, so nobody has to say it again; Möbius files it into the project's shared notes. Call it in the same turn the fact comes up, once per fact: a decision or rule and its reason, a change to an earlier one and what it replaces, what something in the project means or how it must be read or counted, how people here want things done, a lesson learned, a question left open. Doing the task does not save the reason behind it. Lead with the fact, then why, in words that make sense on their own months from now. Keep names, amounts and dates exact, with absolute dates. Record what people said or decided, not what you proposed. Everyone on the project can read it, so leave out private facts about a person, and any key, token or password. Not for progress reports, small fixes, or what the files already say.",
    "inputSchema": {
     "type": "object",
     "properties": {

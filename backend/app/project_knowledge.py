@@ -356,8 +356,8 @@ person's message once more: if someone doing similar work here later would have 
 to be told part of it again, save that part now. Many turns hold none: do not \
 save progress reports, small fixes, or what the files already say. Everyone on \
 the project can read this memory, so leave private facts about a person out of \
-it, also as a reason. Saved facts become notes overnight; do not write new note \
-files yourself. When someone asks you to correct a note, edit its file."""
+it, also as a reason, and never save a key, token or password. Saved facts \
+become notes overnight; do not write new note files yourself. When someone asks you to correct a note, edit its file."""
 
 
 def _waiting_lines(facts: Sequence[str]) -> tuple[list[str], int]:

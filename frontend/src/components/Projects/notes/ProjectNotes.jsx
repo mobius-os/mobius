@@ -285,6 +285,8 @@ export default function ProjectNotes({ projectId, data, shown = true, draftPaths
     <div className="notes">
       {data.truncated && <p className="notes__muted">There are more notes than this page can show. The rest are in Files.</p>}
       {data.waiting?.length > 0 && <Waiting facts={data.waiting} filing={data.filing} failed={data.filing_failed} onFile={onFileFacts} onRemove={onRemoveFact} />}
+      {/* Without a new fact, what failed is the look through the chats. */}
+      {data.filing_failed && !data.filing && !data.waiting?.length && <div className="notes-waiting"><p>Möbius couldn’t look through this project’s chats for new notes last time. It tries again tonight.</p></div>}
       {data.left_out?.length > 0 && <div className="notes-waiting">
         <Facts facts={data.left_out}>{count(data.left_out.length, 'saved fact')} recently left out of the notes</Facts>
       </div>}

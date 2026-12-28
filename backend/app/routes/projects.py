@@ -3889,7 +3889,7 @@ def get_project_notes(
       for fact in (project_facts.left_out(db, project.id) if principal.is_owner else ())
     ],
     "filing": project_filing.running(project.id),
-    "filing_failed": bool(waiting) and project_filing.failed(db, project.id),
+    "filing_failed": project_filing.failed(db, project.id),
   }
 
 
