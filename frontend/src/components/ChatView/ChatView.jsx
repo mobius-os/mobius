@@ -277,7 +277,6 @@ import {
   stopConfirmedIdle,
   stopRequestSucceeded,
   supersedeResumedPauseBlocks,
-  combineRecoveryHistory,
   serverSnapshotBehindLocal,
   shouldFreezeStreamingReturn,
   startedMessagesFromResponse,
@@ -7000,7 +6999,7 @@ export default function ChatView({
   useEffect(() => {
     setOwnerClosedAwaitingRecord(kept => withoutRecorded(kept, displayedMessages))
   }, [displayedMessages])
-  const projectedTimeline = usePeerTimeline(
+  const peerTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
     // Read beside the transcript, not after it shows: these rows then appear
@@ -7008,13 +7007,6 @@ export default function ChatView({
     !hidden && !provisionalNewChat,
     streamItems,
   )
-  // Settled pause history joins its resume notice only where the projected
-  // timeline draws nothing between them.
-  const peerTimeline = useMemo(() => {
-    const combined = combineRecoveryHistory(projectedTimeline.messages, projectedTimeline)
-    return combined === projectedTimeline.messages
-      ? projectedTimeline : { ...projectedTimeline, messages: combined }
-  }, [projectedTimeline])
   const committedReplyGroupsRef = useRef(null)
   const replyGroups = useMemo(() => assistantReplyGroups(
     showActiveAssistantSurface && activeMirrorMsgIdx < 0

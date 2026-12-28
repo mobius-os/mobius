@@ -2757,6 +2757,8 @@
   padding: 3px 0;
 }
 .chat__recovery-events time { color: var(--muted); font-size: 12px; }
+.chat__recovery-events .chat__recovery-helper { display: block; }
+.chat__recovery-helper .chat__helper-row { margin-inline-start: 0; }
 
 .chat__marker-header {
   display: flex;
