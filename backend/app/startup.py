@@ -49,6 +49,9 @@ class DatabaseBootResult:
 
   schema_gaps: tuple[str, ...] = ()
   failure_reason: str | None = None
+  # What the owner is told about the failure, where the reason alone is not
+  # enough to act on.
+  detail: str | None = None
 
   @property
   def reason(self) -> str | None:
