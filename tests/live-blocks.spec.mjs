@@ -48,6 +48,7 @@ test('a live block runs, fits its content, offers text for the message box and s
   const height = async () => (await block.locator('iframe').boundingBox()).height
   const given = () => block.locator('.md-live__view').evaluate(node => node.style.height)
   await expect.poll(given).not.toBe('160px')
+  await page.waitForTimeout(700) // no longer opening: filling it in is no real input to the block
   const own = await given()
   const before = await height()
   await inside.locator('#years').fill('30')

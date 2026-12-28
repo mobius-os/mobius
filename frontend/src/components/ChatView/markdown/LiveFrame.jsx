@@ -1,7 +1,7 @@
 /* The frame of a live block (LiveBlock.jsx): it draws what the agent wrote and
    passes on what the frame tells. */
 import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import PanePortal from '../../ui/PanePortal.jsx'
 import { THEME_TOKENS, liveDocument, liveReport, usesThree, watchTextBoxLeft } from './liveDocument.js'
 import { rememberLiveHeight } from './liveHeights.js'
 
@@ -28,9 +28,9 @@ export function LiveMeasure({ block, width, onMeasured }) {
     return () => clearTimeout(timer)
   }, [told])
   const [onReport] = useState(() => report => { if (report.height || report.error) setTold(true) })
-  return createPortal(<div className="md-live-measure" style={{ width }} aria-hidden="true" inert>
+  return <PanePortal><div className="md-live-measure" style={{ width }} aria-hidden="true" inert>
     <LiveFrame block={block} onReport={onReport} />
-  </div>, document.body)
+  </div></PanePortal>
 }
 
 export default function LiveFrame({ block, onReport, onInput }) {
