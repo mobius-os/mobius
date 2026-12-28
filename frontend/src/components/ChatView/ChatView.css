@@ -5270,14 +5270,16 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    a touch tap leaves :hover on the tapped row until the next tap elsewhere. A
    wash over the row's own fill, so it shows on any card colour and a pinned
    line stays opaque. A wait with an action beside it lights up as a whole card. A
-   helper's row brings the same wash (SubagentChips.css). */
+   helper's row brings the same wash (SubagentChips.css); an open one
+   needs it here, over its own fill. */
 @media (hover: hover) and (pointer: fine) {
   .chat__progress-rail > .chat__progress-step--toggle:hover,
   .chat__wait-card:not(:has(> .chat__wait-action)) > .chat__wait-line:hover,
   .chat__handoff-summary > .chat__wait-summary:hover,
   .chat__wait-card:has(> .chat__wait-action):hover,
   .queued__bar:hover,
-  .queued__row:hover {
+  .queued__row:hover,
+  .chat__helper-list .chat__subagent--openable[aria-expanded="true"]:hover {
     --foot-row-wash: color-mix(in srgb, var(--text) 5%, transparent);
     background-image: linear-gradient(var(--foot-row-wash), var(--foot-row-wash));
   }
@@ -5891,7 +5893,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   transition: background 0.15s;
 }
 .queued__row:has(> .chat__foot-rise) {
-  background: color-mix(in srgb, var(--text) 4%, transparent); /* CONTRACT: one quiet tint holds an open message and its line together */
+  background-color: color-mix(in srgb, var(--text) 4%, transparent); /* CONTRACT: one quiet tint holds an open message and its line together */
 }
 
 .queued__line {

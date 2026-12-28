@@ -85,6 +85,45 @@ test('every row lights up the same way under a mouse, buttons included, up to th
   }
 })
 
+test('an open row with a tint of its own lights up too: a queued message, and a helper', { skip }, async () => {
+  const long = { cid: 'a', content: 'Then check the phone, both ways up. '.repeat(12) }
+  const queue = [long, { cid: 'b', content: 'And publish it' }]
+  const MESSAGE = ['.queued__toggle', '.queued__row:has(> .chat__foot-rise)', '.queued__row:has(> .chat__foot-rise) > .queued__line']
+  const HELPER = '.chat__helper-list .chat__subagent--openable'
+  const SHOWN = [
+    ['message in the list', { queue, ready: '.queued__row' }, ...MESSAGE],
+    ['message alone', { queue: [long], ready: '.queued__row' }, ...MESSAGE],
+    ['message being edited', { queue, ready: '.queued__row', edited: true }, ...MESSAGE],
+    ['helper', { helpers: 2, helperChats: true, ready: '.chat__handoff-summary button' }, HELPER, `${HELPER}[aria-expanded="true"]`, `${HELPER}[aria-expanded="true"]`],
+  ]
+  for (const width of [1280, 390]) for (const [name, { edited, ...holds }, opener, row, lineOf] of SHOWN) {
+    const { context, page } = await open({ width, height: 700, ...holds })
+    try {
+      if (edited) await page.evaluate(() => window.openChat.edit('a'))
+      if (holds.helpers) await page.locator(holds.ready).first().click()
+      await settled(page)
+      await page.locator(opener).first().click()
+      await settled(page)
+      const box = await page.locator(row).boundingBox()
+      const line = await page.locator(lineOf).boundingBox()
+      // The top of the row, then its line; clear of text, buttons and the edit mark.
+      const points = [box.y + 6, line.y + line.height / 2].flatMap(y => [[box.x + 4, y], [box.x + box.width - 3, y]])
+      await page.mouse.move(5, 5)
+      await settled(page)
+      const red = async () => (await drawn(page, points)).map(colour => Number(colour.split(',')[0]))
+      const rest = Math.max(...await red())
+      for (const y of [box.y + 8, line.y + line.height / 2]) {
+        await page.mouse.move(box.x + 60, y)
+        await settled(page)
+        const lit = await red()
+        // One step apart is rounding, as above.
+        assert.ok(Math.max(...lit) - Math.min(...lit) <= 1, `${name}, ${width}px: one fill over the whole row (${lit.join(' ')})`)
+        assert.ok(Math.min(...lit) - rest > 3, `${name}, ${width}px: visibly lit (${rest} to ${lit.join(' ')})`)
+      }
+    } finally { await context.close() }
+  }
+})
+
 test('a click anywhere on the lit Goal line opens it, and the line keeps clear of a build step below', { skip }, async () => {
   for (const width of [1280, 390]) for (const steps of [false, true]) {
     const { context, page } = await open({ width, height: 700, steps, ready: '.chat__progress-step--clearable' })
