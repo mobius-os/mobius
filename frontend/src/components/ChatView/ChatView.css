@@ -2996,7 +2996,9 @@
 
 /* One geometry-neutral stack for short-lived controls above the measured
    footer. Durable contribution state belongs in Changes, never in this layer.
-   The gap is measured from the foot's first visible row, not its padded edge. */
+   The gap is measured from the foot's first visible row, not its padded edge.
+   Its children are centred, so it keeps 12px sides when a phone narrows the
+   foot's padding. */
 .chat__floating-actions {
   position: absolute;
   left: 12px;
@@ -3234,9 +3236,10 @@
 }
 
 /* The composer's sizes, drawn together; hit areas stay independent of them.
-   These are the native sizes (tablets, embedded chats); the shell's desktop
-   density step draws them as a 36px field around 32px actions with 20px
-   glyphs and a 30px Brain, and phones take a 44px field and a 34px Brain.
+   These are the native sizes (tablets, and embedded chats wider than a
+   phone); the shell's desktop density step draws them as a 36px field around
+   32px actions with 20px glyphs and a 30px Brain, and anything 620px wide or
+   narrower takes a 44px field and a 34px Brain.
    On :root so the walkthrough's copies of these controls follow. */
 :root {
   --composer-height: 40px;
@@ -3488,6 +3491,7 @@
    edges read optically light. Add a hairline around the existing path rather
    than enlarging the glyph further. The square Stop is drawn 4px over. */
 .chat__action-glyph--send { --glyph-size: calc(var(--composer-icon) + 2px); }
+.chat__action-glyph--steer { --glyph-size: calc(var(--composer-icon) - 2px); }
 .chat__action-glyph--stop { --glyph-size: calc(var(--composer-icon) + 4px); }
 .chat__action-glyph--send path {
   stroke: currentColor;
@@ -3626,7 +3630,7 @@
 }
 @media (hover: hover) {
   .chat__question-nudge:hover {
-    background-color: color-mix(in srgb, var(--surface-2), var(--text) 6%);
+    background-color: color-mix(in srgb, var(--surface-2) 94%, var(--text));
   }
 }
 .chat__resume-nudge {
@@ -3677,8 +3681,11 @@
   content: "";
   position: absolute;
   z-index: -1;
+  box-sizing: border-box;
   width: var(--composer-disc);
   height: var(--composer-disc);
+  /* Transparent, so forced colours still draw the disc's edge. */
+  border: 1px solid transparent;
   border-radius: 50%;
   pointer-events: none;
   transition: background-color 0.15s;
@@ -3734,7 +3741,7 @@
    history strip, side question, upload prompt, compaction progress, and any
    row added later), so their edges stay in line with the field's. */
 @media (max-width: 620px) {
-  .chat:not(.chat-embed *) .chat__foot {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__foot {
     --composer-outset: 4px;
     padding-inline: calc(12px - var(--composer-outset));
   }

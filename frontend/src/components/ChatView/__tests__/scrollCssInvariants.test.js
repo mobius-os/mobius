@@ -226,7 +226,7 @@ test('the field and Brain are one size, and every composer control keeps a full 
 test('on a phone every full-width foot row reaches as far past the column as the field', () => {
   // The foot's own side padding gives way, so no row can be left 4px inside
   // the field's edges, including rows added later.
-  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat:not\(\.chat-embed \*\) \.chat__foot \{\s*--composer-outset: 4px;\s*padding-inline: calc\(12px - var\(--composer-outset\)\);\s*\}\s*\}/)
+  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat:is\(:not\(\.chat-embed \*\), \.chat-embed--project \*\) \.chat__foot \{\s*--composer-outset: 4px;\s*padding-inline: calc\(12px - var\(--composer-outset\)\);\s*\}\s*\}/)
   assert.doesNotMatch(css, /margin-inline: calc\(-1 \* var\(--composer-outset\)\)/,
     'no single row widens itself past the others')
   assert.doesNotMatch(ruleBody('.chat__photo-offer'), /composer-outset/,
