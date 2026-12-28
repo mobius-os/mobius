@@ -31,7 +31,7 @@ test('clipboard copies synchronously before an async denial can consume activati
   const textarea = {
     style: {},
     setAttribute: (...args) => calls.push(['attribute', ...args]),
-    focus: () => calls.push(['focus']),
+    focus() { calls.push(['focus']); document.activeElement = this },
     select: () => calls.push(['select']),
     remove: () => calls.push(['remove']),
   }
@@ -40,6 +40,7 @@ test('clipboard copies synchronously before an async denial can consume activati
   })
   const restoreDocument = replaceGlobal('document', {
     createElement: () => textarea,
+    querySelectorAll: () => [],
     body: { appendChild: (node) => calls.push(['append', node]) },
     execCommand: (command) => {
       calls.push(['command', command])
@@ -61,31 +62,34 @@ test('clipboard copies synchronously before an async denial can consume activati
   }
 })
 
-test('clipboard selects inside an open dialog, where the page behind it is inert', async () => {
-  const hosts = []
-  const host = (name) => ({ appendChild() { hosts.push(name) } })
-  const textarea = { style: {}, setAttribute() {}, focus() {}, select() {}, remove() {} }
-  const base = { createElement: () => textarea, body: host('body'), execCommand: () => true }
-  const restoreNavigator = replaceGlobal('navigator', {})
-  try {
-    for (const document of [
-      // The button that was tapped sits in the dialog on top.
-      { ...base, activeElement: { focus() {}, closest: () => host('focused dialog') }, querySelector: () => host('first dialog') },
-      // Safari does not focus a tapped button.
-      { ...base, activeElement: { focus() {}, closest: () => null }, querySelector: () => host('first dialog') },
-      { ...base, activeElement: { focus() {}, closest: () => null }, querySelector: () => null },
-    ]) {
-      const restoreDocument = replaceGlobal('document', document)
-      try {
-        assert.equal(await makeClipboard().writeText('copy me'), true)
-      } finally {
-        restoreDocument()
-      }
+test('clipboard selects inside the dialog on top, and never claims a copy from an inert one', async () => {
+  const copyWith = async (dialogs, { focused, top }) => {
+    let host = null
+    const textarea = {
+      style: {}, setAttribute() {}, select() {}, remove() {},
+      focus() { if (host === top) document.activeElement = this },
     }
-    assert.deepEqual(hosts, ['focused dialog', 'first dialog', 'body'])
-  } finally {
-    restoreNavigator()
+    const place = (name) => ({ name, appendChild() { host = name } })
+    const restoreNavigator = replaceGlobal('navigator', {})
+    const restoreDocument = replaceGlobal('document', {
+      activeElement: { focus() {}, closest: () => focused && place(focused) },
+      querySelectorAll: () => dialogs.map(place),
+      createElement: () => textarea,
+      body: place('body'),
+      execCommand: () => true,
+    })
+    try {
+      return [await makeClipboard().writeText('copy me'), host]
+    } finally {
+      restoreDocument()
+      restoreNavigator()
+    }
   }
+  assert.deepEqual(await copyWith([], { top: 'body' }), [true, 'body'])
+  assert.deepEqual(await copyWith(['asked', 'sheet'], { focused: 'asked', top: 'asked' }), [true, 'asked'])
+  // Safari does not focus a tapped button.
+  assert.deepEqual(await copyWith(['sheet', 'asked'], { top: 'asked' }), [true, 'asked'])
+  assert.deepEqual(await copyWith(['asked', 'sheet'], { top: 'asked' }), [false, 'sheet'])
 })
 
 test('clipboard reports failure and still removes its synchronous control', async () => {
@@ -95,10 +99,11 @@ test('clipboard reports failure and still removes its synchronous control', asyn
     createElement: () => ({
       style: {},
       setAttribute() {},
-      focus() {},
+      focus() { document.activeElement = this },
       select() {},
       remove() { removed = true },
     }),
+    querySelectorAll: () => [],
     body: { appendChild() {} },
     execCommand: () => { throw new Error('blocked') },
   })
@@ -121,10 +126,11 @@ test('clipboard cleanup cannot overturn a successful synchronous copy', async ()
     createElement: () => ({
       style: {},
       setAttribute() {},
-      focus() {},
+      focus() { document.activeElement = this },
       select() {},
       remove() { removed = true },
     }),
+    querySelectorAll: () => [],
     body: { appendChild() {} },
     execCommand: () => true,
   })
