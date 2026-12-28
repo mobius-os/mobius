@@ -2174,6 +2174,9 @@ the write misses the deadline below. Both this write and the throttled one use
 dehydrate its in-flight Promise, IndexedDB cannot clone that, and one such entry
 would fail the whole write. Both go through `lib/queryCacheStore.js`, which keeps one
 IndexedDB record per query and, in one transaction, writes only those that changed.
+A sign-out erases them and counts itself in that transaction. A page that began its
+restore before it writes nothing more, so a tab left open cannot bring the erased chats
+back. One that begins later finds no saved chats.
 The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
 blocked by another browser lifecycle transaction, and a best-effort cache write must
 never strand an owner-requested refresh. The write may still finish after the deadline.

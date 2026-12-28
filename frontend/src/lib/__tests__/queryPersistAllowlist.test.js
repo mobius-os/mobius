@@ -33,6 +33,9 @@ import {
   shouldPersistQueryKey,
 } from '../../queryClient.js'
 
+// Like the app: a page saves only after it has begun its restore.
+await readSavedQueryCache()
+
 test('last-known shell state remains restorable after a long offline stretch', async () => {
   const source = new QueryClient()
   source.setQueryData(['chats'], [{ id: 'chat-1', title: 'Kept offline' }])
@@ -366,15 +369,39 @@ test('signing out leaves nothing of the saved copy behind', async () => {
   assert.equal(await get('mobius-query-cache/["stray"]'), undefined)
 })
 
-test('a save still waiting at sign-out does not bring the copy back', async () => {
-  // Its own copy of the module: a sign-out lasts until the page reloads.
-  const page = await import('../queryCacheStore.js?signed-out')
+test('no page open at a sign-out, in any tab, brings the copy back until it reloads', async () => {
+  // Each tab has its own copy of the module.
+  const [thisTab, otherTab] = [await import('../queryCacheStore.js?this-tab'), await import('../queryCacheStore.js?other-tab')]
   const client = new QueryClient()
   client.setQueryData(['chats'], [{ id: 'chat-1' }])
-  await page.writeSavedQueryCache(savedClient(client))
-  await page.endSavedQueryCache()
-  await page.writeSavedQueryCache(savedClient(client))
+  await Promise.all([thisTab.readSavedQueryCache(), otherTab.readSavedQueryCache()])
+  await otherTab.writeSavedQueryCache(savedClient(client))
+  assert.ok(await thisTab.readSavedQueryCache())
+  // Saves on both sides of the sign-out, from both tabs, none waiting for another.
+  await Promise.all([
+    otherTab.writeSavedQueryCache(savedClient(client)), thisTab.endSavedQueryCache(),
+    otherTab.writeSavedQueryCache(savedClient(client)), thisTab.writeSavedQueryCache(savedClient(client)),
+  ])
   assert.equal(await readSavedQueryCache(), undefined)
+  assert.equal(await get('mobius-query-cache/["chats"]'), undefined)
+  const reloaded = await import('../queryCacheStore.js?reloaded')
+  // A page that has not begun its restore cannot tell whose chats it holds.
+  await reloaded.writeSavedQueryCache(savedClient(client))
+  assert.equal(await reloaded.readSavedQueryCache(), undefined)
+  await reloaded.writeSavedQueryCache(savedClient(client))
+  assert.ok(await reloaded.readSavedQueryCache())
+})
+
+test('a page whose saved copy cannot be read still saves a new one', async t => {
+  const page = await import('../queryCacheStore.js?unreadable')
+  t.mock.method(IDBObjectStore.prototype, 'getAll', () => { throw new Error('unreadable') })
+  await assert.rejects(page.readSavedQueryCache())
+  t.mock.restoreAll()
+  const client = new QueryClient()
+  client.setQueryData(['chats'], [{ id: 'chat-1' }])
+  await page.clearSavedQueryCache()
+  await page.writeSavedQueryCache(savedClient(client))
+  assert.ok(await page.readSavedQueryCache())
 })
 
 test('persisted cache restore accepts both structured and legacy JSON values', () => {
