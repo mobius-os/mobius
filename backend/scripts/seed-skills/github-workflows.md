@@ -118,7 +118,8 @@ python3 "$SCRIPTS_DIR/github_review.py" start \
 The context attests the owning chat's instruction; it is not proof of
 consent. A delegated helper cannot approve or borrow another chat's preview. A
 saved run is never restarted under changed defaults; repeating the same saved
-request returns its existing run. Starting re-reads each PR and asks the PR
+request returns its existing run, unless its chat released that run: the same
+selection then starts a fresh one. Starting re-reads each PR and asks the PR
 machine: a review of the owner's own PR is a private check, and `review_merge`
 is refused on it. One agent works on a PR at a time: a start is refused ("An
 agent is already working on this PR.", naming the review run and its chat, or
@@ -129,8 +130,7 @@ stopped, interrupted or released run holds nothing.
 A run is frozen to the model choice it started with. After its chat switches
 provider, model or effort, the run refuses further outcomes ("model choice
 changed"), and Stop is refused from the chat itself, since it would end your
-own turn. From the
-owning chat, `POST /api/github/review-runs/<run>/release` (an app's run:
+own turn. From the owning chat, `POST /api/github/review-runs/<run>/release` (an app's run:
 `/api/github/contributions/<app id>/review-runs/<run>/release`) lets go of it: the run admits no
 new evidence, verdict or public action and holds none of its PRs, and the
 chat, its Goal and its cards stay as they are. Releasing records no outcome and
