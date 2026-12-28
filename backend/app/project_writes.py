@@ -71,6 +71,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
 from app import models, project_names, project_versions, storage_io, workspace_files
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
@@ -268,6 +271,7 @@ def consistent(project_id: str, read: Callable[[], T]) -> T:
 
 def land_many(
   landing: Landing, txn_id: str | None = None, *, builds: bool = True, check_names: bool = False,
+  recheck: Callable[[Session], None] | None = None,
 ) -> list[Landed | None]:
   """One planned changeset of writes (and removals and moves) to one
   project's files (see the module docstring). All writes share one project
@@ -279,7 +283,9 @@ def land_many(
   screens but leaves rebuilding results to the turn's end
   (``append_project_change``). ``check_names``: the new names must be ones a
   project may be given (``project_names``), judged by the writes that go
-  ahead: a removal left out frees no name."""
+  ahead: a removal left out frees no name. ``recheck`` raises when the writes
+  may no longer land. It is asked just before the first, and no other database
+  write comes between it and the changeset's commit."""
   writes, replaced = list(landing.writes), list(landing.replaced)
   txn_id = txn_id or str(uuid.uuid4())
   slots: list[int] = []  # the writes that go ahead, by their place in ``writes``
@@ -313,7 +319,7 @@ def land_many(
   except BaseException:
     _discard_originals([writes[index] for index in slots], kept)
     raise
-  landed = _land_kept([writes[index] for index in slots], kept, txn_id, builds)
+  landed = _land_kept([writes[index] for index in slots], kept, txn_id, builds, recheck)
   result: list[Landed | None] = [None] * len(writes)
   for index, done in zip(slots, landed):
     result[index] = done
@@ -329,7 +335,7 @@ def _require_new_names(writes: list[Write]) -> None:
 
 
 def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], txn_id: str,
-               builds: bool) -> list[Landed]:
+               builds: bool, recheck: Callable[[Session], None] | None) -> list[Landed]:
   """Steps 2 and 3 for writes whose originals are kept (``kept``, in order)."""
   if not writes:
     return []
@@ -343,7 +349,7 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
   attempt = project_versions.Attempt(project_id, writes[0].root)
   landed: list[_Mutation] = []
   at = now_naive_utc()
-  with _lock(project_id):
+  with _lock(project_id), SessionLocal() as db:
     # Every path this changeset writes or takes from can be taken back
     # (``Attempt.prepare``), or it changes nothing.
     try:
@@ -357,6 +363,9 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
       _discard_originals(writes, kept)  # still linked to files nothing changed
       raise
     try:
+      if recheck is not None:
+        db.execute(text("BEGIN IMMEDIATE"))
+        recheck(db)
       for index, (write, target, source) in enumerate(zip(writes, targets, sources)):
         if _takes_away(write):
           # A direct write takes no lock: what is removed is exactly what
@@ -374,9 +383,8 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
           else:
             written = storage_io.atomic_write(target, write.content, mode=mode)
           landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
-      with SessionLocal() as db:
-        recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
-        db.commit()
+      recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
+      db.commit()
     except BaseException as failure:
       stranded = _undo(landed, writes, targets, sources, modes, originals, attempt)
       # A large original of a file that is as it was would stay linked to
