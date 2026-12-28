@@ -205,9 +205,19 @@ def test_the_floor_is_read_from_data_floor():
     "FLOOR_MIGRATIONS = frozenset(compute())\n",
     'FLOOR_MIGRATIONS = frozenset({"a", "b"})\nFLOOR_MIGRATIONS = FLOOR_MIGRATIONS - {"b"}\n',
     'FLOOR_MIGRATIONS = frozenset({"a", "b"})\nFLOOR_MIGRATIONS -= {"b"}\n',
+    'FLOOR_MIGRATIONS = set({"a", "b"})\nFLOOR_MIGRATIONS.remove("b")\n',
   ):
     with pytest.raises(SystemExit):
       guard.floor_ids(source, source="unreadable.py")
+
+
+def test_the_registry_is_bound_once():
+  guard = _migration_guard()
+  registry = 'def _one(eng): pass\n_SCHEMA_MIGRATIONS = (("0001_one", _one),)\n'
+  assert list(guard.inspect_history(registry, source="one.py")) == ["0001_one"]
+  for second in ("_SCHEMA_MIGRATIONS = ()\n", "_SCHEMA_MIGRATIONS += ()\n"):
+    with pytest.raises(SystemExit):
+      guard.inspect_history(registry + second, source="two.py")
 
 
 def test_a_floor_id_is_never_registered_again():

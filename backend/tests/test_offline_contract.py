@@ -320,7 +320,3 @@ class TestInstallOfflineContract:
     row = next(a for a in listed if a["id"] == app_id)
     assert row["offline_contract"] == {"reads": False, "execution": "none"}
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Group 3: migration adds the column on an existing apps table
-# ──────────────────────────────────────────────────────────────────────────────

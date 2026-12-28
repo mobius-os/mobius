@@ -191,6 +191,11 @@ FLOOR_MIGRATIONS = frozenset({
 })
 
 
+# A row in any of these means the database is in use, not new. Boot records the
+# whole ledger before it writes one.
+IN_USE_TABLES = ("owner", "chats", "apps", "projects")
+
+
 @dataclass(frozen=True)
 class DataFloorRefusal:
   """Why this version will not start on a database.
@@ -210,10 +215,11 @@ class DataFloorRefusal:
 def data_floor_refusal(database_url: str) -> DataFloorRefusal | None:
   """Why this version must not start on the configured database, or None.
 
-  A missing database, or one without an owner account, is a new install. That
-  includes a first start cut off between creating the tables and recording the
-  migrations. An owned database without a ledger is older than the ledger
-  itself and is missing every ID.
+  A missing database, or one in which nothing was ever saved (no row in any of
+  ``IN_USE_TABLES``), is a new install. That includes a first start cut off
+  between creating the tables and recording the migrations. A database in use
+  without a ledger is older than the ledger itself, or only part of a backup,
+  and is missing every ID.
   """
   url = make_url(database_url)
   if url.get_backend_name() != "sqlite" or url.query.get("uri"):
@@ -257,7 +263,7 @@ def data_floor_refusal(database_url: str) -> DataFloorRefusal | None:
 
 
 def _ledger_ids(path: Path) -> set[str] | None:
-  """The ledger's IDs, or None when the database has no owner account.
+  """The ledger's IDs, or None when the database is a new install's.
 
   Never writes the database or its log, and never checkpoints. Without a log
   every committed row is in the main file, which is opened immutable: no lock,
@@ -285,9 +291,11 @@ def _read_ledger(path: Path, mode: str) -> set[str] | None:
         "SELECT name FROM sqlite_master WHERE type = 'table'"
       )
     }
-    if "owner" not in tables or not connection.execute(
-      "SELECT EXISTS (SELECT 1 FROM owner)"
-    ).fetchone()[0]:
+    if not any(
+      table in tables
+      and connection.execute(f"SELECT EXISTS (SELECT 1 FROM {table})").fetchone()[0]
+      for table in IN_USE_TABLES
+    ):
       return None
     if "schema_migrations" not in tables:
       return set()

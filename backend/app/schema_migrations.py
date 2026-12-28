@@ -16,7 +16,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.data_floor import FLOOR_MIGRATIONS, FLOOR_VERSION
+from app.data_floor import FLOOR_MIGRATIONS, FLOOR_VERSION, IN_USE_TABLES
 from app.database import Base
 from app.schema_baseline import install_baseline
 
@@ -186,11 +186,12 @@ def run_migrations(eng) -> None:
   """Apply pending migrations without replaying recorded completions.
 
   Boot calls this after ``create_all`` and after the floor check
-  (``data_floor``), so the database either holds every floor ID or has no
-  owner account yet and is new. A new one gets the schema the models do not
-  declare, and only then its ledger the floor IDs: a first start cut off
-  before they are recorded installs it all again (every statement is
-  idempotent); one cut off after runs only what follows.
+  (``data_floor``), so the database either holds every floor ID or is new and
+  empty. A new one gets the schema the models do not declare, and only then
+  its ledger the IDs of the deleted migrations: a first start cut off before
+  they are recorded installs it all again (every statement is idempotent); one
+  cut off after runs only what follows. A migration still registered runs even
+  when the floor already includes it.
 
   Each migration remains internally idempotent so a crash before its ledger
   insert safely retries it. The ledger row is committed only after the
@@ -204,9 +205,10 @@ def run_migrations(eng) -> None:
     return
   _ensure_migration_ledger(eng)
   applied = _applied_migrations(eng)
-  if not FLOOR_MIGRATIONS <= applied:
-    _record_new_database(eng, FLOOR_MIGRATIONS - applied)
-    applied |= FLOOR_MIGRATIONS
+  registered = {version for version, _migration in _SCHEMA_MIGRATIONS}
+  if missing := FLOOR_MIGRATIONS - registered - applied:
+    _record_new_database(eng, missing)
+    applied |= missing
   for version, migration in _SCHEMA_MIGRATIONS:
     if version in applied:
       continue
@@ -216,26 +218,29 @@ def run_migrations(eng) -> None:
 
 
 def _record_new_database(eng, missing: set[str]) -> None:
-  """Give a new database its baseline, then record the floor as reached.
+  """Give a new database its baseline, then record the deleted migrations.
 
-  Its tables are the ones ``create_all`` just made. An owner account, or
-  tables an older version made with columns the models need still missing,
-  mean data from before the floor: nothing here can bring it up, so it is
+  Its tables are the ones ``create_all`` just made. Saved data, or tables an
+  older version made with columns the models need still missing, mean data from
+  before the floor or part of a backup: nothing here can bring it up, so it is
   refused rather than recorded as at the floor (boot's floor check normally
-  refuses an owned one first).
+  refuses one in use first).
   """
   from sqlalchemy import text
 
   with eng.connect() as conn:
-    owned = conn.execute(text("SELECT EXISTS (SELECT 1 FROM owner)")).scalar()
-  if owned:
+    in_use = any(
+      conn.execute(text(f"SELECT EXISTS (SELECT 1 FROM {table})")).scalar()
+      for table in IN_USE_TABLES
+    )
+  if in_use:
     raise RuntimeError(
-      f"data_floor_not_met: this database has an owner account but lacks "
+      f"data_floor_not_met: this database holds data but lacks "
       f"{len(missing)} of the {FLOOR_VERSION} upgrade steps, first {min(missing)}"
     )
   if gaps := mapped_schema_gaps(eng):
     raise RuntimeError(
-      f"database_older_than_floor: this database has no owner account but "
+      f"database_older_than_floor: this database holds no data but has "
       f"tables from a Möbius older than {FLOOR_VERSION}, which this version "
       f"cannot upgrade (missing {', '.join(gaps[:5])}). Start with an empty "
       "database, or run that version on this one first."

@@ -47,18 +47,26 @@ def _definitions(module: ast.Module) -> dict[str, ast.AST]:
   return definitions
 
 
-def _registry(module: ast.Module) -> list[tuple[str, str]]:
-  registry = next((
-    node.value
-    for node in module.body
-    if isinstance(node, ast.Assign)
-    and any(
-      isinstance(target, ast.Name) and target.id == "_SCHEMA_MIGRATIONS"
-      for target in node.targets
-    )
+def _only_binding(module: ast.Module, name: str) -> ast.expr | None:
+  """The value of ``name``'s one top-level assignment, or None.
+
+  A second binding would change what the server uses, unseen here.
+  """
+  bindings = [
+    node for node in ast.walk(module)
+    if isinstance(node, ast.Name) and node.id == name
+    and not isinstance(node.ctx, ast.Load)
+  ]
+  return next((
+    node.value for node in module.body
+    if isinstance(node, ast.Assign) and node.targets == bindings
   ), None)
+
+
+def _registry(module: ast.Module) -> list[tuple[str, str]]:
+  registry = _only_binding(module, "_SCHEMA_MIGRATIONS")
   if not isinstance(registry, (ast.Tuple, ast.List)):
-    fail("_SCHEMA_MIGRATIONS must remain a literal ordered sequence")
+    fail("_SCHEMA_MIGRATIONS must be bound once, as a literal ordered sequence")
 
   entries: list[tuple[str, str]] = []
   for item in registry.elts:
@@ -80,24 +88,17 @@ def floor_ids(raw: str, *, source: str) -> frozenset[str]:
     module = ast.parse(raw, filename=source)
   except SyntaxError as exc:
     fail(f"cannot parse {source}: {exc}")
-  # A second binding would change the set the server uses, unseen here.
-  bindings = [
-    node for node in ast.walk(module)
-    if isinstance(node, ast.Name) and node.id == "FLOOR_MIGRATIONS"
-    and not isinstance(node.ctx, ast.Load)
-  ]
-  assigned = [
-    node.value for node in module.body
-    if isinstance(node, ast.Assign) and node.targets == bindings
-  ]
-  if assigned:
-    value = assigned[0]
+  value = _only_binding(module, "FLOOR_MIGRATIONS")
+  if (
+    isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords
+    and isinstance(value.func, ast.Name) and value.func.id == "frozenset"
+  ):
     try:
-      value = ast.literal_eval(value.args[0] if isinstance(value, ast.Call) else value)
-    except (ValueError, IndexError):
-      value = None
-    if isinstance(value, (set, frozenset)) and all(isinstance(v, str) for v in value):
-      return frozenset(value)
+      ids = ast.literal_eval(value.args[0])
+    except ValueError:
+      ids = None
+    if isinstance(ids, set) and all(isinstance(v, str) for v in ids):
+      return frozenset(ids)
   fail(f"{source} must define FLOOR_MIGRATIONS once, as a literal frozenset of IDs")
 
 

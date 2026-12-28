@@ -46,7 +46,7 @@ The current compatibility-deletion programme owns these checkpoints:
 
 | Cutover | Proof | Current-only behavior after proof |
 | --- | --- | --- |
-| Upgrade floor: v0.0.4 | the schema ledger holds every ID the floor release shipped (`FLOOR_MIGRATIONS` in `backend/app/data_floor.py`); later and local IDs are allowed, and a missing database or one without an owner account is a new install. Checked against the data only, never Git ancestry or version names | an older database is refused before anything writes to it. Importing `app.main` fails outside the server, so every updater's and image's check fails with the reason as its last line and keeps the version that works; the server itself stays in degraded mode `data_floor_not_met`, which the shell explains, and starts nothing else. A database it cannot check is refused the same way, under the reason `database_not_checked`, which the shell does not explain separately |
+| Upgrade floor: v0.0.4 | the schema ledger holds every ID the floor release shipped (`FLOOR_MIGRATIONS` in `backend/app/data_floor.py`); later and local IDs are allowed, and a missing database, or one with no owner account, chats, apps or projects, is a new install. Checked against the data only, never Git ancestry or version names | an older database is refused before anything writes to it. Importing `app.main` fails outside the server, so every updater's and image's check fails with the reason as its last line and keeps the version that works; the server itself stays in degraded mode `data_floor_not_met`, which the shell explains, and starts nothing else. A database it cannot check is refused the same way, under the reason `database_not_checked`, which the shell does not explain separately |
 | Scheduled app jobs | every boot scans every accepted runtime pointer, including tombstones, and repairs any legacy job declaration it finds | jobs require an absolute shebang and executable declaration; no Bash or chmod fallback |
 | `mind` → `memory`, `dreaming` → `reflection` | schema ledger `0054_retired_app_identities` proves the configured database; every image boot discards stale filesystem proof, scans files/logs/skills/crontab, then republishes `/data/.migration-receipts/app-identity-files-v1` for that boot | only current app identities are recognized |
 | activation marker v0/v1 → v2 | every boot inspects the current marker and writes `/data/.platform-activation-v2` only after the v2 parser accepts it (or proves no marker exists) | the runtime parser accepts v2 only |
@@ -67,16 +67,17 @@ migration history from growing without end.
    floor release once before it can update again.
 2. Set `FLOOR_VERSION`, `FLOOR_COMMIT` and `FLOOR_MIGRATIONS`: every ID a
    database at that commit holds, which is its `_SCHEMA_MIGRATIONS` plus its own
-   `FLOOR_MIGRATIONS`, so the set only grows. Update this file's checkpoint row.
-   The messages follow, and
-   `test_the_frozen_ids_are_what_a_database_at_the_floor_holds` checks the IDs.
-3. In a later change, delete for migrations in `FLOOR_MIGRATIONS` only: their
-   functions, entries and hashes in `migration_history.json`, their tests, and
-   fixtures older than the floor; the history gate allows exactly that. Keep
-   the IDs and every ledger row. Move any schema they made that the models
-   cannot declare into `schema_baseline.py` (declare indexes on the models),
+   `FLOOR_MIGRATIONS`, so the set only grows. Update this file's checkpoint row,
    and replace `backend/tests/fixtures/schema_v*.sql` with a new database made
-   by the floor release's own boot. `run_migrations` records every floor ID
+   by the floor release's own boot. The messages follow, and
+   `test_the_frozen_ids_are_what_a_database_at_the_floor_holds` checks the IDs.
+   Migrations still registered keep running for new databases.
+3. In the same or a later change, delete for migrations in `FLOOR_MIGRATIONS`
+   only: their functions, entries and hashes in `migration_history.json`, their
+   tests, and fixtures older than the floor; the history gate allows exactly
+   that. Keep the IDs and every ledger row. In that same change, move any
+   schema they made that the models cannot declare into `schema_baseline.py`
+   (declare indexes on the models). `run_migrations` records the deleted ones
    once a new database has its baseline, including after an interrupted first
    start (`test_a_database_this_version_creates_meets_the_floor`), and
    `test_schema_baseline.py` checks that a new database matches an upgraded

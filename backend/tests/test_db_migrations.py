@@ -20,6 +20,8 @@ from app.schema_migrations import run_migrations, schema_migration_history
 
 FLOOR_SCHEMA = Path(__file__).parent / "fixtures" / "schema_v0_0_4.sql"
 CURRENT = [version for version, _migration in migrations._SCHEMA_MIGRATIONS]
+# The rest of CURRENT waits to be deleted after the floor was raised over it.
+ABOVE_FLOOR = [version for version in CURRENT if version not in FLOOR_MIGRATIONS]
 
 
 def _versions(eng) -> list[str]:
@@ -61,7 +63,7 @@ def test_a_floor_database_upgrades_to_current_orm(tmp_path, monkeypatch):
   # Rows of deleted migrations stay as they were; only later ones are added.
   assert _versions(eng)[:len(floor_rows)] == [version for version, _at in sorted(
     floor_rows, key=lambda row: (row[1], row[0]))]
-  assert _versions(eng)[len(floor_rows):] == CURRENT
+  assert _versions(eng)[len(floor_rows):] == ABOVE_FLOOR
   eng.dispose()
 
 
@@ -78,13 +80,44 @@ def test_a_new_database_records_the_floor_then_each_later_migration(tmp_path, mo
 
   assert ran == CURRENT
   assert schema_migration_history(eng) == first
-  assert set(_versions(eng)[:len(FLOOR_MIGRATIONS)]) == FLOOR_MIGRATIONS
-  assert _versions(eng)[len(FLOOR_MIGRATIONS):] == CURRENT
+  assert set(_versions(eng)[:-len(CURRENT)]) == FLOOR_MIGRATIONS - set(CURRENT)
+  assert _versions(eng)[-len(CURRENT):] == CURRENT
   assert migrations.mapped_schema_gaps(eng) == []
   with eng.connect() as conn:
     triggers = {row[0] for row in conn.exec_driver_sql(
       "SELECT name FROM sqlite_master WHERE type = 'trigger'")}
   assert set(baseline.TRANSCRIPT_TRIGGERS) | set(baseline.IDENTITY_TRIGGERS) <= triggers
+  eng.dispose()
+
+
+def test_a_registered_migration_runs_although_the_floor_was_raised_over_it(
+  tmp_path, monkeypatch,
+):
+  """Raising the floor comes before its migrations are deleted. Until then a new
+  database still needs what they do, and only they record it."""
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  monkeypatch.setattr(migrations, "FLOOR_MIGRATIONS", FLOOR_MIGRATIONS | set(CURRENT))
+  ran = []
+  monkeypatch.setattr(migrations, "_SCHEMA_MIGRATIONS", tuple(
+    (version, lambda _eng, version=version: ran.append(version)) for version in CURRENT
+  ))
+  eng = _new_database(tmp_path / "new.db")
+  run_migrations(eng)
+
+  assert ran == CURRENT
+  assert set(_versions(eng)) == FLOOR_MIGRATIONS | set(CURRENT)
+  eng.dispose()
+
+
+def test_a_database_with_chats_but_no_ledger_is_not_recorded_as_current(tmp_path, monkeypatch):
+  """A partial restore keeps its rows and gets no receipt for work not done."""
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  eng = _new_database(tmp_path / "partial.db")
+  with eng.begin() as conn:
+    conn.execute(models.Chat.__table__.insert().values(id="kept", title="Kept"))
+  with pytest.raises(RuntimeError, match="data_floor_not_met: this database holds data"):
+    run_migrations(eng)
+  assert _versions(eng) == []
   eng.dispose()
 
 
