@@ -161,11 +161,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.project-actions__heading small {
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.35;
-}
 .project-actions__color {
   display: grid;
   gap: 7px;
@@ -206,14 +201,6 @@
 }
 .project-actions__error {
   margin: 0 9px 5px;
-  color: var(--danger-text);
-  font-size: 12px;
-  line-height: 1.4;
-}
-.project-actions__confirm { display: grid; gap: 6px; padding: 2px; }
-.project-actions__confirm button { justify-content: center; border: 1px solid var(--border-light); text-align: center; }
-.project-actions__confirm p {
-  margin: 3px 9px;
   color: var(--danger-text);
   font-size: 12px;
   line-height: 1.4;

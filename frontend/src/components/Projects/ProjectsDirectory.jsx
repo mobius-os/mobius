@@ -12,6 +12,7 @@ import ProjectInvitations from './ProjectInvitations.jsx'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
 import { listedProjectChats } from '../../lib/projectChats.js'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 // The page title and each row's name and line are Möbius Settings' own.
 import '../SettingsView/SettingsPage.css'
@@ -181,7 +182,9 @@ export default function ProjectsDirectory({
 function ProjectSortMenu({ sort, onChange }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
-  usePopoverDismiss(open, rootRef, useCallback(() => setOpen(false), []))
+  const close = useCallback(() => setOpen(false), [])
+  usePopoverDismiss(open, rootRef, close)
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
 
   return (
     <div ref={rootRef} className="projects-sort">
@@ -189,7 +192,7 @@ function ProjectSortMenu({ sort, onChange }) {
         <ArrowUpDown width={19} height={19} strokeWidth={1.8} aria-hidden="true" />
       </button>
       {open && (
-        <div className="projects-sort__menu" role="menu" aria-label="Sort by">
+        <div ref={menuRef} className="projects-sort__menu" role="menu" aria-label="Sort by" onKeyDown={onKeyDown}>
           <div className="projects-sort__heading">Sort by</div>
           {SORTS.map(option => (
             <button key={option.key} type="button" role="menuitemradio" aria-checked={sort === option.key} onClick={() => { onChange(option.key); setOpen(false) }}>

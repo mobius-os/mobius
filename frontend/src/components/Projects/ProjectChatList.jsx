@@ -216,7 +216,8 @@ export default function ProjectChatList({
   activeChatId = '',
   onOpenChat,
   // (chat, shared) => shares the chat with the project's members, or stops:
-  // the menu offers it in Archive's place.
+  // the menu offers it in Archive's place, but an archived chat can always
+  // be taken back out.
   onShare,
   onError,
 }) {
@@ -259,7 +260,7 @@ export default function ProjectChatList({
         pinned={pinned}
         archived={archived}
         onPin={() => void chatActions.onPin(menuChatId, !pinned)}
-        onArchive={onShare ? undefined : () => void chatActions.onSetArchived(menuChatId, !archived)}
+        onArchive={onShare && !archived ? undefined : () => void chatActions.onSetArchived(menuChatId, !archived)}
         shareAction={onShare && menuChat ? {
           label: menuChat.shared ? 'Stop sharing' : 'Share with project',
           onClick: () => void onShare(menuChat, !menuChat.shared),
