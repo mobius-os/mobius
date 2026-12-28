@@ -1,7 +1,7 @@
 /* Waiting cards reuse the established bordered status panel; an action that needs the owner stays visible.
    The details open above the line, so it stays where it was tapped (FootRise).
    An optional × at the end of the line ends the wait, only on a second tap (the Goal rail's ×). */
-import { ChevronRight, Clock } from '@openai/apps-sdk-ui/components/Icon'
+import { Clock } from '@openai/apps-sdk-ui/components/Icon'
 import FootRise from './FootRise.jsx'
 import { RowDismissButton } from './RowDismissButton.jsx'
 
@@ -30,7 +30,6 @@ export default function WaitingCard({
           <span className="chat__progress-identity" aria-hidden="true"><Clock width={14} height={14} /></span>
           <span className="chat__wait-text">{label}</span>
           {meta && <span className="chat__wait-meta">{meta}</span>}
-          <ChevronRight className="chat__panel-chevron" width={14} height={14} aria-hidden="true" />
         </button>
         {dismiss && <RowDismissButton
           label={dismiss.label}
