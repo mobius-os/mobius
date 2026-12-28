@@ -1,6 +1,6 @@
 import { streamSpeechModel } from './speechModelStore.js'
 import { speechModelLoadSnapshot } from './speechModels.js'
-import { SPEECH_WORKER_URL } from './speechWorkerAsset.js'
+import { speechRuntime } from './speechWorkerAsset.js'
 
 const START_TIMEOUT_MS = 20_000
 const CHUNK_TIMEOUT_MS = 180_000
@@ -16,9 +16,9 @@ function restoredError(value, fallback = 'Speech stopped unexpectedly.') {
 // When the script never loaded — blocked by Content-Security-Policy, missing
 // from the build, or unreachable — browsers fire a bare Event with no message.
 // Those are different failures, so never report one as the other.
-function workerStartError(event) {
+function workerStartError(event, url) {
   return new Error(event?.message
-    || `The speech engine could not start: ${SPEECH_WORKER_URL} did not load. `
+    || `The speech engine could not start: ${url} did not load. `
       + 'It is missing from this build or blocked by this page\'s security policy.')
 }
 
@@ -30,9 +30,13 @@ function within(promise, milliseconds, message) {
   ]).finally(() => clearTimeout(timer))
 }
 
-export class PocketTtsWorkerRuntime {
+// Hosts whichever engine worker a model's manifest names. Both workers speak
+// one protocol, so only the script differs; holding one worker at a time means
+// loading one engine always releases the other's memory first.
+export class SpeechWorkerRuntime {
   constructor() {
     this.worker = null
+    this.runtime = null
     this.loadPending = null
     this.chunks = new Map()
     this.generations = new Map()
@@ -40,21 +44,23 @@ export class PocketTtsWorkerRuntime {
     this.nextRequestId = 1
   }
 
-  ensureWorker() {
-    if (this.worker) return this.worker
+  ensureWorker(runtime) {
+    if (this.worker && this.runtime === runtime) return this.worker
+    if (this.worker) this.retireWorker()
     if (typeof Worker === 'undefined') {
       throw new Error('This browser cannot run the speech model away from the page.')
     }
-    // Classic worker: the XN runtime is bundled into this script at build time,
-    // so it needs neither module-worker support nor a dynamic import.
-    const worker = new Worker(SPEECH_WORKER_URL)
+    // Classic worker: each engine's runtime is bundled into its script at build
+    // time, so it needs neither module-worker support nor a dynamic import.
+    const worker = new Worker(runtime.worker)
     worker.onmessage = (event) => this.onMessage(event.data)
     worker.onerror = (event) => {
       if (this.worker !== worker) return
       this.retireWorker(worker)
-      this.failAll(workerStartError(event))
+      this.failAll(workerStartError(event, runtime.worker))
     }
     this.worker = worker
+    this.runtime = runtime
     return worker
   }
 
@@ -66,6 +72,7 @@ export class PocketTtsWorkerRuntime {
       try { worker.terminate() } catch {}
     }
     this.worker = null
+    this.runtime = null
   }
 
   onMessage(message) {
@@ -168,7 +175,8 @@ export class PocketTtsWorkerRuntime {
   async load({ snapshot, signal, onProgress } = {}) {
     if (signal?.aborted) throw abortError()
     if (this.loadPending) throw new Error('The speech model is already loading.')
-    const worker = this.ensureWorker()
+    const runtime = speechRuntime(snapshot.runtime?.id)
+    const worker = this.ensureWorker(runtime)
     let resolveLoad; let rejectLoad; let readyResolve; let readyReject
     const loaded = new Promise((resolve, reject) => { resolveLoad = resolve; rejectLoad = reject })
     const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject })
@@ -180,9 +188,9 @@ export class PocketTtsWorkerRuntime {
       onProgress?.({ stage: 'starting', percent: 0 })
       worker.postMessage({
         type: 'load-start',
+        wasmUrl: new URL(runtime.wasm, globalThis.location.href).href,
         assetBytes: snapshot.assetBytes,
         temperature: snapshot.temperature,
-        clonedVoiceSamples: snapshot.clonedVoiceSamples,
       })
       await within(ready, START_TIMEOUT_MS, 'The speech worker did not start.')
       onProgress?.({ stage: 'checking', percent: 0 })
@@ -229,9 +237,9 @@ export class PocketTtsWorkerRuntime {
   }
 }
 
-class BrowserPocketTts {
+class BrowserSpeechEngine {
   constructor() {
-    this.runtime = new PocketTtsWorkerRuntime()
+    this.runtime = new SpeechWorkerRuntime()
     this.loaded = false
     this.loading = null
     this.modelId = null
@@ -271,7 +279,7 @@ class BrowserPocketTts {
 }
 
 export function browserSpeechEngine() {
-  if (!sharedEngine) sharedEngine = new BrowserPocketTts()
+  if (!sharedEngine) sharedEngine = new BrowserSpeechEngine()
   return sharedEngine
 }
 

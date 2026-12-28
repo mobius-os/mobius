@@ -212,8 +212,8 @@ export function makeCapabilities({ declarations = {}, hostWindow, selfWindow, vi
         input,
         maxTextChars: Number(declaration?.limits?.max_text_chars) || 50_000,
         channel: { event: emit },
-        openModelStream({ modelId, engineId, onManifest, onChunk, onProgress, onComplete, onError }) {
-          const stream = openBridge(SPEECH_CAPABILITY, { operation: 'model-stream', modelId, engineId })
+        openModelStream({ modelId, onManifest, onChunk, onProgress, onComplete, onError }) {
+          const stream = openBridge(SPEECH_CAPABILITY, { operation: 'model-stream', modelId })
           stream.on('manifest', onManifest)
           stream.on('chunk', onChunk)
           stream.on('progress', onProgress)
