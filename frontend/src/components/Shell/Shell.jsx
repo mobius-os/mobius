@@ -87,7 +87,12 @@ import {
   linkedProjectAppId,
   parseAppSourceProjectId,
 } from '../../lib/appSourceProject.js'
-import { immersiveReducer, isImmersiveActive } from '../../lib/immersive.js'
+import {
+  immersiveModeForFrame,
+  immersiveReducer,
+  immersiveRequestFor,
+  isImmersiveActive,
+} from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
 import {
   invalidateChatActivityForSystemEvent,
@@ -592,17 +597,18 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     // desktopSidebarMode tracks the density breakpoint, so the strip height
     // follows a window resized across it.
   }), [desktopSidebarWidth, desktopSidebarMode])
-  // Immersive mode (moebius:immersive, .pm/128). One state value owns the app
-  // id and requested mode; it's APPLIED — bar hidden, canvas
+  // Immersive mode (moebius:immersive, .pm/128). One state value holds each
+  // app's requested mode; the active app's is APPLIED — bar hidden, canvas
   // full-viewport — only while that app is the active canvas of the FOCUSED
   // pane, so switching to chat/settings/another app restores chrome
-  // automatically. A cached frame can make a new request on return. The request
-  // reaches us through AppCanvas, which verifies the message's event.source
-  // against its own iframe before forwarding — the ACTIVE-iframe-only guarantee
-  // lives there. Declared here (before the content-visibility derivation) so
-  // immersive can solo its pane over the whole workspace (§4/§9). Full contract:
-  // lib/immersive.js.
-  const [immersiveRequest, dispatchImmersive] = useReducer(immersiveReducer, null)
+  // automatically. A compact-menu request stays for the app's next visit; the
+  // others are asked for again. The request reaches us through AppCanvas, which
+  // verifies the message's event.source against its own iframe before
+  // forwarding — the ACTIVE-iframe-only guarantee lives there. Declared here
+  // (before the content-visibility derivation) so immersive can solo its pane
+  // over the whole workspace (§4/§9). Full contract: lib/immersive.js.
+  const [immersiveRequests, dispatchImmersive] = useReducer(immersiveReducer, {})
+  const immersiveRequest = immersiveRequestFor(immersiveRequests, activeAppId)
   const immersiveAppId = immersiveRequest?.appId ?? null
   const immersiveMode = immersiveRequest?.mode ?? 'full'
   const [nowPlaying, setNowPlaying] = useState(null)
@@ -632,16 +638,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // (screenShareRect); the live workspaceMode would loop at a phone split.
   const immersiveShareLatchRef = useRef({ applied: false, rect: contentRect })
   const shareRect = screenShareRect(immersiveShareLatchRef.current, contentRect)
+  const immersiveConditions = (mode) => ({
+    compactMenuViewportWidth: desktopSidebarMode || isSharedBrowserAccess ? 0 : contentRect.w,
+    sharesScreen: panesShareScreen({
+      viewMode: effectiveViewMode, projection,
+      layoutMode: paneModel.modeForRect(shareRect),
+      immersiveMode: mode,
+    }),
+  })
   const immersiveActive = isImmersiveActive(
-    immersiveRequest, activeView, activeAppId,
-    {
-      compactMenuViewportWidth: desktopSidebarMode || isSharedBrowserAccess ? 0 : contentRect.w,
-      sharesScreen: panesShareScreen({
-        viewMode: effectiveViewMode, projection,
-        layoutMode: paneModel.modeForRect(shareRect),
-        immersiveMode,
-      }),
-    },
+    immersiveRequest, activeView, activeAppId, immersiveConditions(immersiveMode),
   )
   const immersiveMenuActive = immersiveActive && immersiveMode === 'menu'
   const immersiveHidesDrawer = immersiveActive && !immersiveMenuActive
@@ -5712,9 +5718,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 capabilityContract={app?.capability_contract || null}
                 subscribeManagedAppEvents={subscribeManagedAppEvents}
                 pendingIntent={appIntents[String(id)] || null}
-                immersiveMode={immersiveActive && String(immersiveAppId) === String(id)
-                  ? immersiveMode
-                  : null}
+                immersiveMode={immersiveModeForFrame(immersiveRequests, id, {
+                  applied: immersiveActive && String(immersiveAppId) === String(id),
+                  visible: appRuntimeVisible,
+                  conditions: immersiveConditions('menu'),
+                })}
                 supportsImmersiveMenu
                 onNavPush={appNavPush}
                 onNavPop={appNavPop}
@@ -6396,7 +6404,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           className="shell__immersive-exit"
           aria-label="Exit full screen"
           inert={modalDrawerOpen}
-          onClick={() => dispatchImmersive({ type: 'exit' })}
+          onClick={() => dispatchImmersive({ type: 'exit', appId: immersiveAppId })}
         >
           <CollapseSm width={18} height={18} aria-hidden="true" />
         </button>
