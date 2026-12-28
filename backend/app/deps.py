@@ -306,10 +306,8 @@ def _resolve_owner(
   mint time (see auth.create_access_token). "Sign out everywhere"
   bumps owner.token_epoch, so a stale token's stamped epoch falls
   behind and is rejected with 401 — the same status the frontend
-  already treats as "clear token and return to login". A token minted
-  before the epoch claim existed has no `epoch` and reads as 0, which
-  matches a never-revoked owner (token_epoch defaults to 0), so legacy
-  tokens keep working until the first bump.
+  already treats as "clear token and return to login". A token without
+  an `epoch` claim is rejected the same way.
   """
   payload = auth.decode_access_token(token)
   if not payload:
@@ -321,7 +319,7 @@ def _resolve_owner(
   )
   if not owner:
     raise HTTPException(status_code=401, detail="Owner not found.")
-  if payload.get("epoch", 0) != owner.token_epoch:
+  if payload.get("epoch") != owner.token_epoch:
     raise HTTPException(status_code=401, detail="Token revoked.")
   # Every descendant bearer keeps the recipient grant; JWT expiry alone is
   # never the revocation boundary for shared-instance access.
@@ -597,17 +595,15 @@ def _enforce_app_scope(payload: dict, db: Session) -> models.App | None:
       as an owner caller downstream), or
     - the app no longer exists (uninstalled: the token must stop working
       at once so it can't keep touching the orphan storage tree), or
-    - the token's stamped `app_nonce` no longer matches the row's
-      `token_nonce` (the app was deleted and its integer id reused by a
-      DIFFERENT app — the replacement has a fresh nonce, so the old
+    - the token's stamped `app_nonce` is missing or no longer matches the
+      row's `token_nonce` (the app was deleted and its integer id reused by
+      a DIFFERENT app — the replacement has a fresh nonce, so the old
       token can't authenticate against it).
 
   Centralized here so EVERY app-accepting dependency (numeric per-app
   routes via get_principal AND shared/other routes via
   resolve_owner_or_app) enforces it identically — there is no
-  app-token path that skips the check (Codex review #1, #2). A legacy
-  token minted before the `app_nonce` claim existed has no nonce and
-  falls back to row-existence only; such tokens expire within 8h.
+  app-token path that skips the check (Codex review #1, #2).
   """
   if payload.get("scope") != "app":
     return None
@@ -626,7 +622,7 @@ def _enforce_app_scope(payload: dict, db: Session) -> models.App | None:
   if not app:
     raise HTTPException(status_code=401, detail="App no longer exists.")
   stamped = payload.get("app_nonce")
-  if stamped is not None and stamped != app.token_nonce:
+  if not isinstance(stamped, str) or stamped != app.token_nonce:
     raise HTTPException(status_code=401, detail="App token no longer valid.")
   if not app_consent.session_valid(app, payload.get("consent")):
     raise HTTPException(status_code=401, detail="App has not been approved.")
@@ -687,7 +683,7 @@ def _enforce_chat_embed_scope(
     or grant.chat_id != chat_id
     or grant.instance_id != instance_id
     or grant.role != role
-    or grant.owner_epoch != payload.get("epoch", 0)
+    or grant.owner_epoch != payload.get("epoch")
     or frozenset(grant.operations_json or []) != frozenset(operations)
     or grant.delegation_id != payload.get("delegation_id")
     or grant.delegation_chat != payload.get("delegation_chat")
@@ -858,8 +854,7 @@ def _generic_principal(owner: models.Owner, payload: dict, db: Session) -> Princ
     owner=owner,
     app_id=app_id,
     app_instance_id=payload.get("app_nonce") if app_id is not None else None,
-    # Only a token bound to its installation's nonce names the installation.
-    app_install_id=app.install_id if app is not None and payload.get("app_nonce") is not None else None,
+    app_install_id=app.install_id if app is not None else None,
     app_consent=payload.get("consent") if app_id is not None else None,
     scope="app" if app_id is not None else "owner",
     # App tokens retain the initiating helper's restrictions, never its agent

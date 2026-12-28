@@ -73,7 +73,7 @@ async def test_store_github_identity_is_empty_when_contribute_is_disconnected(mo
 def test_store_github_surface_requires_both_app_grants(
   client, db, owner_token, monkeypatch,
 ):
-  from app.auth import create_access_token
+  from test_app_fixtures import mint_app_token
 
   app = models.App(
     name="Store-shaped caller",
@@ -90,9 +90,7 @@ def test_store_github_surface_requires_both_app_grants(
   )
   db.add(app)
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": app.id,
-  })
+  token = mint_app_token(app.id)
   headers = {"Authorization": f"Bearer {token}"}
 
   missing_github = client.get("/api/community/github-status", headers=headers)

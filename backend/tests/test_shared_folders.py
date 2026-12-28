@@ -495,11 +495,9 @@ def test_guest_and_guest_started_agent_never_reach_owner_folders(https, auth):  
 
 
 def test_mini_app_tokens_never_reach_shared_folders(client, auth, db):
-  from test_app_fixtures import create_local_app
-  from app import models
+  from test_app_fixtures import create_local_app, mint_app_token
   app_row = create_local_app(client, auth, name="Folder Snoop")
-  owner = db.query(models.Owner).one()
-  token = auth_module.create_app_token(app_row["id"], owner.username, owner.token_epoch)
+  token = mint_app_token(app_row["id"])
   app_headers = {"Authorization": f"Bearer {token}"}
   assert client.get("/api/shared-folders", headers=app_headers).status_code == 403
   assert client.post(

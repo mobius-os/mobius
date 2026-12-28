@@ -104,31 +104,16 @@ def test_bump_also_revokes_app_tokens(client, owner_token):
   assert r.status_code == 401
 
 
-def test_legacy_token_without_epoch_claim_stays_valid(client, owner_token):
-  """A token minted before this column existed carries no `epoch` claim;
-  it must read as epoch 0 and keep validating against a never-revoked
-  owner (token_epoch defaults to 0) — no forced sign-out on upgrade."""
-  # Simulate a pre-migration token: no token_epoch stamped at all.
-  legacy = auth.create_access_token({"sub": "test"})
-  assert "epoch" not in auth.decode_access_token(legacy)
+def test_token_without_epoch_claim_is_rejected(client, owner_token):
+  """An owner token must carry the `epoch` claim; one without it is
+  rejected even while the owner has never signed out everywhere."""
+  unstamped = auth.create_access_token({"sub": "test"})
+  assert "epoch" not in auth.decode_access_token(unstamped)
   r = client.get(
-    "/api/apps/", headers={"Authorization": f"Bearer {legacy}"}
-  )
-  assert r.status_code == 200
-
-
-def test_legacy_token_revoked_after_bump(client, owner_token):
-  """Once the owner bumps to epoch 1+, the unstamped legacy token (epoch
-  0) falls behind and is rejected like any other stale token."""
-  legacy = auth.create_access_token({"sub": "test"})
-  client.post(
-    "/api/admin/sign-out-everywhere",
-    headers={"Authorization": f"Bearer {owner_token}"},
-  )
-  r = client.get(
-    "/api/apps/", headers={"Authorization": f"Bearer {legacy}"}
+    "/api/apps/", headers={"Authorization": f"Bearer {unstamped}"}
   )
   assert r.status_code == 401
+  assert r.json()["detail"] == "Token revoked."
 
 
 def test_token_stamped_at_wrong_epoch_is_rejected(client, owner_token, db):

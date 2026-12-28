@@ -770,7 +770,7 @@ if os.path.exists(token_file):
         exp = payload.get('exp', 0)
         remaining = exp - datetime.now(UTC).timestamp()
         fresh = remaining > 30 * 86400  # more than 30 days left
-        current_epoch = payload.get('epoch', 0) == owner.token_epoch
+        current_epoch = payload.get('epoch') == owner.token_epoch
         if fresh and current_epoch:
             exit(0)
     except Exception:

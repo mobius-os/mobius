@@ -158,7 +158,7 @@ def test_disconnect_waits_for_inflight_login_before_removal(provider_home, monke
 @pytest.mark.parametrize('scope', ['app', 'chat_embed', 'project_collaborator'])
 def test_scoped_tokens_cannot_disconnect_owner_providers(client, owner_token, provider_home, scope):
   from app.auth import create_access_token
-  token = create_access_token({'sub': 'test', 'scope': scope, 'app_id': 1})
+  token = create_access_token({'sub': 'test', 'scope': scope, 'app_id': 1}, token_epoch=0)
   response = client.post('/api/auth/provider/codex/disconnect', headers={'Authorization': f'Bearer {token}'})
   assert response.status_code in (401, 403)
   assert (provider_home / 'cli-auth/codex/auth.json').exists()

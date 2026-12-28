@@ -103,9 +103,10 @@ def create_access_token(
   When `token_epoch` is given it is stamped as the `epoch` claim so the
   owner-resolving dependency can revoke the token by bumping the
   owner's `token_epoch` (see models.Owner.token_epoch and
-  deps._resolve_owner). Callers that mint a token on the owner's behalf
-  pass `owner.token_epoch`; callers that don't (none today) leave it
-  absent, which the resolver reads as epoch 0.
+  deps._resolve_owner). Every token that acts for the owner must carry
+  it: the resolver rejects a token without one. Only tokens that never
+  reach the resolver omit it (the mobius.you sign-in handoff cookie and
+  the anonymous public-app token).
   """
   settings = get_settings()
   payload = data.copy()
@@ -208,7 +209,7 @@ def create_app_token(
   app_id: int,
   owner_username: str,
   token_epoch: int,
-  app_nonce: str | None = None,
+  app_nonce: str,
   *,
   consent: str | None = None,
   expires_delta: timedelta = timedelta(hours=8),
@@ -227,9 +228,8 @@ def create_app_token(
 
   `app_nonce` is the target app's `token_nonce`. Stamping it lets the
   resolver reject a token whose app was deleted and whose integer id was
-  reused by a different app (the new app has a different nonce). Omitted
-  only by callers without the row; the resolver then falls back to
-  row-existence.
+  reused by a different app (the new app has a different nonce). The
+  resolver rejects an app token without it.
 
   `via_agent_chat` is the chat of the agent bearer that asked for this token. It
   is provenance, not identity: the token stays an app credential, but a route
@@ -247,9 +247,10 @@ def create_app_token(
   public service needs and never the owner's chats, agents, or accounts.
   """
   scope = PUBLIC_SERVICE_SCOPE if service == "public" else "app"
-  claims = {"sub": owner_username, "scope": scope, "app_id": app_id}
-  if app_nonce is not None:
-    claims["app_nonce"] = app_nonce
+  claims = {
+    "sub": owner_username, "scope": scope, "app_id": app_id,
+    "app_nonce": app_nonce,
+  }
   if consent is not None:
     # The acceptance this credential was issued under (app_consent.session_id).
     claims["consent"] = consent
@@ -275,7 +276,7 @@ def create_app_agent_token(
   owner_username: str,
   token_epoch: int,
   *,
-  app_nonce: str | None,
+  app_nonce: str,
   consent: str | None,
   chat_id: str,
   run_id: str,
@@ -293,9 +294,8 @@ def create_app_agent_token(
   claims = {
     "sub": owner_username, "scope": "app", "app_id": app_id,
     "agent_chat": chat_id, "agent_run": run_id, **grant,
+    "app_nonce": app_nonce,
   }
-  if app_nonce is not None:
-    claims["app_nonce"] = app_nonce
   if consent is not None:
     claims["consent"] = consent
   return create_access_token(
