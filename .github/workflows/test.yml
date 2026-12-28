@@ -6,10 +6,6 @@ on:
   # organization-wide notification; GitHub reports the run to its triggerer.
   workflow_dispatch:
     inputs:
-      release_replay:
-        description: Replay historical releases on a disposable hosted runner (up to 60 minutes)
-        type: boolean
-        default: false
       transcript_host_proof:
         description: Prove per-message transcripts survive a real Host worker round trip to the previous release (disposable hosted runner)
         type: boolean
@@ -45,25 +41,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  release-replay:
-    # Never run replacements on PR/merge events or a self-hosted runner.
-    if: github.event_name == 'workflow_dispatch' && inputs.release_replay
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Replay published worker 1 to worker 2 and restore declared packages
-        env:
-          PREVIOUS: 238360c3e762be161e4fdb0a6c5d909c3af9e98b
-          TARGET: ab689f035552fca839bf221c4882c98ff931b24b
-        run: |
-          # No image build, publication, live-host credentials, or remote Docker.
-          sudo git config --global --add safe.directory '*'
-          sudo env MOBIUS_RELEASE_REPLAY=1 scripts/test-host-helper.sh "$PREVIOUS" "$TARGET"
-
   mixed-upgrade-proof:
     # Installs root-owned units, builds an image and replaces containers:
     # never on PR/merge events or a self-hosted runner, never with live-host

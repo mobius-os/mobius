@@ -574,7 +574,6 @@
   "tests/test_recovery_receipts.py": 15.1,
   "tests/test_reflection_brief_template.py": 0.1,
   "tests/test_reflection_evidence.py": 0.6,
-  "tests/test_release_replay_contract.py": 0.7,
   "tests/test_remote_project_chats.py": 8.2,
   "tests/test_remote_project_forwarding.py": 8.9,
   "tests/test_remote_projects.py": 3.8,

@@ -101,12 +101,9 @@ PLATFORM_BACKEND = PLATFORM_REPO / "backend"
 # Runtime marker files. Each is a transient signal, never user data (they are
 # gitignored out of the outer ``/data`` repo in entrypoint.sh).
 UPGRADE_FLAG = Path("/data/.platform-upgrade-available")
-# Durable activation remainder.  The historical filename is retained so old
-# images keep ignoring it and a rolling upgrade never invents another marker.
-# Legacy content was a bare restart SHA; current content is a JSON target+paths
-# record that can survive a server restart when host/image work is still due.
+# Durable activation remainder: a JSON (v2) target+paths record that can
+# survive a server restart when host/image work is still due.
 RESTART_NEEDED_FLAG = Path("/data/.platform-restart-needed")
-ACTIVATION_V2_CUTOVER_RECEIPT = Path("/data/.platform-activation-v2")
 # Written by entrypoint.sh before uvicorn starts. These identify the backend
 # tree the current Python process actually imported, which can differ from the
 # on-disk clone after an agent edits /data/platform.
@@ -1832,8 +1829,6 @@ def _read_conflict_flag() -> dict | None:
       continue
     if stripped.startswith("chat:"):
       chat_id = stripped[len("chat:"):] or None
-    elif stripped.startswith("base:"):
-      continue  # written by older updaters; never a path
     elif stripped.startswith("overlay:"):
       try:
         parsed = json.loads(stripped[len("overlay:"):])
@@ -2244,70 +2239,8 @@ def _official_source_within(repo: Path, known: str | None) -> str | None:
   return base or upstream
 
 
-def _parse_legacy_activation_marker(raw: str) -> _ActivationMarker | None:
-  """Translate a pre-v2 activation marker during the one-way boot cutover."""
-  try:
-    parsed = json.loads(raw)
-  except json.JSONDecodeError:
-    if re.fullmatch(r"[0-9a-fA-F]{40}", raw) is None:
-      return None
-    return {
-      "version": 2,
-      "target_sha": raw.lower(),
-      "upstream_sha": None,
-      "paths": ["backend/app"],
-      "image_paths": [],
-    }
-  if not isinstance(parsed, dict):
-    return None
-  if parsed.get("version") not in (None, 1):
-    return None
-  target = str(parsed.get("target_sha") or "").strip()
-  paths = parsed.get("paths")
-  if re.fullmatch(r"[0-9a-fA-F]{40}", target) is None or not isinstance(paths, list):
-    return None
-  clean_paths = sorted({str(path).strip() for path in paths if str(path).strip()})
-  return {
-    "version": 2,
-    "target_sha": target.lower(),
-    "upstream_sha": None,
-    "paths": clean_paths,
-    "image_paths": [],
-  }
-
-
-def _normalize_activation_marker() -> None:
-  """Replace the old bare-SHA/v1 shapes before current runtime reads them."""
-  # A selectively restored marker is newer evidence than this derived proof.
-  # Rebuild the receipt only after the marker present on this boot passes the
-  # current parser; never let a stale receipt bypass normalization.
-  ACTIVATION_V2_CUTOVER_RECEIPT.unlink(missing_ok=True)
-  try:
-    raw = RESTART_NEEDED_FLAG.read_text(encoding="utf-8").strip()
-  except FileNotFoundError:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  if not raw:
-    RESTART_NEEDED_FLAG.unlink(missing_ok=True)
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  if _read_activation_marker() is not None:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  migrated = _parse_legacy_activation_marker(raw)
-  if migrated is None:
-    return
-  _write_activation_marker(
-    migrated["target_sha"], migrated["paths"],
-    upstream_sha=migrated["upstream_sha"],
-    image_paths=migrated["image_paths"],
-  )
-  if _read_activation_marker() is not None:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-
-
 def _read_activation_marker() -> _ActivationMarker | None:
-  """Read the current v2 activation marker; boot owns older normalization."""
+  """Read the v2 activation marker; any other content is no marker."""
   try:
     parsed = json.loads(RESTART_NEEDED_FLAG.read_text(encoding="utf-8"))
   except (FileNotFoundError, OSError, json.JSONDecodeError):
@@ -4913,7 +4846,6 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
     if recovery == "boot_guard[reverted]" and outcome == "waiting":
       outcome = "reverted"
     _refuse_source_newer_than_image_packages(repo, image)
-    _normalize_activation_marker()
     _complete_boot_activation(repo)
     hooks = _refresh_trusted_hooks(repo)
   log.info("platform boot: %s%s", recovery, f" hooks={hooks}" if hooks else "")
@@ -6436,7 +6368,6 @@ def reconcile_clone_sync() -> str:
   try:
     with _reconcile_flock():
       recovery = boot_guard_clean_served_tree(PLATFORM_REPO)
-      _normalize_activation_marker()
       _complete_boot_activation(PLATFORM_REPO)
       hooks = _refresh_trusted_hooks(PLATFORM_REPO)
     summary = f"startup[installed] head={_short(_rev(PLATFORM_REPO, 'HEAD'))} {recovery}"
