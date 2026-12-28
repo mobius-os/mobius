@@ -14,7 +14,10 @@ import ActivityWindow, { RecentActivity } from './ActivityWindow.jsx'
 import WalletSection, { WalletConnect } from './WalletSection.jsx'
 
 export default function AccountCredits({ wallet }) {
-  const { summary } = wallet
+  // The last wallet read stands in until this visit's read lands: its figures
+  // are shown as updating, and nothing can be bought or moved with them.
+  const summary = wallet.summary || wallet.previous
+  const updating = !wallet.summary
   const section = creditsSection(summary)
 
   if (section === 'connect') {
@@ -33,12 +36,13 @@ export default function AccountCredits({ wallet }) {
           summary={summary}
           terms={wallet.terms}
           busy={wallet.busy}
+          updating={updating}
           notice={wallet.notice}
           refusal={wallet.refusal}
           onBuy={wallet.buy}
           onReconnect={wallet.pairWithAccount}
           earnings={{
-            busy: wallet.earningsBusy,
+            busy: updating ? 'updating' : wallet.earningsBusy,
             pairing: summary.pairing ?? null,
             payoutsUrl: summary.payouts_url || '',
             serviceHost: summary.service_host || '',
@@ -73,7 +77,7 @@ export default function AccountCredits({ wallet }) {
       {wallet.earningsNotice && <p className="settings-message" role="status">{wallet.earningsNotice}</p>}
       {wallet.earningsRefusal && <p className="settings-message settings-message--error" role="alert">{wallet.earningsRefusal}</p>}
       {/* Last on the page: it can run long, so nothing sits below it. */}
-      {summary.pairing && (
+      {!updating && summary.pairing && (
         <RecentActivity>
           <ActivityWindow
             pairing={summary.pairing}

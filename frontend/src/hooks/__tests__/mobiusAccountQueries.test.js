@@ -32,7 +32,9 @@ test('a sign-in shows the new identity and marks provider status and models for 
 
 test('a sign-out forgets the account deployments and refreshes provider status and models', async () => {
   const queryClient = seeded()
+  mobiusAccountQueries.wallet.remember(queryClient, { mode: 'customer', balance: { available: '1.00' } })
   await mobiusAccountQueries.signedOut(queryClient)
+  assert.equal(mobiusAccountQueries.wallet.last(queryClient), null)
   assert.equal(queryClient.getQueryState(mobiusAccountQueries.railway.key), undefined)
   assert.equal(queryClient.getQueryState(mobiusAccountQueries.agent.key), undefined)
   assert.equal(stale(queryClient, authQueries.provider.statuses.key), true)

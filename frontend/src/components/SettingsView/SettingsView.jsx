@@ -1059,7 +1059,8 @@ export default function SettingsView({
     detailBody = (
       <MobiusAccountPage
         active={active}
-        creditsSummary={wallet.summary}
+        creditsSummary={wallet.summary || wallet.previous}
+        creditsUpdating={!wallet.summary}
         onOpenCredits={showOwnerAccounts ? () => openDetailPage(CREDITS_PAGE) : null}
         onOpenModels={() => openDetailPage('mobius')}
       />
