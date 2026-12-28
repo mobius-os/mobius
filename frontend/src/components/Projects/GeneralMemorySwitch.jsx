@@ -3,7 +3,8 @@
    owner sees it. */
 import { useState } from 'react'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
-import { api, jsonOrThrow } from '../../api/client.js'
+import { jsonOrThrow } from '../../api/client.js'
+import { projectKnowledge } from '../../api/projectKnowledge.js'
 import '../ui/Switch.css'
 import './GeneralMemorySwitch.css'
 
@@ -22,7 +23,7 @@ export default function GeneralMemorySwitch({ project, value, onSaved }) {
   async function change(next) {
     setSaving(next); setError('')
     try {
-      await onSaved(await jsonOrThrow(await api.projects.setGeneralMemory(project.id, next), 'Could not save this'))
+      await onSaved(await jsonOrThrow(await projectKnowledge.setGeneralMemory(project.id, next), 'Could not save this'))
     } catch (cause) { setError(cause.message) } finally { setSaving(null) }
   }
 

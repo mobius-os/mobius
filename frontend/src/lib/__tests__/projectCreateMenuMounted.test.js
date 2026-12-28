@@ -56,7 +56,7 @@ test('a project is made with the memory choice, on until it is turned off', { sk
     if (off) await memory.click()
     await page.getByRole('button', { name: 'Create project' }).last().click()
     await page.getByRole('dialog').waitFor({ state: 'detached' })
-    assert.deepEqual(await page.evaluate(() => window.created), { name: null, generalMemory: !off })
+    assert.deepEqual(await page.evaluate(() => window.memory), off ? [false] : [])
   }
 })
 
@@ -72,13 +72,13 @@ test('inviting people turns general memory off and holds it there', { skip }, as
   await page.getByRole('switch', { name: /private invite link/ }).click()
   await page.getByRole('button', { name: 'Create and invite' }).click()
   await page.getByRole('dialog', { name: 'Project created' }).waitFor()
-  assert.equal(await page.evaluate(() => window.created.generalMemory), false)
+  assert.deepEqual(await page.evaluate(() => window.memory), [false])
 })
 
 test('an imported project is made with the memory choice, which its screen shows', { skip }, async () => {
   const imports = {
     'From GitHub': async page => {
-      await page.getByLabel('Repository').fill('garden/beds')
+      await page.getByLabel('Repository').fill('garden/open')
       await page.getByRole('button', { name: 'Import repository' }).click()
     },
     'From your computer': async page => {
@@ -97,9 +97,18 @@ test('an imported project is made with the memory choice, which its screen shows
     await page.getByRole('menuitem', { name: choice }).click()
     assert.ok(!await memory.isChecked() && await memory.isEnabled(), choice)
     await run(page)
-    await page.waitForFunction(() => window.created)
-    assert.equal(await page.evaluate(() => window.created.generalMemory), false, choice)
+    await page.waitForFunction(() => window.made)
+    assert.deepEqual(await page.evaluate(() => window.memory), [false], choice)
   }
+})
+
+test('a memory choice that could not be saved is said, and the project still opens', { skip }, async () => {
+  const { page } = await open()
+  await page.evaluate(() => { window.refuseMemory = true })
+  await page.getByRole('switch', { name: /General memory/ }).click()
+  await page.getByRole('button', { name: 'Create project' }).last().click()
+  await page.waitForFunction(() => window.made)
+  assert.match(await page.evaluate(() => window.notice), /still on for Garden/)
 })
 
 test('the Import menu opens below its button, and above it on a phone', { skip }, async () => {

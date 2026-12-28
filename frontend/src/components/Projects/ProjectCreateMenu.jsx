@@ -12,7 +12,8 @@ import Layers from 'lucide-react/dist/esm/icons/layers.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
-import { api } from '../../api/client.js'
+import { api, jsonOrThrow } from '../../api/client.js'
+import { projectKnowledge } from '../../api/projectKnowledge.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -47,6 +48,8 @@ export default function ProjectCreateMenu({
   onImportGithub,
   onImportSource,
   onImportFiles,
+  // Says something after the window has closed.
+  onNotice = null,
   // Opens Settings on the Möbius account, where signing in and the @handle are.
   onOpenAccount = null,
   // Given the function that opens New project, for another button that does.
@@ -178,6 +181,18 @@ export default function ProjectCreateMenu({
     setHandleDraft('')
   }
 
+  // Runs once a project is made and before it opens, so its first chat already
+  // follows the choice. The project exists by then, so a choice that did not
+  // save is said, not thrown: trying again would make a second one.
+  const keepingMemory = wanted => async project => {
+    if (wanted) return
+    try {
+      await jsonOrThrow(await projectKnowledge.setGeneralMemory(project.id, false), 'Could not save this')
+    } catch {
+      onNotice?.(`General memory is still on for ${project.name}. Turn it off on the project’s Memory page.`, { variant: 'error' })
+    }
+  }
+
   async function createProject(event) {
     event?.preventDefault()
     if (selectedDownload) { continueDownload(selectedDownload); return }
@@ -195,7 +210,7 @@ export default function ProjectCreateMenu({
     setPhase('creating')
     setError('')
     try {
-      const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null, generalMemory: generalMemory && sharing === 'private' })
+      const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null, beforeOpen: keepingMemory(generalMemory && sharing === 'private') })
       if (!inviting || !project?.id) { setOpen(false); return }
       setPhase('inviting')
       const { invited, failed, link } = await inviteToNewProject(api.projects, project.id, { handles: pending, wantLink })
@@ -229,7 +244,7 @@ export default function ProjectCreateMenu({
       await onImportGithub?.({
         repository: repository.trim(),
         name: projectName.trim() || null,
-        generalMemory,
+        beforeOpen: keepingMemory(generalMemory),
       })
       setOpen(false)
       setView('types')
@@ -280,7 +295,7 @@ export default function ProjectCreateMenu({
       await onImportFiles?.({
         name: projectName.trim() || picked.rootName,
         files: picked.files,
-        generalMemory,
+        beforeOpen: keepingMemory(generalMemory),
         onProgress: done => setProgress({ done, total: picked.files.length }),
       })
       setOpen(false)
@@ -307,7 +322,7 @@ export default function ProjectCreateMenu({
     setBusyKey(key)
     setError('')
     try {
-      await onImportSource?.(source, { generalMemory })
+      await onImportSource?.(source, { beforeOpen: keepingMemory(generalMemory) })
       setOpen(false)
       setView('types')
     } catch (cause) {

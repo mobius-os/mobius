@@ -1609,20 +1609,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-    // The project's knowledge (project_knowledge): instructions, memory and skills.
-    knowledge: (projectId, { signal } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
-    ),
-    // The owner lets the project's agents use general memory, or not.
-    setGeneralMemory: (projectId, enabled) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/general-memory`, {
-        method: 'PUT', body: JSON.stringify({ enabled }),
-      },
-    ),
-    // The owner turns on an imported repository's instructions and skills.
-    reviewKnowledge: projectId => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
-    ),
     // Files one of the owner's existing chats under the project (moving it from another).
     linkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
