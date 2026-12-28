@@ -40,8 +40,8 @@ def test_an_agents_start_is_told_which_run_and_chat_hold_the_pr_and_how_to_relea
   agent = Principal(owner=owner_principal.owner, app_id=None, chat_id="review-chat", run_id="physical-run")
   snapshot_owning_chat(db, agent)
   approved = {"chat_approval": {"context": "The owner asked for a review of this PR in this chat."}}
-  assert refusal(db, agent, request_id="agent-start", **approved) == (409, f"{machine.JOB_BUSY} Review run batch in chat review-chat holds it; "
-                                     f"ask that chat to release its run (POST {APP_RELEASE}).")
+  assert refusal(db, agent, request_id="agent-start", **approved) == (409, f"{machine.JOB_BUSY} Review run batch in chat review-chat holds it. "
+                                     f"If that run can no longer continue, ask its chat to release it (POST {APP_RELEASE}).")
 
 
 def test_the_owners_own_start_keeps_the_machines_plain_words(owner):  # noqa: F811
@@ -99,15 +99,27 @@ def test_the_owning_chat_releases_its_frozen_run_and_the_pr_is_free_again(owner,
   assert start(db, owner_principal)["run"]["id"] != row.id
 
 
-def test_a_released_run_admits_no_new_outcome(owner, setup):  # noqa: F811
+def test_a_released_run_admits_no_new_outcome_and_says_its_chat_released_it(owner, setup):  # noqa: F811
   db, row, _owner_principal, _ = owner
   _db, _row, agent = setup
   release(db, agent)
   with pytest.raises(HTTPException) as refused:
     report(setup)
-  assert refused.value.status_code == 409
-  assert domain.key(ITEM) not in (row.outcomes_json or {}) or \
-    row.outcomes_json[domain.key(ITEM)].get("state") != "all_clear"
+  assert (refused.value.status_code, refused.value.detail) == (
+    409, "This review was released by its own chat. No new action was started.")
+  db.refresh(row)
+  assert domain.key(ITEM) not in row.outcomes_json
+  # The owner's view and their own pending decisions say what happened, not just "stopped".
+  assert routes._run_view(db, row)["summary"].startswith("This review was released by its own chat.")
+  with pytest.raises(HTTPException) as decision:
+    routes._owner_decision_authority(db, row)
+  assert decision.value.detail == "This review was released by its own chat. Nothing was sent to GitHub."
+
+
+def test_a_stopped_run_is_still_called_stopped(setup):  # noqa: F811
+  db, row, _agent = setup
+  domain.save_outcome(db, row, routes.REVIEW_STOP_KEY, {"state": "requested", "actor": "owner"})
+  assert routes._stopped_words(row) == "This review was stopped"
 
 
 @pytest.mark.parametrize(("who", "status"), [("another_chat", 403), ("helper", 403), ("guest_turn", 403),
@@ -129,6 +141,7 @@ def test_only_the_owning_chats_live_turn_may_release(setup, who, status):  # noq
   with pytest.raises(HTTPException) as refused:
     release(db, principal)
   assert refused.value.status_code == status
+  assert "stop it" not in refused.value.detail  # never nudges toward ending a peer's live work
   db.refresh(row)
   assert routes.REVIEW_STOP_KEY not in (row.outcomes_json or {})
 
@@ -217,3 +230,44 @@ def test_stopping_a_run_from_its_own_chat_points_at_release(setup):  # noqa: F81
   with pytest.raises(HTTPException) as refused:
     asyncio.run(routes.stop_review(1, row.id, db, agent))
   assert refused.value.status_code == 409 and f"release it (POST {APP_RELEASE})" in refused.value.detail
+
+
+def test_the_owning_chat_starts_a_fresh_run_after_releasing_its_frozen_one(owner, setup):  # noqa: F811
+  db, row, _owner_principal, _ = owner
+  _db, _row, agent = setup
+  switched(db, row)
+  release(db, agent)
+  snapshot_owning_chat(db, agent)  # the chat's new model choice
+  fresh = start(db, agent, request_id="after-release",
+                chat_approval={"context": "The owner asked for a review of this PR in this chat."})
+  assert fresh["run"]["id"] != row.id and fresh["run"]["chat_id"] == row.chat_id
+
+
+def test_a_chat_status_approval_names_the_review_run_that_holds_the_pr(setup):  # noqa: F811
+  db, row, _agent = setup
+
+  async def look():
+    async with routes._chat_status_job(db, row.owner_id, ITEM["repo"], ITEM["number"]) as job:
+      return job()
+
+  held = asyncio.run(look())
+  assert held["held_by"] == routes._run_held_by(row)
+  assert machine.job_busy(held) == f"{machine.JOB_BUSY} {routes._run_held_by(row)}"
+
+
+def test_the_app_release_route_answers_its_owning_chat_over_http(client, chat, db):
+  auth = inputs.start_run(db, chat.id, f"app-release-{chat.id}")
+  owner_id = db.query(models.Owner).one().id
+  db.add(models.App(id=1, name="Contribute", slug="contribute", source_dir="test-contribute",
+                    github_access=True, token_nonce="nonce"))
+  db.add(models.ContributionReviewRun(id="app-run", app_id=1, owner_id=owner_id, request_id="request-app",
+                                      mode="review", targets_json=[TARGET], outcomes_json={}, chat_id=chat.id,
+                                      github_actor_id="42", app_nonce="nonce"))
+  db.commit()
+  # The core path never reaches an app's run.
+  assert client.post("/api/github/review-runs/app-run/release", headers=auth).status_code == 404
+  response = client.post("/api/github/contributions/1/review-runs/app-run/release", headers=auth)
+  assert response.status_code == 200 and response.json()["released"] is True
+  db.expire_all()
+  saved = db.get(models.ContributionReviewRun, "app-run").outcomes_json[routes.REVIEW_STOP_KEY]
+  assert saved["released_by_owning_chat"] is True

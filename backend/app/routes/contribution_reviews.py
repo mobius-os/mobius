@@ -234,7 +234,7 @@ def _assert_execution_live(db, row, principal):
   # revocation must still win before this exact public attempt is armed.
   db.refresh(row)
   if _review_stop_requested(row):
-    raise HTTPException(409, "This review was stopped. No new action was started.")
+    raise HTTPException(409, f"{_stopped_words(row)}. No new action was started.")
   active = db.query(models.ChatRun.id).filter_by(
     id=principal.run_id, chat_id=row.chat_id, status="running",
   ).first()
@@ -1189,7 +1189,7 @@ def _run_view(db, row, *, context_app_id=None, settle=False, handoff_for=None):
   _conversation_overlay(value, chat, last, has_next_move)
   if value["state"] != "complete" and _review_stop_requested(row):
     value.update(state="needs_you", execution_state="stopped",
-                 summary="This review was stopped. No new evidence or public action is admitted.")
+                 summary=f"{_stopped_words(row)}. No new evidence or public action is admitted.")
   if context_app_id is not None and row.app_id is None:
     # Read-through is navigation only. Another app's GitHub capability does
     # not grant access to core prompts, approval words or private findings.
@@ -1258,8 +1258,14 @@ def _never_started(db, row) -> bool:
 
 def _run_held_by(row) -> str:
   """Where an agent finds the review run holding a PR, and how that run is let go (pr_machine.job_busy)."""
-  return (f"Review run {row.id} in chat {row.chat_id} holds it; ask that chat to release its run "
-          f"(POST {reviews.run_endpoint(row)}/release).")
+  return (f"Review run {row.id} in chat {row.chat_id} holds it. If that run can no longer continue, "
+          f"ask its chat to release it (POST {reviews.run_endpoint(row)}/release).")
+
+
+def _stopped_words(row) -> str:
+  """How the owner is told the run ended: released by its own chat, or stopped."""
+  stop = (row.outcomes_json or {}).get(REVIEW_STOP_KEY) or {}
+  return "This review was released by its own chat" if stop.get("released_by_owning_chat") else "This review was stopped"
 
 
 def _named_respond(job: dict) -> dict:
@@ -1534,8 +1540,8 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
   """
   row = _row(db, app_id, run_id, principal)
   if principal.delegation_id is not None or principal.chat_id != row.chat_id:
-    raise HTTPException(403, "Only this review's owning conversation may release it. "
-                             "From another chat, stop it instead.")
+    raise HTTPException(403, "Only this review's owning conversation may release it; ask that "
+                             "conversation (a helper: its parent) to release it.")
   require_account_owner(principal)
   async with chat_queue.get_transition_lock(f"review-admission:{run_id}"):
     db.rollback()  # the turn may have ended while this waited for the lock
@@ -1589,7 +1595,7 @@ def _owner_decision_authority(db, row):
   """Re-prove the run is live for an owner decision; the agent is not involved."""
   db.refresh(row)
   if _review_stop_requested(row):
-    raise HTTPException(409, "This review was stopped. Nothing was sent to GitHub.")
+    raise HTTPException(409, f"{_stopped_words(row)}. Nothing was sent to GitHub.")
   _assert_app_current(db, row.app_id, row.app_nonce)
 
 
