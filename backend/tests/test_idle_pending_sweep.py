@@ -309,12 +309,8 @@ def test_idle_pending_sweep_finds_queues_without_reading_transcripts(monkeypatch
   page cache. The candidate query goes through the partial pending-queue index
   and still finds the one real queue among empty ones.
   """
-  from app import schema_migrations
-
-  # Both indexes exist on a real install; without ANALYZE statistics SQLite
+  # Both indexes exist (models.Chat); without ANALYZE statistics SQLite
   # otherwise prefers the drawer index's deleted_at equality.
-  schema_migrations._add_chat_drawer_covering_index(engine)
-  schema_migrations._add_chat_pending_queue_index(engine)
   chat_id = "idle-indexed-pending"
   _seed_pending(chat_id, age_secs=180)
   db = SessionLocal()

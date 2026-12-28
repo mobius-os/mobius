@@ -227,6 +227,19 @@ class Chat(Base):
       "ix_chats_prompt_unsnapshotted", "created_at", "id",
       sqlite_where=text("system_prompt_snapshot_id IS NULL"),
     ).ddl_if(dialect="sqlite"),
+    # Covering indexes: the drawer (routes/chats) and an app's chat list
+    # (GET /api/app-chats) read only these columns, so SQLite answers them
+    # from the index without reading the wide rows.
+    Index(
+      "ix_chats_drawer_v2", "deleted_at", "id", "title", "updated_at",
+      "activity_at", "pinned_at", "archived_at", "created_by_app_id",
+      "has_messages", "pending_question_id", "project_id", "agent_settings_json",
+    ).ddl_if(dialect="sqlite"),
+    Index(
+      "ix_chats_app_list", "created_by_app_id", "deleted_at", "id", "title",
+      "title_locked", "created_at", "updated_at", "activity_at", "has_messages",
+      "pending_question_id", "provider", "agent_settings_json", "agent_access",
+    ).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
@@ -2180,6 +2193,16 @@ class OwnerInputRequest(Base):
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
+_PENDING_CLAIM = (
+  "target_kind='claim_acquisition' AND resolved_at IS NULL AND result_disposition IS NULL "
+  "AND withdrawn_at IS NULL AND owner_suppressed_at IS NULL"
+)
+_PENDING_DELIVERY = (
+  "resolved_at IS NOT NULL AND result_disposition IS NULL AND withdrawn_at IS NULL "
+  "AND owner_suppressed_at IS NULL"
+)
+
+
 class GoalDependency(Base):
   """One Goal's durable subscription to an exact external acquisition/card.
 
@@ -2195,6 +2218,11 @@ class GoalDependency(Base):
           "target_acquisition_id", unique=True,
           sqlite_where=text("target_kind = 'claim_acquisition' AND result_disposition IS NULL AND withdrawn_at IS NULL"),
           postgresql_where=text("target_kind = 'claim_acquisition' AND result_disposition IS NULL AND withdrawn_at IS NULL")),
+    # Live claim sources and owed results, without scanning follow history.
+    Index("ix_goal_dependencies_pending_claims", "id",
+          sqlite_where=text(_PENDING_CLAIM), postgresql_where=text(_PENDING_CLAIM)),
+    Index("ix_goal_dependencies_pending_delivery", "waiting_chat_id", "id",
+          sqlite_where=text(_PENDING_DELIVERY), postgresql_where=text(_PENDING_DELIVERY)),
   )
 
   id = Column(String(64), primary_key=True)
@@ -2618,6 +2646,10 @@ class Notification(Base):
   icon = Column(Text, nullable=True)
   target = Column(Text, nullable=True)
   actions = Column(JSON, nullable=True)
+  tag = Column(String(128), nullable=True)
+  # {"steps": [...], "current": n} while the work it reports is running; the
+  # next send with this tag then updates the row (see push.py).
+  progress = Column(JSON(none_as_null=True), nullable=True)
   sent_at = Column(DateTime, default=lambda: datetime.now(UTC))
   clicked_at = Column(DateTime, nullable=True)
   # Explicitly marked read in the notification panel (individually or in bulk).

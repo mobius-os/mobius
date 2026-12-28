@@ -12,7 +12,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
-from app import memory, models, questions, schema_migrations
+from app import memory, models, questions
 from app.pending_questions import PendingQuestion
 from app.recovery_notifications import recovery_resource_generation
 from sqlalchemy import event
@@ -879,7 +879,6 @@ def test_chat_list_projects_summaries_without_hydrating_transcripts(
     if "FROM chats" in statement:
       drawer_selects.append((statement, parameters))
 
-  schema_migrations._add_chat_archive(db.get_bind())
   event.listen(models.Chat, "load", on_load)
   event.listen(db.get_bind(), "before_cursor_execute", capture_sql)
   try:

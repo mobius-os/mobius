@@ -12,7 +12,7 @@ import pytest
 
 from app import main as main_module
 from app.data_floor import (
-  FLOOR_COMMIT, FLOOR_MIGRATIONS, FLOOR_VERSION, data_floor_refusal,
+  FLOOR_COMMIT, FLOOR_MIGRATIONS, FLOOR_VERSION, data_floor_refusal, holds_saved_data,
 )
 
 FIRST_ID = min(FLOOR_MIGRATIONS)
@@ -88,8 +88,8 @@ def test_the_frozen_ids_are_what_a_database_at_the_floor_holds():
 
 def test_a_database_this_version_creates_meets_the_floor(tmp_path, monkeypatch):
   """A new install's ledger must hold every floor ID, or its next start is
-  refused. Today running each migration records it; a change that deletes
-  migrations must record their IDs another way (COMPATIBILITY.md)."""
+  refused. Their migrations are deleted, so run_migrations records them once
+  the baseline schema is in place (COMPATIBILITY.md)."""
   from sqlalchemy import create_engine
   from app import models
   from app.schema_migrations import run_migrations
@@ -104,6 +104,8 @@ def test_a_database_this_version_creates_meets_the_floor(tmp_path, monkeypatch):
     recorded = {version for (version,) in connection.execute(
       "SELECT version FROM schema_migrations"
     )}
+    # A first start cut off before the floor is recorded has to look unused.
+    assert not holds_saved_data(connection.execute)
   assert FLOOR_MIGRATIONS <= recorded
 
 
@@ -123,6 +125,18 @@ def test_a_first_start_cut_off_during_its_migrations_can_continue(tmp_path):
   for name, ledger in (("no-ledger.db", None), ("part.db", {FIRST_ID})):
     path = _database(tmp_path / name, ledger, owned=False)
     assert data_floor_refusal(_url(path)) is None
+
+
+@pytest.mark.parametrize("table", ["chats", "received_project_invites", "a table"])
+def test_saved_data_without_an_owner_is_not_a_new_install(tmp_path, table):
+  """Part of a backup: recording the ledger would hide the work it lacks."""
+  for name, ledger in (("no-ledger.db", None), ("part.db", {FIRST_ID})):
+    path = _database(tmp_path / name, ledger, owned=False)
+    with sqlite3.connect(path) as connection:
+      connection.execute(f'CREATE TABLE "{table}" (id TEXT PRIMARY KEY)')
+      assert data_floor_refusal(_url(path)) is None
+      connection.execute(f"INSERT INTO \"{table}\" VALUES ('kept')")
+    assert data_floor_refusal(_url(path)).reason == "data_floor_not_met"
 
 
 def test_the_exact_floor_ledger_passes(tmp_path):
@@ -226,6 +240,25 @@ def test_a_database_it_cannot_read_is_refused(tmp_path):
   assert refusal.reason == "database_not_checked"
   assert refusal.message.startswith("This Möbius could not read its database")
   assert path.read_bytes() == b"not a database" * 100
+
+
+def test_an_immutable_read_that_fails_is_tried_once_more_read_only(tmp_path, monkeypatch):
+  """A writer may create the log between the check for it and the read."""
+  from app import data_floor
+
+  path = _database(tmp_path / "v004.db", FLOOR_MIGRATIONS)
+  opened = []
+  connect = sqlite3.connect
+
+  def flaky(target, **kwargs):
+    opened.append(target.rpartition("?")[2])
+    if target.endswith("immutable=1"):
+      raise sqlite3.DatabaseError("database disk image is malformed")
+    return connect(target, **kwargs)
+
+  monkeypatch.setattr(data_floor.sqlite3, "connect", flaky)
+  assert data_floor_refusal(_url(path)) is None
+  assert opened == ["mode=ro&immutable=1", "mode=ro"]
 
 
 def test_a_database_other_than_an_sqlite_file_is_refused():

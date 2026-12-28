@@ -3,10 +3,8 @@ import asyncio
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, inspect, text
 
 from app import contribution_review_runs as domain, models
-from app import schema_migrations
 from app.deps import Principal
 from app.routes import contribution_reviews as routes
 from tests.test_contribution_review_runs import ITEM, CHECKS, REPO, PULL, TARGET, setup, report, snapshot_owning_chat, settle_fixture_review
@@ -480,24 +478,6 @@ def test_real_gh_graphql_5xx_no_data_remains_unknown(tmp_path, monkeypatch):
   assert classify_dispatch_error(uncertain.value).state == "unknown"
 
 
-@pytest.mark.parametrize("nonce_nullable", [False, True])
-def test_core_migration_upgrades_legacy_strict_table_shape(tmp_path, nonce_nullable):
-  eng = create_engine(f"sqlite:///{tmp_path / 'old-review.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE schema_migrations (version VARCHAR(128) PRIMARY KEY, applied_at TIMESTAMP)"))
-    nullable = "" if nonce_nullable else " NOT NULL"
-    conn.execute(text("CREATE TABLE contribution_review_runs (id VARCHAR(64) PRIMARY KEY, app_id INTEGER NOT NULL, app_nonce VARCHAR(64)" + nullable + ", request_id VARCHAR(64), owner_id INTEGER)"))
-    conn.execute(text("INSERT INTO contribution_review_runs VALUES ('old-run', 2, 'old-nonce', 'old-request', 1)"))
-  schema_migrations._allow_core_contribution_review_runs(eng)
-  schema_migrations._allow_core_contribution_review_runs(eng)
-  cols = {col["name"]: col for col in inspect(eng).get_columns("contribution_review_runs")}
-  assert cols["app_id"]["nullable"] and cols["app_nonce"]["nullable"]
-  assert "options_json" in cols
-  with eng.connect() as conn:
-    assert conn.execute(text("SELECT id, app_id, app_nonce FROM contribution_review_runs")).one() == ("old-run", 2, "old-nonce")
-    assert conn.execute(text("SELECT count(*) FROM schema_migrations")).scalar_one() == 0
-
-
 def test_canonical_cli_freezes_takeover_scope_in_request_identity(monkeypatch):
   monkeypatch.setattr(cli, "inspect_pr", lambda ref: {**ITEM, "title": "Safe change", "url": "https://github.com/example/project/pull/7"})
   snapshot = {"review_prompt": "Review", "fix_prompt": "Fix", "merge_prompt": "Merge",
@@ -509,25 +489,6 @@ def test_canonical_cli_freezes_takeover_scope_in_request_identity(monkeypatch):
   assert start_body(frozen)["confirmation_scope"] == "named_pr_repairs_and_reviewed_successors"
   with pytest.raises(ValueError):
     verify_selection({**frozen, "confirmation_scope": "broader-scope"})
-
-
-def test_core_migration_preserves_exact_post_0079_nullable_shape(tmp_path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'post-0079.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE schema_migrations (version VARCHAR(128) PRIMARY KEY, applied_at TIMESTAMP)"))
-    conn.execute(text("INSERT INTO schema_migrations VALUES ('0079_core_contribution_review_runs', CURRENT_TIMESTAMP)"))
-    conn.execute(text("CREATE TABLE contribution_review_runs (id VARCHAR(64) PRIMARY KEY, app_id INTEGER, app_nonce VARCHAR(64), owner_id INTEGER NOT NULL, request_id VARCHAR(64) NOT NULL, options_json JSON)"))
-    conn.execute(text("CREATE UNIQUE INDEX uq_contribution_review_runs_core_request ON contribution_review_runs (owner_id, request_id) WHERE app_id IS NULL"))
-    conn.execute(text("INSERT INTO contribution_review_runs VALUES ('core-run', NULL, NULL, 1, 'same-request', '{}')"))
-    before = conn.execute(text("SELECT type, name, sql FROM sqlite_master WHERE tbl_name='contribution_review_runs' ORDER BY type, name")).all()
-  schema_migrations._allow_core_contribution_review_runs(eng)
-  schema_migrations._allow_core_contribution_review_runs(eng)
-  with eng.begin() as conn:
-    assert conn.execute(text("SELECT type, name, sql FROM sqlite_master WHERE tbl_name='contribution_review_runs' ORDER BY type, name")).all() == before
-    assert conn.execute(text("SELECT id, options_json FROM contribution_review_runs")).one() == ("core-run", "{}")
-    from sqlalchemy.exc import IntegrityError
-    with pytest.raises(IntegrityError):
-      conn.execute(text("INSERT INTO contribution_review_runs VALUES ('duplicate', NULL, NULL, 1, 'same-request', '{}')"))
 
 
 def test_canonical_cli_freezes_the_takeover_reason_and_never_a_ready_scope(monkeypatch):

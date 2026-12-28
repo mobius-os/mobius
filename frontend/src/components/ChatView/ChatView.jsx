@@ -670,6 +670,12 @@ export default function ChatView({
   // retries activation and the draft stays. Nothing sends before it settles.
   const activationFailed = activationPhase === 'error'
   const liveControls = liveControlsReady(activationPhase, activationSettled)
+  // The chat this copy caught up on as it returned from hidden (see
+  // adoptSavedRuntime). Its turn controls keep their place while the check
+  // runs, disabled, instead of turning into the microphone and back.
+  const [caughtUpChatId, setCaughtUpChatId] = useState(null)
+  const showTurnControls = liveControls.stop
+    || (activationPhase === 'pending' && caughtUpChatId === activationIdentity)
   const acceptCachedReadingCoordinate = useCallback(() => {
     // The scroll owner has proved the exact nested part against committed DOM.
     setInitialEntryPhase(current => (
@@ -2665,6 +2671,69 @@ export default function ChatView({
     void connectToStream(true)
   }, [connectToStream, connectionError, isStreamingRef])
 
+  // The same chat can stay mounted twice, one copy per workspace world, and a
+  // hidden copy is not updated. Everything a copy shows besides its transcript
+  // is therefore as old as its last visit when it returns; this takes it from
+  // the cache the painted copy keeps current. The activation read still follows
+  // and stays the authority: nothing acts on this until it settles.
+  const adoptSavedRuntime = (saved) => {
+    const transition = inspectRuntimeSnapshot(saved)
+    if (!transition.adopt) return
+    commitRuntimeSnapshot(transition)
+    setCaughtUpChatId(activationIdentity)
+    const running = !!saved.running
+    setServerRunningLocalState(running)
+    setActiveAssistantMessageId(saved.activeAssistantMessageId)
+    setRecoveryRunId(saved.recoveryRunId || null)
+    setGoalPresentationLocalState(saved.goal)
+    setArmedWaits(saved.waits || [])
+    setServerHandoff(saved.handoff || null)
+    setBackgroundHelpers(normalizeBackgroundHelpers(saved.background_helpers))
+    if (applyOwnerProjection(saved)) setLiveQuestionId(saved.pending_question_id || null)
+    // Only a server read counts as fresh (see ownerProjectionFresh).
+    setOwnerProjectionFresh(false)
+    pendingQueue.hydrateFromTranscript(
+      saved.pending_messages, saved.messages, saved.pending_revision,
+    )
+    if (running) {
+      setSending(true)
+      return
+    }
+    setSending(false)
+    sendingRef.current = false
+    // The turn this copy last showed ended while it was hidden. Its reply is in
+    // the saved transcript now, so the live frame must not be drawn beside it. A
+    // copy that keeps its own rows lacks that reply, so it keeps whatever frame
+    // it has until the read.
+    if (returnedFrameRef.current != null) return
+    retireUnownedRuntimeStream({ running, pendingQuestionId: saved.pending_question_id })
+  }
+  const adoptSavedRuntimeRef = useRef(adoptSavedRuntime)
+  adoptSavedRuntimeRef.current = adoptSavedRuntime
+
+  // The painted copy keeps the cache current except for what only its stream
+  // and its own sends told it. It adds that as it leaves: a layout cleanup, so
+  // it lands before the arriving copy's layout effect below reads the cache.
+  const { confirmedQueue } = pendingQueue
+  useLayoutEffect(() => {
+    if (hidden || provisionalNewChat) return undefined
+    return () => {
+      // A copy that never settled learned nothing the cache lacks.
+      if (!hiddenRef.current || !activationSettledRef.current) return
+      const queryKey = chatMessagesQueryKey(chatId)
+      const cached = queryClient.getQueryData(queryKey)
+      // Another pane's copy may have read the server since this one did.
+      const cacheIsNewer = runtimeSnapshot(cached)?.revision > runtimeSnapshotRef.current?.revision
+      updateChatRuntimeCache(queryClient, queryKey, {
+        ...(!cacheIsNewer && {
+          running: sendingRef.current || isStreamingRef.current || serverRunningRef.current,
+          activeAssistantMessageId: activeAssistantMessageIdRef.current,
+        }),
+        ...confirmedQueue(cached?.pending_revision),
+      })
+    }
+  }, [chatId, confirmedQueue, hidden, isStreamingRef, provisionalNewChat, queryClient])
+
   const wasHiddenRef = useRef(hidden)
   useLayoutEffect(() => {
     const becameVisible = wasHiddenRef.current && !hidden
@@ -2690,12 +2759,14 @@ export default function ChatView({
       entryState = chatCacheEntryState(saved)
       if (entryState !== 'missing') returnedFrameRef.current = String(chatId)
     }
+    if (saved) adoptSavedRuntimeRef.current(saved)
+    // The activation effect below checks it, but only after this commit.
+    setActivationPhase('pending')
     if (entryState === 'missing') return
     if (returnedFrameRef.current == null) {
       applyMessagesToView(saved.messages, Number.isInteger(saved.offset) ? saved.offset : 0)
       setHasUnloadedNewer(hasUnloadedNewerMessages(saved))
     }
-    setActivationPhase('pending')
     setLoading(false)
     setInitialEntryPhase(cacheEntryPhase(entryState))
   }, [
@@ -5736,6 +5807,9 @@ export default function ChatView({
   async function steerRows(steerRowsList, { pressIntent = null } = {}) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
+    // Until the activation read settles, the turn and queue shown may be saved
+    // ones. Read here, after the callers' waits, so an early tap still counts.
+    if (!liveControlsReady(activationPhaseRef.current, activationSettledRef.current).stop) return
     // The steered rows leave the tray on the live stream's split event, which
     // only an attached window receives.
     const latestFailure = await installLatestBeforeSend()
@@ -7784,7 +7858,7 @@ export default function ChatView({
             inComposerSaving={!!queuedInComposer?.saving}
             onSteerOne={handleSteerOne}
             steerActive={turnActive && !hasPendingQuestion && deliveryReady}
-            steerBusy={steerBusy}
+            steerBusy={steerBusy || !liveControls.stop}
             turnActive={turnActive}
             online={online}
             restarting={restartPending}
@@ -7837,19 +7911,21 @@ export default function ChatView({
             ? handleProvisionalNewChatSubmit
             : handleSubmitSteer}
           inputRef={inputRef}
-          // Stop shows only on runtime truth: before it, the slot keeps the
-          // disabled Send/mic, so a saved frame cannot stop or send a queue.
-          sending={liveControls.stop && composerBusy}
+          // Stop and Steer act only on runtime truth, so a saved frame cannot
+          // stop or send a queue: before it, the slot keeps the disabled
+          // Send/mic, or the disabled Stop/Steer of a copy that caught up.
+          sending={showTurnControls && composerBusy}
+          stopReady={liveControls.stop}
           listening={listening}
           listeningRef={listeningRef}
           onManualVoiceEdit={acceptManualEdit}
           onToggleVoice={toggleVoice}
-          onStop={stopComposerWork}
+          onStop={() => { if (liveControls.stop) stopComposerWork() }}
           onSendQueue={sendHeldQueue}
           onSteer={handleSteer}
           canSteer={canSteer}
           showSteer={showSteer}
-          steerReady={!steerBusy}
+          steerReady={!steerBusy && liveControls.stop}
           canRequestSteer={canRequestSteer}
           canSubmitSteer={canSubmitSteer}
           sendFailure={sendFailure}
@@ -7861,7 +7937,7 @@ export default function ChatView({
             || providerSwitching
             || !!newChatSession?.submitted
           }
-          questionBlocked={liveControls.stop && hasPendingQuestion && !localAnswerIntents.some(record => record.body?.question_id === answerableQuestionId)}
+          questionBlocked={showTurnControls && hasPendingQuestion && !localAnswerIntents.some(record => record.body?.question_id === answerableQuestionId)}
           pendingFiles={pendingFiles}
           onAddFiles={uploadGate.addFiles}
           onRemoveFile={handleComposerRemoveFile}

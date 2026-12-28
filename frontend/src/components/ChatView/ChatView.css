@@ -3909,8 +3909,11 @@
      the theme's border and surface colours vanish against that fill, so they
      are drawn from the text colour over it. */
   --composer-popover-line: color-mix(in srgb, var(--text) 12%, transparent);
-  --composer-popover-hover: color-mix(in srgb, var(--composer-panel), var(--text) 7%);
-  --composer-popover-tile: color-mix(in srgb, var(--composer-panel), var(--text) 5%);
+  --composer-popover-hover: color-mix(in srgb, var(--composer-panel) 93%, var(--text));
+  --composer-popover-tile: color-mix(in srgb, var(--composer-panel) 95%, var(--text));
+  /* A row's grey second line, darkened while that row is hovered so it still
+     reads at 4.5:1 on the darker hover fill. */
+  --composer-popover-sub-hover: color-mix(in srgb, var(--muted) 70%, var(--text));
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
@@ -3978,8 +3981,10 @@
 }
 
 .composer-popover__row:hover { background: var(--composer-popover-hover); }
+.composer-popover__row:hover .composer-popover__row-sub { color: var(--composer-popover-sub-hover); }
 @media (hover: hover) and (pointer: fine) {
   .composer-popover .model-option:not(.model-option--selected):hover { background: var(--composer-popover-hover); }
+  .composer-popover .model-option:not(.model-option--selected):hover .model-option__sub { color: var(--composer-popover-sub-hover); }
 }
 
 .composer-popover__row-icon {
@@ -4202,6 +4207,10 @@
 .chat__attach-card--error {
   border-color: color-mix(in srgb, var(--danger) 55%, transparent);
 }
+/* In the see-through field a card's fill nearly matches the field's, so a
+   file or image card's edge is drawn from the text colour, like the field's
+   own rim. A failed upload keeps its danger edge, its only visible error cue. */
+.chat__pill .chat__attach-card:not(.chat__attach-card--error) { border-color: color-mix(in srgb, var(--text) 13%, transparent); }
 
 .chat__attach-card-preview-error {
   width: 100%;

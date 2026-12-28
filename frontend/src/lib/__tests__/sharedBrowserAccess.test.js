@@ -1,4 +1,4 @@
-/* The invitation and workspace never use owner URL or storage state. */
+/* Shared-browser admission and workspace never use owner URL or storage state. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { consumeSharedBrowserEntry, watchSharedBrowserEntries } from '../sharedBrowserInvite.js'
@@ -17,20 +17,23 @@ import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook
 import { persistActiveNavigation, readStoredChatId } from '../navigationPersistence.js'
 import { resolveInitialNav } from '../resolveInitialNav.js'
 
-test('invitation is returned once from a fragment and removed from the URL', () => {
+test('a retired link invitation is stripped from the URL and admits nothing', () => {
   const calls = []
   const location = { hash: '#invite=secret%2Bvalue', pathname: '/shell/shared', search: '' }
   const history = { state: { x: 1 }, replaceState: (...args) => calls.push(args) }
-  assert.deepEqual(consumeSharedBrowserEntry(location, history), { kind: 'invite', value: 'secret+value' })
+  assert.equal(consumeSharedBrowserEntry(location, history), null)
   assert.deepEqual(calls, [[history.state, '', '/shell/shared']])
+  // Beside a real hint it is ignored like any unknown name.
+  location.hash = '#invite=secret&account-finalize=flow'
+  assert.deepEqual(consumeSharedBrowserEntry(location, history), { kind: 'account', value: 'flow' })
 })
 
-test('invitation is not read from a query parameter', () => {
+test('an admission hint is not read from a query parameter', () => {
   const history = { replaceState: () => assert.fail('should not rewrite URL') }
-  assert.equal(consumeSharedBrowserEntry({ hash: '', pathname: '/shell/shared', search: '?invite=secret' }, history), null)
+  assert.equal(consumeSharedBrowserEntry({ hash: '', pathname: '/shell/shared', search: '?account-finalize=flow' }, history), null)
 })
 
-test('same-document invitation hash is stripped and admitted for fresh consent exactly once', () => {
+test('same-document admission hash is stripped and admitted exactly once', () => {
   const listeners = new Map()
   const calls = []
   const location = { pathname: '/shell/shared', search: '', hash: '', href: 'https://mobius.test/shell/shared' }
@@ -46,14 +49,17 @@ test('same-document invitation hash is stripped and admitted for fresh consent e
       if (listeners.get(name) === handler) listeners.delete(name)
     },
   }
-  const acceptedForConsent = []
-  const stop = watchSharedBrowserEntries(win, invite => acceptedForConsent.push(invite))
-  location.hash = '#invite=second%2Bgrant'
+  const admitted = []
+  const stop = watchSharedBrowserEntries(win, entry => admitted.push(entry))
+  location.hash = '#invite=retired-link'
   listeners.get('hashchange')()
-  assert.deepEqual(calls, ['/shell/shared'])
-  assert.deepEqual(acceptedForConsent, [{ kind: 'invite', value: 'second+grant' }])
+  assert.deepEqual(admitted, [])
+  location.hash = '#account-finalize=second%2Bflow'
   listeners.get('hashchange')()
-  assert.deepEqual(acceptedForConsent, [{ kind: 'invite', value: 'second+grant' }])
+  assert.deepEqual(calls, ['/shell/shared', '/shell/shared'])
+  assert.deepEqual(admitted, [{ kind: 'account', value: 'second+flow' }])
+  listeners.get('hashchange')()
+  assert.deepEqual(admitted, [{ kind: 'account', value: 'second+flow' }])
   stop()
   assert.equal(listeners.has('hashchange'), false)
 })
@@ -152,13 +158,13 @@ test('unavailable sessionStorage falls back to isolated document memory, never o
   }
 })
 
-test('account finalization is document-local, URL-stripped, and distinct from invitation consent', () => {
+test('account finalization is document-local and URL-stripped', () => {
   const paths = []
   const history = { replaceState: (_state, _title, path) => paths.push(path) }
   const entry = consumeSharedBrowserEntry({ hash: '#account-finalize=flow-123', pathname: '/shell/shared', search: '' }, history)
   assert.deepEqual(entry, { kind: 'account', value: 'flow-123' })
   assert.deepEqual(paths, ['/shell/shared'])
-  for (const hash of ['#account-finalize', '#invite=x&account-finalize=y', '#account-finalize=x&account-finalize=y']) {
+  for (const hash of ['#account-finalize', '#account-leave=x&account-finalize=y', '#account-finalize=x&account-finalize=y']) {
     assert.deepEqual(consumeSharedBrowserEntry({ hash, pathname: '/shell/shared', search: '' }, history), { kind: 'invalid' })
   }
 })

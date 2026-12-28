@@ -138,8 +138,8 @@ def test_account_recipient_handle_uses_existing_issuer_hyphen_contract(client, d
 
 def test_cross_site_callback_defers_cookie_switch_until_same_origin_finalization(account_flow, db):
     client, owner, _, _, respond, callback = account_flow
-    previous_grant, invitation = link_grant(db, owner, 'Previous person')
-    previous_secret, previous_session, _, _ = access.redeem_invitation(db, invitation)
+    previous_grant, previous_secret = link_grant(db, owner, 'Previous person')
+    previous_session = db.query(access.BrowserAccessSession).filter_by(grant_id=previous_grant.id).one()
     # Cross-site callback deliberately lacks the old SameSite=Strict cookie.
     respond()
     verified = callback()
@@ -201,20 +201,3 @@ def test_unlink_retains_retry_until_remote_command_stop_is_confirmed(client, aut
     assert grant.revoked_at is not None
     assert grant.remote_status == ("revoked" if directory_status == 204 else "cleanup_pending")
     assert db.get(models.IdentityAccountLink, owner.id) is not None
-
-
-def test_account_migration_preserves_legacy_grant_and_is_idempotent(tmp_path):
-    from sqlalchemy import create_engine, inspect, text
-    from app.schema_migrations import _add_browser_account_grants
-    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE browser_access_grants (id VARCHAR(64) PRIMARY KEY, label TEXT, epoch INTEGER)"))
-        conn.execute(text("INSERT INTO browser_access_grants VALUES ('legacy', 'Existing recipient', 4)"))
-    _add_browser_account_grants(engine)
-    _add_browser_account_grants(engine)
-    with engine.connect() as conn:
-        row = conn.execute(text("SELECT id, label, epoch, kind, issuer, subject FROM browser_access_grants")).one()
-        assert tuple(row) == ('legacy', 'Existing recipient', 4, 'invitation', None, None)
-    pending = {c['name'] for c in inspect(engine).get_columns('browser_account_pending')}
-    assert pending == set(access.BrowserAccountPending.__table__.columns.keys())
-    engine.dispose()

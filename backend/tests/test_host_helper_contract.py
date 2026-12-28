@@ -9,6 +9,11 @@ import pytest
 HARNESS = Path(__file__).parents[2] / "scripts/test-host-helper.sh"
 
 
+def test_the_harness_parses():
+  # The other tests run only parts of it, and most changes merge without a full run.
+  subprocess.run(["/bin/bash", "-n", str(HARNESS)], check=True)
+
+
 @pytest.mark.parametrize("previous,target", [
   ("main", "b" * 40), ("a" * 40, "b" * 40 + '\"'), ("a" * 40, "a" * 40),
 ])
