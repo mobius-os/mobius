@@ -8679,6 +8679,19 @@ def _add_chat_run_room(eng) -> None:
         ), {"project": project_id, "chat": chat_id, "run": start["run"]})
 
 
+def _add_notification_progress(eng) -> None:
+  """Let one history row follow running work (models.Notification.progress)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "notifications" not in sa_inspect(eng).get_table_names():
+    return
+  columns = {c["name"] for c in sa_inspect(eng).get_columns("notifications")}
+  with eng.begin() as conn:
+    for name, kind in (("tag", "VARCHAR(128)"), ("progress", "JSON")):
+      if name not in columns:
+        conn.execute(text(f"ALTER TABLE notifications ADD COLUMN {name} {kind} NULL"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8852,6 +8865,7 @@ _SCHEMA_MIGRATIONS = (
   ("0144_chat_room_start", _add_chat_room_start),
   ("0145_goal_room_texts", _add_goal_room_texts),
   ("0146_chat_run_room", _add_chat_run_room),
+  ("0147_notification_progress", _add_notification_progress),
 )
 
 

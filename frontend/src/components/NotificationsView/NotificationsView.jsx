@@ -14,7 +14,7 @@ import {
   pointerSelectionChangedWithin,
   textSelectionSnapshot,
 } from '../../lib/selectableTextControl.js'
-import { formatRelativeTime, iconKindForSource, mergeNotificationRows } from './notificationsModel.js'
+import { formatRelativeTime, iconKindForSource, mergeNotificationRows, notificationButtons, notificationProgress } from './notificationsModel.js'
 import ApprovalsScreen, { ApprovalsLine } from './ApprovalsScreen.jsx'
 import './NotificationsView.css'
 
@@ -24,6 +24,18 @@ const ICONS = {
   chat: Chat,
   app: Grid,
   default: Bell,
+}
+
+// Where running work stands. It sits inside the row's own button, so it is
+// spans, and a screen reader hears one sentence instead of every step.
+function Progress({ steps, current }) {
+  return (
+    <span className="notifications__steps" role="img" aria-label={`Step ${current} of ${steps.length}: ${steps[current - 1]}`}>
+      {steps.map((step, index) => (
+        <span key={index} className={index + 1 < current ? 'is-done' : index + 1 === current ? 'is-now' : undefined}>{step}</span>
+      ))}
+    </span>
+  )
 }
 
 // A deliberately small shell preview, not a new navigation world. TRUST:
@@ -272,6 +284,8 @@ export default function NotificationsView({
           {rows.map((n) => {
             const nav = parseNotificationTarget(n.target)
             const recovery = notificationRecoveryAction(n)
+            const progress = notificationProgress(n)
+            const buttons = notificationButtons(n)
             const recoveryStatus = recoveryState[n.id]
             const unavailableLabel = recovery && (
               recoveryStatus === 'done' ? 'Restored' : (
@@ -301,6 +315,7 @@ export default function NotificationsView({
                   {n.body ? (
                     <span className="notifications__row-body">{n.body}</span>
                   ) : null}
+                  {progress ? <Progress {...progress} /> : null}
                   {n.sessionAction || n.actionStatus || n.actionError ? (
                     <span className="notifications__recovery">
                       {n.sessionAction ? (
@@ -353,6 +368,9 @@ export default function NotificationsView({
                 </span>
               </>
             )
+            const markOpened = () => {
+              if (!n.read_at && onMarkRead) void onMarkRead(n.id).catch(() => {})
+            }
             return (
               <li key={n.id} className={`notifications__row-item${!n.read_at ? ' notifications__row-item--unread' : ''}`}>
                 <div className="notifications__row-shell">
@@ -373,7 +391,7 @@ export default function NotificationsView({
                             event.currentTarget,
                           )
                         ) return
-                        if (!n.read_at && onMarkRead) void onMarkRead(n.id).catch(() => {})
+                        markOpened()
                         onOpenTarget?.(nav)
                       }}
                     >
@@ -382,6 +400,14 @@ export default function NotificationsView({
                   ) : (
                     <div className={`notifications__row${n.variant === 'error' ? ' notifications__row--error' : ''}`}>{body}</div>
                   )}
+                  {buttons.length ? (
+                    <div className="notifications__buttons">
+                      {buttons.map(button => (
+                        <button key={button.action} type="button" className="notifications__recovery-action"
+                          onClick={() => { markOpened(); onOpenTarget?.(button.nav) }}>{button.title}</button>
+                      ))}
+                    </div>
+                  ) : null}
                   <button
                     type="button"
                     className="notifications__dismiss"

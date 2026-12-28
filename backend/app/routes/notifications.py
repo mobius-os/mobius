@@ -130,6 +130,7 @@ def send_notification(
     target=body.target,
     actions=actions_list,
     tag=body.tag,
+    progress=body.progress.model_dump() if body.progress else None,
   )
   return {"id": notification_id}
 

@@ -206,6 +206,19 @@ def tap_url(target: str | None) -> str:
   return origin + target
 
 
+def _running_notification(
+  db: Session, owner_id: int, source_type: str, source_id: str | None, tag: str,
+) -> models.Notification | None:
+  """The source's row under this tag whose work has not ended yet."""
+  return db.query(models.Notification).filter(
+    models.Notification.owner_id == owner_id,
+    models.Notification.source_type == source_type,
+    models.Notification.source_id == source_id,
+    models.Notification.tag == tag,
+    models.Notification.progress.is_not(None),
+  ).order_by(models.Notification.sent_at.desc()).first()
+
+
 def _prepare_owner_notification(
   db: Session,
   owner_id: int,
@@ -218,6 +231,7 @@ def _prepare_owner_notification(
   target: str | None = None,
   actions: list[dict] | None = None,
   tag: str | None = None,
+  progress: dict | None = None,
   notification_id: str | None = None,
 ) -> tuple[str, _PreparedPush | None]:
   """Persist and announce one notification, returning optional push work.
@@ -241,27 +255,31 @@ def _prepare_owner_notification(
     - target: in-scope deep-link only — '/shell/?app=<id>',
       '/shell/?chat=<id>' or '/shell/?settings=<section>'.
       Clients treat it as UNTRUSTED and fail closed on anything else.
-    - tag: optional grouping key for the OS notification only (history rows
-      are unaffected). It is namespaced as '<source_type>:<source_id>:<tag>'
-      so a producer can replace only its own earlier pushes.
+    - tag: optional grouping key for the OS notification. It is namespaced as
+      '<source_type>:<source_id>:<tag>' so a producer can replace only its own
+      earlier pushes. History keeps one row per call, except below.
+    - progress: {"steps": [...], "current": n} for work that is still running,
+      with a tag. The next call with that tag, from the same source, updates
+      the row in place; one without progress is the result and ends it.
   """
-  notification_id = notification_id or str(uuid.uuid4())
-  if db.query(models.Notification.id).filter(
+  running = _running_notification(
+    db, owner_id, source_type, source_id, tag,
+  ) if tag and notification_id is None else None
+  notification_id = running.id if running else notification_id or str(uuid.uuid4())
+  if running is None and db.query(models.Notification.id).filter(
     models.Notification.id == notification_id,
   ).first() is not None:
     return notification_id, None
-  notif = models.Notification(
-    id=notification_id,
-    owner_id=owner_id,
-    source_type=source_type,
-    source_id=source_id,
-    title=title,
-    body=body,
-    icon=icon,
-    target=target,
-    actions=actions,
-    sent_at=datetime.now(UTC),
+  notif = running or models.Notification(
+    id=notification_id, owner_id=owner_id,
+    source_type=source_type, source_id=source_id,
   )
+  notif.title, notif.body, notif.icon = title, body, icon
+  notif.target, notif.actions = target, actions
+  notif.tag, notif.progress = tag, progress
+  notif.sent_at = datetime.now(UTC)
+  # News again, however the owner left the previous step.
+  notif.read_at = notif.seen_at = notif.clicked_at = None
   db.add(notif)
   # App background jobs already attribute their success/failure notification
   # to the app. Make that canonical completion edge own the drawer dot too,
@@ -514,6 +532,7 @@ def notify_owner(
   target: str | None = None,
   actions: list[dict] | None = None,
   tag: str | None = None,
+  progress: dict | None = None,
   notification_id: str | None = None,
   later: bool = False,
 ) -> str:
@@ -531,6 +550,7 @@ def notify_owner(
     target=target,
     actions=actions,
     tag=tag,
+    progress=progress,
     notification_id=notification_id,
   )
   if prepared is not None:
@@ -553,6 +573,7 @@ async def notify_owner_async(
   target: str | None = None,
   actions: list[dict] | None = None,
   tag: str | None = None,
+  progress: dict | None = None,
   notification_id: str | None = None,
 ) -> str:
   """Save a notification, then deliver Web Push without blocking the loop."""
@@ -567,6 +588,7 @@ async def notify_owner_async(
     target=target,
     actions=actions,
     tag=tag,
+    progress=progress,
     notification_id=notification_id,
   )
   if prepared is not None:

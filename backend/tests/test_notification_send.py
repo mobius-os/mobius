@@ -156,3 +156,74 @@ def test_app_notification_accepts_same_origin_icon_and_readable_text(client, aut
   assert res.status_code == 200, res.text
   row = client.get("/api/notifications", headers=auth).json()[0]
   assert row["icon"] == "/icons/icon-192.png"
+
+
+def _rows(client, auth):
+  return client.get("/api/notifications", headers=auth).json()
+
+
+STEPS = ["Submitted", "In review", "Live"]
+
+
+def test_running_work_keeps_one_history_row_until_its_result(
+  client, auth, db, sent_pushes,
+):
+  """Each step updates the row and is news again; the result ends the bar."""
+  headers = _app_auth(db, _app(db, "progress-app"))
+
+  def send(title, current=None):
+    response = client.post("/api/notifications/send", headers=headers, json={
+      "title": title, "tag": "review:abc",
+      **({"progress": {"steps": STEPS, "current": current}} if current else {}),
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["id"]
+
+  first = send("Submitted", 1)
+  client.post("/api/notifications/read-all", headers=auth)
+  assert send("In review", 2) == first
+  (row,) = _rows(client, auth)
+  assert (row["title"], row["read_at"]) == ("In review", None)
+  assert row["progress"] == {"steps": STEPS, "current": 2}
+  assert client.get("/api/notifications/new-count", headers=auth).json()["count"] == 1
+
+  assert send("Live") == first
+  (row,) = _rows(client, auth)
+  assert (row["title"], row["progress"]) == ("Live", None)
+  assert [push["title"] for push in sent_pushes] == ["Submitted", "In review", "Live"]
+
+  # The work ended: what comes later under the same tag is separate history.
+  assert send("Submitted again", 1) != first
+  assert len(_rows(client, auth)) == 2
+
+
+def test_only_the_sender_updates_its_running_notification(client, auth, db):
+  """The same tag from another app, or a dismissed row, starts a new one."""
+  progress = {"tag": "job", "progress": {"steps": STEPS, "current": 1}}
+  mine, other = (_app_auth(db, _app(db, slug)) for slug in ("mine-app", "other-app"))
+  for headers in (mine, other):
+    client.post("/api/notifications/send", headers=headers, json={"title": "Started", **progress})
+  assert len(_rows(client, auth)) == 2
+  for row in _rows(client, auth):
+    client.delete(f"/api/notifications/{row['id']}", headers=auth)
+  client.post("/api/notifications/send", headers=mine, json={"title": "Done", "tag": "job"})
+  assert [row["title"] for row in _rows(client, auth)] == ["Done"]
+
+
+def test_a_tag_without_progress_still_keeps_every_row(client, auth):
+  for title in ("First message", "Second message"):
+    client.post("/api/notifications/send", headers=auth, json={"title": title, "tag": "dm:a"})
+  assert len(_rows(client, auth)) == 2
+
+
+@pytest.mark.parametrize("body", [
+  {"progress": {"steps": STEPS, "current": 1}},
+  {"tag": "t", "progress": {"steps": STEPS, "current": 0}},
+  {"tag": "t", "progress": {"steps": STEPS, "current": 4}},
+  {"tag": "t", "progress": {"steps": ["One"], "current": 1}},
+  {"tag": "t", "progress": {"steps": ["a"] * 6, "current": 1}},
+  {"tag": "t", "progress": {"steps": ["a", "x" * 25], "current": 1}},
+])
+def test_progress_that_could_not_be_shown_or_updated_is_rejected(client, auth, body):
+  response = client.post("/api/notifications/send", headers=auth, json={"title": "t", **body})
+  assert response.status_code == 422

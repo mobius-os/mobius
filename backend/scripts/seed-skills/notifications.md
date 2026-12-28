@@ -58,7 +58,8 @@ prose without a request sends nothing and is not a way to wait for the owner.
 Call `notify_owner` with `title` and `body`. It defaults `target` to this chat;
 pass `/shell/?app=APP_ID` to open an app or `/shell/?settings=SECTION` for a
 Settings section, and up to two `actions`
-(`{action, title, target}`, e.g. `open_app` and `open_chat`).
+(`{action, title, target}`, e.g. `open_app` and `open_chat`). The bell shows
+the same buttons, so add one only when it says more than tapping the row does.
 
 Optional `tag` (1-128 chars of `A-Z a-z 0-9 _ . : -`, the same shape as a
 target `intent`) groups pushes about the same thing: a newer push replaces the
@@ -66,9 +67,17 @@ older one on the device instead of stacking. Using the target's intent as the
 tag (`"target": "/shell/?app=ID&intent=dm:alice.example"`, `"tag":
 "dm:alice.example"`) groups notifications per destination. The server scopes
 the tag to the sender, so it can never replace another app's notifications.
-Every send still gets its own history row. An app's push is not sent while the
+Every send still gets its own history row, except while work is running (below).
+An app's push is not sent while the
 shell is visibly showing that app; the bell still records it. Sends are
 rate-limited per sender (each app, each agent chat, the owner).
+
+For work whose steps the owner waits on, `POST /api/notifications/send` also
+takes `progress`: `{"steps": ["Submitted", "In review", "Live"], "current": 2}`
+(2 to 5 short names, counted from 1) with a `tag`. The bell draws the steps, and
+the next send with that tag updates the same row. Send the result without
+`progress`: it ends the bar and keeps the row. A device can't draw a bar in a
+push, so say the step in the text too.
 
 ---
 
