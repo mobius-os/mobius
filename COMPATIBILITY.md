@@ -78,7 +78,7 @@ migration history from growing without end.
    that. Keep the IDs and every ledger row. In that same change, move any
    schema they made that the models cannot declare into `schema_baseline.py`
    (declare indexes on the models). `run_migrations` records the deleted ones
-   once a new database has its baseline, including after an interrupted first
+   once a new database lacks nothing, including after an interrupted first
    start (`test_a_database_this_version_creates_meets_the_floor`), and
    `test_schema_baseline.py` checks that a new database matches an upgraded
    one apart from the leftovers it lists.

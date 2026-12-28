@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app import models
 import app.schema_baseline as baseline
 import app.schema_migrations as migrations
-from app.data_floor import FLOOR_MIGRATIONS
+from app.data_floor import FLOOR_MIGRATIONS, data_floor_refusal
 from app.schema_migrations import run_migrations, schema_migration_history
 
 FLOOR_SCHEMA = Path(__file__).parent / "fixtures" / "schema_v0_0_4.sql"
@@ -67,7 +67,7 @@ def test_a_floor_database_upgrades_to_current_orm(tmp_path, monkeypatch):
   eng.dispose()
 
 
-def test_a_new_database_records_the_floor_then_each_later_migration(tmp_path, monkeypatch):
+def test_a_new_database_runs_each_later_migration_and_records_the_floor(tmp_path, monkeypatch):
   monkeypatch.setenv("DATA_DIR", str(tmp_path))
   eng = _new_database(tmp_path / "new.db")
   ran = []
@@ -80,8 +80,7 @@ def test_a_new_database_records_the_floor_then_each_later_migration(tmp_path, mo
 
   assert ran == CURRENT
   assert schema_migration_history(eng) == first
-  assert set(_versions(eng)[:-len(CURRENT)]) == FLOOR_MIGRATIONS - set(CURRENT)
-  assert _versions(eng)[-len(CURRENT):] == CURRENT
+  assert set(_versions(eng)) == FLOOR_MIGRATIONS | set(CURRENT)
   assert migrations.mapped_schema_gaps(eng) == []
   with eng.connect() as conn:
     triggers = {row[0] for row in conn.exec_driver_sql(
@@ -148,7 +147,7 @@ def test_a_first_start_cut_off_in_the_baseline_records_nothing_and_starts_over(
   eng.dispose()
 
 
-def test_a_first_start_cut_off_after_the_floor_runs_only_what_follows(tmp_path, monkeypatch):
+def test_a_first_start_cut_off_in_a_later_migration_is_not_recorded_until_it_finishes(tmp_path, monkeypatch):
   monkeypatch.setenv("DATA_DIR", str(tmp_path))
   eng = _new_database(tmp_path / "new.db")
   attempts = []
@@ -161,12 +160,32 @@ def test_a_first_start_cut_off_after_the_floor_runs_only_what_follows(tmp_path, 
   monkeypatch.setattr(migrations, "_SCHEMA_MIGRATIONS", (("9000_later", fail_once),))
   with pytest.raises(RuntimeError, match="stopped"):
     run_migrations(eng)
-  assert set(_versions(eng)) == FLOOR_MIGRATIONS
+  assert _versions(eng) == []
+  run_migrations(eng)
+  assert set(_versions(eng)) == FLOOR_MIGRATIONS | {"9000_later"}
   install = []
   monkeypatch.setattr(migrations, "install_baseline", install.append)
   run_migrations(eng)
-  assert install == []  # The floor is recorded, so its baseline is not redone.
-  assert _versions(eng)[-1] == "9000_later" and len(attempts) == 2
+  assert install == [] and len(attempts) == 2  # Finished: nothing is redone.
+  eng.dispose()
+
+
+@pytest.mark.parametrize("recorded", [0, 1, len(FLOOR_MIGRATIONS) - 1])
+def test_a_first_start_the_floor_release_began_can_finish_here(tmp_path, monkeypatch, recorded):
+  """Its tables are the floor's, so they lack what later migrations add."""
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  path = tmp_path / "cut-off.db"
+  with sqlite3.connect(path) as connection:
+    connection.executescript(FLOOR_SCHEMA.read_text(encoding="utf-8"))
+    connection.execute("DELETE FROM schema_migrations WHERE version NOT IN "
+                       "(SELECT version FROM schema_migrations ORDER BY version LIMIT ?)",
+                       (recorded,))
+  assert data_floor_refusal(f"sqlite:///{path}") is None
+  eng = create_engine(f"sqlite:///{path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  assert migrations.mapped_schema_gaps(eng) == []
+  assert set(_versions(eng)) == FLOOR_MIGRATIONS | set(CURRENT)
   eng.dispose()
 
 
@@ -207,8 +226,7 @@ def test_a_database_without_an_owner_but_older_tables_is_refused_not_recorded(tm
   models.Base.metadata.create_all(bind=eng)
   with pytest.raises(RuntimeError, match="database_older_than_floor"):
     run_migrations(eng)
-  assert _versions(eng) == []
-  assert "chat_search_entries" not in inspect(eng).get_table_names()
+  assert not FLOOR_MIGRATIONS & set(_versions(eng)) - set(CURRENT)
   eng.dispose()
 
 

@@ -187,11 +187,12 @@ def run_migrations(eng) -> None:
 
   Boot calls this after ``create_all`` and after the floor check
   (``data_floor``), so the database either holds every floor ID or is new and
-  empty. A new one gets the schema the models do not declare, and only then
-  its ledger the IDs of the deleted migrations: a first start cut off before
-  they are recorded installs it all again (every statement is idempotent); one
-  cut off after runs only what follows. A migration still registered runs even
-  when the floor already includes it.
+  empty. A new one first gets the schema the models do not declare. The IDs of
+  the deleted migrations are recorded last, once nothing is missing: until
+  then, the next start does it all again (every statement is idempotent). That
+  also finishes a first start the floor release began, whose tables still lack
+  what the registered migrations add. Those run even when the floor already
+  includes them.
 
   Each migration remains internally idempotent so a crash before its ledger
   insert safely retries it. The ledger row is committed only after the
@@ -206,25 +207,25 @@ def run_migrations(eng) -> None:
   _ensure_migration_ledger(eng)
   applied = _applied_migrations(eng)
   registered = {version for version, _migration in _SCHEMA_MIGRATIONS}
-  if missing := FLOOR_MIGRATIONS - registered - applied:
-    _record_new_database(eng, missing)
-    applied |= missing
+  missing = FLOOR_MIGRATIONS - registered - applied
+  if missing:
+    _prepare_new_database(eng, missing)
   for version, migration in _SCHEMA_MIGRATIONS:
     if version in applied:
       continue
     migration(eng)
     _record_migration(eng, version)
     applied.add(version)
+  if missing:
+    _record_new_database(eng, missing)
 
 
-def _record_new_database(eng, missing: set[str]) -> None:
-  """Give a new database its baseline, then record the deleted migrations.
+def _prepare_new_database(eng, missing: set[str]) -> None:
+  """Give the tables ``create_all`` made their baseline.
 
-  Its tables are the ones ``create_all`` just made. Saved data, or tables an
-  older version made with columns the models need still missing, mean data from
-  before the floor or part of a backup: nothing here can bring it up, so it is
-  refused rather than recorded as at the floor (boot's floor check normally
-  refuses one in use first).
+  Saved data means a database from before the floor or part of a backup.
+  Nothing here can bring it up, so it is refused, not recorded as at the floor
+  (boot's floor check normally refuses it first).
   """
   from sqlalchemy import text
 
@@ -238,6 +239,18 @@ def _record_new_database(eng, missing: set[str]) -> None:
       f"data_floor_not_met: this database holds data but lacks "
       f"{len(missing)} of the {FLOOR_VERSION} upgrade steps, first {min(missing)}"
     )
+  with eng.begin() as conn:
+    install_baseline(conn)
+
+
+def _record_new_database(eng, missing: set[str]) -> None:
+  """Record the deleted migrations of a new database that lacks nothing.
+
+  Columns still missing now are ones only a deleted migration added, to tables
+  that a first start of a version older than the floor left behind.
+  """
+  from sqlalchemy import text
+
   if gaps := mapped_schema_gaps(eng):
     raise RuntimeError(
       f"database_older_than_floor: this database holds no data but has "
@@ -252,7 +265,6 @@ def _record_new_database(eng, missing: set[str]) -> None:
     for table in Base.metadata.sorted_tables:
       for index in table.indexes:
         index.create(conn, checkfirst=True)
-    install_baseline(conn)
     conn.execute(text(
       "INSERT INTO schema_migrations (version, applied_at) "
       "VALUES (:version, :applied_at)"

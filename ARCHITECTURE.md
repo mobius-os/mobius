@@ -222,7 +222,7 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `frontend_watcher.py` | Polling watcher that auto-rebuilds the served frontend clone (`/data/platform/frontend`) on edit — debounced `vite build`, atomic `.dist-next`→`dist` swap |
 | `config.py` | `Settings` via pydantic-settings; reads `.env` |
 | `database.py` | SQLAlchemy engine, pool instrumentation, `SessionLocal`, `Base`, and `get_db`; contains no schema history |
-| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; holds only migrations above the upgrade floor, whose published code is target-branch frozen. A new database gets the baseline, then the floor IDs, then those migrations |
+| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; holds only migrations above the upgrade floor, whose published code is target-branch frozen. A new database gets the baseline, then those migrations, then the floor IDs |
 | `schema_baseline.py` | The schema the models cannot declare (chat search entries and their FTS5 index, transcript and identity triggers) for new databases, and the boot check that reinstalls a missing transcript trigger |
 | `data_floor.py` | The upgrade floor: the floor release, its frozen ledger IDs and a read-only check that refuses an older database whenever `app.main` is imported outside the server, and as the first step of lifespan (COMPATIBILITY.md) |
 | `startup.py` | Two-phase boot: process/database preflight first, then writer/reconciliation/database supervisors only after migrations and mapped-shape checks succeed |
