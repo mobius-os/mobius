@@ -3052,7 +3052,7 @@ def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> st
   again = ("Once that clears, the owner pushes it again." if owner_tap else
            "Once that clears, apply the same approval again if this answer says it is unspent; "
            "otherwise the owner pushes it again.")
-  return {
+  notes = {
     "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
                f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
                "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap "
@@ -3069,9 +3069,13 @@ def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> st
     "rejected": (f"GitHub refused the push of your repair of {pr}, so the branch did not change and the "
                  f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
                  "still applies."),
-  }.get(attempt.get("state"), f"The push of your repair of {pr} was refused before anything reached GitHub, "
-                              f"and the proposal was dropped. {blocked or 'The item summary says why.'} "
-                              "Propose again only if it still applies.")
+    # Released: refused before anything was sent, and the proposal was dropped with it.
+    "released": (f"The push of your repair of {pr} was refused before anything reached GitHub, and the "
+                 f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
+                 "still applies."),
+  }
+  # Any other state reads as dropped, so a note never invites pushing a proposal that is not saved.
+  return notes.get(attempt.get("state"), notes["released"])
 
 
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/repairs/decision",
@@ -3111,7 +3115,7 @@ async def _repair_decided(db, row, original, target, attempt, blocked, *, resume
   if saved is None or saved.get("state") == "rejected":
     # A refusal released or rejected the attempt; its reason is the item's summary.
     blocked = blocked or item.get("summary")
-  # A dropped attempt is gone, whatever state the proposal had before the push.
+  # An attempt missing from the item was released, whatever state it had before the push.
   note = _repair_resume_note(target, saved or {**attempt, "state": "released"}, blocked, owner_tap=resume)
   outcome = {"resumed": await _resume_run(db, row, note)} if resume else {"next": note}
   db.refresh(row)

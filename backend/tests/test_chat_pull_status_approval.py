@@ -531,7 +531,8 @@ def test_only_a_recognised_read_leaves_the_watch_unsent(args, read):
 
 @pytest.mark.parametrize("module", ["contribution_direct_merge", "contribution_pull_status",
                                     "contribution_review_merge_actions", "contribution_pr_facts",
-                                    "contribution_review_public"])
+                                    "contribution_review_public", "contribution_review_runs",
+                                    "contribution_pr_machine", "settled"])
 def test_a_chat_approved_action_reaches_github_only_through_the_runner_it_is_handed(module):
   """The hand-back reads the watch over that runner, so no action module may reach GitHub another way."""
   tree = ast.parse(inspect.getsource(importlib.import_module(f"app.{module}")))
@@ -610,6 +611,41 @@ def test_an_approval_given_in_the_owners_message_is_handed_back_too(status_harne
   done = apply(client, auth, approval_id, body)
   assert done.status_code == 200 and done.json()["owner_message"]["cid"] == "close-it"
   assert calls == [("close", body["payload"])]
+
+
+def test_a_502_from_the_action_is_believed_and_keeps_the_card_spent(status_harness, monkeypatch):
+  """A 502 is the action's own word that its write may have landed, even when the watch saw none."""
+  client, _chat, db, auth, calls = status_harness
+  body = intent("close")
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+
+  async def unconfirmed(_gh, _cwd, _name, _body, authorize, *_args, **_kwargs):
+    authorize()
+    raise HTTPException(502, "GitHub did not confirm the change.")
+
+  monkeypatch.setattr(routes.pull_status, "change_pull_status", unconfirmed)
+  failed = apply(client, auth, approval_id, body)
+  assert failed.status_code == 502 and routes.APPROVAL_STANDS not in failed.text
+  assert _outcome(db, approval_id) == {"status_effect": "spent"}
+  assert apply(client, auth, approval_id, body).status_code == 409
+
+
+def test_a_structured_refusal_before_any_write_says_the_card_is_unspent(status_harness, monkeypatch):
+  client, _chat, db, auth, calls = status_harness
+  body = intent("close")
+  approval_id = ask(client, auth, body)
+  owner_answer(db, approval_id)
+
+  async def refuses(_gh, _cwd, _name, _body, authorize, *_args, **_kwargs):
+    authorize()
+    raise HTTPException(409, {"message": "Busy for now.", "code": "busy"})
+
+  monkeypatch.setattr(routes.pull_status, "change_pull_status", refuses)
+  refused = apply(client, auth, approval_id, body)
+  assert refused.status_code == 409
+  assert refused.json()["detail"] == {"message": "Busy for now.", "code": "busy", "approval": "unspent"}
+  assert calls == [] and _outcome(db, approval_id) is None
 
 
 def test_an_approval_withdrawn_during_the_action_is_not_handed_back(client, chat, db, monkeypatch):
