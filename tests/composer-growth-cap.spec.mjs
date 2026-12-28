@@ -73,10 +73,12 @@ test('a new chat publishes the composer cap before any message exists', async ({
 
 // The reserve's promise: whatever the chip tray occupies comes OUT of the text
 // area's share instead of stacking on top of it, so attaching a file cannot
-// grow the composer. This needs a short viewport — with plenty of room both
-// states sit on the shared 280px ceiling and the property is untested.
+// grow the composer. This needs a short viewport — with plenty of room the
+// plain draft stops at the 280px text ceiling while the attachment draft still
+// fills the budget, and the property is untested. The budget here (a phone's
+// 140px-of-chat limit) is under that ceiling, so both states fill it.
 test('an attached file comes out of the text share, not on top of it', async ({ page }) => {
-  await page.setViewportSize({ width: 412, height: 480 })
+  await page.setViewportSize({ width: 412, height: 440 })
   const { painted, composer } = await openNewChat(page, 'growth-cap-reserve')
 
   await composer.fill(LONG_DRAFT)
