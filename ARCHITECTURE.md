@@ -222,7 +222,8 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `frontend_watcher.py` | Polling watcher that auto-rebuilds the served frontend clone (`/data/platform/frontend`) on edit — debounced `vite build`, atomic `.dist-next`→`dist` swap |
 | `config.py` | `Settings` via pydantic-settings; reads `.env` |
 | `database.py` | SQLAlchemy engine, pool instrumentation, `SessionLocal`, `Base`, and `get_db`; contains no schema history |
-| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; published migration-owned code is target-branch frozen |
+| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; published migration-owned code above the upgrade floor is target-branch frozen |
+| `data_floor.py` | The upgrade floor: the floor release, its frozen ledger IDs and a read-only check that refuses an older database whenever `app.main` is imported outside the server, and as the first step of lifespan (COMPATIBILITY.md) |
 | `startup.py` | Two-phase boot: process/database preflight first, then writer/reconciliation/database supervisors only after migrations and mapped-shape checks succeed |
 | `models.py` | ORM tables: `Owner`, `Chat`, `ChatRun`, `App`, `PushSubscription`, `Notification` |
 | `schemas.py` | Pydantic request/response models |
@@ -334,9 +335,16 @@ service is not ready; delivery requires readiness and no unresolved restart.
 worker cannot acknowledge its own replacement. One response proves both
 readiness and identity; there is no secondary health probe or timer fallback.
 
-Boot runs `create_all`, append-only migrations, and `mapped_schema_gaps()` before
-starting any database owner. A migration/initialization failure or remaining
-mapped-shape gap enters one bounded degraded mode: ordinary APIs return a
+Boot first refuses a database older than the upgrade floor (`data_floor.py`):
+the server then stays in degraded mode `data_floor_not_met`, with a message for
+the owner as `detail`, having written nothing to the database and started
+nothing else. The shell explains it from the reason in its setup check or
+`/api/version`. A database it cannot check is refused the same way, as
+`database_not_checked`.
+Otherwise boot runs `create_all`, append-only migrations, and
+`mapped_schema_gaps()` before starting any database owner. A
+migration/initialization failure or remaining mapped-shape gap enters one
+bounded degraded mode: ordinary APIs return a
 deterministic 503, database startup tasks and supervisors do not run, cron
 remains disabled, and static shell plus health, version, browser-bootstrap, and
 the normally authenticated restart surface remain. External Recovery may alter

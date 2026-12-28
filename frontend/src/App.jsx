@@ -24,6 +24,7 @@ import { readStandaloneBoot } from './lib/standaloneBoot.js'
 import { isNativeSignOutAvailable } from './lib/nativeSession.js'
 import { shellReloadNavigationTransitionIsActive } from './lib/shellReloadNavigationTransition.js'
 import { opensDegradedRepairChat } from './lib/errorRecovery.js'
+import { DATA_FLOOR_COPY, refusesOldData } from './lib/dataFloor.js'
 import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
 import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
@@ -387,6 +388,11 @@ function AppRoot() {
     }
   }, [hasToken, setupStatusQuery.isError, setupStatusQuery.isSuccess, setupStatusQuery.data])
 
+  // Neither sign-in nor the shell can work on data this version refused.
+  const oldDataRefused = refusesOldData({
+    setupError: setupStatusQuery.error,
+    version: servedVersionQuery.data,
+  })
   // A token proves that we may load the shell, not that the restored workspace
   // has a frame worth showing. Shell owns that final visual boundary for chats;
   // standalone apps keep their established post-cache-restoration handoff.
@@ -401,11 +407,11 @@ function AppRoot() {
     : null
   useEffect(() => {
     if (!hasToken || status !== 'shell' || isRestoring) return
-    const showingDegradedNotice = Boolean(degradedVariant)
+    const showingDegradedNotice = Boolean(degradedVariant) || oldDataRefused
     if (STANDALONE_APP || shellVisualReady || showingDegradedNotice) {
       void removeSplashWhenOwnedFontsReady()
     }
-  }, [hasToken, isRestoring, shellVisualReady, status, degradedVariant])
+  }, [hasToken, isRestoring, shellVisualReady, status, degradedVariant, oldDataRefused])
 
   if (status === 'loading' || isRestoring) {
     return <RouteLoading />
@@ -424,6 +430,14 @@ function AppRoot() {
       title="Choose the account for this Möbius"
       message="This instance belongs to a different Möbius account. Try again and choose the account that owns it."
       onRetry={retryMobiusLogin}
+    />
+  )
+  if (oldDataRefused) return (
+    // Going back to an earlier version changes the shell too: load it afresh.
+    <StartupError
+      title={DATA_FLOOR_COPY.title}
+      message={DATA_FLOOR_COPY.message}
+      onRetry={() => window.location.reload()}
     />
   )
   if (status === 'setup-error') return (
