@@ -6,11 +6,8 @@ import { ChatSurfaceHiddenContext } from '../chatSurfaceHiddenContext.js'
 import { DraftContext } from '../draftContext.js'
 import { useNearViewport } from './blockViewport.js'
 import { usePassiveSlot } from './passiveSlots.js'
-import { LIVE_HEIGHT, THEME_TOKENS, liveDocument, liveReport, usesThree, watchTextBoxLeft } from './liveBlock.js'
-
-// The last height of each block, so one drawn again (a chat reopened, a
-// transcript scrolled back) does not move what is around it.
-const heights = new Map()
+import { THEME_TOKENS, liveDocument, liveReport, usesThree, watchTextBoxLeft } from './liveBlock.js'
+import { liveHeightFor, rememberLiveHeight } from './liveHeights.js'
 
 function currentTheme() {
   const style = getComputedStyle(document.documentElement)
@@ -20,6 +17,9 @@ function currentTheme() {
 
 function Frame({ block, onReport }) {
   const frame = useRef(null)
+  // What the reader does inside can change the height, but one drawn again
+  // starts over, so only its height until then is remembered.
+  const touched = useRef(false)
   const [source, setSource] = useState(null)
   const [key] = useState(() => crypto.getRandomValues(new Uint32Array(4)).join())
   useEffect(() => {
@@ -38,11 +38,14 @@ function Frame({ block, onReport }) {
       const report = liveReport(event.data, key)
       if (report?.entered) {
         const box = textBoxLeft(event.timeStamp)
-        if (box) box.focus({ preventScroll: true })
-        else event.source.postMessage({ inside: true }, '*')
-        return
+        if (box) {
+          box.focus({ preventScroll: true })
+          return
+        }
+        event.source.postMessage({ inside: true }, '*')
       }
-      if (report?.height) heights.set(block.html, report.height)
+      if (report?.entered || report?.touched) touched.current = true
+      if (report?.height && !touched.current) rememberLiveHeight(block.html, report.height)
       if (report) onReport(report)
     }
     window.addEventListener('message', listen, { signal: watch.signal })
@@ -65,7 +68,7 @@ export default function LiveBlock({ block, open, fallback }) {
   const hidden = useContext(ChatSurfaceHiddenContext)
   const addToDraft = useContext(DraftContext)
   const [ref, { near, distance }] = useNearViewport()
-  const [height, setHeight] = useState(() => heights.get(block.html) ?? LIVE_HEIGHT.start)
+  const [height, setHeight] = useState(() => liveHeightFor(block.html))
   const [used, setUsed] = useState(false)
   const [showCode, setShowCode] = useState(false)
   const [error, setError] = useState('')
@@ -77,9 +80,10 @@ export default function LiveBlock({ block, open, fallback }) {
   const [onReport] = useState(() => report => {
     if (report.error) setError(report.error)
     else if (report.draft) offer.current?.(report.draft)
-    else setHeight(report.height)
+    else if (report.height) setHeight(report.height)
+    else setUsed(true)
   })
-  return <figure ref={ref} className="md-live" onFocus={() => setUsed(true)}>
+  return <figure ref={ref} className="md-live">
     {showCode ? fallback : <div className="md-live__view" style={{ height }}>{granted ? <Frame block={block} onReport={onReport} /> : null}</div>}
     <figcaption className="md-live__by">
       <span>{error ? `${block.title} stopped: ${error}` : open ? `${block.title}, not finished yet` : block.title}</span>

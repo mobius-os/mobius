@@ -63,6 +63,54 @@ test('a live block runs, fits its content, offers text for the message box and s
   await expect(inside.locator('#out')).toHaveText('10 years')
 })
 
+test('after a reload a live block opens at its own height, whatever the reader did in it', async ({ page }) => {
+  const chat = await openChat(page, live('Loan over time', LOAN))
+  const view = chat.locator('.md-live__view')
+  const inside = chat.locator('.md-live').frameLocator('iframe')
+  const height = () => view.evaluate(node => node.style.height)
+  await expect.poll(height).not.toBe('160px')
+  const own = await height()
+  await inside.locator('#years').click()
+  await page.keyboard.press('End')
+  await expect.poll(height).not.toBe(own)
+
+  // Every height it is given from the first one on.
+  await page.addInitScript(() => {
+    window.liveHeights = []
+    new MutationObserver(() => {
+      const next = document.querySelector('[data-chat-surface="painted"] .md-live__view')?.style.height
+      if (next && next !== window.liveHeights.at(-1)) window.liveHeights.push(next)
+    }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'data-chat-surface'] })
+  })
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await expect(inside.locator('#out')).toHaveText('10 years')
+  await page.waitForTimeout(400)
+  expect(await page.evaluate(() => window.liveHeights)).toEqual([own])
+})
+
+test('a live block the reader tapped keeps what they did when it scrolls far away; an untouched one starts over', async ({ page }) => {
+  const far = Array.from({ length: 80 }, (_, line) => `Line ${line}.`).join('\n\n')
+  const chat = await openChat(page, [far, live('Tapped', LOAN), live('Untouched', '<p>Hi</p>')].join('\n\n'))
+  const blocks = chat.locator('.md-live')
+  const inside = blocks.first().frameLocator('iframe')
+  await inside.locator('#years').click()
+  await page.keyboard.press('End')
+  await expect(inside.locator('#out')).toHaveText('30 years')
+  // A swipe that scrolls the chat across a block is no use of it.
+  const { x, y } = await blocks.nth(1).locator('iframe').boundingBox()
+  const touch = await page.context().newCDPSession(page)
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + 20, y: y + 10 }] })
+  for (let moved = 20; moved <= 100; moved += 20) {
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + 20, y: y + 10 + moved }] })
+  }
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  // The chat opens at its end; leave its blocks as a reader does.
+  await page.mouse.move(195, 200)
+  await page.mouse.wheel(0, -2500)
+  await expect(blocks.nth(1).locator('iframe')).toHaveCount(0)
+  await expect(inside.locator('#out')).toHaveText('30 years')
+})
+
 test('a live block reaches nothing: no network, no storage, no Möbius, no text of its own accord', async ({ page }) => {
   const answered = []
   page.on('response', response => { if (/leak/.test(response.url())) answered.push(response.url()) })

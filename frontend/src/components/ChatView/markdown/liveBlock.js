@@ -40,10 +40,12 @@ svg,canvas,img{display:block;max-width:100%}
 // Some browsers let a frame take the keyboard while the reader types elsewhere
 // (Chrome 151; 159 does not). So keys reach the block only once the reader is
 // `inside`, and offer text only once they `came` with a tap or Tab. Möbius lets in
-// the keys of a reader who came another way, such as with a screen reader.
+// the keys of a reader who came another way, such as with a screen reader. Möbius
+// hears nothing of a tap inside a frame, so the first one is told (`touched`): a
+// finished tap or a changed control, not a swipe that scrolls the chat.
 const script = key => `(key=>{
 document.currentScript.remove()
-let tapped=-Infinity,inside=false,came=false
+let tapped=-Infinity,inside=false,came=false,touched=false
 const now=performance.now.bind(performance)
 const focused=document.hasFocus.bind(document)
 const send=parent.postMessage.bind(parent)
@@ -52,6 +54,7 @@ const enter=yes=>{inside=came=yes}
 const ask=()=>{if(!inside)post({entered:true,key})}
 const on=(type,run)=>addEventListener(type,event=>{if(event.isTrusted)run(event)},true)
 on('pointerdown',()=>enter(true))
+for(const type of['pointerup','input'])on(type,()=>{if(!touched&&inside){touched=true;post({touched,key})}})
 on('pointercancel',()=>{if(!focused())enter(false)})
 on('focus',event=>{if(event.target===globalThis)ask()})
 on('blur',event=>{if(event.target===globalThis)enter(false)})
@@ -85,13 +88,14 @@ export function liveDocument(html, { theme = {}, origin = '', threeUrl = '', key
     + `${library ? `<script src="${attribute(library)}"></script>` : ''}</head><body>${html}</body></html>`
 }
 
-/** What one message from the block's frame says, or null. Text, and that the
- *  keyboard came to it, count only with the frame's `key`. */
+/** What one message from the block's frame says, or null. Text, a tap, and that
+ *  the keyboard came to it count only with the frame's `key`. */
 export function liveReport(data, key) {
   const raw = data?.mobiusLive
   if (!raw || typeof raw !== 'object') return null
   if (typeof raw.error === 'string') return { error: raw.error }
   if (typeof raw.draft === 'string') return raw.key === key && raw.draft.trim() ? { draft: raw.draft } : null
+  if (raw.touched === true) return raw.key === key ? { touched: true } : null
   if (raw.entered === true) return raw.key === key ? { entered: true } : null
   if (!Number.isFinite(raw.height)) return null
   return { height: Math.min(LIVE_HEIGHT.max, Math.max(LIVE_HEIGHT.min, Math.ceil(raw.height))) }

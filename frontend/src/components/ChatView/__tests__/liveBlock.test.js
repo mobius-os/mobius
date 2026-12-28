@@ -38,6 +38,8 @@ test('a report is a bounded height, an error, or text for the message box', () =
   assert.equal(liveReport({ mobiusLive: { draft: 'Use 5%', height: 40 } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { entered: true, key: '7' } }, '7'), { entered: true })
   assert.equal(liveReport({ mobiusLive: { entered: true } }, '7'), null)
+  assert.deepEqual(liveReport({ mobiusLive: { touched: true, key: '7' } }, '7'), { touched: true })
+  assert.equal(liveReport({ mobiusLive: { touched: true } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { error: 'x is not defined' } }), { error: 'x is not defined' })
   for (const data of [null, {}, { mobiusLive: 'x' }, { mobiusLive: { draft: ' ', key: undefined } }, { mobiusLive: { height: '40' } }]) {
     assert.equal(liveReport(data), null)
