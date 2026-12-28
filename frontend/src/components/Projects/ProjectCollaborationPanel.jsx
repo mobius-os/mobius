@@ -14,6 +14,7 @@ import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectCollaborationKey } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
+import { errorText } from '../../lib/errorText.js'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
 import Button from '../ui/Button.jsx'
@@ -143,7 +144,7 @@ function PeopleSection({ project, collaboration }) {
       await work()
       await collaboration.refetch()
     } catch (cause) {
-      setError(cause?.message || failure)
+      setError(errorText(cause, failure))
     } finally { setBusy('') }
   }
 
@@ -229,7 +230,7 @@ function InviteLink({ project, collaboration }) {
       setCreated(invite)
       await collaboration.refetch()
     } catch (cause) {
-      setError(cause?.message || 'Could not create that link.')
+      setError(errorText(cause, 'Could not create that link.'))
     } finally { setBusy(false) }
   }
 

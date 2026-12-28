@@ -24,6 +24,7 @@ import {
   writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
+import { errorText } from '../../lib/errorText.js'
 import { beginSave, openSaves, saveFailure, saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
@@ -1238,7 +1239,7 @@ export default function ProjectFinder({
       setCommitMessage('')
       await refetchWorkspace()
     } catch (cause) {
-      setVersionError(cause?.message || 'Could not commit these changes.')
+      setVersionError(errorText(cause, 'Could not commit these changes.'))
     } finally { setVersionBusy(false) }
   }
 
@@ -1257,7 +1258,7 @@ export default function ProjectFinder({
       if (result?.staging_error) setDiscardError(result.staging_error)
       await refetchWorkspace()
     } catch (cause) {
-      setDiscardError(cause?.message || 'Could not discard these changes.')
+      setDiscardError(errorText(cause, 'Could not discard these changes.'))
       // A failure can still have changed files; show the list as it is now.
       await refetchWorkspace().catch(() => {})
     } finally { setDiscardBusy(false) }

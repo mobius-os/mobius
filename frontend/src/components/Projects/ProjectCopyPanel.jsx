@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Copy } from '@openai/apps-sdk-ui/components/Icon'
 import { formatDateTime, parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { copyByteLabel, projectCopyRequest, selectedCopyPaths } from '../../lib/projectCopies.js'
+import { errorText } from '../../lib/errorText.js'
 import Button from '../ui/Button.jsx'
 import SettingsFold from '../SettingsView/SettingsFold.jsx'
 import LoadError from './LoadError.jsx'
@@ -44,7 +45,7 @@ export default function ProjectCopyPanel({ project }) {
       setCreated(next)
       await shares.refetch()
       setNotice('Link ready. Only the files you selected are included.')
-    } catch (cause) { setError(cause.message); if (cause.status === 409) await preview.refetch() }
+    } catch (cause) { setError(errorText(cause, 'Could not create the link.')); if (cause.status === 409) await preview.refetch() }
     finally { setBusy('') }
   }
   async function copy() {
@@ -59,7 +60,7 @@ export default function ProjectCopyPanel({ project }) {
       if (created?.id === id) setCreated(null)
       setConfirmStop(''); setNotice('Link stopped. Copies already saved remain with their recipients.')
       await shares.refetch()
-    } catch (cause) { setError(cause.message) }
+    } catch (cause) { setError(errorText(cause, 'Could not stop that link.')) }
     finally { setBusy('') }
   }
   return <div className="project-copy">

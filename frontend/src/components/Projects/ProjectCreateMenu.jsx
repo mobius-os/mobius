@@ -198,7 +198,7 @@ export default function ProjectCreateMenu({
       const { invited, failed, link } = await inviteToNewProject(api.projects, project.id, { handles: pending, wantLink })
       setSummary({ name: project.name, invited, failed, link })
     } catch (cause) {
-      setError(cause?.message || 'Could not create that project.')
+      setError(errorText(cause, 'Could not create that project.'))
     } finally {
       setBusyKey(null)
       setPhase(null)
@@ -283,7 +283,7 @@ export default function ProjectCreateMenu({
       setPicked(null)
       setProjectName('')
     } catch (cause) {
-      setError(cause?.message || 'Could not import those files.')
+      setError(errorText(cause, 'Could not import those files.'))
     } finally {
       setBusyKey(null)
       setProgress(null)
@@ -306,7 +306,7 @@ export default function ProjectCreateMenu({
       setOpen(false)
       setView('types')
     } catch (cause) {
-      setError(cause?.message || 'Could not import that work.')
+      setError(errorText(cause, 'Could not import that work.'))
     } finally {
       setBusyKey(null)
     }
@@ -510,7 +510,7 @@ export default function ProjectCreateMenu({
                     <span><strong>{busyKey === `app:${source.id}` ? 'Adding…' : source.name}</strong><small>{source.description || 'Manage the installed app'}</small></span>
                   </button>)}
                 </>}
-                {!sourcesLoading && artifactSources.length === 0 && appSources.length === 0 && !error && !sourcesQuery.error && <p className="project-create-menu__state">{sources?.management === 'linked' ? 'Nothing to add: all your apps, websites and documents are already in Projects.' : 'You can add existing work once Möbius has finished updating.'}</p>}
+                {!sourcesLoading && artifactSources.length === 0 && appSources.length === 0 && !error && !sourcesQuery.error && <p className="project-create-menu__state">{sources?.management === 'linked' ? 'Nothing to add. Work already in Projects and apps installed from the Store aren’t listed here.' : 'You can add existing work once Möbius has finished updating.'}</p>}
               </div>
             )}
           </div> : view === 'computer' ? <form className="project-create-menu__import" onSubmit={importPicked}>
@@ -542,7 +542,7 @@ export default function ProjectCreateMenu({
             <p className="project-create-menu__privacy">Imports a private local copy. Nothing is pushed or published.</p>
             <Button type="submit" size="lg" block disabled={busyKey != null || !repository.trim()}>{busyKey ? 'Importing…' : 'Import repository'}</Button>
           </form>}</div>}
-              {!(view === 'types' && !summary) && (error || (view === 'sources' && sourcesQuery.error)) && <div role="alert" className="project-create-menu__error"><p>{error || sourcesQuery.error?.message}</p>{view === 'sources' && <Button size="sm" variant="outline" onClick={() => void openSources()}>Try again</Button>}</div>}
+              {!(view === 'types' && !summary) && (error || (view === 'sources' && sourcesQuery.error)) && <div role="alert" className="project-create-menu__error"><p>{error || errorText(sourcesQuery.error, 'Couldn’t load your existing work.')}</p>{view === 'sources' && <Button size="sm" variant="outline" onClick={() => void openSources()}>Try again</Button>}</div>}
             </div>
           </section>
         </div>,

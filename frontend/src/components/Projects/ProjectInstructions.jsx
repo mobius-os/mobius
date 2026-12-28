@@ -242,7 +242,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       const lost = (error.status == null && !error.code) || [502, 503, 504].includes(error.status)
       const message = lost ? UNCONFIRMED_MESSAGE
         : error.code === 'kept_changing' ? KEPT_CHANGING_MESSAGE
-          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : error.message
+          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : errorText(error, 'Could not save this file.')
       setDraft(current => draftAfterRefusal(current, saveId, message))
       // The file is gone: the refreshed read offers saving it as a new one.
       if (error.code === 'file_removed' || error.code === 'file_moved') void fileQuery.refetch()
@@ -404,7 +404,7 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
       setName('')
       setOpen(path)
       onChanged()
-    } catch (err) { setError(err.status === 409 || err.status === 412 ? 'A skill with that name already exists.' : err.message) } finally { setBusy(false) }
+    } catch (err) { setError(err.status === 409 || err.status === 412 ? 'A skill with that name already exists.' : errorText(err, 'Could not create the skill.')) } finally { setBusy(false) }
   }
 
   return (
@@ -489,7 +489,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
               : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</p>
           {isOwner && <Button size="sm" disabled={reviewBusy} onClick={async () => {
             setReviewBusy(true); setReviewError('')
-            try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
+            try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } catch (error) { setReviewError(errorText(error, 'Could not turn them on.')) } finally { setReviewBusy(false) }
           }}>Use them</Button>}
           {reviewError && <p className="settings-message settings-message--error" role="alert">{reviewError}</p>}
         </Notice>

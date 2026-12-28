@@ -9,6 +9,7 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { remoteSyncActions, remoteSyncPresentation } from '../../lib/projectGit.js'
 import { prepareProjectContribution } from '../../lib/projectContribution.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
+import { errorText } from '../../lib/errorText.js'
 import Spinner from '../ui/Spinner.jsx'
 import Button from '../ui/Button.jsx'
 import Notice from '../ui/Notice.jsx'
@@ -52,7 +53,7 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
       await queryClient.invalidateQueries({ queryKey: ['chats'] })
       onOpenChat?.(chat)
     } catch (cause) {
-      setError(cause?.message || 'Could not prepare this Project privately.')
+      setError(errorText(cause, 'Could not prepare this Project privately.'))
     } finally { setBusy('') }
   }
 
@@ -68,7 +69,7 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
       await statusQuery.refetch()
       setNotice('GitHub repository connected. Fetch to compare its branch.')
     } catch (cause) {
-      setError(cause?.message || 'Could not connect that repository.')
+      setError(errorText(cause, 'Could not connect that repository.'))
     } finally { setBusy('') }
   }
 
@@ -92,7 +93,7 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
       if (action === 'push') setPushReview(false)
       return next
     } catch (cause) {
-      setError(cause?.message || `Could not ${action} this project.`)
+      setError(errorText(cause, `Could not ${action} this project.`))
       return null
     } finally { setBusy('') }
   }

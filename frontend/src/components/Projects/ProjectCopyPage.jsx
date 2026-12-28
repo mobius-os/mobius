@@ -1,6 +1,6 @@
 /* A public copy link explains independent ownership before sending the recipient to their Möbius. */
 import { useEffect, useState } from 'react'
-import { copyByteLabel, projectCopyDestination, readPublicProjectCopy } from '../../lib/projectCopies.js'
+import { copyByteLabel, copyLinkProblem, projectCopyDestination, readPublicProjectCopy } from '../../lib/projectCopies.js'
 import Button from '../ui/Button.jsx'
 import SettingsFold from '../SettingsView/SettingsFold.jsx'
 import LoadError from './LoadError.jsx'
@@ -31,7 +31,7 @@ export default function ProjectCopyPage() {
   return <main className="project-copy-page"><article className="project-copy">
     <h1 className="settings-subhead__title">{copy ? `Make ${copy.name} your own` : 'A project to make your own'}</h1>
     {!copy && !error && <p role="status">Checking the copy link…</p>}
-    {error && <LoadError error={error} otherwise="This copy link didn’t work. Ask the sender to copy the full link again." onRetry={() => setAttempt(value => value + 1)} />}
+    {error && <LoadError error={error} otherwise={copyLinkProblem(error)} onRetry={() => setAttempt(value => value + 1)} />}
     {copy && <>
       <p>Save an editable copy in your own Möbius. Change it however you like—the original project won’t change, and you won’t receive its later updates.</p>
       <p>No GitHub account needed.</p>
