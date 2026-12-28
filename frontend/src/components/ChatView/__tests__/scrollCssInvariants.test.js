@@ -315,6 +315,22 @@ test('every blurred surface keeps the standard backdrop-filter after minificatio
   assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
 })
 
+test('inside the composer, cards, menu tiles and hovered subtitles stay distinct from the new fills', () => {
+  // An attached file's card fills almost exactly like the see-through field,
+  // so its edge is drawn from the text colour, as the field's own rim is.
+  assert.match(css, /\n\.chat__pill \.chat__attach-card--file \{ border-color: color-mix\(in srgb, var\(--text\) 13%, transparent\); \}/)
+  // The Brain menu's Artifacts row uses the menu's own fill, hover and tile.
+  const work = readFileSync(join(dir, '..', 'ChatWork.css'), 'utf8')
+  const strip = work.match(/\n\.composer-popover__artifact-strip \{[^}]*\}/)?.[0] || ''
+  assert.match(strip, /--icon-strip-base: var\(--composer-panel\);/)
+  assert.match(strip, /--icon-strip-hover: var\(--composer-popover-hover\);/)
+  assert.match(work, /\.icon-strip__icon\.composer-popover__document-tile \{[^}]*background: var\(--composer-popover-tile\);/)
+  // A hovered row's grey second line darkens with the darker hover fill.
+  assert.match(css, /--composer-popover-sub-hover: color-mix\(in srgb, var\(--muted\) 70%, var\(--text\)\);/)
+  assert.match(css, /\n\.composer-popover__row:hover \.composer-popover__row-sub \{ color: var\(--composer-popover-sub-hover\); \}/)
+  assert.match(css, /\.composer-popover \.model-option:not\(\.model-option--selected\):hover \.model-option__sub \{ color: var\(--composer-popover-sub-hover\); \}/)
+})
+
 test('jump to latest keeps a 44px touch target around its smaller disc', () => {
   // The button is the target at every pointer; its ::before draws the disc.
   const button = ruleBody('.chat__jump-latest')

@@ -457,6 +457,14 @@ def _composed_states():
   share_primary = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
   peer_kind = _rule(chat, ".chat__peer-kind--request,\n.chat__peer-kind--finding,\n.chat__peer-kind--handoff")
   suggested = _rule("components/ChatView/SharedFolderUploadPrompt.css", ".upload-folder-prompt__share")
+  # The Brain menu is the composer's glass made opaque (declared on the foot);
+  # a hovered row darkens over it, and its grey second line darkens with it.
+  menu_panel = _prop(_rule(chat, ".chat__foot"), "--composer-panel")
+  menu = _rule(chat, ".composer-popover")
+  menu_hover = _prop(menu, "--composer-popover-hover").replace("var(--composer-panel)", menu_panel)
+  assert "var(--composer-popover-sub-hover)" in _rule(chat, ".composer-popover__row:hover .composer-popover__row-sub")
+  assert "var(--composer-popover-sub-hover)" in _rule(
+    chat, ".composer-popover .model-option:not(.model-option--selected):hover .model-option__sub")
   badges = [
     (f"app-block {tone} badge", _rule("components/ChatView/markdown/AppBlock.css", f".md-app-block__badge.is-{tone}"))
     for tone in ("success", "attention", "danger", "accent")
@@ -533,6 +541,8 @@ def _composed_states():
     ("peer note kind tag", _prop(peer_kind, "color"), _prop(peer_kind, "background"), "var(--surface)"),
     ("update badge", _prop(update_badge, "color"), _prop(update_badge, "background"), "var(--bg)"),
     ("suggested upload choice", "var(--text)", _prop(suggested, "background"), "var(--surface)"),
+    ("Brain menu row subtitle", _prop(_rule(chat, ".composer-popover__row-sub"), "color"), "transparent", menu_panel),
+    ("hovered Brain menu row or model subtitle", _prop(menu, "--composer-popover-sub-hover"), menu_hover, menu_panel),
   ]
 
 
@@ -549,3 +559,21 @@ def test_composed_states_read_at_4_5_on_their_real_backgrounds(mode):
     if ratio < 4.5:
       failures.append(f"{label}: {text} on {surface} = {ratio:.2f}")
   assert not failures, f"{mode}: " + "; ".join(failures)
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+def test_an_attached_file_card_keeps_a_visible_edge_in_the_see_through_field(mode):
+  """The card's fill nearly matches the field's, so its edge carries its outline.
+
+  The edge is drawn from the text colour and must stand out from the field at
+  least as clearly as the field's own rim does from what is behind it."""
+  palette = _shipped(mode)
+  chat = "components/ChatView/ChatView.css"
+  field = _over(_eval_color(_prop(_rule("index.css", ".drawer, .chat__input-row"), "--composer-fill"), palette),
+                _eval_color("var(--bg)", palette))
+  edge = _over(_eval_color(_prop(_rule(chat, ".chat__pill .chat__attach-card--file"), "border-color"), palette),
+               _eval_color(field, palette))
+  hairline = _over(_eval_color("var(--border-light)", palette), _eval_color(field, palette))
+  ratio = _contrast(edge, field)
+  assert ratio > _contrast(hairline, field), f"{mode}: the edge reads no better than --border-light"
+  assert ratio >= 1.2, f"{mode}: card edge {edge} on field {field} = {ratio:.2f}"
