@@ -219,6 +219,15 @@ a browser test covers, or edits one, start that workflow on its branch before
 merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
 
+Before any public step on a pull request (update, ready, merge, re-review),
+run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
+instead of rebuilding its state by hand. It reads, never writes, and prints
+the state, head and base, commits behind, mergeability, required checks by
+outcome, merge-queue position or last removal, the newest review recorded here
+and whether it covers the live head, the approvals recorded here and whether
+each still applies, and a next-step line. That line grants no approval and
+says unknown when a read failed; the guarded routes still decide.
+
 ## Preparing a change for upstream
 
 To check whether one local platform change stands alone upstream, run
