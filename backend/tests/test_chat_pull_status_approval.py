@@ -296,6 +296,27 @@ def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(c
   assert [merge["sha"] for merge in github.merges] == [SHA]
 
 
+def test_merge_card_says_when_tests_wait_for_a_person_and_still_offers_the_merge(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"merge-held-{chat.id}")
+  github = StatusGitHub()
+  github.held_runs = ["Tests", "Tests", "Image"]
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
+  assert "Tests not started: Someone must press Approve and run on GitHub for: Image, Tests." in card["context"]
+  assert card["prompt"].startswith("Squash and merge ")
+
+
+def test_merge_card_is_still_made_when_the_waiting_test_runs_cannot_be_read(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"merge-unread-{chat.id}")
+  github = StatusGitHub()
+  github.unreadable.add("held runs")
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
+  assert "Tests not started" not in card["context"]
+
+
 def test_merge_card_is_not_made_for_a_pull_request_the_merge_guard_will_refuse(client, chat, db, monkeypatch):
   auth = inputs.start_run(db, chat.id, f"merge-unstable-{chat.id}")
   github = StatusGitHub()

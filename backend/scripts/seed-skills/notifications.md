@@ -70,6 +70,21 @@ Every send still gets its own history row. An app's push is not sent while the
 shell is visibly showing that app; the bell still records it. Sends are
 rate-limited per sender (each app, each agent chat, the owner).
 
+An app or script that calls `POST /api/notifications/send` itself and may
+retry (the endpoint answers only after delivering the push, which can take
+several seconds) passes `idempotency_key` (same shape as `tag`), one fresh key
+per send it means to make, for example `send-8f3c2a91`, reused only for that
+send's retries. While that notification is still in history, a repeat with
+the key answers with the first send's `id` and adds no row and no push, even
+while the first is still delivering; the first send's content is kept. The
+key is not a permanent record of what was sent: once the owner dismisses or
+clears the notification, the same key sends it again. So never rely on a key
+to avoid re-sending something on a schedule; track that in the app's own data.
+Keys belong to the sender, so two apps never collide, and each retry still
+counts against the sender's rate limit. Without a key, every retry is a
+separate notification. A `503` means nothing was saved or pushed: retry it
+with the same key.
+
 ---
 
 ## Durable Undo for recoverable deletion

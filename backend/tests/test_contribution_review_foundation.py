@@ -378,8 +378,26 @@ def test_malformed_graphql_response_never_certifies_no_effect(payload):
 def test_valid_graphql_no_data_error_certifies_refusal():
   from types import SimpleNamespace
   response = SimpleNamespace(stdout='{"errors":[{"type":"UNPROCESSABLE","message":"rejected"}],"data":null}', stderr="", returncode=1)
-  with pytest.raises(NotDispatched):
+  with pytest.raises(NotDispatched, match="^GitHub refused: rejected$"):
     graphql_mutation_result(response)
+
+
+def test_githubs_reason_is_one_bounded_line_and_words_that_explain_nothing_are_left_out():
+  def reason(sentence, status=422):
+    return classify_dispatch_error(ContributionSubmitError(f"gh: {sentence} (HTTP {status})")).reason
+  assert reason("Base branch\tpolicy\x1b prohibits the merge.") == "GitHub refused: Base branch policy prohibits the merge."
+  assert reason("Forbidden", 403) == "GitHub refused the request (HTTP 403); no effect was applied."
+  assert len(reason("x" * 230)) < 320
+
+
+def test_githubs_words_in_an_uncertain_answer_never_turn_it_into_a_proved_refusal():
+  from types import SimpleNamespace
+  import json
+  errors = [{"type": "INTERNAL", "message": "gh: nothing was applied (HTTP 422)"}]
+  response = SimpleNamespace(stdout=json.dumps({"errors": errors, "data": None}), stderr="", returncode=1)
+  with pytest.raises(ContributionSubmitError) as exc:
+    graphql_mutation_result(response)
+  assert classify_dispatch_error(exc.value).state == "unknown"
 
 
 @pytest.mark.parametrize("data,paths,expected", [
