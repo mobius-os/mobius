@@ -1343,6 +1343,11 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 
 Never hardcode `/vendor/three@<version>/…`. The bare `'three'` specifier is compiled against the platform's pinned version, bundled with the app, and works from the opaque frame offline.
 
+KaTeX needs its stylesheet and fonts beside the bundled package: link
+`/vendor/katex/katex.min.css`. That unversioned path follows the platform's
+pinned version; a versioned one such as `/vendor/katex@0.17.0/…` 404s after an
+upgrade and formulas lose their layout.
+
 Do not make an offline-capable app depend on an absolute CDN import. A dynamic `https://esm.sh/...` import bypasses the app bundle, fails cold offline, and can strand the entire render path. If a package is not in the supported list, it needs a deliberate platform change (see `mobius-development.md`); do not work around it with a CDN import in an offline-capable app. Keep the browser-level module under the parent broker's 8 MiB transfer cap.
 
 Online-only apps may still use an explicit `https://esm.sh/...` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
