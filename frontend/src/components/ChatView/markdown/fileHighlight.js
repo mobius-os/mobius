@@ -1,7 +1,6 @@
-/* Syntax colours for a whole file, chosen by its extension.
-   It shares the chat's highlighter and adds the languages only files need.
-   Those opt out of auto-detection: an untagged code block in a chat must keep
-   being guessed from the same languages as before. */
+/* Syntax colours for a whole file, chosen by its extension. Only code has any:
+   a Markdown file's source is prose and stays in the text colour.
+   It shares the chat's highlighter and adds the languages only files need. */
 import DOMPurify from 'dompurify'
 import { fileExtension } from '../../../lib/workspaceFile.js'
 import { whenHighlighterReady } from './highlight.js'
@@ -11,7 +10,7 @@ const LANGUAGES = {
   ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash',
   json: 'json', jsonl: 'json', ndjson: 'json', ipynb: 'json', webmanifest: 'json',
   html: 'xml', htm: 'xml', svg: 'xml', xml: 'xml', css: 'css', sql: 'sql',
-  md: 'markdown', markdown: 'markdown', yml: 'yaml', yaml: 'yaml',
+  yml: 'yaml', yaml: 'yaml',
 }
 
 const FILE_ONLY = {
@@ -40,7 +39,7 @@ export async function highlightFileText(text, language) {
     if (!hljs.getLanguage(language)) {
       if (!FILE_ONLY[language]) return escapeHtml(text)
       const { default: grammar } = await FILE_ONLY[language]()
-      hljs.registerLanguage(language, h => ({ ...grammar(h), disableAutodetect: true }))
+      hljs.registerLanguage(language, grammar)
     }
     const html = hljs.highlight(text, { language, ignoreIllegals: true }).value
     return DOMPurify.sanitize(language === 'python' ? docstringsAsComments(html) : html)

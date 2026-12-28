@@ -1,6 +1,6 @@
 /* CodeMirror setup for the Projects editor, loaded on demand the first time a
    file is edited so the shell never pays for the editor up front. Token colors
-   come from the same --syn-* theme variables as the read view, so reading and
+   are the ones all code shares (ChatView/markdown/codeColors.css), so reading and
    editing a file look alike in light and dark mode. */
 import { EditorState, Compartment, Transaction } from '@codemirror/state'
 import {
@@ -19,18 +19,17 @@ import { lineEdits } from '../../lib/textMerge.js'
 import { exactLines, lineBreakOf, toEditorText, toFileText } from '../../lib/lineBreaks.js'
 import { peerCursors, showPeers } from './peerCursors.js'
 
+// Only code is coloured: Markdown's own marks carry weight and slant instead.
 const syntax = HighlightStyle.define([
-  { tag: [t.keyword, t.operatorKeyword, t.modifier, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.bool, t.null, t.self], color: 'var(--syn-keyword)' },
-  { tag: [t.string, t.special(t.string), t.regexp, t.inserted], color: 'var(--syn-string)' },
-  { tag: [t.function(t.variableName), t.function(t.propertyName), t.heading], color: 'var(--syn-function)' },
-  { tag: [t.className, t.typeName, t.namespace, t.standard(t.variableName)], color: 'var(--syn-type)' },
-  { tag: [t.number, t.integer, t.float, t.atom, t.unit, t.color, t.url, t.link], color: 'var(--syn-number)' },
-  { tag: [t.tagName, t.deleted, t.special(t.variableName)], color: 'var(--syn-tag)' },
-  { tag: [t.attributeName], color: 'var(--syn-attr)' },
-  { tag: [t.propertyName, t.labelName], color: 'var(--syn-property)' },
-  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment, t.meta, t.quote], color: 'var(--syn-comment)', fontStyle: 'italic' },
+  { tag: [t.keyword, t.operatorKeyword, t.modifier, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.self, t.tagName], color: 'var(--code-keyword)' },
+  { tag: [t.string, t.special(t.string), t.regexp], color: 'var(--code-string)' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: 'var(--code-function)' },
+  { tag: [t.className, t.typeName, t.namespace, t.standard(t.variableName)], color: 'var(--code-type)' },
+  { tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom, t.unit, t.color, t.annotation, t.documentMeta], color: 'var(--code-number)' },
+  { tag: [t.propertyName, t.attributeName, t.labelName, t.special(t.variableName)], color: 'var(--code-property)' },
+  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: 'var(--muted)' },
   { tag: t.emphasis, fontStyle: 'italic' },
-  { tag: t.strong, fontWeight: '700' },
+  { tag: [t.strong, t.heading], fontWeight: '700' },
   { tag: t.invalid, color: 'var(--danger, #e5484d)' },
 ])
 
@@ -53,8 +52,8 @@ const theme = EditorView.theme({
     backgroundColor: 'color-mix(in srgb, var(--accent) 22%, transparent)', outline: '1px solid color-mix(in srgb, var(--accent) 50%, transparent)',
   },
   '.cm-selectionMatch': { backgroundColor: 'color-mix(in srgb, var(--accent) 14%, transparent)' },
-  '.cm-searchMatch': { backgroundColor: 'color-mix(in srgb, var(--syn-type) 30%, transparent)' },
-  '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'color-mix(in srgb, var(--syn-type) 55%, transparent)' },
+  '.cm-searchMatch': { backgroundColor: 'color-mix(in srgb, var(--code-type) 30%, transparent)' },
+  '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'color-mix(in srgb, var(--code-type) 55%, transparent)' },
   '.cm-panels': { color: 'var(--text)', backgroundColor: 'var(--surface)' },
   '.cm-panels.cm-panels-bottom': { borderTop: '1px solid var(--border-light)' },
   '.cm-panel.cm-search': { padding: '6px 10px', fontFamily: 'inherit' },
