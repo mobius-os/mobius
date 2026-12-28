@@ -599,18 +599,17 @@ textarea:focus-visible {
    button when the textarea was focused — visible as a "bounding
    box" larger than the pill itself. The composer contract
    (ChatView.css invariants #5 and #6) gives the pill and Brain one
-   lift whose shadow alone takes the focus tint. Do not reintroduce
+   finish whose rim alone brightens on focus. Do not reintroduce
    a form-level focus ring without re-reading that contract. */
 
 .shell__wordmark {
   color: var(--text);
 }
 
-/* Shared raised surfaces: your own message bubble, the composer field and
-   Brain, and the selected drawer row. Light from above gives a raised
-   surface a slightly brighter top edge; on white it reads as one even
-   hairline instead. --composer-fill is the frosted pigment the composer and
-   a selected drawer row share. */
+/* Shared raised surfaces: your own message bubble and the selected drawer
+   row. Light from above gives a raised surface a slightly brighter top edge;
+   on white it reads as one even hairline instead. --composer-fill is the
+   frosted pigment the composer field and a selected drawer row share. */
 .drawer, .chat__input-row {
   --composer-fill: color-mix(in srgb, var(--surface-2) 60%, transparent);
 }
