@@ -81,6 +81,7 @@
   font-weight: 600;
   line-height: 1;
   cursor: pointer;
+  transition: background .15s, opacity .15s;
 }
 @media (any-pointer: coarse) {
   .approvals__send::after {
