@@ -213,6 +213,13 @@ test('held References: closed ones are unseen, an open list stays shown', () => 
     'an open held list is never hidden, so it leaves no list-sized gap')
 })
 
+test('a glyph larger than its box cannot push the primary action icons off centre', () => {
+  const rule = stripComments(chatCss).match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
+  assert.match(rule, /grid-template:\s*100% \/ 100%/,
+    'the shared cell must stay the size of its box when desktop density shrinks it')
+  assert.match(rule, /place-items:\s*center/)
+})
+
 test('transitions into Stop are sequential while Send to Steer stays immediate', () => {
   const css = stripComments(chatCss)
   const glyphStackRule = css.match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''

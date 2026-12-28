@@ -2822,8 +2822,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const chatRowRefreshRef = useRef(null)
   useEffect(() => {
     const refresh = createChatRowRefresh({
-      readRows: async ids => jsonOrThrow(
-        await api.chats.rows(ids, { cache: 'no-store' }), 'chat rows fetch failed:',
+      readRows: async (ids, signal) => jsonOrThrow(
+        await api.chats.rows(ids, { cache: 'no-store', signal }), 'chat rows fetch failed:',
       ),
       applyRows: (ids, fresh) => {
         const visible = withPendingChatArchives(fresh, archiveActionsRef.current)

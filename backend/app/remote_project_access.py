@@ -10,7 +10,8 @@ while the person is still a member; an expired token can't be renewed, and
 the person is then asked to get invited again. A renewal the inviting Möbius
 refuses for the token itself (the person was removed) ends the access here
 at once (``end_access``), and with it the inviting Möbius's use of this
-one's model relay (``agent_relay.grant_current``).
+one's model relay (``agent_relay.grant_current``). Nothing announces a
+removal, so the Projects list asks too, while it is on screen (``confirm``).
 
 Leaving works the same way from this side (``leave``): the project is gone
 here at once, its row kept as ``LEAVING`` only until the inviting Möbius has
@@ -147,6 +148,21 @@ async def renew(due: _Due) -> bool:
     return False
   await asyncio.to_thread(store_token, due.invite_id, token)
   return True
+
+
+async def confirm(due: _Due) -> None:
+  """Ask the inviting Möbius whether this access still stands, and end it
+  here if not. One that can't be reached, or answers anything else, changes
+  nothing."""
+  try:
+    response = await federation_request(
+      "GET", f"https://{due.host}/api/projects/{due.project_id}/collaboration",
+      headers={"Authorization": f"Bearer {due.token}"}, timeout_seconds=PEER_TIMEOUT_S,
+    )
+  except _PEER_ERRORS:
+    return
+  if response.status_code == 401:
+    await asyncio.to_thread(end_access, due.invite_id)
 
 
 async def renew_due() -> None:

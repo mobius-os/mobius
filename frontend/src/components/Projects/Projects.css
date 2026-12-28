@@ -1300,6 +1300,15 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 
 .project-workspace__files { display: flex; flex: 1; min-width: 0; min-height: 0; }
 
+/* Why a project did not open. As every action row in Settings, a phone gives
+   the text the full width and each button a line of its own. */
+@container projects (max-width: 480px) {
+  .member-project__closed { flex-wrap: wrap; }
+  .member-project__closed > .settings-item__body,
+  .member-project__closed > .settings-item__trail { flex: 1 1 100%; }
+  .member-project__closed > .settings-item__trail { flex-direction: column; align-items: stretch; }
+}
+
 /* A member's open project whose owner's Möbius briefly can't be reached:
    the project stays, with this note above everything, settings included. */
 .member-project__refresh-error {

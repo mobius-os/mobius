@@ -122,9 +122,10 @@ test('everything the agent did folds, except a failed call to a service or an ap
     tool('e1', 'Edit', 'a.js'),
     tool('g1', 'mcp__mobius_connector_4_gmail__send_message', '{"to":"a@example.com"}', { output: '{"id":"m1"}' }),
     tool('u1', 'mcp__mobius_control__update_goal', '{"complete":true}', { status: 'failed' }), // the agent's to retry
+    { type: 'context_compaction' },
     thinking('…', 10),
   ]) assert.equal(foldsIntoReplyLine(item), true, JSON.stringify(item).slice(0, 80))
-  for (const item of [text('hi'), { type: 'question' }, { type: 'error' }, { type: 'context_compaction' }]) {
+  for (const item of [text('hi'), { type: 'question' }, { type: 'error' }]) {
     assert.equal(foldsIntoReplyLine(item), false, item.type)
   }
   const compact = { type: 'activity', tool_count: 7, entries: [{ idx: 0, item: tool('c1', 'Bash', 'ls') }] }
@@ -414,4 +415,19 @@ test('a reply row keeps its places when its work folds: every part has the slot 
   const live = parts(render(messages, { isStreaming: true }))
   assert.ok(live > 0)
   assert.equal(parts(render(messages)), live)
+})
+
+test('automatic compactions stay live, then fold around their step without counting as work', () => {
+  const marker = compaction_id => ({ type: 'context_compaction', compaction_id })
+  const messages = twoRows([marker('a'), tool('t5', 'Bash', 'npm run build'), marker('b'), text(FINAL)])
+  const closed = render(messages)
+  assert.match(closed, line(false, 'Worked for 2 min · 6 steps'))
+  assert.doesNotMatch(closed, /Context compacted/)
+  assert.ok(closed.includes(FINAL))
+  for (const options of [{ isStreaming: true }, { open: true }]) {
+    const html = render(messages, options)
+    assert.equal(html.match(/aria-label="Context compacted"/g)?.length, 2)
+    assert.match(html, /Context compacted.*npm run build.*Context compacted/s)
+  }
+  assert.equal(foldFinishedReply([{ message: { blocks: [marker('a'), text(FINAL)] } }]), null)
 })
