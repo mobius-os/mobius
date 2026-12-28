@@ -2325,12 +2325,16 @@ async def ask_batch_merge_approval(intent: BatchMergeIntent, db: Session = Depen
     if claim["state"] in {"completed", "held_by_peer"}:
       return {**claim, "excluded": excluded}
     normalized["acquisition"] = claim["acquisition_id"]
-    row = models.OwnerInputRequest(id=str(uuid.uuid4()), chat_id=principal.chat_id,
-      goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id, key=key, revision=1,
-      spec_json=normalized, blocks_json={}, status="open")
-    db.add(row)
-    db.commit()
-    return {"approval_id": row.id, "state": "waiting_for_owner", "work_key": spec["work_key"],
+    row_id = str(uuid.uuid4())
+
+    def _persist():
+      db.add(models.OwnerInputRequest(id=row_id, chat_id=principal.chat_id,
+        goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id, key=key, revision=1,
+        spec_json=normalized, blocks_json={}, status="open"))
+      db.commit()
+
+    await settled.run_settled(_persist)
+    return {"approval_id": row_id, "state": "waiting_for_owner", "work_key": spec["work_key"],
             "eligible": payloads, "excluded": excluded}
 
 
@@ -2394,11 +2398,14 @@ async def apply_batch_merge_approval(approval_id: str, intent: BatchMergeIntent,
   # Spend the owner's yes only when nothing is left transiently pending; otherwise
   # leave it answered and re-appliable so a settled retry still merges under it.
   if not any_transient:
-    db.query(models.OwnerInputRequest).filter(
-      models.OwnerInputRequest.id == row.id,
-      models.OwnerInputRequest.outcome_json.is_(None)).update(
-        {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False)
-    db.commit()
+    def _spend():
+      db.query(models.OwnerInputRequest).filter(
+        models.OwnerInputRequest.id == row.id,
+        models.OwnerInputRequest.outcome_json.is_(None)).update(
+          {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False)
+      db.commit()
+
+    await settled.run_settled(_spend)
   return {"results": results, "spent": not any_transient}
 
 
