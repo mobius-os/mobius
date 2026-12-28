@@ -26,8 +26,11 @@ export const wentFromBlock = entry => WENT.has(entry.state)
 export const isEditable = state => ANSWERABLE.has(state)
 // What this tab drew until the transcript's record of it arrives: a
 // settlement, or answers whose record a read brought before their response
-// (the server publishes the commit before the 202).
-const LEAVES_WHEN_RECORDED = new Set([SENDING, RESTART_REQUESTED, SECRET_DONE])
+// (the server publishes the commit before the 202), with a press they carried.
+const LEAVES_WHEN_RECORDED = new Set([SENDING, RESTART_PRESSING, RESTART_REQUESTED, SECRET_DONE])
+// On its way: its record stands for it even on a list that has not caught up.
+const ON_ITS_WAY = new Set([SENDING, RESTART_PRESSING])
+const PRESSED = new Set([RESTART_PRESSING, RESTART_REQUESTED])
 
 export function initialOwnerRequestsLocal(drafts = {}, files = []) {
   return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null }
@@ -168,11 +171,11 @@ function openState(request, local) {
  */
 export function ownerRequestsView(requests, local, recorded = EMPTY, sending = EMPTY) {
   const open = (requests || []).filter(request => request?.id)
+  // A press on its way is recorded only by the Submit it went out with.
   const isRecorded = held => recorded.has(held.status === SENDING ? held.cid : held.request.id)
+    && (held.status !== RESTART_PRESSING || Boolean(held.cid))
   const holds = held => Boolean(held) && !(LEAVES_WHEN_RECORDED.has(held.status) && isRecorded(held))
-  // Its record stands for an answer on its way, even on a list that has not
-  // caught up with it.
-  const recordedSend = id => local.held[id]?.status === SENDING && isRecorded(local.held[id])
+  const recordedSend = id => ON_ITS_WAY.has(local.held[id]?.status) && isRecorded(local.held[id])
   const shown = new Set()
   const entries = open.filter(request => !recordedSend(request.id)).map(request => {
     const held = local.held[request.id]
@@ -310,6 +313,14 @@ const EMPTY = new Set()
 const sendingIds = state => Object.values(state.held)
   .filter(held => held.status === SENDING).map(held => held.request.id)
 
+// A press picked in a Submit still on its way: refused with it.
+const pressesInSubmit = state => Object.values(state.held)
+  .filter(held => held.status === RESTART_PRESSING && held.cid && held.cid === state.cid).map(held => held.request.id)
+
+const heldPress = (entry, cid) => ({
+  request: entry.request, index: entry.index, status: RESTART_PRESSING, answer: sentPart(entry).answer, ...(cid ? { cid } : {}),
+})
+
 /** Owner actions and network outcomes. Every transition is here. */
 export function ownerRequestsReducer(state, action) {
   switch (action.type) {
@@ -348,6 +359,12 @@ export function ownerRequestsReducer(state, action) {
       const held = { ...state.held }
       const drafts = { ...state.drafts }
       for (const entry of action.entries) {
+        // A Restart now picked beside answers goes out with them: it reads as
+        // pressed from this Submit, though its own request follows theirs.
+        if (isRestartPress(entry)) {
+          held[entry.id] = heldPress(entry, action.cid)
+          continue
+        }
         // The saved draft says it went out (`sent`), so a panel that starts
         // from saved drafts alone (the chat opened again or reloaded before
         // the response, or the chat's copy in another workspace world) never
@@ -397,20 +414,23 @@ export function ownerRequestsReducer(state, action) {
           if (drafts[id]?.sent) { const { sent: _sent, ...draft } = drafts[id]; drafts[id] = draft }
         }
       }
-      return { ...state, held: withoutHeld(state, ids), changed, drafts, submitting: false, error: action.code, cid: lost ? state.cid : null }
+      return { ...state, held: withoutHeld(state, [...ids, ...pressesInSubmit(state)]), changed, drafts, submitting: false, error: action.code, cid: lost ? state.cid : null }
     }
     case 'press': {
       const { [action.entry.id]: _note, ...notes } = state.notes
       return {
         ...state,
         notes,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, answer: sentPart(action.entry).answer } },
+        held: { ...state.held, [action.entry.id]: heldPress(action.entry, state.held[action.entry.id]?.cid) },
       }
     }
     case 'press_ok': {
       const { [action.id]: _sent, ...drafts } = state.drafts
       return { ...withHeld(state, action.id, { status: RESTART_REQUESTED }), drafts }
     }
+    case 'press_recorded':
+      // Its own record is drawn, so the block never takes the press back.
+      return { ...state, held: withoutHeld(state, [action.id]) }
     case 'press_failed':
       // The chat was read once after the failure: either the press was
       // recorded, or the entry is shown again with what that read said.
@@ -537,9 +557,9 @@ function recordIds(messages, closures) {
 }
 
 /** The requests the answer records `records` show settled: an answer, a
- * Restart now press (the server places a press in the record of the block it
- * was made from, or on the continuation reporting its restart) or a secure
- * input (whose settlement writes its own record). */
+ * Restart now press (in the record of the answers sent with it, in its own, or,
+ * from an earlier release, on the continuation reporting its restart) or a
+ * secure input (whose settlement writes its own record). */
 export function recordedSettlementIds(records) {
   return [...recordIds(records, false)].sort()
 }
@@ -549,6 +569,63 @@ export function recordedSettlementIds(records) {
 export function recordedSettlements(records) {
   const cids = (records || []).filter(msg => isAnswerRecord(msg) && msg.cid).map(msg => String(msg.cid))
   return [...recordedSettlementIds(records), ...cids]
+}
+
+/** The Restart now presses this tab made that its block still holds (`held`,
+ * the block's local record): `{ id, cid, status }`, `cid` naming the Submit a
+ * press went out with, absent for one made alone. */
+export const heldPresses = held => Object.values(held).filter(item => PRESSED.has(item.status))
+  .map(({ request, cid, status }) => ({ id: request.id, cid, status }))
+
+/** `messages` with each press this tab holds drawn in one place, whatever
+ * its saved record says yet.
+ *
+ * Sent with a Submit, it is in that Submit's record, as the server projects
+ * it once it has the press (`project_restart_records`): the answers' record
+ * arrives before the press that follows it and lists the restart as not
+ * answered, so drawn as saved the one block would split into the record and
+ * the restart, then join again. The server gives it its own record instead
+ * when something was written between the two; then that one shows it.
+ *
+ * Made alone, it stays in the block while that still draws questions at the
+ * reply it was pressed at (`openAt`, the reply the block sits at; undefined
+ * when it draws none), and its own record waits, for the same reason; the block reads
+ * what became of it from `pressOutcomes`. */
+export function withPressesInRecords(messages, presses, { openAt } = {}) {
+  if (!presses.length) return messages
+  const ownRecord = id => messages.some(msg => msg?.cid === pressRecordCid(id))
+  let changed = false
+  const next = messages.map(msg => {
+    if (!isAnswerRecord(msg)) return msg
+    if (openAt !== undefined && (msg.owner_block_run_id ?? null) === openAt && presses.some(press => !press.cid && msg.cid === pressRecordCid(press.id))) {
+      changed = true
+      const { owner_answers: _answers, owner_unanswered: _listed, ...row } = msg
+      return row
+    }
+    const mine = presses.filter(press => press.cid && press.cid === msg.cid && !ownRecord(press.id))
+    const pressed = (msg.owner_unanswered || []).filter(asked => mine.some(press => press.id === asked?.id))
+    if (!pressed.length) return msg
+    changed = true
+    const { owner_unanswered: listed, ...record } = msg
+    const rest = listed.filter(asked => !pressed.includes(asked))
+    return { ...record, ...(rest.length ? { owner_unanswered: rest } : {}), owner_answers: [...(msg.owner_answers || []),
+      ...pressed.map(asked => ({ kind: 'restart', prompt: asked.prompt, restart: mine.find(press => press.id === asked.id).status, asked }))] }
+  })
+  return changed ? next : messages
+}
+
+// The server's cid for the record of a press made alone (`stage_press_record`).
+const pressRecordCid = id => `restart-press:${id}`
+
+/** What the saved records say became of the presses made alone, by request
+ * id: `{ restartStatus, restartReason }`. */
+export function pressOutcomes(messages, presses) {
+  const outcomes = {}
+  for (const { id } of presses.filter(press => !press.cid)) {
+    const answer = messages.find(msg => msg?.cid === pressRecordCid(id))?.owner_answers?.find(item => item?.asked?.id === id)
+    if (answer) outcomes[id] = { restartStatus: answer.restart, restartReason: answer.restart_reason }
+  }
+  return outcomes
 }
 
 /** Shown requests a newer projection closed, kept (by id) until the record
@@ -820,10 +897,12 @@ export function recordPlaces(messages, { rootOf }) {
 
 /** One saved-origin trace per question. Open projections and answer/closure
  * records carry the original asking run; a record drawn at that same reply
- * replaces its trace. No tab memory decides historical placement. */
-export function questionTracePlaces(messages, requests, panelAfter, presentation, { rootOf, places }) {
+ * replaces its trace, and so does the block while it draws one being sent or
+ * a pressed restart (`pressed`, ids). No tab memory decides historical
+ * placement. */
+export function questionTracePlaces(messages, requests, panelAfter, presentation, { rootOf, places, pressed = [] }) {
   const panelVisible = presentation.showOpenEntries
-  const drawnSending = new Set(presentation.sending || [])
+  const drawnSending = new Set([...(presentation.sending || []), ...pressed])
   const lastByRoot = new Map()
   messages.forEach((msg, i) => { if (msg?.role === 'assistant' && rootOf(msg)) lastByRoot.set(rootOf(msg), i) })
   const answeredAtOrigin = new Set()

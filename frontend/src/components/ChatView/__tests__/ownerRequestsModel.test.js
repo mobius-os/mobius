@@ -4,7 +4,7 @@ import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds, recordedSettlements,
   closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts, pickOrReply, replySetAside, takesFiles,
-  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt,
+  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, pressOutcomes, withPressesInRecords,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -496,4 +496,52 @@ test('a pull request the prompt names is linked in it, and every other link is l
   const code = { prompt: 'Run `gh pr merge acme/notes#12`?', links: [pull('acme/notes', 12)] }
   assert.deepEqual(linkedPrompt(code), code)
   assert.deepEqual(linkedPrompt({}), { prompt: '', links: [] })
+})
+
+// One Submit with an answer and Restart now is two requests, but one act: the
+// restart is drawn as pressed from the Submit on, and goes back with it.
+test('Restart now picked beside an answer reads as pressed from the Submit, and a refused Submit offers both again', () => {
+  const drafted = run([
+    { type: 'type', request: tone, text: 'Casual' }, { type: 'pick', request: restart, optionId: 'restart' },
+  ])
+  const sent = reduce(drafted, submitting(all, drafted))
+  assert.equal(stateOf(all, sent, tone.id), 'sending')
+  assert.equal(stateOf(all, sent, restart.id), 'restart_pressing')
+  const refused = reduce(sent, { type: 'submit_refused', code: 'failed' })
+  assert.equal(stateOf(all, refused, tone.id), 'drafted')
+  assert.equal(stateOf(all, refused, restart.id), 'drafted', 'the pick is kept, not sent')
+  // Accepted, the press's own request follows; it still names its Submit.
+  const accepted = reduce(sent, { type: 'submit_ok' })
+  const pressing = reduce(accepted, { type: 'press', entry: entryOf(all, drafted, restart.id) })
+  assert.deepEqual(heldPresses(pressing.held), [{ id: restart.id, cid: 'cid-1', status: 'restart_pressing' }])
+})
+
+test('the record of the answers a press went out with shows it, before the server does', () => {
+  const asked = { id: restart.id, kind: 'restart', prompt: restart.prompt, options: [] }
+  const other = { id: publish.id, kind: 'approval', prompt: publish.prompt, options: [] }
+  const record = { role: 'user', hidden: true, cid: 'cid-1', owner_answers: [{ kind: 'question' }], owner_unanswered: [other, asked] }
+  const press = { id: restart.id, cid: 'cid-1', status: 'restart_pressing' }
+  const [shown] = withPressesInRecords([record], [press])
+  assert.deepEqual(shown.owner_unanswered, [other])
+  assert.deepEqual([shown.owner_answers[1].restart, shown.owner_answers[1].asked.id], ['restart_pressing', restart.id])
+  // The server's own projection, and records of other Submits, are left alone.
+  const served = { ...record, owner_unanswered: [other], owner_answers: [...record.owner_answers, { kind: 'restart', restart: 'activated', asked }] }
+  const earlier = { ...record, cid: 'cid-0' }
+  const messages = [earlier, served]
+  assert.equal(withPressesInRecords(messages, [press]), messages)
+  // Something written between the two gave the press its own record: drawn there only.
+  const own = { role: 'user', hidden: true, cid: `restart-press:${restart.id}`, owner_answers: [{ kind: 'restart', restart: 'restart_requested', asked }] }
+  assert.deepEqual(withPressesInRecords([record, own], [press]), [record, own])
+})
+
+test('the record of a press made alone waits only while the block still asks at that reply', () => {
+  const asked = { id: restart.id, kind: 'restart', prompt: restart.prompt, options: [] }
+  const record = { role: 'user', hidden: true, cid: `restart-press:${restart.id}`, owner_block_run_id: 'run-1',
+    owner_answers: [{ kind: 'restart', restart: 'activated', asked }] }
+  const press = { id: restart.id, status: 'restart_requested' }
+  assert.equal(withPressesInRecords([record], [press], { openAt: 'run-1' })[0].owner_answers, undefined)
+  for (const openAt of [undefined, 'run-2']) {
+    assert.deepEqual(withPressesInRecords([record], [press], { openAt }), [record], `openAt ${openAt}`)
+  }
+  assert.deepEqual(pressOutcomes([record], [press]), { [restart.id]: { restartStatus: 'activated', restartReason: undefined } })
 })
