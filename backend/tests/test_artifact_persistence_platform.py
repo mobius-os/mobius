@@ -1421,3 +1421,97 @@ def test_project_folder_delete_skips_links_of_an_older_app_generation(
   assert response.status_code == 204, response.text
   assert not _build_dir(app_id, "tip-old").exists()
   assert read_publication_record(get_settings(), stale.token).state == "active"
+
+
+def test_a_refused_move_keeps_the_projects_link(client, auth):
+  """The destination's last check runs before the link goes down."""
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-stays", "<h1>still public</h1>")
+  token = _publish(client, auth, app_id, "tip-stays")
+  root = Path(get_settings().data_dir) / "apps" / str(app_id)
+  (root / "notes.json").write_text("{}", encoding="utf-8")
+
+  response = client.post(
+    f"/api/storage/apps/{app_id}/move", headers=auth,
+    json={"from": "projects/tip-stays", "to": "notes.json/tip-stays"},
+  )
+
+  assert response.status_code == 400, response.text
+  assert _build_dir(app_id, "tip-stays").is_dir()
+  assert read_publication_record(get_settings(), token).state == "active"
+  assert client.get(f"/sites/{token}/").status_code == 200
+
+
+def _guest_headers(client, monkeypatch) -> dict:
+  from app.database import SessionLocal
+  from app.routes.browser_access import _limiter
+  from tests.browser_access_fixtures import link_grant
+
+  _limiter.reset()
+  monkeypatch.setattr(get_settings(), "frontend_origin", "https://shared.example")
+  client.base_url = "https://shared.example"
+  client.headers["Origin"] = "https://shared.example"
+  with SessionLocal() as db:
+    _, secret = link_grant(db, db.query(models.Owner).one(), "Guest")
+  response = client.post(
+    "/api/connect/browser-access/session/redeem", json={"invite": secret},
+  )
+  assert response.status_code == 200, response.text
+  return {"Authorization": "Bearer " + response.json()["access_token"]}
+
+
+def _app_frame(client, headers, app_id: int) -> dict:
+  minted = client.post(
+    "/api/auth/app-token", json={"app_id": app_id}, headers=headers,
+  )
+  assert minted.status_code == 200, minted.text
+  return {"Authorization": "Bearer " + minted.json()["token"]}
+
+
+@pytest.mark.parametrize("caller", ["guest", "guest_app_frame"])
+def test_only_who_may_unpublish_can_move_or_delete_a_published_project(
+  client, auth, monkeypatch, caller,
+):
+  """Moving or deleting the folder takes the owner's link down for good, so
+  it needs the unpublish route's authority, not just write access."""
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-shared", "<h1>public</h1>")
+  _seed_site(app_id, "tip-private", "<h1>never shared</h1>")
+  token = _publish(client, auth, app_id, "tip-shared")
+  headers = _guest_headers(client, monkeypatch)
+  if caller == "guest_app_frame":
+    headers = _app_frame(client, headers, app_id)
+  assert client.delete(
+    f"/api/apps/{app_id}/publish?project_id=tip-shared", headers=headers,
+  ).status_code == 403
+
+  refused = [
+    client.delete(f"/api/storage/apps/{app_id}/folder/{folder}", headers=headers)
+    for folder in ("projects/tip-shared", "projects")
+  ] + [client.post(
+    f"/api/storage/apps/{app_id}/move", headers=headers,
+    json={"from": "projects/tip-shared", "to": "archive/tip-shared"},
+  )]
+
+  for response in refused:
+    assert response.status_code == 403, response.text
+    assert "public link" in response.json()["detail"]
+  assert read_publication_record(get_settings(), token).state == "active"
+  assert client.get(f"/sites/{token}/").status_code == 200
+  assert client.delete(
+    f"/api/storage/apps/{app_id}/folder/projects/tip-private", headers=headers,
+  ).status_code == 204
+
+
+def test_the_apps_own_token_can_delete_its_published_project(client, auth):
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-own", "<h1>public</h1>")
+  token = _publish(client, auth, app_id, "tip-own")
+
+  response = client.delete(
+    f"/api/storage/apps/{app_id}/folder/projects/tip-own",
+    headers=_app_frame(client, auth, app_id),
+  )
+
+  assert response.status_code == 204, response.text
+  assert read_publication_record(get_settings(), token).state == "revoked"
