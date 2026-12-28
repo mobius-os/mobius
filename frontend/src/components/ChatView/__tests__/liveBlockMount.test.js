@@ -24,10 +24,11 @@ afterEach(unmountAll)
 const { default: LiveBlock } = await vite.ssrLoadModule('/src/components/ChatView/markdown/LiveBlock.jsx')
 const { ChatSurfaceHiddenContext } = await vite.ssrLoadModule('/src/components/ChatView/chatSurfaceHiddenContext.js')
 
-function show(html) {
+async function show(html) {
   const chat = hidden => h(ChatSurfaceHiddenContext.Provider, { value: hidden }, h(LiveBlock, { block: { title: 'Chart', html } }))
   const view = mount(chat(false))
   see(true)
+  await act(() => vite.ssrLoadModule('/src/components/ChatView/markdown/LiveFrame.jsx'))
   const frame = () => view.container.querySelector('iframe')
   return {
     drawn: () => frame() !== null,
@@ -43,8 +44,8 @@ function show(html) {
   }
 }
 
-test('one the reader used starts over at its opening height when its chat was hidden', () => {
-  const block = show('<p>used</p>')
+test('one the reader used starts over at its opening height when its chat was hidden', async () => {
+  const block = await show('<p>used</p>')
   block.tell({ height: 90, opening: true }, 390)
   block.tell({ touched: true }, 390)
   block.tell({ height: 390, opening: false }, 390)
@@ -54,8 +55,8 @@ test('one the reader used starts over at its opening height when its chat was hi
   assert.equal(block.height(), '90px')
 })
 
-test('one used and scrolled far away stays unloaded when its chat is shown again', () => {
-  const block = show('<p>far</p>')
+test('one used and scrolled far away stays unloaded when its chat is shown again', async () => {
+  const block = await show('<p>far</p>')
   block.tell({ height: 90, opening: true }, 390)
   block.tell({ touched: true }, 390)
   see(false)
@@ -65,15 +66,15 @@ test('one used and scrolled far away stays unloaded when its chat is shown again
   assert.equal(block.drawn(), false)
 })
 
-test('one whose width changed keeps the height it has, until it is back at the first width', () => {
-  const block = show('<p>resized</p>')
+test('one whose width changed keeps the height it has, until it is back at the first width', async () => {
+  const block = await show('<p>resized</p>')
   block.tell({ height: 180, opening: true }, 800)
   block.tell({ height: 378, opening: false }, 390)
   block.hide()
   block.unhide()
   assert.equal(block.height(), '378px')
 
-  const back = show('<p>turned back</p>')
+  const back = await show('<p>turned back</p>')
   back.tell({ height: 180, opening: true }, 800)
   back.tell({ height: 378, opening: false }, 390)
   back.tell({ height: 200, opening: false }, 800)

@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { withoutViews } from '../markdown/replyViews.js'
-import { LIVE_HEIGHT, liveBlockFromToken, liveDocument, liveReport, watchTextBoxLeft } from '../markdown/liveBlock.js'
+import { LIVE_HEIGHT, liveBlockFromToken } from '../markdown/liveBlock.js'
+import { liveDocument, liveReport, watchTextBoxLeft } from '../markdown/liveDocument.js'
 
 const token = (lang, text = '<p>Hi</p>') => ({ type: 'code', lang, text })
 const policy = html => /Content-Security-Policy" content="([^"]*)"/.exec(html)[1]
