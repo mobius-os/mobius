@@ -51,6 +51,7 @@ async function flip(page, world) {
           rows: [...painted.querySelectorAll('.chat__foot-row, .chat__progress-rail, .queued')].map(row => row.textContent.trim()),
           shown: painted.querySelector('.chat__scroll').checkVisibility({ checkVisibilityCSS: true }),
           stop: !!painted.querySelector('.chat__stop'),
+          answerable: !!painted.querySelector('.qcard__submit:enabled'),
           last: last?.textContent,
           lastEnds: last && Math.round(last.getBoundingClientRect().bottom),
         })
@@ -134,6 +135,33 @@ test('a reply that finished meanwhile is shown finished from the first frame', {
     assert.equal(frames.at(-1).stop, false)
     assert.equal(frames.at(-1).last.split('A line about the new bed').length, 4)
     once(frames, 'the finished reply in Standard')
+  } finally { await context.close() }
+})
+
+test('a question the reply asked can be answered from the first frame until it is', { skip }, async () => {
+  const { context, page } = await open()
+  const answerable = world => page.locator(`${surface(world)} .qcard__submit:enabled`)
+  try {
+    await send(page, 'standard', 'Where should the new bed go?')
+    await page.waitForFunction(() => window.turn.attached)
+    await settled(page)
+    await page.evaluate(() => window.turn.ask())
+    await answerable('standard').waitFor()
+    await settled(page)
+    const first = await flip(page, 'builder')
+    assert.equal(first.at(-1).answerable, true, JSON.stringify(first))
+    once(first, 'the question in Builder')
+    // Nothing can be read now, so what the copy brings along must be enough.
+    await page.evaluate(() => window.outage(true))
+    const offline = await flip(page, 'standard')
+    assert.deepEqual(offline.map(frame => frame.answerable), offline.map(() => true), 'the question in Standard, offline')
+    await page.evaluate(() => window.outage(false))
+    await settled(page)
+    await page.evaluate(() => window.turn.answered())
+    await answerable('standard').waitFor({ state: 'detached' })
+    await settled(page)
+    const answered = await flip(page, 'builder')
+    assert.deepEqual(answered.map(frame => frame.answerable), answered.map(() => false), 'the answered question in Builder')
   } finally { await context.close() }
 })
 
