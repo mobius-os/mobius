@@ -1,7 +1,7 @@
 // The foot above the composer (Goal, helpers, waits, queued messages) with the
 // real components and CSS, for footPanels.test.js. `?waits=N`, `?helpers=N`
 // and `?queue=` (a JSON list of messages) choose what it holds, `?objective=` a
-// Goal without a plan. `?opening=1`
+// Goal without a plan, `?steps=1` a build step below it, and `?recovery=1` a wait that needs the owner. `?opening=1`
 // waits for the test: `openChat.mount()`, `.show()` once the text is ready,
 // `.nudge(on)` for the jump-to-latest arrow, `.queue(messages)` for messages queued later, `.edit(cid)` for the one in the
 // chat box.
@@ -50,6 +50,9 @@ const objective = params.get('objective')
 const goal = progressRailViewModel({ id: 'release', objective: objective || 'Prepare the release', status: 'active', plan: objective ? undefined : plan }, [])
   .map(item => ({ ...item, icon: <Flag width={14} height={14} />, clearable: true,
     ...(objective ? {} : { details: <GoalPlanDetails plan={plan} /> }) }))
+if (params.get('steps') === '1') goal.push({ key: 'step', label: 'Building the first screen' })
+const recovery = params.get('recovery') === '1'
+  && { resourcePause: { pause: { kind: 'model_capacity' } }, handoff: { kind: 'recovery' }, onRevealRecovery: () => {} }
 const opening = params.get('opening') === '1'
 const openChat = window.openChat = {}
 
@@ -79,7 +82,7 @@ function Foot() {
         </div>
         <div className="chat__foot-handoffs">
           {params.get('goal') !== '0' && <ProgressRail items={goal} resetKey="release" onClearItem={() => {}} />}
-          <WaitingChip waits={waits} helpers={helpers} chatId="foot-fixture" onCancel={() => {}} />
+          <WaitingChip waits={waits} helpers={helpers} chatId="foot-fixture" onCancel={() => {}} {...recovery} />
         </div>
         <QueuedMessages items={queue} chatId="foot-fixture" turnActive steerActive inComposerCid={editing}
           onCancel={() => {}} onSteerOne={() => {}} onEditInComposer={() => {}} />

@@ -352,7 +352,7 @@ test('the open text of a Goal has a height limit and scrolls inside itself', () 
 
 test('an open wait in the foot keeps its line pinned below while the details scroll', () => {
   assert.match(ruleBody('.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise)'), /overflow:\s*clip/)
-  const line = ruleBody('.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise) > .chat__wait-line')
+  const line = ruleBody(':where(.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise)) > .chat__wait-line')
   assert.match(line, /position:\s*sticky/)
   assert.match(line, /bottom:\s*0/)
   assert.match(line, /background:\s*inherit/)
