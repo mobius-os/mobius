@@ -8,9 +8,16 @@ routes/admin.py:sign_out_everywhere.
 """
 
 from datetime import timedelta
+import logging
+import os
+from pathlib import Path
+from types import SimpleNamespace
 
-from app import auth, models
+import pytest
+
+from app import auth, models, startup
 from app import setup_code
+from app.config import get_settings
 from test_app_fixtures import create_local_app
 
 
@@ -104,31 +111,16 @@ def test_bump_also_revokes_app_tokens(client, owner_token):
   assert r.status_code == 401
 
 
-def test_legacy_token_without_epoch_claim_stays_valid(client, owner_token):
-  """A token minted before this column existed carries no `epoch` claim;
-  it must read as epoch 0 and keep validating against a never-revoked
-  owner (token_epoch defaults to 0) — no forced sign-out on upgrade."""
-  # Simulate a pre-migration token: no token_epoch stamped at all.
-  legacy = auth.create_access_token({"sub": "test"})
-  assert "epoch" not in auth.decode_access_token(legacy)
+def test_token_without_epoch_claim_is_rejected(client, owner_token):
+  """An owner token must carry the `epoch` claim; one without it is
+  rejected even while the owner has never signed out everywhere."""
+  unstamped = auth.create_access_token({"sub": "test"})
+  assert "epoch" not in auth.decode_access_token(unstamped)
   r = client.get(
-    "/api/apps/", headers={"Authorization": f"Bearer {legacy}"}
-  )
-  assert r.status_code == 200
-
-
-def test_legacy_token_revoked_after_bump(client, owner_token):
-  """Once the owner bumps to epoch 1+, the unstamped legacy token (epoch
-  0) falls behind and is rejected like any other stale token."""
-  legacy = auth.create_access_token({"sub": "test"})
-  client.post(
-    "/api/admin/sign-out-everywhere",
-    headers={"Authorization": f"Bearer {owner_token}"},
-  )
-  r = client.get(
-    "/api/apps/", headers={"Authorization": f"Bearer {legacy}"}
+    "/api/apps/", headers={"Authorization": f"Bearer {unstamped}"}
   )
   assert r.status_code == 401
+  assert r.json()["detail"] == "Token revoked."
 
 
 def test_token_stamped_at_wrong_epoch_is_rejected(client, owner_token, db):
@@ -235,3 +227,52 @@ def test_service_token_carries_epoch_and_is_revocable(client):
   assert client.get(
     "/api/apps/", headers={"Authorization": f"Bearer {service}"}
   ).status_code == 401
+
+
+@pytest.mark.parametrize("saved, replaced", [
+  ("missing", True), ("unreadable", True), ("no epoch", True), ("signed out", True),
+  ("expiring", True), ("pipe", True), ("current", False),
+])
+def test_startup_refreshes_the_service_token(client, owner_token, db, saved, replaced):
+  owner = db.query(models.Owner).one()
+  # The epoch the removed fallback read into a token without one.
+  assert owner.token_epoch == 0
+  if saved == "signed out":
+    stale_epoch = 0
+    owner.token_epoch = 1
+    db.commit()
+  else:
+    stale_epoch = None if saved == "no epoch" else 0
+  token_file = Path(get_settings().data_dir, "service-token.txt")
+  before = auth.create_access_token(
+    {"sub": owner.username},
+    expires_delta=timedelta(days=29 if saved == "expiring" else 60), token_epoch=stale_epoch,
+  )
+  token_file.unlink(missing_ok=True)
+  if saved == "pipe":
+    os.mkfifo(token_file)  # An ordinary read would wait here and block startup.
+  elif saved != "missing":
+    token_file.write_bytes(b"\xff" if saved == "unreadable" else before.encode())
+
+  startup._refresh_service_token(SimpleNamespace(logger=logging.getLogger("test")))
+
+  after = token_file.read_text(encoding="utf-8").strip()
+  assert (after != before) is replaced
+  assert client.get(
+    "/api/apps/", headers={"Authorization": f"Bearer {after}"},
+  ).status_code == 200
+  if replaced:
+    assert token_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_startup_mints_the_service_token_after_the_launcher_is_settled(client):
+  """The token names its launcher, so it must wait for the final one."""
+  names = [task.name for task in startup.DATABASE_STARTUP_TASKS]
+  assert names.index("settle launcher sessions") < names.index("refresh service token")
+
+
+def test_startup_without_an_owner_mints_no_service_token(client):
+  token_file = Path(get_settings().data_dir, "service-token.txt")
+  token_file.unlink(missing_ok=True)
+  startup._refresh_service_token(SimpleNamespace(logger=logging.getLogger("test")))
+  assert not token_file.exists()

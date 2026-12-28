@@ -6,28 +6,44 @@ import initXnRuntime, {
 } from './pocketTtsXnRuntime.js'
 import { completePostEosFrames } from './pocketTtsGenerationPolicy.js'
 import { endVoicePromptOnPause } from './pocketTtsClonePrompt.js'
+import { phononSpeaker, preparePhonon } from './phononModel.js'
 
-// XN's Q8 Pocket TTS runtime, isolated in a dedicated worker. The XN runtime is
-// bundled into this script at build time and its Wasm binary is fetched from
-// public/speech/. Model assets arrive from Möbius's checksum-verified device
-// cache; the worker never fetches those.
+// The speech engines, isolated in a dedicated worker: Phonon for the English
+// voices, and XN's Q8 Pocket TTS for the other languages and for every cloned
+// voice. Both runtimes are bundled into this script at build time and fetch
+// their Wasm binary from public/speech/. Model assets arrive from Möbius's
+// checksum-verified device cache; the worker never fetches those.
+//
+// Published apps start this worker themselves from its served path, so that
+// path keeps its original Pocket TTS name, and the manifest they pass along is
+// what picks the engine: only Phonon has a `config` asset.
 
-const REQUIRED_ASSETS = Object.freeze(['tokenizer', 'model', 'voice'])
+const ENGINES = Object.freeze({
+  pocket: Object.freeze({
+    wasm: './pocket-tts-xn.wasm',
+    assets: Object.freeze(['tokenizer', 'model', 'voice']),
+    // A cloned voice brings a recording instead of a voice file.
+    optional: 'voice',
+  }),
+  phonon: Object.freeze({
+    wasm: './phonon-tts.wasm',
+    assets: Object.freeze(['tokenizer', 'model', 'config', 'voice']),
+    optional: null,
+  }),
+})
 const MAX_ASSET_BYTES = 256 * 1024 * 1024
 // Resolved against this script's own URL when it is served normally. A consumer
 // running the engine inside an opaque-origin app frame must build the worker
 // from a Blob (a sandboxed document cannot construct a Worker from a URL), and
 // a blob: script has no useful base to resolve against — so such a caller sends
-// the absolute binary URL in `load-start` instead.
-const XN_WASM_URL = './pocket-tts-xn.wasm'
-let xnWasmUrl = null
+// an absolute binary URL in `load-start` instead. It says where the binaries
+// are served; the engine picks its own among them.
+let wasmBaseUrl = null
+let engine = null
 
 const chunksByAsset = new Map()
 const completedAssets = new Map()
-let model = null
-let tokenizer = null
-let voiceIndex = 0
-let sampleRate = 24_000
+let speaker = null
 const generation = new SpeechGenerationOwnership()
 let modelAllocation = null
 let expectedAssetBytes = null
@@ -35,12 +51,11 @@ let generationTemperature = 0.3
 let clonedVoiceSamples = null
 
 function reviewedAssetBytes(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)
-    || ![2, 3].includes(Object.keys(value).length)) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('The speech model manifest is invalid.')
   }
   const result = {}
-  const required = Object.hasOwn(value, 'voice') ? REQUIRED_ASSETS : REQUIRED_ASSETS.slice(0, 2)
+  const required = engine.assets.filter((id) => id !== engine.optional || Object.hasOwn(value, id))
   if (Object.keys(value).some((id) => !required.includes(id))) {
     throw new Error('The speech model manifest is invalid.')
   }
@@ -68,7 +83,7 @@ function acceptChunk(message) {
     throw new Error('The speech cache returned an invalid chunk.')
   }
   const offset = Number(message.offset)
-  const state = chunksByAsset.get(message.assetId) || (message.assetId === 'model'
+  const state = chunksByAsset.get(message.assetId) || (message.assetId === 'model' && modelAllocation
     ? { bytes: modelAllocation?.bytes, received: 0, allocation: modelAllocation }
     : { bytes: new Uint8Array(expected), received: 0 })
   if (!(state.bytes instanceof Uint8Array) || state.bytes.byteLength !== expected) {
@@ -191,78 +206,91 @@ class UnigramTokenizer {
 async function prepareRuntime() {
   try {
     // Idempotent: wasm-bindgen's init returns the existing instance once bound.
-    await initXnRuntime(xnWasmUrl || new URL(XN_WASM_URL, globalThis.location.href))
+    const wasmUrl = new URL(engine.wasm, wasmBaseUrl || globalThis.location.href)
+    await (engine === ENGINES.phonon ? preparePhonon(wasmUrl) : initXnRuntime(wasmUrl))
   } catch (error) {
     // A CSP that forbids WebAssembly and a browser lacking the SIMD
-    // instructions Pocket TTS needs both surface as a CompileError. Naming
+    // instructions the engines need both surface as a CompileError. Naming
     // either as the cause would be a guess, so keep the browser's own reason.
     const detail = error?.message || String(error)
     throw new Error(/content security policy/i.test(detail)
       ? 'This page\'s security policy does not allow WebAssembly, so the speech engine cannot start.'
       : `The speech engine could not start: ${detail}`)
   }
-  modelAllocation = allocateModelWeights(expectedAssetBytes.model)
+  if (engine === ENGINES.pocket) modelAllocation = allocateModelWeights(expectedAssetBytes.model)
 }
 
-async function finishLoad() {
-  const required = clonedVoiceSamples ? REQUIRED_ASSETS.slice(0, 2) : REQUIRED_ASSETS
-  if (chunksByAsset.size || required.some((id) => !completedAssets.has(id))) {
-    throw new Error('The saved speech model is incomplete.')
-  }
-  post('load-progress', { stage: 'preparing' })
-  tokenizer = new UnigramTokenizer(decodeSentencepieceModel(completedAssets.get('tokenizer')))
-  model = modelFromAllocatedWeights(
+// Pocket TTS as a speaker: `speak(text, temperature)` yields audio chunks, and
+// `sampleRate` and `free()` describe and release it. `phononSpeaker` returns
+// the same shape.
+function pocketSpeaker() {
+  const tokenizer = new UnigramTokenizer(decodeSentencepieceModel(completedAssets.get('tokenizer')))
+  const model = modelFromAllocatedWeights(
     completedAssets.get('model'),
     'q8',
     Boolean(clonedVoiceSamples),
   )
   modelAllocation = null
-  voiceIndex = clonedVoiceSamples
+  const voiceIndex = clonedVoiceSamples
     ? model.clone_voice(endVoicePromptOnPause(clonedVoiceSamples, model.sample_rate()))
     : model.add_voice(completedAssets.get('voice'))
+  const sampleRate = model.sample_rate()
+  return {
+    sampleRate,
+    * speak(text, temperature) {
+      const [processedText, rawFramesAfterEos] = model.prepare_text(text)
+      // prepare_text returns Kyutai's default post-EOS tail: 1 frame (80 ms) for
+      // >4-word blocks (3 for shorter). Measured against the Alba voice, that 80 ms
+      // clips the final phoneme mid-decay — a long block's audio ended at full
+      // ~0.017 RMS instead of reaching silence, i.e. "eats the end of each block".
+      // A downstream boundary trimmer dropped 0 ms because the raw audio remained
+      // audible to the very end, confirming generation itself was short. Render the
+      // decay so the phoneme completes. Consumers that need tighter timing may trim
+      // the resulting quiet tail at their own playback boundary.
+      // 1 frame = 80 ms at the 12.5 Hz mimi frame rate; 6 frames ≈ 480 ms.
+      const framesAfterEos = completePostEosFrames(rawFramesAfterEos)
+      const tokens = tokenizer.encode(processedText)
+      model.start_generation(voiceIndex, tokens, framesAfterEos, temperature)
+      // Reference guardrail (pocket_tts tts_model.py): a generation should last at
+      // most (tokens / 3 + 2) seconds of audio. Past that the decoder is no longer
+      // tracking the text — it has failed to emit EOS and is sustaining a resonant
+      // tail. Stop there instead of letting it ramble. tokens/sec estimate = 3,
+      // padding = 2 s. Expressed in samples so it is frame-rate independent.
+      const tokenCount = tokens.length || 1
+      const maxSamples = Math.ceil((tokenCount / 3 + 2) * sampleRate)
+      let emittedSamples = 0
+      while (emittedSamples < maxSamples) {
+        const samples = model.generation_step()
+        if (!samples) return
+        emittedSamples += samples.length
+        yield samples
+      }
+    },
+    free() { model.free() },
+  }
+}
+
+async function finishLoad() {
+  const required = engine.assets.filter((id) => id !== engine.optional || !clonedVoiceSamples)
+  if (chunksByAsset.size || required.some((id) => !completedAssets.has(id))) {
+    throw new Error('The saved speech model is incomplete.')
+  }
+  post('load-progress', { stage: 'preparing' })
+  speaker = engine === ENGINES.phonon
+    ? await phononSpeaker(Object.fromEntries(completedAssets))
+    : pocketSpeaker()
   clonedVoiceSamples = null
-  sampleRate = model.sample_rate()
   completedAssets.clear()
-  post('load-complete', { backend: 'wasm-xn-q8-worker', sampleRate })
+  post('load-complete', { sampleRate: speaker.sampleRate })
 }
 
 async function generate(text, requestId) {
-  if (!model || !tokenizer) throw new Error('The speech reader is not ready.')
+  if (!speaker) throw new Error('The speech reader is not ready.')
   generation.claim(requestId)
-  let steps = 0
   try {
-    const [processedText, rawFramesAfterEos] = model.prepare_text(text)
-    // prepare_text returns Kyutai's default post-EOS tail: 1 frame (80 ms) for
-    // >4-word blocks (3 for shorter). Measured against the Alba voice, that 80 ms
-    // clips the final phoneme mid-decay — a long block's audio ended at full
-    // ~0.017 RMS instead of reaching silence, i.e. "eats the end of each block".
-    // A downstream boundary trimmer dropped 0 ms because the raw audio remained
-    // audible to the very end, confirming generation itself was short. Render the
-    // decay so the phoneme completes. Consumers that need tighter timing may trim
-    // the resulting quiet tail at their own playback boundary.
-    // 1 frame = 80 ms at the 12.5 Hz mimi frame rate; 6 frames ≈ 480 ms.
-    const framesAfterEos = completePostEosFrames(rawFramesAfterEos)
-    const tokens = tokenizer.encode(processedText)
-    model.start_generation(voiceIndex, tokens, framesAfterEos, generationTemperature)
-    // Reference guardrail (pocket_tts tts_model.py): a generation should last at
-    // most (tokens / 3 + 2) seconds of audio. Past that the decoder is no longer
-    // tracking the text — it has failed to emit EOS and is sustaining a resonant
-    // tail. Stop there instead of letting it ramble. tokens/sec estimate = 3,
-    // padding = 2 s. Expressed in samples so it is frame-rate independent.
-    const tokenCount = tokens.length || 1
-    const maxSamples = Math.ceil((tokenCount / 3 + 2) * sampleRate)
-    let emittedSamples = 0
-    while (generation.owns(requestId)) {
-      const chunk = model.generation_step()
-      if (!chunk) break
-      emittedSamples += chunk.length
-      post('audio', { requestId, samples: chunk }, [chunk.buffer])
-      if (emittedSamples >= maxSamples) break
-      steps += 1
-      // Yield between small groups of model frames so cancellation and worker
-      // control messages are observed without involving the page thread.
-      if (steps % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0))
-    }
+    await generation.stream(requestId, speaker.speak(text, generationTemperature), (samples) => {
+      post('audio', { requestId, samples }, [samples.buffer])
+    })
     if (!generation.owns(requestId)) return
     post('generate-complete', { requestId })
   } catch (error) {
@@ -282,14 +310,15 @@ globalThis.onmessage = ({ data: message }) => {
   }
   if (message.type === 'dispose') {
     generation.cancel()
-    try { model?.free?.() } catch {}
+    try { speaker?.free() } catch {}
     try { freeAllocatedModelWeights(modelAllocation) } catch {}
     globalThis.close()
     return
   }
   Promise.resolve().then(async () => {
     if (message.type === 'load-start') {
-      xnWasmUrl = typeof message.wasmUrl === 'string' && message.wasmUrl ? message.wasmUrl : null
+      wasmBaseUrl = typeof message.wasmUrl === 'string' && message.wasmUrl ? message.wasmUrl : null
+      engine = message.assetBytes && Object.hasOwn(message.assetBytes, 'config') ? ENGINES.phonon : ENGINES.pocket
       generationTemperature = Number.isFinite(message.temperature)
         ? Math.max(0.05, Math.min(1.5, message.temperature))
         : 0.3

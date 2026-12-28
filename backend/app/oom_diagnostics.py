@@ -76,7 +76,7 @@ def lightweight_process_sample(
   *,
   proc_root: Path = Path("/proc"),
   cgroup_root: Path = Path("/sys/fs/cgroup"),
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
   """Cheap pid/name/RSS snapshot of the cgroup, read every watchdog tick.
 
   Deliberately avoids ``smaps``/PSS (the expensive read the full inventory
@@ -87,23 +87,23 @@ def lightweight_process_sample(
   """
   root = _cgroup_dir(proc_root=proc_root, cgroup_root=cgroup_root)
   raw_pids = _read_text(root / "cgroup.procs")
+  if raw_pids is None:
+    # An unreadable membership list isn't evidence that every PID vanished.
+    return None
   processes: list[dict[str, Any]] = []
-  if raw_pids is not None:
-    for raw in raw_pids.split():
-      try:
-        pid = int(raw)
-      except ValueError:
-        continue
-      statm = _read_text(proc_root / str(pid) / "statm")
-      if not statm:
-        continue
-      fields = statm.split()
-      try:
-        rss_bytes = int(fields[1]) * _PAGE_SIZE
-      except (IndexError, ValueError):
-        rss_bytes = 0
-      comm = (_read_text(proc_root / str(pid) / "comm") or "").strip()
-      processes.append({"pid": pid, "name": comm[:80], "rss_bytes": rss_bytes})
+  for raw in raw_pids.split():
+    try:
+      pid = int(raw)
+    except ValueError:
+      return None
+    # Membership comes from cgroup.procs, even when RSS can't be read.
+    fields = (_read_text(proc_root / str(pid) / "statm") or "").split()
+    try:
+      rss_bytes = int(fields[1]) * _PAGE_SIZE
+    except (IndexError, ValueError):
+      rss_bytes = None
+    comm = (_read_text(proc_root / str(pid) / "comm") or "").strip()
+    processes.append({"pid": pid, "name": comm[:80], "rss_bytes": rss_bytes})
   return {
     "at": datetime.now(UTC).isoformat(),
     "ts": time.time(),

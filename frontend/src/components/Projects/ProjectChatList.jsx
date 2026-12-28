@@ -245,7 +245,7 @@ export default function ProjectChatList({
           />
         )}
         onOpenChat={onOpenChat}
-        onOpenMenu={openMenu}
+        onOpenMenu={(chat, ...press) => { if (!chat.creating) openMenu(chat, ...press) }}
         onRename={(chat, title) => {
           setRenamingId(null)
           void chatActions.onRename(chat.id, title)

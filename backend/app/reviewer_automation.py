@@ -201,6 +201,22 @@ def claim_manual_post(
   return claim
 
 
+def _charged_grant(db: Session, claim) -> models.ReviewerAutomationGrant | None:
+  """The grant ``claim`` was charged to; None once it is gone or issued anew."""
+  grant = (
+    db.query(models.ReviewerAutomationGrant).populate_existing()
+    .filter_by(app_id=claim.app_id).one_or_none()
+  )
+  return grant if grant is not None and grant.granted_at <= claim.claimed_at else None
+
+
+def assert_still_granted(db: Session, claim) -> None:
+  """Refuse a claim whose grant was paused or replaced while it waited."""
+  grant = _charged_grant(db, claim)
+  if grant is None or not grant.enabled:
+    raise HTTPException(403, "Automatic Reviewer posting is not granted.")
+
+
 def finish_post(db: Session, claim, *, github_url: str | None) -> None:
   claim.status = "posted"
   claim.github_url = github_url
@@ -209,16 +225,18 @@ def finish_post(db: Session, claim, *, github_url: str | None) -> None:
 
 
 def supersede_post(
-  db: Session, claim, *, refund_grant: bool = True,
-  error: str = "Pull request revision changed before the GitHub write.",
+  db: Session, claim, *, error: str, refund_grant: bool = True,
 ) -> None:
   """Close a pre-write freshness race without charging a public-post slot."""
-  grant = (
-    db.query(models.ReviewerAutomationGrant).filter_by(app_id=claim.app_id).one_or_none()
-    if refund_grant else None
-  )
+  # The refund can run off the event loop, beside another claim or refund: hold
+  # the write lock from the read of the counts to their write, as claim_post does.
+  db.commit()
+  db.execute(text("BEGIN IMMEDIATE"))
+  grant = _charged_grant(db, claim) if refund_grant else None
   if grant is not None:
-    grant.daily_posts_used = max(0, int(grant.daily_posts_used or 0) - 1)
+    # A later day's count never held this claim.
+    if grant.daily_window == claim.claimed_at.date().isoformat():
+      grant.daily_posts_used = max(0, int(grant.daily_posts_used or 0) - 1)
     round_key = f"{claim.repository.lower()}#{claim.pr_number}"
     rounds = dict(grant.rounds_json or {})
     if int(rounds.get(round_key, 0)) > 1:

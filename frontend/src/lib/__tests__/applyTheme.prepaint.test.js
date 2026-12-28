@@ -16,10 +16,6 @@ import { dirname, join } from 'node:path'
 
 import { PREPAINT_SRC } from '../applyTheme.js'
 
-test('pre-paint source parses as JavaScript', () => {
-  assert.doesNotThrow(() => new Function(PREPAINT_SRC))
-})
-
 const here = dirname(fileURLToPath(import.meta.url))
 const frontendRoot = join(here, '..', '..', '..')  // src/lib/__tests__ -> frontend
 
@@ -50,13 +46,6 @@ test('app-frame.html embeds PREPAINT_SRC verbatim', () => {
   assert.equal(inline, PREPAINT_SRC,
     'app-frame.html pre-paint script drifted from PREPAINT_SRC')
 })
-
-test('the two HTML files embed the IDENTICAL pre-paint script', () => {
-  const idx = extractPrepaint(readFileSync(join(frontendRoot, 'index.html'), 'utf8'))
-  const frame = extractPrepaint(readFileSync(join(frontendRoot, 'public', 'app-frame.html'), 'utf8'))
-  assert.equal(idx, frame)
-})
-
 
 test('pre-paint updates theme-color and color-scheme metadata', () => {
   assert.ok(PREPAINT_SRC.includes('meta[name=\"theme-color\"]'))

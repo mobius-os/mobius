@@ -26,6 +26,7 @@
 }
 
 .chat__context-compaction-label {
+  position: relative; /* the running steps' sweep lies over it (ChatView.css) */
   color: color-mix(in srgb, var(--text) 68%, var(--muted));
   font-weight: 500;
 }

@@ -14,6 +14,8 @@ import mimetypes
 import os
 import re
 import shlex
+import sqlite3
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import timezone
@@ -27,6 +29,17 @@ from urllib.parse import urlparse
 from app.allocator import limit_glibc_arenas
 
 limit_glibc_arenas()
+
+# Data older than this version reads (app.data_floor): only the server starts
+# on it, to explain (lifespan). Every other import fails, before any module
+# touches the database, because importing this module is how every updater and
+# image judges new code: their checks fail and keep the version that works.
+if "uvicorn" not in sys.modules:
+  from app.config import get_settings as _settings
+  from app.data_floor import data_floor_refusal
+
+  if _refusal := data_floor_refusal(_settings().database_url):
+    raise RuntimeError(_refusal.message)
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,9 +64,8 @@ from app.database import (
   reset_database_request_label,
   set_database_request_label,
 )
-from app.schema_migrations import (
-  ensure_transcript_triggers, mapped_schema_gaps, run_migrations,
-)
+from app.schema_baseline import ensure_transcript_triggers
+from app.schema_migrations import mapped_schema_gaps, run_migrations
 from app.http_caching import strip_range
 from app.frontend_assets import (
   baked_frontend_dir,
@@ -97,6 +109,7 @@ from app import activity, launcher_side, models, request_body_limits, stall_reco
 from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
   app_consent_router,
+  app_devices_router,
   agent_gateway_router,
   agent_relay_router,
   app_agent_router,
@@ -143,6 +156,7 @@ from app.routes import (
   project_copies_router,
   project_handle_invites_router,
   project_clashes_router,
+  project_facts_router,
   project_agent_router,
   project_agent_relay_router,
   project_member_access_router,
@@ -181,6 +195,8 @@ def _database_degraded_payload() -> dict | None:
   if result is None or result.serviceable:
     return None
   if result.failure_reason:
+    if result.detail:
+      return {"reason": result.failure_reason, "detail": result.detail}
     return {"reason": result.failure_reason}
   if result.schema_gaps:
     return {
@@ -287,10 +303,18 @@ def _init_db():
   mutates existing tables, so column upgrades remain owned by
   ``run_migrations``.
   """
+  from app.database import main_database_file
+  from app.database_compaction import prepare_new_database
   from app.startup import DatabaseBootResult
 
   for attempt in range(10):
     try:
+      if (path := main_database_file()) is not None:
+        try:
+          prepare_new_database(path)
+        except sqlite3.Error as exc:
+          # It only decides how free space is returned later.
+          print(f"WARNING: could not prepare a new database: {exc}")
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
@@ -335,6 +359,17 @@ def _assert_provider_defaults(provider_names) -> None:
 async def lifespan(app):
   stopwatch = BootStopwatch.started_in_this_process()
   _log = logging.getLogger(__name__)
+  # First, before any startup work: a database older than this version reads is
+  # left exactly as it is, and the server only explains.
+  from app.data_floor import data_floor_refusal
+  from app.startup import DatabaseBootResult
+  if refusal := data_floor_refusal(settings.database_url):
+    _log.critical("%s", refusal.message)
+    _set_database_boot_state(DatabaseBootResult(
+      failure_reason=refusal.reason, detail=refusal.message,
+    ))
+    yield
+    return
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
   # Project changes committed from worker threads are delivered on this loop.
@@ -426,9 +461,13 @@ async def lifespan(app):
   setup_task = app_setup.start() if (
     database_boot.serviceable and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
   ) else None
+  from app import restart_util
+  if database_boot.serviceable:
+    restart_util.pause_chats_on_host_stop()
   try:
     yield
   finally:
+    await restart_util.finish_host_stop_pause()
     if setup_task is not None:
       setup_task.cancel()
       await asyncio.gather(setup_task, return_exceptions=True)
@@ -1306,12 +1345,14 @@ app.include_router(auth_router)
 app.include_router(apps_router)
 app.include_router(app_services_router)
 app.include_router(app_consent_router)
+app.include_router(app_devices_router)
 app.include_router(storage_router)
 app.include_router(fs_router)
 app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
+app.include_router(project_facts_router)
 app.include_router(project_agent_router)
 app.include_router(project_agent_relay_router)
 app.include_router(project_member_access_router)
@@ -1688,6 +1729,8 @@ def version():
     ``backend/runtime`` tree and the root-started ``/app/runtime`` image copy.
     This closes the gap where Git and image identities were individually valid
     while the protected broker still ran older bytes.
+  - ``degraded_reason``: why this boot is degraded, by name, or None. A
+    signed-in shell reads this route before it opens and words it itself.
 
   A full GitHub-release check + one-click update is a follow-up; this exposes
   the local build identity cleanly so the image-pull path is self-verifying.
@@ -1699,7 +1742,9 @@ def version():
   # route-epoch state separately: a served broker behind the image is hidden by
   # a "current" parity result but returns 404 for the routes the app now needs.
   served_runtime = served_runtime_status(runtime_root)
+  degraded = _database_degraded_payload() or _router_degraded_payload()
   return {"sha": settings.build_sha,
+          "degraded_reason": degraded["reason"] if degraded else None,
           "build_date": settings.build_date,
           # Browser setup verifies this dedicated test-container marker before
           # any write. Localhost is not sufficient evidence because a preview

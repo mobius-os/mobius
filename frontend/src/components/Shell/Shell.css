@@ -325,9 +325,12 @@
 
 /* In a compact app, the toolbar gives back its row but keeps the very same
    drawer toggle (including its focus target and history-backed behavior).
-   The opting-in app owns the rest of the 52px row and leaves this slot clear. */
+   The row is as tall as the ordinary bar and the logo keeps its exact place, so
+   nothing moves when such an app opens or closes. The opting-in app owns the
+   rest of the row and leaves this slot clear.
+   The logo has no backing of its own, so the app's header shows around it. */
 .shell--compact-menu {
-  --drawer-top-offset: 52px;
+  --drawer-top-offset: var(--shell-bar-height);
 }
 
 .shell--compact-menu .shell__bar {
@@ -338,13 +341,13 @@
   display: grid;
   place-items: center;
   position: absolute;
-  top: calc(100% + 4px);
+  /* Centred above the ordinary bar's 1px divider, like the ordinary logo. */
+  top: calc(100% + (var(--shell-bar-height) - 1px - 44px) / 2);
   left: max(8px, env(safe-area-inset-left, 0px));
   width: 44px;
   height: 44px;
   padding: 0;
   border-radius: 8px;
-  background: var(--bg);
 }
 
 .shell--compact-menu .shell__bar > .shell__sr-only {
@@ -370,7 +373,6 @@
   display: flex;
   width: auto;
   padding: 0 8px;
-  background: transparent;
 }
 
 /* Floating exit affordance, provided by the SHELL (never the app) so
@@ -549,6 +551,15 @@
   font-size: 12px;
   letter-spacing: 0.01em;
 }
+
+/* A file being left for a chat; see nextFileCover. */
+.shell__view.shell__file-view--held,
+.shell__view.shell__file-view--leaving {
+  z-index: 3;
+  pointer-events: none;
+}
+.shell__file-view--leaving { animation: shell-file-leave .2s ease-out forwards; }
+@keyframes shell-file-leave { to { opacity: 0; } }
 
 @keyframes shell-opening-label {
   to { color: var(--muted); }
@@ -1389,7 +1400,8 @@
     right: auto;
     left: 8px;
     width: calc(var(--desktop-sidebar-width) - 16px);
-    max-height: calc(100dvh - 78px);
+    --notifications-room: calc(100dvh - 78px);
+    max-height: var(--notifications-room);
   }
 
   .shell > .shell__tabstrip,
@@ -1503,7 +1515,7 @@
     transition: background-color 120ms ease, height 120ms ease;
   }
   .shell__sidebar-handle:hover::after,
-  .shell__sidebar-handle:focus-visible::after {
+  .shell__sidebar-handle:focus-visible:not([data-quiet-focus])::after {
     background: var(--muted);
   }
   .shell__sidebar-handle:focus-visible {

@@ -220,9 +220,12 @@ def purge_expired_project_tombstones(db: Session) -> list[str]:
       db.query(models.ProjectSourceCopy).filter(
         models.ProjectSourceCopy.project_id.in_(project_ids),
       ).delete(synchronize_session=False)
-      # Same-line clashes and co-editing sessions belong to the project
-      # they describe.
-      for owned in (models.ProjectEditClash, models.TextSessionCheckpoint, models.TextSessionUpdate):
+      # Same-line clashes, co-editing sessions and facts not filed into notes
+      # yet belong to the project they describe.
+      for owned in (
+        models.ProjectEditClash, models.TextSessionCheckpoint, models.TextSessionUpdate,
+        models.ProjectFact, models.ProjectLeftOutFact, models.ProjectFiling,
+      ):
         db.query(owned).filter(owned.project_id.in_(project_ids)).delete(synchronize_session=False)
       db.query(models.Project).filter(
         models.Project.id.in_(project_ids),
@@ -237,6 +240,12 @@ def purge_expired_project_tombstones(db: Session) -> list[str]:
           retire_owned_root(root)
         except OSError:
           log.exception("Could not remove expired native project root %s", root)
+      from app import project_history
+      for project_id in project_ids:
+        try:
+          project_history.forget(project_id)
+        except OSError:
+          log.exception("Could not remove the history of expired project %s", project_id)
       for root in shared_app_roots:
         try:
           retire_owned_root(root)

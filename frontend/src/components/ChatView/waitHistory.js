@@ -51,7 +51,7 @@ export function waitHistoryViewModel(summary) {
     ...settledOutcome,
     kicker: summary.status === 'met' ? 'Condition met · follow-up pending'
       : `${settledOutcome.kicker} · follow-up pending`,
-    tone: 'attention',
+    tone: summary.status === 'met' ? 'met' : settledOutcome.tone,
     spoken: 'Follow-up pending',
   } : settledOutcome
   if (!condition || !outcome) return null

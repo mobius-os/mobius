@@ -9,6 +9,10 @@ root-owned ledger under ``/data/.restart-ledger``:
 * ``accept`` validates and consumes one untrusted platform request, records its
   one-shot nonce, and is called immediately before the entrypoint poller ends
   the boot (the container supervisor then reruns it in place).
+* ``accept-host-stop`` is called by the container supervisor once the boot has
+  ended because the host asked the container to stop. It accepts the pause the
+  platform recorded for exactly that boot, so an orderly machine reboot or
+  container restart continues chats while a crash never does.
 * ``begin-boot`` binds that accepted request to exactly the next boot id.
 * ``harden`` restores root ownership after the entrypoint's broad compatibility
   chown. If that cannot be proven, authorization is deleted and continuation
@@ -57,6 +61,8 @@ MAX_REQUEST_AGE_SECONDS = 120
 # A planned restart is accepted just before its boot ends, so the next boot follows
 # within moments.
 MAX_ACCEPTED_AGE_SECONDS = 10 * 60
+HOST_STOP_CAUSE = "host_stop"
+HOST_STOP_REPEAT_SECONDS = 10 * 60
 # An external cutover's provider decides when the replacement boots: a managed
 # provider may first download a large new image while this container stays
 # drained. The managed account service waits up to 60 minutes for Railway to
@@ -374,6 +380,40 @@ def accept(boot_id: str, *, now: float | None = None) -> bool:
   return accepted is not None
 
 
+def accept_host_stop(*, now: float | None = None) -> bool:
+  """Accept the pause the platform recorded when the host stopped this boot.
+
+  A stop soon after a boot that itself continued from one is left to manual
+  recovery: something that keeps stopping the container (a host health check)
+  must not keep relaunching the work that may be causing it.
+  """
+  current = time.time() if now is None else now
+  _prepare_ledger_dir()
+  if ACCEPTED_PATH.exists():
+    # A planned restart or cutover already owns this stop.
+    return False
+  try:
+    boot_id = BOOT_PATH.read_text(encoding="utf-8").strip()
+  except OSError:
+    return False
+  intent = _read_bounded_json(INTENT_PATH)
+  if not intent or intent.get("cause") != HOST_STOP_CAUSE:
+    return False
+  _remove(INTENT_PATH)
+  accepted = _valid_intent(intent, intent, boot_id, current)
+  if accepted is None:
+    return False
+  continued_from = _read_bounded_json(ACK_PATH) or {}
+  if (
+    continued_from.get("cause") == HOST_STOP_CAUSE
+    and current - float(continued_from["accepted_at"]) < HOST_STOP_REPEAT_SECONDS
+  ):
+    return False
+  # The self-hosted boot gate passes on acceptances without an ``action``.
+  _write_json(ACCEPTED_PATH, {**accepted, "cause": HOST_STOP_CAUSE}, 0o600)
+  return True
+
+
 def open_cutover(cutover_id: str, *, now: float | None = None) -> bool:
   """Open one short-lived root challenge before the app may drain chats."""
   if not _valid_token(cutover_id):
@@ -543,9 +583,12 @@ def _main(argv: list[str]) -> int:
   if len(argv) == 2 and argv[1] == "capabilities":
     print("external-cutover-v1")
     return 0
+  if len(argv) == 2 and argv[1] == "accept-host-stop":
+    argv = [*argv, ""]
   if len(argv) != 3:
     print(
       "usage: restart_ledger.py begin-boot|harden|accept BOOT_ID | "
+      "accept-host-stop | "
       "open-cutover|accept-cutover|rearm-cutover|finalize-cutover CUTOVER_ID | "
       "capabilities",
       file=sys.stderr,
@@ -559,6 +602,8 @@ def _main(argv: list[str]) -> int:
       result = harden(value)
     elif command == "accept":
       result = accept(value)
+    elif command == "accept-host-stop":
+      result = accept_host_stop()
     elif command == "open-cutover":
       result = open_cutover(value)
     elif command == "accept-cutover":

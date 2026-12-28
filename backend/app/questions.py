@@ -408,22 +408,6 @@ def register(chat_id: str, pending: PendingQuestion) -> None:
   _pending[chat_id] = pending
 
 
-def deliver_answer(chat_id: str, answers: dict) -> bool:
-  """Resolves a pending AskUserQuestion with the partner's answers.
-
-  Returns True if a pending question was waiting and was resolved,
-  False if no pending question exists (caller should fall through to
-  the normal queue path). Idempotent — if the future is already done
-  (race with stop), returns True without re-resolving.
-  """
-  pending = _pending.get(chat_id)
-  if pending is None:
-    return False
-  if not pending.future.done():
-    pending.future.set_result(answers)
-  return True
-
-
 def get(chat_id: str) -> "PendingQuestion | None":
   """Accessor for the pending-question registry.
 
@@ -441,16 +425,6 @@ def is_waiting(chat_id: str) -> bool:
   """
   pending = _pending.get(chat_id)
   return pending is not None and not pending.future.done()
-
-
-def claim(chat_id: str) -> "PendingQuestion | None":
-  """Atomically removes and returns the pending question for a chat.
-
-  POST /messages uses this to short-circuit the queue path on
-  answer-delivery — once claimed, no other caller can resolve the
-  same future.
-  """
-  return _pending.pop(chat_id, None)
 
 
 def claim_if(chat_id: str, expected: "PendingQuestion") -> bool:

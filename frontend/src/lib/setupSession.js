@@ -47,13 +47,6 @@ export function getResumeStep() {
   } catch { return null }
 }
 
-export function saveStep(step) {
-  // Only persist past 'account' — that step has no token yet so
-  // there's nothing meaningful to resume to.
-  if (step === 'account') return
-  try { localStorage.setItem(SETUP_STEP_KEY, step) } catch {}
-}
-
 export function clearResumeStep() {
   try { localStorage.removeItem(SETUP_STEP_KEY) } catch {}
 }

@@ -22,7 +22,7 @@ function stubAnimationFrames(t) {
 }
 
 for (const page of ['account', 'provider']) {
-  for (const section of ['github', 'ai-providers', 'models']) {
+  for (const section of ['github', 'ai-providers', 'models', 'updates']) {
     test(`Settings request for ${section} leaves the retained ${page} page before focusing`, t => {
       const { runFrames } = stubAnimationFrames(t)
       const focused = []
@@ -39,7 +39,7 @@ for (const page of ['account', 'provider']) {
         const setupFocusRefs = useRef({})
         // React commits the updated page after the navigation effect's setters.
         mounted = !detailPage
-        setupFocusRefs.current = mounted ? { github: node, 'ai-providers': node } : {}
+        setupFocusRefs.current = mounted ? { github: node, 'ai-providers': node, updates: node } : {}
         useSettingsFocus({ focusTarget, providerReady: true, detailPage, setDetailPage,
           setupFocusRefs, setAttentionSection })
       }, { focusTarget: null })
@@ -216,3 +216,23 @@ for (const section of ['github', 'google']) {
     view.unmount()
   })
 }
+
+test('the arrival highlight ends even when Settings re-renders with new callbacks', t => {
+  const { runFrames } = stubAnimationFrames(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const node = { scrollIntoView() {}, focus() {} }
+  let highlighted = ''
+  const view = renderHook(({ focusTarget }) => {
+    const setupFocusRefs = useRef({ github: node })
+    useSettingsFocus({ focusTarget, providerReady: true, detailPage: null, setDetailPage() {},
+      setupFocusRefs, setAttentionSection: next => { highlighted = next }, onArrive: () => {} })
+  }, { focusTarget: null })
+  t.after(() => view.unmount())
+  const focusTarget = { section: 'github', nonce: 1 }
+  view.rerender({ focusTarget })
+  runFrames()
+  assert.equal(highlighted, 'github')
+  view.rerender({ focusTarget })
+  t.mock.timers.tick(1800)
+  assert.equal(highlighted, '')
+})

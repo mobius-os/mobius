@@ -101,12 +101,9 @@ PLATFORM_BACKEND = PLATFORM_REPO / "backend"
 # Runtime marker files. Each is a transient signal, never user data (they are
 # gitignored out of the outer ``/data`` repo in entrypoint.sh).
 UPGRADE_FLAG = Path("/data/.platform-upgrade-available")
-# Durable activation remainder.  The historical filename is retained so old
-# images keep ignoring it and a rolling upgrade never invents another marker.
-# Legacy content was a bare restart SHA; current content is a JSON target+paths
-# record that can survive a server restart when host/image work is still due.
+# Durable activation remainder: a JSON (v2) target+paths record that can
+# survive a server restart when host/image work is still due.
 RESTART_NEEDED_FLAG = Path("/data/.platform-restart-needed")
-ACTIVATION_V2_CUTOVER_RECEIPT = Path("/data/.platform-activation-v2")
 # Written by entrypoint.sh before uvicorn starts. These identify the backend
 # tree the current Python process actually imported, which can differ from the
 # on-disk clone after an agent edits /data/platform.
@@ -1832,8 +1829,6 @@ def _read_conflict_flag() -> dict | None:
       continue
     if stripped.startswith("chat:"):
       chat_id = stripped[len("chat:"):] or None
-    elif stripped.startswith("base:"):
-      continue  # written by older updaters; never a path
     elif stripped.startswith("overlay:"):
       try:
         parsed = json.loads(stripped[len("overlay:"):])
@@ -2244,73 +2239,22 @@ def _official_source_within(repo: Path, known: str | None) -> str | None:
   return base or upstream
 
 
-def _parse_legacy_activation_marker(raw: str) -> _ActivationMarker | None:
-  """Translate a pre-v2 activation marker during the one-way boot cutover."""
-  try:
-    parsed = json.loads(raw)
-  except json.JSONDecodeError:
-    if re.fullmatch(r"[0-9a-fA-F]{40}", raw) is None:
-      return None
-    return {
-      "version": 2,
-      "target_sha": raw.lower(),
-      "upstream_sha": None,
-      "paths": ["backend/app"],
-      "image_paths": [],
-    }
-  if not isinstance(parsed, dict):
-    return None
-  if parsed.get("version") not in (None, 1):
-    return None
-  target = str(parsed.get("target_sha") or "").strip()
-  paths = parsed.get("paths")
-  if re.fullmatch(r"[0-9a-fA-F]{40}", target) is None or not isinstance(paths, list):
-    return None
-  clean_paths = sorted({str(path).strip() for path in paths if str(path).strip()})
-  return {
-    "version": 2,
-    "target_sha": target.lower(),
-    "upstream_sha": None,
-    "paths": clean_paths,
-    "image_paths": [],
-  }
-
-
-def _normalize_activation_marker() -> None:
-  """Replace the old bare-SHA/v1 shapes before current runtime reads them."""
-  # A selectively restored marker is newer evidence than this derived proof.
-  # Rebuild the receipt only after the marker present on this boot passes the
-  # current parser; never let a stale receipt bypass normalization.
-  ACTIVATION_V2_CUTOVER_RECEIPT.unlink(missing_ok=True)
-  try:
-    raw = RESTART_NEEDED_FLAG.read_text(encoding="utf-8").strip()
-  except FileNotFoundError:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  if not raw:
-    RESTART_NEEDED_FLAG.unlink(missing_ok=True)
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  if _read_activation_marker() is not None:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  migrated = _parse_legacy_activation_marker(raw)
-  if migrated is None:
-    return
-  _write_activation_marker(
-    migrated["target_sha"], migrated["paths"],
-    upstream_sha=migrated["upstream_sha"],
-    image_paths=migrated["image_paths"],
-  )
-  if _read_activation_marker() is not None:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-
-
 def _read_activation_marker() -> _ActivationMarker | None:
-  """Read the current v2 activation marker; boot owns older normalization."""
+  """The activation marker, or none when the file cannot be read."""
+  try:
+    return _load_activation_marker()
+  except OSError:
+    return None
+
+
+def _load_activation_marker() -> _ActivationMarker | None:
+  """Read the v2 activation marker; any other content is no marker.
+
+  A file that exists but cannot be read raises: it may hold work still due.
+  """
   try:
     parsed = json.loads(RESTART_NEEDED_FLAG.read_text(encoding="utf-8"))
-  except (FileNotFoundError, OSError, json.JSONDecodeError):
+  except (FileNotFoundError, ValueError):
     return None
   if not isinstance(parsed, dict) or parsed.get("version") != 2:
     return None
@@ -3123,7 +3067,7 @@ def _complete_boot_activation(repo: Path) -> None:
   helper requirement; only status and reviews discount it against the host's
   certified helper (``_without_certified_host_helper``), never this boot step.
   """
-  marker = _read_activation_marker()
+  marker = _load_activation_marker()
   if not marker:
     RESTART_NEEDED_FLAG.unlink(missing_ok=True)
     return
@@ -4654,7 +4598,7 @@ def _retire_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
-  """Archive only after the exact update is confirmed; retain on DB failure.
+  """Mark for filing only once the exact update is confirmed; retain on DB failure.
 
   The caller holds the reconcile lock, which every binding writer also holds.
   """
@@ -4672,12 +4616,13 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: could not verify resolver activation", exc_info=True)
     return
   try:
-    from app import chat_archive, models
+    from app import chat_archive, drawer_pins, models
     from app.database import SessionLocal
-    with SessionLocal() as db:
+    with drawer_pins.serialized_write(), SessionLocal() as db:
       chat = db.get(models.Chat, binding.get("chat_id"))
-      if chat is not None and chat.deleted_at is None and chat.created_by_app_id is None:
-        chat_archive.archive_chat(db, chat)
+      if chat is not None and chat.created_by_app_id is None:
+        chat_archive.stage_file_when_finished(chat)
+        db.commit()
   except Exception:
     log.warning("platform: confirmed update resolver could not be archived", exc_info=True)
     return
@@ -4912,7 +4857,6 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
     if recovery == "boot_guard[reverted]" and outcome == "waiting":
       outcome = "reverted"
     _refuse_source_newer_than_image_packages(repo, image)
-    _normalize_activation_marker()
     _complete_boot_activation(repo)
     hooks = _refresh_trusted_hooks(repo)
   log.info("platform boot: %s%s", recovery, f" hooks={hooks}" if hooks else "")
@@ -6435,7 +6379,6 @@ def reconcile_clone_sync() -> str:
   try:
     with _reconcile_flock():
       recovery = boot_guard_clean_served_tree(PLATFORM_REPO)
-      _normalize_activation_marker()
       _complete_boot_activation(PLATFORM_REPO)
       hooks = _refresh_trusted_hooks(PLATFORM_REPO)
     summary = f"startup[installed] head={_short(_rev(PLATFORM_REPO, 'HEAD'))} {recovery}"
@@ -7661,7 +7604,7 @@ async def _apply_platform_update_guarded(
   """
   async with _APPLY_LOCK:
     started.set()
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
       _apply_platform_update_sync,
       plan_id=plan_id,
       current_sha=current_sha,
@@ -7670,6 +7613,12 @@ async def _apply_platform_update_guarded(
       repo=repo,
       allow_image_activation=allow_image_activation,
     )
+  if result["state"] == PlatformUpdateState.UP_TO_DATE.value:
+    # Live without the restart whose startup checks this.
+    from app import app_part_checks
+
+    await app_part_checks.check()
+  return result
 
 
 def _apply_platform_update_sync(
@@ -8020,6 +7969,15 @@ async def finish_platform_overlay_update(
       )
       raise
     settle_admission(progress)
+    if operation_started and progress["result"] == "updated":
+      try:
+        impact = await asyncio.to_thread(_platform_activation_impact, repo, read_host=True)
+        if _state_for_activation(impact) is PlatformUpdateState.UP_TO_DATE:
+          from app import app_part_checks
+
+          await app_part_checks.check()
+      except Exception:
+        log.exception("could not tell whether apps' parts need a check")
     if operation_started and progress["result"] == "conflict":
       try:
         await _notify_reconflicted_resolver(progress["plan_id"])
@@ -8228,7 +8186,10 @@ async def create_platform_conflict_resolver_chat(
   """
   async with _resolver_creation_lock:
     flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
+    if not (
+      CONFLICT_FLAG.exists()
+      or await asyncio.to_thread(_reconcile_in_progress, repo)  # unsettled: read-only (merge or rebase state)
+    ):
       raise PlatformUpdateError("No unresolved platform update conflict.")
 
     existing = _bound_resolver_chat(db, flag)
@@ -8237,8 +8198,12 @@ async def create_platform_conflict_resolver_chat(
         chat_id=existing.id, created=False, started=False,
       )
 
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _followed_release(repo).sha
+    conflict_paths = flag.get("paths") or await asyncio.to_thread(  # unsettled: read-only (unmerged index entries)
+      _unmerged_paths, repo,
+    )
+    target_sha = flag.get("upstream") or (
+      await asyncio.to_thread(_followed_release, repo)  # unsettled: read-only (known release refs)
+    ).sha
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
@@ -8287,7 +8252,9 @@ async def resume_platform_conflict_resolver(
   try:
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
+      content=await asyncio.to_thread(
+        _platform_conflict_resolver_resume_message, flag,
+      ),
     )
   except ProgrammaticChatModelRequired:
     return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)

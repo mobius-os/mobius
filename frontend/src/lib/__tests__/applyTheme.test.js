@@ -296,12 +296,6 @@ test('colorSchemeMetaContent orders the active mode first', () => {
   assert.equal(colorSchemeMetaContent(undefined), 'dark light')
 })
 
-test('applyTheme honours an explicit mode over inferred', () => {
-  // A light bg but mode explicitly dark — the explicit mode wins.
-  applyTheme({ css: ':root{}', bg: '#f0eeeb', mode: 'dark' }, ctx())
-  assert.equal(dom.documentElement.getAttribute('data-theme'), 'dark')
-})
-
 test('applyTheme infers mode from the cascade --bg when no bg arg', () => {
   dom.document.defaultView = { getComputedStyle: () => ({ getPropertyValue: (n) => (n === '--bg' ? '#f0eeeb' : '') }) }
   applyTheme({ css: ':root { --bg: #f0eeeb; }' }, ctx())

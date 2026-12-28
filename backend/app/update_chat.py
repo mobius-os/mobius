@@ -81,23 +81,17 @@ def resolve_update_chat_choice(db: Session, requested: UpdateAgentChoice | None)
   return {"provider": requested.provider, "agent_settings": settings}
 
 
-def archive_completed_app_resolver(db: Session, chat_id: str | None) -> bool:
-  """Stage filing when no other app in the batch still binds this resolver.
+def stage_file_completed_app_resolver(db: Session, chat_id: str) -> None:
+  """Mark the resolver for filing when no other app in the batch still binds it.
 
-  Caller holds the drawer lock through commit and publishes afterward.
+  Caller holds the drawer lock through commit.
   """
-  if not chat_id:
-    return False
+  from app.chat_archive import stage_file_when_finished
   remaining = db.query(models.App.id).filter(
     models.App.conflict_resolver_chat_id == chat_id,
   ).first()
   if remaining is not None:
-    return False
+    return
   chat = db.get(models.Chat, chat_id)
-  if (chat is not None and chat.deleted_at is None
-      and chat.created_by_app_id is None and chat.archived_at is None):
-    from app.timeutil import now_naive_utc
-    chat.archived_at = now_naive_utc()
-    chat.pinned_at = None
-    return True
-  return False
+  if chat is not None and chat.created_by_app_id is None:
+    stage_file_when_finished(chat)

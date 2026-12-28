@@ -100,7 +100,7 @@ test('a saved switch whose details could not be read keeps the saved channel and
   const saved = { ...stable, details_stale: true, waiting: 'no_finished_release' }
   const html = row({ view: saved, staleNote: 'Saved: Stable. The details for it could not be read yet.' })
   assert.match(html, /aria-pressed="true"[^>]*>Stable</)
-  assert.doesNotMatch(html, /No Stable release is known yet|v0\.0\.2/)
+  assert.doesNotMatch(html, /newest Stable release|v0\.0\.2/)
   assert.match(html, /role="alert"><p>Saved: Stable\. The details for it could not be read yet/)
   assert.match(html, />Try again<\/button>/)
 })

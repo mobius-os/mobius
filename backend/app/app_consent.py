@@ -36,8 +36,9 @@ BASELINE = (
 CRITICAL = frozenset({
   "filesystem_access", "manage_apps", "manage_skills", "connections_manage",
   "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-  "channels_manage", "spend_credits",
-  "agent_start", "project_builders", "setup", "workspace.screen-control",
+  "channels_manage", "store_review", "spend_credits",
+  "agent_start", "project_builders", "setup", "use_devices",
+  "workspace.screen-control",
 })
 
 _CHAT_TEXT = {
@@ -78,6 +79,9 @@ _FLAGS = (
    "Can add, change and remove tool (MCP) connections."),
   ("connect_manage", "connect_manage", "Manage paired computers",
    "Can pair, unpair and manage computers that run work for you."),
+  ("use_devices", "use_devices", "Use your paired devices",
+   "Can see the names of the devices paired in Connect, and run commands on the "
+   "ones you allow."),
   ("identity_manage", "identity_manage", "Manage your sign-in identity",
    "Can manage the mobius.you sign-in link and identity."),
   ("credits_manage", "credits_manage", "Manage your credits and earnings",
@@ -89,6 +93,10 @@ _FLAGS = (
   ("channels_manage", "channels_manage", "Manage your outside channels",
    "Can add and remove the Slack, Discord, ntfy and webhook channels Möbius "
    "posts to, choose which notifications they get, and post to them."),
+  ("store_review", "store_review", "Review apps for the App Store",
+   "Can take the app versions that wait for the App Store's review, approve or "
+   "reject them, and list official apps. mobius.you accepts this only from the "
+   "Möbius it named as the Store's reviewer."),
   ("location_history_read", "location_history_read", "See your location history",
    "Can read the locations your phone recorded."),
   ("helper_activity_read", "helper_activity_read", "Read helper activity",
@@ -618,14 +626,19 @@ async def enforce_current_grant(db: Session, app: models.App) -> bool:
   Call it after a change to the app's grant commits: an install or apply, or
   an owner edit of its access. Agent turns outside the current grant stop and,
   while the app awaits review, so do its jobs, whose credentials are refused
-  from then on. Returns False when an agent turn could not be stopped.
+  from then on. Commands on paired devices stop when the app awaits review or
+  no longer declares the permission; which devices the owner allowed stays.
+  Returns False when an agent turn could not be stopped.
   """
   from app.agent_roles import stop_runs_outside_grant
   from app.app_jobs import stop_jobs_with_revoked_credentials
+  from app.routes import connect
 
   agents_stopped = await stop_runs_outside_grant(db, app.id)
   if dormant(app):
     await stop_jobs_with_revoked_credentials(app.id)
+  if dormant(app) or not connect.app_declares_devices(app):
+    connect.stop_app_commands(app.install_id)
   return agents_stopped
 
 

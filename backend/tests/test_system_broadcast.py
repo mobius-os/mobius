@@ -979,7 +979,9 @@ async def test_snapshot_stream_sends_reduced_items_plus_control_tail(
     "request_id": "secure-1",
     "status": "failed",
   })
-  bc.publish({"type": "steered_into_turn", "ts": 4, "content": "follow up"})
+  bc.publish({"type": "steered_into_turn", "messages": [
+    {"role": "user", "ts": 4, "content": "follow up", "steered": True},
+  ]})
   # A running helper's activity line is live-only; the snapshot's blocks never
   # carry it, so its newest tick must replay for a viewer joining mid-run.
   bc.publish({"type": "task_progress", "task_id": "h1", "last_tool_name": "Read"})

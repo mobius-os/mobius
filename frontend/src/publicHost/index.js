@@ -135,7 +135,8 @@ async function handleStorageRpc(message) {
       fetch(base + encodePath(path), { headers: authHeaders }).then(async (response) => {
         let value = null
         if (response.ok) value = kind === 'text' ? await response.text() : await response.json()
-        send({ type: 'moebius:storage-change', subscriptionId, value })
+        // The only delivery here is an initial read; it must not cancel a newer refresh.
+        send({ type: 'moebius:storage-change', subscriptionId, value, origin: 'read' })
       }).catch(() => {})
       return ok(true)
     }

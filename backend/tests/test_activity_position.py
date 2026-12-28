@@ -108,20 +108,6 @@ def test_peer_history_and_activity_share_the_creation_anchor(db):
     unregister_active_sink('anchor-receive', sink)
 
 
-def test_position_migration_upgrades_without_inventing_history():
-  from sqlalchemy import create_engine, inspect, text
-  from app.schema_migrations import _add_chat_activity_positions
-
-  engine = create_engine('sqlite:///:memory:')
-  with engine.begin() as connection:
-    connection.execute(text('CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY)'))
-  _add_chat_activity_positions(engine)
-  _add_chat_activity_positions(engine)
-  assert {item['name'] for item in inspect(engine).get_columns('chat_activity_positions')} == {'chat_id', 'event_id', 'position'}
-  with engine.connect() as connection:
-    assert connection.execute(text('SELECT COUNT(*) FROM chat_activity_positions')).scalar() == 0
-
-
 def test_question_identity_resolves_position_when_live_hides_question_tool():
   from app.chat_event_sink import active_sink_activity_position
 

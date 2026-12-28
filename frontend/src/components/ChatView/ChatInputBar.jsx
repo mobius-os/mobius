@@ -105,9 +105,14 @@ import {
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
+import ComposerExtras, { composerItem } from '../AppExtras/ComposerExtras.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { part } from '../AppExtras/part.jsx'
+import { composerSlot, openExtra } from '../../lib/openedExtras.js'
 import {
   SLASH_COMMANDS,
   applySlashCommand,
+  appSlashCommands,
   chatCommandRejection,
   matchSlashCommands,
   mobiusChatCommand,
@@ -166,7 +171,7 @@ function draftLeadsWithCommand(text) {
  *  button (queue-another) still wins over both.
  *
  *  Send, Steer, and Stop are states of the same primary action. They
- *  deliberately share the `primary` key so React preserves the 40px action
+ *  deliberately share the `primary` key so React preserves the action
  *  target. Its glyph stack stays mounted so CSS can finish the directional
  *  glyph before Stop appears, without timing state in React. Send → Steer
  *  remains immediate. Mic stays distinct as the idle input affordance. */
@@ -181,7 +186,7 @@ export function PrimaryActionGlyphs({ action }) {
 }
 
 export function PrimaryAction({
-  sending, listening, hasInput, hasUploading, showSteer, steerReady,
+  sending, stopReady = true, listening, hasInput, hasUploading, showSteer, steerReady,
   submissionBlocked, questionBlocked, savesQueued = false, queuedEditBlocked = false, resendsHistory = false,
   onSubmit, onStop, onSteer, onToggleVoice,
 }) {
@@ -228,6 +233,8 @@ export function PrimaryAction({
         onTouchEnd={(e) => { e.preventDefault(); onStop() }}
         onClick={onStop}
         aria-label="Stop"
+        // A disabled button still gets touchend; the caller refuses it.
+        disabled={!stopReady}
       >
         <PrimaryActionGlyphs action="stop" />
       </button>
@@ -293,6 +300,8 @@ export function PrimaryAction({
  *                        second argument as onSubmit
  *   inputRef           — for caller to focus/blur (e.g. dismiss keyboard)
  *   sending            — agent is currently streaming
+ *   stopReady          — false while a returning chat checks its turn: Stop
+ *                        keeps its place but does not act yet
  *   listening          — voice input active
  *   listeningRef       — synchronous mirror of voice input state
  *   onManualVoiceEdit  — rebases live dictation onto an owner-edited value
@@ -304,7 +313,8 @@ export function PrimaryAction({
  *   showSteer          — true as soon as queued work exists for a live turn;
  *                        drives the Steer-vs-Stop identity without waiting for
  *                        the queue persistence round-trip.
- *   steerReady         — false only while a steer tap is already in flight.
+ *   steerReady         — false while a steer tap is already in flight, or
+ *                        while a returning chat checks its turn.
  *   canRequestSteer    — true when the keyboard shortcut may ask the
  *                        existing steer handler to reconcile/steer queued
  *                        messages, even before the visual fast-forward gate
@@ -360,8 +370,9 @@ export function PrimaryAction({
  * The bar does NOT own send state — ChatView's doSend handles that.
  * The bar's only job: composition + the Send/Stop/Mic resolution.
  */
-export default function ChatInputBar({
+function ChatInputBar({
   chatId,
+  hidden = false,
   input,
   onInputChange,
   onInputIntent,
@@ -369,6 +380,7 @@ export default function ChatInputBar({
   onSubmitSteer,
   inputRef,
   sending,
+  stopReady = true,
   listening,
   listeningRef,
   onManualVoiceEdit,
@@ -404,6 +416,7 @@ export default function ChatInputBar({
   onQueuedInComposerChange,
   provider,
   projectRef = null,
+  onInternalNav,
 }) {
   const fileInputRef = useRef(null)
   const pendingComposerCaretRef = useRef(null)
@@ -430,7 +443,8 @@ export default function ChatInputBar({
   // restore), so the same text coming back later never reopens the menu.
   if (slashPrefixDraft !== null && slashPrefixDraft !== input) setSlashPrefixDraft(null)
   const slashPrefixing = slashPrefixDraft !== null && input !== ''
-  const slashCandidates = slashPrefixing ? matchSlashCommands('/') : matchSlashCommands(input)
+  const appCommands = appSlashCommands(useAppExtras().actions('composer'))
+  const slashCandidates = matchSlashCommands(slashPrefixing ? '/' : input, appCommands)
   const slashMatches = visibleSlashCommands(slashCandidates, {
     focused: slashInputFocused,
     dismissed: slashDismissed,
@@ -570,13 +584,13 @@ export default function ChatInputBar({
     slashTriggerRef.current = () => {
       setSlashDismissed(false)
       if (!input) composerChangeRef.current('/')
-      else if (matchSlashCommands(input).length === 0 && !draftLeadsWithCommand(input)) {
+      else if (slashCandidates.length === 0 && !draftLeadsWithCommand(input)) {
         setSlashPrefixDraft(input)
       }
       focusComposerElement(inputRef?.current)
     }
     return () => { slashTriggerRef.current = null }
-  }, [slashTriggerRef, input, inputRef])
+  }, [slashTriggerRef, input, inputRef, slashCandidates.length])
   // Once the open message starts, its own files went with it; only files added
   // in this edit are still the owner's to place.
   const openedStarted = composerHistory.position?.kind === 'started'
@@ -752,6 +766,14 @@ export default function ChatInputBar({
 
   function acceptSlashCommand(command) {
     if (!command || !slashCommandUsable(command)) return
+    if (command.extra) {
+      // An app's button works on the draft; the typed "/name" is not part of it.
+      const draft = slashPrefixing ? input : ''
+      if (!slashPrefixing) handleComposerChange('')
+      else setSlashPrefixDraft(null)
+      openExtra(composerSlot(chatId), command.extra, composerItem(chatId, draft))
+      return
+    }
     const value = slashCommandValue(command)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
@@ -915,6 +937,8 @@ export default function ChatInputBar({
   const historyKeyHintId = `composer-history-keys-${chatId}`
 
   return (
+    // Beside the form, not in it: an app's own form must never send the draft.
+    <><ComposerExtras chatId={chatId} hidden={hidden} draft={input} onDraftChange={handleComposerChange} onInternalNav={onInternalNav} />
     <form className="chat__form" onSubmit={handleSubmit}>
       {!attachmentsDisabled && (
         <input
@@ -1031,6 +1055,7 @@ export default function ChatInputBar({
             {rightButtons}
             <PrimaryAction
               sending={sending}
+              stopReady={stopReady}
               listening={listening}
               hasInput={hasInput}
               hasUploading={hasBlockingFiles}
@@ -1049,6 +1074,8 @@ export default function ChatInputBar({
           </div>
         </div>
       </div>
-    </form>
+    </form></>
   )
 }
+
+export default part('composer', ChatInputBar)

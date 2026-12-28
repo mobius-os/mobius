@@ -16,7 +16,7 @@ A ``before_commit`` hook keeps each changed chat's ``has_messages`` and
 The rows are the only copy (TRANSCRIPT_STORAGE_DESIGN.md): migration 0123
 retired the previous release's whole-transcript ``chats.messages`` column.
 Search entries and purge cleanup are maintained by schema triggers (see
-``schema_migrations._add_transcript_rows``) and need no code here.
+``schema_baseline``) and need no code here.
 """
 
 from __future__ import annotations
@@ -372,14 +372,15 @@ def client_message_seq(db, chat, client_id: str, *, role: str = "user") -> int |
   ).order_by(_M.seq).limit(1)).scalar()
 
 
-def attachment_bodies(db, chat) -> list:
-  """Bodies of the rows that name attachments (on the message or a block).
+def attachment_bodies(db, chat, *, first: int = 0) -> list:
+  """Bodies of the rows that name attachments (on the message or a block),
+  from position ``first`` on.
 
   Upload release asks whether anything still names a file; only these rows
   can, so a chat's other history is never decoded.
   """
   return list(db.execute(select(_M.body).where(
-    _M.chat_id == _flushed(db, chat), _M.flags.op("&")(ATTACHMENTS) != 0,
+    _M.chat_id == _flushed(db, chat), _M.seq >= first, _M.flags.op("&")(ATTACHMENTS) != 0,
   ).order_by(_M.seq)).scalars())
 
 

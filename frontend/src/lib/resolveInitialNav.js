@@ -44,7 +44,9 @@ export function resolveInitialNav({
   // (Previously activeView/activeAppId/activeChatId were resolved by three
   // separate `||` chains that could cross-contaminate sources.)
   let dest
-  if (deepLink?.view === 'artifact' && deepLink.projectId && deepLink.artifactId) {
+  if (deepLink?.view === 'file') {
+    dest = { view: 'file', appId: null, chatId: null }
+  } else if (deepLink?.view === 'artifact' && deepLink.projectId && deepLink.artifactId) {
     dest = { view: 'artifact', appId: null, chatId: null }
   } else if (deepLink?.view === 'settings' && deepLink.providerReturn === true) {
     dest = { view: 'settings', appId: null, chatId: null, section: 'ai-providers' }
@@ -82,7 +84,7 @@ export function resolveInitialNav({
   // and the seed would resolve to the chat you're already on — a dead Back press
   // that just delays the PWA exit. Backing out of a root chat exits the PWA,
   // which is the standard, pre-existing behavior.
-  const seedHome = ['canvas', 'settings', 'projects', 'project', 'artifact', 'remote-chat'].includes(dest.view)
+  const seedHome = ['canvas', 'settings', 'projects', 'project', 'artifact', 'remote-chat', 'file'].includes(dest.view)
 
   return {
     view: dest.view,

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { linkAccessQuestion, memberFileSource, roleAllows } from '../projectMembership.js'
 
 const WRITES = ['writeFile', 'writeBytes', 'createFolder', 'deleteFile', 'move']
-const COMMITS = ['initGit', 'commitGit']
+const COMMITS = ['commitGit']
 
 test('a member’s files offer only what their role may do on the owner’s Möbius', () => {
   const viewer = memberFileSource('remote-1', 'viewer')

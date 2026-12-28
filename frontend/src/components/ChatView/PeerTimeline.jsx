@@ -13,6 +13,7 @@ import {
 } from './chatActivityQueries.js'
 import { groupTimelineRows } from './timelineRowGrouping.js'
 import { activityEventsFromPages, peerRecordTool, peerTime, foldPeerActivity } from './peerTimeline.js'
+import { combineRecoveryHistory } from './chatRuntimeState.js'
 
 const EMPTY_TIMELINE_MAP = new Map()
 
@@ -35,10 +36,9 @@ export function usePeerTimeline(chatId, messages, enabled, activeTools) {
   }, [enabled, hasNextPage, isFetching, isError, oldestLoaded, windowStart, fetchNextPage])
   return useMemo(
     () => {
-      const timeline = foldPeerActivity(
-        messages,
-        projectChatActivity(messages, events, chatId, activeTools),
-        chatId,
+      const timeline = combineRecoveryHistory(
+        { ...projectChatActivity(messages, events, chatId, activeTools), messages },
+        projected => foldPeerActivity(projected.messages, projected, chatId),
       )
       return {
         ...timeline,
@@ -53,7 +53,9 @@ export function usePeerTimeline(chatId, messages, enabled, activeTools) {
   )
 }
 
-export function PeerTimelineRows({ notes, chatId, onInternalNav }) {
+/** `folded` draws them inside a finished reply's block of work, where they are
+ *  part of its row rather than rows of the conversation. */
+export function PeerTimelineRows({ notes, chatId, onInternalNav, folded = false }) {
   return groupTimelineRows(notes).map(group => {
     const groupedHelpers = group.length > 1 && group.every(note => note.type === 'helper_result')
     const groupedPeers = group.length > 1 && group.every(note => note.type === 'peer_message')
@@ -63,7 +65,14 @@ export function PeerTimelineRows({ notes, chatId, onInternalNav }) {
       ? `peer-messages:${group.map(note => note.id).join(',')}`
       : group[0].activityId || `peer-${group[0].id}`
     const note = group[0]
-    return <li key={key} className="chat__msg chat__msg--assistant chat__msg--peer" data-peer-id={note.type === 'peer_message' ? note.id : undefined} data-activity-id={groupedHelpers ? undefined : note.activityId} data-key={key} tabIndex={-1}>
+    const row = folded ? { className: 'chat__reply-fold-row' } : {
+      className: 'chat__msg chat__msg--assistant chat__msg--peer',
+      'data-peer-id': note.type === 'peer_message' ? note.id : undefined,
+      'data-activity-id': groupedHelpers ? undefined : note.activityId,
+      'data-key': key,
+      tabIndex: -1,
+    }
+    return <li key={key} {...row}>
     <div className="chat__tools">
       {groupedHelpers
         ? <HelperResultGroupCard events={group} chatId={chatId} />

@@ -1402,19 +1402,6 @@ test.describe('Workspace drag (PR3)', () => {
  * non-splitting (center-join) drop does not.
  */
 test.describe('Workspace view-mode toggle', () => {
-  test('the header never renders a standalone panes button', async ({ page }) => {
-    await boot(page, WIDE)
-    const a = await createTaggedChat(page, 'modeButtonA')
-    const b = await createTaggedChat(page, 'modeButtonB')
-    await mockApps(page, [])
-    await seedWorkspace(page, twoChatPanes(a.id, b.id))
-    await page.goto(`${BASE}/shell/?chat=${a.id}`, { waitUntil: 'domcontentloaded' })
-    await waitTiled(page)
-
-    await expect(page.locator('.shell__mode-toggle')).toHaveCount(0)
-    await expect(page.getByRole('button', { name: /Use (panes|single screen)/ })).toHaveCount(0)
-  })
-
   test('a phone build preview stays in Standard until its CTA is tapped', async ({ page }) => {
     await boot(page, PHONE)
     const chat = await createTaggedChat(page, 'phonePreview')

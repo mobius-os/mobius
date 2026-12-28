@@ -27,6 +27,20 @@ export function useTranscriptNavigation(onInternalNav) {
   }, [onInternalNav])
 }
 
+/** What an app shown in a transcript may ask of the shell. */
+export function useTranscriptHostRequest(onInternalNav) {
+  const navigate = useTranscriptNavigation(onInternalNav)
+  return useCallback((_, request) => {
+    // Only the strict request may leave a draft from a transcript; it reports
+    // its outcome to the app instead of falling back.
+    if (request?.type === 'moebius:open-chat' && request.requireExisting) {
+      const target = `/shell/?${new URLSearchParams({ chat: request.chatId })}`
+      return openExistingChat(request, draft => navigate(target, draft === undefined ? undefined : { draft }))
+    }
+    return transcriptHostRequest(request, { navigate })
+  }, [navigate])
+}
+
 export function AppLink({ href, onInternalNav, className, children }) {
   const target = sharedBrowserShellHref(href)
   return <a className={className} href={target}
@@ -213,16 +227,7 @@ export function StaticAppBlock({ block, app, appsLoading, onInternalNav, section
   // A passive host keeps this block static while the reader has a view open.
   const open = viewIntent !== null
   useEffect(() => { onOpenChange?.(open) }, [onOpenChange, open])
-  const navigate = useTranscriptNavigation(onInternalNav)
-  const onHostRequest = useCallback((_, request) => {
-    // Only the strict request may leave a draft from a transcript; it reports
-    // its outcome to the app instead of falling back.
-    if (request?.type === 'moebius:open-chat' && request.requireExisting) {
-      const target = `/shell/?${new URLSearchParams({ chat: request.chatId })}`
-      return openExistingChat(request, draft => navigate(target, draft === undefined ? undefined : { draft }))
-    }
-    return transcriptHostRequest(request, { navigate })
-  }, [navigate])
+  const onHostRequest = useTranscriptHostRequest(onInternalNav)
   const actionable = block.inline && app
   // `expand: false`: no inline view at all; an action is a link into the app.
   const openable = actionable && block.expand

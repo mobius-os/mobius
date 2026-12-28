@@ -213,6 +213,33 @@ test('a file that cannot be co-edited hands everything back', () => {
   assert.equal(handoff.pending, true)
 })
 
+test('a connection the browser refuses to open ends co-editing instead of throwing, at first or on reconnecting', () => {
+  const { server, FakeSocket } = fakeServer()
+  let refuse = true
+  class RefusingSocket extends FakeSocket {
+    constructor(url) {
+      if (refuse) throw new SyntaxError('bad URL')
+      super(url)
+    }
+  }
+  const first = editor(server, RefusingSocket)
+  assert.equal(first.events.find(([kind]) => kind === 'end')?.[1].reason, 'unavailable')
+
+  // Joined and typing, then the reconnect is refused: the typing is handed back.
+  refuse = false
+  const joined = editor(server, RefusingSocket)
+  server.flush()
+  joined.type(0, 'X')
+  server.queue.length = 0
+  refuse = true
+  server.sockets.at(-1).drop()
+  joined.timers.runAll()
+  const [, handoff] = joined.events.find(([kind]) => kind === 'end')
+  assert.equal(handoff.reason, 'unavailable')
+  assert.equal(handoff.text, 'Xone\ntwo\n')
+  assert.equal(handoff.pending, true)
+})
+
 test('a server without co-editing is given up on after a few refused connections', () => {
   const { server, FakeSocket } = fakeServer()
   const a = editor(server, FakeSocket)

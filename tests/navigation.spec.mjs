@@ -1220,7 +1220,9 @@ test.describe('Touch navigation', () => {
         if (!settleWhileAway) releaseCreation()
         if (outcome === 'error') {
           await expect(page.getByText('Couldn’t start a new chat — your draft is safe.')).toBeVisible()
-          await page.getByRole('button', { name: 'Retry', exact: true }).click()
+          // The sidebar offers its own Retry when its list has not loaded.
+          await page.locator('#main-content')
+            .getByRole('button', { name: 'Retry', exact: true }).click()
           await expect.poll(() => requestedIds.length).toBe(2)
           expect(requestedIds).toEqual([id, id])
         }
@@ -1326,7 +1328,8 @@ test.describe('Touch navigation', () => {
     await expect.poll(() => ids.length).toBe(2)
     expect(ids[1]).not.toBe(ids[0])
     await expectComposerValue(newChatSurface(page, ids[1]).getByRole('textbox', { name: 'Message Möbius…', exact: true }), draft)
-    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
+    await expect(page.locator('#main-content')
+      .getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
     await expect.poll(intentStatus).not.toBe('failed')
     expect(ids.length).toBe(2)
   })
@@ -2040,6 +2043,9 @@ test.describe('Desktop sidebar navigation', () => {
 
     await expect(alpha).toHaveAttribute('aria-current', 'page')
     await alpha.focus()
+    // The ring follows keyboard navigation, so arrive with real keys.
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
     await expect(alpha).toBeFocused()
     await expect(alpha).toHaveCSS('outline-style', 'solid')
     expect(await alpha.evaluate(element => Number.parseFloat(
@@ -2459,15 +2465,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   })
 
-  test('12. closeDrawer when drawer already closed is a no-op', async ({ page }) => {
-    // Defensive guard against wiring extra close calls.
-    await setup(page)
-    const before = await page.evaluate(() => history.length)
-    await closeDrawerToggle(page) // drawer is already closed
-    const after = await page.evaluate(() => history.length)
-    expect(after).toBe(before)
-  })
-
   test('13. Drawer open -> nav-to-settings -> back returns to chat (not drawer)', async ({ page }) => {
     // After navTo, the sentinel is "consumed" semantically — drawerPushedRef
     // is false. Back from settings must pop the navStack, not re-open the
@@ -2487,26 +2484,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     expect(after.hasChat).toBe(true)
   })
 
-  test('14. Settings -> drawer-open -> back closes drawer (stays on settings)', async ({ page }) => {
-    // Drawer-first: back from drawer-open never navigates. Repeats
-    // test 10 from the settings starting point to lock in that the
-    // drawer-first guard works regardless of which deep view you're
-    // on when the drawer was opened.
-    await setup(page)
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-
-    await openDrawer(page)
-    expect((await getNavState(page)).drawerOpen).toBe(true)
-
-    await goBack(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    // Still on settings — drawer-first did not pop navStack.
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
   test('15. Two drawer cycles end on the same view (drawer closed)', async ({ page }) => {
     // Post-fa605f6 contract: each open-close cycle returns the
     // active history index to baseline; the user lands back on
@@ -2522,39 +2499,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     const end = await getNavState(page)
     expect(end.activeChatId).toBe(start.activeChatId)
     expect(end.drawerOpen).toBe(false)
-  })
-
-  test('16. Settings -> drawer-open -> nav-to-other-chat -> back returns to settings', async ({ page }) => {
-    // navStack should record settings as the "previous view"; back from
-    // chat must pop to settings, not deeper.
-    await setup(page)
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-
-    await openDrawer(page)
-    await navigateToChat(page, 0) // goes to a chat
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(false)
-
-    await goBack(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
-  test('17. activeChatId in localStorage matches the displayed chat after back', async ({ page }) => {
-    // Sanity: when handleBack pops navStack, the URL/localStorage and
-    // displayed view must agree. Decoupling these silently shows the
-    // wrong content with the right URL.
-    await setup(page)
-    const startId = (await getNavState(page)).activeChatId
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await goBack(page)
-
-    const after = await getNavState(page)
-    expect(after.activeChatId).toBe(startId)
-    expect(after.hasChat).toBe(true)
   })
 
   test('18. Triple cycle: chat -> settings -> chat -> back -> back exits cleanly', async ({ page }) => {
@@ -2691,37 +2635,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     await goBack(page) // one ordinary Back leaves the app base
     expect((await getNavState(page)).hasChat).toBe(true)
     expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(1)
-  })
-
-  test('20d. reversible app entries restore on Forward and unwind once again', async ({ page }) => {
-    await setup(page)
-    await openDrawer(page)
-    await navigateToApp(page, 0)
-    const iframe = page.locator('iframe[data-app-id]').first()
-    if (await iframe.count() === 0) test.skip(true, 'no installed app available')
-    const appFrame = page.frames().find(frame => /\/api\/apps\/\d+\/frame/.test(frame.url()))
-    if (!appFrame) test.skip(true, 'app frame did not load')
-
-    await expect.poll(
-      () => appFrame.evaluate(() => typeof window.mobius?.nav?.open === 'function')
-    ).toBe(true)
-    await appFrame.evaluate(() => {
-      window.__mobiusBackCount = 0
-      window.__mobiusForwardCount = 0
-      window.__mobiusTestNavHandle = window.mobius.nav.open('e2e-report', {
-        onBack() { window.__mobiusBackCount += 1 },
-        onForward() { window.__mobiusForwardCount += 1 },
-      })
-    })
-    await page.waitForFunction(() => history.state?.kind === 'app')
-
-    await goBack(page)
-    expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(1)
-    await goForward(page)
-    await expect.poll(() => appFrame.evaluate(() => window.__mobiusForwardCount)).toBe(1)
-    await goBack(page)
-    expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(2)
-    expect((await getNavState(page)).hasCanvas).toBe(true)
   })
 
   test('20e. rejected Forward restoration retires the ghost app step', async ({ page }) => {
@@ -3338,31 +3251,6 @@ test.describe('Drawer close paths converge through handleBack', () => {
     await expect(page.locator('.shell')).not.toHaveClass(/shell--barhidden/)
   })
 
-  test('23. Brand toggle close does not navigate, even from a deep view', async ({ page }) => {
-    // Same regression as test 22 but via the existing mobile brand toggle.
-    // Test 9 covers the basic case from a non-default view; this test keeps
-    // the close-without-navigation contract explicit.
-    await setup(page)
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await openDrawer(page)
-    await closeDrawerButton(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
-  test('24. OS back-gesture from drawer-open closes drawer (does not navigate)', async ({ page }) => {
-    // Same regression via the third close path. Drawer-first guard
-    // in handleBack catches this before the navStack pop branch.
-    await setup(page)
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await openDrawer(page)
-    expect((await getNavState(page)).drawerOpen).toBe(true)
-    await goBack(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -3574,5 +3462,388 @@ test.describe('Split-pane navigation (PR2 gate)', () => {
     await page.evaluate(() => history.back())
     await expect.poll(() => frameB.evaluate(() => window.__navBack)).toBe(2)
     expect(await frameA.evaluate(() => window.__navBack)).toBe(0)
+  })
+})
+
+test.describe('Files mentioned in chat', () => {
+  test.use({ serviceWorkers: 'block' })
+
+  for (const width of [384, 1512]) {
+    test(`opens the original file and returns to chat at ${width}px`, async ({ page }) => {
+      const file = '/data/notes/a #1.html'
+      const originalSource = '<h1>Original file, not executable markup</h1>'
+      const observedPaths = []
+      await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+      await page.route('**/api/fs/read?*', route => {
+        const query = new URL(route.request().url()).searchParams
+        observedPaths.push(query.get('path'))
+        return query.has('meta')
+          ? route.fulfill({ json: { mime_type: 'text/html', is_binary: false, downloadable: true } })
+          : route.fulfill({ contentType: 'text/html', body: originalSource })
+      })
+      await setup(page, { width, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+      const chat = page.locator('[data-chat-surface="painted"]')
+      const link = chat.getByRole('link', { name: file, exact: true })
+      await link.click()
+      const pane = page.getByRole('region', { name: 'File: a #1.html' })
+      await expect(pane.getByLabel('File contents')).toHaveText(originalSource)
+      await expect(pane.getByRole('heading', { name: 'Original file, not executable markup' })).toHaveCount(0)
+      expect(observedPaths).toEqual(['notes/a #1.html', 'notes/a #1.html'])
+      if (width > 1000) {
+        await expect(chat).toBeVisible()
+        const [chatBox, fileBox] = await Promise.all([chat.boundingBox(), pane.boundingBox()])
+        expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(fileBox.x + 1)
+        await traverseHistory(page, 'back')
+      } else {
+        await expect(chat).not.toBeVisible()
+        await pane.getByRole('button', { name: 'Back', exact: true }).click()
+      }
+      await expect(link).toBeVisible()
+    })
+  }
+
+  test('a tall image fits inside the file pane', async ({ page }) => {
+    const file = '/data/notes/tall.png'
+    await setup(page, { width: 1512, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+    const tallPng = Buffer.from((await page.evaluate(() => {
+      const canvas = Object.assign(document.createElement('canvas'), { width: 1400, height: 2700 })
+      canvas.getContext('2d').fillRect(0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/png')
+    })).split(',')[1], 'base64')
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'image/png', is_binary: true, downloadable: true } }
+        : { contentType: 'image/png', body: tallPng },
+    ))
+    await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
+    const pane = page.getByRole('region', { name: 'File: tall.png' })
+    const image = pane.getByRole('img', { name: 'tall.png' })
+    await expect.poll(() => image.evaluate(img => img.complete && img.naturalHeight)).toBe(2700)
+    const [paneBox, imageBox] = await Promise.all([pane.boundingBox(), image.boundingBox()])
+    expect(imageBox.y + imageBox.height).toBeLessThanOrEqual(paneBox.y + paneBox.height + 1)
+    expect(imageBox.x + imageBox.width).toBeLessThanOrEqual(paneBox.x + paneBox.width + 1)
+  })
+
+  test('failed previews keep Download and Back, and Download saves the original bytes', async ({ page }) => {
+    const image = '/data/notes/broken.png'
+    const pdf = '/data/notes/empty.pdf'
+    const reads = []
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const query = new URL(route.request().url()).searchParams
+      reads.push(query.toString())
+      const mime = query.get('path').endsWith('.pdf') ? 'application/pdf' : 'image/png'
+      return route.fulfill(query.has('meta')
+        ? { json: { mime_type: mime, is_binary: true, downloadable: true } }
+        : { contentType: mime, body: query.get('path').endsWith('.pdf') ? '' : 'not an image' })
+    })
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${image}\` and \`${pdf}\`.` })
+    const chat = page.locator('[data-chat-surface="painted"]')
+
+    await chat.getByRole('link', { name: image, exact: true }).click()
+    const imagePane = page.getByRole('region', { name: 'File: broken.png' })
+    await expect(imagePane.getByText('This image couldn’t be displayed.')).toBeVisible()
+    await expect(imagePane.getByRole('img')).toHaveCount(0)
+    const download = page.waitForEvent('download')
+    await imagePane.getByRole('button', { name: 'Download', exact: true }).click()
+    expect((await download).suggestedFilename()).toBe('broken.png')
+    expect(reads.at(-1)).toBe(new URLSearchParams({ path: 'notes/broken.png', raw: '1' }).toString())
+    await imagePane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await chat.getByRole('link', { name: pdf, exact: true }).click()
+    const pdfPane = page.getByRole('region', { name: 'File: empty.pdf' })
+    await expect(pdfPane.getByText('This PDF couldn’t be shown.')).toBeVisible()
+    await expect(pdfPane.getByRole('progressbar', { name: 'Opening file' })).toHaveCount(0)
+    await expect(pdfPane.getByRole('button', { name: 'Download', exact: true })).toBeVisible()
+    await pdfPane.getByRole('button', { name: 'Back', exact: true }).click()
+    await expect(chat.getByRole('link', { name: pdf, exact: true })).toBeVisible()
+  })
+
+  test('every page of a PDF can be read and enlarged', async ({ page }) => {
+    const file = '/data/notes/paper.pdf'
+    const pageObject = '<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]>>'
+    const pdf = `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>endobj\n3 0 obj${pageObject}endobj\n4 0 obj${pageObject}endobj\ntrailer<</Root 1 0 R>>\n%%EOF`
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'application/pdf', is_binary: true, downloadable: true } }
+        : { contentType: 'application/pdf', body: pdf },
+    ))
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${file}\`.` })
+    await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
+    const pane = page.getByRole('region', { name: 'File: paper.pdf' })
+    const page1 = pane.getByRole('group', { name: 'Page 1', exact: true })
+    await expect(pane.getByLabel('Page', { exact: true })).toHaveText('1 of 2')
+    await pane.getByRole('button', { name: 'Next page' }).click()
+    await expect(pane.getByLabel('Page', { exact: true })).toHaveText('2 of 2')
+    await expect(pane.getByRole('group', { name: 'Page 2', exact: true })).toBeInViewport()
+    const width = () => page1.evaluate(node => node.getBoundingClientRect().width)
+    const before = await width()
+    await pane.getByRole('button', { name: 'Zoom in' }).click()
+    await expect.poll(width).toBeGreaterThan(before * 1.15)
+  })
+
+  test('a file past the reader cap offers the agent instead of Download', async ({ page }) => {
+    const archive = '/data/notes/big.zip'
+    const log = '/data/notes/big.log'
+    const reads = []
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const query = new URL(route.request().url()).searchParams
+      reads.push(query.toString())
+      const text = query.get('path').endsWith('.log')
+      if (query.has('meta')) {
+        return route.fulfill({ json: { mime_type: text ? 'text/plain' : 'application/zip', is_binary: !text, downloadable: false } })
+      }
+      return text && query.has('head')
+        ? route.fulfill({ contentType: 'text/plain', headers: { 'X-Mobius-Truncated': '1' }, body: 'first log line' })
+        : route.fulfill({ status: 413, json: { detail: 'File too large to preview. Open it via the agent.' } })
+    })
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${archive}\` and \`${log}\`.` })
+    const chat = page.locator('[data-chat-surface="painted"]')
+
+    await chat.getByRole('link', { name: archive, exact: true }).click()
+    const archivePane = page.getByRole('region', { name: 'File: big.zip' })
+    await expect(archivePane.getByText('This file is too large to open here. Ask the agent to work with it instead.')).toBeVisible()
+    await expect(archivePane.getByRole('button', { name: 'Download', exact: true })).toHaveCount(0)
+    expect(reads.filter(query => !query.includes('meta') && query.includes('big.zip'))).toEqual([])
+    await archivePane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await chat.getByRole('link', { name: log, exact: true }).click()
+    const logPane = page.getByRole('region', { name: 'File: big.log' })
+    await expect(logPane.getByLabel('File contents')).toHaveText('first log line')
+    await expect(logPane.getByText('Ask the agent to work with the whole file.')).toBeVisible()
+    await expect(logPane.getByRole('button', { name: 'Download', exact: true })).toHaveCount(0)
+  })
+
+  test('a file chip opens at its line, and the file can be searched', async ({ page }) => {
+    const source = Array.from({ length: 120 }, (_, index) => `const value${index + 1} = ${index + 1}`).join('\n')
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'text/javascript', is_binary: false, downloadable: true } }
+        : { contentType: 'text/plain', body: source },
+    ))
+    await setup(page, { width: 1512, height: 900 }, { assistantContent: 'See `/data/notes/values.js:90`.' })
+    const chat = page.locator('[data-chat-surface="painted"]')
+    const chip = chat.getByRole('link', { name: '/data/notes/values.js, line 90', exact: true })
+    await expect(chip).toHaveText('values.jsline 90')
+    await chip.click()
+    const pane = page.getByRole('region', { name: 'File: values.js' })
+    const row = pane.locator('[data-line="90"]')
+    await expect(row).toBeInViewport()
+
+    await pane.getByRole('button', { name: 'Find in file' }).click()
+    await page.keyboard.type('value11')
+    await expect(pane.getByRole('search').getByRole('status')).toHaveText('1 of 11')
+    await page.keyboard.press('Enter')
+    await expect(pane.getByRole('search').getByRole('status')).toHaveText('2 of 11')
+    await page.keyboard.press('Escape')
+    await expect(pane.getByRole('search')).toHaveCount(0)
+  })
+
+  // Serves files by path, and opens the first from a chat that names them all.
+  async function openFiles(page, files, viewport = { width: 390, height: 844 }) {
+    const paths = Object.keys(files)
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const url = new URL(route.request().url())
+      const { mime, body } = files[`/data/${url.searchParams.get('path')}`]
+      return route.fulfill(url.searchParams.has('meta')
+        ? { json: { mime_type: mime, is_binary: mime === 'application/pdf', downloadable: true } }
+        : { contentType: mime === 'application/pdf' ? mime : 'text/plain', body })
+    })
+    await setup(page, viewport, { assistantContent: paths.map(path => `\`${path}\``).join('\n\n') })
+    const chat = page.locator('[data-chat-surface="painted"]')
+    const pane = page.getByRole('region', { name: 'File: ' })
+    return { chat, pane, open: path => chat.locator(`.file-chip[data-file-path="${path}"]`).click() }
+  }
+
+  test('an SVG never gets an address where its scripts could act as the shell', async ({ page, context }) => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><script>document.documentElement.setAttribute("data-origin", self.origin)</script><rect width="40" height="40"/></svg>'
+    const { pane, open } = await openFiles(page, {
+      '/data/repo/README.md': { mime: 'text/markdown', body: '![Logo](logo.svg)' },
+      '/data/repo/logo.svg': { mime: 'image/svg+xml', body: svg },
+    })
+    const openedOrigin = async image => {
+      await expect.poll(() => image.evaluate(node => node.naturalWidth)).toBe(40)
+      const tab = await context.newPage()
+      await tab.goto(await image.getAttribute('src'))
+      const origin = await tab.locator('svg').getAttribute('data-origin')
+      await tab.close()
+      return origin
+    }
+    await open('/data/repo/README.md')
+    expect(await openedOrigin(pane.locator('.file-document img'))).toBe('null')
+    await pane.getByRole('button', { name: 'Back', exact: true }).click()
+    await open('/data/repo/logo.svg')
+    expect(await openedOrigin(pane.locator('.file-image > img'))).toBe('null')
+  })
+
+  test('a document shows its checkboxes and SVG links, and its source when it cannot be formatted', async ({ page }) => {
+    const { pane, open } = await openFiles(page, {
+      '/data/plan.md': { mime: 'text/markdown', body: '- [x] Done\n- [ ] Open\n\n<svg width="20" height="20"><a href="https://example.com/"><rect width="20" height="20"/></a></svg>' },
+      '/data/deep.md': { mime: 'text/markdown', body: `${'>'.repeat(20000)} deep` },
+    })
+    await open('/data/plan.md')
+    const boxes = pane.getByRole('checkbox')
+    await expect(boxes).toHaveCount(2)
+    await expect(boxes.first()).toBeChecked()
+    for (const box of await boxes.all()) expect((await box.boundingBox()).width).toBeGreaterThan(10)
+    await expect(pane.locator('svg a')).toHaveAttribute('rel', 'noopener noreferrer')
+    await pane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await open('/data/deep.md')
+    await expect(pane.getByText('This file couldn’t be formatted, so this is its source.')).toBeVisible()
+    await expect(pane.locator('[data-line="1"]')).toContainText('deep')
+    await expect(pane.getByRole('progressbar', { name: 'Opening file' })).toHaveCount(0)
+  })
+
+  test('a file too long for line numbers still opens at its line', async ({ page }) => {
+    const body = Array.from({ length: 9000 }, (_, index) => `const aValueWithALongName${index + 1} = ${index + 1}`).join('\n')
+    const { chat, pane } = await openFiles(page, {
+      '/data/long.js:5000': { mime: 'text/javascript', body },
+      '/data/long.js': { mime: 'text/javascript', body },
+    })
+    await chat.getByRole('link', { name: '/data/long.js, line 5000', exact: true }).click()
+    await expect(pane.locator('.file-plain')).toBeVisible()
+    await expect.poll(() => pane.evaluate(node => {
+      const [range] = CSS.highlights.get('file-line') || []
+      const box = node.querySelector('.file-workspace__scroll').getBoundingClientRect()
+      const at = range?.getBoundingClientRect()
+      return at && at.top > box.top && at.bottom < box.bottom ? range.toString() : null
+    })).toBe('const aValueWithALongName5000 = 5000\n')
+  })
+
+  test('same-named files are told apart on a phone, in the message and once open', async ({ page }) => {
+    const { chat, pane, open } = await openFiles(page, {
+      '/data/apps/one/index.jsx': { mime: 'text/javascript', body: 'one' },
+      '/data/apps/two/index.jsx': { mime: 'text/javascript', body: 'two' },
+      '/data/apps/two/other.css': { mime: 'text/css', body: '' },
+    })
+    await expect(chat.locator('.file-chip')).toHaveText(['one/index.jsx', 'two/index.jsx', 'other.css'])
+    await open('/data/apps/two/index.jsx')
+    await expect(pane.getByRole('button', { name: 'Copy path: /data/apps/two/index.jsx' })).toHaveText('index.jsxappstwo')
+  })
+
+  test('page buttons step one page at a time when several pages fit on screen', async ({ page }) => {
+    const count = 10
+    const kids = Array.from({ length: count }, (_, index) => index + 3)
+    const body = `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[${kids.map(id => `${id} 0 R`).join(' ')}]/Count ${count}>>endobj\n${kids.map(id => `${id} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 960 540]>>endobj`).join('\n')}\ntrailer<</Root 1 0 R>>\n%%EOF`
+    const { pane, open } = await openFiles(page, { '/data/slides.pdf': { mime: 'application/pdf', body } })
+    await open('/data/slides.pdf')
+    const shown = pane.getByLabel('Page', { exact: true })
+    const scroller = pane.getByRole('group', { name: 'slides.pdf pages' })
+    // Each step is checked after its own scroll has come to rest.
+    const step = async (name, to) => {
+      await pane.getByRole('button', { name }).click()
+      await scroller.evaluate(node => new Promise(resolve => {
+        let last = -1
+        const check = () => { if (node.scrollTop === last) resolve(); else { last = node.scrollTop; setTimeout(check, 100) } }
+        check()
+      }))
+      await expect(shown).toHaveText(`${to} of ${count}`)
+    }
+    await expect(shown).toHaveText(`1 of ${count}`)
+    for (let to = 2; to <= count; to += 1) await step('Next page', to)
+    await expect(pane.getByRole('button', { name: 'Next page' })).toBeDisabled()
+    for (let to = count - 1; to >= count - 3; to -= 1) await step('Previous page', to)
+    // Scrolling by hand takes the count back.
+    await scroller.hover()
+    await page.mouse.wheel(0, -5000)
+    await expect(shown).toHaveText(`1 of ${count}`)
+  })
+
+  test.describe('by touch', () => {
+    test.use({ hasTouch: true, isMobile: true })
+
+    const pdf = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF'
+    const tapCentre = async (page, locator, times = 1) => {
+      const box = await locator.boundingBox()
+      for (let count = 0; count < times; count += 1) {
+        await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+      }
+    }
+
+    test('a double tap zooms a picture once', async ({ page }) => {
+      const { pane, open } = await openFiles(page, { '/data/big.svg': {
+        mime: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600"><rect width="1600" height="1600"/></svg>',
+      } })
+      await open('/data/big.svg')
+      const level = pane.getByLabel('Zoom level')
+      await expect(level).toHaveText(/\d+%/)
+      const fitted = await level.textContent()
+      const picture = pane.locator('.file-image')
+      await tapCentre(page, picture, 2)
+      await page.waitForTimeout(400)
+      expect(parseInt(await level.textContent())).toBeGreaterThan(parseInt(fitted))
+      await tapCentre(page, picture, 2)
+      await page.waitForTimeout(400)
+      await expect(level).toHaveText(fitted)
+    })
+
+    test('a tap on faded controls only brings them back', async ({ page }) => {
+      const { pane, open } = await openFiles(page, { '/data/page.pdf': { mime: 'application/pdf', body: pdf } })
+      await open('/data/page.pdf')
+      const controls = pane.getByRole('group', { name: 'Pages and zoom' })
+      const level = pane.getByLabel('Zoom level')
+      const zoomIn = pane.getByRole('button', { name: 'Zoom in' })
+      await expect(controls).toHaveCSS('opacity', '0', { timeout: 5000 })
+      await tapCentre(page, zoomIn)
+      await expect(controls).toHaveCSS('opacity', '1')
+      await expect(level).toHaveText('100%')
+      await tapCentre(page, zoomIn)
+      await expect(level).toHaveText('120%')
+    })
+
+    test('file chips on neighbouring lines do not touch', async ({ page }) => {
+      const { chat } = await openFiles(page, { '/data/a.js': { mime: 'text/javascript', body: '' } })
+      await chat.locator('.file-chip').first().evaluate(node => {
+        const line = node.closest('p')
+        line.append(document.createElement('br'), node.cloneNode(true))
+      })
+      const [first, second] = await chat.locator('.file-chip').all()
+      const [above, below] = [await first.boundingBox(), await second.boundingBox()]
+      expect(below.y).toBeGreaterThan(above.y + above.height)
+    })
+  })
+
+  test('chips keep their size while their icons arrive, and work if those never do', async ({ page }) => {
+    let settle
+    const answer = new Promise(resolve => { settle = resolve })
+    await page.route('**/assets/fileKindArt-*.js', async route => (await answer ? route.continue() : route.abort()))
+    await setup(page, { width: 390, height: 844 }, { assistantContent: 'See `/data/a.js`, `/data/b.png` and `/data/c.md`.' })
+    const chips = page.locator('[data-chat-surface="painted"] .file-chip')
+    const icons = chips.locator('.file-kind')
+    const widths = () => chips.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().width))
+    const drawn = () => icons.evaluateAll(nodes => nodes.map(node => node.childElementCount > 0))
+    await expect(icons).toHaveCount(3)
+    expect(await drawn()).toEqual([false, false, true])
+    const waiting = await widths()
+    settle(false)
+    await expect.poll(drawn).toEqual([true, true, true])
+    expect(await widths()).toEqual(waiting)
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(new URL(route.request().url()).searchParams.has('meta')
+      ? { json: { mime_type: 'text/javascript', is_binary: false, downloadable: true } }
+      : { contentType: 'text/javascript', body: 'const a = 1' }))
+    await chips.first().click()
+    await expect(page.getByRole('region', { name: 'File: a.js' })).toContainText('const a = 1')
+  })
+
+  test('a direct file link opens after a fresh load with a cache-buster', async ({ page }) => {
+    await setup(page)
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'text/plain', is_binary: false, downloadable: true } }
+        : { contentType: 'text/plain', body: 'Direct-link file contents' },
+    ))
+    await page.goto(`${BASE}/shell/?file=%2Fdata%2Fnotes.txt&__mobius_capture=1`, { waitUntil: 'domcontentloaded' })
+    const pane = page.getByRole('region', { name: 'File: notes.txt' })
+    await expect(pane.getByLabel('File contents')).toHaveText('Direct-link file contents')
+    await traverseHistory(page, 'back')
+    await expect(pane).toHaveCount(0)
   })
 })

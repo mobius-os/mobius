@@ -38,6 +38,15 @@ test('a retained hidden-world handoff does not block the painted world', () => {
   }), WORKSPACE_VISUAL_SETTLED)
 })
 
+test('a chat parked behind an app does not block the painted world', () => {
+  assert.equal(deriveWorkspaceVisualState({
+    modeTransition: null,
+    chatPanesVisible: true,
+    chatPaneLayers: [{ world: 'standard', role: 'parked' }],
+    paintedChatWorld: 'standard',
+  }), WORKSPACE_VISUAL_SETTLED)
+})
+
 test('a takeover with chat panes hidden is visually settled', () => {
   assert.equal(deriveWorkspaceVisualState({
     modeTransition: null,

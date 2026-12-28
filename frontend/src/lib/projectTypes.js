@@ -7,7 +7,8 @@ export function projectTypeKind(value) {
 export function defaultProjectName(template) {
   const name = String(template?.name || '').trim()
   if (!name || template?.key === 'blank') return 'Untitled project'
-  return `Untitled ${name.toLowerCase()}`
+  // A name with its own capitals, like LaTeX, keeps them.
+  return `Untitled ${name.replace(/\S+/g, word => (/\p{Lu}/u.test(word.slice(1)) ? word : word.toLowerCase()))}`
 }
 
 // One word for a type's tile, where "Type" is already said: "App project" is

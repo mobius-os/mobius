@@ -13,7 +13,7 @@ import { resolvedChatSettings } from '../modelSelectionPolicy.js'
  * render, so it always reads this render's chat and draft.
  */
 export default function useChatCommands({
-  chatId, chatInfo, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
+  chatId, chatInfo, projectId = null, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
   setSendFailure, setComposerInput, inputValueRef, openContextPanel,
 }) {
   // `/new` keeps this chat untouched: Shell opens a new one in its project,
@@ -54,7 +54,8 @@ export default function useChatCommands({
     const revision = composerDraftRevision(sourceChatId)
     const settings = resolvedChatSettings(chatInfo)
     const started = await onNewChatCommand({
-      projectId: chatInfo?.project?.id ?? null,
+      // A chat still being created has no chatInfo to name its project.
+      projectId: chatInfo?.project?.id ?? projectId,
       settings: chatInfo?.provider && settings.model
         ? {
           provider: chatInfo.provider,
