@@ -12,6 +12,7 @@ import { createPortal, flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { projectKnowledge } from '../../api/projectKnowledge.js'
 import { settingsQueries } from '../../hooks/queries.js'
 import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
 import { fromTextarea, toTextarea } from '../../lib/lineBreaks.js'
@@ -31,7 +32,7 @@ const SAVED_NOTE_MS = 2500
 // whether an imported one still waits for the owner's review.
 export const knowledgeQuery = projectId => ({
   queryKey: ['projects', 'knowledge', String(projectId)],
-  queryFn: async ({ signal }) => jsonOrThrow(await api.projects.knowledge(projectId, { signal }), 'Instructions failed'),
+  queryFn: async ({ signal }) => jsonOrThrow(await projectKnowledge.read(projectId, { signal }), 'Instructions failed'),
   refetchInterval: 20_000,
 })
 
@@ -487,7 +488,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
               : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</p>
           {isOwner && <Button size="sm" disabled={reviewBusy} onClick={async () => {
             setReviewBusy(true); setReviewError('')
-            try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
+            try { setKnowledge(await jsonOrThrow(await projectKnowledge.review(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
           }}>Use them</Button>}
           {reviewError && <p className="settings-message settings-message--error" role="alert">{reviewError}</p>}
         </Notice>

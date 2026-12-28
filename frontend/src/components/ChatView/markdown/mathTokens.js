@@ -25,6 +25,11 @@ function inlineToken(src) {
     if (single && (/\s/.test(src[i - 1]) || /[0-9]/.test(src[i + 1] ?? ''))) {
       return undefined
     }
+    // A digit-led span ending at an opening bracket can be a price
+    // followed by a formula: "$5/month ($x$)". Preserve intervals such
+    // as "]0,1[" where the final square bracket is not the first.
+    if (single && /^\d(?:.*\(|[^[\]]*\[)$/.test(text)
+      && /\S/.test(src[i + 1] ?? '')) return undefined
     return {
       type: 'inlineKatex',
       raw: src.slice(0, i + delimiter.length),

@@ -86,7 +86,7 @@ export function HelperRowLine({ event, chatId, foot = false }) {
       <span className="chat__subagent-sub">{sub}</span>
     </span>
     {elapsed && <span className="chat__subagent-elapsed">{elapsed}</span>}
-    {canOpen && <ChevronRight className="chat__subagent-open" width={14} height={14} aria-hidden="true" />}
+    {canOpen && !foot && <ChevronRight className="chat__subagent-open" width={14} height={14} aria-hidden="true" />}
   </>
   const rowClass = `chat__subagent${running ? ' chat__subagent--running' : ''}`
   return <div className={`chat__subagents-list chat__helper-row${working ? ' chat__helper-working' : ''}`}>

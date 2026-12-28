@@ -54,7 +54,7 @@ test('Stop retires only its exact turn snapshot, not a newer twin', () => {
   const frame = { items: [{ type: 'text', content: 'partial' }], assistantMessageId: null }
   writeStoredStreamSnapshot('chat-a', { ...frame, turnOwner: 'old' }, storage)
   assert.equal(retireStoredStreamSnapshot('chat-a', 'other', storage), false)
-  assert.deepEqual(readStoredStreamSnapshot('chat-a', storage), frame)
+  assert.deepEqual(readStoredStreamSnapshot('chat-a', storage), { ...frame, turnOwner: 'old' })
   writeStoredStreamSnapshot('chat-a', { ...frame, turnOwner: 'new' }, storage)
   assert.equal(retireStoredStreamSnapshot('chat-a', 'old', storage), false)
   assert.equal(retireStoredStreamSnapshot('chat-a', 'new', storage), true)

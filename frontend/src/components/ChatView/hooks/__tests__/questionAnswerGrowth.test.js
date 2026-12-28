@@ -48,7 +48,7 @@ function setup() {
   const user = { offsetTop: 40, offsetHeight: 40, dataset: { key: 'u', cid: 'user' }, children: [] }
   const answer = { offsetTop: 104, offsetHeight: 500, dataset: { key: 'a' }, children: [] }
   const list = { get offsetHeight() { return answer.offsetTop + answer.offsetHeight + 96 } }
-  const foot = { offsetHeight: 80, getBoundingClientRect: () => ({ top: 620, bottom: 700 }) }
+  const foot = { offsetHeight: 80, querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 620, bottom: 700 }) }
   const chat = Object.assign(new EventTarget(), { style: { setProperty() {} } })
   const handlers = {}
   const scroll = {

@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from pathlib import PurePath
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
 from pydantic import (
@@ -736,9 +736,30 @@ class UpdateCandidateRejection(BaseModel):
   ``repository_moved``: the candidate lives in another repository than the
   app's Git origin, so discovery does not fetch it; reinstalling from the
   Store follows a move the new repository proves.
+  ``needs_newer_mobius``, ``app_outdated``: this Möbius cannot run the release
+  (``manifest_contract.MobiusMismatchError``).
   """
-  code: Literal["identity_mismatch", "repository_moved"]
+  code: Literal[
+    "identity_mismatch", "repository_moved", "needs_newer_mobius",
+    "app_outdated",
+  ]
   message: str
+
+
+class UpdateResolverOut(BaseModel):
+  """The chat fitting a pending update around the owner's changes, live now.
+
+  ``handoff`` is the chat list's word for what moves the chat next: "working",
+  "automatic" (it goes on by itself, after a helper, a wait or a limit),
+  "owner_input", "recovery" (the owner has to press Resume there), "blocked",
+  "on_hold", or "none" when nothing will. The flags read as in an app's chat
+  list: ``running`` is a live turn, ``awaiting_owner`` a question the owner
+  has not answered, and ``needs_owner`` one they have not set aside either."""
+  chat_id: str
+  handoff: str
+  running: bool
+  awaiting_owner: bool
+  needs_owner: bool
 
 
 class UpdateCheckOut(BaseModel):
@@ -765,6 +786,9 @@ class UpdateCheckOut(BaseModel):
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
   needs_resolution: bool = False
+  # The chat bound to this pending update; null when none was opened for it.
+  # Only the owner and an app manager are told.
+  resolver: UpdateResolverOut | None = None
   upstream_version: str | None = None
   local_version: str | None = None
   # The recorded pristine source base. This is a real upstream Git commit for
@@ -829,7 +853,8 @@ class ChatMessage(BaseModel):
   role: str
   content: str
   # Set by the chat writer on the message a run starts with: the cid of its
-  # first stored row, since the row's position can change while the turn loads.
+  # first stored row (of a resumed turn, the first row it carries again), since
+  # the row's position can change while the turn loads.
   cid: str | None = None
 
 
@@ -1228,6 +1253,23 @@ class NotificationAction(BaseModel):
     return value
 
 
+class NotificationProgress(BaseModel):
+  """Where running work stands: every step's name, and the one it is on."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  steps: list[Annotated[str, Field(min_length=1, max_length=24)]] = Field(
+    min_length=2, max_length=5,
+  )
+  current: int = Field(ge=1)
+
+  @model_validator(mode="after")
+  def require_known_step(self):
+    if self.current > len(self.steps):
+      raise ValueError("current must name one of the steps")
+    return self
+
+
 class NotificationSendRequest(BaseModel):
   # Mini-apps (untrusted code) and public app services can send notifications,
   # and every row is kept in the owner's history, so each field is bounded.
@@ -1253,6 +1295,23 @@ class NotificationSendRequest(BaseModel):
   tag: str | None = Field(
     default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
   )
+  # For work still running: the next send with the same tag updates this
+  # notification in history too, and one without progress is its result.
+  progress: NotificationProgress | None = None
+  # A sender that may retry (its own timeout is shorter than delivery) names
+  # the send: while that notification is still in history, repeating a key,
+  # per sender, returns the first send's id without a second row or push.
+  # Dismissing or clearing the row ends that, so the key de-duplicates retries
+  # of one send, not what was ever sent.
+  idempotency_key: str | None = Field(
+    default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
+  )
+
+  @model_validator(mode="after")
+  def require_tag_for_progress(self):
+    if self.progress is not None and self.tag is None:
+      raise ValueError("progress needs a tag, so a later send can update it")
+    return self
 
   @field_validator("icon")
   @classmethod
@@ -1402,6 +1461,7 @@ class NotificationOut(BaseModel):
   # History may contain legacy/app-authored action shapes. Keep the read path
   # tolerant; clients parse executable actions fail-closed.
   actions: list | None
+  progress: dict | None = None
   sent_at: datetime
   clicked_at: datetime | None
   # Null = not yet marked read (shows the panel's unread dot). Owner-only

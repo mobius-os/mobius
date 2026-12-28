@@ -19,7 +19,9 @@ const vite = await createSsrRenderServer({ plugins: [{
 }] })
 after(() => vite.close())
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+const { default: HelperPanelHost, loadHelperPreview } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+// As once the chat is idle: a row opens its panel in the tap's own commit.
+await loadHelperPreview()
 const { notifyChatRun } = await vite.ssrLoadModule('/src/lib/chatRunEvents.js')
 // No garbage-collection timers: one made under a test's mocked clock would
 // be cleared under the next test's.
@@ -45,7 +47,7 @@ const setHost = node => {
   if (node) node.clientWidth = 1200
   hostRef.current = node
 }
-const chatView = ({ chatId, ...tray }) => h(HelperPanelHost, { chatId, hostRef },
+const chatView = ({ chatId, offScreen, ...tray }) => h(HelperPanelHost, { chatId, hostRef, hidden: offScreen },
   h(WaitingChip, { chatId, ...tray }))
 const mountChatView = helpers => mount(chatView({ chatId: 'parent', helpers }), {
   wrap: node => h(QueryClientProvider, { client }, h('div', { className: 'chat', ref: setHost }, node)),
@@ -88,7 +90,7 @@ for (const [initialStatus, finalStatus] of [['running', 'needs_review'], ['needs
     assert.ok(reads.at(-1).signal.aborted)
     view.rerender(chatView({ chatId: 'parent', helpers: [helper] }))
     assert.equal(dialog(), null, 'returning does not reopen the preview')
-    for (const action of ['close', 'switch']) {
+    for (const action of ['close', 'switch', 'leave']) {
       status = initialStatus
       openHelper(view.container)
       await flush()
@@ -96,13 +98,14 @@ for (const [initialStatus, finalStatus] of [['running', 'needs_review'], ['needs
         assert.equal(closeButton(), undefined, 'the row itself closes what it raised')
         openHelper(view.container)
       }
-      else view.rerender(chatView({ chatId: 'another-parent', helpers: [] }))
+      else if (action === 'switch') view.rerender(chatView({ chatId: 'another-parent', helpers: [] }))
+      else view.rerender(chatView({ chatId: 'parent', helpers: [helper], offScreen: true }))
       assert.equal(dialog(), null)
       const before = reads.length
       await nextRefresh(t)
       assert.equal(reads.length, before, `${action} releases unfinished helper refresh`)
       assert.ok(reads.at(-1).signal.aborted)
-      if (action === 'switch') {
+      if (action !== 'close') {
         view.rerender(chatView({ chatId: 'parent', helpers: [helper] }))
         assert.equal(dialog(), null, 'coming back to the chat does not revive its old preview')
       }

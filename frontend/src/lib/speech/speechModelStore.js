@@ -1,6 +1,7 @@
 import { createDeviceAssetCacheProvider } from '../deviceAssetCache.js'
 import {
   clonedSpeechLibraryStatus,
+  cloningSpeechEngines,
   DEFAULT_SPEECH_ENGINE_ID,
   DEFAULT_SPEECH_MODEL_ID,
   hasUsableCloneSignal,
@@ -160,7 +161,7 @@ export async function speechModelCatalog(options = {}) {
   const storage = activeStorage(options.storage)
   const available = speechModels(options.storage)
   const engineStates = new Map()
-  for (const engine of speechEngines()) {
+  for (const engine of new Set([...speechEngines(), ...cloningSpeechEngines()])) {
     engineStates.set(engine.id, await statusPackage(engine.package, options))
   }
   const values = []
@@ -179,9 +180,11 @@ export async function speechModelCatalog(options = {}) {
       continue
     }
     const voiceState = await statusPackage(speechModelPackages(model)[1], options)
+    const state = combinedState([engineStates.get(model.engineId), voiceState])
+    if (model.retired && state.state !== 'ready') continue
     values.push({
       ...publicSpeechModel(model),
-      ...combinedState([engineStates.get(model.engineId), voiceState]),
+      ...state,
       profileState: voiceState.state,
       profileCachedBytes: voiceState.cachedBytes,
       profileCachedChunks: voiceState.cachedChunks,
@@ -193,13 +196,12 @@ export async function speechModelCatalog(options = {}) {
   const active = values.find((model) => model.id === requested && model.state === 'ready')
     || values.find((model) => model.state === 'ready')
     || null
+  const withState = (engine) => ({ ...publicSpeechEngine(engine), ...engineStates.get(engine.id) })
   return {
     activeModelId: active?.id || requested,
     cloneLibrary: { status: clonedSpeechLibraryStatus(options.storage) },
-    engines: speechEngines().map((engine) => ({
-      ...publicSpeechEngine(engine),
-      ...engineStates.get(engine.id),
-    })),
+    engines: speechEngines().map(withState),
+    cloningEngines: cloningSpeechEngines().map(withState),
     models: values,
   }
 }
@@ -384,7 +386,15 @@ export async function removeSpeechEngine(engineId, {
   })
   const active = activeStorage(storage)
   for (const model of speechModels(storage)) {
-    if (model.engineId === engine.id) active.clear(model.id)
+    if (model.engineId !== engine.id) continue
+    active.clear(model.id)
+    // Without its engine a retired voice leaves the catalogue, so nothing
+    // could remove its file later.
+    if (model.retired) {
+      await invokeAssetOperation({
+        ...options, appId, declaration, pkg: speechModelPackages(model)[1], operation: 'remove',
+      })
+    }
   }
   return { ...publicSpeechEngine(engine), ...value }
 }
@@ -425,7 +435,7 @@ export function saveSpeechClone({ language, name, samples, sampleRate }, { stora
     throw speechError('invalid_request', 'The voice recording is invalid.', 'TypeError')
   }
   const languageId = String(language || '').trim().toLowerCase()
-  const engine = speechEngines().find((item) => item.languages[0].toLowerCase() === languageId)
+  const engine = cloningSpeechEngines().find((item) => item.languages[0].toLowerCase() === languageId)
   if (!engine) throw speechError('invalid_request', 'Choose a supported language.', 'TypeError')
   // Bound work at the untrusted capability boundary, before output allocation.
   const boundedSamples = samples.subarray(0, sampleRate * CLONE_SECONDS)

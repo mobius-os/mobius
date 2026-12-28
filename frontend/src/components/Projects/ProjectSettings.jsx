@@ -5,7 +5,7 @@
    that is not a live copy. A member of someone else's project sees what its
    agents know, and who is in it. */
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
@@ -20,6 +20,7 @@ import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { roleAllows } from '../../lib/projectMembership.js'
 import SettingsSubhead from '../SettingsView/SettingsSubhead.jsx'
 import Button from '../ui/Button.jsx'
+import GeneralMemorySwitch from './GeneralMemorySwitch.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { draftName, knowledgeQuery } from './ProjectInstructions.jsx'
@@ -179,8 +180,8 @@ function ConfirmRow({ Icon, title, ask, sub, action, busyLabel, onConfirm }) {
 
 function initials(name) { return String(name || '?').replace(/^@/, '').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
 
-// A member's read-only view of who is in the project, and (for a link
-// member) the way to leave it, which asks first.
+// A member's read-only view of who is in the project, and the way to leave it,
+// which asks first.
 function MemberPeople({ people, onLeave = null }) {
   return <>
     {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <div className="settings-list">
@@ -216,7 +217,7 @@ export default function ProjectSettings({
   onSection,
   onRename = null,
   onDelete = null,
-  // A link member leaving the project (it asks first): People offers it.
+  // A member leaving the project (it asks first): People offers it.
   onLeave = null,
   // People and GitHub belong to the project's own owner, not a live copy.
   canShare = true,
@@ -230,7 +231,14 @@ export default function ProjectSettings({
   const page = pages.includes(section) ? section : ''
   const PageIcon = PAGES[page]?.Icon
   const copy = page === 'people' && member ? `The owner decides who is in ${project.name}.` : PAGES[page]?.copy
+  const queryClient = useQueryClient()
   const knowledge = useQuery(knowledgeQuery(project.id)).data
+  // A refresh that began before the save would bring the old choice back.
+  const saveKnowledge = async value => {
+    const { queryKey } = knowledgeQuery(project.id)
+    await queryClient.cancelQueries({ queryKey, exact: true })
+    queryClient.setQueryData(queryKey, value)
+  }
   // Editors holding unsaved text, by file, with the name the question uses.
   const [unsaved, setUnsaved] = useState(() => new Map())
   const onDirtyChange = useCallback((path, name) => setUnsaved(current => {
@@ -274,7 +282,10 @@ export default function ProjectSettings({
             <SettingsSubhead
               title={PAGES[page].title}
               logo={<PageIcon strokeWidth={1.75} />}
-              status={copy}
+              // Only the owner's own view says whether general memory is on.
+              status={page === 'memory' && knowledge?.general_memory
+                ? <GeneralMemorySwitch key={project.id} project={project} value={knowledge.general_memory} onSaved={saveKnowledge} />
+                : copy}
               onBack={() => onSection('')}
               actions={<div ref={setActionsNode} className="project-settings__actions" />}
             />

@@ -16,10 +16,14 @@ const GOODBYE_MS = 2500
 const FEATURES = Object.freeze([FRAME_FEATURE])
 const NOTHING = Object.freeze([])
 
+const movePicture = (image, turn, scale) => { if (image) Object.assign(image.style, { rotate: turn, scale }) }
+
 function Layer({ id, app, component, readsDraft, scene, onEnd }) {
   const [sessionId] = useState(() => crypto.randomUUID())
   const [ready, setReady] = useState(false)
   const generation = useRef(null)
+  const root = useRef(null)
+  const moved = useRef(null) // the greeting's picture, once the app moves it
   const onDone = useCallback(() => onEnd(id), [onEnd, id])
   // By value: an app is told only of a change in what it may know, or each
   // message would itself be a keystroke.
@@ -34,13 +38,20 @@ function Layer({ id, app, component, readsDraft, scene, onEnd }) {
   const onBlockState = useCallback((message, document) => {
     const report = document.generation === generation.current ? layerReport(message, sessionId) : null
     if (report?.done) onDone()
-    else if (report) setReady(true)
+    else if (report) {
+      setReady(true)
+      if (!report.picture || !root.current) return
+      // Straight to the page: it comes with every frame the app draws.
+      moved.current = root.current.parentElement.querySelector('.chat__empty-glyph')
+      movePicture(moved.current, `${report.picture.turn}deg`, String(report.picture.scale))
+    }
   }, [onDone, sessionId])
+  useEffect(() => () => movePicture(moved.current, '', ''), [])
   // Unseen until it draws, so nothing AppCanvas shows while loading, or
   // instead of an app that cannot open, ever covers the chat. `visible` is what
   // lets an app ask the owner things, copy, and use the microphone or camera;
   // nobody can answer or stop a layer, so it has only the frame's.
-  return <div className={`new-chat-layer${ready ? '' : ' is-starting'}`} aria-hidden="true" inert>
+  return <div ref={root} className={`new-chat-layer${ready ? '' : ' is-starting'}`} aria-hidden="true" inert>
     <Suspense fallback={null}>
       <AppCanvas appId={app.id} appName={app.name} appSlug={app.slug} version={appFrameVersion(app)}
         storageGeneration={app.storage_generation} offlineCapable={app.offline_capable === true}

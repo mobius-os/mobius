@@ -116,7 +116,7 @@ def choose_side(side: str, data_dir: Path) -> None:
     path.unlink(missing_ok=True)
 
 
-def _read_control_file(path: Path, limit: int) -> str:
+def read_control_file(path: Path, limit: int) -> str:
   """The stripped text of a small control file in the data directory.
 
   The app user can put anything at these names, so they are opened the way the
@@ -140,7 +140,7 @@ def _read_control_file(path: Path, limit: int) -> str:
 def _choice(data_dir: Path) -> str:
   """The word in ``launcher-side``, accepted exactly as the broker accepts it."""
   try:
-    return _read_control_file(data_dir / SIDE_FILE, SIDE_FILE_LIMIT)
+    return read_control_file(data_dir / SIDE_FILE, SIDE_FILE_LIMIT)
   except (OSError, ValueError):
     return ""
 
@@ -199,7 +199,7 @@ def settle_sessions(db, data_dir: Path) -> bool:
   current = session_issuer()
   path = data_dir / SESSION_ISSUER_FILE
   try:
-    recorded: str | None = _read_control_file(path, SESSION_ISSUER_FILE_LIMIT)
+    recorded: str | None = read_control_file(path, SESSION_ISSUER_FILE_LIMIT)
   except FileNotFoundError:
     recorded = None
   except (OSError, ValueError):

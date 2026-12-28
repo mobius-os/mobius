@@ -49,7 +49,7 @@ def _host():
 async def _start(host_id, channel, request_id, principal):
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd="printf safe", request_id=request_id, stream=True),
-    _owner=principal.owner, _principal=principal,
+    sender=connect.CommandSender(browser_grant_id=principal.browser_grant_id),
   ))
   event = await asyncio.wait_for(channel.queue.get(), 1)
   assert event["type"] == "exec"
@@ -97,7 +97,7 @@ async def test_revoke_during_dispatch_finishes_the_guest_command_at_once(db):
   request_id = "a" * 16
   caller = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd="printf safe", request_id=request_id, stream=True),
-    _owner=owner, _principal=guest,
+    sender=connect.CommandSender(browser_grant_id=guest.browser_grant_id),
   ))
   assert (await asyncio.wait_for(channel.queue.get(), 1))["type"] == "exec"
 
@@ -199,12 +199,12 @@ async def test_shared_finished_retry_never_reexecutes_or_adopts_another_grant(db
   revoke_grant(db, first.id, owner.id)
   reply = await connect.exec_on_host(
     host_id, connect.ExecBody(cmd="printf safe", request_id=rid, stream=True),
-    _owner=owner, _principal=b,
+    sender=connect.CommandSender(browser_grant_id=b.browser_grant_id),
   )
   assert reply["state"] == "finished"
   result = await connect.exec_on_host(
     host_id, connect.ExecBody(cmd="printf safe", request_id=rid),
-    _owner=owner, _principal=b,
+    sender=connect.CommandSender(browser_grant_id=b.browser_grant_id),
   )
   assert result["stdout"] == "shared result"
   assert command.browser_grant_id == first.id

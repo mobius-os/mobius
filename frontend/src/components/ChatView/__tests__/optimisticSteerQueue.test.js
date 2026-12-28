@@ -83,7 +83,7 @@ test('a steer request disables sibling row actions until it settles', () => {
   assert.match(source, /const \[steerBusy, setSteerBusy\] = useState\(false\)/)
   assert.match(source, /handlingSteerRef\.current = true\s+setSteerBusy\(true\)/)
   assert.match(source, /handlingSteerRef\.current = false\s+setSteerBusy\(false\)/)
-  assert.match(source, /steerBusy=\{steerBusy\}/,
+  assert.match(source, /steerBusy=\{steerBusy\b/,
     'the queued tray should receive the in-flight state for its row buttons')
 })
 

@@ -326,7 +326,7 @@ def test_upload_rejects_non_uuid_chat_id(client, auth):
 def test_serve_upload_rejects_non_uuid_chat_id(client, auth):
   """Serve endpoint rejects non-UUID4 chat_id with 400 (Task 2)."""
   from app.auth import create_access_token
-  token = create_access_token({"sub": "test"})
+  token = create_access_token({"sub": "test"}, token_epoch=0)
   res = client.get(
     "/api/chats/not-a-uuid/uploads/file.txt",
     params={"token": token},

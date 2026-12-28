@@ -816,6 +816,7 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
       "channels_manage": bool(perms.get("channels_manage", False)),
       "store_review": bool(perms.get("store_review", False)),
       "helper_activity_read": bool(perms.get("helper_activity_read", False)),
+      "use_devices": bool(perms.get("use_devices", False)),
       "location_history_read": bool(perms.get("location_history_read", False)),
     },
     "background": (
@@ -1050,6 +1051,7 @@ def contract_from_app_state(
       "helper_activity_read": bool(
         contract_grants.get("helper_activity_read", False)
       ),
+      "use_devices": bool(contract_grants.get("use_devices", False)),
       "location_history_read": bool(
         contract_grants.get("location_history_read", False)
       ),
@@ -1381,7 +1383,7 @@ _BOOLEAN_GRANTS = {
   "data.manage_skills", "data.github_access", "data.github_connect",
   "data.connections_manage", "data.connect_manage", "data.identity_manage",
   "data.credits_manage", "data.railway_manage", "data.channels_manage",
-  "data.store_review", "data.helper_activity_read",
+  "data.store_review", "data.helper_activity_read", "data.use_devices",
   "data.location_history_read", "public.storage.read",
 }
 

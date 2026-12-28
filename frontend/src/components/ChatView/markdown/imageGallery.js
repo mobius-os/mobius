@@ -73,21 +73,3 @@ export function projectResolvedGalleryItems(images = [], resolvedSources = new M
     }
   })
 }
-
-export function gallerySwipeTarget({ deltaX, deltaY, index, items = [] }) {
-  if (Math.abs(deltaX) < 48 || Math.abs(deltaX) <= Math.abs(deltaY) * 1.2) {
-    return null
-  }
-  const nextIndex = deltaX > 0 ? index - 1 : index + 1
-  if (nextIndex < 0 || nextIndex >= items.length || !items[nextIndex]?.src) {
-    return null
-  }
-  return nextIndex
-}
-
-/** What a saved picture is called. A local preview's address is a random id, so
- * its label names it: for an attached picture that is the file's own name. */
-export function imageDownloadName(src, alt, origin) {
-  const name = src.startsWith('blob:') ? alt : new URL(src, origin).pathname.split('/').pop()
-  return name || 'image.png'
-}

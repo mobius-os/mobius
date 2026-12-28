@@ -4,9 +4,10 @@ import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { DraftContext } from './draftContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
+import { useOwnerRequestsHeld } from './ownerRequestsStore.js'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
-  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlementIds, ownerRequestsOf, recordPlaces, replyHostAt,
+  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlements, ownerRequestsOf, heldPresses, pressOutcomes, withPressesInRecords, recordPlaces, replyHostAt,
   restartPressOutcome, withOwnerBlock, withRecordsInPlace,
 } from './ownerRequests.js'
 import {
@@ -76,6 +77,7 @@ import {
   savedReadingAnchorHasNestedPart,
   savedReadingAnchorKey,
 } from './scroll/readingPositions.js'
+import { savedReadingRowMounted } from './scroll/restore.js'
 import useVoiceInput from './useVoiceInput.js'
 import useOnlineStatus, { useDeliveryReady } from '../../hooks/useOnlineStatus.js'
 import useRestartPending from '../../hooks/useRestartPending.js'
@@ -112,6 +114,7 @@ import useComposerDraftState from './hooks/useComposerDraftState.js'
 import useChatRuntimePolicy from './hooks/useChatRuntimePolicy.js'
 import useOffscreenNudge, { useNudgeTargetRef } from './hooks/useOffscreenNudge.js'
 import useVisibleQuestionSubmit from './hooks/useVisibleQuestionSubmit.js'
+import useStillOpening from './hooks/useStillOpening.js'
 import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
@@ -183,6 +186,7 @@ import {
   updateChatRuntimeCache,
 } from './chatRuntimeCache.js'
 import {
+  cacheEntryPhase,
   chatCacheEntryState,
   chatDetailCacheValue,
   acceptReturnToLatestDetail,
@@ -274,7 +278,6 @@ import {
   stopConfirmedIdle,
   stopRequestSucceeded,
   supersedeResumedPauseBlocks,
-  combineRecoveryHistory,
   serverSnapshotBehindLocal,
   shouldFreezeStreamingReturn,
   startedMessagesFromResponse,
@@ -626,11 +629,7 @@ export default function ChatView({
   const [initialEntryPhase, setInitialEntryPhase] = useState(
     provisionalNewChat
       ? 'ready'
-      : initialCacheEntryState === 'paintable'
-      ? 'cached'
-      : initialCacheEntryState === 'validating'
-        ? 'cache-validating'
-        : initialCacheEntryState,
+      : cacheEntryPhase(initialCacheEntryState),
   )
   // Cached rows are safe restoration geometry, but their persisted liveness can
   // be stale. A coordinate-validated saved frame still presents at once (see
@@ -672,6 +671,12 @@ export default function ChatView({
   // retries activation and the draft stays. Nothing sends before it settles.
   const activationFailed = activationPhase === 'error'
   const liveControls = liveControlsReady(activationPhase, activationSettled)
+  // The chat this copy caught up on as it returned from hidden (see
+  // adoptSavedRuntime). Its turn controls keep their place while the check
+  // runs, disabled, instead of turning into the microphone and back.
+  const [caughtUpChatId, setCaughtUpChatId] = useState(null)
+  const showTurnControls = liveControls.stop
+    || (activationPhase === 'pending' && caughtUpChatId === activationIdentity)
   const acceptCachedReadingCoordinate = useCallback(() => {
     // The scroll owner has proved the exact nested part against committed DOM.
     setInitialEntryPhase(current => (
@@ -703,6 +708,11 @@ export default function ChatView({
   // The chat whose failed activation opened its cached latest messages in
   // place of a saved reading position the server could not be asked for.
   const offlineLatestFallbackRef = useRef(null)
+  // The chat that came back from hidden still showing the reader's row, where
+  // its cache cannot: a reply being written has no saved row yet, or another
+  // mounted copy reread only the latest page. Its own rows stay until the
+  // server's anchored read replaces them.
+  const returnedFrameRef = useRef(null)
   const retryActivation = useCallback(() => {
     // Retry at the activation owner: preserve the complete cached transcript,
     // draft/files, scroll/cache, and the same ChatView while re-running only
@@ -950,7 +960,7 @@ export default function ChatView({
   // observer hook (useOffscreenNudge, below); their booleans are computed near
   // hasPendingQuestion / hasPendingResume, alongside the callback refs the
   // cards themselves use to publish the node being observed.
-  const panels = useChatPanels()
+  const panels = useChatPanels(hidden)
   const { show: showPanel } = panels
   // What this chat may do here. Outside an embed: everything its owner may.
   // An embedded session reads its own usage only with `chat:usage`, and
@@ -1535,8 +1545,9 @@ export default function ChatView({
     if (provisionalNewChat) return
     if (keepTranscriptPainted) return
     // Arm the freshness + restoration gate while this surface is still
-    // physically hidden. A retained ChatView must not reappear with the
-    // transcript from its previous visible lifetime for even one frame.
+    // physically hidden. The return below reopens it on the saved window, so
+    // the transcript from the previous visible lifetime is never shown as is
+    // while a newer readable one is saved.
     setInitialEntryPhase('history')
     setLoading(true)
   }, [hidden, keepTranscriptPainted, provisionalNewChat])
@@ -2661,6 +2672,69 @@ export default function ChatView({
     void connectToStream(true)
   }, [connectToStream, connectionError, isStreamingRef])
 
+  // The same chat can stay mounted twice, one copy per workspace world, and a
+  // hidden copy is not updated. Everything a copy shows besides its transcript
+  // is therefore as old as its last visit when it returns; this takes it from
+  // the cache the painted copy keeps current. The activation read still follows
+  // and stays the authority: nothing acts on this until it settles.
+  const adoptSavedRuntime = (saved) => {
+    const transition = inspectRuntimeSnapshot(saved)
+    if (!transition.adopt) return
+    commitRuntimeSnapshot(transition)
+    setCaughtUpChatId(activationIdentity)
+    const running = !!saved.running
+    setServerRunningLocalState(running)
+    setActiveAssistantMessageId(saved.activeAssistantMessageId)
+    setRecoveryRunId(saved.recoveryRunId || null)
+    setGoalPresentationLocalState(saved.goal)
+    setArmedWaits(saved.waits || [])
+    setServerHandoff(saved.handoff || null)
+    setBackgroundHelpers(normalizeBackgroundHelpers(saved.background_helpers))
+    if (applyOwnerProjection(saved)) setLiveQuestionId(saved.pending_question_id || null)
+    // Only a server read counts as fresh (see ownerProjectionFresh).
+    setOwnerProjectionFresh(false)
+    pendingQueue.hydrateFromTranscript(
+      saved.pending_messages, saved.messages, saved.pending_revision,
+    )
+    if (running) {
+      setSending(true)
+      return
+    }
+    setSending(false)
+    sendingRef.current = false
+    // The turn this copy last showed ended while it was hidden. Its reply is in
+    // the saved transcript now, so the live frame must not be drawn beside it. A
+    // copy that keeps its own rows lacks that reply, so it keeps whatever frame
+    // it has until the read.
+    if (returnedFrameRef.current != null) return
+    retireUnownedRuntimeStream({ running, pendingQuestionId: saved.pending_question_id })
+  }
+  const adoptSavedRuntimeRef = useRef(adoptSavedRuntime)
+  adoptSavedRuntimeRef.current = adoptSavedRuntime
+
+  // The painted copy keeps the cache current except for what only its stream
+  // and its own sends told it. It adds that as it leaves: a layout cleanup, so
+  // it lands before the arriving copy's layout effect below reads the cache.
+  const { confirmedQueue } = pendingQueue
+  useLayoutEffect(() => {
+    if (hidden || provisionalNewChat) return undefined
+    return () => {
+      // A copy that never settled learned nothing the cache lacks.
+      if (!hiddenRef.current || !activationSettledRef.current) return
+      const queryKey = chatMessagesQueryKey(chatId)
+      const cached = queryClient.getQueryData(queryKey)
+      // Another pane's copy may have read the server since this one did.
+      const cacheIsNewer = runtimeSnapshot(cached)?.revision > runtimeSnapshotRef.current?.revision
+      updateChatRuntimeCache(queryClient, queryKey, {
+        ...(!cacheIsNewer && {
+          running: sendingRef.current || isStreamingRef.current || serverRunningRef.current,
+          activeAssistantMessageId: activeAssistantMessageIdRef.current,
+        }),
+        ...confirmedQueue(cached?.pending_revision),
+      })
+    }
+  }, [chatId, confirmedQueue, hidden, isStreamingRef, provisionalNewChat, queryClient])
+
   const wasHiddenRef = useRef(hidden)
   useLayoutEffect(() => {
     const becameVisible = wasHiddenRef.current && !hidden
@@ -2670,10 +2744,46 @@ export default function ChatView({
     // owner does not receive input events, so reconcile from the durable draft at
     // the visibility boundary before its first painted frame.
     restoreDurableDraft()
+    // Hiding closed the entry gate, and the activation effect below reopens it
+    // only after a paint: a blank frame on every return. Open it here with the
+    // same saved window that effect chooses. An unreadable one stays closed.
+    returnedFrameRef.current = null
+    if (provisionalNewChat) return
+    const saved = queryClient.getQueryData(chatMessagesQueryKey(chatId))
+    let entryState = chatCacheEntryState(
+      saved,
+      initialActivationAnchorKey,
+      !decisionAnchorKey && !searchReveal && savedCoordinateHasNestedPart,
+    )
+    if (entryState === 'missing' && !decisionAnchorKey && !searchReveal && !handoffMode
+        && savedReadingRowMounted(chatId, scrollRef.current)) {
+      entryState = chatCacheEntryState(saved)
+      if (entryState !== 'missing') returnedFrameRef.current = String(chatId)
+    }
+    if (saved) adoptSavedRuntimeRef.current(saved)
+    // The activation effect below checks it, but only after this commit.
+    setActivationPhase('pending')
+    if (entryState === 'missing') return
+    if (returnedFrameRef.current == null) {
+      applyMessagesToView(saved.messages, Number.isInteger(saved.offset) ? saved.offset : 0)
+      setHasUnloadedNewer(hasUnloadedNewerMessages(saved))
+    }
+    setLoading(false)
+    setInitialEntryPhase(cacheEntryPhase(entryState))
   }, [
+    applyMessagesToView,
     chatId,
+    decisionAnchorKey,
+    handoffMode,
     hidden,
+    initialActivationAnchorKey,
+    provisionalNewChat,
+    queryClient,
     restoreDurableDraft,
+    savedCoordinateHasNestedPart,
+    searchReveal,
+    setActivationPhase,
+    setHasUnloadedNewer,
   ])
 
   const {
@@ -2952,15 +3062,19 @@ export default function ChatView({
     )
     const activationLatestCacheState = chatCacheEntryState(activationCache)
     // A retry after an unreachable server keeps the readable offline frame
-    // the failed activation opened; its settled entry phase stays as it is.
+    // the failed activation opened; its settled entry phase stays as it is. So
+    // does a view returning from hidden with the reader's row still in place.
+    const returnedFrameShown = returnedFrameRef.current === String(activationIdentity)
     const keepsOfflineFrame = activationKeepsOfflineFrame({
-      offlineFrameShown: offlineLatestFallbackRef.current === String(activationIdentity),
+      offlineFrameShown: returnedFrameShown
+        || offlineLatestFallbackRef.current === String(activationIdentity),
       searchActivation,
       cacheState: activationCacheEntryState,
       latestCacheState: activationLatestCacheState,
     })
     // What this activation shows while it reads. Runtime reuse and the
     // fallback below keep the stricter classifier state.
+    const keepsReturnedRows = keepsOfflineFrame && returnedFrameShown
     const activationShownCacheState = keepsOfflineFrame
       ? activationLatestCacheState
       : activationCacheEntryState
@@ -2970,7 +3084,8 @@ export default function ChatView({
     // hidden (Standard after a Builder switch) still holds its own older rows,
     // and restoring against them dropped a just-sent message's saved place
     // onto the old tail. Same list: no render.
-    if (activationShownCacheState !== 'missing' && Array.isArray(activationCache?.messages)) {
+    if (activationShownCacheState !== 'missing' && !keepsReturnedRows
+        && Array.isArray(activationCache?.messages)) {
       applyMessagesToView(
         activationCache.messages,
         Number.isInteger(activationCache.offset) ? activationCache.offset : 0,
@@ -2982,11 +3097,7 @@ export default function ChatView({
     chatIdStaleRef.current = false
     setLoadError(false)
     setLoading(activationShownCacheState === 'missing')
-    const activationEntryPhase = activationCacheEntryState === 'paintable'
-      ? 'cached'
-      : activationCacheEntryState === 'validating'
-        ? 'cache-validating'
-        : activationCacheEntryState
+    const activationEntryPhase = cacheEntryPhase(activationCacheEntryState)
     setInitialEntryPhase(current => (
       // Mount-time layout validation can finish before this passive activation
       // effect runs. Do not re-close a cache gate the scroll owner just proved.
@@ -3023,6 +3134,7 @@ export default function ChatView({
         throw new Error('CHAT_RUNTIME_OUT_OF_ORDER')
       }
       commitRuntimeSnapshot(transition)
+      returnedFrameRef.current = null
       if (offlineLatestFallbackRef.current === String(activationIdentity)) {
         // The server answered: restore the saved position the offline frame
         // could not show, as an ordinary entry would. A search or decision
@@ -3390,7 +3502,7 @@ export default function ChatView({
           if (!(activationCacheReusable && cacheCoversSavedAnchor)) {
             offlineLatestFallbackRef.current = String(activationIdentity)
           }
-          applyMessagesToView(activationCache.messages, activationCache.offset)
+          if (!keepsReturnedRows) applyMessagesToView(activationCache.messages, activationCache.offset)
         } else {
           // The mounted state was seeded from cache before validation. Clear an
           // incomplete or server-rejected window before making the error state
@@ -4958,7 +5070,8 @@ export default function ChatView({
   // The answers on their way are the block's (ownerPinReducer's `sending`)
   // from the press; `fold`: it minimises on the press, unless the owner is
   // still in an unanswered entry.
-  const submitOwnerAnswers = useCallback(async (body, { fold = true } = {}) => {
+  // `pressing`: restarts picked in the same Submit, on their way with it.
+  const submitOwnerAnswers = useCallback(async (body, { fold = true, pressing = [] } = {}) => {
     // A turn the answers start lands at the real tail, as a composer send does.
     // Awaited only from a detached window: an attached Submit folds in the
     // press's own frame.
@@ -4969,12 +5082,13 @@ export default function ChatView({
     // Before the commit that folds the unanswered entries: the hold on the
     // entry worked in ends, so a reader at the bottom stays there, following.
     // A held tail keeps its hold until the reply this answer starts renders.
+    const goingOut = [...body.answers.map(item => item.request_id), ...pressing]
     const tailSubmission = endEntryHoldForSubmit({ folds: fold })
     const responseKey = tailSubmission ? `owner-answers:${body.cid}` : null
     if (tailSubmission) {
       dispatchOwnerAnswerFollowHandoff({ type: 'submitted', submission: tailSubmission, questionKey: responseKey })
     }
-    dispatchOwnerPin({ type: 'send', ids: body.answers.map(item => item.request_id), folds: fold })
+    dispatchOwnerPin({ type: 'send', ids: goingOut, folds: fold })
     let data
     try {
       data = await jsonOrThrow(await api.chats.ownerAnswers(chatId, {
@@ -5696,6 +5810,9 @@ export default function ChatView({
   async function steerRows(steerRowsList, { pressIntent = null } = {}) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
+    // Until the activation read settles, the turn and queue shown may be saved
+    // ones. Read here, after the callers' waits, so an early tap still counts.
+    if (!liveControlsReady(activationPhaseRef.current, activationSettledRef.current).stop) return
     // The steered rows leave the tray on the live stream's split event, which
     // only an attached window receives.
     const latestFailure = await installLatestBeforeSend()
@@ -6262,6 +6379,7 @@ export default function ChatView({
     cachedFrame: (initialEntryPhase === 'cached' || initialEntryPhase === 'stream-catchup')
       && revealed,
   })
+  useStillOpening(footRef, displayReady && transcriptPaintable)
 
   // Transcript geometry reads force a synchronous layout of the whole
   // transcript, so they follow its size (content, spacer, and viewport) rather
@@ -6875,16 +6993,47 @@ export default function ChatView({
     ),
     [recoveryMessages],
   )
-  const displayedMessages = useMemo(
+  // Answering a card starts the turn the moment it is submitted, before the
+  // server acknowledges it; a failed answer ends it and the controls return
+  // in the line the answer kept.
+  const questionPending = questionFollowHandoff != null
+  const ownerTurnStarting = turnActive || questionPending
+  // The requests the block can hold: open, or on their way from Submit.
+  const ownerLiveIds = useMemo(() => [...ownerRequests.map(request => request.id), ...ownerPin.sending],
+    [ownerRequests, ownerPin.sending])
+  // The pin counts only while it holds one of them (ownerPinHolds).
+  const ownerPinned = ownerPinHolds(ownerPin, ownerLiveIds)
+  // While the owner is in the block, it holds whatever it draws since.
+  const ownerLiveKey = ownerLiveIds.join(' ')
+  useLayoutEffect(() => {
+    if (ownerPin.phase === 'pinned') dispatchOwnerPin({ type: 'hold', ids: ownerLiveIds })
+  }, [ownerPin.phase, ownerLiveKey]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per live set
+  const ownerAside = ownerBlockAside({
+    ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
+    running: ownerTurnStarting || stopInFlight,
+    engaged: ownerPinned,
+  })
+  const ownerHeld = useOwnerRequestsHeld(chatId)
+  const ownerPresses = useMemo(() => heldPresses(ownerHeld), [ownerHeld])
+  // The reply where the block still draws questions, beside a press it holds
+  // or not: the one it is pinned at, which a press claims, or its site.
+  const ownerOpenAt = !ownerAside && !ownerRequestsHidden
+    && ownerRequests.some(request => !ownerPresses.some(press => press.id === request.id))
+    ? (ownerPinned && ownerPin.at?.runId) || ownerBlockRunId : undefined
+  const savedMessages = useMemo(
     // The stream may lead its DB mirror; apply its newer parse after history.
     () => projectActiveSteerPrefix(settledMessages, activeSteerPrefix),
     [settledMessages, activeSteerPrefix],
+  )
+  const displayedMessages = useMemo(
+    () => withPressesInRecords(savedMessages, ownerPresses, { openAt: ownerOpenAt }),
+    [savedMessages, ownerPresses, ownerOpenAt],
   )
   // A closed request's record has landed: its trace is the record's now.
   useEffect(() => {
     setOwnerClosedAwaitingRecord(kept => withoutRecorded(kept, displayedMessages))
   }, [displayedMessages])
-  const projectedTimeline = usePeerTimeline(
+  const peerTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
     // Read beside the transcript, not after it shows: these rows then appear
@@ -6892,13 +7041,6 @@ export default function ChatView({
     !hidden && !provisionalNewChat,
     streamItems,
   )
-  // Settled pause history joins its resume notice only where the projected
-  // timeline draws nothing between them.
-  const peerTimeline = useMemo(() => {
-    const combined = combineRecoveryHistory(projectedTimeline.messages, projectedTimeline)
-    return combined === projectedTimeline.messages
-      ? projectedTimeline : { ...projectedTimeline, messages: combined }
-  }, [projectedTimeline])
   const committedReplyGroupsRef = useRef(null)
   const replyGroups = useMemo(() => assistantReplyGroups(
     showActiveAssistantSurface && activeMirrorMsgIdx < 0
@@ -6928,10 +7070,7 @@ export default function ChatView({
     ? -1
     : displayedMessages.findLastIndex(message => !message.hidden)
 
-  // Answering a card starts the turn the moment it is submitted, before the
-  // server acknowledges it; a failed answer ends it and the controls return
-  // in the line the answer kept.
-  const questionPending = questionFollowHandoff != null
+  // The Thinking row a turn shows before its next reply exists.
   const turnStarting = tailTurnActive || questionPending
   // The settled footer reply's end (see replyFooters). It is state set from a
   // committed render's layout effect, so a discarded render cannot name a
@@ -6951,17 +7090,6 @@ export default function ChatView({
     : null
   // Shown words and the block's site belong to the server. Compact
   // transcript tool rows and tab-arrival time have no placement authority.
-  const ownerTurnStarting = turnActive || questionPending
-  // The requests the block can hold: open, or on their way from Submit.
-  const ownerLiveIds = useMemo(() => [...ownerRequests.map(request => request.id), ...ownerPin.sending],
-    [ownerRequests, ownerPin.sending])
-  // The pin counts only while it holds one of them (ownerPinHolds).
-  const ownerPinned = ownerPinHolds(ownerPin, ownerLiveIds)
-  // While the owner is in the block, it holds whatever it draws since.
-  const ownerLiveKey = ownerLiveIds.join(' ')
-  useLayoutEffect(() => {
-    if (ownerPin.phase === 'pinned') dispatchOwnerPin({ type: 'hold', ids: ownerLiveIds })
-  }, [ownerPin.phase, ownerLiveKey]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per live set
   // Where the block sits, one decision every consumer below reads: the
   // panel, the traces, the nudge and the reply footers (ownerBlockPlacement).
   const ownerPinAt = ownerPinned ? ownerPin.at : null
@@ -6975,11 +7103,6 @@ export default function ChatView({
   // A new pin is taken where the block sits unpinned: a pin that no longer
   // holds (a lapsed grace, nothing it held still live) leaves that place.
   const ownerPinFrom = ownerSitePlacement.identity
-  const ownerAside = ownerBlockAside({
-    ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
-    running: ownerTurnStarting || stopInFlight,
-    engaged: ownerPinned,
-  })
   const ownerPresentation = ownerBlockPresentation({
     aside: ownerAside, hidden: ownerRequestsHidden, detached: ownerPlacement.detached, sending: ownerPin.sending, folds: ownerPin.folds,
   })
@@ -7163,9 +7286,9 @@ export default function ChatView({
   const agentUnseenCount = chatInfo?.agent_unseen_count || null
   const agentStartsRow = agentUnseenCount ? <AgentStartsHere key="agent-starts-here" /> : null
   const agentStartsAtEnd = agentUnseenCount === offset + displayedMessages.length
-  // Restart presses and secure inputs the answer records drawn here show;
+  // Answers, Restart presses and secure inputs the records drawn here show;
   // they leave the block.
-  const ownerRecordedSettlements = recordedSettlementIds(displayedMessages.map((msg, i) => peerTimeline.messages[i] || msg))
+  const ownerRecordedSettlements = recordedSettlements(displayedMessages.map((msg, i) => peerTimeline.messages[i] || msg))
   // The chat's open requests: one block, never part of the saved transcript,
   // after row `ownerBlockAt` or at the end.
   const ownerBlock = (
@@ -7191,11 +7314,13 @@ export default function ChatView({
       rowNodeRef={ownerRequestRef}
       presentation={ownerPresentation}
       recorded={ownerRecordedSettlements}
+      pressed={pressOutcomes(savedMessages, ownerPresses)}
     />
   )
   const ownerTracePlaces = questionTracePlaces(
     displayedMessages, ownerRequestsHidden ? [] : traceRequests(ownerRequests, ownerClosedAwaitingRecord, displayedMessages),
-    ownerBlockAt, ownerPresentation, { rootOf: assistantReplyRoot, places: ownerRecordPlaces },
+    ownerBlockAt, ownerPresentation,
+    { rootOf: assistantReplyRoot, places: ownerRecordPlaces, pressed: ownerPresses.map(press => press.id) },
   )
   // An unanswered neighbour of an answered record at its own asking reply
   // belongs AFTER that record, which stands where the block was: saved-data
@@ -7420,7 +7545,6 @@ export default function ChatView({
       >
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
-        <ChatSurfaceHiddenContext.Provider value={hidden}>
         <DraftContext.Provider value={readOnly ? null : appendToComposer}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <RevealInChatContext.Provider value={revealOpenedPart}>
@@ -7583,7 +7707,6 @@ export default function ChatView({
         </RevealInChatContext.Provider>
         </PeerTimelineContext.Provider>
         </DraftContext.Provider>
-        </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>
 
@@ -7737,6 +7860,7 @@ export default function ChatView({
         )}
         <QueuedMessages
             items={pendingQueue.visiblePendingMessages}
+            chatId={chatId}
             onCancel={cid => {
               // The row leaves the tray at once, so the chat box returns to
               // the draft now; the unsaved edit stays with the message, so a
@@ -7751,7 +7875,7 @@ export default function ChatView({
             inComposerSaving={!!queuedInComposer?.saving}
             onSteerOne={handleSteerOne}
             steerActive={turnActive && !hasPendingQuestion && deliveryReady}
-            steerBusy={steerBusy}
+            steerBusy={steerBusy || !liveControls.stop}
             turnActive={turnActive}
             online={online}
             restarting={restartPending}
@@ -7804,19 +7928,21 @@ export default function ChatView({
             ? handleProvisionalNewChatSubmit
             : handleSubmitSteer}
           inputRef={inputRef}
-          // Stop shows only on runtime truth: before it, the slot keeps the
-          // disabled Send/mic, so a saved frame cannot stop or send a queue.
-          sending={liveControls.stop && composerBusy}
+          // Stop and Steer act only on runtime truth, so a saved frame cannot
+          // stop or send a queue: before it, the slot keeps the disabled
+          // Send/mic, or the disabled Stop/Steer of a copy that caught up.
+          sending={showTurnControls && composerBusy}
+          stopReady={liveControls.stop}
           listening={listening}
           listeningRef={listeningRef}
           onManualVoiceEdit={acceptManualEdit}
           onToggleVoice={toggleVoice}
-          onStop={stopComposerWork}
+          onStop={() => { if (liveControls.stop) stopComposerWork() }}
           onSendQueue={sendHeldQueue}
           onSteer={handleSteer}
           canSteer={canSteer}
           showSteer={showSteer}
-          steerReady={!steerBusy}
+          steerReady={!steerBusy && liveControls.stop}
           canRequestSteer={canRequestSteer}
           canSubmitSteer={canSubmitSteer}
           sendFailure={sendFailure}
@@ -7828,7 +7954,7 @@ export default function ChatView({
             || providerSwitching
             || !!newChatSession?.submitted
           }
-          questionBlocked={liveControls.stop && hasPendingQuestion && !localAnswerIntents.some(record => record.body?.question_id === answerableQuestionId)}
+          questionBlocked={showTurnControls && hasPendingQuestion && !localAnswerIntents.some(record => record.body?.question_id === answerableQuestionId)}
           pendingFiles={pendingFiles}
           onAddFiles={uploadGate.addFiles}
           onRemoveFile={handleComposerRemoveFile}
@@ -7867,6 +7993,7 @@ export default function ChatView({
                 showPicker={showPicker}
                 canHandoff={canCondense}
                 chatId={chatId}
+                hidden={hidden}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}
                 onSlashCommandsClick={embedded ? undefined : () => slashTriggerRef.current?.()}
@@ -7926,12 +8053,12 @@ export default function ChatView({
   // One helper preview per chat pane, docked beside it or a sheet over it:
   // opening another helper replaces the open one. Other previews opened inside
   // this chat (PaneHost.jsx) mount in it too.
-  return <PaneHostProvider hostRef={chatRef}>
-    <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+  return <ChatSurfaceHiddenContext.Provider value={hidden}><PaneHostProvider hostRef={chatRef}>
+    <HelperPanelHost chatId={chatId} hidden={hidden} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
       onInternalNav={internalNav}>
       <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>
         <ChatPictures chatId={chatId} readTranscript={readLoadedPictures}>{pane}</ChatPictures>
       </SentAttachmentPreviews.Provider>
     </HelperPanelHost>
-  </PaneHostProvider>
+  </PaneHostProvider></ChatSurfaceHiddenContext.Provider>
 }

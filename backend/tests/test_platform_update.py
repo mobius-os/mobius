@@ -22,6 +22,7 @@ left untouched with an explicit normalization error.
 
 import ast
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -216,11 +217,6 @@ def clone_env(tmp_path, monkeypatch):
   monkeypatch.setattr(pu, "RECONCILE_PRE_FLAG", tmp_path / ".reconcile-pre")
   monkeypatch.setattr(pu, "OFFLINE_FLAG", tmp_path / ".offline")
   monkeypatch.setattr(pu, "RECONCILE_LOCK", tmp_path / ".reconcile.lock")
-  monkeypatch.setattr(
-    pu,
-    "ACTIVATION_V2_CUTOVER_RECEIPT",
-    tmp_path / ".platform-activation-v2",
-  )
   monkeypatch.setattr(
     pu,
     "UPDATE_PROGRESS_PATH",
@@ -3834,92 +3830,6 @@ def test_marker_coverage_survives_newer_descendant_official_image(
   ) == ["Dockerfile"]
 
 
-def test_legacy_activation_marker_is_normalized_before_current_runtime_reads(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text(
-    '{"target_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-    '"paths":["Dockerfile"]}',
-    encoding="utf-8",
-  )
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  assert pu._read_activation_marker() is None
-  pu._normalize_activation_marker()
-  assert pu._read_activation_marker() == {
-    "version": 2,
-    "target_sha": "a" * 40,
-    "upstream_sha": None,
-    "paths": ["Dockerfile"],
-    "image_paths": [],
-  }
-  assert pu.local_image_changes() == ["Dockerfile"]
-  assert receipt.read_text() == "v2"
-
-
-def test_bare_sha_activation_marker_normalizes_to_backend_restart(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text("b" * 40, encoding="utf-8")
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  pu._normalize_activation_marker()
-
-  assert pu._read_activation_marker() == {
-    "version": 2,
-    "target_sha": "b" * 40,
-    "upstream_sha": None,
-    "paths": ["backend/app"],
-    "image_paths": [],
-  }
-
-
-def test_stale_activation_receipt_cannot_hide_restored_legacy_marker(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text("d" * 40, encoding="utf-8")
-  receipt.write_text("v2", encoding="utf-8")
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  pu._normalize_activation_marker()
-
-  assert pu._read_activation_marker() == {
-    "version": 2,
-    "target_sha": "d" * 40,
-    "upstream_sha": None,
-    "paths": ["backend/app"],
-    "image_paths": [],
-  }
-  assert receipt.read_text(encoding="utf-8") == "v2"
-
-
-def test_invalid_v2_marker_revokes_stale_activation_proof(
-  tmp_path, monkeypatch,
-):
-  marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  raw = '{"version":2,"target_sha":"' + "e" * 40 + '","paths":["backend/app"]}'
-  marker.write_text(raw, encoding="utf-8")
-  receipt.write_text("v2", encoding="utf-8")
-  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
-
-  pu._normalize_activation_marker()
-
-  assert pu._read_activation_marker() is None
-  assert marker.read_text(encoding="utf-8") == raw
-  assert receipt.exists() is False
-
-
 @pytest.mark.parametrize("payload", [
   {"version": 2, "target_sha": "short", "paths": ["backend/app"], "image_paths": []},
   {"version": 2, "target_sha": "e" * 40, "paths": [], "image_paths": []},
@@ -3934,26 +3844,28 @@ def test_current_activation_reader_rejects_incomplete_or_inconsistent_shapes(
   monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
 
   assert pu._read_activation_marker() is None
+  # Boot clears it, so it can never hold a restart notice open.
+  pu._complete_boot_activation(tmp_path)
+  assert not marker.exists()
 
 
-@pytest.mark.parametrize("raw", [
-  "not-a-sha",
-  '{"version":3,"target_sha":"' + "c" * 40 + '","paths":["Dockerfile"]}',
-])
-def test_activation_cutover_does_not_invent_meaning_for_unknown_markers(
-  tmp_path, monkeypatch, raw,
-):
+def test_boot_keeps_an_activation_marker_it_cannot_read(tmp_path, monkeypatch):
   marker = tmp_path / "activation.json"
-  receipt = tmp_path / "activation-v2"
-  marker.write_text(raw, encoding="utf-8")
   monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", marker)
-  monkeypatch.setattr(pu, "ACTIVATION_V2_CUTOVER_RECEIPT", receipt)
+  pu._write_activation_marker("e" * 40, ["Caddyfile"])
+  saved = marker.read_bytes()
 
-  pu._normalize_activation_marker()
+  def unreadable(*args, **kwargs):
+    raise OSError(errno.EIO, "read failed")
 
-  assert pu._read_activation_marker() is None
-  assert marker.read_text(encoding="utf-8") == raw
-  assert receipt.exists() is False
+  with monkeypatch.context() as broken:
+    broken.setattr(Path, "read_text", unreadable)
+    assert pu._read_activation_marker() is None
+    with pytest.raises(OSError):
+      pu._complete_boot_activation(tmp_path)
+  # The proxy reload it records is still due once the file reads again.
+  assert marker.read_bytes() == saved
+  assert pu._read_activation_marker()["paths"] == ["Caddyfile"]
 
 
 def test_import_probe_classifier_excludes_constitution_only_change():
@@ -4747,9 +4659,9 @@ def test_offline_boot_clears_stale_restart_flag(clone_env, monkeypatch):
   assert not pu.RESTART_NEEDED_FLAG.exists()
 
 
-# --- conflict flag format round-trips (chat id, legacy) ---------------------
+# --- conflict flag format round-trips (chat id, overlay) --------------------
 
-def test_conflict_flag_roundtrips_chat_id_and_reads_legacy(clone_env):
+def test_conflict_flag_roundtrips_chat_id_and_overlay(clone_env):
   pu._write_conflict_flag(
     "tgt-sha",
     ["backend/app/a.py", "backend/app/b.py"],
@@ -4759,13 +4671,6 @@ def test_conflict_flag_roundtrips_chat_id_and_reads_legacy(clone_env):
     "upstream": "tgt-sha", "chat_id": "chat-42", "overlay": None,
     "paths": ["backend/app/a.py", "backend/app/b.py"],
   }
-  # An older updater's semantic-base line is never mistaken for a path.
-  pu.CONFLICT_FLAG.write_text("tgt-sha\nbase:old-tree\nbackend/app/a.py")
-  legacy = pu._read_conflict_flag()
-  assert legacy["chat_id"] is None
-  assert legacy["overlay"] is None
-  assert legacy["paths"] == ["backend/app/a.py"]
-
   parked = {"worktree": "/x", "sha": "c" * 40, "paths": ["a"], "remaining": []}
   pu._write_conflict_flag("tgt-sha", ["a"], "chat-42", overlay=parked)
   assert pu._read_conflict_flag()["overlay"] == parked
@@ -11648,7 +11553,7 @@ async def test_overlay_finish_killed_with_its_process_is_retired_not_replayed(
       "PREPARED_UPDATE_PATH", "DEPENDENCY_RECEIPT_PATH", "UPGRADE_FLAG",
       "RESTART_NEEDED_FLAG", "SERVING_SOURCE_FILE", "SERVING_SHA_FILE",
       "ROLLED_BACK_FLAG", "RECONCILE_PRE_FLAG", "OFFLINE_FLAG",
-      "ACTIVATION_V2_CUTOVER_RECEIPT", "BOOT_TRANSACTION_MARKER",
+      "BOOT_TRANSACTION_MARKER",
     )
   }
   pidfile = tmp_path / "runner.pid"

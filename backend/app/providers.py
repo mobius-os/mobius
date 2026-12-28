@@ -186,10 +186,6 @@ DEFAULT_BACKGROUND_MODELS = {
 # picking anything".
 DEFAULT_EFFORT = "medium"
 
-# This setting used to be owner-global. It is now a dedicated per-chat DB
-# policy; retaining a true value on disk would reactivate the removed global
-# behavior if a deployment rolled back to an older binary.
-_LEGACY_GLOBAL_AUTO_RESUME_KEY = "auto_resume_on_limit"
 _AGENT_SETTINGS_LOCK = threading.RLock()
 
 
@@ -214,81 +210,6 @@ class _SettingsOverride(Protocol):
 
   def model_dump(self) -> dict[str, Any]:
     ...
-
-
-def remove_legacy_global_auto_resume_setting(data_dir: str) -> bool:
-  """Delete the removed owner-global policy so rollback cannot revive it.
-
-  Returns False only when a readable legacy value was found but the cleaned
-  file could not be persisted. Missing, malformed, and already-clean files
-  need no migration and return True.
-  """
-  with _AGENT_SETTINGS_LOCK:
-    path = Path(data_dir) / "shared" / "agent-settings.json"
-    if not path.exists():
-      return True
-    try:
-      settings = json.loads(path.read_text())
-    except json.JSONDecodeError:
-      return True
-    except OSError:
-      return False
-    if (
-      not isinstance(settings, dict)
-      or _LEGACY_GLOBAL_AUTO_RESUME_KEY not in settings
-    ):
-      return True
-    settings.pop(_LEGACY_GLOBAL_AUTO_RESUME_KEY)
-    return write_agent_settings(data_dir, settings)
-
-
-def normalize_background_agent_settings(data_dir: str) -> bool:
-  """Converge retired primary/fallback mirrors into provider rows once.
-
-  The current ``providers`` list always wins, even when empty or malformed:
-  aliases beside it are stale mirrors and are removed rather than merged back
-  into owner state. When no list exists, recognizable old choices are carried
-  forward without inventing a model. Shape inspection on every boot means a
-  selectively restored old settings file is normalized again.
-  """
-  with _AGENT_SETTINGS_LOCK:
-    path = Path(data_dir) / "shared" / "agent-settings.json"
-    try:
-      settings = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-      return True
-    except (json.JSONDecodeError, UnicodeError):
-      return True
-    except OSError:
-      return False
-    if not isinstance(settings, dict):
-      return True
-    background = settings.get("background_agents")
-    if not isinstance(background, dict):
-      return True
-    has_alias = "primary" in background or "fallback" in background
-    if not has_alias:
-      return True
-
-    current = dict(background)
-    if "providers" not in current:
-      rows = []
-      seen = set()
-      for key in ("primary", "fallback"):
-        choice = current.get(key)
-        provider = choice.get("provider") if isinstance(choice, dict) else None
-        if not isinstance(provider, str) or not provider or provider in seen:
-          continue
-        row = dict(choice)
-        row.setdefault("model", None)
-        row["enabled"] = True
-        rows.append(row)
-        seen.add(provider)
-      current["providers"] = rows
-    current.pop("primary", None)
-    current.pop("fallback", None)
-    settings["background_agents"] = current
-    return write_agent_settings(data_dir, settings)
 
 
 def _model_belongs_to_other_provider(model: str, provider: str) -> bool:
@@ -325,7 +246,7 @@ def _load_agent_settings(data_dir: str) -> dict:
       try:
         settings = json.loads(path.read_text())
         return settings if isinstance(settings, dict) else {}
-      except (json.JSONDecodeError, OSError):
+      except (ValueError, OSError):
         pass
     return {}
 

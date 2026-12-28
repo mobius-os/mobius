@@ -208,7 +208,7 @@ test('ChatView retains settled goals independently of transport liveness', () =>
     /<ProgressRail[\s\S]{0,160}\skey=/,
     'late plan data must not remount the rail and replay its entrance animation',
   )
-  assert.match(progressRail, /useEffect\(\(\) => setDetailsKey\(null\), \[resetKey\]\)/)
+  assert.match(progressRail, /if \(detailsFor !== resetKey\) \{[^}]*setDetailsKey\(null\)/, 'another Goal starts with its plan closed')
   assert.match(
     chatView,
     /const ariaStatus = currentChatAnnouncement\(/,
