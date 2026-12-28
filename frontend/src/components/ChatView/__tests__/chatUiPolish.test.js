@@ -297,10 +297,12 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(focusRule, /outline:\s*2px solid var\(--accent\)/,
     'keyboard focus rings the hit area')
   assert.match(focusRule, /outline-offset:\s*-2px/, 'inside the clipped card')
-  assert.match(css, /\.queued__steer:not\(:disabled\):hover/,
-    'fast-forward reveals accent emphasis only on interaction')
-  assert.match(css, /\.queued__cancel:not\(:disabled\):hover/,
-    'cancel reveals destructive emphasis only on interaction')
+  const { gated } = splitFinePointerHover(css)
+  const hover = gated.match(/\.queued__action:not\(:disabled\):hover[^{]*\{([^}]*)\}/)?.[1] || ''
+  assert.match(hover, /color:\s*var\(--text\)/)
+  assert.doesNotMatch(hover, /background/, 'the row supplies the hover surface')
+  assert.doesNotMatch(gated, /\.queued__(steer|edit|cancel):not\(:disabled\):hover/,
+    'the three icons share neutral hover feedback')
 
   // Icons present and ordered send (steer) · edit · cancel in the DOM.
   assert.match(queuedMessages, /className="queued__action queued__steer"/)

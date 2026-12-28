@@ -6081,17 +6081,11 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   .queued__action:not(:disabled):hover,
   .queued__in-composer:not(:disabled):hover {
     color: var(--text);
+  }
+
+  .queued__action:not(.queued__steer, .queued__edit, .queued__cancel, :disabled):hover,
+  .queued__in-composer:not(:disabled):hover {
     background: color-mix(in srgb, var(--text) 10%, transparent);
-  }
-
-  .queued__steer:not(:disabled):hover {
-    color: var(--accent); /* CONTRACT: forwarding stays neutral at rest and reveals its meaning on interaction */
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-  }
-
-  .queued__cancel:not(:disabled):hover {
-    color: var(--danger); /* CONTRACT: removal becomes destructive only at interaction */
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
   }
 }
 
