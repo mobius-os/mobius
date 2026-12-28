@@ -26,6 +26,31 @@
   backdrop-filter: var(--m-menu-blur, none);
 }
 
+.m-menu__row {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.m-menu__row:disabled { opacity: 0.45; cursor: default; }
+@media (hover: hover) and (pointer: fine) {
+  .m-menu__row:hover:where(:not(:disabled)) { background: color-mix(in srgb, var(--bg) 68%, transparent); }
+}
+@media (max-width: 720px) {
+  .m-menu__row { min-height: 44px; padding: 9px 11px; font-size: 14px; }
+}
+
 .m-menu__row,
 .composer-popover__row,
 .slash-menu__item,
