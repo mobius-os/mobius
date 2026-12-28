@@ -368,3 +368,17 @@ test('a background save runs in an idle period when the browser offers one', asy
   await waiting
   assert.deepEqual(idleRequested, { timeout: 1_000 })
 })
+
+test('a tap while the save waits for idle time puts the save off again', async () => {
+  let clock = 1_000
+  let lastChange = 0
+  const idleAt = []
+  await waitForQuietIdle({
+    quietMs: 400, maxDeferMs: 5_000, now: () => clock, lastChangeAt: () => lastChange,
+    sleep: async ms => { clock += ms },
+    // The owner taps just before the first idle period, which then falls between
+    // two frames of what the tap opened.
+    requestIdle: resolve => { idleAt.push(clock); if (idleAt.length === 1) lastChange = clock; resolve() },
+  })
+  assert.deepEqual(idleAt, [1_000, 1_400])
+})
