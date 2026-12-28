@@ -1253,12 +1253,14 @@ def _never_started(db, row) -> bool:
   return (now_naive_utc() - row.created_at).total_seconds() > FIRST_TURN_GRACE_SECONDS
 
 
-def _run_job(db, row, repo, number) -> dict | None:
+def _run_job(db, row, repo, number, *, app_id=None) -> dict | None:
   job = _job_on_pull(_run_view(db, row), repo, number)
   if job and job["state"] == "running" and _never_started(db, row):
     job = {**job, "state": "stalled"}
   # The holder's chat, so a refusal can say where to settle the run (pr_machine.job_busy).
-  return {**job, "chat_id": row.chat_id} if job else None
+  # An app asking about its own work is never told which conversation outside it holds the PR.
+  nameable = app_id is None or row.app_id == app_id
+  return {**job, **({"chat_id": row.chat_id} if nameable else {})} if job else None
 
 
 def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None) -> dict | None:
@@ -1267,7 +1269,7 @@ def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None) -> 
   One agent job per PR: the machine refuses new jobs, merges and status
   changes while a live one holds the PR. A stalled job holds nothing.
   """
-  jobs = [_run_job(db, row, repo, number)
+  jobs = [_run_job(db, row, repo, number, app_id=app_id)
           for row in reviews.runs_naming_pull(db, owner_id, repo, number) if row.id != exclude_run_id]
   jobs = [job for job in jobs if job]
   live = next((job for job in jobs if job["state"] != "stalled"), None)
@@ -1505,11 +1507,12 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
     raise HTTPException(403, "Only this review's owning conversation may release it. "
                              "From another chat, stop it instead.")
   require_account_owner(principal)
-  if not db.query(models.ChatRun.id).filter_by(id=principal.run_id, chat_id=row.chat_id,
-                                               status="running").first():
-    raise HTTPException(409, "This conversation's turn is no longer live. Nothing was released.")
   async with chat_queue.get_transition_lock(f"review-admission:{run_id}"):
+    db.rollback()  # the turn may have ended while this waited for the lock
     db.refresh(row)
+    if not db.query(models.ChatRun.id).filter_by(id=principal.run_id, chat_id=row.chat_id,
+                                                 status="running").first():
+      raise HTTPException(409, "This conversation's turn is no longer live. Nothing was released.")
     if not _review_stop_requested(row):
       reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": "agent",
                                                       "released_by_owning_chat": True})

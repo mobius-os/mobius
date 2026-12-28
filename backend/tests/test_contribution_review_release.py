@@ -100,3 +100,31 @@ def test_only_the_owning_chats_live_turn_may_release(setup, who):  # noqa: F811
   assert refused.value.status_code in (403, 409)
   db.refresh(row)
   assert routes.REVIEW_STOP_KEY not in (row.outcomes_json or {})
+
+
+def test_an_app_is_never_told_which_conversation_outside_it_holds_the_pr(owner):  # noqa: F811
+  db, row, _owner_principal, _ = owner
+  repo, number = ITEM["repo"], ITEM["number"]
+  inside = routes._pr_job(db, row.owner_id, repo, number, app_id=row.app_id)
+  assert inside["chat_id"] == row.chat_id
+  outside = routes._pr_job(db, row.owner_id, repo, number, app_id=(row.app_id or 0) + 1)
+  assert outside["state"] == inside["state"] and "chat_id" not in outside
+  assert machine.job_busy(outside) == machine.JOB_BUSY
+
+
+def test_a_turn_that_ends_while_release_waits_for_the_lock_releases_nothing(setup):  # noqa: F811
+  db, row, agent = setup
+
+  async def scenario():
+    async with routes.chat_queue.get_transition_lock("review-admission:batch"):
+      waiting = asyncio.create_task(routes.release_review(1, "batch", db, agent))
+      await asyncio.sleep(0)
+      db.get(models.ChatRun, "physical-run").status = "completed"
+      db.commit()
+    return await waiting
+
+  with pytest.raises(HTTPException) as refused:
+    asyncio.run(scenario())
+  assert refused.value.status_code == 409
+  db.refresh(row)
+  assert routes.REVIEW_STOP_KEY not in (row.outcomes_json or {})
