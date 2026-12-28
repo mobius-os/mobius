@@ -2126,7 +2126,8 @@ async def answer_owner_requests(
           answer_site_run_id=body.answer_site_run_id,
           initiated_by_app_id=principal.app_id,
           browser_grant_id=principal.browser_grant_id,
-          owner_input=owner, restore_archived=restore,
+          owner_input=owner, owner_session=is_owner_typed_principal(principal),
+          restore_archived=restore,
         )))
       except RequestError as exc:
         raise _request_changed(exc) from exc

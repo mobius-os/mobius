@@ -754,6 +754,38 @@ def test_a_card_from_a_deleted_chat_is_listed_with_why_and_not_named(desk):
   assert _refused(desk) == "The originating conversation is no longer live."
 
 
+def _app_chat(desk):
+  app = models.App(name="Weekly", slug="weekly", source_dir="test-weekly", token_nonce="weekly-nonce")
+  desk.db.add(app)
+  desk.db.flush()
+  desk.db.get(models.Chat, "desk-chat").created_by_app_id = app.id
+  desk.db.commit()
+
+
+def test_an_app_created_chats_merge_card_is_judged_as_apply_judges_it(desk):
+  _app_chat(desk)
+  card(desk, "card-1")
+  assert _refused(desk) == routes.APP_CHAT_NEEDS_OWNER_SESSION  # ticked in the app's own frame
+  desk.db.get(models.OwnerInputRequest, "card-1").answer_json = {
+    "selected": ["0"], routes.owner_input_requests.OWNER_SESSION_MARK: True}
+  desk.db.commit()
+  assert desk.snap()["approvals"][0]["refusal"] is None
+
+
+def test_an_app_created_chats_open_merge_card_waits_for_the_owner(desk):
+  _app_chat(desk)
+  card(desk, "card-1", status="open")
+  listed = desk.snap()["approvals"][0]
+  assert (listed["status"], listed["refusal"]) == ("waiting for the owner", None)
+
+
+def test_an_app_created_chat_may_cite_a_message_only_for_a_merge(desk):
+  _app_chat(desk)
+  cited = desk.snap()["cited_message"]
+  assert cited["merge"]["may_cite"] is True
+  assert cited["ready"] == {"may_cite": False, "why": routes.APP_CHAT_ONLY_MERGES}
+
+
 def test_a_merge_method_the_repository_no_longer_allows_is_listed_with_why(desk):
   card(desk, "card-1", method="rebase")
   assert _refused(desk).startswith("This repository does not allow rebase merges.")

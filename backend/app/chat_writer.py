@@ -1071,6 +1071,9 @@ class AppendPending(_Command):
   # recorded in the same commit that queues this continuation.
   owner_answers: list | None = None
   answer_site_run_id: str | None = None
+  # The answers come from the owner's own signed-in shell
+  # (deps.is_owner_typed_principal); never stamps the carrier as typed words.
+  owner_session: bool = False
 
 
 @dataclass
@@ -7915,7 +7918,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
   answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input,
-    guest=cmd.browser_grant_id is not None, files=files,
+    guest=cmd.browser_grant_id is not None, owner_session=cmd.owner_session, files=files,
   )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
   # Each answer keeps what it answered, so the transcript can show the
