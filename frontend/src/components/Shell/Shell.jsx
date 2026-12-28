@@ -5549,11 +5549,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         </Suspense>
       )}
 
-      {/* inert on the main content while the modal drawer is open — mirrors
-          the drawer's own inert-when-closed contract, but inverted.
-          Prevents pointer / keyboard events from reaching the chat or
-          app canvas while the drawer is overlaid in front of it. React 19's
-          boolean prop form emits the attribute only while this is true. */}
+      {/* While the modal drawer is open the page behind it is out of reach:
+          the drawer's scrim takes every pointer, aria-hidden keeps screen
+          readers out, and Drawer's useKeyboardBarrier keeps the keyboard out
+          of everything marked data-behind-drawer. Not `inert` here: every
+          element below inherits it, so opening the drawer restyled every open
+          chat before its first frame. */}
       {/* Tab strip: pinned chats/apps to swap between with one tap.
           Switching a tab is ordinary navTo, so back works through the
           existing navStack. A one-pane Builder strip is positioned over the
@@ -5574,7 +5575,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           // a mode scene, so it is pointer/keyboard inert throughout — not just under
           // the drawer (M4). It matches the WorkspaceChrome strips, which already go
           // inert for the full mode beat.
-          inert={modalDrawerOpen || modeBeatActive}
+          inert={modeBeatActive}
+          data-behind-drawer=""
+          aria-hidden={modalDrawerOpen || undefined}
           aria-label="Open tabs"
           // The single-pane strip is the PRIMARY drag source once the flag is on
           // Tag it with the sole pane's id so the drag controller resolves a
@@ -5622,7 +5625,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           : ''}`}
         id="main-content"
         tabIndex={-1}
-        inert={modalDrawerOpen}
+        data-behind-drawer=""
+        aria-hidden={modalDrawerOpen || undefined}
         ref={contentElRef}
       >
         {/* Content layer (design §2): app-iframe wrappers (id-sorted) and chat
@@ -5831,10 +5835,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 ? `shell__view shell__view--paned shell__chat-view${handoffClass}`
                 : `shell__view shell__chat-view ${fullBleed ? 'shell__view--active' : ''}${handoffClass}`}
               style={chatViewStyle}
-              // A retained owner that belongs to the other world is physically
-              // inert as well as visibility-hidden.
-              inert={!chatSurfaceInteractive || undefined}
-              aria-hidden={!chatSurfaceInteractive
+              // A retained chat that is not on screen is out of reach through
+              // its own hiding (Shell.css), and one behind the drawer through
+              // the drawer's barrier. `inert` here would restyle the whole
+              // transcript each time it is shown again, so only Settings over a
+              // chat and a handoff between two chats set it.
+              inert={(surfaceVisible && (!!settingsOverlay || role !== 'active')) || undefined}
+              aria-hidden={!surfaceVisible || settingsOverlay || role !== 'active'
                 ? 'true' : undefined}
               onPointerDownCapture={paned && role === 'active' && !modeBeatActive
                 ? (event) => {
@@ -5881,11 +5888,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 externalRunSignal={chatRunSignalFor(chatId)}
                 // A modal drawer owns focus until its close commits. Keeping
                 // the request pending avoids a focus-trap/restore race while
-                // the already-visible blank closes navigation.
+                // the already-visible blank closes navigation. The handler is
+                // passed only with a request: opening the drawer must not
+                // rebuild the chat behind it.
                 composerRequest={chatSurfaceInteractive
                   ? composerRequest
                   : null}
-                onComposerRequestHandled={chatSurfaceInteractive
+                onComposerRequestHandled={chatSurfaceInteractive && composerRequest
                   ? handleComposerRequestHandled
                   : null}
                 onSystemEvent={handleSystemEvent}
@@ -6379,7 +6388,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             // pointer-transparent (CSS) but fully INERT — keyboard-unfocusable and
             // aria-hidden — so a tab/divider that already held focus can't process
             // Enter/arrow input while its captured scene is moving.
-            inert={modalDrawerOpen || modeBeatActive}
+            inert={modeBeatActive}
             workspace={workspace}
             projection={projection}
             mode={workspaceMode}
@@ -6410,7 +6419,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           type="button"
           className="shell__immersive-exit"
           aria-label="Exit full screen"
-          inert={modalDrawerOpen}
+          data-behind-drawer=""
+          aria-hidden={modalDrawerOpen || undefined}
           onClick={() => dispatchImmersive({ type: 'exit', appId: immersiveAppId })}
         >
           <CollapseSm width={18} height={18} aria-hidden="true" />

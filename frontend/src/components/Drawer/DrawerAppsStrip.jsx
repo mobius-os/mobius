@@ -1,5 +1,5 @@
 /* Drawer Apps card: every installed app as one row of icons that expands to show them all. */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Grid } from '@openai/apps-sdk-ui/components/Icon'
 import AppIcon from '../AppIcon.jsx'
 import {
@@ -42,8 +42,9 @@ export function stripTileGestureKey(appId) {
 // One app icon. Touch press-and-hold, mouse drag into the workspace, and the
 // held click all belong to the shell's shared drag controller (the same one
 // every sidebar row uses), found through `data-drag-key`. Right-click and the
-// keyboard menu keys come from the shared item-menu gestures.
-function DrawerAppTile({
+// keyboard menu keys come from the shared item-menu gestures. Memoized: the row
+// holds every installed app, and the drawer renders again each time it opens.
+const DrawerAppTile = memo(function DrawerAppTile({
   app,
   active,
   needsYou,
@@ -118,7 +119,7 @@ function DrawerAppTile({
       {marker && <span className={`drawer__apps-card-dot drawer__apps-card-dot--${marker}`} aria-hidden="true" />}
     </button>
   )
-}
+})
 
 export default function DrawerAppsStrip({
   apps: recentApps,
@@ -189,14 +190,17 @@ export default function DrawerAppsStrip({
     openedAppRef.current = null
     rollToStart()
   })
-  function openApp(app, index) {
-    if (!expanded && index >= visibleCount) {
-      const id = String(app.id)
+  function openApp(app) {
+    const id = String(app.id)
+    if (!expanded && apps.findIndex(item => String(item.id) === id) >= visibleCount) {
       openedAppRef.current = id
       setOrder(current => reconcileStripOrder(current, recentIds, id, visibleCount))
     }
     onApp?.(app.id)
   }
+  const openAppRef = useRef(openApp)
+  useLayoutEffect(() => { openAppRef.current = openApp })
+  const openTile = useCallback(app => openAppRef.current(app), [])
 
   useEffect(() => {
     try { localStorage.setItem(STORAGE_KEY, expanded ? '1' : '0') } catch { /* private mode */ }
@@ -238,21 +242,25 @@ export default function DrawerAppsStrip({
 
   // Any change to this card's height (expanding, the rename field, wrapping
   // to more grid rows on resize) moves the windowed Recents list below it, so
-  // the drawer re-measures whenever the card's height actually changes.
+  // the drawer re-measures whenever the card's height actually changes. The
+  // drawer hands over a new callback each time it opens or closes; measuring
+  // again for that alone would force a layout inside that very commit.
+  const onLayoutChangeRef = useRef(onLayoutChange)
+  useLayoutEffect(() => { onLayoutChangeRef.current = onLayoutChange })
   useLayoutEffect(() => {
     const section = sectionRef.current
-    if (!section || !onLayoutChange) return undefined
+    if (!section) return undefined
     let height = section.offsetHeight
-    onLayoutChange()
+    onLayoutChangeRef.current?.()
     const observer = new ResizeObserver(() => {
       const next = section.offsetHeight
       if (next === height) return
       height = next
-      onLayoutChange()
+      onLayoutChangeRef.current?.()
     })
     observer.observe(section)
     return () => observer.disconnect()
-  }, [onLayoutChange])
+  }, [])
   useLayoutEffect(() => { updateEdges() }, [expanded, apps.length, perRow, updateEdges])
 
   const renamingApp = renamingId != null
@@ -311,7 +319,7 @@ export default function DrawerAppsStrip({
         data-drawer-hscroll={expanded ? undefined : ''}
         {...rowProps}
       >
-        {apps.map((app, index) => (
+        {apps.map(app => (
           <li key={app.id}>
             <DrawerAppTile
               app={app}
@@ -321,7 +329,7 @@ export default function DrawerAppsStrip({
               fresh={newAppSet.has(Number(app.id))}
               actions={actions}
               drawerRowGesturesRef={drawerRowGesturesRef}
-              onOpen={target => openApp(target, index)}
+              onOpen={openTile}
               showTip={showTip}
               hideTip={hideTip}
             />

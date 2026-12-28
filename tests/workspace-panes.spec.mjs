@@ -313,10 +313,10 @@ async function rememberedChatRootIsCurrent(page) {
   })
 }
 
-async function rememberedChatWrapperIsInert(page) {
+async function rememberedChatWrapperIsOutOfReach(page) {
   return page.evaluate(() => {
     const wrapper = window.__workspacePaneChatRoot?.closest('.shell__chat-view')
-    return wrapper ? wrapper.hasAttribute('inert') : null
+    return wrapper ? wrapper.inert || wrapper.ariaHidden === 'true' : null
   })
 }
 
@@ -477,7 +477,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
     expect(afterMove, 'chat A scroller present after move').not.toBeNull()
     expect(afterMove.nearBottom, 'still following after cross-pane move').toBe(true)
     await expect(page.locator('.shell__chat-view--held')).toHaveCount(0, { timeout: 3000 })
-    expect(await rememberedChatWrapperIsInert(page),
+    expect(await rememberedChatWrapperIsOutOfReach(page),
       'the retained one-pane wrapper is interactive after handoff').toBe(false)
   })
 
@@ -536,6 +536,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
     await expect(page.locator('.shell__chat-view--held')).toHaveCount(0)
     await expect(page.locator('.shell__chat-view.shell__view--active')).toHaveCount(1)
     await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('aria-hidden', 'true')
     await expect(page.locator('.shell__chat-view.shell__view--active .chat__scroll')).toBeVisible()
 
     await ensureNavigationOpen(page)
@@ -545,6 +546,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
     }).toBe(String(a.id))
     await expect(page.locator('.shell__chat-view--held')).toHaveCount(0, { timeout: 3000 })
     await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('aria-hidden', 'true')
   })
 
   test('drawer activation focuses an already-open pane and reveals its clipped active tab', async ({ page }) => {

@@ -278,12 +278,12 @@ test('only the painted workspace world can expose its handoff layers', () => {
   )
   assert.match(
     shell,
-    /const chatSurfaceInteractive = surfaceVisible[\s\S]*?inert=\{!chatSurfaceInteractive \|\| undefined\}/,
-    'a retained chat in the parked workspace world must remain inert',
+    /inert=\{\(surfaceVisible && \(!!settingsOverlay \|\| role !== 'active'\)\) \|\| undefined\}/,
+    'a chat under Settings, or one being handed over, stays out of reach',
   )
   assert.match(
     shell,
-    /aria-hidden=\{!chatSurfaceInteractive[\s\S]*?'true' : undefined\}/,
+    /aria-hidden=\{!surfaceVisible \|\| settingsOverlay \|\| role !== 'active'\s*\? 'true' : undefined\}/,
     'a retained chat in the parked workspace world must leave the accessibility tree',
   )
   assert.match(
@@ -296,6 +296,12 @@ test('only the painted workspace world can expose its handoff layers', () => {
     /visible=\{appRuntimeVisible\}[\s\S]*?frameVisible=\{appFrameVisible\}[\s\S]*?interactive=\{appRuntimeVisible/,
     'the visually retained app keeps its frame foreground while navigation and interaction stay inactive',
   )
+  // Its contents are skipped whole, so nothing in it can be tapped or focused,
+  // through properties its elements do not inherit: showing it again must not
+  // restyle its transcript.
+  const parked = shellCss.match(/\.shell__chat-view:not\(\.shell__view--active, \.shell__view--paned\) \{([^}]*)\}/)?.[1] || ''
+  assert.match(parked, /content-visibility: hidden;/)
+  assert.match(parked, /clip-path: inset\(100%\);/)
 })
 
 test('app-supplied drafts update retained composers as well as remounted chats', () => {
