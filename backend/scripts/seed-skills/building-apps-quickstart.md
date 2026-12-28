@@ -3,8 +3,7 @@
 Base workflow for every local Möbius mini-app create or update. Read it with
 `visual-testing.md` and `notifications.md` in the same initial call. Add
 `building-apps.md` for advanced runtime needs, `cron.md` for schedules, and
-`app-component-shapes.md` only for a shape the UI kit below does not have, such
-as chat.
+`app-component-shapes.md` only for shapes the UI kit lacks, such as chat.
 
 This is the complete workflow for a focused app with ordinary JSX,
 app-scoped storage, and no unusual host integration. Add `building-apps.md` to
