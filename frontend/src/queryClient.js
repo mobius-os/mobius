@@ -18,7 +18,8 @@
  * session. The last persisted snapshot itself does not expire by age: it is
  * the shell's durable offline fallback and is explicitly erased on logout.
  * Background saves keep only the most recently used chats' history and wait
- * for the cache to settle and the main thread to idle (waitForQuietIdle).
+ * for the cache and the owner's input to settle and the main thread to idle
+ * (waitForQuietIdle).
  * Tweak per-query via the queryKey/queryFn config.
  */
 import { QueryClient, dehydrate } from '@tanstack/react-query'
@@ -135,32 +136,41 @@ export function compactPersistedChatDetails(persistedClient) {
 
 const SAVE_QUIET_MS = 400
 const SAVE_MAX_DEFER_MS = 5_000
-let lastCacheChangeAt = 0
+let lastBusyAt = 0
+const noteBusy = () => { lastBusyAt = Date.now() }
+// A tap or a key usually starts an animation, whose frames leave idle gaps far
+// shorter than a save.
+for (const type of ['pointerdown', 'keydown']) {
+  globalThis.document?.addEventListener(type, noteBusy, { capture: true, passive: true })
+}
 
 /**
- * Resolve when the cache has been still for `quietMs` (or `maxDeferMs` has
- * passed) and the main thread is idle. A streaming reply changes the cache on
- * every token; writing then would structured-clone the whole persisted cache
- * once a second in the middle of rendering. Waiting here also spaces the
- * throttled saves out for the rest of the turn, because the persister never
- * starts a save while one is still waiting.
+ * Resolve when the cache and the owner's input have been still for `quietMs`
+ * (or `maxDeferMs` has passed) and the main thread is idle. A streaming reply
+ * changes the cache on every token; writing then would structured-clone the
+ * whole persisted cache once a second in the middle of rendering. Waiting here
+ * also spaces the throttled saves out for the rest of the turn, because the
+ * persister never starts a save while one is still waiting.
  */
 export async function waitForQuietIdle({
   quietMs = SAVE_QUIET_MS,
   maxDeferMs = SAVE_MAX_DEFER_MS,
   now = Date.now,
-  lastChangeAt = () => lastCacheChangeAt,
+  lastChangeAt = () => lastBusyAt,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   requestIdle = globalThis.requestIdleCallback,
 } = {}) {
   const deadline = now() + maxDeferMs
   for (;;) {
     const quietFor = now() - lastChangeAt()
-    if (quietFor >= quietMs || now() >= deadline) break
-    await sleep(Math.min(quietMs - quietFor, deadline - now()))
-  }
-  if (typeof requestIdle === 'function') {
+    if (quietFor < quietMs && now() < deadline) {
+      await sleep(Math.min(quietMs - quietFor, deadline - now()))
+      continue
+    }
+    if (typeof requestIdle !== 'function') return
     await new Promise(resolve => requestIdle(resolve, { timeout: 1_000 }))
+    // Something may have started while waiting for the idle period.
+    if (now() - lastChangeAt() >= quietMs || now() >= deadline) return
   }
 }
 
@@ -187,7 +197,7 @@ export const queryPersister = {
   ...throttledPersister,
   // Called for every cache change; the save itself stays throttled.
   persistClient: (persistedClient) => {
-    lastCacheChangeAt = Date.now()
+    noteBusy()
     return throttledPersister.persistClient(persistedClient)
   },
 }
