@@ -1,7 +1,7 @@
 /* A file named in a message: its type and short name, opening beside the chat.
    Resting on it says where the file is, and shows a picture's contents. */
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { workspaceFileHref, workspaceFileName } from '../../../lib/workspaceFile.js'
+import { createContext, lazy, Suspense, useContext, useEffect, useRef, useState } from 'react'
+import { distinguishingFolders, workspaceFileHref, workspaceFileName } from '../../../lib/workspaceFile.js'
 import FileKindIcon from '../../ui/FileKindIcon.jsx'
 import { openInternalLink } from '../internalLink.js'
 import './FileChip.css'
@@ -9,11 +9,16 @@ import './FileChip.css'
 const FilePeek = lazy(() => import('./FilePeek.jsx').catch(() => ({ default: () => null })))
 const PEEK_DELAY_MS = 320
 
+/** Every file the enclosing message names, one path a line. A string, so a
+ *  reply that is still growing re-renders its chips only when a file joins. */
+export const MessageFilesContext = createContext('')
+
 export default function FileChip({ path, line, onInternalNav }) {
   const chipRef = useRef(null)
   const timerRef = useRef(0)
   const [peeking, setPeeking] = useState(false)
   const href = workspaceFileHref(path, line)
+  const folders = distinguishingFolders(path, useContext(MessageFilesContext).split('\n'))
 
   useEffect(() => () => clearTimeout(timerRef.current), [])
   function look() {
@@ -40,7 +45,9 @@ export default function FileChip({ path, line, onInternalNav }) {
         onBlur={leave}
       >
         <FileKindIcon path={path} />
-        <span className="file-chip__name">{workspaceFileName(path)}</span>
+        <span className="file-chip__name">
+          {folders && <span className="file-chip__folders">{folders}/</span>}{workspaceFileName(path)}
+        </span>
         {line && <span className="file-chip__line">line {line}</span>}
       </a>
       {peeking && <Suspense fallback={null}><FilePeek path={path} anchorRef={chipRef} onClose={leave} /></Suspense>}

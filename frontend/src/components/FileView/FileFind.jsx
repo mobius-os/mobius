@@ -1,25 +1,10 @@
-/* Find in the open file. Matches are painted with the CSS Highlight API, which
-   leaves the file's own elements alone. */
+/* Find in the open file. */
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, Search, X } from '@openai/apps-sdk-ui/components/Icon'
 import { findTextRanges, MAX_FIND_MATCHES } from '../../lib/textFind.js'
 import { IconButton } from './FileControls.jsx'
 import { revealInScroller } from './fileScroll.js'
-
-// Two panes can search at once, so each adds and removes only its own ranges.
-function paint(name, ranges, priority = 0) {
-  const { CSS, Highlight } = globalThis
-  const registry = CSS?.highlights
-  if (!registry || !Highlight) return () => {}
-  if (!registry.has(name)) {
-    const created = new Highlight()
-    created.priority = priority
-    registry.set(name, created)
-  }
-  const highlight = registry.get(name)
-  ranges.forEach(range => highlight.add(range))
-  return () => ranges.forEach(range => highlight.delete(range))
-}
+import { highlightRanges } from './highlightRanges.js'
 
 /** `contentKey` changes whenever different text is on screen. */
 export default function FileFind({ scrollerRef, contentKey, onClose }) {
@@ -33,12 +18,12 @@ export default function FileFind({ scrollerRef, contentKey, onClose }) {
     setRanges(findTextRanges(scrollerRef.current, query))
     setCurrent(0)
   }, [contentKey, query, scrollerRef])
-  useEffect(() => paint('file-find', ranges), [ranges])
+  useEffect(() => highlightRanges('file-find', ranges), [ranges])
   useEffect(() => {
     const range = ranges[current]
     if (!range) return undefined
     revealInScroller(scrollerRef.current, range)
-    return paint('file-find-current', [range], 1)
+    return highlightRanges('file-find-current', [range], 1)
   }, [current, ranges, scrollerRef])
 
   const step = by => {

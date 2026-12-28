@@ -37,7 +37,7 @@
 .file-workspace__path {
   display: flex;
   align-items: center;
-  height: 32px;
+  min-height: 32px;
   min-width: 0;
   margin-right: auto;
   padding: 0 8px;
@@ -48,11 +48,15 @@
   font-size: 13px !important;
   white-space: nowrap;
 }
-.file-workspace__path > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.file-workspace__folders { display: flex; min-width: 0; }
+.file-workspace__folders > span, .file-workspace__named > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The nearest folder says the most, so the outer ones give way first. */
-.file-workspace__path > span:last-child { flex: none; max-width: 100%; }
-.file-workspace__path > span + span::before { content: '/'; margin: 0 6px; opacity: .5; }
-.file-workspace__path > strong { color: var(--text); font-size: 15px; font-weight: 500; }
+.file-workspace__folders > span:last-child { flex: none; max-width: 100%; }
+.file-workspace__folders > span + span::before { content: '/'; margin: 0 6px; opacity: .5; }
+.file-workspace__named { display: grid; min-width: 0; line-height: 1.35; text-align: left; }
+.file-workspace__named > strong { color: var(--text); font-size: 15px; font-weight: 500; }
+.file-workspace__named > .file-workspace__folders { font-size: 12px; }
+.file-workspace__named > .file-workspace__folders > span + span::before { margin: 0 3px; }
 @media (hover: hover) and (pointer: fine) {
   .file-workspace__icon:not(:disabled):hover { background: var(--surface-2); color: var(--text); }
   .file-workspace__path:hover { background: var(--surface); color: var(--text); }
@@ -60,7 +64,7 @@
 @media (pointer: coarse) {
   .file-workspace__header { min-height: 52px; }
   .file-workspace__icon { width: 40px; height: 40px; }
-  .file-workspace__path { height: 40px; }
+  .file-workspace__path { min-height: 40px; }
 }
 
 .file-find {
@@ -91,6 +95,7 @@
 .file-find output { padding: 0 6px; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .file-find .file-workspace__icon { border-radius: 99px; }
 ::highlight(file-find) { background-color: light-dark(#ffe08a, #5c4a12); }
+::highlight(file-line) { background-color: color-mix(in srgb, var(--text) 26%, var(--bg)); }
 ::highlight(file-find-current) { background-color: light-dark(#ffb938, #a87a10); }
 
 .file-workspace__status { margin: 0; padding: 12px 16px; color: var(--muted); }
@@ -143,7 +148,9 @@
 .file-document ul { list-style: disc; }
 .file-document ol { list-style: decimal; }
 .file-document li { margin: 6px 0; }
-.file-document li:has(> input[type="checkbox"]) { list-style: none; margin-left: -22px; }
+.file-document li:has(> input[type="checkbox"], > p > input[type="checkbox"]) { list-style: none; }
+/* The preflight reset strips checkboxes to an invisible 0x0 box. */
+.file-document input[type="checkbox"] { appearance: auto; width: 14px; height: 14px; margin: 0 4px 0 -22px; vertical-align: -2px; }
 .file-document li::marker { color: var(--muted); }
 .file-document li > :is(ul, ol) { margin: 4px 0; }
 .file-document strong { font-weight: 600; }
@@ -201,7 +208,7 @@
   transition: opacity .35s;
   cursor: default;
 }
-.file-controls[data-idle]:not(:hover):not(:has(:focus-visible)) { opacity: 0; }
+.file-controls[data-idle]:not(:hover):not(:has(:focus-visible)) { opacity: 0; pointer-events: none; }
 .file-controls .file-workspace__icon { border-radius: 99px; }
 .file-controls output { min-width: 48px; font-size: 13px; font-variant-numeric: tabular-nums; text-align: center; }
 .file-controls__text { height: 32px; padding: 0 12px; border-radius: 99px; background: transparent; color: var(--muted); font-size: 13px !important; }

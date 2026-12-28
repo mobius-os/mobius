@@ -26,13 +26,20 @@ export async function fileReaderUrl(path, signal) {
   return `/fs/read?${new URLSearchParams({ path: path.slice(prefix.length) })}`
 }
 
-/** An image's bytes, or null when the file is not a picture. An SVG is served
- *  as text, so it is retyped here; shown only through <img>, its scripts and
- *  outside requests never run. */
-export async function readImageBlob(url, { path, mime }, signal) {
-  if (RASTER_TYPES.has(mime)) return (await readFileResponse(url, signal)).blob()
+/** A picture's contents: `blob` for pixels, `text` for an SVG, or null when the
+ *  file is not a picture. */
+export async function readPicture(url, { path, mime }, signal) {
+  if (RASTER_TYPES.has(mime)) return { blob: await (await readFileResponse(url, signal)).blob() }
   if (fileExtension(path) !== 'svg') return null
-  return new Blob([await (await readFileResponse(url, signal)).text()], { type: 'image/svg+xml' })
+  return { text: await (await readFileResponse(url, signal)).text() }
+}
+
+/** The address an <img> shows a picture from; revoke it when done. An SVG is a
+ *  document that can hold scripts. A blob: address would run them with the
+ *  shell's own access once opened in a tab, so an SVG is a data: address, which
+ *  belongs to no site. */
+export function pictureUrl({ blob, text }) {
+  return blob ? URL.createObjectURL(blob) : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`
 }
 
 export async function readFileMeta(url, signal) {
@@ -51,14 +58,11 @@ export async function openWorkspaceFile(path, signal) {
   if (pdf) {
     return { kind: 'pdf', url, data: new Uint8Array(await (await readFileResponse(url, signal)).arrayBuffer()) }
   }
-  if (RASTER_TYPES.has(mime)) return { kind: 'image', url, blob: await readImageBlob(url, { path, mime }, signal) }
+  if (RASTER_TYPES.has(mime)) return { kind: 'image', url, ...await readPicture(url, { path, mime }, signal) }
   if (binary) return { kind: 'no-preview', url, message: 'This file type doesn’t have a preview.' }
   const response = await readFileResponse(`${readUrl}&head=1`, signal)
   const text = await response.text()
   // A file can grow past the cap after its metadata was read.
   if (response.headers.has('X-Mobius-Truncated')) return { kind: 'text', text, truncated: true }
-  if (fileExtension(path) === 'svg') {
-    return { kind: 'image', url, text, blob: new Blob([text], { type: 'image/svg+xml' }) }
-  }
-  return { kind: 'text', url, text }
+  return { kind: fileExtension(path) === 'svg' ? 'image' : 'text', url, text }
 }

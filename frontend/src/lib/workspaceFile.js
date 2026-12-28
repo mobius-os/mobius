@@ -43,19 +43,21 @@ export function workspaceFileName(path) {
   return path.slice(path.lastIndexOf('/') + 1)
 }
 
-/** The file a link inside another file points at: relative to that file's
- *  folder, or an absolute /data path. Null for web addresses and anything
- *  that leaves /data. */
-export function resolveWorkspaceFile(fromPath, href) {
-  if (!href || /^(?:[a-z][a-z\d+.-]*:|\/\/|#|\?)/iu.test(href)) return null
-  let target
-  try { target = decodeURIComponent(href.replace(/[?#].*$/su, '')) } catch { return null }
-  const parts = target.startsWith('/') ? [] : fromPath.split('/').slice(1, -1)
-  for (const part of target.split('/')) {
-    if (part === '..') { if (!parts.pop()) return null }
-    else if (part && part !== '.') parts.push(part)
-  }
-  return workspaceFilePath(`/${parts.join('/')}`)
+/** The files `text` names in backticks, as file chips show them. */
+export function filesNamedIn(text) {
+  const paths = [...text.matchAll(/`(\/data\/[^`\n]+)`/g)].map(([, named]) => workspaceFileReference(named)?.path)
+  return [...new Set(paths)].filter(path => path && looksLikeFile(path))
+}
+
+/** The nearest folders that tell `path` apart from same-named files in
+ *  `paths`, or '' when its name alone does. */
+export function distinguishingFolders(path, paths) {
+  const name = workspaceFileName(path)
+  const others = paths.filter(other => other !== path && workspaceFileName(other) === name)
+  const parts = path.split('/')
+  let from = parts.length - 1
+  while (from > 1 && others.some(other => other.endsWith(`/${parts.slice(from).join('/')}`))) from -= 1
+  return parts.slice(from, -1).join('/')
 }
 
 const KINDS = {

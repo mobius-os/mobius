@@ -22,6 +22,7 @@ export default function FileImageView({ src, name, onError }) {
   const imageRef = useRef(null)
   const pointers = useRef(new Map())
   const tap = useRef(null)
+  const touching = useRef(false)
   const [transform, setTransform] = useState(FITTED)
   const [smooth, setSmooth] = useState(false)
   const [dragging, setDragging] = useState(false)
@@ -92,6 +93,7 @@ export default function FileImageView({ src, name, onError }) {
   }
 
   function onPointerDown(event) {
+    touching.current = event.pointerType === 'touch'
     if (event.button !== 0 || event.target.closest('button')) return
     event.currentTarget.setPointerCapture(event.pointerId)
     pointers.current.set(event.pointerId, pointOf(event))
@@ -118,7 +120,8 @@ export default function FileImageView({ src, name, onError }) {
     if (!pointers.current.delete(event.pointerId)) return
     if (!pointers.current.size) setDragging(false)
     const finished = tap.current
-    // A mouse has dblclick; touch needs its two taps counted.
+    // A mouse has dblclick. Only some browsers send it for touch, so two taps
+    // are counted here and a touch's own dblclick is ignored.
     if (event.type !== 'pointerup' || event.pointerType !== 'touch' || !finished || finished.moved) return
     const now = event.timeStamp
     if (finished.previous && now - finished.previous.at < DOUBLE_TAP_MS
@@ -149,7 +152,9 @@ export default function FileImageView({ src, name, onError }) {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerEnd}
       onPointerCancel={onPointerEnd}
-      onDoubleClick={event => { if (!event.target.closest('button')) toggleZoom(pointOf(event)) }}
+      onDoubleClick={event => {
+        if (!touching.current && !event.target.closest('button')) toggleZoom(pointOf(event))
+      }}
       onKeyDown={onKeyDown}
     >
       <img

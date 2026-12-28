@@ -6,7 +6,7 @@ import {
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
 import { fileExtension, workspaceFileName } from '../../lib/workspaceFile.js'
-import { openWorkspaceFile, readFileResponse } from '../../lib/workspaceFileReader.js'
+import { openWorkspaceFile, pictureUrl, readFileResponse } from '../../lib/workspaceFileReader.js'
 import { IconButton } from '../FileView/FileControls.jsx'
 import FileFind from '../FileView/FileFind.jsx'
 import FileImageView from '../FileView/FileImageView.jsx'
@@ -38,7 +38,7 @@ function useWorkspaceFile(path) {
     let src
     openWorkspaceFile(path, controller.signal).then(opened => {
       if (controller.signal.aborted) return
-      if (opened.blob) src = URL.createObjectURL(opened.blob)
+      if (opened.kind === 'image') src = pictureUrl(opened)
       setFile({ ...opened, src })
     }, error => {
       if (!controller.signal.aborted) setFile({ kind: 'error', message: error.message })
@@ -81,6 +81,10 @@ export default function FileWorkspace({ path, reveal, onBack, onOpenLink }) {
   // Text and PDFs report when they have something to show; the rest is immediate.
   const opening = !file || (['text', 'pdf'].includes(shown) && ready !== mode)
   const searchable = shown === 'text'
+  const showSource = useCallback(() => {
+    setSource(true)
+    setNotice('This file couldn’t be formatted, so this is its source.')
+  }, [])
 
   async function download() {
     if (downloading) return
@@ -116,6 +120,9 @@ export default function FileWorkspace({ path, reveal, onBack, onOpenLink }) {
   }
 
   const folders = path.split('/').slice(2, -1)
+  const place = <span className="file-workspace__folders">
+    {(folders.length ? folders : ['data']).map((folder, index) => <span key={index}>{folder}</span>)}
+  </span>
   return (
     <section className="file-workspace" aria-label={`File: ${name}`} onKeyDown={onKeyDown}>
       <header className="file-workspace__header">
@@ -126,11 +133,11 @@ export default function FileWorkspace({ path, reveal, onBack, onOpenLink }) {
             <button type="button" className="file-workspace__path" title={`Copy path: ${path}`}
               aria-label={`Copy path: ${path}`} onClick={() => copy(path, markPathCopied)}>
               {/* The tab already names the file; without tabs the header does. */}
-              {pathCopied ? 'Path copied' : onBack ? <strong>{name}</strong>
-                : folders.length ? folders.map((folder, index) => <span key={index}>{folder}</span>) : <span>data</span>}
+              {pathCopied ? 'Path copied' : onBack
+                ? <span className="file-workspace__named"><strong>{name}</strong>{place}</span> : place}
             </button>
             {formattable && <IconButton icon={source ? FileDocument : Code}
-              label={source ? 'Show formatted' : 'Show source'} onClick={() => setSource(value => !value)} />}
+              label={source ? 'Show formatted' : 'Show source'} onClick={() => { setNotice(''); setSource(!source) }} />}
             {searchable && <IconButton icon={Search} label="Find in file" onClick={() => setFinding(true)} />}
             {hasText && !file.truncated && <IconButton icon={copied ? Check : Copy}
               label={copied ? 'Copied' : 'Copy contents'} onClick={() => copy(file.text, markCopied)} />}
@@ -153,7 +160,7 @@ export default function FileWorkspace({ path, reveal, onBack, onOpenLink }) {
         </p>}
         {file && <div key={mode} className="file-workspace__content" data-opening={opening || undefined}>
           {shown === 'text' && <FileTextView path={path} text={file.text} formatted={formatted} reveal={reveal}
-            scrollerRef={scrollerRef} onReady={markReady} onOpenLink={onOpenLink} />}
+            scrollerRef={scrollerRef} onReady={markReady} onFormatFailed={showSource} onOpenLink={onOpenLink} />}
           {shown === 'image' && <FileImageView src={file.src} name={name}
             onError={() => (hasText ? setSource(true) : fail('This image couldn’t be displayed.'))} />}
           {shown === 'pdf' && <FilePdfView data={file.data} name={name} onReady={markReady} />}

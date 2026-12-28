@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { captureLayoutSpace, clientPointToLayout } from '../../../lib/layoutSpace.js'
 import { fileKind, workspaceFileName } from '../../../lib/workspaceFile.js'
-import { fileReaderUrl, readFileMeta, readImageBlob } from '../../../lib/workspaceFileReader.js'
+import { fileReaderUrl, pictureUrl, readFileMeta, readPicture } from '../../../lib/workspaceFileReader.js'
 import PanePortal from '../../ui/PanePortal.jsx'
 import './FilePeek.css'
 
@@ -45,9 +45,9 @@ export default function FilePeek({ path, anchorRef, onClose }) {
       const { size, mime_type: mime, downloadable } = await readFileMeta(url, signal)
       if (signal.aborted) return
       setDetail(fileSize(size))
-      const blob = isImage && downloadable && await readImageBlob(url, { path, mime }, signal)
-      if (!blob || signal.aborted) return
-      src = URL.createObjectURL(blob)
+      const contents = isImage && downloadable && await readPicture(url, { path, mime }, signal)
+      if (!contents || signal.aborted) return
+      src = pictureUrl(contents)
       setPicture(src)
     })().catch(error => { if (!signal.aborted) setDetail(error.message) })
     return () => { controller.abort(); if (src) URL.revokeObjectURL(src) }

@@ -19,6 +19,7 @@
 }
 .file-chip > .file-kind { align-self: center; }
 .file-chip__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip__folders { color: var(--muted); font-weight: 400; }
 .file-chip__line { flex: none; color: var(--muted); font-weight: 400; white-space: nowrap; }
 /* The sender's bubble is already --surface-2. */
 .chat__msg--user .md-blocks .file-chip,
@@ -28,5 +29,7 @@
   .chat__msg--user .md-blocks .file-chip:hover { background: color-mix(in srgb, var(--text) 24%, var(--bg)); }
 }
 @media (pointer: coarse) {
-  .md-blocks .file-chip { height: 32px; margin: -2px 0; line-height: 32px; }
+  /* Chips on neighbouring lines stay apart; only the touch area grows. */
+  .md-blocks .file-chip { position: relative; }
+  .md-blocks .file-chip::after { content: ''; position: absolute; inset: -4px 0; }
 }

@@ -138,16 +138,25 @@ export default function FilePdfView({ data, name, onReady }) {
     scroller.scrollTop = place.current * scroller.scrollHeight
   }, [width])
 
+  // Several pages can fit on screen, and the last ones cannot reach the top, so
+  // a page asked for by button stays current until the reader scrolls by hand.
+  const turned = useRef(false)
+  const takeOver = () => { turned.current = false }
+
   function onScroll() {
     const scroller = scrollerRef.current
     place.current = scroller.scrollTop / Math.max(1, scroller.scrollHeight)
+    if (turned.current) return
     const reading = scroller.scrollTop + scroller.clientHeight * 0.4
-    const atEnd = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2
+    const atStart = scroller.scrollTop <= 0
+    const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2
     let page = 1
-    while (page < count && (atEnd || pages.current.get(page + 1)?.offsetTop <= reading)) page += 1
+    while (!atStart && page < count && (atEnd || pages.current.get(page + 1)?.offsetTop <= reading)) page += 1
     setCurrent(page)
   }
   function turnTo(page) {
+    turned.current = true
+    setCurrent(page)
     const element = pages.current.get(page)
     const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     scrollerRef.current.scrollTo({
@@ -173,7 +182,8 @@ export default function FilePdfView({ data, name, onReady }) {
   return (
     <div ref={rootRef} className="file-pdf">
       <div ref={scrollerRef} className="file-workspace__scroll file-pdf__scroll" tabIndex={0}
-        role="group" aria-label={`${name} pages`} onScroll={onScroll}>
+        role="group" aria-label={`${name} pages`} onScroll={onScroll}
+        onWheel={takeOver} onPointerDown={takeOver} onKeyDown={takeOver}>
         {error && <p className="file-workspace__status" role="alert">This PDF couldn’t be shown. Use Download to open it in another app.</p>}
         {opened && width > 0 && Array.from({ length: count }, (_, index) => (
           <PdfPage key={index + 1} {...opened} number={index + 1} width={width}

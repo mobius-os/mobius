@@ -1,7 +1,7 @@
 /* What the file view is given: one read of the file, or a reason it cannot be shown. */
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { openWorkspaceFile } from '../workspaceFileReader.js'
+import { openWorkspaceFile, pictureUrl } from '../workspaceFileReader.js'
 
 const originalFetch = globalThis.fetch
 afterEach(() => { globalThis.fetch = originalFetch })
@@ -45,11 +45,25 @@ test('an SVG is a picture that keeps its source; an unknown binary can still be 
   const svg = await openWorkspaceFile('/data/logo.svg')
   assert.equal(svg.kind, 'image')
   assert.equal(svg.text, '<svg/>')
-  assert.equal(svg.blob.type, 'image/svg+xml')
 
   const reads = serve({ mime_type: 'application/zip', is_binary: true, downloadable: true })
   const archive = await openWorkspaceFile('/data/a.zip')
   assert.equal(archive.kind, 'no-preview')
   assert.equal(archive.url, '/fs/read?path=a.zip')
   assert.deepEqual(reads, [])
+})
+
+test('an SVG is never given an address that belongs to the shell, where its scripts could run', async () => {
+  const source = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert("#1 %")</script></svg>'
+  serve({ mime_type: 'image/svg+xml', is_binary: false, downloadable: true }, { body: source })
+  const svg = await openWorkspaceFile('/data/logo.svg')
+  assert.equal(svg.blob, undefined)
+  const address = pictureUrl(svg)
+  assert.match(address, /^data:image\/svg\+xml[;,]/)
+  assert.equal(await (await originalFetch(address)).text(), source)
+
+  serve({ mime_type: 'image/png', is_binary: true, downloadable: true })
+  const png = pictureUrl(await openWorkspaceFile('/data/logo.png'))
+  assert.match(png, /^blob:/)
+  URL.revokeObjectURL(png)
 })

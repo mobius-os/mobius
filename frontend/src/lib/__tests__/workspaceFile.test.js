@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  fileKind, looksLikeFile, resolveWorkspaceFile, workspaceFileHref, workspaceFileLine,
+  distinguishingFolders, fileKind, filesNamedIn, looksLikeFile, workspaceFileHref, workspaceFileLine,
   workspaceFileLink, workspaceFilePath, workspaceFileReference,
 } from '../workspaceFile.js'
+import { resolveWorkspaceFile } from '../resolveWorkspaceFile.js'
 import { parseShellDeepLink } from '../navigationPersistence.js'
 
 test('file links round-trip spaces and reserved URL characters', () => {
@@ -60,4 +61,11 @@ test('files are grouped by name, and a possible folder is not called a file', ()
   assert.equal(looksLikeFile('/data/a.js'), true)
   assert.equal(looksLikeFile('/data/app/Dockerfile'), true)
   assert.equal(looksLikeFile('/data/apps'), false)
+})
+
+test('same-named files are told apart by as few folders as it takes', () => {
+  const files = filesNamedIn('`/data/apps/one/src/index.js:4`, `/data/apps/two/src/index.js`, `/data/index.js`, `/data/apps/one/a.css`, `/data/apps/one`')
+  assert.deepEqual(files, ['/data/apps/one/src/index.js', '/data/apps/two/src/index.js', '/data/index.js', '/data/apps/one/a.css'])
+  assert.deepEqual(files.map(file => distinguishingFolders(file, files)), ['one/src', 'two/src', 'data', ''])
+  assert.equal(distinguishingFolders('/data/apps/one/a.css', []), '')
 })

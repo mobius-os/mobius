@@ -1,12 +1,13 @@
 /* A text file, either as numbered source lines or as a formatted document. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { codeRowsHtml } from '../../lib/codeRows.js'
+import { codeRowsHtml, lineOffsets } from '../../lib/codeRows.js'
 import { workspaceFileLink } from '../../lib/workspaceFile.js'
-import { fileReaderUrl, readFileMeta, readImageBlob } from '../../lib/workspaceFileReader.js'
+import { fileReaderUrl, pictureUrl, readFileMeta, readPicture } from '../../lib/workspaceFileReader.js'
 import { isPlainLeftClick } from '../ChatView/internalLink.js'
 import { fileLanguage, highlightFileText } from '../ChatView/markdown/fileHighlight.js'
 import { fileDocumentHtml, headingSlug } from './fileDocument.js'
 import { revealInScroller } from './fileScroll.js'
+import { highlightRanges } from './highlightRanges.js'
 import '../ChatView/markdown/codeColors.css'
 
 // Beyond this a file is one plain block: colouring it and giving every line an
@@ -41,10 +42,10 @@ function useDocumentImages(rootRef, html) {
         const path = image.dataset.filePath
         const url = await fileReaderUrl(path, signal)
         const { mime_type: mime } = await readFileMeta(url, signal)
-        const blob = await readImageBlob(url, { path, mime }, signal)
+        const picture = await readPicture(url, { path, mime }, signal)
         if (signal.aborted) return
-        if (!blob) throw new Error('not a picture')
-        urls.push(URL.createObjectURL(blob))
+        if (!picture) throw new Error('not a picture')
+        urls.push(pictureUrl(picture))
         image.src = urls.at(-1)
       })().catch(() => { if (!signal.aborted) image.replaceWith(image.alt) })
     }
@@ -52,7 +53,7 @@ function useDocumentImages(rootRef, html) {
   }, [html, rootRef])
 }
 
-export default function FileTextView({ path, text, formatted, reveal, scrollerRef, onReady, onOpenLink }) {
+export default function FileTextView({ path, text, formatted, reveal, scrollerRef, onReady, onFormatFailed, onOpenLink }) {
   const contentRef = useRef(null)
   const [html, setHtml] = useState(null)
   const plain = !formatted && text.length > MAX_ROWED_CHARS
@@ -64,11 +65,21 @@ export default function FileTextView({ path, text, formatted, reveal, scrollerRe
       if (!active) return
       setHtml(value)
       onReady()
-    })
+    }).catch(() => { if (active) onFormatFailed() })
     return () => { active = false }
-  }, [formatted, onReady, path, plain, text])
+  }, [formatted, onFormatFailed, onReady, path, plain, text])
 
   useDocumentImages(contentRef, html)
+
+  useEffect(() => {
+    const at = plain && reveal?.line ? lineOffsets(text, reveal.line) : null
+    if (!at) return undefined
+    const range = document.createRange()
+    range.setStart(contentRef.current.firstChild, at[0])
+    range.setEnd(contentRef.current.firstChild, at[1])
+    revealInScroller(scrollerRef.current, range, { always: true })
+    return highlightRanges('file-line', [range])
+  }, [plain, reveal, scrollerRef, text])
 
   useEffect(() => {
     if (!reveal?.line || html == null || formatted) return undefined
@@ -101,7 +112,7 @@ export default function FileTextView({ path, text, formatted, reveal, scrollerRe
 
   return (
     <div ref={scrollerRef} className="file-workspace__scroll" tabIndex={0} role="group" aria-label="File contents" onClick={onClick}>
-      {plain && <pre className="file-plain">{text}</pre>}
+      {plain && <pre ref={contentRef} className="file-plain">{text}</pre>}
       {!plain && html != null && (html
         // highlightFileText and fileDocumentHtml sanitise everything they return.
         ? <div ref={contentRef} className={formatted ? 'file-document' : 'file-code'} dangerouslySetInnerHTML={{ __html: html }} />

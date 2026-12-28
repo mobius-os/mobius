@@ -4,7 +4,8 @@
 import DOMPurify from 'dompurify'
 import { Marked } from 'marked'
 import { highlightFileText } from '../ChatView/markdown/fileHighlight.js'
-import { resolveWorkspaceFile, workspaceFileHref } from '../../lib/workspaceFile.js'
+import { resolveWorkspaceFile } from '../../lib/resolveWorkspaceFile.js'
+import { workspaceFileHref } from '../../lib/workspaceFile.js'
 
 const FILE_MARKDOWN = new Marked({ gfm: true, breaks: false })
 const SANITIZE = {
@@ -57,8 +58,9 @@ export async function fileDocumentHtml(text, path) {
     const file = resolveWorkspaceFile(path, href)
     if (file) link.setAttribute('href', workspaceFileHref(file))
     else {
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
+      // Attributes, not properties: on a link inside an inline SVG those are read-only.
+      link.setAttribute('target', '_blank')
+      link.setAttribute('rel', 'noopener noreferrer')
     }
   }
   // A table wider than a narrow pane scrolls on its own.

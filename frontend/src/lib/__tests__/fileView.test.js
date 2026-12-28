@@ -1,7 +1,7 @@
 /* The file view's text work: lines and search. */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { codeRowsHtml } from '../codeRows.js'
+import { codeRowsHtml, lineOffsets } from '../codeRows.js'
 import { findInSegments } from '../textFind.js'
 
 test('a colour that spans lines is closed and reopened, so every line stands alone', () => {
@@ -36,4 +36,11 @@ test('several matches inside one piece keep their own places', () => {
 test('a line knows how far in it starts, whatever is coloured', () => {
   const rows = codeRowsHtml('a\n    <span class="hljs-keyword">return</span>\n\t\tb').match(/<code[^>]*>/g)
   assert.deepEqual(rows, ['<code>', '<code style="--indent:4">', '<code style="--indent:4">'])
+})
+
+test('a line of a file too long for rows is still found, even when it is empty', () => {
+  const text = 'one\n\nthree\nfour'
+  const line = number => { const at = lineOffsets(text, number); return at && text.slice(...at) }
+  assert.deepEqual([1, 2, 3, 4, 5].map(line), ['one\n', '\n', 'three\n', 'four', null])
+  assert.equal(lineOffsets('one\n', 2), null)
 })
