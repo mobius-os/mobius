@@ -15,6 +15,7 @@ from pathlib import Path
 from py_vapid import Vapid
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app import models, notification_channels, presence
 from app.config import get_settings
@@ -290,6 +291,14 @@ def _prepare_owner_notification(
   )
   try:
     db.commit()
+  except StaleDataError:
+    # The owner dismissed the running row after it was read: the news is a new row.
+    db.rollback()
+    return _prepare_owner_notification(
+      db, owner_id, title=title, body=body, source_type=source_type,
+      source_id=source_id, icon=icon, target=target, actions=actions,
+      tag=tag, progress=progress,
+    )
   except IntegrityError:
     # A deterministic producer may be repaired concurrently (for example by
     # startup and a status read). The primary key is the authority: losing

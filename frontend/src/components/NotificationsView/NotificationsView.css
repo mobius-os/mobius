@@ -320,7 +320,7 @@
   grid-area: 1 / 1;
 }
 
-.notifications__row-shell :is(.notifications__row-body, .notifications__recovery) {
+.notifications__row-shell :is(.notifications__row-body, .notifications__steps, .notifications__recovery) {
   margin-inline-end: var(--dismiss-clearance);
 }
 
@@ -508,6 +508,7 @@
   font: inherit;
   font-size: 13px;
   font-weight: 650;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 

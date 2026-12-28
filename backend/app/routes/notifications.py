@@ -119,6 +119,9 @@ def send_notification(
     source_type, source_id = "app", str(principal.app_id)
   else:
     source_type, source_id = body.source_type, body.source_id
+    if source_type == "agent" and not source_id:
+      # Which agent it was, so chats that pick the same tag stay apart.
+      source_id = principal.chat_id
   notification_id = notify_owner(
     db,
     principal.owner.id,

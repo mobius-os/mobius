@@ -210,6 +210,59 @@ def test_only_the_sender_updates_its_running_notification(client, auth, db):
   assert [row["title"] for row in _rows(client, auth)] == ["Done"]
 
 
+def test_two_chats_with_the_same_tag_keep_their_own_running_rows(client, auth, db):
+  """The server names the chat, as notify_owner does, so either can end the row."""
+  owner = db.query(models.Owner).one()
+  headers = {}
+  for chat_id in ("chat-a", "chat-b"):
+    db.add(models.Chat(id=chat_id, title=chat_id))
+    token = auth_mod.create_agent_token(chat_id, owner.username, owner.token_epoch)
+    headers[chat_id] = {"Authorization": f"Bearer {token}"}
+  db.commit()
+
+  def send(chat_id, **body):
+    response = client.post(
+      "/api/notifications/send", headers=headers[chat_id], json={"tag": "build", **body},
+    )
+    assert response.status_code == 200, response.text
+
+  running = {"steps": STEPS, "current": 1}
+  send("chat-a", title="A started", progress=running)
+  send("chat-b", title="B started", progress=running)
+  send("chat-a", title="A done", source_type="agent", source_id="chat-a")
+  assert sorted((row["title"], row["source_id"]) for row in _rows(client, auth)) == [
+    ("A done", "chat-a"), ("B started", "chat-b"),
+  ]
+
+
+def test_a_result_survives_the_owner_dismissing_the_row_meanwhile(
+  client, auth, db, sent_pushes, monkeypatch,
+):
+  from sqlalchemy.orm import Session
+  from app import app_activity
+
+  headers = _app_auth(db, _app(db, "racing-app"))
+  client.post("/api/notifications/send", headers=headers, json={
+    "title": "Started", "tag": "job", "progress": {"steps": STEPS, "current": 1},
+  })
+  mark = app_activity.mark_from_notification
+
+  def dismissed_first(session, **source):
+    monkeypatch.setattr(app_activity, "mark_from_notification", mark)
+    with Session(db.get_bind()) as other:
+      other.query(models.Notification).delete()
+      other.commit()
+    return mark(session, **source)
+
+  monkeypatch.setattr(app_activity, "mark_from_notification", dismissed_first)
+  response = client.post(
+    "/api/notifications/send", headers=headers, json={"title": "Done", "tag": "job"},
+  )
+  (row,) = _rows(client, auth)
+  assert (row["title"], row["id"]) == ("Done", response.json()["id"])
+  assert [push["title"] for push in sent_pushes] == ["Started", "Done"]
+
+
 def test_a_tag_without_progress_still_keeps_every_row(client, auth):
   for title in ("First message", "Second message"):
     client.post("/api/notifications/send", headers=auth, json={"title": title, "tag": "dm:a"})

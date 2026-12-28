@@ -74,12 +74,12 @@ rate-limited per sender (each app, each agent chat, the owner).
 
 For work whose steps the owner waits on, `POST /api/notifications/send` also
 takes `progress`: `{"steps": ["Submitted", "In review", "Live"], "current": 2}`
-(2 to 5 short names, counted from 1) with a `tag`. The bell draws the steps, and
-the next send with that tag updates the same row. Send the result without
-`progress`: it ends the bar and keeps the row. Let the tag name one run (its
-version or job id): under a fixed tag, a run that never sent its result has its
-row taken over by the next one. A device can't draw a bar in a push, so say the
-step in the text too.
+(2 to 5 short names, counted from 1) with a `tag`. The bell draws the steps,
+and the next send with that tag from the same app or chat updates the same row.
+Send the result without `progress`: it ends the bar and keeps the row. Let the
+tag name one run (its version or job id): under a fixed tag, a run that never
+sent its result has its row taken over by the next one. A device can't draw a
+bar in a push, so say the step in the text too.
 
 ---
 
