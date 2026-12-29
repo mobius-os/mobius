@@ -92,7 +92,7 @@ export default function SidebarResizeHandle({ width, onWidthChange, panelRef, re
       onKeyDown={onKeyDown}
       onDoubleClick={() => onWidthChange?.(DESKTOP_SIDEBAR_DEFAULT_WIDTH)}
     >
-      <span aria-hidden="true" />
+      <span className="drawer__resize-grip" aria-hidden="true" />
     </div>
   )
 }

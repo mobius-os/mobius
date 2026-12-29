@@ -82,7 +82,7 @@ test('phone and web share one searchable launcher tab', () => {
   )?.[0] || ''
   assert.match(phoneMenu, /drawer__item-action-menu[\s\S]*?width:\s*224px/)
   assert.doesNotMatch(phoneMenu, /\n\s*bottom:|backdrop-filter|drawer-item-sheet-in/)
-  assert.match(shell, /id="main-content"[\s\S]*?inert=\{modalDrawerOpen\}/)
+  assert.match(shell, /id="main-content"[\s\S]*?data-behind-drawer=""\s+aria-hidden=\{modalDrawerOpen \|\| undefined\}/)
 })
 
 test('chat and app rows share one placed action menu contract', () => {

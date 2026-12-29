@@ -33,7 +33,7 @@ const ON_ITS_WAY = new Set([SENDING, RESTART_PRESSING])
 const PRESSED = new Set([RESTART_PRESSING, RESTART_REQUESTED])
 
 export function initialOwnerRequestsLocal(drafts = {}, files = []) {
-  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null }
+  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, cidFor: {} }
 }
 
 // A restart's one option: picked, the shared Submit sends it as a press of
@@ -296,6 +296,20 @@ function edited(state, request, change) {
   return { ...state, drafts: { ...state.drafts, [request.id]: draft }, changed, error: '', cid: null }
 }
 
+// The answers a Submit of `entries` carries, as what its cid stands for:
+// request id -> revision (a changed answer drops the cid itself, `edited`).
+const cidCovers = entries => Object.fromEntries(entries.filter(entry => !isRestartPress(entry))
+  .map(({ request }) => [request.id, request.revision]))
+
+/** The cid kept from a Submit that got no verdict, when `entries` are all
+ * answers it carried; else null, and they need a cid of their own. The server
+ * takes a cid it knows for a repeat and never looks at the answers, and the
+ * record is shared: what an app's sheet sent is not what the block sends next. */
+export function retriedCid(state, entries) {
+  const covered = Object.entries(cidCovers(entries)).every(([id, revision]) => state.cidFor[id] === revision)
+  return covered ? state.cid : null
+}
+
 function withHeld(state, id, update) {
   const held = state.held[id]
   if (!held) return state
@@ -378,7 +392,7 @@ export function ownerRequestsReducer(state, action) {
           files: sent.files.filter(file => file.status === 'done'),
         }
       }
-      return { ...state, held, drafts, submitting: true, error: '', cid: action.cid }
+      return { ...state, held, drafts, submitting: true, error: '', cid: action.cid, cidFor: cidCovers(action.entries) }
     }
     case 'submit_ok': {
       // Accepted: the answers' record, in the chat's same commit, stands
@@ -532,6 +546,26 @@ export function answeredBlockView(answers, attachments = []) {
 export const isAnswerRecord = msg => Boolean(msg?.hidden)
   && ((Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0)
     || (Array.isArray(msg.owner_unanswered) && msg.owner_unanswered.length > 0))
+
+/** The record of the answers sent as `cid` in a read of their chat: their
+ * transcript row (`record`), and whether they were saved at all (`saved`),
+ * that row or their continuation still queued behind a running turn. */
+export function answersSavedAs(chat, cid) {
+  const record = (chat?.messages || []).find(msg => msg?.cid === cid && isAnswerRecord(msg))
+  return { record, saved: Boolean(record) || (chat?.pending_messages || []).some(msg => msg?.cid === cid) }
+}
+
+/** After a Submit failed with `error`: when no verdict came back (a restart's
+ * drain, a dropped connection), the answers may have landed, so `read` looks
+ * once: true (saved), false (not), or null or a throw (not known). `error`
+ * then says which, for the block (`answersRecorded`, `answersNotRecorded`). */
+export async function noteLostAnswers(error, read) {
+  const status = Number(error?.status)
+  if (status >= 400 && status < 500) return
+  const saved = await read().catch(() => null)
+  error.answersRecorded = saved === true
+  error.answersNotRecorded = saved === false
+}
 
 /** Whether a record is an approval the owner gave in a message they typed,
  * spent by a reply while it worked (`stage_owner_message_record`). */

@@ -25,6 +25,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -135,6 +136,10 @@ update, contradict or repeat. Answer with ONLY one JSON object: {"read": ["id"]}
 
 class Unusable(Exception):
   """The model's proposal cannot be used, and why."""
+
+
+class NoLongerReadable(Exception):
+  """The messages behind a proposal may not be read any more: it is dropped."""
 
 
 @dataclass(frozen=True)
@@ -310,21 +315,23 @@ def _left_out(proposal: dict, facts: list[dict]) -> list[tuple[str, str]]:
   ]
 
 
-async def _land(project_id: str, root: Path, book: _Book, files: dict[str, str | None]) -> None:
-  """Write the files as one change, only if none changed since it was read."""
+async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
+  """Write the files as one change, only if none changed since it was read and
+  the messages behind them may still be read."""
   from app import project_mutations as pm, project_versions
   revision = {
     path: project_versions.revision_of(book.texts[path].encode("utf-8")) if path in book.texts else None
     for path in files
   }
   _txn, outcomes = await pm.apply_changeset(
-    project_id=project_id, root=root, actor_key=ACTOR_KEY, display_name=ACTOR_NAME,
+    project_id=work.project_id, root=work.root, actor_key=ACTOR_KEY, display_name=ACTOR_NAME,
+    recheck=partial(_require_readable, work),
     changes=[pm.Change(
       path=path, content=None if text is None else text.encode("utf-8"),
       base_revision=revision[path], expected_revision=revision[path], check_expected=True,
     ) for path, text in files.items()],
   )
-  await asyncio.to_thread(_announce, project_id, outcomes, set(files))
+  await asyncio.to_thread(_announce, work.project_id, outcomes, set(files))
   left = [outcome.path for outcome in outcomes if outcome.result in pm.NOT_MADE]
   if left:
     raise Unusable(f"could not write {left}")
@@ -388,6 +395,9 @@ async def _file_all(project_id: str) -> None:
     except project_mutations.ExpectedRevisionChanged as exc:
       log.info("project %s's notes changed while filing (%s); trying again later", project_id, exc.path)
       return
+    except NoLongerReadable:
+      log.info("project %s was shared while filing; filing again without its chats", project_id)
+      continue
     if filed:
       size, failed_alone = min(BATCH, size * 2), 0
     elif len(work.facts) + len(work.messages) > 1:
@@ -411,6 +421,8 @@ class _Work:
   fact_ids: list[int]
   facts: list[dict]
   messages: list[dict]
+  # The messages are after this, up to ``read_until``.
+  read_after: int
   read_until: int
 
 
@@ -428,8 +440,9 @@ def _work(project_id: str, size: int, passed: list[int], read_from: int) -> _Wor
     filing = db.get(models.ProjectFiling, project_id)
     rows = [row for row in project_facts.waiting(db, project_id) if row.id not in passed][:size]
     since = max(read_from, filing.read_until if filing is not None else _ms(now - FIRST_LOOK_BACK))
-    messages, read_until = [], since
-    if size == BATCH or not rows:
+    messages, read_until, chats_from = [], since, _chats_readable_from(db, project)
+    if chats_from is not None and (size == BATCH or not rows):
+      since = max(since, chats_from)
       messages, read_until = _messages(db, project, since, zone, None if size == BATCH else size)
     if not rows and not messages:
       return None
@@ -441,8 +454,40 @@ def _work(project_id: str, size: int, passed: list[int], read_from: int) -> _Wor
       project_id, root, instructions, _day(now, zone).isoformat(), [row.id for row in rows],
       [{"fact": number, "saved": _day(row.saved_at, zone).isoformat(), "text": row.text}
        for number, row in enumerate(rows, 1)],
-      messages, read_until,
+      messages, since, read_until,
     )
+
+
+def _chats_readable_from(db, project: models.Project) -> int | None:
+  """The time after which the project's chats may be looked over, or None
+  while they may not.
+
+  Not in a shared project: there a chat may be private to one person, and
+  only what an agent saved on purpose may reach everyone. Once it is private
+  and trusted again, only what came after that counts. Nor while files from
+  outside await the owner's review."""
+  from app import project_agent_access
+  state = project_knowledge.load_state(Path(get_settings().data_dir), project.id)
+  if project_agent_access.is_confined(db, project) or project_knowledge.review_pending(project, state):
+    return None
+  return 0 if project.trusted_at is None else _ms(project.trusted_at)
+
+
+def _recheck(work: _Work) -> None:
+  with SessionLocal() as db:
+    _require_readable(work, db)
+
+
+def _require_readable(work: _Work, db) -> None:
+  """Raise ``NoLongerReadable`` when the messages in this batch may not reach
+  the project's notes any more. It may have been shared since they were read:
+  the model takes minutes."""
+  if not work.messages:
+    return
+  project = db.get(models.Project, work.project_id)
+  since = None if project is None else _chats_readable_from(db, project)
+  if since is None or since > work.read_after:
+    raise NoLongerReadable
 
 
 def _messages(
@@ -450,21 +495,11 @@ def _messages(
 ) -> tuple[list[dict], int]:
   """What the owner wrote in the project's chats after ``since``, their
   answers to agents' questions included, oldest first, ``most`` of them at
-  most, and how far that reads.
-
-  None in a shared project: there a chat may be private to one person, and
-  only what an agent saved on purpose may reach everyone. Once it is private
-  and trusted again, only what came after that counts, and never a member's
-  chat, which stays when it was shared. None either while files from outside
-  await the owner's review. What looks like a key is taken out."""
-  from app import project_agent_access, project_guest_chats
+  most, and how far that reads. Never a member's chat, which stays when the
+  project was shared. What looks like a key is taken out."""
+  from app import project_guest_chats
   from app.chat_log_redaction import scrub_secrets
   from app.chat_message_content import strip_upload_augmentation
-  state = project_knowledge.load_state(Path(get_settings().data_dir), project.id)
-  if project_agent_access.is_confined(db, project) or project_knowledge.review_pending(project, state):
-    return [], since
-  if project.trusted_at is not None:
-    since = max(since, _ms(project.trusted_at))
   message, chat = models.ChatMessage, models.Chat
   bodies = project_guest_chats.exclude(
     db.query(message.body).join(chat, chat.id == message.chat_id),
@@ -496,12 +531,17 @@ def _messages(
 
 async def _file(work: _Work) -> bool:
   """File one batch; whether that worked. Raises ``ExpectedRevisionChanged``
-  when someone changed a note meanwhile, so that trying again reads it anew."""
+  when someone changed a note meanwhile, so that trying again reads it anew,
+  and ``NoLongerReadable`` when its messages may not be read any more."""
   book = await asyncio.to_thread(_Book.read, work.root)
   try:
     files, left_out = await _ask_each(book, work)
     if files:
-      await _land(work.project_id, work.root, book, files)
+      await _land(work, book, files)
+    else:
+      await asyncio.to_thread(_recheck, work)
+  except NoLongerReadable:
+    raise
   except Exception as exc:
     if isinstance(exc, project_mutations.ExpectedRevisionChanged):
       # A file that is there but cannot be read (not text, or past the notes'

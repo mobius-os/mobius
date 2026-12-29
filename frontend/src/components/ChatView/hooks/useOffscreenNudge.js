@@ -61,6 +61,9 @@ function coveredBottom(scrollEl, cover) {
 // Handing it the node makes a stale observer unrepresentable: any swap of the
 // rendering surface changes this identity, so the effect re-binds by
 // construction instead of relying on a caller to enumerate rebind triggers.
+// `active` is false in a chat that is not on screen: the browser reports
+// everything in one as offscreen, and a chat shown again must find the target's
+// place before its first frame, not after.
 // With `coverRef` (the foot), a target behind that element is offscreen too.
 export default function useOffscreenNudge(scrollRef, active, element, coverRef) {
   const [offscreen, setOffscreen] = useState(false)
