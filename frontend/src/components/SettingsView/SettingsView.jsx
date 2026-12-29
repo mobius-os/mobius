@@ -42,7 +42,7 @@ import useHelperAgents from './useHelperAgents.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import CustomizationPage from './CustomizationPage.jsx'
 import ScheduledTasksSummary, { ScheduledTasksPage } from './ScheduledTasks.jsx'
-import { DevicesStatus, DevicesSummary, SharedMobiusSummary } from './DevicesSummary.jsx'
+import { DevicesStatus, DevicesSummary } from './DevicesSummary.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -948,7 +948,7 @@ export default function SettingsView({
     subhead = <SettingsSubhead title="Devices" status={<DevicesStatus />} onBack={closeDetailPage} />
     detailBody = <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}><DevicesPage active={active} onOpenSharedMobius={() => openDetailPage(SHARED_MOBIUS_PAGE)} /></Suspense>
   } else if (sharedMobiusOpen) {
-    subhead = <SettingsSubhead title="Shared Möbius" onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Shared Möbius" parent="Devices" onBack={() => openDetailPage(DEVICES_PAGE)} />
     detailBody = (
       <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}>
         <SharedMobiusPage active={active} onLinkAccount={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
@@ -1105,7 +1105,6 @@ export default function SettingsView({
               focusRef={(node) => setSetupFocusRef('google', node)}
               attention={attentionSection === 'google'}
             />
-            <SharedMobiusSummary onOpen={() => openDetailPage(SHARED_MOBIUS_PAGE)} />
           </div>
         </section>}
 

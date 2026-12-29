@@ -1,5 +1,5 @@
 // Settings › Devices and Shared Möbius in Chromium, over made-up data
-// (devicesSettings.fixture.jsx): the owner's overview rows and their badges,
+// (devicesSettings.fixture.jsx): the owner's overview row and its badge,
 // a shared-browser guest who never sees or reads them, the deep links, the
 // lists polled only while their page is open, and a confirmed Stop.
 import test from 'node:test'
@@ -21,24 +21,24 @@ function open(query, context) {
 const connectReads = page => page.evaluate(() => window.__requests.filter(request => request.includes('/api/connect/')))
 const row = (page, title) => page.locator('.settings-item', { has: page.locator('.settings-item__title', { hasText: new RegExp(`^${title}$`) }) })
 
-test("the owner's overview counts devices and people, and badges what needs them", { skip }, async () => {
+test('Shared Möbius sits inside Devices, whose overview badge counts both', { skip }, async () => {
   const page = await open({}, PHONE)
   const devices = row(page, 'Devices')
   const shared = row(page, 'Shared Möbius')
   await devices.getByText('4 devices · 2 online').waitFor()
+  await devices.getByText('2 need you').waitFor()
+  assert.equal(await shared.count(), 0)
+  await devices.click()
   await shared.getByText('2 people have access · 2 shared with you').waitFor()
-  assert.equal(await devices.locator('.settings-badge').textContent(), '1 needs you')
   assert.equal(await shared.locator('.settings-badge').textContent(), '1 needs you')
-  // Each opens a page, so neither carries an arrow.
-  assert.equal(await devices.locator('.settings-item__chevron').count(), 0)
+  // It opens a page, so it carries no arrow.
   assert.equal(await shared.locator('.settings-item__chevron').count(), 0)
 })
 
-test('a shared-browser guest sees neither row and reads none of their lists', { skip }, async () => {
+test('a shared-browser guest never sees Devices and reads none of its lists', { skip }, async () => {
   const page = await open({ guest: 1 }, PHONE)
   await page.getByText('Colors and layout').waitFor()
   assert.equal(await row(page, 'Devices').count(), 0)
-  assert.equal(await row(page, 'Shared Möbius').count(), 0)
   // Only the guest's own sign-in reaches the Connect routes.
   assert.deepEqual(await connectReads(page), ['POST /api/connect/browser-access/session'])
 })
@@ -60,8 +60,8 @@ test('a deep link opens Devices, and leaving it stops its polling', { skip }, as
   assert.equal(await hostReads(), left)
 })
 
-test('the Shared Möbius row opens its page, and so does its deep link', { skip }, async () => {
-  const page = await open({}, PHONE)
+test('the Shared Möbius row and its deep link open its page, and Back returns to Devices', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
   await row(page, 'Shared Möbius').click()
   await page.getByRole('heading', { name: 'Shared Möbius' }).waitFor()
   await page.getByRole('heading', { name: 'People with access' }).waitFor()
@@ -70,6 +70,8 @@ test('the Shared Möbius row opens its page, and so does its deep link', { skip 
   const linked = await open({ settings: 'shared-mobius' }, PHONE)
   await linked.getByRole('heading', { name: 'Shared Möbius' }).waitFor()
   await linked.getByText('morgan-demo').waitFor()
+  await linked.getByRole('button', { name: 'Back to Devices' }).click()
+  await linked.getByRole('heading', { name: 'Who has access to your Möbius' }).waitFor()
 })
 
 test('Stop runs only once the owner confirms it', { skip }, async () => {
@@ -87,13 +89,6 @@ test('Stop runs only once the owner confirms it', { skip }, async () => {
   await dialog.getByRole('button', { name: 'Stop', exact: true }).click()
   await dialog.waitFor({ state: 'detached' })
   assert.deepEqual(await cancels(), ['POST /api/connect/hosts/h_0000000000000001/commands/c_build/cancel'])
-})
-
-test('people who sign in are a link away, on Shared Möbius', { skip }, async () => {
-  const page = await open({ settings: 'devices' }, PHONE)
-  const access = page.locator('section', { has: page.getByRole('heading', { name: 'Who has access to your Möbius' }) })
-  await access.getByRole('button', { name: 'Shared Möbius' }).click()
-  await page.getByRole('heading', { name: 'People with access' }).waitFor()
 })
 
 test('Full access is given only once the owner confirms it', { skip }, async () => {

@@ -1,7 +1,7 @@
-/* The owner's rows on the Settings overview for Devices (Agents and apps) and
-   Shared Möbius (Accounts): a count, and a badge only for what needs them.
-   Each opens its own page, so neither carries an arrow. A shared-browser
-   guest never sees them (SettingsView: showOwnerAccounts). */
+/* The owner's row for Devices on the Settings overview, and the one for Shared
+   Möbius inside Devices: a count, and a badge only for what needs them. Each
+   opens its own page, so neither carries an arrow. A shared-browser guest
+   never sees them (SettingsView: showOwnerAccounts). */
 import { Desktop, Users } from '@openai/apps-sdk-ui/components/Icon'
 import { devicesSummary, offersNeedingYou, sharedSummary, unreadInvitations } from '../../lib/devices.js'
 import { useDeviceList } from './deviceLists.js'
@@ -30,8 +30,10 @@ const lineOf = (list, describe) => list.data ? describe() : list.status === 'fai
 export function DevicesSummary({ onOpen }) {
   const hosts = useDeviceList('hosts')
   const offers = useDeviceList('offers')
+  // Shared Möbius sits inside Devices, so its invitations count here too.
+  const shared = useDeviceList('shared')
   return <SummaryRow icon={<Desktop {...ICON} />} title="Devices" onOpen={onOpen}
-    summary={lineOf(hosts, () => devicesSummary(hosts.items))} needsYou={offersNeedingYou(offers.data)} />
+    summary={lineOf(hosts, () => devicesSummary(hosts.items))} needsYou={offersNeedingYou(offers.data) + unreadInvitations(shared.items)} />
 }
 
 export function SharedMobiusSummary({ onOpen }) {

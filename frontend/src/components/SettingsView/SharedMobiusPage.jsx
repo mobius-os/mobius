@@ -1,4 +1,4 @@
-/* Settings › Accounts › Shared Möbius: who may use this Möbius from their own
+/* Settings › Devices › Shared Möbius: who may use this Möbius from their own
    browser, and the Möbius others shared with this owner. People with access
    poll while the page is open and Settings is showing; Shared with me reads
    through to mobius.you, so it refreshes once a minute. */

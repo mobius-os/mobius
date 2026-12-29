@@ -1,4 +1,4 @@
-/* Settings › Shared Möbius › People with access: mobius.you accounts invited
+/* Settings › Devices › Shared Möbius › People with access: mobius.you accounts invited
    to use this Möbius in their own browser, with Full access, Invite again and
    Revoke. A revoked row stays while its stop or directory cleanup is still
    unconfirmed, with Retry. */

@@ -1,4 +1,4 @@
-/* Settings › Shared Möbius › Shared with me: other owners' Möbius this
+/* Settings › Devices › Shared Möbius › Shared with me: other owners' Möbius this
    owner's mobius.you account was invited to. Accept agrees, Not now marks an
    invitation read and keeps Accept; Open signs in there. Leave and Decline
    open the sharing Möbius, which asks to confirm and checks the account: the

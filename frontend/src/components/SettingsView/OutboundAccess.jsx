@@ -7,6 +7,7 @@ import { useState } from 'react'
 import { Desktop, Plus } from '@openai/apps-sdk-ui/components/Icon'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { connectionLine, connectionStopped } from '../../lib/devices.js'
+import { SharedMobiusSummary } from './DevicesSummary.jsx'
 import '../ui/Switch.css'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
@@ -151,11 +152,7 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
       <div className="settings-group__head">
         <div className="settings-group__heading devices-heading">
           <h2 className="settings-group__title" id="devices-access-title">Who has access to your Möbius</h2>
-          {/* People who sign in here are a different list, on its own page. */}
-          <p className="settings-group__desc">
-            Other people’s Möbius that can run commands here. People who sign in are under{' '}
-            <button type="button" className="settings-link" onClick={onOpenSharedMobius}>Shared Möbius</button>.
-          </p>
+          <p className="settings-group__desc">People who sign in, and other Möbius that can run commands here.</p>
         </div>
         {!giving && (
           <button type="button" className={`${BUTTON} settings-group__aside`} onClick={() => setGiving(true)} disabled={locked}>
@@ -165,6 +162,8 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
       </div>
       <div className="settings-list">
         {giving && <GiveAccess access={access} pending={pending} agentSupported={agentSupported} onClose={() => setGiving(false)} />}
+        {/* People who sign in here have their own page. */}
+        <SharedMobiusSummary onOpen={onOpenSharedMobius} />
         {sent.map(offer => (
           <SentOffer key={offer.id} offer={offer} disabled={offersPaused || access.settlingWithdrawIds.includes(offer.id)}
             withdrawing={pending.includes(`withdraw:${offer.id}`)} onWithdraw={() => access.withdraw(offer)} />
@@ -174,7 +173,7 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
             agentSupported={agentSupported} access={access} onFullAccess={setFullAccess} onRevoke={revoke} />
         ))}
         {!giving && !sent.length && !outbound.items.length && (
-          <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">{shown ? 'No one else has access to your Möbius.' : outbound.status === 'failed' ? outbound.error?.message : 'Loading…'}</span></div>
+          <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">{shown ? 'No other Möbius can run commands here.' : outbound.status === 'failed' ? outbound.error?.message : 'Loading…'}</span></div>
         )}
       </div>
       {notice && <p className="settings-message" role="status">{notice}</p>}

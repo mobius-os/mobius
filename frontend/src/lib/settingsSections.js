@@ -12,8 +12,8 @@ export const SETTINGS_SECTIONS = Object.freeze([
   'background-agents',
   // Colors and layout, and "Let the agent change Möbius itself".
   'customization',
-  // Whole sub-pages: Agents and apps › Devices (paired devices, and other
-  // Möbius that can control this one), and Accounts › Shared Möbius.
+  // Whole sub-pages: Agents and apps › Devices (paired devices, and who
+  // can use this Möbius), and Shared Möbius inside it (below).
   'devices',
   'github',
   // Accounts › Google: Gmail, Calendar and Drive (connection_managers).

@@ -133,13 +133,14 @@ function overviewRow(Row, lists) {
   return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Row, { onOpen() {} })))
 }
 
-test('the Devices row counts devices and badges only offers waiting for an answer', () => {
+test('the Devices row counts devices and badges offers and invitations waiting for an answer', () => {
   const waiting = overviewRow(DevicesSummary, {
     hosts: { hosts: [{ online: true }, { online: false }] },
     offers: { received: [{ status: 'pending' }], sent: [{ status: 'pending' }] },
+    shared: { instances: [{ status: 'invited', unread: true }, { status: 'accepted', unread: false }] },
   })
   assert.match(waiting, /2 devices · 1 online/)
-  assert.match(waiting, /1 needs you/)
+  assert.match(waiting, /2 need you/)
   assert.doesNotMatch(waiting, /settings-item__chevron/)
 
   const calm = overviewRow(DevicesSummary, { hosts: { hosts: [] }, offers: { received: [], sent: [] } })

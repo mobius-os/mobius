@@ -69,7 +69,7 @@ export function unreadInvitations(instances) {
   return (instances || []).filter(instance => instance.status === 'invited' && instance.unread === true).length
 }
 
-/** The Shared Möbius row on the overview: who can use this one, and what is shared with you. */
+/** The Shared Möbius row inside Devices: who can use this one, and what is shared with you. */
 export function sharedSummary(grants, instances) {
   const people = (grants || []).filter(grant => grant.status !== 'revoked').length
   const shared = (instances || []).length
