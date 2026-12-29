@@ -16,7 +16,7 @@ export function RunningCommand({ command, tail, stopping, locked, onStop }) {
     <div className="devices-block">
       <div className="devices-block__line">
         <div>
-          {command.label && <code className="devices-label" title={command.label}>{command.label}</code>}
+          {command.label && <span className="devices-label" title={command.label}>{command.label}</span>}
           <p className="devices-block__text">{stoppingNow ? 'Stopping…' : `${started}${limit}`}</p>
         </div>
         <button type="button" className={BUTTON} onClick={onStop} disabled={locked || stoppingNow}>Stop</button>
@@ -111,7 +111,7 @@ export function FinishedCommands({ host, commands }) {
             <div className="devices-block__line">
               <div>
                 {/* Only a command its agent described has a name: its own text is never kept. */}
-                {command.label && <span className="devices-block__title">{command.label}</span>}
+                {command.label && <span className="devices-label" title={command.label}>{command.label}</span>}
                 <p className="devices-block__text">{finishedLine(command)}</p>
               </div>
               <button type="button" className={BUTTON} aria-expanded={openId === command.id}

@@ -34,7 +34,7 @@
 .devices-block__text--error { color: var(--danger-text, var(--danger)); }
 .devices-block__line { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
 .devices-block__line > :first-child { min-width: 0; }
-.devices-label { display: block; overflow: hidden; color: var(--text); font: 600 12px/1.4 var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); text-overflow: ellipsis; white-space: nowrap; }
+.devices-label { display: block; overflow: hidden; color: var(--text); font-size: 13px; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Finished commands: one line each; Output opens its page under it. */
 .devices-history { display: grid; margin: 0; padding: 0; list-style: none; }
