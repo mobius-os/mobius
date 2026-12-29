@@ -421,10 +421,16 @@ test('inside the foot cards, lines and the edited row are drawn from the text, a
   const foot = css.match(/\n\.chat__foot \{([^}]*)\}/)?.[1] || ''
   assert.match(foot, /--foot-card-line: color-mix\(in srgb, var\(--text\) 12%, transparent\);/)
   assert.match(foot, /--foot-row-muted: color-mix\(in srgb, var\(--muted\) 70%, var\(--text\)\);/)
-  for (const selector of ['.chat__wait-details', '.chat__goal-plan', '.chat__progress-text']) {
+  // Lines and outlines on the cards take the text tint in the foot and keep the
+  // theme's hairline where the same parts render outside it (saved Goal cards).
+  const line = 'var\\(--foot-card-line, var\\(--border-light\\)\\)'
+  for (const [selector, side] of [['.chat__wait-details', 'border-bottom'], ['.chat__goal-plan', 'border-bottom'],
+    ['.chat__progress-text', 'border-bottom'], ['.chat__archived-restore', 'border'], ['.chat__wait-cancel', 'border'],
+    ['.chat__goal-execution', 'border-top'], ['.chat__goal-helper-question', 'border-left']]) {
     const body = css.match(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`))?.[1] || ''
-    assert.match(body, /border-bottom: 1px solid var\(--foot-card-line\);/, `${selector}: a text-tint line`)
+    assert.match(body, new RegExp(`${side}: 1px solid ${line};`), `${selector}: a text-tint line with a fallback`)
   }
+  assert.doesNotMatch(css, /var\(--foot-card-line\)/, 'every use falls back outside the foot')
   const edited = css.match(/\n\.queued__row--in-composer \{([^}]*)\}/)?.[1] || ''
   assert.match(edited, /background-color: color-mix\(in srgb, var\(--text\) 10%, transparent\);/)
   assert.match(edited, /--muted: var\(--foot-row-muted\);/)
@@ -440,6 +446,7 @@ test('inside the foot cards, lines and the edited row are drawn from the text, a
   // Small error text on the cards uses the theme's readable danger text colour.
   assert.match(css, /\n\.chat__progress-error \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
   assert.match(css, /\n\.chat__wait-error \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
+  assert.match(css, /\n\.queued__rejection \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
 })
 
 test('send, stop and mic stay centred on one line, even with Large text, and bottom-align only beside a tall draft', () => {

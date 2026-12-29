@@ -2830,9 +2830,11 @@
   --composer-glass: color-mix(in srgb, var(--surface-2) 86%, transparent);
   --composer-panel: color-mix(in srgb, var(--surface-2) 86%, var(--bg));
   /* On the panel the theme's hairlines and selection fill nearly vanish, so
-     the Goal, Waiting and queued cards draw their inner lines from the text
-     colour (like the Brain menu). Their grey text darkens on a hovered or
-     opened row, whose fill is darker, so it still reads at 4.5:1. */
+     the Goal, Waiting and queued cards draw their inner lines and outlines
+     from the text colour (like the Brain menu); the same parts drawn outside
+     the foot (saved Goal cards, the walkthrough) fall back to --border-light.
+     Their grey text darkens on a hovered or opened row, whose fill is darker,
+     so it still reads at 4.5:1. */
   --foot-card-line: color-mix(in srgb, var(--text) 12%, transparent);
   --foot-row-muted: color-mix(in srgb, var(--muted) 70%, var(--text));
   position: absolute;
@@ -5100,7 +5102,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   align-items: stretch;
   gap: 12px;
   padding: 10px 12px 12px;
-  border-bottom: 1px solid var(--foot-card-line);
+  border-bottom: 1px solid var(--foot-card-line, var(--border-light));
 }
 
 .chat__wait-detail-list {
@@ -5374,7 +5376,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex: 0 0 auto;
   min-height: 30px;
   padding: 5px 11px;
-  border: 1px solid var(--border-light);
+  border: 1px solid var(--foot-card-line, var(--border-light));
   border-radius: 9px;
   background: transparent;
   color: var(--text);
@@ -5402,7 +5404,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   gap: 6px;
   min-height: 44px;
   padding: 5px 9px;
-  border: 1px solid var(--border-light);
+  border: 1px solid var(--foot-card-line, var(--border-light));
   border-radius: 9px;
   background: transparent;
   color: var(--text);
@@ -5457,7 +5459,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   /* Long saved helper questions scroll here without moving the transcript. */
   overscroll-behavior: contain;
   padding: 1px 0 7px;
-  border-bottom: 1px solid var(--foot-card-line);
+  border-bottom: 1px solid var(--foot-card-line, var(--border-light));
 }
 
 /* A Goal without a plan opens to its whole text; a long one (a pasted brief,
@@ -5470,7 +5472,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  border-bottom: 1px solid var(--foot-card-line);
+  border-bottom: 1px solid var(--foot-card-line, var(--border-light));
 }
 
 /* The plan spans the rail, whose own padding insets its row. */
@@ -6149,19 +6151,19 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .queued__rejection {
   display: block;
   white-space: normal;
-  color: var(--danger);
+  color: var(--danger-text, var(--danger));
   font-size: var(--chat-status-font-size);
   line-height: 1.4;
 }
 
 /* Execution records are secondary evidence, outside the counted work tree. */
-.chat__goal-execution { margin: 8px 10px 4px; border-top: 1px solid var(--border-light); }
+.chat__goal-execution { margin: 8px 10px 4px; border-top: 1px solid var(--foot-card-line, var(--border-light)); }
 .chat__goal-execution summary { padding: 10px 0; cursor: pointer; color: var(--muted); font-size: 12px; }
 .chat__goal-execution summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat__goal-execution p { margin: 0 0 8px; }
 .chat__goal-execution ul { list-style: none; margin: 0; padding: 0; }
 .chat__goal-execution li { display: flex; flex-direction: column; gap: 2px; padding: 6px 0; font-size: 12px; overflow-wrap: anywhere; }
-.chat__goal-helper-question { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; padding-left: 8px; border-left: 1px solid var(--border-light); }
+.chat__goal-helper-question { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; padding-left: 8px; border-left: 1px solid var(--foot-card-line, var(--border-light)); }
 .chat__goal-execution .chat__goal-helper-question p { margin: 0; white-space: pre-wrap; color: var(--text); }
 
 .chat__dependency-backlinks, .qcard__related-work {
