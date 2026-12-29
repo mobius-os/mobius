@@ -69,6 +69,7 @@ _HAND_BUILT = (
   (re.compile(r"<dialog\b|" + _TAG + r"role=[\"'](?:alert)?dialog[\"']"), "a dialog or sheet", "Modal / BottomSheet / ConfirmDialog"),
   (re.compile(_TAG + r"role=[\"']switch[\"']"), "a switch", "Switch"),
   (re.compile(_TAG + r"role=[\"']menu[\"']"), "a menu", "DropdownMenu"),
+  (re.compile(r"<select\b"), "a picker (the browser puts its arrow against the right edge, whatever the padding)", "Select"),
   (re.compile(_TAG + r"className=(?:\{[^{}\"'`]*)?[\"'`][^\"'`]*\b[tT]oast\b"), "a toast", "useToast"),
 )
 

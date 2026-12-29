@@ -544,12 +544,44 @@ are an example, not a default.
 /* /mobius-ui:Input */
 ```
 
+### 7a. Picker (`ma-select`) — with its own arrow
+
+```jsx
+<select className="ma-select" value={v} onChange={(e) => set(e.target.value)}>…</select>
+```
+
+```css
+/* mobius-ui:Picker — app-owned (no sync owed). */
+.ma-select {
+  appearance: none; width: auto; max-width: 100%; min-height: 36px; padding: 0 32px 0 14px;
+  border: 1px solid var(--border); border-radius: 8px; color: var(--text);
+  background: linear-gradient(45deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 17px center / 6px 6px no-repeat,
+    linear-gradient(135deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 12px center / 6px 6px no-repeat, var(--surface);
+  font: 500 14px/1.2 var(--font); text-overflow: ellipsis; cursor: pointer;
+}
+.ma-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ma-select:disabled { opacity: 0.5; cursor: default; }
+@media (pointer: coarse) { .ma-select { font-size: 16px; } }   /* stops iOS zooming in on focus */
+/* /mobius-ui:Picker */
+```
+
+A `<select>` that keeps the browser's own arrow shows it hard against the right
+edge: the browser ignores the padding when it places it. Always set
+`appearance: none`, draw the arrow, and keep the right padding for it. A later
+`background:` shorthand on the same element removes the arrow; change
+`background-color` instead. In a settings row the label sits at the left and the
+picker, as wide as its content, at the right. The kit's `Select` has its own
+arrow but fills its field: in a settings row give it a class with `width: auto`
+and `min-height: 36px`.
+
 ---
 
-## 8. Segmented control (`ma-seg`) — one shape, two active styles
+## 8. Segmented control (`ma-seg`) — a slim switch between two values
 
-For a pick-one setting or a small mode toggle. The app's own pages or views are
-text tabs: use the kit's `Tabs`.
+For a setting with exactly two short values, or a small mode toggle; three or
+more values are a picker (§7a). Use the kit's `SegmentedControl`; this block is
+for an app that draws its own. The app's own pages or views are text tabs
+(`Tabs`).
 
 ```jsx
 <div className="ma-seg" role="group" aria-label="Units">
@@ -565,25 +597,22 @@ text tabs: use the kit's `Tabs`.
 ```css
 /* mobius-ui:Segmented — app-owned (no sync owed). */
 .ma-seg {
-  display: inline-flex; gap: 2px; height: 44px;
-  background: var(--surface-2, var(--surface)); border: 0; border-radius: 10px;
-  box-shadow: inset 0 0 0 1px var(--border);
+  display: inline-flex; gap: 2px; padding: 3px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
 }
 .ma-seg-btn {
-  box-sizing: border-box; min-height: 44px; padding: 6px 14px; border: 0; border-radius: 7px;
-  background: transparent; color: var(--muted); font-family: var(--font);
-  font-size: 13px; font-weight: 650; cursor: pointer; transition: background 0.15s, color 0.15s;
+  position: relative; min-height: 32px; padding: 4px 12px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--muted); font: 500 13px var(--font); white-space: nowrap; cursor: pointer;
 }
+.ma-seg-btn.is-active { background: var(--surface-2); color: var(--text); font-weight: 600; }
+.ma-seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (any-pointer: coarse) { .ma-seg-btn::after { content: ""; position: absolute; inset: -6px 0; } }
 @media (hover: hover) { .ma-seg-btn:hover { color: var(--text); } }
-.ma-seg-btn.is-active { background: var(--bg); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18); }
-.ma-seg.is-tinted .ma-seg-btn.is-active { background: color-mix(in srgb, var(--text) 12%, transparent); color: var(--text); box-shadow: none; }
 /* /mobius-ui:Segmented */
 ```
 
-Default active is the subtle raised chip (theme-safe on any accent); opt into
-`.ma-seg.is-tinted` for a flat ink tone instead. Selection is never purple and
-never the primary button's fill, or the current view reads as a button to
-press.
+The current choice is a quiet neutral fill plus weight. It is never purple and
+never the primary button's fill, or it reads as a button to press.
 
 ### 8a. Filter bubbles (`ma-bubble`) — changing what the list below shows
 

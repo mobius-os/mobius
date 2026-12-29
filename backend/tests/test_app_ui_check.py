@@ -78,6 +78,7 @@ def test_the_usual_ways_of_writing_a_hand_built_part_are_seen():
   cases = {
     "`SearchField`": '<input value={q} onChange={e => setQ(e.target.value)} placeholder="Search" />',
     "10px text": "<p style={{ fontSize: 10 }}>Late</p>",
+    "`Select`": '<select className="x"><option>A</option></select>',
     "`DropdownMenu`": '<div onKeyDown={e => move(e)}\n role="menu" />',
     "`useToast`": "<div className={`toast ${tone}`} />",
     "Modal / BottomSheet": '{/* <dialog> */}<dialog open /> {/* mobius-ui: allow */}\n<dialog open />',

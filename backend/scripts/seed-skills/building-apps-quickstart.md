@@ -159,7 +159,9 @@ What a tap does decides which control it is:
   bubble (`app-component-shapes.md` §8a; the kit has no part for it);
 - it opens another page or view of the app: a text tab (`Tabs`);
 - it does something: a compact button as wide as its label (`Button`);
-- it changes a setting: a `Switch`, `Select` or `SegmentedControl`.
+- it changes a setting: a `Switch` for on or off, a `SegmentedControl` for two
+  values, a `Select` for three or more. The kit's `Select` draws its own arrow; a
+  plain `<select>` shows the browser's against the right edge.
 
 Use a kit part wherever one fits; do not rebuild a header, button, search
 field, list row, tab bar, sheet or toast by hand. Write your own markup and
