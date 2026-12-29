@@ -323,6 +323,15 @@ async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
     path: project_versions.revision_of(book.texts[path].encode("utf-8")) if path in book.texts else None
     for path in files
   }
+  # What the model writes may repeat any note it was shown, so beside one that
+  # came with the project all of it waits for the owner's review.
+  data_dir, written = Path(get_settings().data_dir), [path for path, text in files.items() if text]
+  own = await asyncio.to_thread(
+    project_knowledge.all_filed, data_dir, work.project_id,
+    {note.path for note in book.notes} | {path for path, text in book.texts.items() if text},
+  )
+  if not own:
+    await asyncio.to_thread(project_knowledge.forget_filed, data_dir, work.project_id, written)
   _txn, outcomes = await pm.apply_changeset(
     project_id=work.project_id, root=work.root, actor_key=ACTOR_KEY, display_name=ACTOR_NAME,
     recheck=partial(_require_readable, work),
@@ -332,9 +341,9 @@ async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
     ) for path, text in files.items()],
   )
   left = [outcome.path for outcome in outcomes if outcome.result in pm.NOT_MADE]
-  started = [path for path, text in files.items() if text and not book.texts.get(path) and path not in left]
-  if started:
-    await asyncio.to_thread(project_knowledge.add_filed, Path(get_settings().data_dir), work.project_id, started)
+  started = [path for path in written if not book.texts.get(path) and path not in left]
+  if own and started:
+    await asyncio.to_thread(project_knowledge.add_filed, data_dir, work.project_id, started)
   await asyncio.to_thread(_announce, work.project_id, outcomes, set(files))
   if left:
     raise Unusable(f"could not write {left}")

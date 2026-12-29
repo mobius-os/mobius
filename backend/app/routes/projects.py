@@ -22,6 +22,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -3801,12 +3802,18 @@ async def pull_project_git_remote(
   owner: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
+  from app import project_knowledge
   project = _live_project(db, project_id)
   _require_project_github_connection()
   root = _project_root(project)
   with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(root)):
-      result = await settled.run_settled(project_git.pull_project, root, body.expected_head)
+      result = await settled.run_settled(
+        project_git.pull_project, root, body.expected_head,
+        before_replacing=partial(
+          project_knowledge.forget_filed, Path(get_settings().data_dir), project.id,
+        ),
+      )
   project.updated_at = now_naive_utc()
   change = append_project_change(
     db,

@@ -37,7 +37,7 @@ import selectors
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -48,6 +48,7 @@ from app import github_auth
 _GIT_TIMEOUT_SECONDS = 5
 _STATUS_OUTPUT_MAX = 512 * 1024
 _DIFF_OUTPUT_MAX = 1024 * 1024
+_CHANGED_PATHS_MAX = 32 * 1024 * 1024
 _CHANGE_LIMIT = 1000
 _LINE_LIMIT = 5000
 _HUNK_RE = re.compile(
@@ -660,8 +661,13 @@ def fetch_project(root: Path) -> dict:
   return project_remote_status(root)
 
 
-def pull_project(root: Path, expected_head: str | None = None) -> dict:
-  """Fast-forward a clean project; never merge, rebase, or discard work."""
+def pull_project(
+  root: Path, expected_head: str | None = None, *,
+  before_replacing: Callable[[list[str]], None] = lambda _paths: None,
+) -> dict:
+  """Fast-forward a clean project; never merge, rebase, or discard work.
+  ``before_replacing`` is told every path the pull adds, changes or removes,
+  before it does."""
   context = _owned_context(root)
   status = project_remote_status(root)
   if status["dirty"]:
@@ -678,8 +684,20 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
     return status
   if not tracking_ref:
     raise GitProjectError("Choose an upstream branch before pulling.")
+  before_replacing(_changed_paths(context, tracking_ref))
   _run_git_write(context.repo, "merge", "--ff-only", tracking_ref, timeout=60)
   return project_remote_status(root)
+
+
+def _changed_paths(context: _GitContext, revision: str) -> list[str]:
+  """Every path that differs between the last commit and ``revision``."""
+  code, output, truncated = _run_git(
+    context.repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "HEAD", revision, "--",
+    limit=_CHANGED_PATHS_MAX,
+  )
+  if code != 0 or truncated:
+    raise GitProjectError("Git could not list what this pull would change.")
+  return [path.decode("utf-8", "surrogateescape") for path in output.split(b"\0") if path]
 
 
 def push_project(

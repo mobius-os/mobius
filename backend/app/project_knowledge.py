@@ -120,15 +120,18 @@ def load_state(data_root: Path, project_id: str) -> dict:
 _STATE_LOCK = threading.Lock()
 
 
-def _update_state(data_root: Path, project_id: str, *, filed: Iterable[str] = (), **changes: bool) -> None:
-  """Save one choice, or more ``filed`` paths, and keep the others, also one
-  made at the same moment."""
+def _update_state(
+  data_root: Path, project_id: str, *,
+  filed: Callable[[frozenset[str]], Iterable[str]] | None = None, **changes: bool,
+) -> None:
+  """Save one choice, or what ``filed`` makes of the filed paths, and keep the
+  others, also one made at the same moment."""
   directory = state_dir(data_root, project_id)
   directory.mkdir(parents=True, exist_ok=True)
   with _STATE_LOCK:
     state = {**load_state(data_root, project_id), **changes}
-    if filed:
-      state["filed"] = sorted({*state.get("filed", ()), *filed})
+    if filed is not None:
+      state["filed"] = sorted(filed(frozenset(state.get("filed", ()))))
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
       json.dump(state, handle, indent=2, sort_keys=True)
@@ -160,7 +163,22 @@ def add_filed(data_root: Path, project_id: str, paths: Iterable[str]) -> None:
   """Remember notes that Möbius itself started here (``project_filing``). They
   did not come with an outside project, so they are never what withholds its
   knowledge. Kept by path, so correcting one changes nothing."""
-  _update_state(data_root, project_id, filed=paths)
+  started = set(paths)
+  _update_state(data_root, project_id, filed=lambda filed: filed | started)
+
+
+def all_filed(data_root: Path, project_id: str, paths: Iterable[str]) -> bool:
+  return set(paths) <= set(load_state(data_root, project_id).get("filed", ()))
+
+
+def forget_filed(data_root: Path, project_id: str, paths: Iterable[str]) -> None:
+  """These files are about to hold what someone else wrote: a pull replaces
+  them, or filing merges notes that came with the project into them. Of pulls
+  only Möbius's own says so: text that a ``git pull`` in a terminal writes over
+  a filed note is not noticed."""
+  replaced = set(paths)
+  if replaced.intersection(load_state(data_root, project_id).get("filed", ())):
+    _update_state(data_root, project_id, filed=lambda filed: filed - replaced)
 
 
 def forget_history_of_filed_chat(db, data_root: Path, project: Project, chat: Chat) -> None:
