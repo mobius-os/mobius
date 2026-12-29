@@ -1263,13 +1263,20 @@ def _readable_by_agent(db: Session, chat_id: str):
   return _written_in_room(room) if room else true()
 
 
+def read_by_another(db: Session, chat_id: str, reader: str | None) -> bool:
+  """Whether ``reader`` (``Principal.embed_reader``) has another person's chat
+  open. The notes its transcript keeps are then left out as well
+  (``peer_message.without_notes``)."""
+  return reader is not None and reader != person_of(db, chat_id)
+
+
 def _shown_with_chat(db: Session, chat_id: str, reader: str | None = None):
   """The notes people may read with the chat: in a project member's own chat
   only those its agent may, else any. ``reader`` is whoever opened it
   (``Principal.embed_reader``): sharing a chat shares nothing of the author's
   other chats, so another person reads less (``_shown_to_another``)."""
   from app import project_guest_chats
-  if reader is not None and reader != person_of(db, chat_id):
+  if read_by_another(db, chat_id, reader):
     return _shown_to_another(db, chat_id, reader)
   if project_guest_chats.member_of(db, chat_id) is None:
     return true()
@@ -1279,7 +1286,8 @@ def _shown_with_chat(db: Session, chat_id: str, reader: str | None = None):
 def _shown_to_another(db: Session, chat_id: str, reader: str):
   """Of a shared chat's notes, those the project's agent screen would show
   ``reader`` (``project_activity_snapshot``): sent within the project, with no
-  end in a chat that does not exist to them."""
+  end in a chat that does not exist to them. Never one the chat's own agent
+  may not read."""
   message = models.AgentCoordinationMessage
   project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
   if project_id is None:
@@ -1297,7 +1305,7 @@ def _shown_to_another(db: Session, chat_id: str, reader: str):
   # unchecked, and waits for the next one.
   shown = ends - _hidden_from(db, reader, list(ends), _delegations_above(db, ends))
   return and_(
-    within_project, message.from_chat_id.in_(shown),
+    _readable_by_agent(db, chat_id), within_project, message.from_chat_id.in_(shown),
     or_(message.to_chat_id.is_(None), message.to_chat_id.in_(shown)),
   )
 

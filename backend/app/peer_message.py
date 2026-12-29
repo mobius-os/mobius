@@ -17,6 +17,7 @@ from app.agent_coordination import (
   MESSAGE_DELIVERIES as _DELIVERIES,
   MESSAGE_KINDS as _KINDS,
 )
+from app.continuations import PEER_MESSAGE_WAKE_KIND
 
 
 CLAUDE_SEND_TOOL = "mcp__mobius_control__send_agent_message"
@@ -54,6 +55,11 @@ _DEFAULT_KIND = "note"
 # Kind taxonomy is owned by the coordination domain; import it so a new kind
 # there can never be silently downgraded here.
 _SEND_TOOLS = frozenset((CLAUDE_SEND_TOOL, CODEX_SEND_TOOL))
+# Calls whose results name other chats or quote their notes.
+_ABOUT_OTHER_CHATS = _SEND_TOOLS | {
+  f"{server}{name}" for server in ("mcp__mobius_control__", "mobius_control:")
+  for name in ("list_agents", "read_more", "claim_agent_work")
+}
 _STATUSES = frozenset((
   STATUS_SENDING, STATUS_READING, STATUS_SENT, STATUS_RECEIVED,
   STATUS_EMPTY, STATUS_FAILED,
@@ -73,6 +79,54 @@ def peer_message_from_call(tool_name: Any) -> dict | None:
   if direction == DIRECTION_SEND:
     return {"direction": DIRECTION_SEND, "status": STATUS_SENDING}
   return None
+
+
+def without_notes(value: Any) -> Any:
+  """Messages, blocks or a live event as someone else than the chat's author
+  reads them (``agent_coordination.read_by_another``).
+
+  A transcript keeps its own copies of notes, named for the author: the hidden
+  row that delivered one, a card's names, and the results of calls about other
+  chats. The notes this reader may see come with the chat's activity instead.
+  Rows and blocks stay, so positions in the transcript hold."""
+  if isinstance(value, list):
+    return [without_notes(item) for item in value]
+  if not isinstance(value, dict):
+    return value
+  shown = {key: without_notes(item) for key, item in value.items()}
+  if shown.get("hidden") and shown.get("kind") == PEER_MESSAGE_WAKE_KIND:
+    shown["content"] = ""
+  marker = shown.get("peer_message")
+  if isinstance(marker, dict):
+    # A failed card's reason quotes the call's result, left out below.
+    shown["peer_message"] = {
+      key: [] if key in ("peers", "notes") else item
+      for key, item in marker.items() if key != "reason"
+    }
+  if shown.get("tool") in _ABOUT_OTHER_CHATS and "output" in shown:
+    shown["output"] = ""
+    shown.pop("output_truncated", None)
+  return shown
+
+
+def calls_about_other_chats(value: Any) -> set[str]:
+  """The ids of the calls in ``value`` whose results ``without_notes`` leaves
+  out, for a result that is sent apart from its call."""
+  if isinstance(value, list):
+    return set().union(*(calls_about_other_chats(item) for item in value))
+  if not isinstance(value, dict):
+    return set()
+  own = {value.get("tool_use_id")} if value.get("tool") in _ABOUT_OTHER_CHATS else set()
+  return own.union(*(calls_about_other_chats(value.get(key)) for key in ("blocks", "items", "sealed_items")))
+
+
+def event_without_notes(event: dict, calls: set[str]) -> dict:
+  """``without_notes`` for one event of a live stream. ``calls`` holds that
+  stream's calls about other chats: a result names only its call."""
+  calls |= calls_about_other_chats(event)
+  if event.get("type") == "tool_output" and event.get("tool_use_id") in calls:
+    event = {**event, "content": ""}
+  return without_notes(event)
 
 
 def _clip(value: Any, limit: int) -> str:

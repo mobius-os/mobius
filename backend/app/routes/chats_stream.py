@@ -2399,6 +2399,14 @@ async def stream_chat(
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )
 
+  from app.agent_coordination import read_by_another
+  from app.peer_message import event_without_notes
+  another = await run_settled(read_by_another, db, chat_id, principal.embed_reader)
+  calls: set[str] = set()
+
+  def shown(event: dict) -> str:
+    return _sse(event_without_notes(event, calls) if another else event)
+
   # Release the DB connection before the stream loop. Like the shell SSE
   # in notify.py, this StreamingResponse would otherwise pin a pooled
   # connection for the whole life of the stream (FastAPI defers get_db's
@@ -2454,11 +2462,11 @@ async def stream_chat(
       if not embed_session_active():
         return
       if snapshot_state is not None:
-        yield _sse({"type": "stream_snapshot", **snapshot_state})
+        yield shown({"type": "stream_snapshot", **snapshot_state})
       # Send all events buffered before this client connected.
       has_done = False
       for event in catch_up:
-        yield _sse(event)
+        yield shown(event)
         if event.get("type") == "done":
           has_done = True
 
@@ -2502,7 +2510,7 @@ async def stream_chat(
         if event is None:
           break
 
-        yield _sse(event)
+        yield shown(event)
 
         if event.get("type") == "done":
           break
