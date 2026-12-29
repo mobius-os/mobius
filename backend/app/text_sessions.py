@@ -42,7 +42,8 @@ no longer one to edit together.
 
 A checkpoint the room members are given refuses
 (``project_member_storage``: a member's typing it will not take as it
-stands; its routes say why) leaves the session held (``_hold``): the
+stands; its routes say why), or that the write path cannot make yet
+(``_NOT_MADE``), leaves the session held (``_hold``): the
 typing stays stored and pending, never marked as written, and is tried again
 every ``CHECKPOINT_MAX_S`` and by recovery. Its editors are told and stop
 editing together; each keeps its own typing on top as an unsaved draft
@@ -700,7 +701,10 @@ async def _write_checkpoint(session: Session, *, saver: tuple[str, str] | None =
     await asyncio.to_thread(_keep_refused, session, content)
     _fail(session)
     return
-  if outcome.result in (pm.BLOCKED, pm.NO_ROOM):
+  if outcome.result in _NOT_MADE:
+    # Nothing was written: held like a storage refusal, so the typing is
+    # never marked as written (or pruned) and its editors are told.
+    _hold(session, *_NOT_MADE[outcome.result])
     return
   # Landed: released before anyone hears of the write, so an editor that
   # reads the file on hearing of it is told nothing is held any more.
@@ -726,6 +730,16 @@ async def _write_checkpoint(session: Session, *, saver: tuple[str, str] | None =
   if landed != session.text:
     await _adopt(session, landed)
   await asyncio.to_thread(_save_checkpoint, session)
+
+
+# Write-path outcomes that wrote nothing but may land later
+# (``project_mutations``), and the ``held`` code and message each leaves the
+# session with.
+_NOT_MADE = {
+  "blocked": ("blocked", "A folder stands where this file goes, so the shared typing is not saved yet."),
+  "no_room": ("storage_low", "There is not enough room to keep the version this would replace, "
+                             "so the shared typing is not saved yet."),
+}
 
 
 def _keep_refused(session: Session, content: bytes) -> None:
