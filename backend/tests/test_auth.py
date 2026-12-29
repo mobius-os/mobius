@@ -998,6 +998,7 @@ def test_providers_models_returns_known_models_on_missing_creds(
   ]
   codex_ids = [m["id"] for m in body["codex"]]
   assert codex_ids == [
+    "gpt-6.2-sol", "gpt-6.1-terra",
     "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
   ]
   assert set(claude_ids) == set(KNOWN_MODELS["claude"]) - DEFAULT_HIDDEN_MODELS["claude"]

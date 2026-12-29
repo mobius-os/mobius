@@ -17,7 +17,7 @@ from app.chat_writer import create_chat
 
 from fastapi.responses import JSONResponse
 
-from app import models
+from app import models, providers
 from test_app_fixtures import create_local_app
 
 
@@ -510,7 +510,7 @@ def test_app_chat_patch_can_set_provider_before_assistant_turns(
   assert r.status_code == 200, r.text
   row = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
   assert row.provider == "codex"
-  assert row.agent_settings_json["model"] == "gpt-5.6-sol"
+  assert row.agent_settings_json["model"] == providers.default_model("codex")
   assert row.session_id is None
 
 
