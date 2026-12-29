@@ -41,6 +41,29 @@ test('copying a quoted draft gives its text ready to paste, without quote marker
   }
 })
 
+test('a quote gets its button once it has words, and a finger can tell it from a code block\'s', { skip }, async () => {
+  const context = await shell.browser.newContext({ viewport: { width: 390, height: 900 }, hasTouch: true, isMobile: true })
+  const page = await context.newPage()
+  try {
+    await page.goto(`${shell.origin}/shell/`)
+    await page.waitForFunction(() => window.tableFixture, null, { timeout: 60000 })
+    await page.evaluate(() => window.tableFixture.show('>'))
+    await page.locator('.md-blockquote').waitFor()
+    assert.equal(await page.locator(COPY).count(), 0, 'nothing to copy yet')
+    await show(page, '> Run:\n>\n> ```\n> npm test\n> ```')
+    const [code, quote] = await page.evaluate(() => [...document.querySelectorAll('.md-block-copy')].map(button => {
+      const { top, bottom } = button.getBoundingClientRect()
+      // Offsets count from inside the button's border.
+      const reach = -parseFloat(getComputedStyle(button, '::after').top) - button.clientTop
+      return { top: top - reach, bottom: bottom + reach }
+    }))
+    assert.ok(quote.bottom - quote.top >= 44, 'a finger-sized target')
+    assert.ok(code.bottom <= quote.top, `the two targets do not overlap (${code.bottom} against ${quote.top})`)
+  } finally {
+    await context.close()
+  }
+})
+
 for (const width of [360, 1280]) {
   test(`the button never covers a quote's words, whatever ends it (${width}px)`, { skip }, async () => {
     const { context, page } = await open(width)

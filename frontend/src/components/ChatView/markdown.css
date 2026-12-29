@@ -275,11 +275,9 @@
 
 /* The copy button sits in the margin paragraphs keep on the right. A closing
    list keeps that margin too; anything wider (a code block, a table, a quote)
-   leaves the button a row of its own. */
+   leaves the button a row of its own, clear of a code block's own button. */
 .md-blockquote > .md-list:has(+ .md-block-copy) { padding-right: 32px; }
-.md-blockquote > :not(.md-paragraph, .md-heading, .md-list):has(+ .md-block-copy) { margin-bottom: 28px; }
-.md-blockquote .md-blockquote > .md-block-copy { display: none; }
-.md-blockquote .md-blockquote > :has(+ .md-block-copy) { margin-bottom: 0; }
+.md-blockquote > :not(.md-paragraph, .md-heading, .md-list):has(+ .md-block-copy) { margin-bottom: 40px; }
 
 /* Tailwind v4 Preflight zeroes `list-style` on every ul/ol — without
    restoring it here, our markdown lists render bullet- and number-less.

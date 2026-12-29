@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, memo } from 'react'
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import DOMPurify from 'dompurify'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
@@ -301,21 +301,27 @@ function copyQuote(quote, markdown) {
   return writeClipboard({ plainText: plainTextFromFragment(range.cloneContents()), markdown })
 }
 
+/** Set inside a quote: a quote in it is copied with it. */
+const InsideQuote = createContext(false)
+
 export function BlockQuote({ token, onInternalNav, mediaDimensions, allowAppBlocks = false }) {
+  // Only in the owner's assistant replies, like the other extras, and only
+  // once a quote still being written has something to copy.
+  const copyable = !useContext(InsideQuote) && allowAppBlocks && !!token.text?.trim()
   return (
     <blockquote className="md-blockquote">
-      {token.tokens?.map((child, i) => (
-        <BlockToken
-          key={i}
-          token={child}
-          onInternalNav={onInternalNav}
-          mediaDimensions={mediaDimensions}
-          allowAppBlocks={allowAppBlocks}
-        />
-      ))}
-      {/* Only in the owner's assistant replies, like the other extras; a quote
-          inside a quote is copied with it (markdown.css hides its button). */}
-      {allowAppBlocks && (
+      <InsideQuote.Provider value>
+        {token.tokens?.map((child, i) => (
+          <BlockToken
+            key={i}
+            token={child}
+            onInternalNav={onInternalNav}
+            mediaDimensions={mediaDimensions}
+            allowAppBlocks={allowAppBlocks}
+          />
+        ))}
+      </InsideQuote.Provider>
+      {copyable && (
         <BlockCopyButton label="Copy text" copy={button => copyQuote(button.parentNode, token.text)} />
       )}
     </blockquote>
