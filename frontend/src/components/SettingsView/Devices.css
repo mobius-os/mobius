@@ -26,7 +26,7 @@
 
 /* An expanded row's details: blocks one under another, each with a quiet
    title, separated by space rather than more lines. */
-.devices-details { display: grid; gap: 18px; padding: 2px 16px 16px 62px; }
+.devices-details { display: grid; gap: 18px; padding: 12px 16px 16px 62px; }
 .devices-block { display: grid; gap: 8px; min-width: 0; }
 .devices-block__title { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.35; }
 .devices-block__text { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
@@ -60,15 +60,20 @@
 /* A row's trailing Full access switch reads as one control with its label. */
 .devices-switch { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; }
 
+/* A group's heading and helper line shrink beside its button, and give it
+   its own line only when less than 16rem would be left for them. */
+.devices-heading { flex: 1 1 16rem; }
+
 /* A device's name and status stay whole beside a badge: they wrap, never clip. */
 .devices-row > .settings-item .settings-item__title { white-space: normal; overflow-wrap: anywhere; }
 
 @container settings (max-width: 400px) {
-  .devices-details { padding: 2px 14px 14px; }
+  .devices-details { padding: 12px 14px 14px; }
   .devices-command__row,
   .devices-form__line { flex-direction: column; align-items: stretch; }
+  /* Every Copy and form button spans the column, never centred at its own width. */
   .devices-command__row > .settings__btn,
-  .devices-form__line > .settings__btn { min-height: 44px; width: 100%; }
+  .devices-form__line > .settings__btn { align-self: stretch; min-height: 44px; width: 100%; }
 }
 
 @supports (-webkit-touch-callout: none) {

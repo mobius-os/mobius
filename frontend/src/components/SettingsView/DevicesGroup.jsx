@@ -1,5 +1,5 @@
-/* Settings › Devices › Your computers: the paired list, adding one (which
-   opens its row on the pairing command), and every action on a computer. */
+/* Settings › Devices › Devices you control: the paired list, adding one
+   (which opens its row on the pairing command), and every action on a device. */
 import { useEffect, useState } from 'react'
 import { Plus } from '@openai/apps-sdk-ui/components/Icon'
 import { apiFetch } from '../../api/client.js'
@@ -7,11 +7,11 @@ import { commandPath, removalOf } from '../../lib/devices.js'
 import DeviceRow from './DeviceRow.jsx'
 import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
-const DEFAULT_NAME = 'My computer'
+const DEFAULT_NAME = 'My device'
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 const json = body => ({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
-function AddComputer({ adding, locked, onAdd, onCancel }) {
+function AddDevice({ adding, locked, onAdd, onCancel }) {
   const [name, setName] = useState(DEFAULT_NAME)
   return (
     <form className="settings-item settings-item--block devices-form" onSubmit={event => { event.preventDefault(); onAdd(name.trim() || DEFAULT_NAME) }}>
@@ -27,12 +27,12 @@ function AddComputer({ adding, locked, onAdd, onCancel }) {
   )
 }
 
-export default function ComputersGroup({ hosts, tails, action, confirm }) {
+export default function DevicesGroup({ hosts, tails, action, confirm }) {
   const [adding, setAdding] = useState(false)
   const [expandedId, setExpandedId] = useState(null)
-  // Pairing commands shown this visit, by computer: { [id]: pairing }.
+  // Pairing commands shown this visit, by device: { [id]: pairing }.
   const [pairings, setPairings] = useState({})
-  // The latest runner update result per computer: { [id]: result }.
+  // The latest runner update result per device: { [id]: result }.
   const [updates, setUpdates] = useState({})
   const locked = hosts.status !== 'ready'
   const { run, pending } = action
@@ -44,14 +44,14 @@ export default function ComputersGroup({ hosts, tails, action, confirm }) {
     setPairings(current => ({ ...current, [id]: pairing }))
   }, replace ? 'Couldn’t make a new pairing command.' : 'Couldn’t show the pairing command.')
 
-  // An unpaired computer's row opens on its command; a paired one no longer needs it.
+  // An unpaired device's row opens on its command; a paired one no longer needs it.
   const expanded = hosts.items.find(host => host.id === expandedId)
   useEffect(() => {
     if (expanded && !expanded.paired && !pairings[expanded.id]) showPairing(expanded.id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expanded?.id, expanded?.paired])
 
-  const add = name => run('add-computer', async () => {
+  const add = name => run('add-device', async () => {
     const response = await apiFetch('/connect/hosts', { method: 'POST', ...json({ name }) })
     if (!response.ok) throw await serverRefusal(response)
     const pairing = await response.json()
@@ -59,7 +59,7 @@ export default function ComputersGroup({ hosts, tails, action, confirm }) {
     setAdding(false)
     setExpandedId(pairing.id)
     await hosts.reload()
-  }, 'Couldn’t add this computer.')
+  }, 'Couldn’t add this device.')
 
   const remove = async host => {
     const removal = removalOf(host)
@@ -71,7 +71,7 @@ export default function ComputersGroup({ hosts, tails, action, confirm }) {
       hosts.update(items => items.filter(item => item.id !== host.id))
       setExpandedId(null)
       await hosts.reload()
-    }, host.online ? 'Couldn’t disconnect this computer.' : 'Couldn’t remove this computer.')
+    }, host.online ? 'Couldn’t disconnect this device.' : 'Couldn’t remove this device.')
   }
 
   // Resolves to the failure to show beside the name, or '' when saved.
@@ -84,7 +84,7 @@ export default function ComputersGroup({ hosts, tails, action, confirm }) {
         const saved = await response.json()
         hosts.update(items => items.map(item => item.id === host.id ? { ...item, name: saved.name || name } : item))
       } catch (cause) {
-        failed = failureMessage(cause, 'Couldn’t rename this computer.')
+        failed = failureMessage(cause, 'Couldn’t rename this device.')
       }
     })
     return failed
@@ -102,7 +102,7 @@ export default function ComputersGroup({ hosts, tails, action, confirm }) {
     }, 'Couldn’t stop this command.')
   }
 
-  // An update reports its outcome in the computer's own details, not the page's message.
+  // An update reports its outcome in the device's own details, not the page's message.
   const update = async host => {
     if (!await confirm({
       title: `Update the runner on ${host.name}?`, message: 'It restarts once the update is installed; commands running there keep going.',
@@ -129,21 +129,21 @@ export default function ComputersGroup({ hosts, tails, action, confirm }) {
   }
 
   return (
-    <section className="settings-group" aria-labelledby="devices-computers-title">
+    <section className="settings-group" aria-labelledby="devices-controlled-title">
       <div className="settings-group__head">
-        <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="devices-computers-title">Your computers</h2>
+        <div className="settings-group__heading devices-heading">
+          <h2 className="settings-group__title" id="devices-controlled-title">Devices you control</h2>
           <p className="settings-group__desc">Agents can run commands on these.</p>
         </div>
         {hosts.data && !adding && (
           <button type="button" className={`${BUTTON} settings-group__aside`} onClick={() => setAdding(true)} disabled={locked}>
-            <Plus width={15} height={15} aria-hidden="true" />Add computer
+            <Plus width={15} height={15} aria-hidden="true" />Add device
           </button>
         )}
       </div>
       {hosts.data ? (
         <div className="settings-list">
-          {adding && <AddComputer adding={pending.includes('add-computer')} locked={locked} onAdd={add} onCancel={() => setAdding(false)} />}
+          {adding && <AddDevice adding={pending.includes('add-device')} locked={locked} onAdd={add} onCancel={() => setAdding(false)} />}
           {hosts.items.map(host => (
             <DeviceRow key={host.id} host={host} expanded={expandedId === host.id}
               onToggle={() => setExpandedId(current => current === host.id ? null : host.id)}
@@ -153,7 +153,7 @@ export default function ComputersGroup({ hosts, tails, action, confirm }) {
               onRename={name => rename(host, name)} onReplacePairing={() => showPairing(host.id, true)} />
           ))}
           {!adding && !hosts.items.length && (
-            <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">No computers yet. Add one to let agents work on it.</span></div>
+            <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">No devices yet. Add one to let agents work on it.</span></div>
           )}
         </div>
       ) : (

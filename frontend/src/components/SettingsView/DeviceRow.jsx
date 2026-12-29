@@ -1,4 +1,4 @@
-/* One paired computer in Settings › Devices: its summary is always visible,
+/* One paired device in Settings › Devices: its summary is always visible,
    and the row expands in place (the arrow) to what it is running and ran, its
    runner update, renaming and disconnecting, or, before it pairs, its pairing
    command. */
@@ -17,16 +17,16 @@ function pairingDeadline(expiresAt) {
 }
 
 function Pairing({ pairing, locked, onReplace }) {
-  // The computer being paired is often not this one, so the browser's own
+  // The device being paired is often not this one, so the browser's own
   // platform never picks for the owner.
   const [windows, setWindows] = useState(false)
   if (!pairing) return <p className="devices-block__text" role="status">Getting its pairing command…</p>
   const command = windows ? pairing.windows_install_command : pairing.install_command
   return (
     <div className="devices-block">
-      <p className="devices-block__title">Run this on the computer</p>
+      <p className="devices-block__title">Run this on the device</p>
       {pairing.windows_install_command && (
-        <div className="devices-choice" role="group" aria-label="Computer type">
+        <div className="devices-choice" role="group" aria-label="Operating system">
           <button type="button" aria-pressed={!windows} onClick={() => setWindows(false)}>Mac or Linux</button>
           <button type="button" aria-pressed={windows} onClick={() => setWindows(true)}>Windows</button>
         </div>
@@ -35,7 +35,7 @@ function Pairing({ pairing, locked, onReplace }) {
       <CopyCommand key={command} command={command} label={windows ? 'PowerShell pairing command' : 'Pairing command'} />
       <p className="devices-block__text">
         {windows ? 'Paste it into PowerShell. It runs in the background and starts again when you sign in.' : 'It needs Python 3, and installs a background service that reconnects after a restart.'}
-        {' '}It works once, {pairingDeadline(pairing.expires_at)}, and this row shows the computer as soon as it connects.
+        {' '}It works once, {pairingDeadline(pairing.expires_at)}, and this row shows the device as soon as it connects.
         {' '}Shared it by mistake? <button type="button" className="settings-link" onClick={onReplace} disabled={locked}>Make a new command</button> and the old one stops working.
       </p>
     </div>

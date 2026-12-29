@@ -25,7 +25,7 @@ test("the owner's overview counts devices and people, and badges what needs them
   const page = await open({}, PHONE)
   const devices = row(page, 'Devices')
   const shared = row(page, 'Shared Möbius')
-  await devices.getByText('4 computers · 2 online').waitFor()
+  await devices.getByText('4 devices · 2 online').waitFor()
   await shared.getByText('2 people have access · 2 shared with you').waitFor()
   assert.equal(await devices.locator('.settings-badge').textContent(), '1 needs you')
   assert.equal(await shared.locator('.settings-badge').textContent(), '1 needs you')
@@ -46,8 +46,8 @@ test('a shared-browser guest sees neither row and reads none of their lists', { 
 test('a deep link opens Devices, and leaving it stops its polling', { skip }, async () => {
   const page = await open({ settings: 'devices' })
   await page.getByRole('heading', { name: 'Devices' }).waitFor()
-  await page.getByRole('heading', { name: 'Your computers' }).waitFor()
-  await page.getByRole('heading', { name: 'Can control this Möbius' }).waitFor()
+  await page.getByRole('heading', { name: 'Devices you control' }).waitFor()
+  await page.getByRole('heading', { name: 'Who has access to your Möbius' }).waitFor()
   await page.waitForTimeout(2000)
   const hostReads = async () => (await connectReads(page)).filter(request => request === 'GET /api/connect/hosts').length
   assert.ok(await hostReads() >= 2, 'a running command is polled while the page is open')
@@ -87,4 +87,11 @@ test('Stop runs only once the owner confirms it', { skip }, async () => {
   await dialog.getByRole('button', { name: 'Stop', exact: true }).click()
   await dialog.waitFor({ state: 'detached' })
   assert.deepEqual(await cancels(), ['POST /api/connect/hosts/h_0000000000000001/commands/c_build/cancel'])
+})
+
+test('people who sign in are a link away, on Shared Möbius', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  const access = page.locator('section', { has: page.getByRole('heading', { name: 'Who has access to your Möbius' }) })
+  await access.getByRole('button', { name: 'Shared Möbius' }).click()
+  await page.getByRole('heading', { name: 'People with access' }).waitFor()
 })

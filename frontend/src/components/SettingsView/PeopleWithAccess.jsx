@@ -38,7 +38,7 @@ function Invite({ locked, inviting, onInvite, onCancel }) {
         <button type="button" className={BUTTON} onClick={onCancel}>Cancel</button>
         <button type="submit" className="settings__btn settings__btn--sm" disabled={locked || !recipient}>{inviting(recipient) ? 'Inviting…' : 'Invite'}</button>
       </div>
-      <p className="settings-field__hint">They can read what’s here and take powerful actions, including running commands on your computers. Invite only someone you trust.</p>
+      <p className="settings-field__hint">They can read what’s here and take powerful actions, including running commands on your devices. Invite only someone you trust.</p>
     </form>
   )
 }

@@ -17,8 +17,8 @@ const READ_TIMEOUT_MS = 30_000
 export const STALE_NOTE = 'Showing the last list that loaded. Changes are paused until it refreshes.'
 
 export const DEVICE_LISTS = {
-  hosts: { key: ['connect', 'hosts'], path: '/connect/hosts', fields: ['hosts'], label: 'your computers' },
-  outbound: { key: ['connect', 'outbound'], path: '/connect/outbound', fields: ['connections'], label: 'who can control this Möbius' },
+  hosts: { key: ['connect', 'hosts'], path: '/connect/hosts', fields: ['hosts'], label: 'your devices' },
+  outbound: { key: ['connect', 'outbound'], path: '/connect/outbound', fields: ['connections'], label: 'who has access to your Möbius' },
   // Two independent lists: a response with only one is not an empty other.
   offers: { key: ['connect', 'offers'], path: '/connect/offers', fields: ['received', 'sent'], label: 'access offers' },
   grants: { key: ['connect', 'browser-access'], path: '/connect/browser-access', fields: ['grants'], label: 'people with access' },

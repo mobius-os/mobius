@@ -48,5 +48,5 @@ export function DevicesStatus() {
   const hosts = useDeviceList('hosts')
   if (!hosts.data) return null
   const online = hosts.items.filter(host => host.online).length
-  return <span>{hosts.items.length ? `${online} of ${hosts.items.length} online` : 'No computers paired'}</span>
+  return <span>{hosts.items.length ? `${online} of ${hosts.items.length} online` : 'No devices paired'}</span>
 }

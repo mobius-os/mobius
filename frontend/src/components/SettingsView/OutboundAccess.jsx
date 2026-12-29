@@ -1,4 +1,4 @@
-/* Settings › Devices › Can control this Möbius: other owners' Möbius that may
+/* Settings › Devices › Who has access to your Möbius: other owners' Möbius that may
    run commands on this one. Access goes out as an offer to their @handle (or,
    for a Möbius without one, by pasting its connect command); waiting offers
    and live connections are listed with Withdraw, Full access, Reconnect and
@@ -124,7 +124,7 @@ function Connection({ connection, locked, pending, agentSupported, access, onRev
   )
 }
 
-export default function OutboundAccess({ outbound, offers, access, action, confirm, notice }) {
+export default function OutboundAccess({ outbound, offers, access, action, confirm, notice, onOpenSharedMobius }) {
   const [giving, setGiving] = useState(false)
   const { pending } = action
   const shown = outbound.status === 'ready' || outbound.status === 'stale'
@@ -142,9 +142,13 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
   return (
     <section className="settings-group" aria-labelledby="devices-access-title">
       <div className="settings-group__head">
-        <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="devices-access-title">Can control this Möbius</h2>
-          <p className="settings-group__desc">Other people’s Möbius that can run commands here.</p>
+        <div className="settings-group__heading devices-heading">
+          <h2 className="settings-group__title" id="devices-access-title">Who has access to your Möbius</h2>
+          {/* People who sign in here are a different list, on its own page. */}
+          <p className="settings-group__desc">
+            Other people’s Möbius that can run commands here. People who sign in are under{' '}
+            <button type="button" className="settings-link" onClick={onOpenSharedMobius}>Shared Möbius</button>.
+          </p>
         </div>
         {!giving && (
           <button type="button" className={`${BUTTON} settings-group__aside`} onClick={() => setGiving(true)} disabled={locked}>
@@ -163,7 +167,7 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
             agentSupported={agentSupported} access={access} onRevoke={revoke} />
         ))}
         {!giving && !sent.length && !outbound.items.length && (
-          <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">{shown ? 'No one else can control this Möbius.' : outbound.status === 'failed' ? outbound.error?.message : 'Loading…'}</span></div>
+          <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">{shown ? 'No one else has access to your Möbius.' : outbound.status === 'failed' ? outbound.error?.message : 'Loading…'}</span></div>
         )}
       </div>
       {notice && <p className="settings-message" role="status">{notice}</p>}

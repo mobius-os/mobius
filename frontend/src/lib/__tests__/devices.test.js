@@ -1,4 +1,4 @@
-// What Settings › Devices and Shared Möbius say about computers, offers and
+// What Settings › Devices and Shared Möbius say about devices, offers and
 // people, and how the overview rows read the shared list cache.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -26,10 +26,10 @@ test('a device line says what it is doing, or when it was last seen', () => {
   assert.equal(deviceLine({ paired: true, online: false }, NOW), 'Offline')
 })
 
-test('the overview counts computers and what needs the owner, never ordinary states', () => {
-  assert.equal(devicesSummary([]), 'Let agents work on your other computers')
-  assert.equal(devicesSummary([{ online: true }]), '1 computer · 1 online')
-  assert.equal(devicesSummary([{ online: true }, { online: false }, { online: false }]), '3 computers · 1 online')
+test('the overview counts devices and what needs the owner, never ordinary states', () => {
+  assert.equal(devicesSummary([]), 'Let agents work on your other devices')
+  assert.equal(devicesSummary([{ online: true }]), '1 device · 1 online')
+  assert.equal(devicesSummary([{ online: true }, { online: false }, { online: false }]), '3 devices · 1 online')
   assert.equal(offersNeedingYou({ received: [{ status: 'pending' }, { status: 'accepted' }, { status: 'expired' }] }), 1)
   assert.equal(offersNeedingYou(undefined), 0)
   assert.equal(unreadInvitations([
@@ -120,17 +120,17 @@ function overviewRow(Row, lists) {
   return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Row, { onOpen() {} })))
 }
 
-test('the Devices row counts computers and badges only offers waiting for an answer', () => {
+test('the Devices row counts devices and badges only offers waiting for an answer', () => {
   const waiting = overviewRow(DevicesSummary, {
     hosts: { hosts: [{ online: true }, { online: false }] },
     offers: { received: [{ status: 'pending' }], sent: [{ status: 'pending' }] },
   })
-  assert.match(waiting, /2 computers · 1 online/)
+  assert.match(waiting, /2 devices · 1 online/)
   assert.match(waiting, /1 needs you/)
   assert.doesNotMatch(waiting, /settings-item__chevron/)
 
   const calm = overviewRow(DevicesSummary, { hosts: { hosts: [] }, offers: { received: [], sent: [] } })
-  assert.match(calm, /Let agents work on your other computers/)
+  assert.match(calm, /Let agents work on your other devices/)
   assert.doesNotMatch(calm, /settings-badge/)
 
   assert.match(overviewRow(DevicesSummary, {}), /Checking…/)

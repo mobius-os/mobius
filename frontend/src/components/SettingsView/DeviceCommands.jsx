@@ -10,7 +10,7 @@ const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 
 export function RunningCommand({ command, tail, stopping, locked, onStop }) {
   const stoppingNow = command.state === 'canceling' || stopping
-  const started = command.started_at ? `Started ${relativeAge(command.started_at)}` : 'Starting on the computer'
+  const started = command.started_at ? `Started ${relativeAge(command.started_at)}` : 'Starting on the device'
   const limit = command.timeout ? ` · ${formatLimit(command.timeout)} limit` : ''
   return (
     <div className="devices-block">

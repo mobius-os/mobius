@@ -16,8 +16,8 @@ Accepting: the recipient creates an ordinary unpaired machine entry and sends
            its one-time pairing code to the granter (``/redeem``).  The granter
            pairs only with a host that the account directory lists for the
            invitee's handle, then runs the same outbound runner a pasted command
-           would.  The result is the same revocable "Can control this Möbius"
-           entry, and the same "Machines you control" entry on the other side.
+           would.  The result is the same revocable "Who has access to your Möbius"
+           entry, and the same "Devices you control" entry on the other side.
 
 A leaked offer secret cannot point the granter anywhere else: redemption
 pairs only with the invitee's own deployments.  A retried accept reuses the

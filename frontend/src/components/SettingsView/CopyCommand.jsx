@@ -1,4 +1,4 @@
-/* A shell command to run on another computer, with its Copy button. A tap on
+/* A shell command to run on another device, with its Copy button. A tap on
    the command selects it, so it can be copied by hand where the clipboard is
    refused. */
 import { useEffect, useRef, useState } from 'react'

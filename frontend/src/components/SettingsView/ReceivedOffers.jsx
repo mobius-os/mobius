@@ -1,5 +1,5 @@
 /* Settings › Devices › Offered to you: another owner's offer to let this
-   Möbius control theirs. Accepting adds it to Your computers. Shown only while
+   Möbius control theirs. Accepting adds it to Devices you control. Shown only while
    an offer is waiting. */
 import { Desktop } from '@openai/apps-sdk-ui/components/Icon'
 

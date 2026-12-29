@@ -1,7 +1,7 @@
 // What Settings › Devices and Shared Möbius say about their lists, kept apart
 // from the components so it can be tested without rendering. The lists come
 // from the Connect routes (backend/app/routes/connect.py, connect_offers.py,
-// browser_access.py); a "device" is one of the owner's paired computers.
+// browser_access.py); a "device" is one of the owner's paired machines.
 
 // Lines and characters of live output kept under each running command.
 export const TAIL_LINES = 12
@@ -43,9 +43,9 @@ export function deviceLine(host, now) {
 
 /** The Devices row on the Settings overview. */
 export function devicesSummary(hosts) {
-  if (!hosts.length) return 'Let agents work on your other computers'
+  if (!hosts.length) return 'Let agents work on your other devices'
   const online = hosts.filter(host => host.online).length
-  const count = hosts.length === 1 ? '1 computer' : `${hosts.length} computers`
+  const count = hosts.length === 1 ? '1 device' : `${hosts.length} devices`
   return `${count} · ${online} online`
 }
 
@@ -77,19 +77,19 @@ export function runnerUpdateFeedback(host, result, stale = false) {
   if (!result || result.hostId !== host?.id) return null
   const feedback = (tone, message, retry = false) => ({ tone, message, retry })
   if (result.code === 'host_busy') {
-    return feedback('waiting', 'Another command is using this computer. When it finishes, try again; nothing was changed.', true)
+    return feedback('waiting', 'Another command is using this device. When it finishes, try again; nothing was changed.', true)
   }
   if (result.code === 'command_expired' || result.outcome === 'expired') {
-    return feedback('waiting', 'The computer didn’t start the update before it expired. Nothing ran; try again.', true)
+    return feedback('waiting', 'The device didn’t start the update before it expired. Nothing ran; try again.', true)
   }
   if (result.errorMessage) return feedback('error', result.errorMessage)
-  if (result.outcome === 'timed_out') return feedback('error', 'The update timed out. Check the computer before trying again.')
+  if (result.outcome === 'timed_out') return feedback('error', 'The update timed out. Check the device before trying again.')
   if (result.outcome === 'canceled') return feedback('error', 'The update was canceled.')
   const currentRunner = !stale && host.paired === true && host.online === true && host.runner_update_available === false
   if (result.outcome === 'lost') {
     return currentRunner
       ? feedback('success', 'Runner updated and reconnected. The installer’s final report wasn’t received.')
-      : feedback('waiting', 'The update’s final result wasn’t reported, and the updated runner hasn’t reconnected yet. Check the computer before retrying.')
+      : feedback('waiting', 'The update’s final result wasn’t reported, and the updated runner hasn’t reconnected yet. Check the device before retrying.')
   }
   if (result.exitCode !== 0) return feedback('error', `Update command failed (exit ${result.exitCode}). Try again.`)
   if (currentRunner && (result.outcome === 'completed' || !result.outcome)) return feedback('success', 'Runner updated and reconnected.')
@@ -132,7 +132,7 @@ export function appendTail(tail, chunks, maxLines = TAIL_LINES, maxChars = TAIL_
 
 /** What removing a device does, by its state: the button and its confirmation. */
 export function removalOf(host) {
-  const name = host?.name || 'this computer'
+  const name = host?.name || 'this device'
   if (!host?.paired) {
     return { action: 'Remove', title: `Remove ${name}?`, message: 'Its pairing command stops working.', confirm: 'Remove' }
   }
@@ -150,13 +150,13 @@ export function removalOf(host) {
 
 // Where accepted access is ended. Notices name the control and its section
 // rather than "below": the list may not be loaded when they show.
-export const REVOKE_THERE = 'with Revoke under “Can control this Möbius”'
+export const REVOKE_THERE = 'with Revoke under “Who has access to your Möbius”'
 
 // What the platform says happened to a delivered offer, by its saved state.
 const SENT_OUTCOME = {
   pending: who => `Offer sent to ${who}. They get access once they accept it in their Settings.`,
   redeeming: who => `${who} is accepting the offer now. Their access shows here once it connects.`,
-  connected: who => `${who} already accepted the offer. To end their access, use Revoke under “Can control this Möbius”.`,
+  connected: who => `${who} already accepted the offer. To end their access, use Revoke under “Who has access to your Möbius”.`,
   withdrawn: who => `The offer reached ${who} but was withdrawn meanwhile. If they accepted it first, withdrawing doesn’t remove their access; end it ${REVOKE_THERE}.`,
 }
 

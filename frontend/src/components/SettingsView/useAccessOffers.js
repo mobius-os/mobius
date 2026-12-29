@@ -1,4 +1,4 @@
-/* The actions behind "Offered to you" and "Can control this Möbius": offers by
+/* The actions behind "Offered to you" and "Who has access to your Möbius": offers by
    @handle (send, withdraw, accept, decline), a pasted connect command, full
    access, reconnect and revoke.
 
@@ -108,7 +108,7 @@ export default function useAccessOffers({ outbound, offers, hosts, action, setNo
     settleOffers(accepted ? items => items.filter(item => item.id !== offer.id) : undefined)
     hosts.reload()
     if (!accepted) {
-      throw await unknownOutcome(response?.ok ? null : response, `Couldn’t confirm that @${offer.from_handle}’s offer was accepted. Check Your computers before answering it again.`)
+      throw await unknownOutcome(response?.ok ? null : response, `Couldn’t confirm that @${offer.from_handle}’s offer was accepted. Check Devices you control before answering it again.`)
     }
   }, `Couldn’t accept @${offer.from_handle}’s offer.`)
 

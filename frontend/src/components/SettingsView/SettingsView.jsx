@@ -946,7 +946,7 @@ export default function SettingsView({
     detailBody = <ScheduledTasksPage />
   } else if (devicesOpen) {
     subhead = <SettingsSubhead title="Devices" status={<DevicesStatus />} onBack={closeDetailPage} />
-    detailBody = <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}><DevicesPage active={active} /></Suspense>
+    detailBody = <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}><DevicesPage active={active} onOpenSharedMobius={() => openDetailPage(SHARED_MOBIUS_PAGE)} /></Suspense>
   } else if (sharedMobiusOpen) {
     subhead = <SettingsSubhead title="Shared Möbius" onBack={closeDetailPage} />
     detailBody = (
