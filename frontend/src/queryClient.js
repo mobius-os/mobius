@@ -105,7 +105,8 @@ function persistedCacheEntry(query) {
   return confirmedModelPrefsEntry(query)
 }
 
-// Larger than any photo lib/authedImages.js shrinks; only a big GIF is not saved.
+// Account photos are a few kilobytes. Every start waits for the saved cache to
+// be read, so an unusually large one is shown but not saved.
 const SAVED_IMAGE_MAX_BYTES = 256 * 1024
 
 /** Keep an account photo only while the account data saved beside it names it,

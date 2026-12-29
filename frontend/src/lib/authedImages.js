@@ -3,42 +3,16 @@ import { apiFetch } from '../api/client.js'
 
 const ROOT = 'authed-image'
 const FRESH_MS = 60 * 60_000
-// Settings and the first-run guide draw these at 84px or less, but a Möbius
-// photo may be 5 MB, and every start waits for the saved cache to be read.
-const SMALL_BYTES = 64 * 1024
-const MAX_EDGE = 256
-
-// Paths whose image changed on this page: the browser's HTTP cache may still
-// hold the old one, so every later read asks the server.
-const changedPaths = new Set()
-
-async function shrunk(blob) {
-  // A canvas keeps only a GIF's first frame.
-  if (blob.size <= SMALL_BYTES || blob.type === 'image/gif') return blob
-  try {
-    const bitmap = await createImageBitmap(blob)
-    const scale = Math.min(1, MAX_EDGE / Math.min(bitmap.width, bitmap.height))
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, Math.round(bitmap.width * scale))
-    canvas.height = Math.max(1, Math.round(bitmap.height * scale))
-    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-    bitmap.close()
-    const small = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.85))
-    return small && small.size < blob.size ? small : blob
-  } catch {
-    return blob
-  }
-}
 
 // Bytes rather than a Blob: Safari can fail to store or read back a Blob in
 // IndexedDB, and one failing entry loses the whole saved cache.
+// 'no-cache': every account's photo has the same address, so the browser's own
+// copy may be another account's, or an older photo.
 async function readImage(path) {
-  const cache = changedPaths.has(path) ? 'no-cache' : 'default'
-  const response = await apiFetch(path, { timeoutMs: 15_000, cache })
+  const response = await apiFetch(path, { timeoutMs: 15_000, cache: 'no-cache' })
   const blob = response.ok ? await response.blob() : null
   if (!blob?.type.startsWith('image/')) throw new Error('no image')
-  const image = await shrunk(blob)
-  return { type: image.type, bytes: await image.arrayBuffer() }
+  return { type: blob.type, bytes: await blob.arrayBuffer() }
 }
 
 // An unchanged photo keeps its identity, and with it its object URL.
@@ -66,10 +40,8 @@ export const authedImageOptions = (path, key) => ({
 
 /**
  * Drop every image read from `path`, e.g. after uploading a new photo that may
- * keep the same address. Mounted readers fetch it again at once, past the
- * browser's HTTP cache.
+ * keep the same address. Mounted readers fetch it again at once.
  */
 export function forgetAuthedImage(queryClient, path) {
-  changedPaths.add(path)
   void queryClient.resetQueries({ queryKey: [ROOT, path] })
 }

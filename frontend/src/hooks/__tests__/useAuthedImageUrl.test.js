@@ -127,7 +127,24 @@ test('a changed photo is read again where it is shown, past the browser cache', 
   await settle(view)
   assert.equal(view.result.current.status, 'ready')
   assert.notEqual(view.result.current.url, before)
-  assert.deepEqual(reads, ['default', 'no-cache'])
+  assert.deepEqual(reads, ['no-cache', 'no-cache'])
+})
+
+test('after an account switch the shared address is read again, never from the browser cache', async t => {
+  const reads = []
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    reads.push(init.cache)
+    // A browser answers from its own copy unless told to ask the server.
+    const bytes = reads.length > 1 && init.cache === 'no-cache' ? 'second account' : 'first account'
+    return new Response(new Blob([bytes], { type: 'image/png' }), { status: 200 })
+  })
+  const view = renderHook(({ key }) => useAuthedImageUrl('/test/shared', key), { key: 'first' })
+  t.after(() => view.unmount())
+  await settle(view)
+  view.rerender({ key: 'second' })
+  await settle(view)
+  const saved = queryClient.getQueryData(['authed-image', '/test/shared', 'second'])
+  assert.equal(new TextDecoder().decode(saved.bytes), 'second account')
 })
 
 test('a photo restored from disk shows on the first render, before any read', t => {
