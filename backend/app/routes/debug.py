@@ -6,10 +6,13 @@ authentication.  The agent uses these when debugging issues instead of
 ad-hoc debug endpoints.
 """
 
+import logging
 import os
 from pathlib import Path
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app import models, sleep_meter
@@ -24,7 +27,7 @@ from app.chat import active_sink_memory_diagnostics
 from app.chat_writer import writer_memory_diagnostics
 from app.config import get_settings
 from app.database import database_pool_snapshot, get_db
-from app.deps import get_current_owner
+from app.deps import Principal, get_current_owner, get_owner_principal, reject_cross_site
 from app.text_util import elide
 from app.memory_observability import (
   allocation_report,
@@ -40,6 +43,7 @@ from app.secure_inputs import secure_input_memory_diagnostics
 from app.stack_sampler import ProfileInProgress, sample_thread_stacks
 
 router = APIRouter(prefix="/api/debug", tags=["debug"])
+_log = logging.getLogger(__name__)
 
 # Path to the flag file written by entrypoint.sh when the SECRET_KEY changed
 # between boots. Backend checks for this on startup and surfaces it in
@@ -341,6 +345,90 @@ def debug_logs(
   # an otherwise line-bounded diagnostic response.
   result = [elide(line, 4000)[0] for line in all_lines[-lines:]]
   return {"lines": result, "total_size": total_size}
+
+
+# A browser-side opening can outlast any server request: the shell code may
+# still be downloading after a rebuild, the main thread may be busy, or the
+# chat request may wait behind others. The shell reports openings slower than
+# two seconds (frontend/src/lib/chatOpenTiming.js) so the chat log, which
+# already carries the server's own slow requests, also says where those went.
+TimingMs = Annotated[int, Field(ge=0, le=3_600_000)]
+Kilobytes = Annotated[int, Field(ge=0, le=10_000_000)]
+
+
+class SlowChatRequest(BaseModel):
+  sent_ms: TimingMs
+  wait_ms: TimingMs
+  download_ms: TimingMs
+  kb: Kilobytes
+
+
+class SlowChatOpen(BaseModel):
+  chat_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+  opened_by: Literal["navigation", "page load", "pane"]
+  shown_ms: TimingMs
+  view_started_ms: TimingMs | None = None
+  from_saved_copy: bool = False
+  chat_request: SlowChatRequest | None = None
+  code_files: int = Field(default=0, ge=0, le=100_000)
+  code_kb: Kilobytes = 0
+  code_done_ms: TimingMs | None = None
+  busy_ms: TimingMs | None = None
+  page_ready_ms: TimingMs | None = None
+
+
+def describe_slow_chat_open(
+  report: SlowChatOpen, *, agent_chat: str | None = None,
+) -> str:
+  """One chat-log line naming each part of a slow opening.
+
+  ``agent_chat`` names the chat whose agent drove the browser (a screenshot or
+  browser test signs in with that agent's bearer). Those openings say nothing
+  about the owner's own devices, so the line says whose browser it was.
+  """
+  where = f" in agent test browser (chat {agent_chat})" if agent_chat else ""
+  parts = [
+    f"Slow chat open: chat_id={report.chat_id} shown after {report.shown_ms}ms,"
+    f" opened by {report.opened_by}{where}",
+  ]
+  if report.page_ready_ms is not None:
+    parts.append(f"page ready at {report.page_ready_ms}ms")
+  if report.view_started_ms is not None:
+    parts.append(f"chat view started at {report.view_started_ms}ms")
+  request = report.chat_request
+  if request is None:
+    parts.append("no chat request")
+  else:
+    parts.append(
+      f"chat request sent at {request.sent_ms}ms, answered after"
+      f" {request.wait_ms}ms, downloaded in {request.download_ms}ms"
+      f" ({request.kb} KB)"
+    )
+  if report.code_files:
+    files = "file" if report.code_files == 1 else "files"
+    parts.append(
+      f"{report.code_files} code {files} downloaded ({report.code_kb} KB"
+      + (f", done at {report.code_done_ms}ms)" if report.code_done_ms is not None else ")")
+    )
+  else:
+    parts.append("no code downloaded")
+  parts.append(
+    "browser busy unknown" if report.busy_ms is None
+    else f"browser busy {report.busy_ms}ms"
+  )
+  parts.append("shown from saved copy" if report.from_saved_copy else "shown from server")
+  return "; ".join(parts)
+
+
+@router.post(
+  "/slow-chat-open", status_code=204, dependencies=[Depends(reject_cross_site)],
+)
+def record_slow_chat_open(
+  report: SlowChatOpen,
+  principal: Principal = Depends(get_owner_principal),
+) -> None:
+  """Write one slow browser-side chat opening to the chat log."""
+  _log.warning(describe_slow_chat_open(report, agent_chat=principal.chat_id))
 
 
 @router.get("/sleep-status")

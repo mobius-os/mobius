@@ -264,6 +264,9 @@ def _read_pull_facts(gh, cwd, body) -> tuple[dict, dict, dict]:
   return target, pull, facts
 
 
+IDENTITY_CHANGED = "The repository, pull request or connected GitHub account changed. Nothing was sent."
+
+
 def status_identity(target) -> dict:
   """Stable target and connected account for an approval spent on a later turn."""
   return {key: target[key] for key in ("repo", "pr_id", "actor_id")}
@@ -307,7 +310,7 @@ async def _change(gh, cwd, change: StatusChange, body, authorize, pr_job, expect
   async with _github_connection_transaction():
     target, pull, facts = await asyncio.to_thread(_read_pull_facts, gh, cwd, body)  # unsettled: read-only (GitHub account, pull request, reviews and checks)
     if expected_identity is not None and status_identity(target) != expected_identity:
-      raise HTTPException(409, "The repository, pull request or connected GitHub account changed. Nothing was sent.")
+      raise HTTPException(409, IDENTITY_CHANGED)
     # The write's own GitHub read waits too, so it comes before the job is asked for.
     await _prepare(change, gh, cwd, target, body)
     # The agent job is local, so GitHub's reads cannot show it change: ask for it now, after every wait,
