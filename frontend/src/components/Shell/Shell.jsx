@@ -1823,9 +1823,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }
 
   // Make a chat one of its project's own: label it for the project, list it
-  // there if its list is from before it joined, and take it off this Möbius's own screen and tabs, for good (no Undo brings it back).
-  // The Projects list stands in where it was the only thing there. Returns the
-  // chat id, or null for no chat.
+  // there if its list is from before it joined, and take it off this Möbius's
+  // own screen and tabs, for good (no Undo brings it back). The Projects list
+  // stands in where it was the only thing there. Returns the chat id, or null
+  // for no chat.
   function adoptProjectChat(project, rawChat) {
     const rawChatId = typeof rawChat === 'object' ? rawChat?.id : rawChat
     if (!project?.id || !rawChatId) return null
