@@ -52,6 +52,7 @@ import { useAppExtras } from '../AppExtras/appExtrasContext.js'
 import { part } from '../AppExtras/part.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
+import useHeldTouchPan from '../Shell/heldTouchPan.js'
 import {
   buildDrawerSections,
   shouldSuppressReleaseClick,
@@ -599,7 +600,8 @@ function Drawer({
     openMenu(menu) {
       rowActionInputsRef.current.showItemMenu(menu)
     },
-    closeMenu() {
+    closeMenu({ restoreFocus = true } = {}) {
+      if (!restoreFocus) menuRestoreFocusRef.current = null
       rowActionInputsRef.current.closeItemMenu()
     },
     startRename(kind, id, surface = 'drawer') {
@@ -1648,6 +1650,8 @@ const DrawerRow = memo(function DrawerRow({
   const suppressRowClickRef = useRef(false)
   const reorderCleanupRef = useRef(null)
   const drawerGestureHandlerRef = useRef(null)
+  // Renaming swaps the button for a field, so the claim follows it back.
+  useHeldTouchPan(itemButtonRef, pinned && variant !== 'card' && !renaming)
   const {
     triggerProps: cardMenuTriggerProps,
     consumeHeldClick,
@@ -1655,7 +1659,7 @@ const DrawerRow = memo(function DrawerRow({
     openMenuFromKey,
     recordItemMenuPointer,
     beginSecondaryMenuPress,
-  } = useItemMenuGestures(openItemMenuAt)
+  } = useItemMenuGestures(openItemMenuAt, () => actions.closeMenu({ restoreFocus: false }))
 
   useEffect(() => () => {
     reorderCleanupRef.current?.()
@@ -1663,6 +1667,7 @@ const DrawerRow = memo(function DrawerRow({
 
   drawerGestureHandlerRef.current = {
     openMenu: point => openItemMenuAt(point, itemButtonRef.current),
+    closeMenu: () => actions.closeMenu({ restoreFocus: false }),
     beginReorder: session => beginPinnedReorder(session),
   }
   useLayoutEffect(() => {
@@ -1736,7 +1741,9 @@ const DrawerRow = memo(function DrawerRow({
     )
   }
 
-  function beginPinnedReorder({ pointerId, start, moveEvent, releaseHeldTouchPan }) {
+  function beginPinnedReorder({
+    pointerId, start, moveEvent, releaseHeldTouchPan, leavesDrawer, placeOutside,
+  }) {
     if (!pinned || !moveEvent) return false
     // Finish any still-settling previous drag before this gesture can measure;
     // lingering transforms from the old preview would poison the new geometry.
@@ -1786,7 +1793,7 @@ const DrawerRow = memo(function DrawerRow({
       window.removeEventListener('pointermove', onMove, true)
       window.removeEventListener('pointerup', onUp, true)
       window.removeEventListener('pointercancel', onCancel, true)
-      window.removeEventListener('blur', forceFinish, true)
+      window.removeEventListener('blur', forceFinish)
       window.removeEventListener('pagehide', forceFinish, true)
       window.removeEventListener('contextmenu', suppressNativeContextMenu, true)
       document.removeEventListener('visibilitychange', onVisibility, true)
@@ -1873,6 +1880,13 @@ const DrawerRow = memo(function DrawerRow({
 
     function onMove(moveEvent) {
       if (moveEvent.pointerId !== pointerId) return
+      if (leavesDrawer?.(moveEvent)) {
+        // Carried out of the list: put it back as it was; the workspace drag
+        // takes the rest of this press.
+        forceFinish()
+        placeOutside(moveEvent)
+        return
+      }
       const dy = clientLengthToLayout(
         moveEvent.clientY - start.y,
         transformSpace,
@@ -1931,7 +1945,9 @@ const DrawerRow = memo(function DrawerRow({
     window.addEventListener('pointermove', onMove, { capture: true, passive: false })
     window.addEventListener('pointerup', onUp, true)
     window.addEventListener('pointercancel', onCancel, true)
-    window.addEventListener('blur', forceFinish, true)
+    // Not capture: that would also hear every element losing focus, which
+    // closing the held row's menu causes just as the drag begins.
+    window.addEventListener('blur', forceFinish)
     window.addEventListener('pagehide', forceFinish, true)
     window.addEventListener('contextmenu', suppressNativeContextMenu, true)
     document.addEventListener('visibilitychange', onVisibility, true)
@@ -1978,9 +1994,9 @@ const DrawerRow = memo(function DrawerRow({
           <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
             recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
         )}
-        // One shared controller resolves a held row only after intent is clear:
-        // staying still opens actions, vertical movement reorders a pin, and
-        // outward movement places it in the workspace.
+        // One shared controller owns a held row: the hold opens its actions, and
+        // moving on from there reorders a pin until it leaves the drawer, or
+        // places the row in the workspace.
         data-drawer-key={`${kind}:${id}`}
         data-drag-key={`${kind}:${id}`}
         data-pinned-key={pinned ? `${kind}:${id}` : undefined}

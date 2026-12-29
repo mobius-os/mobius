@@ -22,7 +22,7 @@ import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAcceptedMessages.mjs'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
-import { DRAG_HOLD_HAPTIC_MS, PRESS_MENU_HOLD_MS } from '../frontend/src/components/Shell/dragController.js'
+import { PRESS_HOLD_MS } from '../frontend/src/components/Shell/dragController.js'
 import { settledBox } from './_geometry.mjs'
 import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { seedWorkspace } from './_workspaceSeed.mjs'
@@ -712,7 +712,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
       clientX: touchPoint.x,
       clientY: touchPoint.y,
     })
-    await page.waitForTimeout(PRESS_MENU_HOLD_MS + 50)
+    await page.waitForTimeout(PRESS_HOLD_MS + 50)
     await activeTab.dispatchEvent('pointerup', {
       pointerId: 41,
       pointerType: 'touch',
@@ -906,30 +906,11 @@ async function touchDrag(
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
   const point = (x, y) => [{ x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 }]
-  // The drag stage is a bare timer with no DOM marker; observe its haptic
-  // (the arm cue differs) instead of sleeping past it. The stage stays open
-  // until PRESS_MENU_HOLD_MS, leaving room for the move that follows.
-  if (awaitDragHold) {
-    await page.evaluate(() => {
-      window.__dragHoldCues = []
-      const real = navigator.vibrate ? navigator.vibrate.bind(navigator) : null
-      Object.defineProperty(navigator, 'vibrate', {
-        configurable: true,
-        value: (pattern) => {
-          window.__dragHoldCues.push(pattern)
-          return real ? real(pattern) : true
-        },
-      })
-    })
-  }
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: point(sx, sy) })
-  if (awaitDragHold) {
-    await page.waitForFunction(
-      cue => (window.__dragHoldCues || []).includes(cue),
-      DRAG_HOLD_HAPTIC_MS,
-      { timeout: 5000 },
-    )
-  }
+  // The hold opens the item's menu; the moves that follow close it and pick the
+  // item up.
+  const heldMenu = page.getByRole('menu')
+  if (awaitDragHold) await expect(heldMenu).toBeVisible({ timeout: 5000 })
   await cdp.send('Input.dispatchTouchEvent', {
     type: 'touchMove', touchPoints: point(sx + firstDx, sy + firstDy),
   })
@@ -943,6 +924,7 @@ async function touchDrag(
       ),
     })
   }
+  if (awaitDragHold) await expect(heldMenu).toHaveCount(0)
   if (release) {
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     await cdp.detach()
@@ -1227,10 +1209,6 @@ test.describe('Workspace drag (PR3)', () => {
     const target = await settledBox(page.locator(`[data-tab-key="chat:${b.id}"]`))
     const src = page.locator(`[data-pane-strip="p0"] .shell__tab-open[data-drag-key="chat:${c.id}"]`)
     await touchDrag(page, src, target.x + target.width / 2, target.y + target.height / 2, {
-      // Move once the shared drag stage (PRESS_DRAG_HOLD_MS) has actually won
-      // but before the stationary menu stage (PRESS_MENU_HOLD_MS). Waiting
-      // through the menu threshold correctly opens actions and therefore must
-      // not be used to model this short-hold drag.
       awaitDragHold: true,
     })
     await expect.poll(

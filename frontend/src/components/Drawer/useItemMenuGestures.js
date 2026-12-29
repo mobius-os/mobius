@@ -3,7 +3,10 @@
    project chat rows. */
 
 import { useEffect, useRef } from 'react'
-import { PRESS_MENU_HOLD_MS, PRE_HOLD_MOVE_PX } from '../Shell/dragController.js'
+import {
+  HELD_MOVE_PX, PRESS_HOLD_MS, PRE_HOLD_MOVE_PX, releasedInPlace,
+} from '../Shell/dragController.js'
+import { isHoldLongPress, pulseHold } from '../Shell/holdPulse.js'
 
 const TOUCH_CONTEXT_MENU_PROVENANCE_MS = 1500
 
@@ -13,7 +16,8 @@ function isMenuKey(event) {
 
 // Where an item's action menu opens. Pointer gestures use their real release
 // point; keyboard invocations report 0,0 and fall back to the bottom-center of
-// the item they were invoked on.
+// the item they were invoked on. The item travels along so the menu can mark
+// whose actions it shows.
 export function itemMenuPlacement(point, trigger) {
   const rect = trigger?.getBoundingClientRect?.()
   const hasPoint = Number.isFinite(Number(point?.x))
@@ -22,17 +26,23 @@ export function itemMenuPlacement(point, trigger) {
   return {
     clientX: hasPoint ? Number(point.x) : (rect?.left || 0) + (rect?.width || 0) / 2,
     clientY: hasPoint ? Number(point.y) : rect?.bottom || 0,
+    trigger,
   }
 }
 
 // `openMenuAt(point, trigger, { focusFirstAction })` places the menu. Pointer
 // gestures pass their real point; keyboard invocations pass the event's 0,0,
-// which the caller replaces with its trigger's position.
-export default function useItemMenuGestures(openMenuAt) {
+// which the caller replaces with its trigger's position. `closeMenu` lets a
+// press that turns into a scroll take back the menu its hold just opened.
+export default function useItemMenuGestures(openMenuAt, closeMenu) {
   const openMenuAtRef = useRef(openMenuAt)
   openMenuAtRef.current = openMenuAt
+  const closeMenuRef = useRef(closeMenu)
+  closeMenuRef.current = closeMenu
   const holdTimerRef = useRef(null)
-  const holdOriginRef = useRef(null)
+  // { x, y, dx, dy, endPulse } while a touch hold's finger is down; endPulse is
+  // set once the hold has opened its menu.
+  const holdRef = useRef(null)
   const suppressHeldClickRef = useRef(false)
   const secondaryReleaseCleanupRef = useRef(null)
   // iOS may dispatch its long-press contextmenu AFTER pointercancel. Keep the
@@ -43,6 +53,7 @@ export default function useItemMenuGestures(openMenuAt) {
 
   useEffect(() => () => {
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current)
+    holdRef.current?.endPulse?.()
     secondaryReleaseCleanupRef.current?.()
   }, [])
 
@@ -57,6 +68,7 @@ export default function useItemMenuGestures(openMenuAt) {
       && performance.now() - touchMenuPointerAtRef.current < TOUCH_CONTEXT_MENU_PROVENANCE_MS
     const fromTouch = contextPointerType === 'touch' || contextPointerType === 'pen'
     if (event.type !== 'contextmenu' || (!fromTouch && !freshTouchPointer)) return false
+    if (isHoldLongPress(event)) return true
     event.preventDefault()
     event.stopPropagation()
     event.nativeEvent?.stopImmediatePropagation?.()
@@ -131,20 +143,42 @@ export default function useItemMenuGestures(openMenuAt) {
 
   function beginHold(event) {
     if (event.pointerType === 'mouse' || event.button !== 0) return
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current)
+    endHold()
     const trigger = event.currentTarget
-    holdOriginRef.current = { x: event.clientX, y: event.clientY }
+    holdRef.current = { x: event.clientX, y: event.clientY, dx: 0, dy: 0, endPulse: null }
     holdTimerRef.current = setTimeout(() => {
       holdTimerRef.current = null
       suppressHeldClickRef.current = true
-      openMenuAtRef.current(holdOriginRef.current, trigger)
-    }, PRESS_MENU_HOLD_MS)
+      const { x, y } = holdRef.current
+      // Ahead of the menu, so drawing it cannot delay the pulse.
+      holdRef.current.endPulse = pulseHold(trigger)
+      openMenuAtRef.current({ x, y }, trigger)
+    }, PRESS_HOLD_MS)
   }
 
-  function cancelHold() {
+  function endHold() {
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current)
     holdTimerRef.current = null
-    holdOriginRef.current = null
+    holdRef.current?.endPulse?.()
+    holdRef.current = null
+  }
+
+  function moveHold(event) {
+    const hold = holdRef.current
+    if (!hold) return
+    hold.dx = event.clientX - hold.x
+    hold.dy = event.clientY - hold.y
+    if (Math.hypot(hold.dx, hold.dy) <= (hold.endPulse ? HELD_MOVE_PX : PRE_HOLD_MOVE_PX)) return
+    endHold()
+    if (hold.endPulse) closeMenuRef.current?.()
+  }
+
+  // The browser cancels a travelling press once it scrolls with it, often
+  // before reporting enough travel for moveHold.
+  function cancelHold() {
+    const hold = holdRef.current
+    endHold()
+    if (hold?.endPulse && !releasedInPlace(hold.dx, hold.dy)) closeMenuRef.current?.()
   }
 
   // The release that ends a menu-opening hold still produces a click; it must
@@ -165,14 +199,9 @@ export default function useItemMenuGestures(openMenuAt) {
       if (beginSecondaryMenuPress(event)) return
       beginHold(event)
     },
-    onPointerUp: cancelHold,
+    onPointerUp: endHold,
     onPointerCancel: cancelHold,
-    onPointerMove(event) {
-      const origin = holdOriginRef.current
-      if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > PRE_HOLD_MOVE_PX) {
-        cancelHold()
-      }
-    },
+    onPointerMove: moveHold,
     onKeyDown: openMenuFromKey,
   }
 
