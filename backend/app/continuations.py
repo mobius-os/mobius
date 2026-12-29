@@ -289,6 +289,11 @@ def continuation_actor_label(message: Mapping[str, Any] | None) -> str:
   return f"Automatic continuation ({reason})"
 
 
+def is_owner_answer(message: Mapping[str, Any] | None) -> bool:
+  """The hidden row carrying what a person answered on a request card."""
+  return continuation_reason(message) == "question_answer"
+
+
 def undelivered_input(db, chat, superseded_run) -> list[dict]:
   """The input rows a parked turn was carrying when it never reached the provider:
   the owner's, and in a shared chat its guests' too.
@@ -300,8 +305,9 @@ def undelivered_input(db, chat, superseded_run) -> list[dict]:
   request. Walk back from the transcript tail over pause rows of this turn's
   own never-started attempts (same logical root) and collect the input rows
   between them. Stop at any other run's row, so a stopped or unrelated turn's
-  input is never resumed. Product-written user-slot rows (a kept side answer,
-  a continuation marker) are context with their own delivery, not requests.
+  input is never resumed. An answer given on a request card is such input.
+  Other product-written user-slot rows (a kept side answer, a continuation
+  marker) are context with their own delivery, not requests.
   Empty when the superseded run had started.
   """
   from app import models, transcript_rows
@@ -314,9 +320,10 @@ def undelivered_input(db, chat, superseded_run) -> list[dict]:
   for _seq, row in transcript_rows.reverse_iter(db, chat):
     if row.get("role") == "user":
       # A person's row: the owner's, or a shared chat's guest's (a person
-      # too, so their words resume as well, unless they were removed).
-      if row.get("content") and (
-        not_owner_speech_label(row) is None or (_is_guest_row(row) and may_still_run(db, chat, row))
+      # too, so their words and answers resume as well, unless they were
+      # removed).
+      if row.get("content") and may_still_run(db, chat, row) and (
+        not_owner_speech_label(row) is None or is_owner_answer(row) or _is_guest_row(row)
       ):
         carried.append(row)
       continue

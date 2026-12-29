@@ -458,14 +458,18 @@ def test_a_queued_message_never_starts_a_turn_once_its_sender_is_removed(chat, d
   assert not db.get(models.Chat, chat.id).pending_messages
 
 
-def test_a_removed_persons_paused_turn_does_not_bring_their_message_back(chat, db, guest):
+@pytest.mark.parametrize("sent", [
+  {}, {"kind": "continuation", "continuation_reason": "question_answer", "hidden": True},
+], ids=["message", "answer"])
+def test_a_removed_persons_paused_turn_does_not_bring_their_words_back(chat, db, guest, sent):
   """A turn put off for low memory never reached the agent; going on with it
-  carries the message it was for, but not that of someone removed since."""
+  carries the message or answer it was for, but not that of someone removed
+  since."""
   from app.continuations import undelivered_input
   member = db.get(models.ChatShareMember, guest["member"])
   get_writer().submit(StartTurn(
     chat_id=chat.id, run_token="put-off", author={"role": "guest", "handle": member.handle, "member": member.id},
-    user_msg={"role": "user", "content": "do this", "ts": 1, "cid": "hers"},
+    user_msg={"role": "user", "content": "do this", "ts": 1, "cid": "hers", **sent},
   )).result(timeout=5)
   db.expire_all()
   run = db.get(models.ChatRun, "put-off")

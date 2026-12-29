@@ -1299,6 +1299,7 @@ export const api = {
   },
   apps: {
     list: (options = {}) => apiFetch('/apps/', options),
+    schedules: (options = {}) => apiFetch('/apps/schedules', options),
     // Apps in their 7-day recovery window (undo with `recover`, below).
     uninstalled: (options = {}) => apiFetch('/apps/uninstalled', options),
     chatArtifacts: (chatId, options = {}) => apiFetch(

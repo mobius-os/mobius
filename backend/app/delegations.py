@@ -735,7 +735,7 @@ async def retry_limit_park(
 ) -> bool:
   """Explicitly retry this exact delegated task after credits become usable.
 
-  Ordinary Subagents reattachment remains observational and never spends a
+  Ordinary reattachment remains observational and never spends a
   provider attempt. This boundary is reached only through the explicit retry
   action and accepts only the latest, still-owned usage-limit park; active,
   terminal, cancelled, or superseded child attempts remain idempotent no-ops.
@@ -2106,7 +2106,7 @@ def serialize_delegation_list(
 
   Same projection as `serialize_delegation(include_result=False)`, but child
   runs, parent titles, and lifecycle repair are each one batched read rather
-  than three queries per row (the Subagents app polls this list).
+  than three queries per row (lists of helpers are polled).
   """
   if not rows:
     return []

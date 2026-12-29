@@ -133,6 +133,8 @@ summary.settings-item::-webkit-details-marker { display: none; }
    width, so its rows are only as tall as their text and icon need. */
 .settings-list--compact .settings-item--icon-row { min-height: 54px; padding-block: 10px; }
 
+.settings-schedules { margin: 0; padding: 0; list-style: none; }
+.settings-schedules__icon { flex: none; width: 34px; height: 34px; border-radius: 9px; font-size: 13px; }
 .settings-item__icon {
   box-sizing: border-box;
   display: grid;
