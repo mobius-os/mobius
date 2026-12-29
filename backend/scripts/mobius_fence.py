@@ -736,9 +736,14 @@ def _answer_open(listener: int, notif: _Notif, at: int, supervisor: int) -> None
   notif_id, caller, flags = notif.id, notif.pid, notif.data.args[at + 1]
   try:
     with open(f"/proc/{caller}/mem", "rb", buffering=0) as mem:
-      name = os.pread(mem.fileno(), 64, notif.data.args[at]).split(b"\0")[0]
-    if name.startswith(b"/proc/") and not flags & os.O_ACCMODE:
-      fd = _open_process_file(os.fsdecode(name), caller, supervisor)
+      name = os.fsdecode(os.pread(mem.fileno(), 64, notif.data.args[at]).split(b"\0")[0])
+    if at and not name.startswith("/"):
+      # openat() of a name in an open folder, as newer versions of ps do. The
+      # folder only completes the name, which is then checked like any other.
+      folder = ctypes.c_int(notif.data.args[0] & 0xFFFFFFFF).value
+      name = f"{os.readlink(f'/proc/{caller}/fd/{folder}')}/{name}"
+    if name.startswith("/proc/") and not flags & os.O_ACCMODE:
+      fd = _open_process_file(name, caller, supervisor)
       if fd is not None:
         try:
           # One step: open() returns the descriptor it is given. Refused when

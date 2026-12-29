@@ -83,22 +83,25 @@ def read(path):
       return handle.read().decode()
   except OSError as exc:
     return type(exc).__name__
+def read_in(folder, name):
+  folder = os.open(folder, os.O_PATH)
+  try:
+    with open(os.open(name, os.O_RDONLY, dir_fd=folder), "rb") as handle:
+      return handle.read().decode()
+  except OSError as exc:
+    return type(exc).__name__
 child = subprocess.Popen(["sleep", "60"])
 seen = {
   "outside": [read(f"/proc/{outside}/{name}") for name in ("cmdline", "comm", "stat", "environ", f"task/{outside}/cmdline")],
-  "through a folder": None,
+  "through a folder": [read_in(f"/proc/{outside}", "cmdline"), read_in("/proc", f"{outside}/cmdline")],
   "all": [read(f"/proc/{pid}/cmdline") for pid in os.listdir("/proc") if pid.isdigit()],
   "self": read("/proc/self/cmdline"),
   "child": read(f"/proc/{child.pid}/cmdline"),
+  "own through a folder": [read_in("/proc/self", "cmdline"), read_in(f"/proc/{child.pid}/task", f"{child.pid}/cmdline")],
   "system": bool(read("/proc/meminfo")),
   "pipes": subprocess.run(["bash", "-c", "cat <(echo through a pipe)"], capture_output=True, text=True).stdout,
   "ps": subprocess.run(["ps", "axww", "-o", "args="], capture_output=True, text=True).stdout,
 }
-folder = os.open(f"/proc/{outside}", os.O_PATH)
-try:
-  os.close(os.open("cmdline", os.O_RDONLY, dir_fd=folder))
-except OSError as exc:
-  seen["through a folder"] = type(exc).__name__
 child.kill()
 print(json.dumps(seen))
 """
@@ -115,8 +118,10 @@ def test_a_room_never_sees_a_command_running_outside_it(tmp_path, private_comman
   )
   assert room.returncode == 0, room.stderr
   seen = json.loads(room.stdout)
-  assert set(seen["outside"]) == {"PermissionError"} and seen["through a folder"] == "PermissionError"
+  assert set(seen["outside"] + seen["through a folder"]) == {"PermissionError"}
   assert "selling-the-shop" not in json.dumps([seen["all"], seen["ps"]])
   # Its own processes, and what programs need from /proc, still work.
   assert "look.py" in seen["self"] and "look.py" in seen["ps"] and seen["child"].startswith("sleep")
+  # Newer versions of ps open the folder first.
+  assert seen["own through a folder"] == [seen["self"], seen["child"]]
   assert seen["system"] and seen["pipes"] == "through a pipe\n"
