@@ -38,8 +38,10 @@ import AccountCredits from './AccountCredits.jsx'
 import AgentEditModeRow from './AgentEditModeRow.jsx'
 import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
+import useHelperAgents from './useHelperAgents.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import CustomizationPage from './CustomizationPage.jsx'
+import ScheduledTasksSummary, { ScheduledTasksPage } from './ScheduledTasks.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -57,6 +59,7 @@ const MobiusLogo = PROVIDER_INFO.mobius?.Logo
 // The detail pages that are not providers; every other detailPage value is a provider id.
 const SHARED_FOLDERS_PAGE = 'shared-folders'
 const CUSTOMIZATION_PAGE = 'customization'
+const SCHEDULED_PAGE = 'scheduled'
 // The key list; each key's page (`key:<name>`, '' for a new key) returns here.
 const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
@@ -260,10 +263,11 @@ export default function SettingsView({
   const keyPage = typeof detailPage === 'string' && detailPage.startsWith('key:') ? detailPage.slice(4) : null
   const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
   const customizationOpen = detailPage === CUSTOMIZATION_PAGE
+  const scheduledOpen = detailPage === SCHEDULED_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
   const creditsOpen = detailPage === CREDITS_PAGE
   const keysOpen = detailPage === KEYS_PAGE
-  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
+  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || scheduledOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
   // One wallet for the account page's Credits row and the Credits page: read
   // once per visit, and a checkout keeps being watched across the two pages.
   const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
@@ -400,6 +404,7 @@ export default function SettingsView({
     rows: backgroundRows, error: backgroundError, latest: latestBackgroundRows, replace: replaceBackgroundRows,
     setChoice: setBackgroundProviderChoice, move: moveBackgroundRow,
   } = useBackgroundAgents(configuredProviders)
+  const helperAgents = useHelperAgents({ queryClient, saved: settingsQuery.data?.helper_agents })
   const [backgroundDrag, setBackgroundDrag] = useState(null)
   const [backgroundCommitting, setBackgroundCommitting] = useState(false)
   const backgroundDragRef = useRef(null)
@@ -924,6 +929,9 @@ export default function SettingsView({
   } else if (customizationOpen) {
     subhead = <SettingsSubhead title="Customization" onBack={closeDetailPage} />
     detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
+  } else if (scheduledOpen) {
+    subhead = <SettingsSubhead title="Scheduled tasks" onBack={closeDetailPage} />
+    detailBody = <ScheduledTasksPage />
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
@@ -997,6 +1005,7 @@ export default function SettingsView({
             ...(model ? { effort: effort ?? null } : {}),
           })}
           onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
+          helpers={helperAgents.forProvider(selectedProvider)}
           usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (
             <ProviderUsage
               id={`provider-usage-${selectedProvider}`}
@@ -1178,6 +1187,8 @@ export default function SettingsView({
         <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
+
+        {showOwnerAccounts && <ScheduledTasksSummary onOpen={() => openDetailPage(SCHEDULED_PAGE)} />}
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
           inertBoundaryRef={settingsBoundaryRef} sectionRef={(node) => setSetupFocusRef('updates', node)}

@@ -25,10 +25,9 @@ unset so the provider SDK uses its own default (this is deliberately NOT
 ``providers.background_agent_settings``, which fills ``effort="medium"`` for the
 Settings UI's display — the runner path wants the SDK default).
 
-This scheduled-agent policy is intentionally separate from the optional
-Subagents app. That app governs explicit, bounded coding delegation from a live
-chat, including its own enable switches and recursion limit; it is not a
-dependency of Memory, Reflection, or another scheduled app.
+This scheduled-agent policy is intentionally separate from helpers. Those are
+bounded tasks an agent starts from a live chat; their own switch and defaults
+are ``providers.helper_agent_settings``.
 """
 
 from __future__ import annotations

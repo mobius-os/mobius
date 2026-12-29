@@ -42,7 +42,7 @@ def test_core_submit_attaches_without_app_and_nested_child_inherits_none(
 
   owner_capabilities = client.get("/api/delegations/capabilities", headers=auth)
   assert owner_capabilities.status_code == 200, owner_capabilities.text
-  assert owner_capabilities.json()["app_id"] is None
+  assert owner_capabilities.json()["helpers"] == {}
 
   first = _submit(client, auth, parent)
   assert first.status_code == 201, first.text
@@ -146,29 +146,91 @@ def test_cancelled_core_parent_cannot_create_more_nested_work(client, owner_toke
   assert db.query(models.Delegation).count() == 1
 
 
-def test_only_live_installed_app_preferences_overlay_core_defaults(client, owner_token, db):
+def test_the_owners_helper_choices_reach_helpers_one_provider_at_a_time(client, owner_token):
+  auth = {"Authorization": f"Bearer {owner_token}"}
+  off = {"enabled": False, "model": None, "effort": None}
+  chosen = {"enabled": True, "model": "claude-opus-4-8", "effort": "high"}
+  for provider, choice in (("codex", off), ("claude", chosen)):
+    saved = client.post(
+      "/api/settings", json={"helper_agents": {provider: choice}}, headers=auth,
+    )
+    assert saved.status_code == 200, saved.text
+  helpers = client.get("/api/delegations/capabilities", headers=auth).json()["helpers"]
+  assert helpers == {"codex": off, "claude": chosen}
+  assert client.get("/api/settings", headers=auth).json()["helper_agents"] == helpers
+  unknown = client.post(
+    "/api/settings", json={"helper_agents": {"nobody": off}}, headers=auth,
+  )
+  assert unknown.status_code == 422
+  # Naming only a model does not turn a switched-off provider back on.
+  client.post(
+    "/api/settings", json={"helper_agents": {"codex": {"model": "gpt-5.5"}}}, headers=auth,
+  )
+  helpers = client.get("/api/settings", headers=auth).json()["helper_agents"]
+  assert helpers["codex"] == {**off, "model": "gpt-5.5"}
+
+
+def test_a_helper_model_from_another_provider_means_automatic(tmp_path):
+  from app import providers
+  providers.write_agent_settings(str(tmp_path), {"helper_agents": {
+    "codex": {"enabled": True, "model": "claude-opus-4-8", "effort": " high "},
+  }})
+  assert providers.helper_agent_settings(str(tmp_path)) == {
+    "codex": {"enabled": True, "model": None, "effort": "high"},
+  }
+
+
+def test_startup_imports_choices_only_from_an_installed_subagents_app(
+  client, owner_token, db, tmp_path,
+):
   import json
-  from pathlib import Path
-  from app.config import get_settings
+  import logging
+  from types import SimpleNamespace
+  from app import providers, startup
   from app.timeutil import now_naive_utc
+
   auth = {"Authorization": f"Bearer {owner_token}"}
   app_id = create_local_app(client, auth, name="Subagents")["id"]
-  row = db.get(models.App, app_id)
-  row.slug = "subagents"
+  context = SimpleNamespace(
+    settings=SimpleNamespace(data_dir=str(tmp_path)), logger=logging.getLogger("test"),
+  )
+  (tmp_path / "shared").mkdir()
+
+  startup._import_subagents_app_choices(context)  # No saved choices: nothing to do.
+  config = tmp_path / "apps" / str(app_id) / "config.json"
+  config.parent.mkdir(parents=True)
+  config.write_text(json.dumps({"providers": {"codex": {"enabled": False}}}))
+  app = db.get(models.App, app_id)
+  app.deleted_at = now_naive_utc()
   db.commit()
-  root = Path(get_settings().data_dir) / "apps" / str(app_id)
-  root.mkdir(parents=True, exist_ok=True)
-  preferences = {"providers": {"codex": {"enabled": False, "default_model": "chosen"}}}
-  (root / "config.json").write_text(json.dumps(preferences))
-  before = client.get("/api/delegations/capabilities", headers=auth)
-  assert before.status_code == 200, before.text
-  assert before.json()["config"] == preferences
-  row.deleted_at = now_naive_utc()
+  startup._import_subagents_app_choices(context)
+  assert providers.helper_agent_settings(str(tmp_path)) == {}
+
+  app.deleted_at = None
   db.commit()
-  after = client.get("/api/delegations/capabilities", headers=auth)
-  assert after.status_code == 200, after.text
-  assert after.json()["config"] == {} and after.json()["app_id"] is None
-  assert (root / "config.json").read_text() == json.dumps(preferences)
+  startup._import_subagents_app_choices(context)
+  assert providers.helper_agent_settings(str(tmp_path)) == {
+    "codex": {"enabled": False, "model": None, "effort": None},
+  }
+
+
+def test_the_retired_subagents_apps_choices_are_imported_once(tmp_path):
+  from app import providers
+  data_dir = str(tmp_path)
+  (tmp_path / "shared").mkdir()
+  saved = {"providers": {
+    "claude": {"enabled": True, "default_model": "claude-opus-4-8", "default_effort": "medium"},
+    "codex": {"enabled": False, "default_model": None, "default_effort": None},
+  }}
+  assert providers.import_subagents_app_choices(data_dir, saved) is True
+  imported = {
+    "claude": {"enabled": True, "model": "claude-opus-4-8", "effort": "medium"},
+    "codex": {"enabled": False, "model": None, "effort": None},
+  }
+  assert providers.helper_agent_settings(data_dir) == imported
+  saved["providers"]["codex"]["enabled"] = True
+  assert providers.import_subagents_app_choices(data_dir, saved) is False
+  assert providers.helper_agent_settings(data_dir) == imported
 
 
 @pytest.mark.parametrize("gate", ["app", "parent"])

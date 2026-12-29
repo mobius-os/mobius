@@ -462,8 +462,8 @@ def update_agent_settings(data_dir: str, updater) -> bool:
 
 
 def forget_app_model_connection_settings(data_dir: str, app_id: int) -> bool:
-  """Drop the owner's background-agent row and on/off switch for an app's
-  model connection.
+  """Drop the owner's background-agent row, helper choice and on/off switch
+  for an app's model connection.
 
   App ids are reused after a hard delete; a later app that declares a model
   provider must not inherit this one's priority, model or switch.
@@ -477,11 +477,12 @@ def forget_app_model_connection_settings(data_dir: str, app_id: int) -> bool:
         row for row in background["providers"]
         if not (isinstance(row, dict) and row.get("provider") == provider_id)
       ]}
-    enabled = current.get("model_providers_enabled")
-    if isinstance(enabled, dict):
-      current["model_providers_enabled"] = {
-        key: value for key, value in enabled.items() if key != provider_id
-      }
+    for name in ("model_providers_enabled", "helper_agents"):
+      choices = current.get(name)
+      if isinstance(choices, dict):
+        current[name] = {
+          key: value for key, value in choices.items() if key != provider_id
+        }
     return current
 
   return update_agent_settings(data_dir, forget)
@@ -705,6 +706,57 @@ def _clean_background_choice(
   if include_enabled:
     out["enabled"] = raw.get("enabled") is not False
   return out
+
+
+def _clean_helper_agents(raw: Any) -> dict[str, dict]:
+  """Valid ``helper_agents`` rows keyed by provider; unknown ones are dropped."""
+  rows: dict[str, dict] = {}
+  for provider, choice in (raw.items() if isinstance(raw, dict) else ()):
+    if provider not in PROVIDERS or not isinstance(choice, dict):
+      continue
+    model, effort = (
+      value.strip() or None if isinstance(value, str) else None
+      for value in (choice.get("model"), choice.get("effort"))
+    )
+    if model and _model_belongs_to_other_provider(model, provider):
+      model = None
+    rows[provider] = {
+      "enabled": choice.get("enabled") is not False, "model": model, "effort": effort,
+    }
+  return rows
+
+
+def helper_agent_settings(data_dir: str) -> dict[str, dict]:
+  """The owner's choices for helpers an agent starts, keyed by provider.
+
+  Stored in agent-settings.json under ``helper_agents``. A provider without a
+  row is available and uses the calling chat's model and effort; None in a row
+  means the same for that one value.
+  """
+  sync_app_model_providers(data_dir)
+  return _clean_helper_agents(_load_agent_settings(data_dir).get("helper_agents"))
+
+
+def import_subagents_app_choices(data_dir: str, config: Any) -> bool:
+  """Carry the retired Subagents app's saved choices into Settings, once.
+
+  Any ``helper_agents`` value, an empty one included, means Settings already
+  owns these choices and the app's copy is history.
+  """
+  saved = config.get("providers") if isinstance(config, dict) else None
+  if not isinstance(saved, dict) or "helper_agents" in _load_agent_settings(data_dir):
+    return False
+  rows = _clean_helper_agents({
+    provider: {
+      "enabled": row.get("enabled"),
+      "model": row.get("default_model"),
+      "effort": row.get("default_effort"),
+    }
+    for provider, row in saved.items() if isinstance(row, dict)
+  })
+  return update_agent_settings(
+    data_dir, lambda current: {"helper_agents": rows, **current},
+  )
 
 
 def background_agent_settings(data_dir: str, default_provider: str | None = None) -> dict:
@@ -1031,17 +1083,11 @@ class ClaudeProvider(BaseProvider):
     # block.
     if chat_id:
       env["AGENT_BROWSER_SESSION"] = f"chat-{chat_id}"
-    # The in-product agent reaches Codex for ensemble / delegated work via the
-    # installable Subagents app (slug `codex`/`subagents`; its
-    # `subagents.py run --background` shells out to `codex exec`), and that
-    # codex process inherits THIS environment. The codex CLI reads its
-    # credentials from CODEX_HOME, which otherwise only
-    # CodexProvider.build_env sets; a Claude turn left CODEX_HOME unset, so
-    # the spawned codex fell back to the empty default config and died "401
-    # Invalid authentication credentials" — which is why "leverage codex
-    # subagents" failed in-product. Point it at the shared codex auth dir
-    # (only when codex is actually connected) so cross-provider codex calls
-    # authenticate.
+    # A codex process started from a Claude turn inherits THIS environment and
+    # reads its credentials from CODEX_HOME, which otherwise only
+    # CodexProvider.build_env sets. Left unset it falls back to the empty
+    # default config and fails with a 401, so point it at the shared codex auth
+    # dir (only when codex is actually connected).
     codex_auth = Path(data_dir) / "cli-auth" / "codex" / "auth.json"
     if codex_auth.exists():
       env["CODEX_HOME"] = str(codex_auth.parent)

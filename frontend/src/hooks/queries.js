@@ -316,6 +316,15 @@ async function fetchAppConsent(appId) {
   return jsonOrThrow(res, 'app consent fetch failed:')
 }
 
+// The recurring jobs installed apps declare.
+function useAppSchedulesQuery() {
+  return useQuery({
+    queryKey: ['app-schedules'],
+    queryFn: async () => jsonOrThrow(await api.apps.schedules(), 'app schedules fetch failed:'),
+    staleTime: 60_000,
+  })
+}
+
 // What the app asks for, or `accepted` / `not_applicable` when nothing is needed.
 function useAppConsentQuery(appId) {
   return useQuery({
@@ -865,6 +874,7 @@ export const appQueries = {
       queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
     ]),
   },
+  schedules: { useQuery: useAppSchedulesQuery },
   creditsBalance: { useQuery: useCreditsBalanceQuery },
   creditsPayments: {
     useQuery: useAppWaitingPaymentsQuery,

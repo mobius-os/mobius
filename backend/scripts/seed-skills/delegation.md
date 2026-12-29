@@ -6,7 +6,7 @@ description: Read before delegating bounded work with Möbius's built-in helper 
 # Delegating bounded work
 
 Use `spawn_agent`, `message_agent`, `stop_agent`, and `list_agents`. These are
-platform capabilities; installing Subagents is optional. Do not launch a
+platform capabilities; no app is needed. Do not launch a
 provider CLI or use a provider's native helper tools as a substitute.
 
 Delegate work that benefits from independent review, parallelism, or isolation.
@@ -30,11 +30,14 @@ will do what. Avoid paid test calls unless the owner approved them.
   `spawn_agent` has no `access` selector. State read-only limits in the task,
   not as a claimed platform-enforced permission.
 - Omit provider/model/effort to inherit the calling turn's selection. Explicit
-  arguments take precedence, followed by explicit owner preferences in an
-  installed Subagents app, then the calling turn. A different explicitly chosen
-  provider uses its own defaults rather than inheriting an incompatible model.
-- Respect a provider paused in Subagents. Override it explicitly only when the
-  owner asks; do not silently switch providers after failure.
+  arguments take precedence, followed by the owner's choice for that provider
+  in Settings (AI providers › the provider › Helpers), then the calling turn. A
+  different explicitly chosen provider uses its own defaults rather than
+  inheriting an incompatible model. Name a model by its exact id or its display
+  name; a refusal lists the ids available now.
+- Respect a provider whose helpers are turned off in Settings. Override it
+  explicitly only when the owner asks; do not silently switch providers after
+  failure.
 - With multiple running Goal tasks, set `plan_task` to the owning task.
   Promote the Goal before spawning its helpers; helpers born in the promoting
   turn attach automatically. To bring a live helper from an earlier turn under
@@ -99,11 +102,16 @@ raw wording or options as if they were that question. Name the helper's work in
 its `blocks`, keep the other branches moving, and answer the helper with
 `message_agent` and its `question_id` once the owner has answered.
 
-Quota pauses retain the same bounded task. Retry/check times do not guarantee
-provider availability. Planned restarts preserve accepted work; never infer
-permission to restart from delegation itself. Helpers may create bounded
-children; pass task-specific constraints to each child. Nested helpers remain
-under their own parent, and owner/public-action/secret safeguards still apply.
+Quota pauses retain the same bounded task, which resumes by itself at the
+provider's reset. Retry/check times do not guarantee provider availability.
+When the owner has bought credits or reset usage, retry it once: read the
+helper's `physical_run_id` from `mapi /api/delegations/<helper_id>`, then
+`mapi -X POST /api/delegations/<helper_id>/retry -H 'Content-Type:
+application/json' -d '{"run_token":"<physical_run_id>"}'`.
+Planned restarts preserve accepted work; never infer permission to restart from
+delegation itself. Helpers may create bounded children; pass task-specific
+constraints to each child. Nested helpers remain under their own parent, and
+owner/public-action/secret safeguards still apply.
 
 ## Shared checklist work
 
