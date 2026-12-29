@@ -1366,6 +1366,16 @@ class BackgroundAgentsUpdate(BaseModel):
   providers: list[BackgroundAgentChoice] | None = None
 
 
+class HelperAgentChoice(BaseModel):
+  """One provider's defaults for helpers; null model or effort follows the chat."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  enabled: bool = True
+  model: str | None = Field(default=None, max_length=256)
+  effort: str | None = Field(default=None, max_length=32)
+
+
 class SettingsUpdate(BaseModel):
   """Owner-level settings updates."""
 
@@ -1378,6 +1388,8 @@ class SettingsUpdate(BaseModel):
   # per-chat choices through ChatPatch.agent_settings_json.
   agent_settings: AgentSettingsOverride | None = None
   background_agents: BackgroundAgentsUpdate | None = None
+  # Keyed by provider; providers and fields left out keep what is saved.
+  helper_agents: dict[str, HelperAgentChoice] | None = None
   # Opt-in to offering SDK skills to the Claude agent. Behavior-
   # shifting and default-off (see providers.skills_enabled); persisted
   # to the shared agent-settings.json rather than the frozen Owner
@@ -1388,6 +1400,14 @@ class SettingsUpdate(BaseModel):
   claude_compact_window: int | None = Field(
     default=None, ge=CLAUDE_COMPACT_WINDOW_MIN, le=CLAUDE_COMPACT_WINDOW_MAX,
   )
+
+  @field_validator("helper_agents")
+  @classmethod
+  def validate_helper_providers(cls, value: dict | None) -> dict | None:
+    unknown = sorted(set(value or {}) - set(PROVIDERS))
+    if unknown:
+      raise ValueError(f"unknown provider: {unknown[0]}")
+    return value
 
   @field_validator("provider")
   @classmethod

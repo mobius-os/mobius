@@ -1672,10 +1672,11 @@ scheduled agents; installable jobs such as Memory receive the non-secret system
 choices through their scoped `job-context`, then apply any explicit app-local
 override. Memory executes those choices through its own tool-free,
 temporary-directory text boundary because retrieval and consolidation must not
-gain coding tools or depend on another app. The optional Subagents app instead
-owns explicit, bounded Claude/Codex delegation from a live chat, including
-provider enable switches, recursion limits and read/write task scope. Installing
-or pausing Subagents therefore does not enable, disable or reconfigure Memory.
+gain coding tools or depend on another app. `providers.helper_agent_settings`
+instead holds the owner's choices for helpers, the bounded tasks an agent starts
+from a live chat with `spawn_agent`: one switch and default model per provider,
+set on that provider's page in Settings. Turning helpers off for a provider
+therefore does not enable, disable or reconfigure Memory.
 
 ### Provider switch (direct handover)
 
