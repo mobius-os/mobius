@@ -1,0 +1,248 @@
+"""The address a Gmail draft goes out from.
+
+Google's Gmail tools name no sender: they put the account's own address on
+every draft they save, also on one the owner had set to another address. So
+Möbius adds a ``from`` input to the two draft tools and, once Google has saved
+the draft, sets its From line through the Gmail API with the connection's own
+sign-in. ``update_draft`` keeps the sender a draft already had. An email then
+goes out from that address by sending the draft (``send_message`` with its
+``draftId``), which Google still holds for the owner's OK.
+
+Only an address the owner has set up and verified in Gmail ("Send mail as") is
+accepted, so a mistake is refused before anything is saved.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import json
+import logging
+import re
+import secrets
+from email.header import decode_header, make_header
+from email.utils import formataddr, parseaddr
+from urllib.parse import quote
+
+import httpx
+
+from app.connection_managers import CallRefused
+
+log = logging.getLogger(__name__)
+
+FROM = "from"
+DRAFT_TOOLS = ("create_draft", "update_draft")
+_API = "https://gmail.googleapis.com"
+_TIMEOUT = httpx.Timeout(30.0, read=120.0, write=240.0)
+# Setting the sender gives up well before the agent's own time limit does
+# (connectors._OWNER_WAIT_TOOL_TIMEOUT_SECONDS), or the agent might save the
+# draft a second time.
+_FINISH_SECONDS = 480
+_FROM_LINE = re.compile(rb"^from:[^\r\n]*(?:\r?\n[ \t][^\r\n]*)*", re.IGNORECASE | re.MULTILINE)
+_INPUT = {
+  "type": "string",
+  "description": (
+    "Optional. The address the email goes out from, one the owner has set up in Gmail under "
+    "“Send mail as”. {default}To send from it, send the saved draft: `send_message` with its `draftId`."
+  ),
+}
+_DEFAULTS = {
+  "create_draft": "Without it, the account's own address. ",
+  "update_draft": "Without it, the draft keeps the sender it has. ",
+}
+_SEND_NOTES = {
+  "send_message": "It goes out from the account's own address. To use another of the owner's addresses, "
+                  "save it with `create_draft` and `from`, then pass that `draftId` here.",
+  "reply": "It goes out from the account's own address. To use another of the owner's addresses, save it "
+           "with `create_draft`, `replyToMessageId` and `from`, then send that draft with `send_message`.",
+}
+
+
+def describe(name: str, tool: dict) -> dict:
+  """``tool`` offering the sender, or saying how to choose it."""
+  if (note := _SEND_NOTES.get(name)) is not None:
+    return {**tool, "description": f"{str(tool.get('description') or '').strip()}\n\n{note}".strip()}
+  schema = tool.get("inputSchema")
+  if name not in DRAFT_TOOLS or not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+    return tool
+  tool = copy.deepcopy(tool)
+  tool["inputSchema"]["properties"][FROM] = {
+    **_INPUT, "description": _INPUT["description"].format(default=_DEFAULTS[name]),
+  }
+  return tool
+
+
+async def prepare(name: str, arguments: object, headers: dict[str, str]):
+  """``arguments`` for Google, and what to do with its result: a function of
+  the result and fresh headers, or None when the sender needs no change."""
+  if name not in DRAFT_TOOLS or not isinstance(arguments, dict):
+    return arguments, None
+  wanted = arguments.get(FROM)
+  arguments = {key: value for key, value in arguments.items() if key != FROM}
+  if wanted:
+    sender = await _own_address(wanted, headers)
+  elif name == "update_draft" and arguments.get("draftId"):
+    sender = await _current_sender(str(arguments["draftId"]), headers)
+  else:
+    sender = None
+  if sender is None:
+    return arguments, None
+
+  async def finish(result: dict, headers: dict[str, str]) -> dict:
+    return await _set_sender(result, sender, headers)
+
+  return arguments, finish
+
+
+async def _own_address(wanted: object, headers: dict[str, str]) -> str:
+  """The From line for ``wanted``, one of the owner's verified addresses."""
+  address = parseaddr(wanted)[1] if isinstance(wanted, str) else ""
+  try:
+    async with _client(headers) as gmail:
+      listed = await _json(gmail, "GET", "/gmail/v1/users/me/settings/sendAs")
+  except httpx.HTTPStatusError as exc:
+    if exc.response.status_code == 403 and "insufficient" in exc.response.text.lower():  # not a rate limit
+      raise CallRefused(
+        "Choosing the sender needs the Gmail permission “Read”, which the owner can add in Settings › Google.",
+      ) from exc
+    raise CallRefused(f"Gmail did not list the owner's addresses ({exc.response.status_code}).") from exc
+  except (httpx.HTTPError, ValueError) as exc:
+    raise CallRefused("Gmail could not be reached to check the sender.") from exc
+  aliases = [
+    alias for alias in listed.get("sendAs") or []
+    if alias.get("isPrimary") or alias.get("verificationStatus") == "accepted"
+  ]
+  own = next((a for a in aliases if a["sendAsEmail"].casefold() == address.casefold()), None)
+  if own is None:
+    raise CallRefused(
+      f"{FROM} must be one of the owner's own verified Gmail addresses: "
+      f"{', '.join(a['sendAsEmail'] for a in aliases)}.",
+    )
+  # Gmail shows the main address's name for an address that has none.
+  main = next((a for a in aliases if a.get("isPrimary")), {})
+  return _address_line(own.get("displayName") or main.get("displayName") or "", own["sendAsEmail"])
+
+
+async def _current_sender(draft_id: str, headers: dict[str, str]) -> str | None:
+  """The From line a draft has now, or None when there is no such draft, which
+  Google's own tool then reports."""
+  try:
+    async with _client(headers) as gmail:
+      return _from_line(await _json(gmail, "GET", _draft(draft_id), params={"format": "metadata"}))
+  except (httpx.HTTPError, ValueError) as exc:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
+      return None
+    log.warning("a draft's sender could not be read before updating it", exc_info=True)
+    raise CallRefused(
+      f"Gmail did not say who the draft is from, and updating it could change that. Try again, or pass `{FROM}`.",
+    ) from exc
+
+
+async def _set_sender(result: dict, sender: str, headers: dict[str, str]) -> dict:
+  """Put ``sender`` on the draft Google just saved; its result, brought up to date."""
+  if result.get("isError"):
+    return result
+  draft = _saved_draft(result)
+  address = parseaddr(sender)[1]
+  try:
+    if draft is None:
+      raise ValueError("Google's result names no draft")
+    async with asyncio.timeout(_FINISH_SECONDS), _client(headers) as gmail:
+      saved = await _json(gmail, "GET", _draft(draft["id"]), params={"format": "metadata"})
+      if not _is_from(saved, address):
+        await _replace_from_line(gmail, draft["id"], sender)
+        saved = await _json(gmail, "GET", _draft(draft["id"]), params={"format": "metadata"})
+        if not _is_from(saved, address):
+          raise ValueError("Gmail kept another sender")
+  except (httpx.HTTPError, TimeoutError, ValueError, KeyError) as exc:
+    log.warning("a saved draft's sender could not be set", exc_info=True)
+    which = f"The draft was saved as {draft['id']}" if draft else "The draft was saved"
+    status = f" (Gmail answered {exc.response.status_code})" if isinstance(exc, httpx.HTTPStatusError) else ""
+    return {"isError": True, "content": [{"type": "text", "text": (
+      f"{which}, but its sender could not be set to {address}{status}. It may go out from the account's "
+      "own address. Do not create it again: retry with `update_draft` and `from`, passing any attachments again."
+    )}]}
+  updated = {**draft, "messageId": saved["message"]["id"], "sender": address}
+  answer = {**result, "content": [{"type": "text", "text": json.dumps(updated)}]}
+  if isinstance(result.get("structuredContent"), dict):
+    answer["structuredContent"] = updated
+  return answer
+
+
+async def _replace_from_line(gmail: httpx.AsyncClient, draft_id: str, sender: str) -> None:
+  """Save the draft again, the same to the byte but for its From line."""
+  draft = await _json(gmail, "GET", _draft(draft_id), params={"format": "raw"})
+  encoded = draft["message"]["raw"]
+  raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+  email = _with_from_line(raw, sender)
+  boundary = f"mobius-{secrets.token_hex(16)}"
+  # The thread is not part of the email itself, so a reply names it again.
+  about = json.dumps({"message": {"threadId": draft["message"]["threadId"]}})
+  body = b"".join((
+    f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{about}\r\n".encode(),
+    f"--{boundary}\r\nContent-Type: message/rfc822\r\n\r\n".encode(), email,
+    f"\r\n--{boundary}--\r\n".encode(),
+  ))
+  await _json(
+    gmail, "PUT", f"/upload{_draft(draft_id)}", params={"uploadType": "multipart"}, content=body,
+    headers={"content-type": f"multipart/related; boundary={boundary}"},
+  )
+
+
+def _with_from_line(raw: bytes, sender: str) -> bytes:
+  end = re.search(rb"\r?\n\r?\n", raw)
+  head, rest = (raw[:end.start()], raw[end.start():]) if end else (raw, b"")
+  line = b"From: " + sender.encode("ascii")
+  if _FROM_LINE.search(head):
+    return _FROM_LINE.sub(lambda _: line, head, count=1) + rest
+  return line + b"\r\n" + raw
+
+
+def _from_line(draft: dict) -> str | None:
+  """A draft's From line, as it can be written into an email again."""
+  for header in (draft.get("message") or {}).get("payload", {}).get("headers") or []:
+    if str(header.get("name")).casefold() == "from":
+      name, address = parseaddr(str(header.get("value")))
+      return _address_line(str(make_header(decode_header(name))), address) if address else None
+  return None
+
+
+def _address_line(name: str, address: str) -> str:
+  """``Name <address>`` for a header; a line break in either would start another header."""
+  return formataddr(tuple("".join(filter(str.isprintable, part)) for part in (name, address)))
+
+
+def _is_from(draft: dict, address: str) -> bool:
+  return parseaddr(_from_line(draft) or "")[1].casefold() == address.casefold()
+
+
+def _saved_draft(result: dict) -> dict | None:
+  """The draft in a tool result: its structured form, or the JSON in its text."""
+  candidates = [result.get("structuredContent")]
+  for item in result.get("content") or []:
+    if isinstance(item, dict) and isinstance(item.get("text"), str):
+      try:
+        candidates.append(json.loads(item["text"]))
+      except ValueError:
+        pass
+  return next((c for c in candidates if isinstance(c, dict) and isinstance(c.get("id"), str)), None)
+
+
+def _draft(draft_id: str) -> str:
+  return f"/gmail/v1/users/me/drafts/{quote(draft_id, safe='')}"
+
+
+def _client(headers: dict[str, str]) -> httpx.AsyncClient:
+  return httpx.AsyncClient(
+    base_url=_API, headers=headers, timeout=_TIMEOUT, follow_redirects=False, trust_env=False,
+  )
+
+
+async def _json(gmail: httpx.AsyncClient, method: str, path: str, **request) -> dict:
+  response = await gmail.request(method, path, **request)
+  response.raise_for_status()
+  data = response.json()
+  if not isinstance(data, dict):
+    raise ValueError("Gmail's answer is not an object")
+  return data
