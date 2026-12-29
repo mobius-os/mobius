@@ -23,7 +23,8 @@ so a future bundle (or a general app replacing one) plugs in the same way:
   give one by path and the relay inserts its contents (``connection_files``).
 - **Adapters.** A service whose tools lack something names an adapter, which
   adds an input of Möbius's own and acts on it around the service's call
-  (``gmail_sender``: the address a draft goes out from).
+  (``gmail_sender``: the address a draft goes out from, and that a draft is
+  sent as the owner approved it).
 - **Names apps declare.** Each service has a stable name,
   ``<manager key>/<service key>`` (``google/calendar``), which an app lists in
   its manifest's ``agent.connections`` so its agents may use that one
@@ -46,17 +47,25 @@ class CallRefused(Exception):
   """Why Möbius did not pass a call on, written for the agent."""
 
 
+@dataclass(frozen=True)
+class PreparedCall:
+  """A call as its adapter readied it. Each function gets fresh sign-in headers."""
+
+  arguments: object  # what the service gets
+  # Brings the service's result up to date.
+  finish: Callable[[dict, dict[str, str]], Awaitable[dict]] | None = None
+  # What the call sends that its arguments only point at, as Markdown lines
+  # for the card if the service holds it for the owner.
+  card: str = ""
+  # Raises ``CallRefused`` when that is no longer what the owner approved.
+  recheck: Callable[[dict[str, str]], Awaitable[None]] | None = None
+
+
 class ToolAdapter(Protocol):
   def describe(self, name: str, tool: dict) -> dict:
     """The tool as agents see it."""
-  async def prepare(
-    self, name: str, arguments: object, headers: dict[str, str],
-  ) -> tuple[object, Callable[[dict, dict[str, str]], Awaitable[dict]] | None]:
-    """The arguments the service gets, and what finishes its result, if
-    anything. ``headers`` sign in to the service. Raises ``CallRefused``."""
-  async def owner_summary(self, name: str, arguments: object, headers: dict[str, str]) -> str:
-    """What a held call sends that its arguments only point at, as Markdown
-    lines for the card that approves it, or ""."""
+  async def prepare(self, name: str, arguments: object, headers: dict[str, str]) -> PreparedCall:
+    """The call to make. ``headers`` sign in to the service. Raises ``CallRefused``."""
 
 
 class Permission(Protocol):
