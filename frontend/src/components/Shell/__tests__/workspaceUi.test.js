@@ -827,13 +827,14 @@ test('selecting a pane restyles its foot, never the transcript above it', () => 
   // the browser recheck every message in both panes on each switch.
   const subjects = [...css.matchAll(/\[data-pane-unselected\]([^{]*)\{/g)].map(([, subject]) => subject.trim())
   assert.deepEqual(subjects, ['.chat__foot:not(:focus-within)'])
-  assert.match(css, /\[data-needs-owner\] \{ --foot-content-opacity: 1; \}/)
+  // A row's brightness only says which chat is selected: none is exempt.
+  assert.equal((css.match(/--foot-content-opacity:/g) || []).length, 1)
   assert.match(css, /@media \(prefers-contrast: no-preference\) \{\s*\[data-pane-unselected\]/)
   const [, rows, spared] = css.match(/:where\(([^)]*)\) > :where\(:not\(([^)]*)\)\) \{\s*opacity: var\(--foot-content-opacity, 1\);/)
   assert.deepEqual(rows.split(', '), ['.chat__progress-rail', '.chat__wait-card', '.chat__wait-line', '.queued',
     '.chat__goal-draft', '.chat__jump-latest', '.chat__pill', '.chat__plus'])
   // The pinned line of an open wait covers the details that scroll under it.
-  assert.deepEqual(spared.split(', '), ['.chat__wait-line', '[role="alert"]'])
+  assert.deepEqual(spared.split(', '), ['.chat__wait-line'])
 })
 
 test('the pane focus action uses one unambiguous accessible state contract', () => {
