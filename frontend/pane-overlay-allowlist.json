@@ -61,9 +61,6 @@
       ".project-tree__menu": "The Finder row action menu is placed by on-screen coordinates (useOverlayHost('window')) and may extend past the pane.",
       ".member-project__refresh-error": "A member's project note sits above everything, settings included, when the owner's Möbius briefly can't be reached."
     },
-    "src/components/Projects/ProjectSearch.css": {
-      ".project-quick-open": "The project finder (Ctrl+P) is a window-scoped full-viewport modal (useOverlayHost('window')), like the project's other windows."
-    },
     "src/components/ui/ConfirmDialog.css": {
       ".confirm-dialog__overlay": "Möbius's confirmation mounts its own root on the body (lib/confirmDialog.js) so it works on every page that draws Projects, not only the shell's panes."
     },

@@ -285,13 +285,13 @@ def _guest_bearers(client, auth, db):
   """A shared-browser guest's own session, an agent it started, and an app it
   opened that holds the history grant: each acts for the guest."""
   from app import auth as tokens, models
-  from app.browser_access import BrowserLineage, redeem_invitation
+  from app.browser_access import BrowserLineage, renew_session
   from tests.browser_access_fixtures import link_grant
   from test_app_fixtures import create_local_app
 
   owner = db.query(models.Owner).one()
-  grant, invitation = link_grant(db, owner, "Guest")
-  _secret, session, _grant, _owner = redeem_invitation(db, invitation)
+  grant, secret = link_grant(db, owner, "Guest")
+  _grant, session, _owner = renew_session(db, secret)
   direct = BrowserLineage(grant.id, session.id)
   app_id = create_local_app(client, auth, name="guest-location", description="t")["id"]
   db.expire_all()

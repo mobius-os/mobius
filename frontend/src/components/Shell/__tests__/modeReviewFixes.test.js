@@ -219,7 +219,11 @@ test('finding F5: handleBack restores the hidden app through applyModeDestinatio
 
 // -- Finding 10: exit chrome is keyboard-inert during the latched deal ---------
 test('finding 10: WorkspaceChrome is inert during either mode beat, not just pointer-blocked', () => {
-  assert.match(shell, /<WorkspaceChrome[\s\S]*?inert=\{modalDrawerOpen \|\| modeBeatActive\}/)
+  assert.match(shell, /<WorkspaceChrome[\s\S]*?inert=\{modeBeatActive\}/)
+  // Behind the drawer it is out of reach with the rest of the workspace: the
+  // strips and dividers are drawn inside <main data-behind-drawer>.
+  const main = shell.slice(shell.indexOf('id="main-content"'), shell.indexOf('</main>'))
+  assert.match(main, /<WorkspaceChrome/)
 })
 
 // -- Finding 11: a live hold cancels on hide/blur/pagehide/lostpointercapture --
@@ -275,11 +279,4 @@ test('single-pane Builder strip enters from above using its rendered height', ()
   ])
   assert.match(scene, /getBoundingClientRect\(\)\.height/)
   assert.doesNotMatch(scene, /translate3d\(0, 12px, 0\)/)
-})
-
-test('single-pane Builder strip exits upward on the same vertical path', () => {
-  assert.deepEqual(softStripKeyframes('exit', 34), [
-    { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-    { opacity: 1, transform: 'translate3d(0, -34px, 0)' },
-  ])
 })

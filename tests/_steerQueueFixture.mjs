@@ -71,7 +71,7 @@ export async function installSteerQueueFixture(page, chat) {
           assistant_message_id: before.id, sealed_items: before.blocks,
           next_assistant_message_id: 'steer-repro-a2', items: [] })
         emit({ type: 'text', content: 'I received your steer and will check the earlier answers.' })
-        return json({ status: 'steered', cut_deferred: true,
+        return json({ status: 'steered',
           pending_messages: listed.pending, pending_revision: listed.revision })
       }
       // This fixture must never invoke a real provider or change owner data.

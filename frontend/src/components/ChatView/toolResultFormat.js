@@ -273,17 +273,6 @@ export function toolResultCopyText(output, { terminal = false } = {}) {
   return displayValue(value)
 }
 
-// Did this tool result report a failure? True only when the output parses to a
-// terminal envelope with a nonzero exit code. This is the ONLY failure signal a
-// tool block carries — the stream contract never sets a tool `status` beyond
-// 'running' → 'done' (see streamReducers.js), so both the per-block header
-// indicator (ToolBlock) and the stretch's exit chip (ActivityStretch, via
-// groupBlocks) derive "failed" from here rather than a status that never arrives.
-export function toolResultFailed(output) {
-  const r = formatToolResult(output)
-  return r.kind === 'terminal' && r.exitCode != null && r.exitCode !== 0
-}
-
 // Did this tool BLOCK report a failure? Field-or-parse (contract rule 6): a
 // block reduced at the funnel carries an explicit `output_exit_code`, so read
 // that when present rather than re-parsing a possibly-carved excerpt (a JSON

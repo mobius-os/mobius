@@ -138,7 +138,7 @@ export function PreviewTranscript({
    and blocks nothing but the transcript it covers. The reader closing it calls
    `onDismiss`, whose owner answers with `closing`, which slides it away and then
    calls `onClose`; without `onDismiss` it does both itself. `closable` false
-   drops its Close button while the row does that job; `enter` false skips the
+   drops its Close button while the row does that job and is in view; `enter` false skips the
    entrance when it replaces another risen preview. */
 export default function IntegratedChatPanel({
   host, hostRef, composerRef, opener, title, status, openChat = null, onDismiss, onClose, children,
@@ -159,7 +159,16 @@ export default function IntegratedChatPanel({
   const titleId = useId()
   const onScroll = useTailFollow(scrollRef, contentKey, contentStart)
 
-  useRiseFromFoot(host, wellRef, rise)
+  // Going away, it stays where it stood.
+  const covers = useRiseFromFoot(host, wellRef, rise && !closing, opener)
+
+  // Over the row that opened it, focus moves on to Close, so it is never on
+  // something out of sight; closing returns it (below).
+  useEffect(() => {
+    const row = opener?.current
+    if (covers && row && document.activeElement === row
+      && row.getBoundingClientRect().top < wellRef.current.getBoundingClientRect().bottom) closeRef.current?.focus({ preventScroll: true })
+  }, [covers, opener])
 
   // A sheet or a risen preview slides away before it unmounts; a docked column simply closes.
   const slideAway = useCallback(() => {
@@ -191,7 +200,7 @@ export default function IntegratedChatPanel({
   useDialogFocus({ open: !rise, containerRef: layerRef, initialFocusRef: closeRef, restoreFocusRef: opener, shouldRestoreFocus,
     onClose: requestClose, modal: false, lockScroll: false, inertBoundaryRef: sheet ? hostRef : undefined })
 
-  // Risen, focus stays where the reader had it. Escape closes the preview from
+  // Risen, focus stays where the reader had it, unless covered. Escape closes the preview from
   // inside it, its row, the message box, or with nothing focused; closing
   // returns only focus the preview held.
   useEffect(() => {
@@ -220,7 +229,7 @@ export default function IntegratedChatPanel({
   }, [rise, opener, composerRef])
 
   const layerClass = `integrated-chat-layer integrated-chat-layer--${layout}${leaving ? ' integrated-chat-layer--leaving' : ''}${enter ? '' : ' integrated-chat-layer--swapped'}`
-  const placed = panel => rise ? <div ref={wellRef} className="integrated-chat__well">{panel}</div> : panel
+  const placed = panel => rise ? <div ref={wellRef} className={`integrated-chat__well${covers ? ' integrated-chat__well--over' : ''}`}>{panel}</div> : panel
   return createPortal(
     <div ref={layerRef} className={layerClass}>
       {slides && <div className="integrated-chat__scrim" aria-hidden="true" onClick={requestClose} />}
@@ -240,7 +249,7 @@ export default function IntegratedChatPanel({
               onClose()
               openChat.onOpen()
             }}>Open chat <ArrowUpRight width={14} height={14} aria-hidden="true" /></a>}
-            {closable && <button ref={closeRef} type="button" className="integrated-chat__close"
+            {(closable || covers) && <button ref={closeRef} type="button" className="integrated-chat__close"
               aria-label="Close conversation preview" onClick={requestClose}><X width={18} height={18} /></button>}
           </header>
         </div>

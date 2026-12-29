@@ -18,25 +18,15 @@ import { projectFocusedPane } from './workspaceView.js'
  * without moving those policies into the reducer. Every workspace mutation must
  * use dispatchWorkspace so same-batch transitions compose against workspaceStateRef.
  */
-function bootWorkspaceSnapshot(storage, legacyStorage) {
-  const legacyRaw = paneModel.readWorkspaceRaw(legacyStorage)
-  if (paneModel.isValidWorkspaceBlob(legacyRaw)) {
-    return { raw: legacyRaw, source: legacyStorage }
-  }
-  return { raw: paneModel.readWorkspaceRaw(storage), source: storage }
-}
-
 export default function useWorkspaceSession({
-  storage, legacyStorage = null, recoveringFromCrash = false,
+  storage, recoveringFromCrash = false,
 }) {
-  const [bootSnapshot] = useState(
-    () => bootWorkspaceSnapshot(storage, legacyStorage),
-  )
+  const [bootRaw] = useState(() => paneModel.readWorkspaceRaw(storage))
   const [workspaceState, dispatchWorkspaceRaw] = useReducer(
     paneModel.workspaceReducer,
     undefined,
     () => {
-      const restored = paneModel.parseWorkspace(bootSnapshot.raw)
+      const restored = paneModel.parseWorkspace(bootRaw)
       // Recover before the first render: a hidden frame still loads its app.
       return paneModel.initialWorkspaceState(
         recoveringFromCrash ? paneModel.withoutBootApps(restored) : restored,
@@ -44,7 +34,7 @@ export default function useWorkspaceSession({
     },
   )
   const workspace = workspaceState.ws
-  const blobValid = paneModel.isValidWorkspaceBlob(bootSnapshot.raw)
+  const blobValid = paneModel.isValidWorkspaceBlob(bootRaw)
   const replaceImplicitBootTab = !blobValid
     && Object.keys(workspace.panes).length === 1
     && paneModel.flatten(workspace).length <= 1
@@ -57,7 +47,7 @@ export default function useWorkspaceSession({
 
   const [focusedPaneViewId, setFocusedPaneViewIdState] = useState(
     () => paneModel.resolveInitialFocusedPaneView(
-      workspace, paneModel.readFocusedPaneView(bootSnapshot.source),
+      workspace, paneModel.readFocusedPaneView(storage),
     ),
   )
   const focusedPaneViewIdRef = useRef(focusedPaneViewId)
@@ -146,10 +136,7 @@ export default function useWorkspaceSession({
     paneModel.writeFocusedPaneView(focusedPaneViewId, storage)
   }, [focusedPaneViewId, storage])
 
-  // The workspace is one durable browser-owned snapshot. `legacyStorage` is
-  // only the legacy session value: prefer it once during this live tab's
-  // upgrade, copy the normalized result durably, then remove it so it can never
-  // override a newer cross-launch snapshot on a later reload.
+  // The workspace is one durable browser-owned snapshot.
   useEffect(() => {
     try {
       storage.setItem(
@@ -157,16 +144,10 @@ export default function useWorkspaceSession({
         paneModel.serializeWorkspace(workspace),
       )
     } catch {
-      // Private mode/quota may reject writes; keep the session copy as the only
-      // available recovery source rather than deleting it after a failed copy.
-      return
+      // Private mode/quota may reject writes; the mounted in-memory owner remains
+      // authoritative for this session.
     }
-    if (!legacyStorage || legacyStorage === storage) return
-    try {
-      legacyStorage.removeItem(paneModel.STORAGE_KEY)
-      legacyStorage.removeItem(paneModel.FOCUSED_PANE_VIEW_KEY)
-    } catch { /* the durable copy already succeeded */ }
-  }, [legacyStorage, storage, workspace])
+  }, [storage, workspace])
 
   const toggleFocusedPaneView = useCallback((paneId) => {
     const ws = workspaceStateRef.current.ws

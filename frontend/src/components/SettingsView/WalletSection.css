@@ -23,15 +23,7 @@
   margin-bottom: 12px;
   cursor: pointer;
 }
-/* The preflight reset strips checkboxes to an invisible 0x0 box. */
-.credits__waiver input[type="checkbox"] {
-  appearance: auto;
-  width: 16px;
-  height: 16px;
-  margin: 2px 0 0;
-  flex: none;
-  accent-color: var(--text);
-}
+.credits__waiver input[type="checkbox"] { margin-top: 2px; }
 
 .credits__amounts-row { margin: 4px 0 12px; }
 

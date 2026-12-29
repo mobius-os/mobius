@@ -81,6 +81,32 @@ test('People lists everyone with access: the owner, and members with no role to 
   assert.match(markup, /Other ways to share[^]*Create an invite link[^]*Send a copy[^]*Work together with GitHub/)
 })
 
+test('People says what sharing does to agents before anyone joins, and not after', () => {
+  const people = confined => render(page({ section: 'people' }), [[['projects', 'collaboration', PROJECT.id], {
+    role: 'owner', confined, invites: [],
+    members: [{ id: 'owner', display_name: 'Owner', role: 'owner', online: true, you: true }],
+  }]])
+  assert.match(people(false), /no longer see earlier messages/)
+  assert.doesNotMatch(people(true), /no longer see earlier messages/)
+})
+
+test('People offers a new link only to someone who joined by link, and shows theirs as theirs until it is used', () => {
+  const people = (memberInvite = []) => render(page({ section: 'people' }), [[['projects', 'collaboration', PROJECT.id], {
+    role: 'owner',
+    members: [
+      { id: 'owner', display_name: 'Owner', role: 'owner', online: true, you: true },
+      { id: 'm1', display_name: 'Sam', role: 'maintainer', by_link: true },
+      { id: 'm2', display_name: '@ana', role: 'maintainer', by_link: false },
+    ],
+    invites: memberInvite,
+  }]])
+  assert.deepEqual(people().match(/Make a new link for [^"]+/g), ['Make a new link for Sam'])
+  assert.doesNotMatch(people(), /hasn’t been used yet/)
+  const waiting = people([{ id: 'i2', invitee_name: 'Sam', member_id: 'm1', role: 'maintainer' }])
+  assert.match(waiting, /The new link you made for Sam hasn’t been used yet\. Making another one stops it from working\.[^]*aria-label="Cancel the new link for Sam"/)
+  assert.doesNotMatch(waiting, /Not joined yet/) // Sam is in the project already
+})
+
 test('a sent invite confirms delivery, but an unconfirmed one warns and points at Pending instead', () => {
   const confirmed = render(React.createElement(InviteResult, { sentInvite: { handle: 'sam', delivery: 'delivered' } }))
   assert.match(confirmed, /share-note--ok[^]*Invitation sent to @sam/)

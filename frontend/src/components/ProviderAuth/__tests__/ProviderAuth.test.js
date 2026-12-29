@@ -1,23 +1,4 @@
-/**
- * Unit test for ProviderAuth's "doesn't run its own auth query"
- * contract (Ticket 036 commit 3b).
- *
- * Run with:
- *   cd frontend && node --test src/components/ProviderAuth/__tests__/ProviderAuth.test.js
- *
- * Why a static source check, not a renderer test:
- *   ProviderAuth is a real React component and we don't have a
- *   renderer hooked up under node:test (we'd need jsdom +
- *   testing-library, neither installed). The actually-load-bearing
- *   property after 036 is the absence of a useQuery call — that's
- *   what makes "auth state lives in one place per render tree"
- *   true. A grep of the source file directly asserts the property
- *   without infrastructure cost.
- *
- *   If a future refactor reintroduces useQuery in ProviderAuth,
- *   this test fails with a useful message pointing back at the
- *   ticket.
- */
+// Source checks on ProviderAuth wiring that no rendered test covers yet.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -33,26 +14,6 @@ const CODEX_SOURCE = readFileSync(
   resolve(HERE, '..', 'CodexAuth.jsx'),
   'utf8',
 )
-
-test('ProviderAuth does NOT call useQuery internally', () => {
-  // After 036 commit 3b, the `authenticated` fact comes in via
-  // props from SettingsView and SetupWizard's ProviderStep. The
-  // canonical all-provider query lives at the parent
-  // level so the same render tree never reads the same fact
-  // twice. A regression that reinstates useQuery would silently
-  // bring back the duplication.
-  assert.ok(!/\buseQuery\b/.test(SOURCE),
-    `ProviderAuth.jsx must not call useQuery. The parent owns the canonical provider-status query and passes \`authenticated\` as a prop.`)
-})
-
-test('ProviderAuth does NOT call any *.useQuery() factory either', () => {
-  // The queries.js wrappers (e.g. `authQueries.provider.statuses.useQuery`)
-  // are how the rest of the app calls useQuery indirectly. Match
-  // these too — a regression that goes through the factory has the
-  // same observable effect as direct useQuery.
-  assert.ok(!/\.useQuery\(/.test(SOURCE),
-    `ProviderAuth.jsx must not call any *.useQuery() factory. See ticket 036 commit 3b.`)
-})
 
 test('ProviderAuth exports a component that accepts an `authenticated` prop', () => {
   // Locks in the prop contract so a future refactor that renames

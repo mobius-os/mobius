@@ -106,6 +106,12 @@ export function chatCacheEntryState(
   return cached.running && !cached.pending_question_id ? 'stream-catchup' : 'paintable'
 }
 
+/** The transcript entry phase a cache classification opens with. */
+export function cacheEntryPhase(entryState) {
+  if (entryState === 'paintable') return 'cached'
+  return entryState === 'validating' ? 'cache-validating' : entryState
+}
+
 function settledToolBlocks(message) {
   const blocks = Array.isArray(message?.blocks) ? message.blocks : null
   if (!blocks?.some(block => block?.type === 'tool' && block.status === 'running')) {
@@ -238,6 +244,9 @@ export function chatDetailCacheValue(data = {}) {
       // {chat_id, title, through_count, available} for a branch: where its
       // copied history ends and which chat it came from (BranchOrigin).
       branch_origin: data.branch_origin || null,
+      // How many of the first messages a shared project's agent never got
+      // (AgentStartsHere marks where they end).
+      agent_unseen_count: data.agent_unseen_count || 0,
       helper_delegation_id: data.helper_delegation_id || null,
       helper_parent_chat_id: data.helper_parent_chat_id || null,
     },

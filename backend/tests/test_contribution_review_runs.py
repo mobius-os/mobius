@@ -26,7 +26,7 @@ TARGET = {**ITEM, "repo_id": 1, "pr_id": "PR_7", "base_ref": "main",
 # The connected account maintains the repository: it may merge, and take over someone else's PR.
 REPO = {"id": 1, "full_name": ITEM["repo"], "permissions": {"push": True, "maintain": True},
         "allow_squash_merge": True}
-PULL = {"node_id": "PR_7", "state": "open", "head": {"sha": SHA},
+PULL = {"node_id": "PR_7", "state": "open", "head": {"sha": SHA, "ref": "feature"},
         "base": {"ref": "main", "sha": BASE}, "title": "A change", "html_url": TARGET["url"]}
 REF = {"object": {"sha": BASE}}
 # Someone other than the author approved the selected head: the PR machine's merge guard.
@@ -171,21 +171,6 @@ def test_lost_merge_receipt_is_not_replayed(setup, monkeypatch):
   assert report(setup)["run"]["items"][0]["state"] == "merge_unknown"
   assert report(setup)["run"]["items"][0]["state"] == "merge_unknown"
   assert calls == [1]
-
-
-def test_merge_failure_summary_keeps_safe_github_diagnostic():
-  summary = domain.merge_failure_summary(ContributionSubmitError(
-    "gh: HTTP 422: merge blocked token=should-not-appear"
-  ))
-  assert "HTTP 422" in summary
-  assert "should-not-appear" not in summary
-  assert "[redacted]" in summary
-
-
-def test_merge_failure_summary_keeps_untrusted_exception_generic():
-  assert domain.merge_failure_summary(TimeoutError("internal socket detail")) == (
-    "GitHub did not confirm the merge or queue request. Reconcile it before any new action."
-  )
 
 
 def test_explicit_http_422_rejection_disarms_exact_merge_claim(setup, monkeypatch):

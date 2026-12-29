@@ -22,12 +22,14 @@ was done or why it is asked, however short the reasoning was.
 
 `reason` checks these where a turn hands control back. When the agent ends its
 turn, all of them count; owner-input requests are shown to the owner only
-after that check. Just before the key vault saves its `request_key` card, the
-one card saved mid-turn, only images and links count: a later check could
-never reopen a saved card. A key request may carry a closing message but is
-never declined for lacking one: it often answers at once without saving a
-card, and then drops the message (and the turn goes on, so its caller forgets
-a hold once the request returns).
+after that check. Just before the key vault saves its `request_key` card, only
+images and links count: a later check could never reopen a saved card. A key
+request may carry a closing message but is never declined for lacking one: it
+often answers at once without saving a card, and then drops the message (and
+the turn goes on, so its caller forgets a hold once the request returns).
+Just before a shared-project removal card is saved, all of them count, as at
+the end of a turn: that card always ends the turn when it is saved, and it
+carries no message of its own.
 `after_step_reason` is the narrower check run after each work step,
 for words written as an extra thinking part. Both return text for the agent,
 or None. They never quote thinking back: asking the model to reproduce even
@@ -91,6 +93,11 @@ _BEFORE_KEY_REQUEST = (
   "The owner sees only your visible reply; your thinking and tool activity "
   "are hidden from them."
 )
+_BEFORE_REMOVAL_CARD = (
+  "Möbius check before your removal card is saved. The card was NOT saved. "
+  "Saving it ends your turn, and the owner sees only your visible reply; your "
+  "thinking and tool activity are hidden from them."
+)
 _MISSING_ANSWER = (
   "Your visible reply may not yet answer the owner's latest message or "
   "report the result. {seen} Re-read that message and the verified task "
@@ -130,6 +137,10 @@ _BEFORE_KEY_REQUEST_NEXT = (
   "Do not mention this check. Then make the same key request again with the "
   "same arguments; this check speaks again only about something new."
 )
+_BEFORE_REMOVAL_CARD_NEXT = (
+  "Do not mention this check. Then call request_deletion_confirmation again; "
+  "this check speaks again only about something new."
+)
 # Attached to a work step's result (never blocking it), so a note the model
 # wrote as thinking mid-reply is caught without costing an extra model step.
 _AFTER_STEP = (
@@ -147,18 +158,20 @@ def reason(
   chat_id: str,
   media_dir: str,
   key_request: bool = False,
+  removal_card: bool = False,
   reminded: bool = False,
   last_assistant_message: object = None,
 ) -> str | None:
   """What the owner may be missing from this reply, phrased for the agent.
 
   Checked at the end of a turn, or (``key_request``) before a key request,
-  the one owner card saved mid-turn; a hold then is worded as a request not
+  whose card is saved mid-turn; a hold then is worded as a request not
   made. ``last_assistant_message`` is pending visible text: the CLI's final
   text at Stop, or a key request's optional message before its save. Before
   a key request, thinking is not read: the request may answer at once
-  without a card. Once a reminder has spoken this turn (``reminded``), the
-  length rule stays quiet unless there is new evidence.
+  without a card. Before a removal card (``removal_card``) every rule counts,
+  worded as a card not saved. Once a reminder has spoken this turn
+  (``reminded``), the length rule stays quiet unless there is new evidence.
   """
   if not isinstance(blocks, list):
     return None
@@ -192,6 +205,8 @@ def reason(
     return None
   if key_request:
     return " ".join([_BEFORE_KEY_REQUEST, *parts, _BEFORE_KEY_REQUEST_NEXT])
+  if removal_card:
+    return " ".join([_BEFORE_REMOVAL_CARD, *parts, _BEFORE_REMOVAL_CARD_NEXT])
   return " ".join([_END_OF_TURN, *parts, _END_OF_TURN_NEXT])
 
 

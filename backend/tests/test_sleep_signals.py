@@ -1,5 +1,6 @@
 """What the sleep meter reads from the instance, and how it files it."""
 
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ def isolated_instance(tmp_path, monkeypatch):
   """No update schedule, no cron children, no locks: a quiet instance."""
   monkeypatch.setattr(platform_auto_update, "STATE_PATH", tmp_path / "auto-update.json")
   monkeypatch.setattr(sleep_signals, "running_raw_cron_jobs", lambda: ())
+  monkeypatch.setattr(sleep_signals, "cron_daemon_started", lambda: None)
   monkeypatch.setattr(instance_idle, "busy_reasons", lambda data_dir, *, live_chat_ids: (
     ("agent turn",) if live_chat_ids else ()
   ))
@@ -44,10 +46,15 @@ def isolated_instance(tmp_path, monkeypatch):
 
 # --- cron children in /proc ---
 
-def write_process(proc: Path, pid: int, parent: int, name: str, argv: list[str] | None = None) -> None:
+def write_process(
+  proc: Path, pid: int, parent: int, name: str, argv: list[str] | None = None,
+  start_ticks: int | None = None,
+) -> None:
   folder = proc / str(pid)
   folder.mkdir(parents=True)
-  (folder / "stat").write_text(f"{pid} ({name}) S {parent} {pid} 0 0 -1 4194560\n")
+  # Fields 3-9 are written; 10-21 are zeros before 22, the start in clock ticks.
+  start = "" if start_ticks is None else " 0" * 12 + f" {start_ticks}"
+  (folder / "stat").write_text(f"{pid} ({name}) S {parent} {pid} 0 0 -1 4194560{start}\n")
   (folder / "cmdline").write_bytes(b"\0".join(word.encode() for word in (argv or [name])) + b"\0")
 
 
@@ -128,6 +135,28 @@ def test_an_idle_cron_daemon_or_a_missing_proc_has_no_raw_jobs(tmp_path):
   assert running_raw_cron_jobs(tmp_path / "absent") == ()
 
 
+def test_the_cron_daemon_start_is_read_from_its_process_and_the_boot_time(tmp_path):
+  ticks = os.sysconf("SC_CLK_TCK")
+  boot = int(datetime(2026, 10, 25, 0, 0, tzinfo=UTC).timestamp())
+  (tmp_path / "stat").write_text(f"cpu  1 2 3 4\nbtime {boot}\nprocesses 9\n")
+  write_process(tmp_path, 1, 0, "init", start_ticks=0)
+  write_process(tmp_path, 10, 1, "cron", start_ticks=61 * 60 * ticks)  # the daemon
+  write_process(tmp_path, 11, 10, "cron", start_ticks=99 * 60 * ticks)  # a job fork
+
+  assert sleep_signals.cron_daemon_started(tmp_path) == datetime(2026, 10, 25, 1, 1, tzinfo=UTC)
+
+
+def test_no_cron_daemon_or_no_boot_time_means_an_unknown_start(tmp_path):
+  no_boot_time, no_daemon = tmp_path / "a", tmp_path / "b"
+  write_process(no_boot_time, 10, 1, "cron", start_ticks=100)
+  write_process(no_daemon, 1, 0, "init", start_ticks=0)
+  (no_daemon / "stat").write_text("btime 1790000000\n")
+
+  assert sleep_signals.cron_daemon_started(no_boot_time) is None
+  assert sleep_signals.cron_daemon_started(no_daemon) is None
+  assert sleep_signals.cron_daemon_started(tmp_path / "missing") is None
+
+
 @pytest.mark.parametrize("argv, label", [
   (["/bin/sh", "-c", "A=1 B=2 /data/apps/x/job.sh --token s3cret"], "x/job.sh"),
   (["/bin/bash", "/data/apps/y/job.sh", "--token", "s3cret"], "y/job.sh"),
@@ -199,6 +228,65 @@ def test_a_job_that_fired_between_two_looks_counts_as_busy_even_though_it_finish
 
 
 # --- the database ---
+
+# Belgrade repeats 02:00-03:00 from 01:00 UTC on 25 October 2026.
+@pytest.mark.parametrize(("cron_started", "due"), [
+  (datetime(2026, 10, 25, 1, 1, tzinfo=UTC), datetime(2026, 10, 25, 1, 45, tzinfo=UTC)),
+  (datetime(2026, 10, 24, 9, 0, tzinfo=UTC), datetime(2026, 10, 26, 1, 45, tzinfo=UTC)),
+])
+def test_a_daemon_started_after_the_clock_went_back_still_runs_a_fixed_time_job(
+  monkeypatch, cron_started, due,
+):
+  monkeypatch.setattr(sleep_signals.cron_tz, "server_timezone_name", lambda: "Europe/Belgrade")
+  text = "45 2 * * * /scripts/backup.sh\n"
+  look = datetime(2026, 10, 25, 1, 40, tzinfo=UTC)
+
+  ahead = sleep_signals._cron_reading(text, look, None, cron_started)
+  sample = sleep_signals._cron_reading(text, look + timedelta(minutes=6), look, cron_started)
+
+  assert ahead.raw.due[0].at == due
+  ran = due < look + timedelta(minutes=6)
+  assert sample.raw.busy == (("scheduled job ran since the last check: scripts/backup.sh",) if ran else ())
+
+
+# Belgrade's repeated 02:59 is 01:59 UTC. The look-back owes the run to
+# whichever daemon was running at the time, not to the one running now.
+@pytest.mark.parametrize(("line", "since", "cron_started", "now", "ran"), [
+  # Cron (started at 01:01 UTC, inside the repeated hour) ran 02:59 at 01:59
+  # UTC and was replaced just after 02:00 UTC: the replacement's start does
+  # not show that no run happened.
+  ("59 2", (1, 58, 59), (2, 0, 30), (2, 1), True),
+  # The same daemon, running since the day before, saw the clock go back.
+  ("59 2", (1, 58, 59), None, (2, 1), False),
+  # Replaced before the change: the replacement saw it and skipped 01:30 UTC.
+  ("30 2", (0, 50), (0, 55), (2, 5), False),
+])
+def test_a_cron_replaced_between_looks_does_not_hide_a_run_of_its_predecessor(
+  monkeypatch, line, since, cron_started, now, ran,
+):
+  monkeypatch.setattr(sleep_signals.cron_tz, "server_timezone_name", lambda: "Europe/Belgrade")
+  def at(parts):
+    return datetime(2026, 10, 25, *parts, tzinfo=UTC)
+  started = at(cron_started) if cron_started else datetime(2026, 10, 24, 9, 0, tzinfo=UTC)
+
+  sample = sleep_signals._cron_reading(f"{line} * * * /scripts/backup.sh\n", at(now), at(since), started)
+
+  assert sample.raw.busy == (("scheduled job ran since the last check: scripts/backup.sh",) if ran else ())
+
+
+def test_the_whole_look_uses_the_cron_daemons_start(isolated_instance, monkeypatch):
+  monkeypatch.setattr(sleep_signals.cron_tz, "server_timezone_name", lambda: "Europe/Belgrade")
+  monkeypatch.setattr(
+    sleep_signals, "cron_daemon_started", lambda: datetime(2026, 10, 25, 1, 1, tzinfo=UTC),
+  )
+  look = datetime(2026, 10, 25, 1, 40, tzinfo=UTC)
+
+  crontab = CrontabCache(lambda: "45 2 * * * /scripts/backup.sh\n")
+
+  signals = collect_signals(quiet_live(), look, None, crontab)
+
+  assert [item.at for item in signals.work_due] == [datetime(2026, 10, 25, 1, 45, tzinfo=UTC)]
+
 
 def test_the_soonest_armed_wait_is_the_one_that_is_due_and_a_restart_card_is_not_a_clock_wait(chat, db):
   now = now_naive_utc()

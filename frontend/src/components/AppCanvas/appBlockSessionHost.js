@@ -39,6 +39,7 @@ export function blockSessionEnvelope(session, generation) {
     features: Array.isArray(session.features) ? session.features : [],
     checkpoint: session.checkpoint ?? null, retain: session.retain === true,
     recoveryError: session.recoveryError ?? null,
+    ...(session.data ? { data: session.data } : {}),
     ...(session.context ? { context: { chatId: session.context.chatId, latest: session.context.latest !== false,
       intent: typeof session.context.intent === 'string' ? session.context.intent : '' } } : {}) }
 }

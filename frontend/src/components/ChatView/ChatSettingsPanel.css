@@ -37,7 +37,7 @@
 .csp__automation {
   margin-top: 6px;
   padding-top: 6px;
-  border-top: 1px solid var(--border-light);
+  border-top: 1px solid var(--composer-popover-line);
 }
 
 .csp__automation-row {

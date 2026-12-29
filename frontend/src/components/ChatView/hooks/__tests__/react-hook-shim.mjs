@@ -53,19 +53,24 @@ export function useContext(context) {
   return context?._defaultValue
 }
 
+// Tests call a component as a function, so memo hands it back unwrapped.
+export function memo(component) {
+  return component
+}
+
 export function useState(initial) {
   const i = _slotIndex++
   if (_slots[i] === undefined) {
-    _slots[i] = {
-      value: typeof initial === 'function' ? initial() : initial,
+    const slot = { value: typeof initial === 'function' ? initial() : initial, setter: null }
+    // One setter for the hook's life, like React's: effects depend on it.
+    slot.setter = (next) => {
+      slot.value = typeof next === 'function' ? next(slot.value) : next
+      _rerender()
     }
+    _slots[i] = slot
   }
   const slot = _slots[i]
-  const setter = (next) => {
-    slot.value = typeof next === 'function' ? next(slot.value) : next
-    _rerender()
-  }
-  return [slot.value, setter]
+  return [slot.value, slot.setter]
 }
 
 export function useReducer(reducer, initialArg, init) {

@@ -408,7 +408,7 @@ def test_relay_refuses_an_app_with_no_reviewed_host(client, auth):
   assert response.json()["detail"]["code"] == "origin_not_reviewed"
 
 
-_VOICE_RELEASE = "https://github.com/mobius-os/app-voice/releases/download/models-v2"
+_VOICE_RELEASE = "https://github.com/mobius-os/app-voice/releases/download/models-v3"
 
 
 def _create_asset_and_speech_app(client, auth):
@@ -443,7 +443,7 @@ def test_speech_model_relay_is_limited_to_the_voice_release_files(client, auth):
     return _FakeCloser(), _FakeUpstream(b"hello"), 100
 
   with patch("app.routes.app_runtime._open_device_asset_range", side_effect=fake_open):
-    release = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
+    release = _relay(client, auth, app, f"{_VOICE_RELEASE}/german-q5.packed")
     other = _relay(client, auth, app, "https://attacker.example.net/c")
     other_repo = _relay(client, auth, app, "https://github.com/attacker/repo/releases/download/v1/m.bin")
 
@@ -468,7 +468,7 @@ def test_speech_model_install_follows_the_release_redirect_to_the_cdn(client, au
     )
 
   _use_mock_upstream(monkeypatch, handler)
-  response = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
+  response = _relay(client, auth, app, f"{_VOICE_RELEASE}/german-q5.packed")
 
   assert response.status_code == 200, response.text
   assert response.content == b"hello"
@@ -477,22 +477,26 @@ def test_speech_model_install_follows_the_release_redirect_to_the_cdn(client, au
 
 @pytest.mark.parametrize("path", [
   "/../../attacker/repo/releases/download/v1/m.bin",
-  "/nested/english-q8.gguf",
-  "/english-q8.gguf?x=1",
+  "/nested/german-q5.packed",
+  "/german-q5.packed?x=1",
   "/.hidden",
   # Looks like a catalog file under the right release but is not in it.
-  "/english-q4.gguf",
+  "/german-q8.gguf",
   "/french-q8.gguf",
-  "/english-q8.gguf.exe",
+  "/english-q8.gguf",
+  # Kyutai voices recorded under non-commercial terms are never offered.
+  "/english-cosette.packed",
+  "/english-jean.packed",
+  "/german-q5.packed.exe",
 ])
 def test_speech_catalog_match_is_exact_catalog_membership(path):
   assert app_runtime._origins_for_download(f"{_VOICE_RELEASE}{path}", [], True) == []
 
 
 def test_speech_policy_is_only_for_catalog_files_of_a_speech_app():
-  url = f"{_VOICE_RELEASE}/english-q8.gguf"
+  url = f"{_VOICE_RELEASE}/german-q5.packed"
 
-  assert app_runtime._origins_for_download(url, [], True) == list(app_runtime._SPEECH_MODEL_ORIGINS)
+  assert app_runtime._origins_for_download(url, [], True) == list(app_runtime._GITHUB_RELEASE_ORIGINS)
   assert app_runtime._origins_for_download(url, [], False) == []
 
 
@@ -505,12 +509,12 @@ def test_a_valid_looking_release_file_outside_the_catalog_is_refused(client, aut
     return _FakeCloser(), _FakeUpstream(b"hello"), 100
 
   with patch("app.routes.app_runtime._open_device_asset_range", side_effect=fake_open):
-    unlisted = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q4.gguf")
-    listed = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
+    unlisted = _relay(client, auth, app, f"{_VOICE_RELEASE}/german-q8.gguf")
+    listed = _relay(client, auth, app, f"{_VOICE_RELEASE}/german-q5.packed")
 
   assert unlisted.status_code == 403
   assert listed.status_code == 200
-  assert reached == [f"{_VOICE_RELEASE}/english-q8.gguf"]
+  assert reached == [f"{_VOICE_RELEASE}/german-q5.packed"]
 
 
 def test_speech_catalog_list_matches_the_shell_catalog():
@@ -519,14 +523,25 @@ def test_speech_catalog_list_matches_the_shell_catalog():
     Path(app_runtime.__file__).resolve().parents[3]
     / "frontend/src/lib/speech/speechModelAssets.js"
   ).read_text()
-  root = re.search(r"const SPEECH_RELEASE_ROOT = '([^']+)'", source).group(1)
-  # Each catalog entry is keyed by its file name and builds its url from the root.
-  names = re.findall(r'^  "([^"]+)": Object\.freeze\(\{\n    url: `\$\{SPEECH_RELEASE_ROOT\}/\1`', source, re.M)
+  roots = dict(re.findall(r"^const (\w+_ROOT) = '([^']+)'", source, re.M))
+  # Each catalog entry is keyed by its file name and builds its url from a root.
+  entries = re.findall(r'^  "([^"]+)": Object\.freeze\(\{\n    url: `\$\{(\w+_ROOT)\}/([^`]+)`', source, re.M)
+  urls = {f"{roots[root]}/{path}" for _, root, path in entries}
 
-  assert root == app_runtime._SPEECH_RELEASE_ROOT
-  assert len(names) == len(set(names)) == len(re.findall(r"^    url: ", source, re.M))
-  assert sorted(names) == sorted(app_runtime._SPEECH_MODEL_FILES)
-  assert app_runtime._SPEECH_MODEL_URLS == {f"{root}/{name}" for name in names}
+  assert len(entries) == len(urls) == len(re.findall(r"^    url: ", source, re.M))
+  assert set(roots.values()) == set(app_runtime._SPEECH_CATALOG)
+  assert urls == set(app_runtime._SPEECH_MODEL_URLS)
+
+
+def test_speech_catalog_reaches_no_other_model_host():
+  """Every model comes from the Voice release; Gradium's models are not used."""
+  for url in (
+    "https://huggingface.co/gradium/phonon-31m-en/resolve/main/model.q8.gguf",
+    "https://huggingface.co/gradium/phonon-40m-multilingual/resolve/main/model.q8.gguf",
+    "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/german/model.safetensors",
+  ):
+    assert app_runtime._origins_for_download(url, [], True) == []
+  assert set(app_runtime._SPEECH_CATALOG) == {_VOICE_RELEASE}
 
 
 def test_app_with_both_grants_cannot_fetch_other_github_urls(client, auth):
@@ -541,7 +556,7 @@ def test_app_with_both_grants_cannot_fetch_other_github_urls(client, auth):
     github = _relay(client, auth, app, "https://github.com/attacker/repo/raw/main/payload.bin")
     cdn = _relay(client, auth, app, "https://objects.githubusercontent.com/attacker/payload.bin")
     own = _relay(client, auth, app, "https://assets.example.com/model.bin")
-    catalog = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
+    catalog = _relay(client, auth, app, f"{_VOICE_RELEASE}/german-q5.packed")
 
   assert github.status_code == 403
   assert cdn.status_code == 403
@@ -549,7 +564,7 @@ def test_app_with_both_grants_cannot_fetch_other_github_urls(client, auth):
   assert catalog.status_code == 200
   assert reached == [
     "https://assets.example.com/model.bin",
-    f"{_VOICE_RELEASE}/english-q8.gguf",
+    f"{_VOICE_RELEASE}/german-q5.packed",
   ]
 
 

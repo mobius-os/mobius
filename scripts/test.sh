@@ -27,7 +27,7 @@ TEST_IMAGE="${MOBIUS_IMAGE:-mobius-test:ci}"
 # suite remains the required --backend/--all closeout gate.
 FAST_TESTS=(
   "tests/test_readiness.py"
-  "tests/test_db_migrations.py::test_previous_release_database_upgrades_to_current_orm"
+  "tests/test_db_migrations.py::test_a_floor_database_upgrades_to_current_orm"
   "tests/test_schema_migration_history.py"
   "tests/test_auth_helpers.py"
   "tests/test_app_compile_contract.py"
@@ -80,7 +80,8 @@ check_backend_prereqs() {
     --fast plus focused scripts/wt-pytest.sh tests for local evidence; run
     --backend on a Docker-capable host, or, after explicit owner approval, use
     Contribute to open or update a draft PR and let its hosted checks provide
-    full coverage. The merge queue remains the complete gate."
+    full coverage. Browser tests run only once a day on main, or when
+    you start the Browser tests workflow on a branch."
   fi
   if ! docker compose version >/dev/null 2>&1; then
     die "Docker Compose is not available. Install the compose plugin before --backend."

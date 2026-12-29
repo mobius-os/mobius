@@ -1,13 +1,11 @@
 """Release-side helper for the transcript rollback proofs.
 
-scripts/test-transcript-rollback.sh and scripts/test-host-helper.sh run it
-inside a Möbius image; scripts/test-transcript-previous-code.py runs it with
-an exported release's backend. Either way it runs a release's own code, so
-each release reads and writes the shared database exactly as that release
-does. Commands print JSON. "candidate" means a release that stores
-per-message rows (release 1 kept ``chats.messages`` as their mirror; release
-2 retired that column); "previous" is the release rolled back to, with or
-without rows of its own.
+scripts/test-transcript-rollback.sh and the host upgrade proofs run it inside
+a Möbius image, so each release reads and writes the shared database with its
+own code, exactly as that release does. Commands print JSON. "candidate" means
+a release that stores per-message rows (release 1 kept ``chats.messages`` as
+their mirror; release 2 retired that column); "previous" is the release rolled
+back to, with or without rows of its own.
 
   python3 transcript_rollback_probe.py <command>
 
@@ -24,7 +22,6 @@ without rows of its own.
   mirror-exact  candidate: converted chats whose legacy bytes are not exactly
                 '[' + ', '.join(row bodies) + ']' (must be none; vacuous once
                 the column is retired)
-  damage        any image: chat id -> preserved damaged bytes (latin-1)
 
 Callers compare dumps as canonical text (json.dumps with sorted keys), so
 1 / 1.0 / True, -0.0 / 0.0 and NaN are all distinguished.
@@ -227,16 +224,7 @@ def mirror_exact():
     return {"differ": differ}
 
 
-def damage():
-  with sqlite3.connect(database_path()) as conn:
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "chat_transcript_damage" not in tables:
-      return {}
-    return {chat_id: bytes(raw).decode("latin-1") for chat_id, raw in conn.execute(
-      "SELECT chat_id, raw FROM chat_transcript_damage ORDER BY id")}
-
-
-COMMANDS = {"damage": damage, "mirror-exact": mirror_exact, "seed": seed, "dump": dump, "pending": pending, "write-new": write_new,
+COMMANDS = {"mirror-exact": mirror_exact, "seed": seed, "dump": dump, "pending": pending, "write-new": write_new,
             "write-old": write_old, "unconverted": unconverted}
 
 if __name__ == "__main__":

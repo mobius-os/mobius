@@ -36,11 +36,10 @@ export const APP_GROUPS = [
   {
     id: 'explore',
     eyebrow: 'Have some fun', title: ['Play, learn,', 'and explore.'],
-    lead: 'Make music, learn a language, track your travels, and catch up on the news.',
+    lead: 'Make music, learn a language, and catch up on the news.',
     apps: [
       { id: 'beat-machine', name: 'Beat Machine', blurb: 'Make beats with 32 steps and your own sounds.' },
       { id: 'tandem', name: 'Tandem', blurb: 'Learn languages through made-for-you stories.' },
-      { id: 'atlas', name: 'Atlas', blurb: 'Mark where you have been on a living 3D globe.' },
       { id: 'news', name: 'News', blurb: 'A daily briefing on the topics you care about.' },
     ],
   },

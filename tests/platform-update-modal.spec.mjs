@@ -906,7 +906,8 @@ test('finish submits the exact reviewed installed plan', async ({ page }) => {
   const dialog = page.getByRole('dialog', { name: 'Finish update' })
   await dialog.getByRole('button', { name: 'Update now', exact: true }).click()
   await expect(dialog).toHaveCount(0)
-  expect(submitted).toEqual({ plan_id: installed.plan_id, current_sha: installed.current_sha,
+  // The dialog closes first; the plan is sent after a health check.
+  await expect.poll(() => submitted).toEqual({ plan_id: installed.plan_id, current_sha: installed.current_sha,
     target_sha: installed.target_sha, image_digest: installed.image_digest })
   expect(state.unexpectedMutations).toEqual([])
 })

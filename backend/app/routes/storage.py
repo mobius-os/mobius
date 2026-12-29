@@ -52,6 +52,7 @@ from app import activity, fs_locks, models, providers
 from app.config import get_settings
 from app.database import get_db
 from app import storage_io
+from app.settled import run_settled
 from app.storage_response import StorageFileResponse
 from app.theme import THEME_CSS_LOCK, save_theme_css
 from app.storage_io import (
@@ -71,9 +72,15 @@ from app.deps import (
   get_current_owner,
   get_current_owner_or_app,
   get_principal,
+  is_installation_owner_control,
   reject_cross_site,
 )
 from app.path_utils import has_overlong_segment, validate_path_within_base
+from app.publication import PublicationRecord
+from app.routes.app_publication import (
+  live_publications_in_folder,
+  revoke_publications,
+)
 
 router = APIRouter(prefix="/api/storage", tags=["storage"])
 
@@ -292,6 +299,50 @@ def remove_file(data_dir: str, app_id: int, path: str, file_path: Path) -> int:
   # type isn't shadowed by the stale stored MIME.
   delete_content_type(data_dir, Path("apps") / str(app_id), path)
   return deleted_size
+
+
+def _published_projects_in(
+  principal: Principal, app_id: int, app_gen: str, base: Path, target: Path,
+) -> list[PublicationRecord]:
+  """Live public links whose project folder is in ``target``.
+
+  Call under ``app_storage_lock(app_id)``. Moving or deleting such a folder
+  takes its link down for good, so it needs the authority the unpublish route
+  requires: write access to the folder alone is not enough.
+  """
+  records = live_publications_in_folder(
+    get_settings(), app_id, app_gen, target.relative_to(base.resolve()),
+  )
+  if records and (
+    not is_installation_owner_control(principal)
+    or principal.app_id not in (None, app_id)
+  ):
+    raise HTTPException(
+      status_code=403,
+      detail=(
+        "This project has a public link. Ask the owner to stop sharing it "
+        "first."
+      ),
+    )
+  return records
+
+
+async def _revoke_published_projects(
+  app_id: int, app_gen: str, records: list[PublicationRecord],
+) -> None:
+  """Take the links down before their folder leaves its path, refusing the
+  operation while any is still live, so no published page outlives its
+  project folder."""
+  if records and not await revoke_publications(
+    get_settings(), app_id, app_gen, records,
+  ):
+    raise HTTPException(
+      status_code=500,
+      detail=(
+        "The folder was kept, but some public links in it may already be "
+        "down. Try again."
+      ),
+    )
 
 
 def _resolve(base: Path, rel: str) -> Path:
@@ -799,7 +850,11 @@ async def move_app_file(
       raise HTTPException(
         status_code=400, detail="Cannot move a folder into itself.",
       )
+    published = _published_projects_in(principal, app_id, expected_nonce, base, src)
+    # The last check on the destination runs before the links go down, so a
+    # refused move keeps them.
     storage_io.make_parent_folders(dst)
+    await _revoke_published_projects(app_id, expected_nonce, published)
     shutil.move(str(src), str(dst))
     # Carry the MIME sidecar(s) to the new path so the moved bytes keep their
     # stored type, and the old path keeps no stale sidecar.
@@ -859,6 +914,8 @@ async def delete_app_folder(
       raise HTTPException(
         status_code=400, detail="Path is not a directory."
       )
+    published = _published_projects_in(principal, app_id, expected_nonce, base, target)
+    await _revoke_published_projects(app_id, expected_nonce, published)
     shutil.rmtree(target)
     # Drop the mirrored sidecar subtree so no stale stored MIME survives a
     # folder removal to shadow a future file recreated at the same path.
@@ -902,8 +959,9 @@ async def write_app_file(
   async with fs_locks.app_storage_lock(app_id):
     recheck_app_identity(db, app_id, expected_nonce)
     before_size = check_write_precondition(file_path, if_match, if_none_match)
-    version = commit_write(
-      data_dir, app_id, path, file_path, content, stored_mime,
+    # The save waits for the disk, which can take most of a second.
+    version = await run_settled(
+      commit_write, data_dir, app_id, path, file_path, content, stored_mime,
       before_size=before_size,
     )
   await _load_changed_model_choice(app, data_dir, path)
@@ -1115,7 +1173,7 @@ async def write_shared_file(
     # off the event loop.
     await asyncio.to_thread(save_theme_css, settings.data_dir, content)
   else:
-    atomic_write(file_path, content)
+    await run_settled(atomic_write, file_path, content)
   # storage_write for shared/* — debounced per (0, path) to match the
   # per-app rate-limit. app_id=0 is the documented platform-level
   # sentinel (see activity.py docstring); scope="shared" disambiguates

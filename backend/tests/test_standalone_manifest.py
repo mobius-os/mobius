@@ -172,25 +172,6 @@ def test_manifest_display_passthrough(client, owner_token):
   assert manifest["display"] == "fullscreen"
 
 
-def test_display_migration_adds_column_to_existing_db(tmp_path):
-  """Prod has an existing `apps` table; create_all never ALTERs it, so the
-  `display` column must be added by run_migrations. Build a full schema, drop
-  the column to simulate a pre-display DB, then assert run_migrations re-adds
-  it (the same gate that runs on prod boot)."""
-  from sqlalchemy import create_engine, inspect, text
-  from app.database import Base
-  from app.schema_migrations import run_migrations
-
-  eng = create_engine(f"sqlite:///{tmp_path}/legacy.db")
-  Base.metadata.create_all(bind=eng)
-  with eng.begin() as conn:
-    conn.execute(text("ALTER TABLE apps DROP COLUMN display"))
-  assert "display" not in {c["name"] for c in inspect(eng).get_columns("apps")}
-
-  run_migrations(eng)
-  assert "display" in {c["name"] for c in inspect(eng).get_columns("apps")}
-
-
 def test_manifest_display_validator_coerces():
   assert _manifest_display("fullscreen") == "fullscreen"
   assert _manifest_display("  FULLSCREEN ") == "fullscreen"

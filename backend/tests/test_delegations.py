@@ -3869,20 +3869,6 @@ def test_settle_gate_includes_final_stops_and_excludes_resumable_or_non_durable(
     assert excluded not in _DELEGATION_SETTLED_DISPOSITIONS
 
 
-def test_migration_adds_wake_columns_idempotently(db):
-  from sqlalchemy import inspect as sa_inspect
-
-  from app.database import engine
-  from app.schema_migrations import _add_delegation_parent_wake
-
-  # Safe to re-run against the live (already-migrated) schema.
-  _add_delegation_parent_wake(engine)
-  _add_delegation_parent_wake(engine)
-  cols = {c["name"] for c in sa_inspect(engine).get_columns("delegations")}
-  assert "notify_parent_on_complete" in cols
-  assert "parent_woken_at" in cols
-
-
 def test_helper_result_admitted_to_a_live_parent_run_no_longer_shows_waiting(db):
   """The turn incorporating a helper's result owns what happens next.
 

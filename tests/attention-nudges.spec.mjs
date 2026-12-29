@@ -13,6 +13,7 @@ import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { waitForChatShell } from './_chatSession.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -152,7 +153,7 @@ for (const scenario of SCENARIOS) {
     }, chat.id)
     await page.goto(`${BASE}/shell/?chat=${chat.id}`, { waitUntil: 'domcontentloaded' })
 
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page)).toBeVisible({ timeout: 15000 })
     await expect(page.locator(scenario.cardSelector)).toBeVisible({ timeout: 5000 })
     await page.waitForFunction(() => {
       const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
@@ -289,7 +290,7 @@ test('jump-to-latest appears only away from the physical tail and resumes follow
   }, chat.id)
   await page.goto(`${BASE}/shell/?chat=${chat.id}`, { waitUntil: 'domcontentloaded' })
 
-  await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toBeVisible({ timeout: 15000 })
+  await expect(shownTranscript(page)).toBeVisible({ timeout: 15000 })
   await page.waitForFunction(() => {
     const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
     return !!scroll && scroll.scrollHeight > scroll.clientHeight + 1000

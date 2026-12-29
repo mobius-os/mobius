@@ -203,7 +203,8 @@ def test_only_this_apps_frame_or_guest_bearer_is_accepted(live, auth, owner_toke
   with SessionLocal() as db:
     row = db.query(models.Owner).one()
     agent_key = token_auth.create_app_agent_token(
-      app["id"], row.username, row.token_epoch, app_nonce=None, consent=None,
+      app["id"], row.username, row.token_epoch,
+      app_nonce=db.get(models.App, app["id"]).token_nonce, consent=None,
       chat_id="c", run_id="r", grant={"agent_role": "worker", "agent_tools": []},
     )
   token = {

@@ -135,8 +135,8 @@ class GitTransferFailed(RuntimeError):
   credentials, a name that does not exist or a full disk will not.
 
   ``access_denied`` says the host refused this repository to the caller
-  (not found, forbidden, or credentials refused), which for a private source
-  means its access was removed rather than that the network failed.
+  (not found, or credentials refused), which for a private source means its
+  access was removed rather than that the network failed.
   """
 
   def __init__(
@@ -3048,10 +3048,14 @@ def _is_shallow(repo: Path) -> bool:
 
 
 # Failures, in Git's untranslated text, that a later identical fetch repeats.
+# A 403 is not one of them: GitHub may refuse anonymous reads of a public
+# repository for a while during unusual traffic, and serves them again later
+# (https://blog.github.com/changelog/2026-10-19-some-git-over-https-may-temporarily-require-authentication/).
+# A 401 stays one, because it is also how GitHub answers a missing repository.
 _PERMANENT_FETCH_ERROR = re.compile(
   r"couldn't find remote ref|not our ref|repository\b.*\bnot found"
   r"|does not appear to be a git repository|authentication failed"
-  r"|could not read (?:username|password)|returned error: 40[134]\b"
+  r"|could not read (?:username|password)|returned error: 40[14]\b"
   r"|no space left on device|disk quota exceeded",
   re.IGNORECASE,
 )
@@ -3091,7 +3095,7 @@ def _transient_fetch_error(stderr: str) -> bool:
 # The host refused this repository to the caller: GitHub answers a private
 # repository the account cannot read as not found, never as forbidden.
 _ACCESS_DENIED_FETCH_ERROR = re.compile(
-  r"repository\b.*\bnot found|returned error: 40[134]\b"
+  r"repository\b.*\bnot found|returned error: 40[14]\b"
   r"|authentication failed|could not read (?:username|password)",
   re.IGNORECASE,
 )

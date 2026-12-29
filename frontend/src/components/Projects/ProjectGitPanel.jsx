@@ -8,10 +8,12 @@ import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Github from 'lucide-react/dist/esm/icons/folder-git-2.mjs'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { projectRemote } from '../../api/projectRemote.js'
 import { remoteSyncActions, remoteSyncPresentation } from '../../lib/projectGit.js'
 import { prepareProjectContribution } from '../../lib/projectContribution.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import Spinner from '../ui/Spinner.jsx'
+import Button from '../ui/Button.jsx'
 import './ProjectGitPanel.css'
 
 // Project settings' History and GitHub page. A contribution chat opens as its
@@ -58,27 +60,12 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
     setBusy('connect'); setError(''); setNotice('')
     try {
       await jsonOrThrow(
-        await api.projects.connectRemote(project.id, target), 'Connection failed:',
+        await projectRemote.connect(project.id, target), 'Connection failed:',
       )
       await statusQuery.refetch()
       setNotice('GitHub repository connected. Fetch to compare its branch.')
     } catch (cause) {
       setError(cause?.message || 'Could not connect that repository.')
-    } finally { setBusy('') }
-  }
-
-  async function initialize() {
-    if (busy) return
-    setBusy('initialize'); setError(''); setNotice('')
-    try {
-      await jsonOrThrow(await api.projects.initGit(project.id), 'Versioning failed:')
-      await Promise.all([
-        statusQuery.refetch(),
-        queryClient.invalidateQueries({ queryKey: ['projects', 'git', project.id] }),
-      ])
-      setNotice('Local versioning is ready. Commit a snapshot from Files, then connect a repository here.')
-    } catch (cause) {
-      setError(cause?.message || 'Could not start versioning for this project.')
     } finally { setBusy('') }
   }
 
@@ -88,10 +75,10 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
     if (action !== 'push') setPushReview(false)
     try {
       const response = action === 'fetch'
-        ? await api.projects.fetchRemote(project.id)
+        ? await projectRemote.fetch(project.id)
         : action === 'pull'
-          ? await api.projects.pullRemote(project.id, status.head)
-          : await api.projects.pushRemote(project.id, status.head, status.push_branch, status.repository)
+          ? await projectRemote.pull(project.id, status.head)
+          : await projectRemote.push(project.id, status.head, status.push_branch, status.repository)
       const next = await jsonOrThrow(response, `${action} failed:`)
       await statusQuery.refetch()
       await Promise.all([
@@ -110,25 +97,25 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
   return (
     <div className="project-git">
         <div className="project-git__body">
-          {statusQuery.isLoading ? <p className="project-git__empty" role="status">Reading project history…</p> : statusQuery.isError ? <div className="project-git__empty" role="alert"><p>{statusQuery.error?.message || 'GitHub status is unavailable.'}</p><button type="button" onClick={() => statusQuery.refetch()}>Try again</button></div> : <>
+          {statusQuery.isLoading ? <p className="project-git__empty" role="status">Reading GitHub status…</p> : statusQuery.isError ? <div className="project-git__empty" role="alert"><p>{statusQuery.error?.message || 'GitHub status is unavailable.'}</p><Button variant="outline" onClick={() => statusQuery.refetch()}>Try again</Button></div> : <>
             <section className={`project-git__summary is-${summary.tone}`}>
               <span>{summary.tone === 'ready' ? <Check size={16} /> : <GitBranch size={16} />}</span>
               <div><strong>{summary.title}</strong><p>{summary.copy}</p></div>
             </section>
 
-            {!status?.available ? <section className="project-git__guidance"><h3>Start with local versioning</h3><p>Create a private project history first. You can review and commit the current files before anything is connected or published.</p><button type="button" disabled={!!busy} onClick={() => void initialize()}><GitBranch size={14} /> {busy === 'initialize' ? 'Starting…' : 'Start versioning'}</button></section> : !status.connected ? <section>
+            {!status?.connected ? <section>
               <div className="project-git__section-head"><h3>Connect repository</h3><span>Owner only</span></div>
               <form className="project-git__connect" onSubmit={connect}>
                 <label htmlFor="project-git-repository">GitHub repository</label>
-                <div><Github size={16} /><input id="project-git-repository" value={repository} maxLength={200} placeholder="owner/repository" onChange={event => setRepository(event.target.value)} /></div>
-                <button type="submit" disabled={busy === 'connect' || !repository.trim()}>{busy === 'connect' ? 'Connecting…' : 'Connect repository'}</button>
+                <div className="m-input-box"><Github size={16} /><input id="project-git-repository" value={repository} maxLength={200} placeholder="owner/repository" onChange={event => setRepository(event.target.value)} /></div>
+                <Button type="submit" size="lg" disabled={busy === 'connect' || !repository.trim()}>{busy === 'connect' ? 'Connecting…' : 'Connect repository'}</Button>
               </form>
-              {!status.github_connected && <p className="project-git__boundary">GitHub sign-in is not connected yet. You can attach the repository now, but Fetch and Push stay locked until you connect GitHub in Contribute.</p>}
+              {!status?.github_connected && <p className="project-git__boundary">GitHub sign-in is not connected yet. You can attach the repository now, but Fetch and Push stay locked until you connect GitHub in Contribute.</p>}
             </section> : <>
               <section className="project-git__guidance">
                 <h3>Propose changes</h3>
                 <p>Prepare a private review in Contribute. Nothing is sent to GitHub until you approve the exact PR.</p>
-                {linkedProjectAppId(project) ? <button type="button" className="is-primary" disabled={!!busy || !onOpenChat} onClick={() => void prepare()}>{busy === 'prepare' ? 'Starting preparation…' : 'Prepare PR'}</button> : <p>Private PR preparation currently supports Projects linked to an installed app.</p>}
+                {linkedProjectAppId(project) ? <Button disabled={!!busy || !onOpenChat} onClick={() => void prepare()}>{busy === 'prepare' ? 'Starting preparation…' : 'Prepare PR'}</Button> : <p>Private PR preparation currently supports Projects linked to an installed app.</p>}
               </section>
               <section>
                 <div className="project-git__repo">
@@ -141,13 +128,13 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
                 </div>
                 <details><summary>Direct branch sync</summary>
                 <div className="project-git__actions">
-                  <button type="button" disabled={!!busy || !actions.fetch} onClick={() => void run('fetch')}>{busy === 'fetch' ? <Spinner size={14} /> : <RefreshCw size={14} />}{busy === 'fetch' ? 'Fetching…' : 'Fetch'}</button>
-                  <button type="button" disabled={!!busy || !actions.pull} onClick={() => void run('pull')}><ArrowDown size={14} />{busy === 'pull' ? 'Pulling…' : 'Pull'}</button>
-                  <button type="button" className="is-primary" disabled={!!busy || !actions.push} aria-expanded={pushReview} onClick={() => setPushReview(true)}><ArrowUp size={14} />{busy === 'push' ? 'Pushing…' : 'Review & push'}</button>
+                  <Button variant="outline" disabled={!!busy || !actions.fetch} onClick={() => void run('fetch')}>{busy === 'fetch' ? <Spinner size={14} /> : <RefreshCw size={14} />}{busy === 'fetch' ? 'Fetching…' : 'Fetch'}</Button>
+                  <Button variant="outline" disabled={!!busy || !actions.pull} onClick={() => void run('pull')}><ArrowDown size={14} />{busy === 'pull' ? 'Pulling…' : 'Pull'}</Button>
+                  <Button disabled={!!busy || !actions.push} aria-expanded={pushReview} onClick={() => setPushReview(true)}><ArrowUp size={14} />{busy === 'push' ? 'Pushing…' : 'Review & push'}</Button>
                 </div>
                 {pushReview && <div className="project-git__push-review" role="group" aria-label="Confirm GitHub push">
-                  <div><strong>Publish {status.ahead} {status.ahead === 1 ? 'commit' : 'commits'}?</strong><p>Destination: <code>{status.repository}:{status.push_branch}</code>. Uncommitted files and generated build output stay local.</p></div>
-                  <div><button type="button" disabled={!!busy} onClick={() => setPushReview(false)}>Cancel</button><button type="button" className="is-primary" disabled={!!busy} onClick={() => void run('push')}>{busy === 'push' ? 'Pushing…' : `Push ${status.ahead}`}</button></div>
+                  <div><strong>Publish {status.ahead} {status.ahead === 1 ? 'commit' : 'commits'}?</strong><p>Destination: <code>{status.repository}:{status.push_branch}</code>. Uncommitted changes stay local; anything already committed, including generated output, is published.</p></div>
+                  <div><Button variant="outline" disabled={!!busy} onClick={() => setPushReview(false)}>Cancel</Button><Button disabled={!!busy} onClick={() => void run('push')}>{busy === 'push' ? 'Pushing…' : `Push ${status.ahead}`}</Button></div>
                 </div>}
                 </details>
               </section>
@@ -155,11 +142,11 @@ export default function ProjectGitPanel({ project, onOpenChat }) {
               {status.commits?.length > 0 && <section>
                 <div className="project-git__section-head"><h3>Outgoing commits</h3><span>{status.commits.length}{status.ahead > status.commits.length ? ` of ${status.ahead}` : ''}</span></div>
                 <div className="project-git__commits">{status.commits.map(commit => <div key={commit.id}><code>{commit.id}</code><span>{commit.subject}</span></div>)}</div>
-                <p className="project-git__review-note">Only these committed snapshots are published. Uncommitted files and generated build output are never included.</p>
+                <p className="project-git__review-note">Push publishes every outgoing commit in full, including the project’s Memory and any generated output already committed. Uncommitted changes stay local.</p>
               </section>}
             </>}
           </>}
-          {notice && <p className="project-git__notice" role="status">{notice}</p>}
+          {notice && <p className="settings-message" role="status">{notice}</p>}
           {error && <p className="projects-error" role="alert">{error}</p>}
         </div>
     </div>

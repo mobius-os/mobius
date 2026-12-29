@@ -219,6 +219,14 @@ def _pressure_fields(text: str | None) -> dict[str, dict[str, float | int]]:
   return result
 
 
+def cgroup_pressure_avg10(resource: str, share: str) -> float | None:
+  """Percent of the last ten seconds in which ``share`` ("some" or "full") of
+  the container's busy tasks waited for ``resource`` ("cpu", "io" or
+  "memory"); None where the kernel does not say."""
+  fields = _pressure_fields(_read_text(_cgroup_dir() / f"{resource}.pressure"))
+  return fields.get(share, {}).get("avg10")
+
+
 def _cgroup_path_levels(
   *,
   proc_root: Path = Path("/proc"),

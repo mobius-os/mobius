@@ -44,7 +44,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
-from app import build_confinement, project_git, project_member_storage, workspace_files
+from app import build_confinement, project_git, project_member_storage, settled, workspace_files
 from app.agent_roles import FENCE_SCRIPT
 from app.project_templates import linked_app_id
 from app.terminal_output import strip_terminal_noise
@@ -352,23 +352,35 @@ def source_fingerprint(root: Path) -> str | None:
   is out of date. It covers the whole tree, not one entry file, because a
   build also reads styles, images, and included files. The reserved
   ``artifacts/`` area and Git metadata are not source. ``None`` means the
-  tree could not be fingerprinted cheaply, and callers then report nothing.
+  tree could not be fingerprinted completely and cheaply (too many files, or
+  a folder or file that could not be read): its freshness is unknown.
   """
   digest = hashlib.sha256()
   count = 0
-  for dirpath, dirnames, filenames in os.walk(root):
-    base = Path(dirpath)
-    dirnames[:] = sorted(
-      name for name in dirnames
-      if name not in workspace_files.GIT_METADATA_NAMES
-      and not (base == root and name in project_git.PROJECT_VISIBILITY.hidden_root_dirs)
+  complete = True
+
+  def unreadable(_error: OSError) -> None:
+    nonlocal complete
+    complete = False
+
+  def excluded(base: Path, name: str) -> bool:
+    return name in workspace_files.GIT_METADATA_NAMES or (
+      base == root and name in project_git.PROJECT_VISIBILITY.hidden_root_dirs
     )
+
+  for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
+    base = Path(dirpath)
+    dirnames[:] = sorted(name for name in dirnames if not excluded(base, name))
     for name in sorted(filenames):
       path = base / name
       try:
         info = path.lstat()
       except OSError:
-        continue
+        return None
+      if stat.S_ISDIR(info.st_mode) and not excluded(base, name):
+        # os.walk lists a folder it could not classify as a file, without
+        # calling onerror; skipping it would leave out its whole subtree.
+        return None
       if not stat.S_ISREG(info.st_mode):
         continue
       count += 1
@@ -379,13 +391,32 @@ def source_fingerprint(root: Path) -> str | None:
       # surrogate escapes. Hash those original bytes, just like UTF-8 names.
       digest.update(os.fsencode(rel))
       digest.update(f"\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
-  return digest.hexdigest()
+  return digest.hexdigest() if complete else None
 
 
 def is_out_of_date(entry: dict[str, Any], current: str | None) -> bool:
   """Whether a built result predates the current source tree."""
   built = entry.get("built_fingerprint")
   return isinstance(built, str) and current is not None and built != current
+
+
+def freshness_unknown(
+  entry: dict[str, Any], current: str | None, *, scanned: bool,
+) -> bool:
+  """Whether a built result's freshness cannot be told.
+
+  ``current`` is this scan of the tree (``None`` when it was incomplete), and
+  ``scanned`` says whether the tree was scanned at all. A build that could not
+  fingerprint the tree it read records an explicit ``None``: no later scan can
+  say what it read. A known build fingerprint cannot be compared with an
+  incomplete scan. A result built before fingerprints (no field at all) is
+  reported as built, as it always was.
+  """
+  if "built_fingerprint" not in entry:
+    return False
+  if not isinstance(entry["built_fingerprint"], str):
+    return True
+  return scanned and current is None
 
 
 def read_artifacts(project) -> list[dict[str, Any]]:
@@ -542,11 +573,9 @@ def _write_status(
           # results registered with a previously misrendered filename.
           if output_rel is not None:
             entry["output_rel"] = output_rel
-          # Only a successful build says what its output was made from.
-          if built_fingerprint is None:
-            entry.pop("built_fingerprint", None)
-          else:
-            entry["built_fingerprint"] = built_fingerprint
+          # Only a successful build says what its output was made from;
+          # ``None`` records that it read a tree it could not fingerprint.
+          entry["built_fingerprint"] = built_fingerprint
         changed = True
         break
     if not changed:
@@ -868,9 +897,7 @@ def _copy_project_sources(
 
   def ignored(path: Path) -> bool:
     rel = path.relative_to(root).as_posix()
-    # ``ignores`` treats every part but the last as a folder, so a folder is
-    # asked about through a child path.
-    return rules.ignores(f"{rel}/-" if path.is_dir() else rel)
+    return rules.ignores(rel, folder=path.is_dir())
 
   if output_dir.exists():
     shutil.rmtree(output_dir)
@@ -917,7 +944,10 @@ async def build_app(
   project's build, held to the free-space reserve)."""
   from app.compiler import CompileError, compile_jsx
 
-  copied = _copy_project_sources(root, output_dir, excluded_dirs=frozenset({"node_modules"}), room=room)
+  copied = await settled.run_settled(
+    _copy_project_sources, root, output_dir,
+    excluded_dirs=frozenset({"node_modules"}), room=room,
+  )
   _write_log(log_path, f"Building App: copied {copied} source entries for preview.\n")
   # Compile from the confined copy, never from a symlink back into owner data.
   fd, entry_name = tempfile.mkstemp(prefix="mobius-preview-", suffix=".jsx", dir=output_dir)

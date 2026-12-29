@@ -1,9 +1,10 @@
 // The bar over an open file or artifact, alone in a pane of a given width, over
 // an in-page fake backend (projectToolbarMounted.test.js). `?show=` picks what
-// is open: website, pdf (built from sources that changed since, so it says so),
+// is open: website, unbuilt (a website not built yet), pdf (built from sources that changed since, so it says so),
 // editor (a changed file whose edits the server refuses), or file (a changed PDF
 // in the project). `window.lostOutput` makes a rebuilt artifact's output fail. `?name=1` adds the
-// Back button and name the bar has where no tab says them. All content invented.
+// Back button and name the bar has where no tab says them, and `?project=` names
+// the project Back leads to. All content invented.
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -39,11 +40,12 @@ function twoPagePdf() {
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 const ARTIFACTS = [
   { id: 'website', name: 'Garden site', preview: 'html', status: 'ready', has_output: true, output_rel: 'artifacts/website/output/index.html' },
+  { id: 'unbuilt', name: 'Garden site', preview: 'html', status: '', has_output: false },
   { id: 'pdf', name: 'Garden plan', preview: 'pdf', status: params.get('status') || 'stale', has_output: true, output_rel: 'artifacts/pdf/output/plan.pdf' },
 ]
 window.fetch = async (input, options) => {
   const path = new URL(typeof input === 'string' ? input : input.url, location.href).pathname
-  if (path.endsWith('/build') && options?.method === 'POST') { Object.assign(ARTIFACTS[1], { status: 'ok', updated_at: `build ${window.builds = (window.builds || 0) + 1}` }); return json({}) }
+  if (path.endsWith('/build') && options?.method === 'POST') { Object.assign(ARTIFACTS.find(({ id }) => id === 'pdf'), { status: 'ok', updated_at: `build ${window.builds = (window.builds || 0) + 1}` }); return json({}) }
   if (path.endsWith('.pdf') && window.lostOutput) return json({ detail: 'Unavailable' }, 503)
   if (path.endsWith('/artifacts')) return json(ARTIFACTS)
   if (path.endsWith('.pdf')) return new Response(twoPagePdf(), { headers: { 'Content-Type': 'application/pdf' } })
@@ -69,7 +71,7 @@ const fileSource = {
 const requestedFile = { path: change.path, key: 1 }
 const screen = ['editor', 'file'].includes(show)
   ? <ProjectFinder projectId="garden" projectName="Garden" fileSource={fileSource} {...(named ? { requestedFile } : { file: change.path, openFiles: [change.path], onOpenFile() {} })} />
-  : <ArtifactWorkspace projectId="garden" projectName="Garden" artifactId={show} onOpenProject={named ? () => {} : undefined} allowOpenInNewTab />
+  : <ArtifactWorkspace projectId="garden" projectName={params.get('project') || 'Garden'} artifactId={show} onOpenProject={named ? () => {} : undefined} allowOpenInNewTab />
 
 createRoot(document.getElementById('root')).render(
   <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>

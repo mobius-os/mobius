@@ -148,6 +148,15 @@ test('removing the live iframe retires its host navigation even without an AppCa
   )
 })
 
+test('removing the live iframe ends its immersive request even without an AppCanvas unmount', () => {
+  // A compact menu is kept while its app is hidden. If a consent or offline
+  // panel replaces the page there, the panel needs the Möbius bar back.
+  assert.match(
+    canvas,
+    /if \(v === liveVersionRef\.current\) onImmersive\?\.\(appId, false\)[\s\S]*frameImmersiveRef\.current\.delete\(v\)/,
+  )
+})
+
 test('pointer input inside an opaque app frame focuses its owning pane', () => {
   assert.match(frame, /pointerdown', notifyParentFocus/)
   assert.match(frame, /type: 'moebius:frame-focus'/)

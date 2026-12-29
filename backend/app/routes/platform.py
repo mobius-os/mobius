@@ -12,7 +12,8 @@ and merge it with local edits, or record a conflict),
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
 supervisor-handled path as the normal Settings restart),
 ``GET``/``PUT /auto-update`` (the owner's automatic update schedule), and
-``GET``/``PUT /channel`` (the release channel this instance follows), and
+``GET``/``PUT /channel`` (the release channel this instance follows),
+``GET``/``PUT /edit-mode`` (whether the agent may change Möbius itself), and
 ``GET /version`` with ``GET /version/diff`` (what the instance follows, the
 code it runs and its local changes, for Settings' Version rows). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
@@ -34,18 +35,19 @@ from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from app import (
-  auth, deployment_control, launcher_side, models, platform_activation,
-  platform_auto_update, platform_update, platform_version,
+  auth, deployment_control, launcher_side, models, platform_auto_update,
+  platform_edit_mode, platform_update, platform_version,
 )
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
 from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
 from app.deps import (
+  Principal,
   authorize_current_owner_detached,
   get_current_owner, get_current_owner_for_lifecycle_control,
-  get_current_owner_for_full_access_control,
-  reject_cross_site,
+  get_current_owner_for_full_access_control, get_owner_principal,
+  reject_cross_site, require_installation_owner_control, require_owner_input_principal,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -118,13 +120,22 @@ _PLAN_ERROR_MESSAGES = {
   "channel_switch_busy": (
     "Möbius is busy with an update task. Wait a moment, then choose the channel again."
   ),
-  "stable_channel_not_hosted": (
-    "Stable releases are not available on hosted Möbius yet."
-  ),
   "resolver_nested_checkout": (
     "A Git folder was made inside the copy where the conflict is resolved, "
     "and finishing or cancelling would delete that copy. Move the folder out, "
     "then try again; nothing was changed."
+  ),
+  "resolver_copy_unreadable": (
+    "A folder inside the copy where the conflict is resolved cannot be read, "
+    "so Möbius cannot tell whether finishing or cancelling would delete "
+    "something in it. Make it readable or move it out, then try again; "
+    "nothing was changed."
+  ),
+  "update_copy_path_taken": (
+    "A folder where an update keeps its merge copy holds something Möbius "
+    "cannot safely remove: platform-update-candidate beside Möbius's own "
+    "source, or mobius-overlay-candidate inside its .git folder. Move or "
+    "rename that folder, then try again; nothing was changed."
   ),
 }
 
@@ -193,7 +204,7 @@ async def get_platform_status(
   reconcile clears it. Clearing on ancestry alone would drop it in the SAME stale
   process the moment the on-disk tree looks reconciled."""
   try:
-    if platform_activation.deployment_kind() == "railway":
+    if platform_update.account_service_names_release():
       release = await deployment_control.recent_official_release()
       return await _owner_status(
         platform_update.platform_status, target_sha=release["build_sha"],
@@ -226,7 +237,7 @@ async def check_platform_updates(
   cannot mistake stale tracking data for an authoritative "No updates found"
   result."""
   try:
-    if platform_activation.deployment_kind() == "railway":
+    if platform_update.account_service_names_release():
       release = await deployment_control.latest_official_release()
       return await _owner_status(
         platform_update.check_for_updates, stall=False,
@@ -265,7 +276,7 @@ async def get_platform_update_preview(
         return prepared
       target_sha = await asyncio.to_thread(deployment_control.applied_release_sha)
       image_digest = None
-      if platform_activation.deployment_kind() == "railway":
+      if platform_update.account_service_names_release():
         image_digest = await deployment_control.applied_release_digest(target_sha)
       preview = await asyncio.to_thread(
         platform_update.platform_update_preview,
@@ -277,7 +288,7 @@ async def get_platform_update_preview(
       if preview["available"]:
         raise platform_update.PlatformUpdateError("update_plan_stale")
       return preview
-    if platform_activation.deployment_kind() == "railway":
+    if platform_update.account_service_names_release():
       release = await deployment_control.latest_official_release()
       return await asyncio.to_thread(
         platform_update.platform_update_preview,
@@ -617,6 +628,33 @@ async def choose_release_channel(
     await asyncio.to_thread(platform_update.set_release_channel, choice.channel)
   except PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  return choice
+
+
+class EditMode(BaseModel):
+  agent_may_change_mobius: bool
+
+
+@router.get("/edit-mode")
+async def get_edit_mode(_: models.Owner = Depends(get_current_owner)) -> EditMode:
+  """Whether the agent may change Möbius itself (``platform_edit_mode``)."""
+  return EditMode(
+    agent_may_change_mobius=await asyncio.to_thread(platform_edit_mode.agent_may_change_mobius),
+  )
+
+
+@router.put("/edit-mode", dependencies=[Depends(reject_cross_site)])
+async def save_edit_mode(
+  choice: EditMode, principal: Principal = Depends(get_owner_principal),
+) -> EditMode:
+  """Save the switch. Only the owner's own input sets it: an agent's or
+  helper's token is refused, so the agent can never turn it on itself, and a
+  shared-browser guest cannot decide it for the owner."""
+  require_owner_input_principal(principal)
+  require_installation_owner_control(principal)
+  await asyncio.to_thread(
+    platform_edit_mode.set_agent_may_change_mobius, choice.agent_may_change_mobius,
+  )
   return choice
 
 

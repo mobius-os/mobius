@@ -62,7 +62,9 @@ def test_legacy_closed_defaults_do_not_manufacture_capability_changes():
     "identity_manage",
     "credits_manage",
     "railway_manage",
+    "store_review",
     "helper_activity_read",
+    "use_devices",
   ):
     legacy["data"].pop(field)
 
@@ -110,7 +112,9 @@ def test_legacy_public_storage_closed_shapes_equal_current_default(legacy_public
     (("data", "identity_manage"), True),
     (("data", "credits_manage"), True),
     (("data", "railway_manage"), True),
+    (("data", "store_review"), True),
     (("data", "helper_activity_read"), True),
+    (("data", "use_devices"), True),
     (("data", "spend_credits"), ["ana/prompts"]),
     (("data", "check_credits_charges"), ["prompts"]),
     (("public", "storage", "read"), True),
@@ -123,7 +127,7 @@ def test_legacy_receipt_still_reports_real_new_grants(path, value):
   installed.pop("public")
   for field in (
     "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-    "helper_activity_read",
+    "store_review", "helper_activity_read", "use_devices",
   ):
     installed["data"].pop(field)
   candidate = json.loads(json.dumps(installed))
@@ -717,6 +721,25 @@ def test_device_storage_is_a_small_reviewed_invoke_capability():
   assert storage["risk"] == "storage"
   assert storage["lifecycle"] == "active_frame"
   assert storage["limits"] == {"max_bytes": 32 * 1024}
+
+
+def test_answering_chat_requests_is_a_reviewed_invoke_with_no_ceilings_to_raise():
+  from app.app_consent import rows_from_contract
+
+  runtime = normalize_runtime_capabilities({"capabilities": {
+    "chat.owner-requests.answer": {"version": 1, "reason": "Answer waiting decisions here."},
+  }})
+  answer = runtime["chat.owner-requests.answer"]
+  assert (answer["kind"], answer["lifecycle"], answer["limits"]) == ("invoke", "active_frame", {})
+  # The owner reads, before accepting, that only their own tap answers.
+  (row,) = rows_from_contract({"runtime": runtime})
+  assert row["id"] == "chat.owner-requests.answer"
+  assert "Only your own tap answers" in row["text"]
+  assert row["text"].endswith("Why: Answer waiting decisions here.")
+  with pytest.raises(ValueError, match="unknown limits"):
+    normalize_runtime_capabilities({"capabilities": {
+      "chat.owner-requests.answer": {"version": 1, "limits": {"max_bytes": 1024}},
+    }})
 
 
 def test_speech_capabilities_separate_model_management_from_generation():
@@ -1784,7 +1807,9 @@ def test_complete_service_revocation_never_widens_from_transfer_limits_the_runti
 @pytest.mark.parametrize(
   ("grant", "value"),
   [
+    ("store_review", True),
     ("helper_activity_read", True),
+    ("use_devices", True),
     ("location_history_read", True),
     ("identity_manage", True),
     ("credits_manage", True),

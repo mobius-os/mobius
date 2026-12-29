@@ -60,7 +60,10 @@ class BrowserAccessGrant(Base):
 
 
 class BrowserAccessInvite(Base):
-  """One-use, short-lived invitation; only SHA-256 of its secret persists."""
+  """A retired one-use link invitation; only SHA-256 of its secret persists.
+
+  Nothing redeems these any more; a consumed row still marks its grant active.
+  """
 
   __tablename__ = "browser_access_invites"
 
@@ -318,7 +321,7 @@ def account_binding_holds(db: Session, grant: BrowserAccessGrant) -> bool:
 
 
 def _lock_active_grant(db: Session, grant_id: str) -> BrowserAccessGrant:
-  # A conditional write serializes redemption/renewal with revocation even on
+  # A conditional write serializes sign-in/renewal with revocation even on
   # SQLite, where SELECT FOR UPDATE has no effect. Never rely on a stale ORM row.
   changed = db.execute(update(BrowserAccessGrant).where(
     BrowserAccessGrant.id == grant_id,
@@ -352,38 +355,6 @@ def open_session(db: Session, grant: BrowserAccessGrant, owner, previous_session
       BrowserAccessSession.revoked_at.is_(None),
     ).values(revoked_at=now))
   return secret, session
-
-
-def redeem_invitation(db: Session, secret: str, *, previous_session_secret: str | None = None):
-  """Atomically consume an invite; return (session_secret, session, grant, owner).
-
-  Only links issued before link invitations were retired exist; each expires
-  one day after it was issued.
-  """
-  try:
-    now = now_naive_utc()
-    invite = db.query(BrowserAccessInvite).filter_by(secret_hash=_hash_secret(secret)).first()
-    if invite is None:
-      raise _unauthorized()
-    consumed = db.execute(update(BrowserAccessInvite).where(
-      BrowserAccessInvite.id == invite.id,
-      BrowserAccessInvite.consumed_at.is_(None),
-      BrowserAccessInvite.expires_at > now,
-    ).values(consumed_at=now)).rowcount
-    if consumed != 1:
-      raise _unauthorized()
-    grant = _lock_active_grant(db, invite.grant_id)
-    if grant.kind != "invitation":
-      raise _unauthorized()
-    owner = _owner(db, grant.owner_id)
-    if owner.token_epoch != invite.owner_token_epoch:
-      raise _unauthorized()
-    session_secret, session = open_session(db, grant, owner, previous_session_secret)
-    db.commit()
-    return session_secret, session, grant, owner
-  except Exception:
-    db.rollback()
-    raise
 
 
 def renew_session(db: Session, secret: str):

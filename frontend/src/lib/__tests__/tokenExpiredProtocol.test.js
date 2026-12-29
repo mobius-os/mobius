@@ -80,6 +80,7 @@ function frameHarness(failures = []) {
        token: () => currentToken, reportToken: () => _reportToken, runtimeToken })
   `, {
     window,
+    document: { documentElement: { toggleAttribute() {} } },
     atob,
     // React render boundary: observe props from the real render helper.
     mountedRoot: { render(element) { renders.push(element) } },
@@ -205,6 +206,8 @@ function canvasHarness(queryClient, appId) {
     pendingFileExportRef: { current: null }, setPendingFileExport() {},
     serveAppOwnerGrantRequest: () => false,
     pendingOwnerGrantRef: { current: null }, setPendingOwnerGrant() {},
+    serveAppModelControlsRequest: () => false, ownerShellRef: { current: true }, capabilityContractRef: { current: null },
+    pendingModelControlsRef: { current: null }, setPendingModelControls() {},
   })
   assert.equal(typeof listener, 'function')
   return { source, message(data, overrides = {}) {

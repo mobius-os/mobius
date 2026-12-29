@@ -1,17 +1,17 @@
 /**
  * Tests for media image embedding in chat markdown.
  *
- * Verifies the full flow: MEDIA_PATH_RE regex matching, chat-id extraction,
- * and the ExpandableImage async resolution path that fetches a short-lived
- * media token (POST /api/chats/{id}/media-token) instead of leaking the
+ * Verifies the full flow: chat-id extraction and the ExpandableImage async
+ * resolution path that fetches a short-lived media token
+ * (POST /api/chats/{id}/media-token) instead of leaking the
  * 30-day owner JWT into the image URL.
  *
  * Key invariants:
- *   1. Root-relative paths (/api/chats/<id>/media/<file>) match the regex.
- *   2. Absolute paths (https://host/api/chats/<id>/media/<file>) also match.
- *   3. External URLs (https://example.com/img.png) do NOT match — they render
+ *   1. Root-relative paths (/api/chats/<id>/media/<file>) are chat media.
+ *   2. Absolute paths (https://host/api/chats/<id>/media/<file>) are too.
+ *   3. External URLs (https://example.com/img.png) are not — they render
  *      as direct <img> sources without any token.
- *   4. /uploads/ paths match alongside /media/.
+ *   4. /uploads/ paths count alongside /media/.
  *   5. Chat IDs with hyphens (UUID4 format) are extracted correctly.
  *   6. When a media path is detected, the media token is fetched and appended
  *      as ?token=<media>. The owner JWT is never put on the URL.
@@ -60,7 +60,6 @@ test('only same-origin plain chat media image links enter the authenticated view
 // Regex contract used by the shared media-image helper
 // ---------------------------------------------------------------------------
 
-const MEDIA_PATH_RE = /^(?:.*)?\/api\/chats\/([^/]+)\/(?:uploads|media)\//
 
 // ---------------------------------------------------------------------------
 // Replicate safeUrl from InlineContent.jsx (protocol allowlist check)
@@ -116,47 +115,6 @@ async function resolveExpandableImageSrc(href, mockMediaToken, ownerToken = 'OWN
     return rawSrc
   }
 }
-
-// ---------------------------------------------------------------------------
-// 1. MEDIA_PATH_RE shape tests
-// ---------------------------------------------------------------------------
-
-describe('MEDIA_PATH_RE regex', () => {
-  test('matches a root-relative /api/chats/<id>/uploads/ path', () => {
-    const src = '/api/chats/abc-123/uploads/file.jpg'
-    assert.ok(MEDIA_PATH_RE.test(src), 'root-relative uploads path must match')
-  })
-
-  test('matches a root-relative /api/chats/<id>/media/ path', () => {
-    const src = '/api/chats/abc-123/media/shot.png'
-    assert.ok(MEDIA_PATH_RE.test(src), 'root-relative media path must match')
-  })
-
-  test('matches an absolute https://host/api/chats/<id>/media/ path', () => {
-    const src = 'https://mobius.example.com/api/chats/abc-123/media/img.png'
-    assert.ok(MEDIA_PATH_RE.test(src), 'absolute media path must match')
-  })
-
-  test('matches an absolute https://host/api/chats/<id>/uploads/ path', () => {
-    const src = 'https://mobius.example.com/api/chats/abc-123/uploads/img.png'
-    assert.ok(MEDIA_PATH_RE.test(src), 'absolute uploads path must match')
-  })
-
-  test('does NOT match an external https URL with no /api/chats/ segment', () => {
-    const src = 'https://example.com/image.png'
-    assert.equal(MEDIA_PATH_RE.test(src), false, 'external URL must not match')
-  })
-
-  test('does NOT match a path to a different API segment', () => {
-    const src = '/api/apps/123/module'
-    assert.equal(MEDIA_PATH_RE.test(src), false, '/api/apps/ must not match')
-  })
-
-  test('does NOT match /api/chats/<id>/messages/ (different segment)', () => {
-    const src = '/api/chats/abc-123/messages'
-    assert.equal(MEDIA_PATH_RE.test(src), false, 'messages segment must not match')
-  })
-})
 
 // ---------------------------------------------------------------------------
 // 2. getMediaChatId extraction tests

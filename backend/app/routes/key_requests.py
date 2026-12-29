@@ -1,10 +1,11 @@
-"""An agent's key request, the one owner ask that saves its own card mid-turn.
+"""An agent's key request, an owner ask that saves its own card mid-turn.
 
 Everything else an agent needs from the owner is recorded with `owner_input`
-and shown when the turn ends by itself. A key request is the exception: the
+and shown when the turn ends by itself. A key request is an exception: the
 key vault records the request, and when the owner must answer, the ask is
 saved here as a barring key card (`Chat.pending_question_id`) that ends the
-turn. Its receipt names the card; the run's sink (`ends_turn`) confirms that
+turn. The shared-project removal card (`deletion_cards`) is saved the same
+way. Its receipt names the card; the run's sink (`ends_turn`) confirms that
 this exact turn saved it before Claude's turn-end hook or Codex's `turn-end`
 rendezvous cuts the turn. The answer is checked against the vault
 (`key_request_cards.check_answer`) and resumes the agent.
@@ -125,9 +126,25 @@ async def request_key(
   return {**receipt, "answer": answer}
 
 
+_KEY_CARD_NEXT_ACTION = (
+  "The turn is over: the key card was saved and the response is cut "
+  "here, so nothing further can be delivered. This receipt is not an "
+  "answer and grants no key. The owner's answer is saved and resumes the "
+  "chat as Allow or Not now. Do not poll or wait on a process."
+)
+_REMOVAL_CARD_NEXT_ACTION = (
+  "The turn is over: the removal card was saved and the response is cut "
+  "here, so nothing further can be delivered. This receipt is not an "
+  "answer and removes nothing. The owner's answer is saved and resumes the "
+  "chat; then call settle_deletions with this question_id. Do not poll or "
+  "wait on a process."
+)
+
+
 async def _save_key_card(
   chat_id: str, payload: dict, principal: Principal, db: Session, *,
   closing_message: str | None = None, identity_payload: dict | None = None,
+  next_action: str = _KEY_CARD_NEXT_ACTION,
 ) -> dict:
   """Save the key card before its receipt, once per identical ask in a turn."""
   # An identical retry in the same physical turn addresses the same card,
@@ -153,7 +170,7 @@ async def _save_key_card(
               state = "waiting_for_owner"
             else:
               raise HTTPException(status_code=409, detail="This key request is no longer open.")
-            return _receipt(state, question_id)
+            return _receipt(state, question_id, next_action)
       if (chat.pending_question_id is not None or questions.is_waiting(chat_id)
           or secure_inputs.has_open_request(chat_id)):
         raise HTTPException(status_code=409, detail="Answer the open question before asking another.")
@@ -172,19 +189,14 @@ async def _save_key_card(
       # The key card bars the chat; open requests are hidden until it settles
       # (the card's commit publishes that).
       publish_owner_input_changed(chat_id, "question", question_id=question_id)
-      return _receipt("waiting_for_owner", question_id)
+      return _receipt("waiting_for_owner", question_id, next_action)
 
 
-def _receipt(state: str, question_id: str) -> dict:
+def _receipt(state: str, question_id: str, next_action: str) -> dict:
   return {
     "state": state,
     "question_id": question_id,
-    "next_action": (
-      "The turn is over: the key card was saved and the response is cut "
-      "here, so nothing further can be delivered. This receipt is not an "
-      "answer and grants no key. The owner's answer is saved and resumes the "
-      "chat as Allow or Not now. Do not poll or wait on a process."
-    ),
+    "next_action": next_action,
   }
 
 
@@ -204,6 +216,7 @@ async def request_deletion_confirmation(
   receipt = await _save_key_card(
     chat_id, deletion_cards.deletion_card_payload(paths, agent_workspaces.removed_earlier(workspace)),
     principal, db, identity_payload={"type": "confirm_deletions", "digest": action["digest"]},
+    next_action=_REMOVAL_CARD_NEXT_ACTION,
   )
   deletion_cards.remember(receipt["question_id"], chat_id, action)
   return receipt

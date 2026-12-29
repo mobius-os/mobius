@@ -43,7 +43,7 @@ async def test_large_inline_on_old_runner_is_explicitly_update_required(client, 
   host_id=pairing['id']; host=connect._load_host(host_id)
   host['runner_capabilities']=['parallel']; connect._save_host(host)
   channel=connect._Channel(); connect._channels[host_id]=channel
-  result=await connect.exec_on_host(host_id,connect.ExecBody(cmd='echo ok\n#'+'é'*100_000,request_id='c'*16,stream=True),_owner=object())
+  result=await connect.exec_on_host(host_id,connect.ExecBody(cmd='echo ok\n#'+'é'*100_000,request_id='c'*16,stream=True),sender=connect.CommandSender())
   assert result.status_code==409 and json.loads(result.body)['code']=='runner_update_required'
   assert channel.queue.empty() and not connect._host_commands(host_id)
   connect._channels.pop(host_id,None)

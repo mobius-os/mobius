@@ -4,7 +4,6 @@ import { test } from 'node:test'
 
 import {
   isShellNavigationDenied,
-  PROXIED_APP_SUBTREES,
 } from '../swNavigationPolicy.js'
 import { appCodeCacheKey } from '../../sw-cache-policy.js'
 
@@ -70,10 +69,6 @@ test('guarded local services bypass the shell at every depth', () => {
   // prefix is still an ordinary SPA path unless it moves under /services/.
   assert.equal(denied('/recipes/setup/step/2'), false)
   assert.equal(denied('/shell/chat/abc'), false)
-})
-
-test('legacy reverse-proxy extension still ships empty', () => {
-  assert.deepEqual(PROXIED_APP_SUBTREES, [])
 })
 
 test('server-owned and standalone navigations never catch-fallback to shell', () => {

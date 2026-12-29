@@ -217,6 +217,31 @@ test('context compaction survives live promotion as its own block', () => {
   }, [item, { type: 'text', content: 'continued' }]), true)
 })
 
+test('a compaction the end of its reply cut off leaves no marker', () => {
+  const running = { type: 'context_compaction', provider: 'claude', status: 'running' }
+  const pause = { type: 'error', message: 'Paused for a platform update.' }
+  const text = { type: 'text', content: 'Carrying on.' }
+  const kept = items => promoteAssistantStream([], { items })[0].blocks.map(block => block.type)
+  assert.deepEqual(kept([running, pause]), ['error'])
+  assert.deepEqual(kept([text, running]), ['text'])
+  assert.deepEqual(kept([running, text]), ['context_compaction', 'text'], 'later work proves it ended')
+  assert.deepEqual(kept([{ ...running, status: undefined }, pause]), ['context_compaction', 'error'])
+  assert.equal(streamItemsHaveRenderableContent([running]), false)
+})
+
+test('a reply that held only a cut-off compaction leaves no row', () => {
+  const items = [{ type: 'context_compaction', provider: 'claude', status: 'running' }]
+  const asked = { role: 'user', ts: 1, content: 'Go on.' }
+  const later = { role: 'user', ts: 9, content: 'Later.' }
+  const saved = { role: 'assistant', id: 'run-1', ts: 2, blocks: items }
+  assert.deepEqual(promoteAssistantStream([asked], { items, assistantMessageId: 'run-1' }), [asked])
+  assert.deepEqual(promoteAssistantStream([asked, saved], { items, assistantMessageId: 'run-1' }), [asked])
+  const next = { role: 'user', ts: 5, content: 'Next.' }
+  assert.deepEqual(promoteAssistantStreamWithFollowingMessages([asked, saved, later], {
+    items, assistantMessageId: 'run-1', followingMessages: [next],
+  }), [asked, next, later])
+})
+
 test('source switch preserves the active answer block key namespace', () => {
   const dbBlocks = [
     { type: 'text', content: 'Inspecting' },
@@ -953,4 +978,19 @@ test('a reply promoted at the end of its stream carries when its run ended', asy
   assert.equal(promoteAssistantStream([{ role: 'user', ts: 1 }], {
     items: [{ type: 'text', content: 'hello' }],
   })[1].run_ended_ts, undefined, 'an older server without the field leaves it unset')
+})
+
+test('a run cut by a message sent mid-run gets its end time on every one of its rows', () => {
+  const rows = [
+    { role: 'assistant', id: 'earlier', run_ended_ts: 1 },
+    { role: 'assistant', id: 'run', blocks: [{ type: 'text', content: 'Looking.' }] },
+    { role: 'user', ts: 5, steered: true },
+  ]
+  const promote = (messages, extra) => promoteAssistantStream(messages, {
+    items: [{ type: 'text', content: 'Done.' }], assistantMessageId: 'run:assistant:1', ...extra,
+  }).map(message => message.run_ended_ts)
+  assert.deepEqual(promote(rows, { runEndedTs: 9 }), [1, 9, undefined, 9], 'appended')
+  assert.deepEqual(promote([...rows, { role: 'assistant', id: 'run:assistant:1', blocks: [] }], { runEndedTs: 9 }),
+    [1, 9, undefined, 9], 'over its saved partial')
+  assert.deepEqual(promote(rows, {}), [1, undefined, undefined, undefined], 'not while the run goes on')
 })

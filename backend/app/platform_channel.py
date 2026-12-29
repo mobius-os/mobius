@@ -7,8 +7,9 @@ its release file, after the image for that commit passed its launcher proof.
 
 This module owns the saved choice and the read of that release file.
 ``platform_update`` decides which release the choice means for this clone
-(``_followed_release``) and is the only writer of the choice
+(``_followed_release``) and writes the owner's choice
 (``set_release_channel``): choosing a channel records it and nothing else.
+A new official install starts on Stable (``start_new_install``).
 
 The image's boot transaction reads the choice too, so this is one of its
 baked modules (``platform_activation.IMAGE_PLATFORM_BOOT_MODULES``): keep its
@@ -20,13 +21,16 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import subprocess
 from typing import NamedTuple
 import urllib.error
 import urllib.request
 
-from app.app_git import PLATFORM_RELEASE_REPO
+from app import platform_activation
+from app.app_git import PLATFORM_RELEASE_REPO, origin_url, same_origin
 
 log = logging.getLogger("mobius.platform.channel")
 
@@ -38,6 +42,11 @@ STATE_PATH = Path("/data/.platform-channel.json")
 MAIN = "main"
 STABLE = "stable"
 CHANNELS = (MAIN, STABLE)
+
+# Set by mobius.you on a new hosted instance that it starts from the Stable
+# image. Read once, when the first owner is created; the saved record is the
+# choice from then on.
+NEW_INSTALL_CHANNEL_ENV = "MOBIUS_NEW_INSTALL_CHANNEL"
 
 # GitHub serves this address only for the newest published release: a draft
 # (a release still in progress) and a tag without a release never answer here.
@@ -97,6 +106,28 @@ def write_channel(channel: str, path: Path | None = None) -> None:
   if channel not in CHANNELS:
     raise ValueError(f"unknown release channel: {channel!r}")
   atomic_write(path or STATE_PATH, json.dumps({"channel": channel}, indent=2), mode=0o600)
+
+
+def start_new_install(platform_repo: Path) -> None:
+  """A new install of official Möbius follows Stable. Called once its first
+  owner exists. A choice already saved is kept.
+
+  A hosted instance follows it when its launcher says it started it from the
+  Stable image (``NEW_INSTALL_CHANNEL_ENV``). One started from main's image is
+  newer than the last release, and on Stable would be offered nothing until a
+  release contains it, so it stays on Main. So does an install whose origin is
+  a fork or mirror, which may carry no releases, and one whose origin cannot
+  be read or whose write fails, rather than failing the owner's creation."""
+  if STATE_PATH.exists():
+    return
+  if (platform_activation.deployment_kind() == "railway"
+      and os.environ.get(NEW_INSTALL_CHANNEL_ENV, "").strip() != STABLE):
+    return
+  try:
+    if same_origin(origin_url(platform_repo), f"https://github.com/{PLATFORM_RELEASE_REPO}"):
+      write_channel(STABLE)
+  except (OSError, subprocess.SubprocessError) as exc:
+    log.warning("Could not start the new install on Stable: %s", exc)
 
 
 # ── the newest finished release ───────────────────────────────────────────

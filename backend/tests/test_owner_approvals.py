@@ -211,6 +211,26 @@ def test_a_saved_card_receipt_ends_a_turn_only_for_this_turns_key_card(approval_
   assert sink.ends_turn("saved-1") is True
 
 
+def test_this_turns_saved_removal_card_ends_the_turn(approval_run):
+  """The shared-project removal card is saved mid-turn like the key card, and
+  its receipt says the turn is over, so the turn must end there."""
+  from app import deletion_cards
+  from app.events import process_event
+
+  sink = approval_run[0]
+  card = {
+    "type": "question", "question_id": "removal-1", "response_mode": "continuation",
+    **deletion_cards.deletion_card_payload(["src/old.txt"]),
+  }
+  lookalike = {k: v for k, v in card.items() if k != "deletion_confirmation"}
+  process_event(lookalike, sink.assistant_blocks)
+  assert sink.ends_turn("removal-1") is False
+  sink.assistant_blocks.clear()
+  process_event(card, sink.assistant_blocks)
+  assert sink.ends_turn("removal-1") is True
+  assert sink.ends_turn("removal-from-another-turn") is False
+
+
 def test_studio_status_output_does_not_crash_chat(approval_run):
   sink, _headers = approval_run
   content = json.dumps({"assistant": {"name": "Fixture bot"}, "state": {"draft": {}}})

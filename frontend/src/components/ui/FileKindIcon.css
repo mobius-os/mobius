@@ -1,0 +1,6 @@
+/* One colour per family, the same wherever a file is named. */
+.file-kind { flex: none; }
+.file-kind[data-kind="code"] { color: light-dark(#96650a, #f3c26b); }
+.file-kind[data-kind="document"] { color: light-dark(#2563c9, #8ab4f8); }
+.file-kind[data-kind="image"] { color: light-dark(#1f7a3d, #8fd6a0); }
+.file-kind[data-kind="pdf"] { color: light-dark(#c5362c, #f28b82); }

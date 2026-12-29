@@ -12,11 +12,10 @@ afterEach(unmountAll)
 after(() => vite.close())
 
 const sha = 'a'.repeat(40)
-const main = { channel: 'main', stable_available: true, waiting: null, stable_release: null,
+const main = { channel: 'main', waiting: null, stable_release: null,
   running: { sha, committed_at: null, version: null, behind: 0 }, local: null }
 const stable = { ...main, channel: 'stable', stable_release: { sha, version: 'v0.0.2' },
   running: { ...main.running, version: 'v0.0.2' } }
-const hosted = { ...main, stable_available: false }
 
 const row = props => renderToStaticMarkup(createElement(VersionRowsView, { choose: async () => true, ...props }))
 const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
@@ -87,20 +86,11 @@ test('the pressed channel shows while it saves, and a refusal returns to the sav
   assert.doesNotMatch(mounted.container.textContent, /Saved\./)
 })
 
-test('a hosted instance cannot choose Stable, and a press says why', async () => {
-  const { chosen, option, press, mounted } = pressable(hosted)
-  assert.equal(option('Stable').getAttribute('aria-disabled'), 'true')
-  assert.equal(option('Latest').getAttribute('aria-disabled'), null)
-  await press('Stable')
-  assert.deepEqual(chosen, [])
-  assert.match(mounted.container.textContent, /Stable releases are not available on hosted Möbius yet\./)
-})
-
 test('a saved switch whose details could not be read keeps the saved channel and says so', () => {
   const saved = { ...stable, details_stale: true, waiting: 'no_finished_release' }
   const html = row({ view: saved, staleNote: 'Saved: Stable. The details for it could not be read yet.' })
   assert.match(html, /aria-pressed="true"[^>]*>Stable</)
-  assert.doesNotMatch(html, /No Stable release is known yet|v0\.0\.2/)
+  assert.doesNotMatch(html, /newest Stable release|v0\.0\.2/)
   assert.match(html, /role="alert"><p>Saved: Stable\. The details for it could not be read yet/)
   assert.match(html, />Try again<\/button>/)
 })

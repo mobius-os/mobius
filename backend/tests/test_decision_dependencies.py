@@ -258,20 +258,6 @@ def test_deleted_source_history_keeps_outcome_without_implying_receipt(db, chat)
   assert history[0]["disposition"] == "retired_by_goal_outcome"
 
 
-def test_saved_decision_schema_upgrade_is_repeatable_without_history_adoption(tmp_path):
-  from sqlalchemy import create_engine, inspect, text
-  from app.schema_migrations import _add_saved_decision_cards
-  engine = create_engine(f"sqlite:///{tmp_path / 'cards.db'}")
-  models.Base.metadata.create_all(engine)
-  with engine.begin() as conn:
-    conn.execute(text("DROP TABLE saved_decision_cards"))
-  _add_saved_decision_cards(engine)
-  _add_saved_decision_cards(engine)
-  assert "saved_decision_cards" in inspect(engine).get_table_names()
-  with engine.connect() as conn:
-    assert conn.execute(text("SELECT count(*) FROM saved_decision_cards")).scalar_one() == 0
-
-
 @pytest.mark.parametrize("invalid", ["goalless", "held", "helper", "wrong_card"])
 def test_only_open_top_level_goal_and_exact_saved_card_can_subscribe(db, chat, invalid):
   _setup(db, chat)

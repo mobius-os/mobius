@@ -85,7 +85,7 @@ function BankedResets({
   const redeemDisabled = count === 0 || (claude && !resets.redeemable)
 
   return (
-    <div className="settings-item settings-item--top provider-usage__action-row">
+    <div className="settings-item provider-usage__action-row">
       <span className="settings-item__body">
         <span className="settings-item__title">Limit resets</span>
         <span className="settings-item__sub settings-item__sub--wrap">
@@ -155,7 +155,7 @@ function ClaudeExtraUsage({ extra, onToggle, busy = false, result = null }) {
       : null
 
   return (
-    <div className="settings-item settings-item--top provider-usage__action-row">
+    <div className="settings-item provider-usage__action-row">
       <span className="settings-item__body">
         <span className="settings-item__title">Extra usage</span>
         <span className="settings-item__sub settings-item__sub--wrap">

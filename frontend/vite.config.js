@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import {
   buildStamp, stampDocumentRevisions, PRECACHE_EXCLUDED, UNPRECACHED_WORKERS,
 } from './scripts/precache-policy.mjs'
+import { publicFileRevisions } from './scripts/public-file-revisions.mjs'
 import { shellPreload } from './scripts/shell-preload.mjs'
 
 const DOCUMENT_STAMP = buildStamp()
@@ -67,15 +68,36 @@ function stampFrameRev() {
   }
 }
 
+// Give the shell the content revision of each fixed-name public file it asks
+// for (src/lib/publicFile.js), and put the logo's into the document's own icon
+// link. Build only: the dev server has no service worker keeping old copies.
+function revisionPublicFiles() {
+  let revisions
+  return {
+    name: 'mobius-revision-public-files',
+    apply: 'build',
+    config() {
+      revisions = publicFileRevisions(pathResolve(__dirname, 'public'))
+      return { define: { __PUBLIC_FILE_REVISIONS__: JSON.stringify(revisions) } }
+    },
+    transformIndexHtml: {
+      order: 'pre',
+      handler: html => html.replace(
+        'href="/moebius.png"', `href="/moebius.png?v=${revisions['moebius.png']}"`,
+      ),
+    },
+  }
+}
+
 // Service-worker integration uses `injectManifest` rather than the
 // `generateSW` shortcut: the SW source at `src/sw.js` has hand-written
 // routing and offline behaviour that doesn't fit Workbox's stock
 // recipes, so we keep ownership of the SW and let
 // the plugin only INJECT the precache manifest (`self.__WB_MANIFEST`)
 // into it. That replaces the previous hand-edited `VERSION = 'vN'`
-// constant with build-content-hashed cache names — every Vite
-// build produces a new precache identity, old caches get purged
-// on activate by `cleanupOutdatedCaches`, no manual bumps.
+// constant with a content revision per precache entry: a changed
+// file is fetched again, and activation removes the entries the new
+// build no longer lists, with no manual bumps.
 export default defineConfig({
   cacheDir,
   // Desktop density at whole pixels (scripts/postcss-desktop-density.mjs):
@@ -87,6 +109,7 @@ export default defineConfig({
     // SW-precached shell can rotate the app-frame cache key (see the
     // stampFrameRev definition above).
     stampFrameRev(),
+    revisionPublicFiles(),
     // Signed-in shell loads fetch the Shell route's first-paint chunks from the
     // HTML instead of after the entry runs (scripts/shell-preload.mjs). It
     // writes index.html before VitePWA computes the precache revision.
@@ -211,16 +234,23 @@ export default defineConfig({
               name: 'drawer',
               test: /[\\/]src[\\/]components[\\/]Drawer[\\/](?:Drawer\.jsx|recentsByDate\.js|drawerInformationArchitecture\.js)$/,
             },
-            // How peer notes read (PeerNoteBody) and their card model are
-            // shared by several first-paint chunks and a few lazy ones. Left
-            // alone, each became its own tiny first-paint chunk; grouped, they
-            // share one chunk with the first-paint modules they depend on, so
-            // the shell's first download stays within its budget
-            // (scripts/check-bundle-budget.mjs). Nothing moves between
-            // first-paint and lazy code.
+            // Small modules that several first-paint chunks share with lazy
+            // ones: how peer notes read (PeerNoteBody and its card model),
+            // the model providers, the switch and a few icons. Left alone,
+            // each became its own tiny first-paint chunk; grouped, they share
+            // one, so the shell's first download stays within its budget
+            // (scripts/check-bundle-budget.mjs). List only modules the first
+            // paint already loads: anything else here would join it.
             {
-              name: 'peerNotes',
-              test: /[\\/]src[\\/]components[\\/]ChatView[\\/](?:PeerNoteBody\.jsx|peerMessageCard\.js)$/,
+              name: 'firstPaintShared',
+              test: new RegExp(`[\\\\/](?:${[
+                'src/components/ChatView/(?:PeerNoteBody|providerRegistry)\\.jsx',
+                'src/components/ChatView/peerMessageCard\\.js',
+                'src/components/ui/modelEfforts\\.js',
+                'src/lib/modelCatalog\\.js',
+                'apps-sdk-ui/dist/es/components/Switch/.*',
+                'apps-sdk-ui/dist/es/components/Icon/svg/(?:ArrowRotateCw|ArrowUp|ChatTemporary|CheckCircle|Download|Warning|X)\\.js',
+              ].join('|').replaceAll('/', '[\\\\/]')})$`),
             },
           ],
         },
