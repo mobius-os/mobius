@@ -1,6 +1,7 @@
 // The Keys row on the main Settings page shows only how many keys there are
 // and when one was last used: opening Settings must never reveal which
 // services the owner holds keys for. Their names appear only on the Keys page.
+import './ssrRenderServer.mjs' // the real React
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'

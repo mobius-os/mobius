@@ -2,6 +2,7 @@
 // the vault's routes refuse them, so every place a card shows says plainly
 // that only the owner answers, rather than going blank. This file signs the
 // whole test process in as a guest.
+import './ssrRenderServer.mjs' // the real React
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'

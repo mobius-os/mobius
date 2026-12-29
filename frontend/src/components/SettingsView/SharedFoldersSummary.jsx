@@ -49,8 +49,9 @@ function Summary({ onOpen }) {
   const state = useSharedFolders()
   const { devices, loaded, answered } = useOtherDeviceFolders(state.folders)
   // The counts come from this browser and from the server; until both have
-  // answered the row keeps what it last said, or says nothing, so the text
-  // never recounts from a half answer.
+  // settled the row keeps what it last said, or says nothing, so the text
+  // never recounts from a half answer. A failed server read keeps the saved
+  // figures for the other browsers.
   const off = state.status === 'restart'
   const live = state.status === 'loading' || !loaded || off ? null : {
     here: state.folders.length,
@@ -59,7 +60,9 @@ function Summary({ onOpen }) {
     needsYou: needsYouCount(state.folders),
   }
   const saved = useSavedRow('shared-folders', answered ? live : null)
-  const row = live || saved
+  const row = live && saved && !answered
+    ? { ...live, elsewhere: saved.elsewhere, devices: saved.devices }
+    : live || saved
   if (!off && !row) return <SummarySkeleton />
   const { title, detail } = off
     ? { title: 'Shared folders are off', detail: 'Restart Möbius to turn them on' }
