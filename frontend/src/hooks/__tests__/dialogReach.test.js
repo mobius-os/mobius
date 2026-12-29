@@ -46,7 +46,7 @@ async function open({ rows = 30, top = 0, more = '' } = {}) {
   const page = await browser.newPage({ viewport: { width: 400, height: 700 }, hasTouch: true })
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   await page.goto(`${origin}/shell/?rows=${rows}&top=${top}${more}`)
-  await page.getByRole('button', { name: 'Open' }).waitFor({ timeout: 60000 })
+  await page.getByText('Open', { exact: true }).waitFor({ timeout: 60000 })
   return page
 }
 
@@ -123,6 +123,20 @@ for (const top of [0, 60]) {
     } finally { await page.close() }
   })
 }
+
+test('a drawer that closes under a dialog neither uncovers the page nor stays readable once the dialog closes', { skip }, async () => {
+  const page = await open({ more: '&drawer' })
+  try {
+    await page.evaluate(() => window.openDialog())
+    await page.getByRole('dialog').waitFor()
+    await page.evaluate(() => window.closeDrawer())
+    assert.deepEqual(await spoken(page), ['Close'])
+    await page.keyboard.press('Escape')
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+    const read = await spoken(page)
+    assert.ok(read.includes('Open') && !read.includes('A chat'), JSON.stringify(read))
+  } finally { await page.close() }
+})
 
 test('typing does not go on behind a dialog that has nothing to focus', { skip }, async () => {
   const page = await open({ more: '&bare' })

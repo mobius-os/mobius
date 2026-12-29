@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import useDialogFocus from '../useDialogFocus.js'
 
@@ -6,6 +7,9 @@ const query = new URLSearchParams(window.location.search)
 const rows = Number(query.get('rows'))
 const top = Number(query.get('top'))
 const bare = query.has('bare')
+// `?drawer`: a drawer stands open over the page, as on a phone, and hides it
+// from screen readers. `window.closeDrawer()` is Back.
+const withDrawer = query.has('drawer')
 window.used = []
 
 function Dialog({ onClose }) {
@@ -23,10 +27,14 @@ function Dialog({ onClose }) {
 
 function Page() {
   const [open, setOpen] = useState(false)
+  const [drawer, setDrawer] = useState(withDrawer)
+  window.closeDrawer = () => flushSync(() => setDrawer(false))
+  window.openDialog = () => setOpen(true)
   const use = event => window.used.push(event.target.textContent)
   return <div>
     <header style={{ height: 60 }} onClick={use}><button type="button">Menu</button></header>
-    <main onClick={use}>
+    {withDrawer && <nav aria-hidden={!drawer} style={{ position: 'fixed', inset: '0 80px 0 0' }}><button type="button">A chat</button></nav>}
+    <main aria-hidden={drawer || undefined} onClick={use}>
       <button type="button" onClick={() => setOpen(true)}>Open</button>
       <input aria-label="Message" onKeyDown={event => event.key === 'Enter' && setOpen(true)} />
       <div className="app"><iframe title="App" srcDoc="<button>In the app</button>" /></div>

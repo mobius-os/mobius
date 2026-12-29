@@ -48,61 +48,78 @@ export function dialogSiblingElements(container, boundary = null) {
   return siblings
 }
 
-// Nested dialogs can both block the same element. Each element is counted and gets its original
+// Nested dialogs can both make the same element inert. Each element is counted and gets its original
 // state back only when the last dialog holding it lets go, whichever closes first.
 //
 // A held element keeps its own owner: a shell view's `inert` prop still follows whether that view is
-// shown. If the element is no longer blocked when a hold is taken or released, the owner rewrote it
+// shown. If the element is no longer inert when a hold is taken or released, the owner rewrote it
 // while it was held, and that newer value is what it returns to. Restoring the value seen when the
 // first hold began would re-lock a view that became visible meanwhile, leaving it painted but deaf
 // to every click.
-function sharedHold(read, write, blockedValue) {
-  const holds = new WeakMap()
-  const adoptOwnerWrite = (element, hold) => {
-    if (read(element) !== blockedValue) hold.original = read(element)
-  }
-  return {
-    has: element => holds.has(element),
-    take(element) {
-      const hold = holds.get(element)
-      if (hold) {
-        adoptOwnerWrite(element, hold)
-        hold.count += 1
-      } else {
-        holds.set(element, { count: 1, original: read(element) })
-      }
-      write(element, blockedValue)
-    },
-    release(element) {
-      const hold = holds.get(element)
-      if (!hold) return
-      adoptOwnerWrite(element, hold)
-      hold.count -= 1
-      if (hold.count > 0) {
-        write(element, blockedValue)
-        return
-      }
-      holds.delete(element)
-      write(element, hold.original)
-    },
-  }
+const inertHolds = new WeakMap()
+
+function adoptOwnerWrite(element, hold) {
+  if (element.inert !== true) hold.original = element.inert
 }
 
-const inertHold = sharedHold(
-  element => element.inert,
-  (element, value) => { element.inert = value },
-  true,
-)
-export const holdInert = inertHold.take
-export const releaseInert = inertHold.release
+export function holdInert(element) {
+  const hold = inertHolds.get(element)
+  if (hold) {
+    adoptOwnerWrite(element, hold)
+    hold.count += 1
+  } else {
+    inertHolds.set(element, { count: 1, original: element.inert })
+  }
+  element.inert = true
+}
 
-const hiddenHold = sharedHold(
-  element => element.getAttribute('aria-hidden'),
-  (element, value) => (value === null
-    ? element.removeAttribute('aria-hidden')
-    : element.setAttribute('aria-hidden', value)),
-  'true',
-)
+export function releaseInert(element) {
+  const hold = inertHolds.get(element)
+  if (!hold) return
+  adoptOwnerWrite(element, hold)
+  hold.count -= 1
+  if (hold.count > 0) {
+    element.inert = true
+    return
+  }
+  inertHolds.delete(element)
+  element.inert = hold.original
+}
+
+// `aria-hidden` while a dialog covers the element. React sets it on some of the same elements and may
+// rewrite it meanwhile (Back closes the drawer under a sheet), even to the value it already has. The
+// dialog's stays until the last one lets go; the element then returns to what its owner wrote last.
+const hiddenHolds = new WeakMap()
+
+function hideFromScreenReaders(element) {
+  const held = hiddenHolds.get(element)
+  if (held) {
+    held.count += 1
+    return
+  }
+  const hold = { count: 1 }
+  const cover = () => {
+    hold.original = element.getAttribute('aria-hidden')
+    element.setAttribute('aria-hidden', 'true')
+    hold.ownerWrites.takeRecords()
+  }
+  hold.ownerWrites = new MutationObserver(cover)
+  cover()
+  hold.ownerWrites.observe(element, { attributeFilter: ['aria-hidden'] })
+  hiddenHolds.set(element, hold)
+}
+
+function showToScreenReaders(element) {
+  const hold = hiddenHolds.get(element)
+  hold.count -= 1
+  if (hold.count > 0) return
+  hiddenHolds.delete(element)
+  const rewritten = hold.ownerWrites.takeRecords().length > 0
+  hold.ownerWrites.disconnect()
+  if (rewritten) return
+  if (hold.original === null) element.removeAttribute('aria-hidden')
+  else element.setAttribute('aria-hidden', hold.original)
+}
 
 const returnFocus = ({ target, relatedTarget }) => {
   if (relatedTarget?.isConnected) relatedTarget.focus({ preventScroll: true })
@@ -145,7 +162,7 @@ export function raiseKeyboardBarrier(blockedElements, takeFocusBack = returnFocu
    this question), it counts as in reach. So does a layer that lets touches through,
    which the browser never reports although its controls may lie over the dialog. */
 function isCovered(element) {
-  if (inertHold.has(element) || !document.elementFromPoint) return false
+  if (inertHolds.has(element) || !document.elementFromPoint) return false
   if (window.getComputedStyle(element).pointerEvents === 'none') return false
   const { left, top, right, bottom } = element.getBoundingClientRect()
   const x = [Math.max(left, 0) + 1, Math.min(right, window.innerWidth) - 1]
@@ -175,11 +192,11 @@ function blockBehind(elements) {
   // A dialog with nothing to focus leaves the focus where it was.
   if (covered.some(element => element.contains(document.activeElement))) document.activeElement.blur()
   inert.forEach(holdInert)
-  covered.forEach(hiddenHold.take)
+  covered.forEach(hideFromScreenReaders)
   const lowerBarrier = covered.length ? raiseKeyboardBarrier(() => covered) : null
   return () => {
     lowerBarrier?.()
-    covered.forEach(hiddenHold.release)
+    covered.forEach(showToScreenReaders)
     inert.forEach(releaseInert)
   }
 }
