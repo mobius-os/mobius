@@ -3535,6 +3535,23 @@ def _nested_checkouts_under(worktree: Path) -> list[str]:
   return sorted(found)
 
 
+def _holds_only_bytecode_caches(path: Path) -> bool:
+  """Whether the folder at ``path`` holds nothing but folders and ``.pyc``
+  files inside ``__pycache__`` folders, and no link anywhere. Python writes
+  those caches itself and writes them again when needed, and a process that
+  imported from a removed copy can leave or recreate them there, so such a
+  folder is nobody's work and may be removed whole."""
+  if path.is_symlink() or not path.is_dir():
+    return False
+  for top, dirs, files in os.walk(path):
+    here = Path(top)
+    if any((here / name).is_symlink() for name in (*dirs, *files)):
+      return False
+    if files and (here.name != "__pycache__" or not all(name.endswith(".pyc") for name in files)):
+      return False
+  return True
+
+
 def _is_worktree_of(repo: Path, path: Path) -> bool:
   """Whether the folder at ``path`` is certainly a worktree this clone made.
 
@@ -3563,11 +3580,16 @@ def _resolver_copy_kept_reason(repo: Path, worktree: Path) -> str | None:
   must be kept, as the code the owner's message is keyed by, or None when
   nothing is there or it may be removed whole: it is this clone's worktree
   (``_is_worktree_of``) and no Git checkout is inside it
-  (``_nested_checkouts_under``). Only reads the folder, never runs Git in it:
-  Git there would follow a link the folder chose, so check this first."""
+  (``_nested_checkouts_under``), or it holds only Python's bytecode caches
+  (``_holds_only_bytecode_caches``), which would otherwise keep every later
+  park inside ``.git``. Only reads the folder, never runs Git in it: Git there
+  would follow a link the folder chose, so check this first."""
   if not os.path.lexists(worktree):
     return None
   if not _is_worktree_of(repo, worktree):
+    if _holds_only_bytecode_caches(worktree):
+      log.info("platform: removing %s; it holds only Python bytecode caches", worktree)
+      return None
     log.warning("platform: kept %s; it is not certainly an update copy", worktree)
     return "update_copy_path_taken"
   if nested := _nested_checkouts_under(worktree):
@@ -6712,11 +6734,13 @@ def _resolver_is_busy(db: Session, chat) -> bool:
   )
 
 
-def _remaining_conflict_paths(flag: dict) -> list[str]:
+def _remaining_conflict_paths(flag: dict, repo: Path) -> list[str]:
   """Files the parked update still has unresolved: the candidate's unmerged
-  paths, or the flag's recorded ones when there is no candidate."""
+  paths, or the flag's recorded ones when there is no candidate. Git runs in
+  the recorded folder only once it is certainly this clone's worktree
+  (``_is_worktree_of``), as everywhere else that folder is used."""
   worktree = (flag.get("overlay") or {}).get("worktree")
-  if worktree and Path(worktree).is_dir():
+  if worktree and Path(worktree).is_dir() and _is_worktree_of(repo, Path(worktree)):
     return _unmerged_paths(Path(worktree))
   return list(flag.get("paths") or [])
 
@@ -6773,7 +6797,7 @@ def detect_update_stall(
   last = max((value for value in moved if value is not None), default=now)
   if now - last < _update_stall_hours() * 3600:
     return None
-  remaining = _remaining_conflict_paths(flag)
+  remaining = _remaining_conflict_paths(flag, repo)
   return StalledUpdate(
     since=datetime.fromtimestamp(last, timezone.utc).isoformat(timespec="seconds"),
     idle_hours=round((now - last) / 3600, 1),
@@ -8375,7 +8399,7 @@ async def resume_platform_conflict_resolver(
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
       content=await asyncio.to_thread(
-        _platform_conflict_resolver_resume_message, flag,
+        _platform_conflict_resolver_resume_message, flag, repo,
       ),
     )
   except ProgrammaticChatModelRequired:
@@ -8395,14 +8419,14 @@ def _automatic_run_awaits_agent(target_sha) -> bool:
     return False
 
 
-def _platform_conflict_resolver_resume_message(flag: dict) -> str:
+def _platform_conflict_resolver_resume_message(flag: dict, repo: Path) -> str:
   """Where the stopped resolution stands, then the same instructions this
   kind of conflict was opened with (``_platform_conflict_resolver_message``):
   an older updater's conflict is abandoned, not continued."""
   overlay = flag.get("overlay") or None
   state = ""
   if overlay and (overlay.get("replay") or overlay.get("mode") == "net"):
-    remaining = _remaining_conflict_paths(flag)
+    remaining = _remaining_conflict_paths(flag, repo)
     state = (
       " These files still have conflict markers: " + ", ".join(remaining) + "."
       if remaining else
@@ -8544,7 +8568,7 @@ def _platform_conflict_resolver_message(
       "when it would skip mounted browser tests (Chromium is missing, or another "
       "checkout holds the browser-test package this one cannot use), and only "
       "warns when no checkout has that package. Do not run bare npm "
-      "in the candidate. "
+      "in the candidate, except the install `wt-npm.sh` names when it stops. "
       + _legacy_candidate_browser_note(overlay) + "Passing "
       "only the tests left after resolution does not prove preservation.\n\n"
     )
@@ -8615,18 +8639,21 @@ def _legacy_candidate_browser_note(overlay: dict) -> str:
   if ".git" not in Path(worktree).parts:
     return ""
   candidate = shlex.quote(worktree)
-  # Chained so a failed step (an unstaged conflict makes write-tree fail)
-  # stops it, instead of adding a copy of HEAD that tests the wrong code.
+  # One command, since a shell variable does not outlive an agent's tool
+  # call: chained so a failed step (an unstaged conflict makes write-tree
+  # fail) stops it before a copy of HEAD is added, and once the copy is added
+  # it is removed whatever the tests say, which they then report.
   return (
     "This candidate is parked inside `.git`, where Vite "
     "refuses to serve files, so mounted browser tests fail there with 403 "
     "whatever the answer. Once the resolved files are staged, run those from "
-    "a copy of the staged answer instead: "
-    f"`T=$(mktemp -d)/answer && tree=$(git -C {candidate} write-tree) && "
+    "a copy of the staged answer instead, as one command with the frontend "
+    "test script in place of SCRIPT: "
+    f"`(T=$(mktemp -d)/answer && tree=$(git -C {candidate} write-tree) && "
     f"c=$(git -C {candidate} commit-tree \"$tree\" -p HEAD -m answer) && "
-    f"git -C {candidate} worktree add --detach \"$T\" \"$c\"`, run "
-    "`scripts/wt-npm.sh` in it, then "
-    f"`git -C {candidate} worktree remove --force \"$T\"`. "
+    f"git -C {candidate} worktree add -q --detach \"$T\" \"$c\" && "
+    "{ (cd \"$T\" && scripts/wt-npm.sh run -s SCRIPT); s=$?; "
+    f"git -C {candidate} worktree remove --force \"$T\"; exit $s; }})`. "
   )
 
 

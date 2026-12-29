@@ -850,6 +850,75 @@ def test_a_new_park_clears_a_stale_candidate_left_inside_git(clone_env):
   assert not legacy.exists() and legacy not in _registered_worktrees(platform)
 
 
+_BYTECODE = ("backend/tests/__pycache__/test_boot.cpython-312.pyc",
+             "scripts/__pycache__/mobius-boot.cpython-312.pyc")
+
+
+def test_a_leftover_holding_only_bytecode_caches_does_not_send_the_park_inside_git(clone_env):
+  # Python can write its caches back into a copy just removed (a process that
+  # imported from it). Nobody's work is there, and keeping it would send every
+  # later park inside .git, where mounted browser tests fail with 403.
+  origin, platform = clone_env
+  folder = platform.parent / "platform-update-candidate"
+  for name in _BYTECODE:
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(b"\x00")
+  (folder / "frontend" / "empty").mkdir(parents=True)
+
+  candidate = _park_foo_conflict(origin, platform)
+
+  assert candidate == folder and pu._is_worktree_of(platform, candidate)
+  assert not any((candidate / name).exists() for name in _BYTECODE)
+
+
+@pytest.mark.parametrize("extra", ["source file", "text in a cache", "bytecode outside a cache",
+                                   "link inside", "folder is a link"])
+def test_a_leftover_with_anything_but_bytecode_caches_is_kept(clone_env, tmp_path, extra):
+  origin, platform = clone_env
+  folder = platform.parent / "platform-update-candidate"
+  target = tmp_path / "elsewhere" if extra == "folder is a link" else folder
+  for name in _BYTECODE:
+    (target / name).parent.mkdir(parents=True, exist_ok=True)
+    (target / name).write_bytes(b"\x00")
+  if extra == "source file":
+    (folder / "scripts" / "mine.py").write_text("keep me\n")
+  elif extra == "text in a cache":
+    (folder / "scripts" / "__pycache__" / "notes.txt").write_text("keep me\n")
+  elif extra == "bytecode outside a cache":
+    (folder / "scripts" / "mine.pyc").write_bytes(b"\x00")
+  elif extra == "link inside":
+    (tmp_path / "outside.pyc").write_bytes(b"\x00")
+    (folder / "scripts" / "__pycache__" / "linked.pyc").symlink_to(tmp_path / "outside.pyc")
+  else:
+    folder.symlink_to(target)
+  kept = _all_files(target)
+
+  candidate = _park_foo_conflict(origin, platform)
+
+  assert not pu._holds_only_bytecode_caches(folder)
+  assert candidate == platform / ".git" / "mobius-overlay-candidate"
+  assert _all_files(target) == kept
+
+
+def test_the_stall_check_reads_conflicts_only_from_this_clones_copy(clone_env, tmp_path, monkeypatch):
+  # Running Git in a folder that is not this clone's worktree would follow a
+  # link that folder chose; the flag's own list answers instead.
+  origin, platform = clone_env
+  candidate = _park_foo_conflict(origin, platform)
+  flag = pu._read_conflict_flag()
+  assert pu._remaining_conflict_paths(flag, platform) == ["backend/app/foo.py"]
+
+  stranger = tmp_path / "stranger"
+  stranger.mkdir()
+  (stranger / ".git").write_text(f"gitdir: {platform / '.git'}\n")
+  ran = []
+  monkeypatch.setattr(pu, "_unmerged_paths", lambda path: ran.append(path) or ["other.py"])
+  moved = {**flag, "overlay": {**flag["overlay"], "worktree": str(stranger)}}
+  assert pu._remaining_conflict_paths(moved, platform) == flag["paths"]
+  assert not ran
+  assert candidate.exists()
+
+
 def test_diverged_update_surfaces_all_net_conflicts_together(clone_env):
   origin, platform = clone_env
   _local_commit(platform, edits={"backend/app/main.py":
@@ -3453,15 +3522,15 @@ def test_an_agent_an_automatic_update_waits_on_prepares_and_stops():
   )
 
 
-def test_resuming_an_agent_an_automatic_update_waits_on_keeps_it_preparing_only(monkeypatch):
+def test_resuming_an_agent_an_automatic_update_waits_on_keeps_it_preparing_only(monkeypatch, tmp_path):
   flag = {"upstream": "a" * 40, "paths": ["backend/app/main.py"], "overlay": {
     "mode": "net", "worktree": "/w", "served": "c" * 40, "stage": "committed",
   }}
   monkeypatch.setattr(pu, "_automatic_run_awaits_agent", lambda target: target == "a" * 40)
-  assert pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag)
+  assert pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag, tmp_path)
 
   monkeypatch.setattr(pu, "_automatic_run_awaits_agent", lambda target: False)
-  assert pu.FINISH_UPDATE_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag)
+  assert pu.FINISH_UPDATE_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag, tmp_path)
 
 
 @pytest.fixture
@@ -3511,9 +3580,11 @@ def test_resolver_learns_browser_tests_fail_loudly_and_why_an_old_candidate_cann
     assert "git -C /data/platform/.git/mobius-overlay-candidate commit-tree" in content
 
 
-def test_the_inside_git_browser_test_recipe_copies_only_a_staged_answer(tmp_path):
+def test_the_inside_git_browser_test_recipe_tests_only_a_staged_answer_and_removes_its_copy(tmp_path):
   # With a conflict still unstaged the recipe must stop, not add a copy of
-  # HEAD whose browser tests would pass or fail for the wrong code.
+  # HEAD whose browser tests would pass or fail for the wrong code. It is one
+  # command (an agent's shell variables do not outlive a tool call), reports
+  # the tests' own result and removes its copy either way.
   ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
 
   def git(cwd, *args, check=True):
@@ -3536,19 +3607,32 @@ def test_the_inside_git_browser_test_recipe_copies_only_a_staged_answer(tmp_path
   assert git(candidate, "merge", "-q", "other", check=False).returncode != 0
 
   note = pu._legacy_candidate_browser_note({"worktree": str(candidate)})
-  script = note.split("instead: `", 1)[1].split("`", 1)[0] + ' && printf %s "$T"'
+  recipe = note.split("SCRIPT: `", 1)[1].split("`", 1)[0]
+  tests = "scripts/wt-npm.sh run -s SCRIPT"
+  assert tests in recipe
   env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
          "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-  stopped = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+
+  def run(command):
+    return subprocess.run(["bash", "-c", recipe.replace(tests, command)], cwd=tmp_path, env=env,
+                          capture_output=True, text=True)
+
+  def copies():
+    return [line for line in git(repo, "worktree", "list").stdout.splitlines() if "/answer " in line]
+
+  stopped = run("cat f.txt")
   assert stopped.returncode != 0 and not stopped.stdout
-  assert "/answer" not in git(repo, "worktree", "list").stdout
+  assert not copies()
 
   (candidate / "f.txt").write_text("answer\n")
   git(candidate, "add", "f.txt")
-  copied = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True,
-                          check=True)
-  # git worktree add reports the checkout first; the copy's path is the last line.
-  assert (Path(copied.stdout.splitlines()[-1]) / "f.txt").read_text() == "answer\n"
+  tested = run("cat f.txt")
+  assert tested.returncode == 0 and tested.stdout == "answer\n"
+  assert not copies()
+
+  failed = run("cat missing.txt")
+  assert failed.returncode != 0
+  assert not copies()
 
 
 @pytest.mark.parametrize("stage", ["committed", "working"])
