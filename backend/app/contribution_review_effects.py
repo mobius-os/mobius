@@ -3,10 +3,12 @@
 Only a refusal known to precede remote dispatch may release an exact claim.
 Transport failures after dispatch remain unknown and must be observed, not retried.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
 import re
+import threading
 from typing import Generic, Literal, TypeVar
 
 from app.contribution_errors import ContributionSubmitError
@@ -86,6 +88,69 @@ def _proved_graphql_refusal(errors: list[dict], data, status: int | None) -> boo
   return all(isinstance(item.get("path"), list) and item["path"]
              and isinstance(item["path"][0], str) and item["path"][0] in data
              for item in errors)
+
+
+_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field")
+
+
+def _is_github_read(args: tuple[str, ...]) -> bool:
+  """Whether a `gh` command can only read. Anything not recognised counts as a write.
+
+  Only the shapes the actions send are reads: `api <endpoint>`, a GET with
+  fields, and a GraphQL query without a mutation. Any other flag, including a
+  field or method attached to its flag or combined with another (-fquery=…,
+  -iXPOST), or a body (--input), makes it a write.
+  """
+  if args[:1] != ("api",):
+    return False
+  method, fields, positional, rest = None, [], [], iter(args[1:])
+  for arg in rest:
+    if arg in _FIELD_FLAGS or arg in ("--method", "-X"):
+      value = next(rest, None)
+      if value is None:
+        return False
+      if arg in _FIELD_FLAGS:
+        fields.append(value)
+      else:
+        method = value.upper()  # like gh, the last one wins
+    elif arg.startswith("-"):
+      return False
+    else:
+      positional.append(arg)
+  if len(positional) != 1:
+    return False
+  if positional == ["graphql"]:
+    queries = [field for field in fields if field.startswith("query=")]
+    return method is None and bool(queries) and not any(
+      "mutation" in query or query.startswith("query=@") for query in queries)
+  # gh sends POST by default as soon as a field is given.
+  return method == "GET" or (method is None and not fields)
+
+
+class WriteWatch:
+  """A `gh` runner that knows whether one action has started a write.
+
+  An owner's one-use approval may be handed back only when nothing was sent.
+  ``close_unsent`` answers that and, in the same step, refuses every later
+  write through this runner, so work left running after a failure can never
+  send something on an approval that is usable again.
+  """
+
+  def __init__(self, gh: Callable):
+    self._gh, self._lock, self._sent, self._closed = gh, threading.Lock(), False, False
+
+  def __call__(self, cwd, *args, **kwargs):
+    if not _is_github_read(args):
+      with self._lock:
+        if self._closed:
+          raise NotDispatched("The action had already ended, so nothing was sent.")
+        self._sent = True
+    return self._gh(cwd, *args, **kwargs)
+
+  def close_unsent(self) -> bool:
+    with self._lock:
+      self._closed = not self._sent
+      return self._closed
 
 
 def classify_dispatch_error(exc: Exception) -> DispatchResult:
