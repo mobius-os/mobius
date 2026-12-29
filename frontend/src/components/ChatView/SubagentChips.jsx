@@ -123,17 +123,7 @@ export default function SubagentChips({ subagent, chatId }) {
           >
             <StatusDot status={helper.status} />
             <span className="chat__subagent-body">
-              {/* Liveness is the label shimmer (masked bright sweep over the
-                  muted base), never a spinner — the activity line's idiom. The
-                  sweep paints only while running. */}
-              <span className="chat__subagent-name">
-                <span className="chat__subagent-name-text">{name}</span>
-                {isRunning && (
-                  <span className="chat__subagent-name-sweep" aria-hidden="true">
-                    {name}
-                  </span>
-                )}
-              </span>
+              <span className="chat__subagent-name">{name}</span>
               {sub && <span className="chat__subagent-sub">{sub}</span>}
             </span>
             {elapsed && <span className="chat__subagent-elapsed">{elapsed}</span>}

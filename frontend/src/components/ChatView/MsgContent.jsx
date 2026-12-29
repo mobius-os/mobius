@@ -893,16 +893,29 @@ function MsgContentInner({
         </MarkdownCopySurface>
       )
     }
+    // Whether a goal card is still the last thing drawn: its gap to the text
+    // after it holds across the empty slots between them.
+    let afterGoal = false
     // A folded node leaves an empty slot, so a reader's place in the row, saved
     // by position, still names the same thing after the work folds. What stays
     // of a run (failed service calls) shows there, each in its own words: a
     // summary of several would not say they failed.
     const renderRest = (node, nodeIdx) => {
-      if (!node.group && !folds(node.single.item)) return renderNode(node, nodeIdx)
+      if (!node.group && !folds(node.single.item)) {
+        const drawn = renderNode(node, nodeIdx)
+        if (drawn) afterGoal = node.single.item.type === 'goal_history'
+        return drawn
+      }
       const entries = node.group || [node.single]
+      const staying = entries.filter(entry => !folds(entry.item))
+      const emptyAfterGoal = afterGoal && !staying.length
+      afterGoal = emptyAfterGoal && !stepAttachments(node).length
       return (
-        <div key={assistantBlockKey(entries[0].item, entries[0].idx)} className="chat__reply-fold-part">
-          {entries.filter(entry => !folds(entry.item)).map(entry => renderGroup([entry], false))}
+        <div
+          key={assistantBlockKey(entries[0].item, entries[0].idx)}
+          className={`chat__reply-fold-part${staying.length ? ' chat__reply-fold-part--kept' : emptyAfterGoal ? ' chat__reply-fold-part--after-goal' : ''}`}
+        >
+          {staying.map(entry => renderGroup([entry], false))}
         </div>
       )
     }

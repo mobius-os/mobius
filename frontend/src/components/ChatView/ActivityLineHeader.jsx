@@ -1,4 +1,5 @@
 import { forwardRef } from 'react'
+import LabelSweep from './LabelSweep.jsx'
 import {
   Agent,
   Bell,
@@ -113,9 +114,7 @@ const ActivityLineHeader = forwardRef(function ActivityLineHeader({
       </span>
       <span className="chat__activity-label">
         <span className="chat__activity-label-text">{visibleText}</span>
-        {displayState === 'running' && (
-          <span className="chat__activity-label-sweep" aria-hidden="true">{visibleText}</span>
-        )}
+        {displayState === 'running' && <LabelSweep text={visibleText} />}
       </span>
       {count && (
         // A delegating turn's helper rollup ("2 running · 1 done") — the header

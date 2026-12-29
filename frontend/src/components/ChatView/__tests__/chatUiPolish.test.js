@@ -247,20 +247,6 @@ test('transitions into Stop are sequential while Send to Steer stays immediate',
     'reduced-motion users should skip the staged handoff')
 })
 
-test('running activity uses a masked solid-text sweep, not gradient-clipped text', () => {
-  const css = stripComments(chatCss)
-  const sweepRules = css
-    .match(/\.chat__activity-label-sweep\s*\{[^}]*\}/g)
-    ?.join('\n') || ''
-
-  assert.match(sweepRules, /mask-image:\s*linear-gradient/,
-    'the bright band should be revealed by a moving mask over solid text')
-  assert.doesNotMatch(sweepRules, /background-clip:\s*text/,
-    'the activity label must not use gradient-clipped text')
-  assert.doesNotMatch(sweepRules, /-webkit-text-fill-color:\s*transparent/,
-    'the base or sweep text must never depend on transparent text fill')
-})
-
 test('queued row actions are compact and evenly spaced in send · edit · cancel order', () => {
   const css = stripComments(chatCss)
   const trayRule = css.match(/\.queued\s*\{[^}]*\}/)?.[0] || ''

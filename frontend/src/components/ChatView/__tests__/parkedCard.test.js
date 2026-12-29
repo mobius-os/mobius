@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs'
+import { text } from 'node:stream/consumers'
 import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { act, createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { prerenderToNodeStream } from 'react-dom/static'
 import { mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import { upsertTerminalErrorItem } from '../streamReducers.js'
@@ -590,14 +592,16 @@ test('resource parks appear in the standard Waiting surface', () => {
     'the screen-reader status must describe the actual automatic handoff for every resource kind')
 })
 
-test('a queued retry shows its next retry time once, with the auto-continue policy beside it', () => {
+test('a queued retry shows its next retry time once, with the auto-continue policy beside it', async () => {
   const block = { type: 'error', resumable: true, message: 'raw',
     pause: { kind: 'usage_limit', check_at: '2035-03-06T08:45:00Z', resets_at: '2035-03-06T08:45:00Z' } }
-  const html = renderToStaticMarkup(createElement(MsgContent, {
+  const card = createElement(MsgContent, {
     msg: { role: 'assistant', content: '', blocks: [block] },
     isLastMsg: true, onResume() {}, onChooseModel() {}, onAutoResumeChange() {},
     autoResumeAvailable: true, autoResumeEnabled: true, handoff: { kind: 'automatic' },
-  }))
+  })
+  // The switch downloads with the first card that shows it: wait for it.
+  const html = await text((await prerenderToNodeStream(card)).prelude)
   assert.equal(html.match(/class="chat__retry-next"/g)?.length, 1, 'one next-retry row')
   assert.match(html, /class="chat__retry-auto"><label class="chat__retry-next-label" for="([^"]+)">Auto-continue<\/label>[\s\S]*?role="switch" aria-checked="true"[^>]*id="\1"/,
     'the enabled policy is the chat menu switch, labelled, and reversible from the row')

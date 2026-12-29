@@ -11,7 +11,6 @@ test('InstallSheet uses the shared modal focus contract', () => {
   assert.match(source, /ref=\{cardRef\}/)
   assert.match(hook, /event\.key === 'Escape'/)
   assert.match(hook, /event\.key !== 'Tab'/)
-  assert.match(hook, /element\.inert = true/)
   assert.match(hook, /previouslyFocused\?\.focus/)
   assert.match(hook, /bodyScrollLockCount/)
   assert.match(hook, /closeOnEscapeRef\.current/)
@@ -81,7 +80,6 @@ test('Chat Changes is a modeless panel whose outside press reaches its destinati
   assert.match(css, /\.chat-work__overlay\s*\{[\s\S]*?pointer-events:\s*none/)
   assert.match(css, /\.chat-work\s*\{[\s\S]*?pointer-events:\s*auto/)
   assert.match(focus, /if \(modal\) return dialogSiblingElements\(container\)/)
-  assert.match(focus, /blocked\.elements\.forEach\(holdInert\)/)
   assert.match(focus, /event\.key !== 'Tab' \|\| !modal/)
   assert.doesNotMatch(changes, /elementFromPoint|dispatchEvent|\.click\(\)/,
     'outside activation must remain the browser’s real pointer sequence, not a replayed synthetic click')

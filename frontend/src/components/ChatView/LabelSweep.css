@@ -1,0 +1,26 @@
+/* Lies over the label it is in, which is its positioned parent (LabelSweep.jsx). */
+.chat__label-sweep {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: color-mix(in srgb, var(--text) 94%, var(--bg)); /* CONTRACT: the bright band colour over the muted base */
+}
+
+.chat__label-sweep > span {
+  position: absolute;
+  inset: 0;
+  /* Clip exactly like the label, or a long one shows a stray tail. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+}
+
+/* Drawn, not written: the label is in the page once to select or find. */
+.chat__label-sweep > span::before { content: attr(data-text); }
+
+/* Hidden, not undisplayed: a browser still runs the fades of an undisplayed
+   element, on the page's own thread. */
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+  .chat__label-sweep { visibility: hidden; }
+}
