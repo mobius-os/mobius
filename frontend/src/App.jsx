@@ -28,6 +28,7 @@ import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
 import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
 import { noteChatOpening } from './lib/chatOpenNotes.js'
+import { recordClientError } from './lib/errorLog.js'
 
 // These flows are mutually exclusive. Keep setup, login, the full shell, and
 // the opaque embed out of one another's startup path; first boot should not
@@ -44,7 +45,7 @@ const SharedApp = lazy(() => import('./components/Projects/SharedApp.jsx'))
 // works, so if the notice cannot load, the failure is logged and it opens.
 const PlatformDegradedNotice = lazy(() => (
   import('./components/ErrorBoundary/PlatformDegradedNotice.jsx').catch(error => {
-    reportError(error)
+    recordClientError({ where: 'PlatformDegradedNotice', error })
     return { default: ContinueWithoutNotice }
   })
 ))

@@ -202,10 +202,10 @@ export function createChatOpenTimer({
   return {
     /**
      * Whether sign-in, setup or a notice keeps the shell from the page. The
-     * page load's openings are timed from when that ends.
+     * page load's openings that have not begun are timed from when that ends.
      */
     shellHeld(held) {
-      if (shellWasHeld && !held && !startupRouted) pageStart = now()
+      if (shellWasHeld && !held) pageStart = now()
       shellWasHeld = held
     },
 

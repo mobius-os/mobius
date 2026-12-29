@@ -717,4 +717,17 @@ test('time spent on a notice before the shell is not loading time', () => {
   h.timer.viewChanged('restored', 'shown')
   h.paint(13_100)
   assert.deepEqual(h.sent.map(r => [r.opened_by, r.shown_ms]), [['page load', 2500]])
+
+  // The same when the notice arrives after the shell routed but before the
+  // restored chat's view began.
+  const late = harness({ restored: ['restored'] })
+  late.at(600)
+  late.timer.shellHeld(true)
+  late.at(10_600)
+  late.timer.shellHeld(false)
+  late.timer.viewChanged('restored', 'waiting')
+  late.at(11_000)
+  late.timer.viewChanged('restored', 'shown')
+  late.paint(11_100)
+  assert.deepEqual(late.sent, [])
 })

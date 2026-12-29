@@ -3,7 +3,8 @@
  *
  * Timing openings is not needed to paint, so the timer stays out of the
  * first-paint download (scripts/check-bundle-budget.mjs) and main.jsx loads it
- * on demand. Until it takes over, notes wait here, each with its own moment.
+ * on demand. Until it takes over, notes wait here, each with its own moment: a
+ * few per chat opened, so there is no limit to keep.
  */
 
 const waiting = []
