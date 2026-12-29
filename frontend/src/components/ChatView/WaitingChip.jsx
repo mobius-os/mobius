@@ -185,7 +185,9 @@ function useWaitStops(onCancel) {
   return [stops, stopWait]
 }
 
-export default function WaitingChip({
+// Memoized: the chat renders on every written word, and these rows only change
+// with a wait or a helper.
+export default memo(function WaitingChip({
   hidden = false,
   waits = [],
   helpers = [],
@@ -282,4 +284,4 @@ export default function WaitingChip({
       </div>
     </section>
   )
-}
+})

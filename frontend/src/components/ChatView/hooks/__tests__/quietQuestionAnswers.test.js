@@ -305,3 +305,22 @@ test('a receipt that wins the dispatch claim cannot start a phantom answer turn'
     assert.equal(hook.result.current.streamItems[0].content, 'Existing answer')
   } finally { unsubscribe() }
 })
+
+test('stream actions keep their identity while words arrive and callers change', async () => {
+  await setup()
+  let accepted = null
+  const actions = () => {
+    const { sendMessage, patchQuestionAnswers, clearStreamItems, retireStaleStreamFrame, attachStartedTurn } = hook.result.current
+    return { sendMessage, patchQuestionAnswers, clearStreamItems, retireStaleStreamFrame, attachStartedTurn }
+  }
+  hook.unmount()
+  hook = renderHook(onOwnerSendAccepted => useStreamConnection('a', { onOwnerSendAccepted }), () => { accepted = 'first' })
+  const before = actions()
+  hook.rerender(() => { accepted = 'latest' })
+  // Every reply holds these through its submit handler: a new one redraws them all.
+  for (const [name, action] of Object.entries(actions())) assert.equal(action, before[name], name)
+
+  globalThis.fetch = async () => Response.json({ status: 'started' }, { status: 202 })
+  await before.sendMessage('first turn')
+  assert.equal(accepted, 'latest', 'a kept action still reaches the current caller')
+})

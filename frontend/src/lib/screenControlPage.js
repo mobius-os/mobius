@@ -97,7 +97,7 @@ function snapshotLocalDocument(doc = document) {
   const elements = []
   const nodes = Array.from(doc.querySelectorAll(INTERACTIVE_SELECTOR))
   for (const element of nodes) {
-    if (!visibleElement(element) || element.closest?.('[inert]')) continue
+    if (!visibleElement(element) || element.closest?.('[inert], [aria-hidden="true"]')) continue
     const ref = `e${elements.length + 1}`
     const rect = element.getBoundingClientRect()
     const item = {

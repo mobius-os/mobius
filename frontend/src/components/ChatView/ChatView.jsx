@@ -82,6 +82,7 @@ import { savedReadingRowMounted } from './scroll/restore.js'
 import useVoiceInput from './useVoiceInput.js'
 import useOnlineStatus, { useDeliveryReady } from '../../hooks/useOnlineStatus.js'
 import useRestartPending from '../../hooks/useRestartPending.js'
+import useKeyboardBarrier from '../../hooks/useKeyboardBarrier.js'
 import {
   getOnlineSnapshot,
   getDeliveryReadySnapshot,
@@ -2925,7 +2926,7 @@ export default function ChatView({
         assistantMessageId, messagesRef.current, runtimeSnapshotRef.current?.runId,
       )
     }
-    // force=true bypasses sameMessageList. In the BRIDGE merge path
+    // force=true sets the view even for an unchanged list. In the BRIDGE merge path
     // the new (catch-up) blocks may be structurally identical to the
     // kept DB-partial blocks (backend's throttled save was recent +
     // catch-up replayed the same events). Without force, setMessages
@@ -6388,6 +6389,11 @@ export default function ChatView({
       && revealed,
   })
   useStillOpening(footRef, displayReady && transcriptPaintable)
+  // Until it is shown the transcript is only clipped away, which leaves its
+  // buttons in the Tab order.
+  useKeyboardBarrier(useCallback(
+    () => (transcriptPaintable ? [] : [scrollRef.current]), [transcriptPaintable],
+  ))
 
   // Transcript geometry reads force a synchronous layout of the whole
   // transcript, so they follow its size (content, spacer, and viewport) rather
@@ -6746,7 +6752,7 @@ export default function ChatView({
   // handoff reaches the observer as an ordinary node swap.
   const [pendingQuestionEl, pendingQuestionRef] = useNudgeTargetRef()
   const pendingCardOffscreen = useOffscreenNudge(
-    scrollRef, hasPendingQuestion, pendingQuestionEl,
+    scrollRef, !hidden && hasPendingQuestion, pendingQuestionEl,
   )
   // The resume card publishes the same way, from the TAIL resumable note only
   // — the same block tailResumableBlock arms the cue on. MsgContent applies
@@ -6755,14 +6761,14 @@ export default function ChatView({
   // nudge scrolls that node in.
   const [resumeCardEl, resumeCardRef] = useNudgeTargetRef()
   const resumeCardOffscreen = useOffscreenNudge(
-    scrollRef, hasPendingResume, resumeCardEl,
+    scrollRef, !hidden && hasPendingResume, resumeCardEl,
   )
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
   const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
   // Muted questions are still open but no longer ask for the owner's attention.
   const ownerRequestsNeedOwner = ownerRequests.some(request => !request?.muted) && !ownerRequestsHidden
   const ownerRequestOffscreen = useOffscreenNudge(
-    scrollRef, ownerRequestsNeedOwner, ownerRequestEl,
+    scrollRef, !hidden && ownerRequestsNeedOwner, ownerRequestEl,
   )
   // Never introduce a new visual cue during the protected Submit→first-text
   // interval; the existing floating lane remains geometry-neutral at rest.
@@ -6772,7 +6778,7 @@ export default function ChatView({
   const waitingBlock = useWaitingBlock(appBlockChat)
   const blockNudgeArmed = Boolean(waitingBlock) && !turnActive && !hasPendingQuestion
   const waitingBlockOffscreen = useOffscreenNudge(
-    scrollRef, blockNudgeArmed, waitingBlock?.node ?? null,
+    scrollRef, !hidden && blockNudgeArmed, waitingBlock?.node ?? null,
   )
   const blockNudgeShown = blockNudgeArmed && waitingBlockOffscreen
   useChatQuestionReveal({
@@ -6925,7 +6931,9 @@ export default function ChatView({
     turnActive, hasPendingQuestion, hasPendingResume: !!pendingResumeBlock, chatHandoff,
   })
   const progressGoal = currentProgressGoal(goalPresentation, { turnActive })
-  const ownedHelpers = trayHelpers(backgroundHelpers, progressGoal)
+  const ownedHelpers = useMemo(
+    () => trayHelpers(backgroundHelpers, progressGoal), [backgroundHelpers, progressGoal],
+  )
   // A resource or model-capacity park is the idle chat's own hold; a running
   // turn has already moved past it. A provider-limit park is not repeated
   // here: its card in the transcript is the one place it lives (with the next
@@ -7048,6 +7056,11 @@ export default function ChatView({
     // with it instead of moving it.
     !hidden && !provisionalNewChat,
     streamItems,
+  )
+  // Replies read only these two; the rest of the timeline must not redraw them.
+  const peerRecords = useMemo(
+    () => ({ tools: peerTimeline.tools, positions: peerTimeline.positions }),
+    [peerTimeline.tools, peerTimeline.positions],
   )
   const committedReplyGroupsRef = useRef(null)
   const replyGroups = useMemo(() => assistantReplyGroups(
@@ -7195,7 +7208,7 @@ export default function ChatView({
   // message's own row can be out of view, or scroll away while it waits.
   const [steerNoteEl, steerNoteRef] = useNudgeTargetRef()
   const steerNoteOffscreen = useOffscreenNudge(
-    scrollRef, reservedSteerMessage != null, steerNoteEl, footRef,
+    scrollRef, !hidden && reservedSteerMessage != null, steerNoteEl, footRef,
   )
 
   // A DB refresh may commit the steer before its cut reaches this socket.
@@ -7549,13 +7562,17 @@ export default function ChatView({
         className="chat__scroll"
         ref={scrollRef}
         onScroll={handleScroll}
-        style={transcriptPaintable ? undefined : { visibility: 'hidden' }}
+        // An empty clip hides the text and refuses taps like `visibility:
+        // hidden`, which every element of the transcript would inherit: hiding
+        // and showing it again restyled the whole chat twice per opening.
+        style={transcriptPaintable ? undefined : { clipPath: 'inset(100%)' }}
+        aria-hidden={transcriptPaintable ? undefined : 'true'}
       >
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <DraftContext.Provider value={readOnly ? null : appendToComposer}>
         <ChatReaderContext.Provider value={reader}>
-        <PeerTimelineContext.Provider value={peerTimeline}>
+        <PeerTimelineContext.Provider value={peerRecords}>
         <RevealInChatContext.Provider value={revealOpenedPart}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
           {/* One keyed list, so the block of open requests keeps its state
