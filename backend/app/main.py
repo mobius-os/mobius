@@ -1907,10 +1907,10 @@ _SERVICE_WORKER_SCRIPTS = frozenset({"sw.js", "sw-push.js"})
 # stable URLs, so each load must revalidate instead of retaining old executable
 # bytes under HTTP heuristic freshness. Dedicated workers also run under the
 # Content-Security-Policy of their OWN response: a stale response is how
-# on-device Pocket TTS stayed WebAssembly-blocked after shell_csp restored the
+# on-device speech stayed WebAssembly-blocked after shell_csp restored the
 # 'wasm-unsafe-eval' source.
 _UNPRECACHED_WORKER_SCRIPTS = frozenset({
-  "speech/pocket-tts-worker.js",
+  "speech/phonon-tts-worker.js",
   "speech/soundtouch-processor.js",
 })
 
