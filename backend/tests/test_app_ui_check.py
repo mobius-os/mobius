@@ -91,7 +91,7 @@ def test_the_usual_ways_of_writing_a_hand_built_part_are_seen():
 
 def test_correct_code_is_left_alone():
   for body in (
-    '<Popover role="dialog" /><Popover role="menu" />',
+    '<Popover role="dialog" /><Popover role="menu" /><Select options={days} />',
     "<p>Merged (#123)</p><p title=\"#2999\">Orders: #123, #456</p>",
     "<p style={{ color: 'var(--text)' }}>{label}</p>{tag('red', '#123')}",
     "<p className={toast ? 'a' : 'b'} style={{ fontSize: 13 }} />",

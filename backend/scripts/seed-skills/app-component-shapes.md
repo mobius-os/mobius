@@ -484,7 +484,7 @@ generic "featured" or "latest" decoration.
   transition: background 0.14s ease, transform 0.1s ease;
 }
 /* Drawn 36px tall with a 44px touch area: keep 8px between stacked buttons. */
-@media (any-pointer: coarse) { .ma-btn::after { content: ""; position: absolute; inset: -4px 0; } }
+@media (pointer: coarse) { .ma-btn::after { content: ""; position: absolute; inset: -4px 0; } }
 .ma-btn:active { transform: scale(0.97); }
 .ma-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ma-btn:disabled { opacity: 0.5; cursor: default; transform: none; }
@@ -553,13 +553,15 @@ are an example, not a default.
 ```css
 /* mobius-ui:Picker — app-owned (no sync owed). */
 .ma-select {
-  appearance: none; width: auto; max-width: 100%; min-height: 36px; padding: 0 32px 0 14px;
-  border: 1px solid var(--border); border-radius: 8px; color: var(--text);
+  appearance: none; width: auto; max-width: 100%; min-height: 44px; padding: 0 32px 0 14px; color: var(--text);
+  /* Drawn 36px tall: the clear 4px above and below complete the 44px touch area. */
+  border: solid transparent; border-width: 4px 0; border-radius: 8px / 12px;
+  box-shadow: inset 0 0 0 1px var(--border);
   background: linear-gradient(45deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 17px center / 6px 6px no-repeat,
-    linear-gradient(135deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 12px center / 6px 6px no-repeat, var(--surface);
+    linear-gradient(135deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 12px center / 6px 6px no-repeat, var(--surface) padding-box;
   font: 500 14px/1.2 var(--font); text-overflow: ellipsis; cursor: pointer;
 }
-.ma-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ma-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ma-select:disabled { opacity: 0.5; cursor: default; }
 @media (pointer: coarse) { .ma-select { font-size: 16px; } }   /* stops iOS zooming in on focus */
 /* /mobius-ui:Picker */
@@ -571,17 +573,16 @@ edge: the browser ignores the padding when it places it. Always set
 `background:` shorthand on the same element removes the arrow; change
 `background-color` instead. In a settings row the label sits at the left and the
 picker, as wide as its content, at the right. The kit's `Select` has its own
-arrow but fills its field: in a settings row give it a class with `width: auto`
-and `min-height: 36px`.
+arrow but fills its field: in a settings row give it a class with `width: auto`,
+`min-height: 36px` and `padding-block: 0`.
 
 ---
 
 ## 8. Segmented control (`ma-seg`) — a slim switch between two values
 
-For a setting with exactly two short values, or a small mode toggle; three or
-more values are a picker (§7a). Use the kit's `SegmentedControl`; this block is
-for an app that draws its own. The app's own pages or views are text tabs
-(`Tabs`).
+For a setting with exactly two short values; three or more are a picker (§7a).
+Use the kit's `SegmentedControl`; this block is for an app that draws its own.
+The app's own pages or views are text tabs (`Tabs`).
 
 ```jsx
 <div className="ma-seg" role="group" aria-label="Units">
@@ -606,7 +607,7 @@ for an app that draws its own. The app's own pages or views are text tabs
 }
 .ma-seg-btn.is-active { background: var(--surface-2); color: var(--text); font-weight: 600; }
 .ma-seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (any-pointer: coarse) { .ma-seg-btn::after { content: ""; position: absolute; inset: -6px 0; } }
+@media (pointer: coarse) { .ma-seg-btn::after { content: ""; position: absolute; inset: -6px 0; } }
 @media (hover: hover) { .ma-seg-btn:hover { color: var(--text); } }
 /* /mobius-ui:Segmented */
 ```
@@ -633,9 +634,9 @@ never the primary button's fill, or it reads as a button to press.
   border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--muted);
   font: 600 14px/1 var(--font); white-space: nowrap; cursor: pointer;
 }
-.ma-bubble[aria-pressed="true"] { border-color: var(--text); background: var(--text); color: var(--bg); }
+.ma-bubble[aria-pressed="true"] { border-color: transparent; background: var(--strong-fill, var(--text)); color: var(--strong-fg, var(--bg)); }
 .ma-bubble:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (any-pointer: coarse) { .ma-bubble::after { content: ""; position: absolute; inset: -5px 0; } }
+@media (pointer: coarse) { .ma-bubble::after { content: ""; position: absolute; inset: -5px 0; } }
 @media (hover: hover) { .ma-bubble:not([aria-pressed="true"]):hover { color: var(--text); } }
 /* /mobius-ui:Bubbles */
 ```
