@@ -23,6 +23,14 @@ GIB = admission.GIB
 PER_WORKER = admission.BACKEND_XDIST_WORKER_BYTES
 
 
+@pytest.fixture(autouse=True)
+def own_starting_runs(tmp_path, monkeypatch):
+  """These tests must neither count this container's real test runs nor leave
+  records for them."""
+  monkeypatch.setenv("MOBIUS_HEAVY_TEST_LOCK", str(tmp_path / "ledger.lock"))
+  monkeypatch.delenv(admission.RUN_PID_ENV, raising=False)
+
+
 def _capacity(limit_gib, used_gib, cpu=8):
   return admission.Capacity(
     cpu_workers=cpu, limit_bytes=int(limit_gib * GIB), working_set_bytes=int(used_gib * GIB),
@@ -230,8 +238,8 @@ def test_a_focused_run_without_room_waits_then_is_refused_with_exit_75(
 ):
   # 4 GiB: background line 2.8 GiB, 2.6 GiB in use leaves less than one worker.
   for run, tree, worker_mib in (
-    (_focused_pytest, backend, 650), (_focused_npm, frontend, 900),
-    (_npm_exec_node_test, frontend, 900),
+    (_focused_pytest, backend, 650), (_focused_npm, frontend, 1000),
+    (_npm_exec_node_test, frontend, 1000),
   ):
     readings = []
     full = lambda: readings.append(1) or _capacity(4, 2.6)  # noqa: E731
@@ -275,6 +283,116 @@ def test_focused_runs_proceed_side_by_side_while_ram_has_room_for_each(
     assert _focused_pytest(held_heavy_lock, backend, measure) == 0
     running.append("run")
   assert _focused_pytest(held_heavy_lock, backend, measure) == admission.EXIT_REFUSED
+
+
+@pytest.fixture
+def start_wrapper():
+  """Start a process standing for one run's wrapper; all are ended afterwards."""
+  started = []
+
+  def start(*argv):
+    process = subprocess.Popen(argv or ("sleep", "60"), stdout=subprocess.PIPE)
+    started.append(process)
+    return process
+
+  yield start
+  for process in started:
+    process.kill()
+    process.wait()
+
+
+def _start_run(monkeypatch, wrapper, lock_fd, backend, measure):
+  monkeypatch.setenv(admission.RUN_PID_ENV, str(wrapper.pid))
+  return _focused_pytest(lock_fd, backend, measure)
+
+
+def test_runs_that_start_together_are_not_admitted_into_the_same_free_room(
+  no_override, monkeypatch, held_heavy_lock, backend, start_wrapper, capsys,
+):
+  # 4 GiB: background line 2.8 GiB, 1.9 GiB in use leaves room for one run.
+  # The first has only just started, so the measured figure has not moved.
+  measure = lambda: _capacity(4, 1.9)  # noqa: E731
+  first, second = start_wrapper(), start_wrapper()
+  assert _start_run(monkeypatch, first, held_heavy_lock, backend, measure) == 0
+  assert _start_run(monkeypatch, second, held_heavy_lock, backend, measure) == admission.EXIT_REFUSED
+  assert "0.6 GiB for runs still starting" in capsys.readouterr().err
+
+  # However the first run ends, its room is free again.
+  first.kill()
+  first.wait()
+  assert _start_run(monkeypatch, second, held_heavy_lock, backend, measure) == 0
+
+
+def test_a_run_owes_only_what_it_has_not_used_yet(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  grown = start_wrapper("bash", "-c", (
+    f"{sys.executable} -c 'import time; held = bytearray(b\"x\") * (200 << 20); "
+    "print(\"grown\", flush=True); time.sleep(60)'; :"
+  ))
+  assert grown.stdout.readline() == b"grown\n"
+  with starting.exclusive():
+    starting.record(grown.pid, 500 * admission.MIB)  # the wrapper's child holds the memory
+    assert 200 * admission.MIB < starting.owed_bytes() < 300 * admission.MIB
+    starting.record(grown.pid, 100 * admission.MIB)
+    assert starting.owed_bytes() == 0  # past its estimate: already measured, never negative
+
+
+def test_a_record_whose_pid_now_belongs_to_another_process_is_dropped(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  with starting.exclusive():
+    stale = tmp_path / "runs" / f"{start_wrapper().pid}-1"
+    stale.write_text(str(GIB))
+    assert starting.owed_bytes() == 0
+    assert not stale.exists()
+
+
+def test_a_run_that_has_ended_holds_no_room_before_its_parent_collects_it(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  run = start_wrapper()
+  with starting.exclusive():
+    starting.record(run.pid, GIB)
+    assert starting.owed_bytes() > 0
+    run.kill()
+    assert run.stdout.read() == b""  # it has exited; nothing has waited for it
+    deadline = time.monotonic() + 10
+    while starting.owed_bytes() and time.monotonic() < deadline:
+      time.sleep(0.01)
+    assert starting.owed_bytes() == 0
+
+
+def test_a_run_past_its_start_leaves_the_room_it_never_used_to_others(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  run = start_wrapper()
+  with starting.exclusive():
+    starting.record(run.pid, GIB)
+    (record,) = (tmp_path / "runs").glob(f"{run.pid}-*")
+    admitted = record.stat().st_mtime
+    os.utime(record, (admitted, admitted - admission.STARTING_SECONDS + 30))
+    assert starting.owed_bytes() > 0
+    os.utime(record, (admitted, admitted - admission.STARTING_SECONDS - 1))
+    assert starting.owed_bytes() == 0
+
+
+@pytest.mark.skipif(not hasattr(admission.resource, "prlimit"), reason="Linux only")
+@pytest.mark.parametrize(("command", "capped"), [
+  ("run -s test:lib:file -- src/lib/x.test.js", True),
+  ("run build", False),
+])
+def test_one_process_of_a_test_run_cannot_fill_the_container(
+  no_override, monkeypatch, frontend, command, capped,
+):
+  """What the wrapper starts after admission inherits the ceiling. The probe
+  maps the memory without touching it, so nothing is really used."""
+  monkeypatch.setenv(admission.WORKERS_OVERRIDE_ENV, "1")
+  result = subprocess.run(["bash", "-c", (
+    # This test's own run is capped too; start from the hard limit.
+    "ulimit -S -d $(ulimit -H -d); "
+    f"{admission.RUN_PID_ENV}=$$ {sys.executable} {SCRIPT} npm --lock-fd 0"
+    f" --frontend-dir {frontend} -- {command} && {sys.executable} -c 'import mmap;"
+    f" mmap.mmap(-1, {admission.PROCESS_DATA_LIMIT_BYTES}, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)'"
+  )], capture_output=True, text=True, timeout=60)
+  assert (result.returncode != 0) == capped, result.stderr
+  assert ("Cannot allocate memory" in result.stderr) == capped
 
 
 def test_a_focused_run_starts_at_once_when_memory_cannot_be_measured(

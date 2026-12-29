@@ -44,7 +44,9 @@ if [ -f "$admission_tool" ]; then
     echo "wt-npm: cannot open the heavy-run lock $HEAVY_TEST_LOCK" >&2
     exit 1
   }
-  test_concurrency="$(python3 "$admission_tool" npm \
+  # The run belongs to this wrapper: room held for its start is freed when it
+  # exits, and all it starts inherits the per-process ceiling set on it.
+  test_concurrency="$(MOBIUS_TEST_RUN_PID=$$ python3 "$admission_tool" npm \
     --lock-fd 8 --frontend-dir "$FRONTEND" -- "$@")" || exit $?
   if [ -n "$test_concurrency" ]; then
     # Held on descriptor 8 by this wrapper and npm until they exit.
