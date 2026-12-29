@@ -2231,7 +2231,7 @@ def _apply_chat_patch(
     provider = chat.provider or "claude"
     try:
       snapshot = providers.snapshot_chat_agent_settings(
-        data_dir, provider, fallback_model=providers.DEFAULT_MODELS.get(provider),
+        data_dir, provider, fallback_model=providers.default_model(provider),
       )
     except ValueError as exc:
       raise HTTPException(409, str(exc)) from exc
@@ -4508,7 +4508,7 @@ def _add_app_chat(
         provider,
         model=body.model,
         effort=body.effort,
-        fallback_model=providers.DEFAULT_MODELS.get(provider),
+        fallback_model=providers.default_model(provider),
       )
     )
   except ValueError as exc:
@@ -4953,7 +4953,7 @@ async def patch_app_chat(
           get_settings().data_dir,
           body.provider,
           model=body.model,
-          fallback_model=providers.DEFAULT_MODELS.get(body.provider),
+          fallback_model=providers.default_model(body.provider),
         )
         if selection is None:
           raise HTTPException(

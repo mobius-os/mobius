@@ -14,11 +14,8 @@ window.location = globalThis.location
 window.innerHeight = 800
 
 const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
   plugins: [{
     name: 'pane-viewer-stubs', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-    load: id => id === '\0dompurify-stub' ? 'export default { sanitize: value => String(value) }' : null,
     transform(source, id) {
       if (!/\/markdown\/ImageLightbox\.jsx$/.test(id)) return null
       return `import { createElement } from 'react'

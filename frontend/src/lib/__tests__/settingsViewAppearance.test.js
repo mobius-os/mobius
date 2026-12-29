@@ -274,8 +274,7 @@ test('Settings sub-pages open with a link back to the page they came from, 44px 
 })
 
 test('new provider connections use the curated unattended defaults', () => {
-  assert.match(backgroundAgents, /claude: 'claude-opus-4-8'/)
-  assert.match(backgroundAgents, /codex: 'gpt-5\.6-terra'/)
+  assert.match(view, /const connectedModel = catalogDefault\(connectedCatalog, provider\)/)
   assert.match(view, /authProvidersAtStartRef\.current = new Set\(configuredProvidersRef\.current\)/)
   assert.match(view, /const newlyConnected = !providersBefore\.has\(provider\)/)
   // The first-connection rule (it alone stays enabled) is rowsAfterConnect's, tested with it.

@@ -28,7 +28,7 @@ import PlatformUpdates from './PlatformUpdates.jsx'
 import ClaudeContextLimit from './ClaudeContextLimit.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage from './ProviderPage.jsx'
-import { defaultBackgroundEffort, defaultBackgroundModel, modelsForProvider, useBackgroundAgents } from './useBackgroundAgents.js'
+import { defaultBackgroundEffort, modelsForProvider, useBackgroundAgents } from './useBackgroundAgents.js'
 import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
@@ -44,7 +44,7 @@ import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
-import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
+import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor, providerSetupTarget } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
 import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
@@ -217,6 +217,7 @@ export default function SettingsView({
   onThemeChange,
   onOpenChat,
   onStartChat,
+  onOpenApp,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -655,7 +656,7 @@ export default function SettingsView({
       // Account linking may change the service catalogue. Do not persist a
       // retired hard-coded model when the connection establishes its default.
       let connectedCatalog = modelRegistryQuery.data
-      if (provider === 'mobius' && !catalogDefault(connectedCatalog, provider)) {
+      if (!catalogDefault(connectedCatalog, provider)) {
         try {
           connectedCatalog = await queryClient.fetchQuery({
             ...modelQueries.registry.options(), staleTime: 0,
@@ -666,7 +667,7 @@ export default function SettingsView({
         }
       }
       const current = latestBackgroundRows(connectedCatalog)
-      const connectedModel = defaultBackgroundModel(provider, connectedCatalog)
+      const connectedModel = catalogDefault(connectedCatalog, provider)
       const next = rowsAfterConnect(current, {
         ...(current.find(row => row.provider === provider) || { provider }),
         model: connectedModel,
@@ -986,11 +987,11 @@ export default function SettingsView({
           models={providerModels(selectedProvider)}
           configured={configured}
           enabled={configured && row.enabled !== false}
-          model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data))}
+          model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || catalogDefault(modelRegistryQuery.data, selectedProvider))}
           effort={row.effort}
           onModelChange={(model, effort) => setBackgroundProviderChoice(selectedProvider, {
             enabled: !!model,
-            model: model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data),
+            model: model || catalogDefault(modelRegistryQuery.data, selectedProvider),
             // Picking a model always writes its resolved effort, so a model
             // that takes no effort clears the previous one instead of keeping
             // it. "None" leaves effort alone; the disabled row nulls it anyway.
@@ -1102,7 +1103,7 @@ export default function SettingsView({
                   status={providerStatusQuery.data?.[row.provider]}
                   key={row.provider}
                   row={{ ...row, model: selectedCatalogModel(modelRegistryQuery.data, row.provider, row.model) }}
-                  defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
+                  defaultModel={catalogDefault(modelRegistryQuery.data, row.provider)}
                   providerInfo={modelProviderInfo[row.provider]}
                   index={index}
                   priority={index + 1 + appsTriedBefore(row.provider)}
@@ -1143,7 +1144,8 @@ export default function SettingsView({
           )}
           {providerReady && backgroundOrder.map((provider, at) => isAppProvider(provider) && (
             <p key={provider} className="settings-group__desc settings-bg-note">
-              {providerLabel(provider)} also runs background tasks and is tried {at ? `after ${providerLabel(backgroundOrder[at - 1])}` : 'first'}. Change this in the app.
+              <button type="button" className="settings-link" onClick={() => onOpenApp(providerSetupTarget(provider).appId)}>{providerLabel(provider)}</button>
+              {' '}also runs background tasks and is tried {at ? `after ${providerLabel(backgroundOrder[at - 1])}` : 'first'}. Change this in the app. If you don’t see model settings there, update the app.
             </p>
           ))}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}

@@ -8,14 +8,7 @@ import { renderWithModels } from './modelRegistryRender.js'
 const location = { origin: 'http://localhost', href: 'http://localhost/shell/' }
 globalThis.window = { location, innerWidth: 900 }
 globalThis.location = location
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  // SSR has no DOM; image fixtures use safe source URLs, not sanitizer behavior.
-  plugins: [{ name: 'dompurify-ssr-stub', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-    load: id => id === '\0dompurify-stub'
-      ? 'export default { sanitize: value => String(value) }' : null }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: Message } = await vite.ssrLoadModule('/src/components/ChatView/MsgContent.jsx')
 const { default: Reply } = await vite.ssrLoadModule('/src/components/ChatView/AssistantReply.jsx')

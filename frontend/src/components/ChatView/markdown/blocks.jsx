@@ -1,5 +1,4 @@
 import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import DOMPurify from 'dompurify'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import InlineContent from './InlineContent.jsx'
@@ -8,7 +7,6 @@ import { plainTextFromFragment } from '../markdownClipboard.js'
 import './codeColors.css'
 import { useMathHtml } from './math.js'
 import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight.js'
-import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
 import { visualFromToken } from './nativeVisual.js'
@@ -355,33 +353,11 @@ export function ListBlock({ token, onInternalNav, mediaDimensions, allowAppBlock
   )
 }
 
-// KaTeX produces MathML elements — the same allow-list used in InlineContent.
-// Keep the two in sync when bumping KaTeX.
-const KATEX_PURIFY_CONFIG = {
-  ADD_TAGS: ['math', 'mrow', 'mn', 'mo', 'mi', 'mspace', 'msup', 'msub',
-             'msubsup', 'mfrac', 'msqrt', 'mroot', 'mtext', 'mstyle',
-             'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd',
-             'menclose', 'mpadded', 'mphantom', 'semantics', 'annotation',
-             'annotation-xml'],
-  ADD_ATTR: ['xmlns', 'display', 'encoding', 'columnalign', 'mathvariant',
-             'mathsize', 'stretchy', 'symmetric', 'lspace', 'rspace',
-             'rowalign', 'columnspacing', 'rowspacing', 'width', 'height',
-             'depth', 'voffset'],
-  FORCE_BODY: true,
-}
-
-// Sanitised display math by KaTeX output: remounting a saved answer, or the
-// renderer re-rendering around a streaming reply, reuses the clean HTML.
-const safeMathHtml = createRenderCache({ maxEntries: 256, maxChars: 1_000_000 })
-
 /** Display math. Memoised on its TeX, so a streaming reply's frames never
- *  re-render (or re-sanitise) the formulas above its growing tail. */
+ *  re-render the formulas above its growing tail. */
 export const MathBlock = memo(function MathBlock({ tex }) {
   const html = useMathHtml(tex, true)
-  if (html) {
-    const clean = safeMathHtml.read(html, () => DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG))
-    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: clean }} />
-  }
+  if (html) return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: html }} />
   return <div className="md-math-block">{tex}</div>
 })
 

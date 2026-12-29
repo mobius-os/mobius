@@ -2313,7 +2313,7 @@ def test_engines_without_tool_search_reach_connections_for_tools_on_demand():
     "mobius_connector_4_gmail": {
       "url": "http://127.0.0.1:8000/api/connectors/4/broker",
       "bearer_token_env_var": "MOBIUS_CONNECTOR_CAPABILITY_4_GMAIL",
-      "startup_timeout_sec": 30, "tool_timeout_sec": 840,
+      "startup_timeout_sec": 30, "tool_timeout_sec": 1260,
     },
   }})
   searching = platform_tools.codex_turn_mcp_config(plan, control_enabled=False)

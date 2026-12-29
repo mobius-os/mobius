@@ -408,6 +408,29 @@ def test_baked_vendor_fills_gaps_without_erasing_source_assets(
   )
 
 
+def test_baked_vendor_alias_symlinks_stay_links_to_their_versioned_folder(
+  tmp_path, monkeypatch,
+):
+  baked = tmp_path / "baked-vendor"
+  built = tmp_path / "built"
+  (baked / "katex@1.2.3" / "fonts").mkdir(parents=True)
+  (baked / "katex@1.2.3" / "katex.min.css").write_text("css", encoding="utf-8")
+  (baked / "katex@1.2.3" / "fonts" / "a.woff2").write_text(
+    "font", encoding="utf-8",
+  )
+  (baked / "katex").symlink_to("katex@1.2.3")
+  (built / "vendor").mkdir(parents=True)
+  monkeypatch.setattr(fw, "_BAKED_VENDOR_DIR", baked)
+
+  fw._copy_vendor(built)
+
+  alias = built / "vendor" / "katex"
+  assert alias.is_symlink()
+  assert os.readlink(alias) == "katex@1.2.3"
+  assert (alias / "katex.min.css").read_text() == "css"
+  assert (alias / "fonts" / "a.woff2").read_text() == "font"
+
+
 def test_startup_build_skips_fresh_dist_but_recovers_newer_source(fw_dirs):
   src = fw_dirs["frontend"] / "src"
   src.mkdir()

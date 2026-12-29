@@ -340,7 +340,8 @@ fi
 if [ "${MOBIUS_TEST_SKIPS_REPORTED:-}" != 1 ] \
     && [ "$(python3 "$admission_tool" npm-runs-tests -- "$@" 2>/dev/null)" != no ]; then
   export MOBIUS_REQUIRE_BROWSER_TESTS=1
-  if ! (cd "$FRONTEND" && node -e 'require.resolve("@playwright/test")') 2>/dev/null; then
+  # Asked with import, as the tests do: require would also search NODE_PATH.
+  if ! (cd "$FRONTEND" && node -e 'import("@playwright/test").catch(() => process.exit(1))') 2>/dev/null; then
     if find_exact_lock_install "$ROOT" @playwright/test \
         && [ ! -e "$ROOT/node_modules" ] && [ ! -L "$ROOT/node_modules" ] \
         && lend_modules root_borrowed "$ROOT/node_modules" "$exact_lock_install"; then

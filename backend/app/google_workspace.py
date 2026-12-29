@@ -15,9 +15,10 @@ adds one. Adding a service or a permission is data here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from app import connection_managers
+from app import connection_managers, gmail_sender
+from app.connection_files import FileInput
 
 _AUTH = "https://www.googleapis.com/auth/"
 
@@ -44,6 +45,10 @@ class Service:
   # tool -> the scopes that allow it, narrowest first; a tool Google adds later
   # and this table does not know yet stays visible, and Google still enforces it.
   tools: dict[str, tuple[str, ...]] = field(default_factory=dict)
+  # tool -> where it takes a file, for the tools an agent may give one by path.
+  files: dict[str, FileInput] = field(default_factory=dict)
+  # What the service's tools lack and Möbius adds around their calls.
+  adapter: connection_managers.ToolAdapter | None = None
 
   @property
   def scopes(self) -> tuple[str, ...]:
@@ -98,6 +103,14 @@ _GMAIL_TOOLS = {
   "update_label": ('gmail.labels', 'gmail.modify'),
   "update_message_labels": ('gmail.messages.modify', 'gmail.modify'),
 }
+# Google documents 25 MB for all the attachments of one email.
+_ATTACHMENTS = FileInput(
+  content="content", mime_type="mimeType", name="filename", items="attachments",
+  max_bytes=25 * 1024 * 1024,
+)
+_GMAIL_FILES = {
+  tool: _ATTACHMENTS for tool in ("create_draft", "update_draft", "send_message", "reply", "forward")
+}
 _CALENDAR_TOOLS = {
   "create_event": ('calendar.events', 'calendar'),
   "delete_event": ('calendar.events', 'calendar'),
@@ -129,6 +142,15 @@ _DRIVE_TOOLS = {
   "update_file": ('drive.file', 'drive'),
   "upload_file_revision": ('drive.file', 'drive'),
 }
+# Drive's server answers 413 to a request of about 10 MB, which base64 makes
+# of a 7.5 MB file (measured; Google documents no figure).
+_DRIVE_REVISION = FileInput(
+  content="base64Content", mime_type="contentMimeType", max_bytes=7 * 1024 * 1024,
+)
+_DRIVE_FILES = {
+  "create_file": replace(_DRIVE_REVISION, keep_as_is="disableConversionToGoogleType"),
+  "upload_file_revision": _DRIVE_REVISION,
+}
 
 
 # The permissions Google documents for each server (Configure the Google
@@ -139,7 +161,7 @@ SERVICES = (
     Permission("Read", "gmail.readonly"),
     Permission("Drafts and sending", "gmail.compose"),
     Permission("Full access", "gmail.modify"),
-  ), _GMAIL_TOOLS),
+  ), _GMAIL_TOOLS, _GMAIL_FILES, gmail_sender),
   Service("calendar", "Google Calendar", "https://calendarmcp.googleapis.com/mcp/v1", (
     Permission("View events", "calendar.events.readonly"),
     Permission("Edit events", "calendar.events"),
@@ -149,7 +171,7 @@ SERVICES = (
   Service("drive", "Google Drive", "https://drivemcp.googleapis.com/mcp/v1", (
     Permission("Read", "drive.readonly"),
     Permission("Files used with Möbius", "drive.file"),
-  ), _DRIVE_TOOLS),
+  ), _DRIVE_TOOLS, _DRIVE_FILES),
 )
 
 

@@ -359,7 +359,7 @@ def test_a_run_holding_the_pull_request_names_its_release_in_its_own_field(desk)
 
 
 def test_a_review_merge_run_on_the_live_head_is_named_as_the_way_it_merges(desk):
-  run(desk, status="completed", item={"state": "all_clear", "head_sha": SHA})
+  run(desk, item={"state": "all_clear", "head_sha": SHA})
   value = desk.snap()
   assert value["runs"][0]["merge_refusal"] is None
   assert value["next_step"].startswith(f"Ready: the merge guard accepts head {SHA[:12]} now; review run run-1 merges")
@@ -432,7 +432,7 @@ def test_a_run_whose_chat_now_uses_another_model_is_not_the_way_to_merge(desk):
 @pytest.mark.parametrize("change", [{"github_access": False}, {"token_nonce": "rotated"}, {"deleted_at": "now"}])
 def test_a_run_whose_app_lost_its_permission_is_not_the_way_to_merge(desk, change):
   app = desk.db.query(models.App).filter_by(slug="contribute").one()
-  row = run(desk, status="completed", item=CLEAR)
+  row = run(desk, item=CLEAR)
   row.app_id, row.app_nonce = app.id, app.token_nonce
   desk.db.commit()
   assert desk.snap()["runs"][0]["merge_refusal"] is None
@@ -482,9 +482,9 @@ def test_a_run_beside_an_unconfirmed_push_is_not_the_way_to_merge(desk):
   assert why.startswith("An earlier public attempt in review run run-2")
 
 
-def _proposed(desk, state, **more):
-  row = run(desk, status="completed", item={**CLEAR, "verdict_proposal": {
-    "id": "proposal-1", "head_sha": SHA, "event": "APPROVE", "state": state, "body_sha256": "1" * 64, **more}})
+def _proposed(desk, state, *, status="running"):
+  row = run(desk, status=status, item={**CLEAR, "verdict_proposal": {
+    "id": "proposal-1", "head_sha": SHA, "event": "APPROVE", "state": state, "body_sha256": "1" * 64}})
   row.options_json = {"post_review": True, "propose_verdict": True}
   desk.db.commit()
 
@@ -506,6 +506,18 @@ def test_a_run_whose_approval_the_owner_submitted_is_still_the_way_to_merge(desk
   value = desk.snap()
   assert (value["runs"][0]["item_state"], value["runs"][0]["merge_refusal"]) == ("needs_you", None)
   assert "review run run-1 merges head" in value["next_step"]
+
+
+@pytest.mark.parametrize("posted", [False, True])
+def test_a_clear_run_nothing_will_continue_leaves_the_approved_card_as_the_way_to_merge(desk, posted):
+  if posted:
+    _proposed(desk, "posted", status="completed")
+  else:
+    run(desk, status="completed", item=CLEAR)
+  card(desk, "card-1")
+  why, step = _not_the_way(desk)
+  assert why.startswith("Nothing will continue its conversation by itself")
+  assert step.startswith("Ready:") and "approval card-1 approves merging head" in step
 
 
 def test_a_run_that_holds_nothing_offers_no_release(desk):

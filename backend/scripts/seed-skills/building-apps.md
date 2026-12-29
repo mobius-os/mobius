@@ -258,6 +258,35 @@ of the app's source, so it is reviewed, versioned and published with the code:
   repository's old `mobius-release-*` branches that still hold the removed
   data, and treat a leaked secret as compromised: rotate it.
 
+### What the Store's review checks
+
+Every published version is reviewed by reading its code. A rejection names what
+to fix, and each fix needs another release, so check these before publishing:
+
+- **Promises match the code.** Compare every claim in the listing and on screen
+  ("stays private", "nothing is sent", "works offline") with what the app does,
+  its agents included. When personal data goes to an outside service people
+  wouldn't expect, say which service and what it gets.
+- **Outside content stays data.** Show names, messages, feeds and pasted or
+  downloaded content as text, or clean it. Never build a command, query, file
+  path or storage key from it unchecked.
+- **Agents that read outside content alone are locked in.** Web pages, feeds,
+  documents or messages that reach an agent in the background need a scope
+  below `admin`, for the whole app or for that chat with `agent_access` (see
+  "What the app's agents can reach"), and only the `allow_tools` they need:
+  `web` or `keys` next to private data is a way out. Telling the agent to ignore
+  instructions is not a boundary.
+- **The reviewed code is the code that runs.** Use exact versions or commits for
+  everything loaded or installed from outside Möbius, and no code whose purpose
+  can't be read. For what Möbius provides, keep the bare imports and the
+  unversioned `/vendor/katex/` path (see "Libraries").
+- **No keys in the source, and no unused access.** Say in the listing when
+  server code reads other apps, chats or Möbius itself.
+
+After a rejection, fix every point of the note in one version, then look for the
+same problem in the rest of the app. Make the change the note asks for rather
+than a bigger one: new machinery is new code to review.
+
 **Don't hand-bump a version constant in app source.** If an app carries its released version inline (e.g. `const APP_VERSION = '1.2.0'`), leave that line alone — the catalog/installer sets it per release, not your edits. Bumping it locally guarantees a merge conflict on the *next* update: your bump and the new release's bump land on the same line, so every update stops to ask the owner to reconcile a version number. Git already tracks your edits — you never need a version bump to record them. (This is the single most common avoidable update conflict.)
 
 ### Verify your own output — don't make the owner the test loop
@@ -1374,7 +1403,7 @@ for `\cancel`, so check the formulas the app uses.
 
 Do not make an offline-capable app depend on an absolute CDN import. A dynamic `https://esm.sh/...` import bypasses the app bundle, fails cold offline, and can strand the entire render path. If a package is not in the supported list, it needs a deliberate platform change (see `mobius-development.md`); do not work around it with a CDN import in an offline-capable app. Keep the browser-level module under the parent broker's 8 MiB transfer cap.
 
-Online-only apps may still use an explicit `https://esm.sh/...` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
+Online-only apps may still use an explicit `https://esm.sh/<package>@<exact version>` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
 
 ---
 
