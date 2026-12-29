@@ -778,6 +778,37 @@ async def test_idle_codex_usage_is_held_until_a_turn_or_a_refresh(monkeypatch, t
 
 
 @pytest.mark.asyncio
+async def test_codex_usage_stays_current_while_anything_spends_it(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  clock = [1000.0]
+  monkeypatch.setattr(provider_usage.time, "monotonic", lambda: clock[0])
+  probes = []
+
+  async def probe(*_args):
+    probes.append(clock[0])
+    return {"state": "ready", "windows": [{"used_percent": len(probes)}]}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+
+  async def used_after(seconds):
+    clock[0] += seconds
+    reading = await provider_usage.read_provider_usage("codex", str(tmp_path))
+    return reading["windows"][0]["used_percent"]
+
+  spending = lambda: provider_usage.spending_allowance("codex", str(tmp_path))
+  assert await used_after(0) == 1
+  with pytest.raises(RuntimeError), spending():
+    assert await used_after(60) == 2, "starting ends the hold already in place"
+    with spending():
+      assert await used_after(60) == 3
+    assert await used_after(60) == 4, "another turn is still running"
+    raise RuntimeError("the turn failed")
+  assert await used_after(60) == 5
+  assert await used_after(290) == 5, "idle again"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("next_state", ["ready", "refused", "unavailable"])
 async def test_usage_reset_inside_fresh_hold(monkeypatch, tmp_path, next_state):
   from app import provider_usage
@@ -839,6 +870,31 @@ async def test_delayed_usage_response_does_not_trigger_a_probe_loop(monkeypatch,
     result = await provider_usage.read_provider_usage("claude", str(tmp_path))
     assert result["state"] == "unavailable"
   assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_windows", [1, 2])
+async def test_late_codex_answer_is_not_held_like_an_idle_one(monkeypatch, tmp_path, late_windows):
+  """Codex may answer with windows already past their reset; the next look recovers."""
+  from app import provider_usage
+
+  clock = [1000.0]
+  monkeypatch.setattr(provider_usage.time, "monotonic", lambda: clock[0])
+  resets = ["2099-01-01T00:00:00Z"] * 2
+  answers = [["2020-01-01T00:00:00Z"] * late_windows + resets[late_windows:], resets]
+
+  async def probe(*_args):
+    return {"state": "ready", "windows": [{"resets_at": at} for at in answers.pop(0)]}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+
+  async def windows():
+    return len((await provider_usage.read_provider_usage("codex", str(tmp_path)))["windows"])
+
+  assert await windows() == 2 - late_windows
+  clock[0] += 31
+  provider_usage.provider_usage_due("codex", str(tmp_path))
+  assert await windows() == 2
 
 
 # Account facts only: without utilization, extra usage adds no gauge window.
