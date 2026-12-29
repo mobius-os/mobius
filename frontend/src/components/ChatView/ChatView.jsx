@@ -6402,15 +6402,17 @@ export default function ChatView({
   const openedFromSavedCopy = initialEntryPhase === 'cached' || initialEntryPhase === 'stream-catchup'
   const openedFromSavedCopyRef = useRef(openedFromSavedCopy)
   openedFromSavedCopyRef.current = openedFromSavedCopy
-  // A visible, active view is loading its chat (the same moments the
-  // activation above restarts its load for), unless it is an embedded copy or
-  // a draft New Chat with nothing to load yet.
+  // A visible, active view is waiting for its transcript, unless it is an
+  // embedded copy or a draft New Chat with nothing to load yet. The empty
+  // screen and a load error no retry is working on end that wait without a
+  // transcript: the first message typed later, or a Retry, starts a new one.
   const timedView = !embedded && !hidden && !provisionalNewChat
+  const awaitingTranscript = timedView && !showEmpty && !(showLoadError && !activationRetrying)
   useEffect(() => {
-    if (!timedView) return undefined
+    if (!awaitingTranscript) return undefined
     noteChatViewStarted(chatId)
     return () => noteChatViewStopped(chatId)
-  }, [chatId, timedView])
+  }, [chatId, awaitingTranscript])
   // An empty chat or a load error replaces the transcript even while the
   // entry gate is open; neither is an opening that finished.
   const transcriptOnScreen = timedView && transcriptPaintable && !showEmpty && !showLoadError

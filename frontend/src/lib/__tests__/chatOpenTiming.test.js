@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { SLOW_CHAT_OPEN_MS, createChatOpenTimer } from '../chatOpenTiming.js'
+import { SLOW_CHAT_OPEN_MS, createChatOpenTimer, observeEntries } from '../chatOpenTiming.js'
 
 // `restored` lists the chats the page load put on screen; null leaves the
 // shell's startup routing unfinished.
@@ -10,17 +10,21 @@ function harness({ hidden = false, navigation = null, restored = [] } = {}) {
   let pageHidden = hidden
   const paints = []
   const sent = []
+  // Long tasks the browser has recorded but not yet delivered.
+  const undelivered = []
   const timer = createChatOpenTimer({
     now: () => clock,
     isHidden: () => pageHidden,
     afterPaint: callback => paints.push(callback),
     navigationTiming: () => navigation,
     send: report => { sent.push(report) },
+    takePendingEntries: () => undelivered.splice(0).forEach(task => timer.noteLongTask(task)),
   })
   if (restored) timer.pageRestored(restored)
   return {
     timer,
     sent,
+    undelivered,
     at(ms) { clock = ms },
     paint(ms) {
       clock = ms
@@ -382,4 +386,112 @@ test('routing during startup belongs to the page load', () => {
   assert.deepEqual(h.sent.map(r => [r.chat_id, r.opened_by, r.shown_ms, r.page_ready_ms]), [
     ['restored', 'page load', 3000, 900],
   ])
+})
+
+test('a chat that opens empty is not timed until its first message', () => {
+  const h = booted()
+  // New Chat's row exists at once and its empty screen settles quickly.
+  h.at(1000)
+  h.timer.routeChanged('p1', 'blank')
+  h.timer.viewStarted('blank')
+  h.at(1300)
+  h.timer.viewStopped('blank')
+  // The first message, sent 12 seconds later, shows at once.
+  h.at(13_300)
+  h.timer.viewStarted('blank')
+  h.timer.transcriptShown('blank')
+  h.paint(13_316)
+  assert.deepEqual(h.sent, [])
+
+  // A page restored onto an empty chat waits for nobody either.
+  const restored = harness({ restored: ['empty'] })
+  restored.at(500)
+  restored.timer.viewStarted('empty')
+  restored.at(800)
+  restored.timer.viewStopped('empty')
+  restored.at(20_000)
+  restored.timer.viewStarted('empty')
+  restored.timer.transcriptShown('empty')
+  restored.paint(20_016)
+  assert.deepEqual(restored.sent, [])
+})
+
+test('long tasks are observed only where the browser records them', () => {
+  class FakeObserver {
+    constructor(callback) { this.callback = callback; FakeObserver.made += 1 }
+    observe(options) { this.options = options }
+  }
+  FakeObserver.made = 0
+  FakeObserver.supportedEntryTypes = ['navigation', 'resource']
+  // Safari and Firefox accept an unknown type without throwing; the list of
+  // supported types is what says no.
+  assert.equal(observeEntries('longtask', () => {}, FakeObserver), null)
+  assert.equal(FakeObserver.made, 0)
+
+  const seen = []
+  const observer = observeEntries('resource', entry => seen.push(entry), FakeObserver)
+  assert.deepEqual(observer.options, { type: 'resource', buffered: true })
+  observer.callback({ getEntries: () => [{ name: 'a' }] })
+  assert.deepEqual(seen, [{ name: 'a' }])
+
+  // A browser without the list is treated as recording nothing.
+  class Bare {}
+  assert.equal(observeEntries('resource', () => {}, Bare), null)
+})
+
+test('a long task in the frame that shows the transcript is counted', () => {
+  const h = booted()
+  h.timer.markLongTasksSupported()
+  h.at(1000)
+  h.timer.routeChanged('p1', 'heavy')
+  h.timer.viewStarted('heavy')
+  h.at(3000)
+  h.timer.transcriptShown('heavy')
+  // The browser reports this frame's long task only after the report is
+  // built, unless it is asked for its pending entries first.
+  h.undelivered.push({ startTime: 3000, duration: 600 })
+  h.paint(3700)
+  assert.deepEqual(h.sent.map(r => [r.shown_ms, r.busy_ms]), [[2700, 600]])
+})
+
+test('a page that signs in first times its restored chats from when the shell is asked for', () => {
+  const h = harness({ navigation: { domContentLoadedEventEnd: 600 }, restored: null })
+  // Twenty seconds on the sign-in screen, hidden for part of it.
+  h.at(5000)
+  h.setHidden(true)
+  h.at(8000)
+  h.setHidden(false)
+  h.at(20_000)
+  h.timer.shellRequested()
+  h.at(20_400)
+  h.timer.pageRestored(['restored'])
+  // A hidden spell the browser's history reports late is placed when it
+  // happened, long before the shell.
+  h.timer.noteVisibility(true, 300)
+  h.at(20_500)
+  h.timer.viewStarted('restored')
+  h.at(22_900)
+  h.timer.transcriptShown('restored')
+  h.paint(23_000)
+  assert.deepEqual(h.sent.map(r => [r.chat_id, r.opened_by, r.shown_ms, r.page_ready_ms]), [
+    ['restored', 'page load', 3000, null],
+  ])
+})
+
+test('a page hidden while it loaded does not report its restored chats', () => {
+  for (const hide of [
+    // The timer saw it happen.
+    h => { h.at(1500); h.setHidden(true); h.at(9000); h.setHidden(false) },
+    // It happened before the timer ran; the browser's visibility history says so.
+    h => { h.at(9000); h.timer.noteVisibility(true, 300) },
+  ]) {
+    const h = harness({ restored: null })
+    hide(h)
+    h.timer.pageRestored(['restored'])
+    h.timer.viewStarted('restored')
+    h.at(9400)
+    h.timer.transcriptShown('restored')
+    h.paint(9500)
+    assert.deepEqual(h.sent, [])
+  }
 })

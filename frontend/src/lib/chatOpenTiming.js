@@ -43,12 +43,14 @@ const round = value => Math.max(0, Math.round(value))
  * - `afterPaint(callback)` — runs once the next frame has been painted
  * - `navigationTiming()` — the page-load navigation entry, if any
  * - `send(report)` — delivers one report; may throw or reject
+ * - `takePendingEntries()` — hands over performance entries the browser has
+ *   recorded but not yet delivered (a long task in the frame just painted)
  *
  * The caller feeds `noteVisibility`, `noteLongTask` and `noteResource` from
  * the page's own observers.
  */
 export function createChatOpenTimer({
-  now, isHidden, afterPaint, navigationTiming, send,
+  now, isHidden, afterPaint, navigationTiming, send, takePendingEntries = () => {},
 }) {
   // The latest route change in each pane, while it waits for the chat it
   // opens to start loading. Keyed by pane so openings in two panes overlap.
@@ -67,6 +69,9 @@ export function createChatOpenTimer({
   // (a deep link, crash recovery), not the owner's.
   let startupRouted = false
   const bootChats = new Set()
+  // Where the page load's openings start: navigation start, or the moment the
+  // shell was asked for after a sign-in or setup screen (the owner's time).
+  let pageStart = 0
   let lastHiddenAt = isHidden() ? 0 : -1
   let longTasksSupported = false
   let longTasks = []
@@ -115,7 +120,7 @@ export function createChatOpenTimer({
   }
 
   function forgetStaleStarts(at) {
-    if (at > OPENING_MAX_MS) bootChats.clear()
+    if (at - pageStart > OPENING_MAX_MS) bootChats.clear()
     for (const [pane, intent] of intents) {
       if (at - intent.at > OPENING_MAX_MS) intents.delete(pane)
     }
@@ -141,7 +146,7 @@ export function createChatOpenTimer({
     const shownMs = end - start
     if (shownMs < SLOW_CHAT_OPEN_MS) return
     if (isHidden() || lastHiddenAt >= start) return
-    const nav = openedBy === 'page load' ? navigationTiming() : null
+    const nav = openedBy === 'page load' && start === 0 ? navigationTiming() : null
     const body = {
       chat_id: chatId,
       opened_by: openedBy,
@@ -159,6 +164,14 @@ export function createChatOpenTimer({
   }
 
   return {
+    /**
+     * The page showed a sign-in or setup screen and now asks for the shell:
+     * its openings are timed from here rather than from navigation start.
+     */
+    shellRequested() {
+      if (!startupRouted) pageStart = now()
+    },
+
     /**
      * The shell's startup routing is done and put `chatIds` on screen. Only
      * the first call counts.
@@ -194,7 +207,7 @@ export function createChatOpenTimer({
       if (showing.has(id) || openings.has(id)) return
       let opening
       if (requestedAt != null) opening = { start: requestedAt, opened_by: 'navigation' }
-      else if (bootChats.delete(id)) opening = { start: 0, opened_by: 'page load' }
+      else if (bootChats.delete(id)) opening = { start: pageStart, opened_by: 'page load' }
       else opening = { start: at, opened_by: 'pane' }
       openings.set(id, { ...opening, viewStartedAt: at })
     },
@@ -223,7 +236,9 @@ export function createChatOpenTimer({
       if (!opening) return
       afterPaint(() => {
         try {
-          if (showing.get(id) === token) report(id, opening, now(), fromSavedCopy)
+          if (showing.get(id) !== token) return
+          takePendingEntries()
+          report(id, opening, now(), fromSavedCopy)
         } catch { /* telemetry only */ }
       })
     },
@@ -233,8 +248,9 @@ export function createChatOpenTimer({
       showing.delete(String(chatId))
     },
 
-    noteVisibility(hidden) {
-      if (hidden) lastHiddenAt = now()
+    /** The page became hidden or visible (`at` defaults to now). */
+    noteVisibility(hidden, at = now()) {
+      if (hidden) lastHiddenAt = Math.max(lastHiddenAt, at)
     },
 
     noteLongTask({ startTime, duration }) {
@@ -282,15 +298,22 @@ function postSlowChatOpen(report) {
   })
 }
 
-function observe(type, onEntry) {
+/**
+ * Observes entries of `type`, or returns null where the browser does not
+ * record them. Observing an unsupported type does not throw (the spec only
+ * warns), so `supportedEntryTypes` decides: Safari and Firefox have no long
+ * tasks, and an observer there would make a busy page read as idle.
+ */
+export function observeEntries(type, onEntry, Observer = globalThis.PerformanceObserver) {
+  if (!Observer?.supportedEntryTypes?.includes(type)) return null
   try {
-    const observer = new PerformanceObserver(list => {
+    const observer = new Observer(list => {
       for (const entry of list.getEntries()) onEntry(entry)
     })
     observer.observe({ type, buffered: true })
-    return true
+    return observer
   } catch {
-    return false
+    return null
   }
 }
 
@@ -302,20 +325,32 @@ function createBrowserTimer() {
     || typeof document.addEventListener !== 'function'
     || typeof performance?.now !== 'function'
     || typeof requestAnimationFrame !== 'function') return null
+  const observers = []
   const timer = createChatOpenTimer({
     now: () => performance.now(),
     isHidden: () => document.visibilityState === 'hidden',
     afterPaint: callback => requestAnimationFrame(() => setTimeout(callback, 0)),
     navigationTiming: () => performance.getEntriesByType?.('navigation')?.[0] || null,
     send: postSlowChatOpen,
+    takePendingEntries: () => {
+      for (const { observer, onEntry } of observers) observer.takeRecords().forEach(onEntry)
+    },
   })
   document.addEventListener('visibilitychange', () => {
     timer.noteVisibility(document.visibilityState === 'hidden')
   })
-  if (typeof PerformanceObserver !== 'undefined') {
-    observe('resource', entry => timer.noteResource(entry))
-    if (observe('longtask', entry => timer.noteLongTask(entry))) timer.markLongTasksSupported()
+  // Chrome keeps the page's visibility history, including any hidden spell
+  // before this module ran.
+  for (const entry of performance.getEntriesByType?.('visibility-state') || []) {
+    if (entry.name === 'hidden') timer.noteVisibility(true, entry.startTime)
   }
+  const watch = (type, onEntry) => {
+    const observer = observeEntries(type, onEntry)
+    if (observer) observers.push({ observer, onEntry })
+    return observer
+  }
+  watch('resource', entry => timer.noteResource(entry))
+  if (watch('longtask', entry => timer.noteLongTask(entry))) timer.markLongTasksSupported()
   return timer
 }
 
@@ -325,6 +360,10 @@ try { browserTimer = createBrowserTimer() } catch { browserTimer = null }
 function withTimer(note) {
   if (!browserTimer) return
   try { note(browserTimer) } catch { /* telemetry only */ }
+}
+
+export function noteChatShellRequested() {
+  withTimer(timer => timer.shellRequested())
 }
 
 // `listChatIds` is read only when there is a timer, inside its guard.

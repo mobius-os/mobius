@@ -28,6 +28,7 @@ import { DATA_FLOOR_COPY, refusesOldData } from './lib/dataFloor.js'
 import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
 import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
+import { noteChatShellRequested } from './lib/chatOpenTiming.js'
 
 // These flows are mutually exclusive. Keep setup, login, the full shell, and
 // the opaque embed out of one another's startup path; first boot should not
@@ -215,6 +216,15 @@ function AppRoot() {
                     ? 'mobius-login-error'
                     : 'loading')))))
   const [status, setStatus] = useState(initialStatus)
+  // A page that starts signed out spends its first moments on sign-in or
+  // setup, which is the owner's time, not loading: the chat-opening timer
+  // counts this page's openings from when the shell is asked for instead.
+  const signedInThisPageRef = useRef(initialStatus !== 'shell')
+  useEffect(() => {
+    if (status !== 'shell' || !signedInThisPageRef.current) return
+    signedInThisPageRef.current = false
+    noteChatShellRequested()
+  }, [status])
   const mobiusRedirectStarted = useRef(false)
   const [shellVisualReady, setShellVisualReady] = useState(false)
   const markShellVisualReady = useCallback(() => {
