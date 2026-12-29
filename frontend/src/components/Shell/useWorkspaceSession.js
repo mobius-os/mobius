@@ -33,7 +33,9 @@ export default function useWorkspaceSession({
       )
     },
   )
-  const workspace = workspaceState.ws
+  // What is painted: the workspace itself, or the project open over it. The
+  // reducer, its ref and storage keep the workspace beneath.
+  const workspace = useMemo(() => paneModel.paintedWorkspace(workspaceState.ws), [workspaceState.ws])
   const blobValid = paneModel.isValidWorkspaceBlob(bootRaw)
   const replaceImplicitBootTab = !blobValid
     && Object.keys(workspace.panes).length === 1
@@ -47,7 +49,7 @@ export default function useWorkspaceSession({
 
   const [focusedPaneViewId, setFocusedPaneViewIdState] = useState(
     () => paneModel.resolveInitialFocusedPaneView(
-      workspace, paneModel.readFocusedPaneView(storage),
+      workspaceState.ws, paneModel.readFocusedPaneView(storage),
     ),
   )
   const focusedPaneViewIdRef = useRef(focusedPaneViewId)
@@ -60,10 +62,12 @@ export default function useWorkspaceSession({
     const prev = workspaceStateRef.current
     const next = paneModel.workspaceReducer(prev, action)
     workspaceStateRef.current = next
+    const paintedPrev = paneModel.paintedWorkspace(prev.ws)
+    const paintedNext = paneModel.paintedWorkspace(next.ws)
     const enteredEmptySingle = next.ws !== prev.ws
-      && enteredEmptySingleScreen(prev.ws, next.ws)
+      && enteredEmptySingleScreen(paintedPrev, paintedNext)
     if (next.ws !== prev.ws) {
-      onWorkspaceTransitionRef.current?.(prev.ws, next.ws)
+      onWorkspaceTransitionRef.current?.(paintedPrev, paintedNext)
       const expanded = focusedPaneViewIdRef.current
       if (expanded != null) {
         const paneIds = Object.keys(next.ws.panes)
@@ -141,13 +145,13 @@ export default function useWorkspaceSession({
     try {
       storage.setItem(
         paneModel.STORAGE_KEY,
-        paneModel.serializeWorkspace(workspace),
+        paneModel.serializeWorkspace(workspaceState.ws),
       )
     } catch {
       // Private mode/quota may reject writes; the mounted in-memory owner remains
       // authoritative for this session.
     }
-  }, [storage, workspace])
+  }, [storage, workspaceState.ws])
 
   const toggleFocusedPaneView = useCallback((paneId) => {
     const ws = workspaceStateRef.current.ws

@@ -5,7 +5,8 @@
 // paints a snapshot naming its ordinal, and window.chatOpen.streams counts them.
 // `?app-installed` lists one app, id 7. `?long` makes every reply scroll.
 // `?pictures` puts two pictures in the last reply. `?asks` leaves one question
-// open in the target chat.
+// open in the target chat. `?in-projects` adds two projects, garden and kitchen,
+// each with two chats of its own; the first of each is pinned.
 const json = (value, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json' },
 })
@@ -21,6 +22,7 @@ const withApp = new URLSearchParams(location.search).has('app-installed')
 const longReplies = new URLSearchParams(location.search).has('long')
 const pictures = new URLSearchParams(location.search).has('pictures')
 const asks = new URLSearchParams(location.search).has('asks')
+const inProjects = new URLSearchParams(location.search).has('in-projects')
 const lateStreamId = new URLSearchParams(location.search).has('lateStreamId')
 let releaseStream
 const streamRelease = lateStreamId ? new Promise(resolve => { releaseStream = resolve }) : null
@@ -32,7 +34,17 @@ const chatRow = (id, offset) => ({
   id, title: `Chat ${id}`, created_at: iso(offset + 1000), updated_at: iso(offset),
   running: live.has(id), has_messages: true, provider: 'claude', model: null,
 })
-const chats = [chatRow('target', 1000), chatRow('previous', 2000), chatRow('other', 3000)]
+const PROJECTS = inProjects ? ['garden', 'kitchen'] : []
+const projectChats = PROJECTS.flatMap(id => [
+  { ...chatRow(`${id}-a`, 500), project: { id, name: id }, pinned_at: iso(400) },
+  { ...chatRow(`${id}-b`, 600), project: { id, name: id } },
+])
+const chats = [chatRow('target', 1000), chatRow('previous', 2000), chatRow('other', 3000), ...projectChats]
+const chatsOf = id => projectChats.filter(chat => chat.project.id === id)
+const projects = PROJECTS.map(id => ({
+  id, name: id, color: null, project_type: 'blank', template: { kind: 'blank', name: 'Project' },
+  created_at: iso(5000), updated_at: iso(600), chats: chatsOf(id),
+}))
 const message = (chatId, i) => i % 2
   ? { role: 'assistant', id: `${chatId}-a${i}`, ts: now / 1000 - 100 + i, blocks: [{ type: 'text', content: longReplies ? Array.from({ length: 30 }, (_, p) => `Reply ${i}, paragraph ${p}`).join('\n\n') : pictures && i === 5 ? '![One](/icons/icon-192.png)\n\n![Two](/icons/icon-512.png)' : `Reply ${i}` }] }
   : { role: 'user', id: `${chatId}-u${i}`, ts: now / 1000 - 100 + i, content: `Question ${i}` }
@@ -87,6 +99,7 @@ window.fetch = async (input, options = {}) => {
     } }), { headers: { 'Content-Type': 'text/event-stream' } })
   }
   if (path === '/api/chats') return json(chats)
+  if (path === '/api/chats/search') return json(chats.filter(chat => chat.title.includes(parsed.searchParams.get('q'))))
   let match = path.match(/^\/api\/chats\/([^/]+)$/)
   if (match) return chats.some(chat => chat.id === match[1]) ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
   match = path.match(/^\/api\/chats\/([^/]+)\/runtime$/)
@@ -112,7 +125,15 @@ window.fetch = async (input, options = {}) => {
   if (/\/compact-progress$/.test(path)) return json({ progress: null })
   if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
   if (path === '/api/apps/' && withApp) return json([{ id: 7, slug: 'reader', name: 'Reader', compiled_path: 'app-7', version: 1, updated_at: iso(1000), created_at: iso(2000) }])
-  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
+  if (path === '/api/projects') return json(projects)
+  match = path.match(/^\/api\/projects\/([^/]+)\/(chats|member-chats|artifacts|git-status|collaboration|files)$/)
+  if (match) {
+    return json({
+      chats: chatsOf(match[1]), 'member-chats': [], artifacts: [], files: { entries: [] },
+      'git-status': { available: false }, collaboration: { shared: false, confined: false, members: [] },
+    }[match[2]])
+  }
+  if (['/api/apps/', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
   if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
   if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
   if (path === '/api/ready') return json({ ready: true, boot_id: 'boot-1' })
@@ -142,6 +163,15 @@ const [{ queryClient }, { chatMessagesQueryKey }] = await Promise.all([
 window.chatOpen.keepLatestRows = (chatId, count, runtime = {}) => queryClient.setQueryData(chatMessagesQueryKey(chatId), cached => ({
   ...cached, messages: cached.messages.slice(-count), offset: cached.messages.length - count, ...runtime,
 }))
+
+// The chat joins a project while the page is open, as the server reports it.
+window.chatOpen.joinProject = (chatId, projectId) => {
+  const chat = chats.find(row => row.id === chatId)
+  chat.project = { id: projectId, name: projectId }
+  projectChats.push(chat)
+  projects.find(row => row.id === projectId).chats = chatsOf(projectId)
+  return queryClient.invalidateQueries()
+}
 
 const [{ default: App }, { createRoot }] = await Promise.all([
   import('../../../App.jsx'),

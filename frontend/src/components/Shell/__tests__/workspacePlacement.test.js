@@ -826,30 +826,25 @@ test('shell reconciles both durable drawer lists whenever the system stream reco
   assert.match(shellSource, /useSystemEventStream\(handleSystemEvent, \{\s*onOpen: reconcileSystemStateOnOpen[,\s]/)
 })
 
-test('a project in front covers the Möbius strips and hosts its own chats as its tabs', () => {
+test('an open project takes the whole screen and hosts its own chats as its tabs', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
-  const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
   // A project chat opens inside its project, never as a companion pane.
   const openChat = shellSource.slice(shellSource.indexOf('function adoptProjectChat('), shellSource.indexOf('function backToProjects('))
-  assert.match(openChat, /dispatchWorkspace\(\{ type: 'CLOSE_TAB', tabKey: chatKey \}\)[^]*const chatId = adoptProjectChat\(project, rawChat\)[^]*openProject\(project\)[^]*setProjectTabRequest\(\{ projectId: String\(project\.id\), tab: `chat:\$\{chatId\}`/)
+  assert.match(openChat, /dispatchWorkspace\(\{ type: 'CLOSE_TAB', tabKey: chatKey, reason: 'deleted' \}\)[^]*if \(showProjectChat\(project, rawChat\)\) openProject\(project\)[^]*const chatId = adoptProjectChat\(project, rawChat\)[^]*setProjectTabRequest\(\{ projectId: String\(project\.id\), tab: `chat:\$\{chatId\}`/)
   assert.doesNotMatch(openChat, /splitPaneWithTab|navTo\('chat'/)
   // An App's source workspace has no project sidebar, so it never covers.
   assert.match(shellSource, /const projectOpen = activeView === 'project' && !parseAppSourceProjectId\(activeProjectId\)/)
   assert.match(shellSource, /const desktopSidebarReserved = persistentDrawer && desktopSidebarOpen && !projectFocus/)
-  assert.match(shellSource, /const covering = projectOpen && !sourceApp && visible/)
-  assert.match(shellCss, /\.shell--project-open \.shell__tabstrip:not\(\.project-tabs__strip\)/)
 })
 
-test('opening a project never switches the owner into Builder', () => {
+test('every entry opens the project itself, over the workspace', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
-  // It reveals its tab only in Builder (paneModel.revealInBuilder); in
-  // Standard, navigation alone sets the one screen.
   const start = shellSource.indexOf('function openProject(')
   const body = shellSource.slice(start, shellSource.indexOf('\n  }\n', start))
-  assert.match(body, /resolve: current => paneModel\.revealInBuilder\(current, /)
-  assert.doesNotMatch(body, /setViewMode/)
-  // Every entry (the list, Recents, a new project) opens the project itself,
-  // which lands on its chat, never on a result or source file picked for it.
+  assert.match(body, /navTo\('project', \{ projectId: project\.id \}\)/)
+  assert.doesNotMatch(body, /dispatchWorkspace|setViewMode/)
+  // The list, Recents and a new project all land on its chat, never on a
+  // result or source file picked for it.
   assert.doesNotMatch(shellSource, /enterProject|projectEntryFile/)
 })
 
@@ -918,13 +913,12 @@ test("a project's chat in front counts as on screen for the shell's visible-chat
   assert.match(workspaceSource, /onChatOnScreenChange\?\.\(chatOnScreen\)\s*return \(\) => onChatOnScreenChange\?\.\(null\)/)
 })
 
-test('only the focused project opens on a chat, and it does so without taking focus', () => {
+test('a project opens on a chat without taking focus', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
-  // A project merely visible beside a focused pane (a restored split) waits.
-  // What the project does with `inFront` (an unfocused project waits, a
-  // focused empty one opens its chat as its own item, a restored one whose
-  // last item closes starts nothing) is mounted in projectPhoneWorkspace.test.js.
-  assert.match(shellSource, /inFront=\{covering\}/)
+  // What the project does with `inFront` (one out of sight waits, an empty one
+  // opens its chat as its own item, a restored one whose last item closes
+  // starts nothing) is mounted in projectPhoneWorkspace.test.js.
+  assert.match(shellSource, /inFront=\{visible\}/)
   // The starting chat opens as the project's own tab: no navigation, no focus.
   assert.match(shellSource, /onStartChat=\{\(\) => projectStartingChat\(project\)\}/)
   const start = shellSource.indexOf('async function projectStartingChat(')

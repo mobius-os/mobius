@@ -46,7 +46,7 @@ export function nextPendingPinnedAt(
 // Oldest pin first, newest pin last. Pinning stamps pinned_at = now (the
 // largest value), so a freshly pinned item lands at the BOTTOM of the pinned
 // list, and drag-to-reorder re-stamps timestamps in this same ascending order.
-function oldestPinnedFirst(a, b) {
+export function oldestPinnedFirst(a, b) {
   return pinnedAt(a.item).localeCompare(pinnedAt(b.item))
 }
 
@@ -98,10 +98,11 @@ export function projectPendingDrawerPins(
  * Pinned chats and apps share one stable section ordered
  * oldest-pin-first, so a
  * new pin appends at the bottom and manual drag-to-reorder owns the rest.
- * Unpinned chats outside any project share one newest-first Recents section
- * (project chats are reached from their project) and every installed
+ * Unpinned chats share one newest-first Recents section and every installed
  * app appears in its own newest-first Apps strip; archived
- * chats leave both for the Archived section, newest archive first. Projects
+ * chats leave both for the Archived section, newest archive first. A project's
+ * chats are in none of them: they list, pinned and archived included, in the
+ * project's own sidebar. Projects
  * never appear in the drawer: a project pin only lifts it to the top of the
  * Projects screen. Their built artifacts list inside the project folder.
  * Chat activity follows owner conversation activity; app activity follows
@@ -109,7 +110,7 @@ export function projectPendingDrawerPins(
  * open. The searchable apps grid keeps its own stable ordering.
  */
 export function buildDrawerSections(chats = [], apps = []) {
-  const conversationRows = chats.filter(chat => chat.has_messages)
+  const conversationRows = chats.filter(chat => chat.has_messages && !chat.project)
   // Archived chats leave Pinned and Recents for their own section, most
   // recently archived first. The server clears a pin when it archives. One
   // waiting on its owner stays there too: the owner filed it away, and the
@@ -147,11 +148,9 @@ export function buildDrawerSections(chats = [], apps = []) {
       .map(item => ({ kind: 'app', item })),
   ].sort(oldestPinnedFirst)
 
-  // A chat linked to a project lives inside that project's workspace, so it
-  // stays out of Recents. An explicit pin still lifts it into Pinned.
   const recents = [
     ...chatRows
-      .filter(chat => !chat.pinned_at && !chat.project)
+      .filter(chat => !chat.pinned_at)
       .map(item => ({ kind: 'chat', item })),
   ].sort(newestRecentFirst)
 

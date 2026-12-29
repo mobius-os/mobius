@@ -2017,6 +2017,16 @@ invalid workspace value fails closed to a fresh empty workspace; retained
 active-destination keys can then restore the current chat or app through the
 normal navigation path. There is no parallel flat-tab persistence format.
 
+A project is a Möbius of its own, not a tab or the single-screen slot. While
+`workspace.project` names it, `paintedWorkspace` presents it as the one screen
+over whichever world is beneath, so no two projects, or a project and another
+item, are ever side by side; `OPEN_PROJECT` with a null id leaves it and shows
+that world unchanged. Every change is made to the workspace itself, never to its
+painted form. A project's chats open only inside it: every way to open a chat
+asks `showInProjectRef` first (`useNavigation.js`), a chat that joins a project
+while open here moves there, and the drawer lists none of them. An app's source
+(`app-source:<id>`) and a project's result remain ordinary tabs.
+
 The render path walks the projected leaves. Each visible chat pane owns its own
 retained `ChatView` surface and scroll controller. App frames remain in the
 global stable-id cache, so moving focus or resizing a pane does not reparent or
