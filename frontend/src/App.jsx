@@ -489,7 +489,11 @@ function AppRoot() {
     return (
       <PlatformDegradedNotice
         variant={degradedVariant}
-        onContinue={() => setDegradedDismissed(true)}
+        onContinue={() => {
+          // Reading the notice is the owner's time, like sign-in.
+          noteChatShellRequested()
+          setDegradedDismissed(true)
+        }}
       />
     )
   }

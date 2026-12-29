@@ -34,7 +34,7 @@ function harness({ hidden = false, navigation = null, restored = [] } = {}) {
     },
     setHidden(value) {
       pageHidden = value
-      timer.noteVisibility(value)
+      timer.noteVisibilityChange()
     },
   }
 }
@@ -401,6 +401,7 @@ test('a chat that opens empty is not timed until its first message', () => {
   h.timer.openingSettled('blank')
   // The first message, sent 12 seconds later, shows at once.
   h.at(13_300)
+  h.timer.transcriptGone('blank')
   h.timer.viewStarted('blank')
   h.timer.transcriptShown('blank')
   h.paint(13_316)
@@ -414,6 +415,7 @@ test('a chat that opens empty is not timed until its first message', () => {
   restored.timer.viewStopped('empty')
   restored.timer.openingSettled('empty')
   restored.at(20_000)
+  restored.timer.transcriptGone('empty')
   restored.timer.viewStarted('empty')
   restored.timer.transcriptShown('empty')
   restored.paint(20_016)
@@ -471,7 +473,7 @@ test('a page that signs in first times its restored chats from when the shell is
   h.timer.pageRestored(['restored'])
   // A hidden spell the browser's history reports late is placed when it
   // happened, long before the shell.
-  h.timer.noteVisibility(true, 300)
+  h.timer.noteVisibilityChange(300)
   h.at(20_500)
   h.timer.viewStarted('restored')
   h.at(22_900)
@@ -487,7 +489,7 @@ test('a page hidden while it loaded does not report its restored chats', () => {
     // The timer saw it happen.
     h => { h.at(1500); h.setHidden(true); h.at(9000); h.setHidden(false) },
     // It happened before the timer ran; the browser's visibility history says so.
-    h => { h.at(9000); h.timer.noteVisibility(true, 300) },
+    h => { h.at(9000); h.timer.noteVisibilityChange(300) },
   ]) {
     const h = harness({ restored: null })
     hide(h)
@@ -509,6 +511,7 @@ test('a chat that shows its empty or error screen at once drops what was waiting
   h.timer.routeChanged('p1', 'blank')
   h.timer.openingSettled('blank')
   h.at(15_000)
+  h.timer.transcriptGone('blank')
   h.timer.viewStarted('blank')
   h.timer.transcriptShown('blank')
   h.paint(15_016)
@@ -519,6 +522,7 @@ test('a chat that shows its empty or error screen at once drops what was waiting
   restored.at(400)
   restored.timer.openingSettled('blank')
   restored.at(9000)
+  restored.timer.transcriptGone('blank')
   restored.timer.viewStarted('blank')
   restored.timer.transcriptShown('blank')
   restored.paint(9016)
@@ -533,11 +537,109 @@ test('a chat that shows its empty or error screen at once drops what was waiting
   failed.timer.viewStopped('broken')
   failed.timer.openingSettled('broken')
   failed.at(30_000)
+  failed.timer.transcriptGone('broken')
   failed.timer.viewStarted('broken')
   failed.at(32_400)
   failed.timer.transcriptShown('broken')
   failed.paint(32_500)
   assert.deepEqual(failed.sent.map(r => [r.chat_id, r.opened_by, r.shown_ms]), [['broken', 'pane', 2500]])
+})
+
+test('an opening that starts or ends while the page is hidden is not reported', () => {
+  // A chat opened while the owner's tab is in the background (an agent opening
+  // it beside a chat) shows at once, but its frame waits for their return.
+  const shownWhileAway = booted()
+  shownWhileAway.at(1000)
+  shownWhileAway.setHidden(true)
+  shownWhileAway.at(2000)
+  shownWhileAway.timer.routeChanged('p2', 'opened')
+  shownWhileAway.timer.viewStarted('opened')
+  shownWhileAway.at(2300)
+  shownWhileAway.timer.transcriptShown('opened')
+  shownWhileAway.at(902_000)
+  shownWhileAway.setHidden(false)
+  shownWhileAway.paint(902_016)
+  assert.deepEqual(shownWhileAway.sent, [])
+
+  // The same opening shown just after the return.
+  const shownOnReturn = booted()
+  shownOnReturn.at(1000)
+  shownOnReturn.setHidden(true)
+  shownOnReturn.at(2000)
+  shownOnReturn.timer.routeChanged('p2', 'opened')
+  shownOnReturn.timer.viewStarted('opened')
+  shownOnReturn.at(6000)
+  shownOnReturn.setHidden(false)
+  shownOnReturn.at(6100)
+  shownOnReturn.timer.transcriptShown('opened')
+  shownOnReturn.paint(6116)
+  assert.deepEqual(shownOnReturn.sent, [])
+
+  // A slow opening that starts after the return is still reported.
+  shownOnReturn.at(10_000)
+  shownOnReturn.timer.routeChanged('p1', 'later')
+  shownOnReturn.timer.viewStarted('later')
+  shownOnReturn.at(13_000)
+  shownOnReturn.timer.transcriptShown('later')
+  shownOnReturn.paint(13_016)
+  assert.deepEqual(shownOnReturn.sent.map(r => [r.chat_id, r.shown_ms]), [['later', 3016]])
+})
+
+test('an opening whose frame lands a minute or more after its start is not reported', () => {
+  const h = booted()
+  h.at(1000)
+  h.timer.routeChanged('p1', 'slow')
+  h.timer.viewStarted('slow')
+  h.at(59_000)
+  h.timer.transcriptShown('slow')
+  h.paint(61_000)
+  assert.deepEqual(h.sent, [])
+})
+
+test('navigating to a chat already settled on screen does not time its next opening from that click', () => {
+  // A blank chat sits on one side of a split view; Back from the other side
+  // only moves focus to it.
+  const h = booted()
+  h.at(500)
+  h.timer.openingSettled('blank')
+  h.at(1000)
+  h.timer.routeChanged('p1', 'blank')
+  // Its first message, 14 seconds later, shows at once.
+  h.at(15_000)
+  h.timer.transcriptGone('blank')
+  h.timer.viewStarted('blank')
+  h.timer.transcriptShown('blank')
+  h.paint(15_016)
+  assert.deepEqual(h.sent, [])
+
+  // A chat that failed to load: clicking its row while it is on screen does
+  // not time a later Retry from that click.
+  const failed = booted()
+  failed.at(500)
+  failed.timer.openingSettled('broken')
+  failed.at(1000)
+  failed.timer.routeChanged('p1', 'broken')
+  failed.at(20_000)
+  failed.timer.transcriptGone('broken')
+  failed.timer.viewStarted('broken')
+  failed.at(20_400)
+  failed.timer.transcriptShown('broken')
+  failed.paint(20_416)
+  assert.deepEqual(failed.sent, [])
+
+  // Once the settled screen has left, a navigation back to it is timed.
+  const away = booted()
+  away.at(500)
+  away.timer.openingSettled('blank')
+  away.at(1000)
+  away.timer.transcriptGone('blank')
+  away.at(5000)
+  away.timer.routeChanged('p1', 'blank')
+  away.timer.viewStarted('blank')
+  away.at(7500)
+  away.timer.transcriptShown('blank')
+  away.paint(7516)
+  assert.deepEqual(away.sent.map(r => [r.chat_id, r.opened_by, r.shown_ms]), [['blank', 'navigation', 2516]])
 })
 
 test('calls held until the timer arrived are timed from when they happened', () => {

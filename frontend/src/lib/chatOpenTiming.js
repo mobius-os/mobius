@@ -46,7 +46,7 @@ const round = value => Math.max(0, Math.round(value))
  * - `takePendingEntries()` — hands over performance entries the browser has
  *   recorded but not yet delivered (a long task in the frame just painted)
  *
- * The caller feeds `noteVisibility`, `noteLongTask` and `noteResource` from
+ * The caller feeds `noteVisibilityChange`, `noteLongTask` and `noteResource` from
  * the page's own observers.
  */
 export function createChatOpenTimer({
@@ -59,9 +59,10 @@ export function createChatOpenTimer({
   // the moment its opening began. One timed view per chat: the workspace keeps
   // a chat in one pane at a time.
   const openings = new Map()
-  // Chats whose transcript is on screen now (a fresh token per showing): a
-  // navigation to one opens nothing, and a report waiting for its frame is
-  // dropped if the transcript leaves before that frame is painted.
+  // Chats on screen now, showing their transcript or settled on the empty or
+  // error screen (a fresh token per showing): a navigation to one opens
+  // nothing, and a report waiting for its frame is dropped if the transcript
+  // leaves before that frame is painted.
   const showing = new Map()
   // Chats the page load itself put on screen: their openings are timed from
   // navigation start. Known once the shell's startup routing is done (chat
@@ -72,7 +73,10 @@ export function createChatOpenTimer({
   // Where the page load's openings start: navigation start, or the moment the
   // shell was asked for after a sign-in or setup screen (the owner's time).
   let pageStart = 0
-  let lastHiddenAt = isHidden() ? 0 : -1
+  // The latest moment the page was hidden, or came back: an opening that spans
+  // it is not timed (a hidden page's frames are throttled, and a transcript
+  // shown while hidden waits for the owner's return to paint).
+  let lastVisibilityChangeAt = isHidden() ? 0 : -1
   let longTasksSupported = false
   let longTasks = []
   let resources = []
@@ -144,8 +148,8 @@ export function createChatOpenTimer({
   function report(chatId, opening, end, fromSavedCopy) {
     const { start, opened_by: openedBy, viewStartedAt } = opening
     const shownMs = end - start
-    if (shownMs < SLOW_CHAT_OPEN_MS) return
-    if (isHidden() || lastHiddenAt >= start) return
+    if (shownMs < SLOW_CHAT_OPEN_MS || shownMs >= OPENING_MAX_MS) return
+    if (isHidden() || lastVisibilityChangeAt >= start) return
     const nav = openedBy === 'page load' && start === 0 ? navigationTiming() : null
     const body = {
       chat_id: chatId,
@@ -228,6 +232,7 @@ export function createChatOpenTimer({
       takeIntent(id)
       bootChats.delete(id)
       openings.delete(id)
+      showing.set(id, {})
     },
 
     /**
@@ -256,14 +261,17 @@ export function createChatOpenTimer({
       })
     },
 
-    /** `chatId`'s transcript left the screen (hidden, replaced or unmounted). */
+    /**
+     * `chatId`'s transcript, or the empty or error screen it settled on, left
+     * the screen (hidden, replaced or unmounted).
+     */
     transcriptGone(chatId) {
       showing.delete(String(chatId))
     },
 
-    /** The page became hidden or visible (`at` defaults to now). */
-    noteVisibility(hidden, at = now()) {
-      if (hidden) lastHiddenAt = Math.max(lastHiddenAt, at)
+    /** The page became hidden or visible at `at` (default now). */
+    noteVisibilityChange(at = now()) {
+      lastVisibilityChangeAt = Math.max(lastVisibilityChangeAt, at)
     },
 
     noteLongTask({ startTime, duration }) {
@@ -381,7 +389,7 @@ export function startChatOpenTimer() {
   // Chrome keeps the page's visibility history, including any hidden spell
   // before the shell's entry code ran (chatOpenNotes.js hears the rest).
   for (const entry of performance.getEntriesByType?.('visibility-state') || []) {
-    if (entry.name === 'hidden') timer.noteVisibility(true, entry.startTime)
+    if (entry.name === 'hidden') timer.noteVisibilityChange(entry.startTime)
   }
   const watch = (type, onEntry) => {
     const observer = observeEntries(type, onEntry)

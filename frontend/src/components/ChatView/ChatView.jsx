@@ -6417,7 +6417,9 @@ export default function ChatView({
     return () => noteChatViewStopped(chatId)
   }, [chatId, awaitingTranscript])
   useEffect(() => {
-    if (settledWithoutTranscript) noteChatOpeningSettled(chatId)
+    if (!settledWithoutTranscript) return undefined
+    noteChatOpeningSettled(chatId)
+    return () => noteChatTranscriptGone(chatId)
   }, [chatId, settledWithoutTranscript])
   // An empty chat or a load error replaces the transcript even while the
   // entry gate is open; neither is an opening that finished.

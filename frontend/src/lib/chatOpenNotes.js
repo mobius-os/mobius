@@ -53,9 +53,9 @@ const note = inBrowser
 
 if (inBrowser) {
   // From the entry code on; a page that starts hidden says so at once.
-  const noteVisibility = () => note('noteVisibility', document.visibilityState === 'hidden')
-  if (document.visibilityState === 'hidden') noteVisibility()
-  document.addEventListener('visibilitychange', noteVisibility)
+  const noteVisibilityChange = () => note('noteVisibilityChange')
+  if (document.visibilityState === 'hidden') noteVisibilityChange()
+  document.addEventListener('visibilitychange', noteVisibilityChange)
 }
 
 export function noteChatShellRequested() {
