@@ -20,7 +20,7 @@ OLD_BASE = "d" * 40
 MERGE = "e" * 40
 NEW_HEAD = "f" * 40
 PR_ID = "PR_test_node_7"
-POLICY = "Review first (Möbius development policy, not a platform refusal): "
+POLICY = "Review first (Möbius agents' review policy, not a platform refusal): "
 
 
 # ---------------------------------------------------------------- platform fixtures
@@ -445,7 +445,7 @@ def test_head_moved_after_review_needs_a_fresh_review_and_old_approvals_stop_app
     assert all(item["applies_to_live_head"] is False for item in value["approvals"])
     old = next(item for item in value["approvals"] if item["source"] == "chat approval approval-1")
     assert old["head_sha"] == OLD_HEAD
-    # The review is Möbius development's rule, not a platform refusal, and is worded as that.
+    # The review is Möbius agents' own rule, not a platform refusal, and is worded as that.
     assert value["next_step"].startswith(POLICY) and "needs a fresh review" in value["next_step"]
 
 
@@ -871,7 +871,7 @@ def test_a_takeovers_all_clear_is_no_merge_grant_and_the_owner_decides(tmp_path)
     _, value, _ = run(tmp_path, db=db)
     given = value["approvals"][0]
     assert given["source"] == "review run run-1" and given["covers_merge"] is False
-    assert given["pins_reviewed_base"] is False and given["action"] == "propose repairs; the owner merges"
+    assert "pins_reviewed_base" not in given and given["action"] == "propose repairs; the owner merges"
     assert value["review"]["counts"] is True
     step = value["next_step"]
     assert step.startswith("Ready:") and "guarded merge route may merge" not in step
@@ -1595,11 +1595,43 @@ def test_a_quoted_message_card_waiting_only_on_checks_applies_once_they_pass(tmp
     assert ("chat approval approval-1, approved by a quoted owner message, applies once every check on head "
             f"{HEAD[:12]} has passed") in step and "do not cite another message" in step
     assert "cite a message" not in step and "none recorded here applies" not in step
+    # Blocked for another reason while checks run: the card is refused for now, and the line still names it.
+    conflicting = pull(checks=[check("backend", status="IN_PROGRESS", conclusion=None), check("privacy")],
+                       mergeable="CONFLICTING", merge_state="DIRTY")
+    _, value, _ = run(tmp_path, conflicting, db=db)
+    assert value["next_step"].startswith("Blocked:")
+    assert "chat approval approval-1 was approved by a quoted owner message" in value["next_step"]
     # A failing check is not a wait: the card stays refused and the line says why.
     failing = pull(checks=[check("backend", conclusion="FAILURE"), check("privacy")])
     _, value, _ = run(tmp_path, failing, db=db)
     assert value["next_step"].startswith("Blocked:") and "applies once every check" not in value["next_step"]
     assert "chat approval approval-1 was approved by a quoted owner message" in value["next_step"]
+
+
+def test_the_newest_review_is_the_one_whose_reviewer_started_last(tmp_path):
+    # Receipts carry no time, so a review an older run admitted after a newer run's is ordered by when its
+    # reviewer started, not by when its run did.
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app import models
+    late = {**item(HEAD, BASE, "needs_you", accepted=False),
+            "independent_reviews": [receipt(HEAD, BASE, "needs_you", delegation="reviewer-late")]}
+    early = {**item(HEAD, BASE, accepted=False),
+             "independent_reviews": [receipt(HEAD, BASE, rid="receipt-2", delegation="reviewer-early")]}
+    db = make_db(tmp_path / "m.db", mode="review", outcome=late, runs=[("review", early, HEAD, BASE)])
+    _, value, _ = run(tmp_path, db=db)
+    assert value["review"]["source"] == "review run run-2"  # no reviewer rows: run order
+    engine = create_engine(f"sqlite:///{db}")
+    with Session(engine) as session:
+        for delegation_id, hour in (("reviewer-early", 13), ("reviewer-late", 14)):
+            session.add(models.Delegation(
+                id=delegation_id, parent_chat_id="chat-run", parent_root_run_id="root", task_key=delegation_id,
+                child_chat_id=f"child-{delegation_id}", provider="claude", scope="task", cwd="/data",
+                prompt_sha256="0" * 64, created_at=datetime(2026, 12, 20, hour)))
+        session.commit()
+    engine.dispose()
+    _, value, _ = run(tmp_path, db=db)
+    assert value["review"]["source"] == "review run run-1" and value["review"]["verdict"] == "needs_you"
 
 
 def test_the_release_path_is_the_platforms_run_endpoint():

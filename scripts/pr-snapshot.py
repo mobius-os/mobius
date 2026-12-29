@@ -20,6 +20,13 @@ The next-step line is guidance only: it grants no approval, and when a read
 failed or a fact is indeterminate it says unknown instead of guessing. The
 guarded routes re-check everything themselves before any public action.
 
+The platform's rules for these answers live inside the running server, so
+this script mirrors the ones it needs: each mirror names its source, and a
+test pins it against the platform. A change to one of those rules must update
+its mirror here, and facts only the running server knows (whether a chat still
+has a next move) read as "may". A read-only platform route answering from the
+real functions is the intended replacement for these mirrors.
+
 Reads: one GraphQL query for the pull request (plus one small compare query
 while it is open), the Möbius database opened read-only in one read
 transaction, and the Contribute
@@ -45,8 +52,9 @@ DEFAULT_DB = Path("/data/db/ultimate.db")
 # The platform's data root (Settings.data_dir, from DATA_DIR), where app records live.
 DEFAULT_DATA_DIR = "/data"
 GUIDANCE = " This line is guidance and grants no approval."
-# The independent review Möbius development asks for before a merge is the skill's rule, not a platform refusal.
-POLICY = "Möbius development policy, not a platform refusal"
+# The independent review Möbius agents ask for before a merge (the contributing and github-workflows skills)
+# is their own review rule on any repository, not a platform refusal.
+POLICY = "Möbius agents' review policy, not a platform refusal"
 
 QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -997,8 +1005,18 @@ def run_reviews(run, item):
            "run_item_state": item.get("state") if item.get("head_sha") == receipt["head_sha"] else None,
            "run_item_summary": untrusted(item.get("summary")) if item.get("head_sha") == receipt["head_sha"] else "",
            "head_sha": receipt["head_sha"], "base_sha": receipt.get("base_sha"),
-           "at": run["created_at"], "chat_id": run["chat_id"]}
+           "delegation_id": receipt.get("delegation_id"), "at": run["created_at"], "chat_id": run["chat_id"]}
           for receipt in receipts if receipt.get("head_sha") and not is_private_review(receipt)]
+
+
+def reviewer_starts(con, ids):
+  """When each reviewer delegation started (delegations.created_at), by id; unknown ids are left out."""
+  wanted = sorted({value for value in ids if isinstance(value, str) and value})
+  if not wanted:
+    return {}
+  rows = con.execute(f"SELECT id, created_at FROM delegations WHERE id IN ({', '.join('?' * len(wanted))})",
+                     wanted).fetchall()
+  return {row[0]: str(row[1]) for row in rows if row[1]}
 
 
 def run_results(runs):
@@ -1013,7 +1031,7 @@ def run_results(runs):
     state = item.get("state")
     if item.get("head_sha") and state and state != "reviewing":
       found.append({"kind": "run_own", "source": f"review run {run['id']}", "run_mode": run["mode"],
-                    "state": state, "evidence_state": (item.get("frozen_evidence") or item).get("state"),
+                    "state": state,
                     "head_sha": item["head_sha"], "summary": untrusted(item.get("summary")),
                     "verdict": verdict_of(item), "at": run["created_at"], "chat_id": run["chat_id"]})
   return found
@@ -1154,7 +1172,7 @@ def run_grant(run, target, item, live_head):
           "granted_by": ("the owner's approval in its chat" if isinstance(target.get("approval"), dict)
                          else "the owner's selection in Contribute"),
           "action": action, "covers_merge": covers_merge, "head_sha": head, "base_sha": base,
-          "base_ref": target.get("base_ref"), "pins_reviewed_base": covers_merge,
+          "base_ref": target.get("base_ref"),
           "blocker": blocker, "waiting": waiting, "resend": resend, "resumable": resumable,
           "verdict": verdict_of(item),
           "status": f"granted, but {blocker} (item {state})" if blocker else f"granted (item {state})",
@@ -1482,9 +1500,12 @@ def read_local(db_path, ledger_dir, repo, number, github, now=None):
     ledger = Path(ledger_dir) if ledger_dir else contribute_ledger(con)
     records = ledger_records(ledger, names, number)
     runs = review_runs(con, names, number)
-    # Independent receipts keep run order, then the order each run admitted them:
-    # receipts carry no time of their own, and only they count as the review.
+    # Receipts carry no time of their own, and only they count as the review. A reviewer started later
+    # reviewed later, so they are ordered by when each reviewer started, keeping run order and then the
+    # order each run admitted them where that is unknown (a run starts before its reviewers).
     independent = [review for run, _, item in runs for review in run_reviews(run, item)]
+    started = reviewer_starts(con, [review["delegation_id"] for review in independent])
+    independent.sort(key=lambda review: started.get(review["delegation_id"]) or str(review["at"] or ""))
     self_checks = sorted((review for review in (ledger_review(record) for record in records) if review),
                          key=lambda review: str(review.get("at") or ""))
     reviews = independent + self_checks
@@ -1713,16 +1734,19 @@ def job_blockers(jobs, run_route=None):
         continue
       if job["kind"] == "respond" and (run_route.get("app_id") is None or job.get("app_id") != run_route["app_id"]):
         continue
-    held_by = job["held_by"].rstrip(".")
+    # The platform's held_by opens by naming the holder this line already names; keep what it adds.
+    _, _, advice = job["held_by"].partition(" holds it.")
+    advice = advice.strip().rstrip(".")
+    tail = (f"; its chat is {job['chat_id']}" + (f": {advice[0].lower()}{advice[1:]}" if advice else "")
+            if job["kind"] == "review_run" else "")
     routes = ("every merge and every status change" if job["kind"] == "review_run"
               else "a chat-approved merge or status change, and those of the app that started it,")
-    refusal = f"the platform refuses {routes} while it does (\"{JOB_BUSY}\"); "
+    refusal = f"the platform refuses {routes} while it does (\"{JOB_BUSY}\")"
     if job["certain"]:
-      blockers.append(f"{job['source']} holds the pull request ({job['state']}), and "
-                      + refusal + held_by)
+      blockers.append(f"{job['source']} holds the pull request ({job['state']}), and " + refusal + tail)
     elif job["kind"] == "review_run" or job.get("turn_running"):
       blockers.append(f"{job['source']} holds the pull request unless nothing is left to move its chat, which only "
-                      "the running platform can tell, and " + refusal + held_by)
+                      "the running platform can tell, and " + refusal + tail)
     else:
       caveats.append(f"{job['source']} may still hold the pull request (whether its chat has a next move is known "
                      f"only to the running platform), and the platform refuses {routes.rstrip(',')} while it does")
@@ -1884,7 +1908,7 @@ def next_step(value):
     if resumable:
       blockers.append(f"{resumable[-1]['source']} merges this head on its own all-clear, and "
                       + resumable[-1]["blocker"])
-    # The review Möbius development asks for before any other merge: an independent one of the live head.
+    # The review Möbius agents ask for before any other merge: an independent one of the live head.
     # That is the development skill's policy, not a refusal: the guarded routes merge with a card without it.
     problem = review_blocker(review, head, value.get("run_result"), base["sha"])
     if problem:
@@ -1913,12 +1937,13 @@ def next_step(value):
   # A card a quoted message approved that the platform refuses only until the pending checks pass applies then.
   checks_wait = [item for item in cards if item.get("cited_waits_for_checks") and item["head_sha"] == head]
   checks_wait = checks_wait if waiting and not card_ready and run_route is None else []
-  refused = (cited_refusals(approvals, head, "merge")
-             if not card_ready and run_route is None and not checks_wait else None)
-  note += f"; {refused}" if refused else ""
+  refused = cited_refusals(approvals, head, "merge") if not card_ready and run_route is None else None
   pending = f"; checks are also still pending ({', '.join(waiting)})" if waiting else ""
+  # A card waiting only on checks is named as applying once they pass, unless something else blocks it too.
+  if refused and (blockers or not checks_wait):
+    note += f"; {refused}"
   if blockers:
-    also = f"; Möbius development also asks for an independent review first: {policy}" if policy else ""
+    also = f"; Möbius agents' review policy also asks for an independent review first: {policy}" if policy else ""
     return "Blocked: " + "; ".join(blockers) + pending + also + note + "." + GUIDANCE
 
   own = bool(value.get("author")) and value.get("author") == value.get("viewer")
