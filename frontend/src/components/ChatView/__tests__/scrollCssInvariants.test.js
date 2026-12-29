@@ -184,7 +184,7 @@ test('the field and Brain share one see-through glass and one finish whose rim a
   assert.ok(blur > 0 && blur <= 1, `composer blur ${blur}px hides the text behind the field`)
   // Desktop keeps the blur too: the old ghosting came from the 0.9 root zoom
   // and the glyphs' SVG filters, both gone.
-  assert.doesNotMatch(css, /backdrop-filter: none; \}/, 'no width drops the field and Brain blur')
+  assert.doesNotMatch(css, /\.chat__(pill|plus)\b[^{}]*\{[^}]*backdrop-filter:\s*none/, 'no width drops the field and Brain blur')
   assert.doesNotMatch(css, /\.chat__action-glyph[^{]*\{[^}]*filter:/, 'the action glyphs carry no filter')
   assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
   // One finish: the rim is an inset shadow over a transparent border, and the
