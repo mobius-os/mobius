@@ -4,10 +4,12 @@ import { isHorizontalDrawerSwipe } from '../../lib/drawerLifecycle.js'
 import {
   buildScene, hitTest, zoneTarget, releaseZone, chipOffset, STRIP_CARET_PAD,
   passedSlop, touchTabMoveIntent, drawerRowMoveIntent, releasedInPlace,
-  PRESS_DRAG_HOLD_MS, PRESS_MENU_HOLD_MS, DRAG_HOLD_HAPTIC_MS, DRAG_ARM_HAPTIC_MS,
+  PRESS_HOLD_MS, HELD_MOVE_PX,
   crossedDrawerExit,
   rootEdgeAllowed,
 } from './dragController.js'
+import { isHoldLongPress, pulseHold } from './holdPulse.js'
+import { reserveHeldTouchPan } from './heldTouchPan.js'
 import { lockTextSelection } from '../../lib/textSelectionLock.js'
 import {
   captureLayoutSpace,
@@ -74,16 +76,6 @@ function suppressNextSourceClick(sourceEl) {
   return clear
 }
 
-// A held pin reserves the first cancelable touchmove, before native panning
-// takes ownership. The returned release travels with its reorder handoff.
-function reserveHeldTouchPan(source) {
-  const preventHeldPan = event => {
-    if (event.touches.length === 1) event.preventDefault()
-  }
-  source.addEventListener('touchmove', preventHeldPan, { capture: true, passive: false })
-  return () => source.removeEventListener('touchmove', preventHeldPan, true)
-}
-
 export default function useWorkspaceDrag({
   contentElRef,
   sceneInputsRef, // ref → { projection, mode, contentRect }
@@ -92,10 +84,10 @@ export default function useWorkspaceDrag({
   labelForTabRef, // ref → (tab) => string
   dragActiveRef, // shared flag the Drawer's swipe-close handlers stand down on
   drawerOpenRef,
-  drawerRowGesturesRef, // data-drawer-key -> ref({ openMenu, beginReorder }) from Drawer rows and Apps-row icons
+  drawerRowGesturesRef, // data-drawer-key -> ref({ openMenu, closeMenu, beginReorder }) from Drawer rows and Apps-row icons
   closeDrawer,
   openDrawer,
-  openTabMenuAtRef, // ref -> (clientX, clientY, tab, paneId) => void
+  tabMenuGestureRef, // ref -> { openAt(clientX, clientY, tab, paneId), close(restoreFocus) }
   onPreviewBuilder, // (active, { committed }) => void — enter/leave the LIVE
   // builder preview a single-mode drag unfolds (point 15: dragging IS
   // building). Render-only: the reducer viewMode stays 'single' until the drop
@@ -295,15 +287,27 @@ export default function useWorkspaceDrag({
       )
     }
 
+    // The drawer's inner (content-facing) edge in viewport pixels.
+    function measureDrawerEdge() {
+      const drawer = document.getElementById('navigation-drawer')
+      if (!drawer) return null
+      const drawerSpace = captureLayoutSpace(drawer)
+      return drawerSpace.clientLeft + drawerSpace.width * drawerSpace.zoom
+    }
+
     // ── One drag session ──────────────────────────────────────────────────────
-    function startSession(downEvent, srcEl, sourceKind, key, paneId) {
+    // `liftedBy` is the move that carried an already-dragged pin out of the
+    // drawer: the session then starts lifted instead of waiting for a hold.
+    function startSession(downEvent, srcEl, sourceKind, key, paneId, liftedBy = null) {
       const isTouch = downEvent.pointerType !== 'mouse'
       const start = { x: downEvent.clientX, y: downEvent.clientY }
       const pointerId = downEvent.pointerId
       let armed = false
       let cancelled = false
       let cleaned = false
-      let menuOpened = false
+      // Closes the menu this press opened; null once the press no longer owns one.
+      let closeHeldMenu = null
+      let endHoldPulse = null
       let holdTimer = null
       let held = false
       let scrolling = false
@@ -346,11 +350,31 @@ export default function useWorkspaceDrag({
         srcEl.style.webkitTouchCallout = 'none'
         srcEl.style.userSelect = 'none'
         ctxListener = (ev) => {
+          if (isHoldLongPress(ev)) return
           ev.preventDefault()
           ev.stopImmediatePropagation()
         }
         window.addEventListener('contextmenu', ctxListener, true)
       }
+
+      const openHeldMenu = (point) => {
+        if (sourceKind === 'drawer') {
+          const handler = drawerGesture()
+          if (!handler?.openMenu) return null
+          handler.openMenu(point)
+          return () => handler.closeMenu?.()
+        }
+        const tabMenu = tabMenuGestureRef?.current
+        if (!tabMenu) return null
+        tabMenu.openAt(point.x, point.y, tabFromKey(key), paneId)
+        return () => tabMenu.close(false)
+      }
+      const dismissHeldMenu = () => {
+        closeHeldMenu?.()
+        closeHeldMenu = null
+      }
+      // The release that ends such a press must not also open the item.
+      const ownsRelease = () => Boolean(closeHeldMenu) || armed || scrolling
 
       const arm = () => {
         if (armed || cancelled || cleaned) return
@@ -370,29 +394,20 @@ export default function useWorkspaceDrag({
         ensureOverlays()
         positionChip(start.x, start.y, isTouch, key)
         preGlow(scene)
-        if (isTouch && !held && navigator.vibrate) { try { navigator.vibrate(DRAG_ARM_HAPTIC_MS) } catch { /* unsupported */ } }
-        if (sourceKind === 'drawer') {
-          const drawer = document.getElementById('navigation-drawer')
-          if (drawer) {
-            const drawerSpace = captureLayoutSpace(drawer)
-            drawerEdgeX = drawerSpace.clientLeft + drawerSpace.width * drawerSpace.zoom
-          }
-        }
+        if (sourceKind === 'drawer') drawerEdgeX = measureDrawerEdge()
       }
 
-      // Tabs and drawer rows share this ONE pointer owner AND one two-stage
-      // press-and-hold. After the first stage the row/tab becomes draggable, so
-      // movement picks it up (reorder, workspace drag, or a strip drag); if the
-      // pointer instead stays still through the second stage, that item's actions
-      // open immediately, while still held. Movement clears the same timer before
-      // handing off to a drag or to scrolling, so no competing gesture lifecycle
-      // exists — a short hold moves and a long hold opens actions everywhere.
-      if (isTouch) {
+      // Tabs and drawer rows share this ONE pointer owner and one press-and-hold.
+      // A stationary hold opens the item's actions while the finger is still
+      // down; releasing leaves them open, and moving on closes them and picks the
+      // item up (reorder, workspace drag, or a strip drag). Movement before the
+      // hold clears this timer, so no competing gesture lifecycle exists.
+      if (isTouch && !liftedBy) {
         holdTimer = setTimeout(() => {
           if (cancelled || cleaned) return
           held = true
-          // Install the cancelable touch gate only after a stationary hold.
-          // Quick drawer pans keep the browser's compositor-owned fast path.
+          // Only a stationary hold keeps the finger from panning; quicker
+          // swipes scroll natively. The release travels with a reorder handoff.
           // A pinned row needs it for vertical reorder; an Apps-row icon sits
           // in a sideways-panning row, where the browser would otherwise take
           // the post-hold drag into a pane as a scroll and cancel it.
@@ -400,33 +415,15 @@ export default function useWorkspaceDrag({
             && (srcEl.hasAttribute('data-pinned-key') || srcEl.closest('[data-drawer-hscroll]'))) {
             releaseHeldTouchPan = reserveHeldTouchPan(srcEl)
           }
-          if (navigator.vibrate) { try { navigator.vibrate(DRAG_HOLD_HAPTIC_MS) } catch { /* unsupported */ } }
-          holdTimer = setTimeout(() => {
-            if (cancelled || cleaned || armed || scrolling) return
-            const point = { ...lastPoint }
-            // Keep this pointer session alive until the contact actually ends.
-            // Restoring body selection here leaves a small window in which the
-            // platform long-press can select whichever menu item appeared under
-            // the still-held finger (notably Android's text-selection handles).
-            if (sourceKind === 'drawer') {
-              const handler = drawerGesture()
-              if (!handler?.openMenu) {
-                cleanup()
-                return
-              }
-              menuOpened = true
-              handler.openMenu(point)
-            } else {
-              const openTabMenu = openTabMenuAtRef?.current
-              if (!openTabMenu) {
-                cleanup()
-                return
-              }
-              menuOpened = true
-              openTabMenu(point.x, point.y, tabFromKey(key), paneId)
-            }
-          }, PRESS_MENU_HOLD_MS - PRESS_DRAG_HOLD_MS)
-        }, PRESS_DRAG_HOLD_MS)
+          // This pointer session outlives the menu opening, until the contact
+          // actually ends. Restoring body selection sooner leaves a small window
+          // in which the platform long-press can select whichever menu item
+          // appeared under the still-held finger (notably Android's
+          // text-selection handles).
+          // Ahead of the menu, so drawing it cannot delay the pulse.
+          endHoldPulse = pulseHold(srcEl)
+          closeHeldMenu = openHeldMenu({ ...lastPoint })
+        }, PRESS_HOLD_MS)
       }
 
       function stopAutoScroll() {
@@ -509,11 +506,7 @@ export default function useWorkspaceDrag({
         // released. Retire that primary-owned session before testing motion:
         // right-button travel must not arm a pending drag or move an armed one.
         if (!isTouch && typeof ev.buttons === 'number' && !(ev.buttons & 1)) {
-          cleanup({ suppressClick: menuOpened || armed || scrolling })
-          return
-        }
-        if (menuOpened) {
-          ev.preventDefault?.()
+          cleanup({ suppressClick: ownsRelease() })
           return
         }
         const previousPoint = lastPoint
@@ -550,6 +543,8 @@ export default function useWorkspaceDrag({
               }
               return
             }
+            const leftMenu = Boolean(closeHeldMenu)
+            dismissHeldMenu()
             if (intent === 'reorder') {
               const handler = drawerGesture()
               ev.preventDefault?.()
@@ -557,20 +552,27 @@ export default function useWorkspaceDrag({
               const releasePan = releaseHeldTouchPan
               releaseHeldTouchPan = null
               cleanup()
+              const edgeX = measureDrawerEdge()
               const accepted = handler?.beginReorder?.({
                 pointerId, start, moveEvent: ev, releaseHeldTouchPan: releasePan,
+                leavesDrawer: move => edgeX != null && crossedDrawerExit(move.clientX, edgeX),
+                placeOutside: move => startSession(downEvent, srcEl, sourceKind, key, paneId, move),
               })
               if (!accepted) releasePan?.()
               return
             }
             if (intent === 'workspace') arm()
             else {
+              // Not a way this item can move: the press ends here.
               cancelled = true
-              cleanup()
+              cleanup({ suppressClick: leftMenu })
             }
             if (!armed) return
           } else if (isTouch) {
-            if (held && passedSlop(dx, dy)) arm()
+            if (held && passedSlop(dx, dy, HELD_MOVE_PX)) {
+              dismissHeldMenu()
+              arm()
+            }
             if (armed) {
               // Continue below so the move that first proves drag intent also
               // positions the chip and preview; no second move is required.
@@ -663,10 +665,10 @@ export default function useWorkspaceDrag({
         // pointerup only when the last (secondary) button rises. Neither is a
         // valid drop from a primary-owned mouse session.
         if (!isTouch && (ev.button !== 0 || (typeof ev.buttons === 'number' && ev.buttons !== 0))) {
-          cleanup({ suppressClick: menuOpened || armed || scrolling })
+          cleanup({ suppressClick: ownsRelease() })
           return
         }
-        if (menuOpened) {
+        if (closeHeldMenu) {
           cleanup({ suppressClick: true })
           return
         }
@@ -710,7 +712,12 @@ export default function useWorkspaceDrag({
       // ARMED (§9): otherwise the compat click after an Escape / lost-capture /
       // blur / visibility cancel can still navigate to the source row.
       const onCancel = (ev) => {
-        if (ev.pointerId === pointerId) cleanup({ suppressClick: menuOpened || armed || scrolling })
+        if (ev.pointerId !== pointerId) return
+        const suppressClick = ownsRelease()
+        // The browser took a travelling press for scrolling, often before it
+        // reported enough travel to leave the menu.
+        if (!releasedInPlace(lastPoint.x - start.x, lastPoint.y - start.y)) dismissHeldMenu()
+        cleanup({ suppressClick })
       }
       const onKey = (ev) => { if (ev.key === 'Escape' && armed) { ev.preventDefault(); cleanup({ suppressClick: true }) } }
       // Touch pointers already have implicit capture, and Chromium may release and
@@ -720,16 +727,16 @@ export default function useWorkspaceDrag({
       const onLostCapture = (ev) => {
         if (ev.pointerId === pointerId && !isTouch) cleanup({ suppressClick: armed })
       }
-      const onWinBlur = () => cleanup({ suppressClick: menuOpened || armed || scrolling })
+      const onWinBlur = () => cleanup({ suppressClick: ownsRelease() })
       const onVisibility = () => {
-        if (document.visibilityState === 'hidden') cleanup({ suppressClick: menuOpened || armed || scrolling })
+        if (document.visibilityState === 'hidden') cleanup({ suppressClick: ownsRelease() })
       }
       // BFCache freeze / bfcache navigation can be the ONLY interruption event some
       // browsers fire — no pointercancel, no blur, and (on older Safari) no
       // visibilitychange-hidden first. Without this, a drag frozen mid-flight and
       // then restored would keep its render-only builder preview, wedging the
       // workspace tiled. pagehide cancels the drag as the page is frozen/unloaded.
-      const onPageHide = () => cleanup({ suppressClick: menuOpened || armed || scrolling })
+      const onPageHide = () => cleanup({ suppressClick: ownsRelease() })
 
       function cleanup({ suppressClick = false, committed = false } = {}) {
         if (cleaned) return
@@ -741,6 +748,7 @@ export default function useWorkspaceDrag({
         // the preview simply folds away.
         onPreviewBuilder?.(false, { committed })
         clearTimeout(holdTimer)
+        endHoldPulse?.()
         releaseHeldTouchPan?.()
         releaseHeldTouchPan = null
         if (moveRAF) { cancelAnimationFrame(moveRAF); moveRAF = 0 }
@@ -808,6 +816,12 @@ export default function useWorkspaceDrag({
       window.addEventListener('blur', onWinBlur)
       window.addEventListener('pagehide', onPageHide)
       document.addEventListener('visibilitychange', onVisibility)
+
+      if (liftedBy) {
+        if (isTouch) releaseHeldTouchPan = reserveHeldTouchPan(srcEl)
+        arm()
+        onMove(liftedBy)
+      }
     }
 
     // Whether the standing session's pointer is still LIVE — it holds capture for

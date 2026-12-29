@@ -478,8 +478,8 @@ def _composed_states():
     ("resting tab", _prop(_rule("components/Shell/Shell.css", ".shell__tab-open"), "color"),
      "transparent", "var(--bg)"),
     # The selected row is a bold title on the selected-tab fill.
-    ("active drawer row", _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "color"),
-     _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "background"), "var(--bg)"),
+    ("active drawer row", _prop(_rule("components/Drawer/Drawer.css", ".drawer__item:is(.drawer__item--active, [data-menu-open])"), "color"),
+     _prop(_rule("components/Drawer/Drawer.css", ".drawer__item:is(.drawer__item--active, [data-menu-open])"), "background"), "var(--bg)"),
     ("question nudge at rest", _prop(nudge, "color"), question_fill, "var(--bg)"),
     ("question nudge hover", _prop(nudge, "color"), _prop(question_hover, "background-color"), "var(--bg)"),
     ("resume nudge at rest", _prop(nudge, "color"), _prop(resume, "background"), "var(--bg)"),

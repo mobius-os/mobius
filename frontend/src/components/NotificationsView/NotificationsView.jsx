@@ -26,6 +26,14 @@ const ICONS = {
   default: Bell,
 }
 
+// Whether focus is still the panel's to move once a press is done: in it, or
+// dropped to the page with the button that had it. A tap leaves it in the
+// chat's draft on purpose while the keyboard is up (NotificationCenter).
+function panelHasFocus() {
+  const active = document.activeElement
+  return !active || active === document.body || Boolean(active.closest('#notification-preview'))
+}
+
 // Where running work stands. It sits inside the row's own button, so it is
 // spans, and a screen reader hears one sentence instead of every step.
 function Progress({ steps, current }) {
@@ -75,7 +83,8 @@ export default function NotificationsView({
   const [markAllError, setMarkAllError] = useState(false)
   const [dismissState, setDismissState] = useState({})
   const [recoveryState, setRecoveryState] = useState({})
-  // Null, or how the approvals screen was last opened or left: a key press moves focus with it.
+  // Null, or how the approvals screen was last opened or left: `focus` when
+  // focus moves with it, and `sent` is what it closed itself after sending.
   const [approvals, setApprovals] = useState(null)
 
   // Relative labels are live information, not a one-time formatting pass.
@@ -167,8 +176,9 @@ export default function NotificationsView({
   if (approvals?.open) {
     return (
       <section id="notification-preview" className="notifications notifications--approvals" aria-labelledby="notification-preview-title">
-        <ApprovalsScreen focusBack={approvals.byKey} onOpenTarget={onOpenTarget}
-          onBack={event => setApprovals({ open: false, byKey: event.detail === 0 })} />
+        <ApprovalsScreen focusBack={approvals.focus} onOpenTarget={onOpenTarget}
+          onSent={sent => setApprovals({ open: false, focus: panelHasFocus(), sent })}
+          onBack={event => setApprovals({ open: false, focus: event.detail === 0 })} />
       </section>
     )
   }
@@ -208,7 +218,7 @@ export default function NotificationsView({
         </span>
       </div>
       <div className="notifications__content" ref={contentRef} aria-busy={isLoading || undefined}>
-        <ApprovalsLine focusLine={approvals?.byKey} onOpen={event => setApprovals({ open: true, byKey: event.detail === 0 })} />
+        <ApprovalsLine focusLine={approvals?.focus} sent={approvals?.sent} onOpenTarget={onOpenTarget} onOpen={event => setApprovals({ open: true, focus: event.detail === 0 })} />
         {confirmClear && (
           <div className="notifications__clear-confirm" role="group" aria-label="Confirm clear notifications">
             <div className="notifications__clear-confirm-copy">

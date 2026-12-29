@@ -222,6 +222,14 @@ a browser test covers, or edits one, start that workflow on its branch before
 merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
 
+Before any public step on a pull request (update, ready, merge, re-review),
+run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
+instead of rebuilding its state by hand. It reads, never writes, and prints
+what GitHub and this Möbius record about the pull request, ending with a
+next-step line. That line is guidance only: it grants no approval, says
+unknown when a read failed, and the guarded routes still decide. When it
+blocks or names an approval, the lines above it show why.
+
 ## Preparing a change for upstream
 
 To check whether one local platform change stands alone upstream, run
