@@ -3523,9 +3523,15 @@ def _nested_checkouts_under(worktree: Path) -> list[str]:
   """Every Git checkout inside ``worktree`` but its own, ignored or not, with
   a commit or without: a directory holding a ``.git``. Removing ``worktree``
   whole would delete each, its history and uncommitted files with it, and no
-  snapshot of ``worktree`` holds those (a commit is only a gitlink)."""
+  snapshot of ``worktree`` holds those (a commit is only a gitlink). A
+  folder it cannot read is listed too, as it may hold one."""
   found = []
-  for top, dirs, files in os.walk(worktree):
+
+  def unreadable(error: OSError) -> None:
+    if not isinstance(error, FileNotFoundError):  # Gone already: nothing left to keep.
+      found.append(f"{Path(error.filename).relative_to(worktree).as_posix()}/ (unreadable)")
+
+  for top, dirs, files in os.walk(worktree, onerror=unreadable):
     here = Path(top)
     if here != worktree and (".git" in dirs or ".git" in files):
       found.append(f"{here.relative_to(worktree).as_posix()}/")
@@ -3540,16 +3546,18 @@ def _holds_only_bytecode_caches(path: Path) -> bool:
   files inside ``__pycache__`` folders, and no link anywhere. Python writes
   those caches itself and writes them again when needed, and a process that
   imported from a removed copy can leave or recreate them there, so such a
-  folder is nobody's work and may be removed whole."""
+  folder is nobody's work and may be removed whole. A folder it cannot
+  read may hold anything, so it answers no."""
   if path.is_symlink() or not path.is_dir():
     return False
-  for top, dirs, files in os.walk(path):
+  unreadable = []
+  for top, dirs, files in os.walk(path, onerror=unreadable.append):
     here = Path(top)
     if any((here / name).is_symlink() for name in (*dirs, *files)):
       return False
     if files and (here.name != "__pycache__" or not all(name.endswith(".pyc") for name in files)):
       return False
-  return True
+  return not unreadable
 
 
 def _is_worktree_of(repo: Path, path: Path) -> bool:
@@ -3561,8 +3569,8 @@ def _is_worktree_of(repo: Path, path: Path) -> bool:
   and that record names this very folder. Anything less is not ours."""
   if path.is_symlink():
     return False
-  here = path.parent.resolve() / path.name
   try:
+    here = path.parent.resolve() / path.name
     link = (here / ".git").read_text(encoding="utf-8", errors="surrogateescape")
     if not link.startswith("gitdir: "):
       return False
@@ -3570,9 +3578,9 @@ def _is_worktree_of(repo: Path, path: Path) -> bool:
     if record.parent != (repo / ".git" / "worktrees").resolve():
       return False
     back = (record / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").strip()
-  except OSError:
+    return (record / back).parent.resolve() == here
+  except (OSError, RuntimeError):  # Python 3.12 raises RuntimeError for a link loop.
     return False
-  return (record / back).parent.resolve() == here
 
 
 def _resolver_copy_kept_reason(repo: Path, worktree: Path) -> str | None:
@@ -6156,8 +6164,9 @@ def _continue_parked_resolution(
     # the next park goes inside .git, where mounted browser tests cannot load
     # (_clear_for_new_candidate), and refuses only if that place is held too.
     return "prepared", kept and (
-      f"{kept}: the update is prepared, but the resolver's copy at {worktree} "
-      "was kept; move it out before the next update"
+      f"{kept}: the update is prepared, but the resolver's copy at {worktree} was kept; "
+      + ("move the Git checkout inside it out before the next update"
+         if kept == "resolver_nested_checkout" else "move it out before the next update")
     )
   # Late edits were parked against the booted update; live edits made since
   # that boot merge with the answer from there, and are unwound again below.
@@ -8656,8 +8665,8 @@ def _legacy_candidate_browser_note(overlay: dict) -> str:
     "whatever the answer. Once the resolved files are staged, run those from "
     "a copy of the staged answer instead, as one command with the frontend "
     "test script in place of SCRIPT: "
-    f"`(T=$(mktemp -d)/answer && tree=$(git -C {candidate} write-tree) && "
-    f"c=$(git -C {candidate} commit-tree \"$tree\" -p HEAD -m answer) && "
+    f"`(tree=$(git -C {candidate} write-tree) && "
+    f"c=$(git -C {candidate} commit-tree \"$tree\" -p HEAD -m answer) && T=$(mktemp -d) && "
     f"git -C {candidate} worktree add -q --detach \"$T\" \"$c\" && "
     "{ (cd \"$T\" && scripts/wt-npm.sh run -s SCRIPT); s=$?; "
     f"git -C {candidate} worktree remove --force \"$T\"; exit $s; }})`. "

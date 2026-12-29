@@ -736,6 +736,25 @@ def test_wt_npm_refuses_a_test_run_that_would_skip_browser_tests_another_checkou
   assert build.returncode == 0, build.stderr
 
 
+def test_wt_npm_never_replaces_a_root_node_modules_the_checkout_already_has(tmp_path: Path):
+  # Its own root install, even one without the package, is never swapped for
+  # a borrowed one: the run stops and names the folder in the way.
+  _, review, env = _browser_test_fixture(tmp_path)
+  (review / "node_modules").mkdir()
+  (review / "node_modules" / "mine.txt").write_text("keep me\n")
+
+  refused = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "test"],
+    cwd=review, env=env, text=True, capture_output=True, check=False,
+  )
+
+  assert refused.returncode == 6, refused.stderr
+  assert "node_modules is in the way" in refused.stderr
+  assert "borrowing the browser-test package" not in refused.stderr
+  assert (review / "node_modules" / "mine.txt").read_text() == "keep me\n"
+  assert not (tmp_path / "observed").exists()
+
+
 def test_wt_npm_warns_when_no_checkout_has_the_browser_test_package(tmp_path: Path):
   # The image does not ship it; refusing there would block every test run.
   _, review, env = _browser_test_fixture(tmp_path, primary_has_package=False)

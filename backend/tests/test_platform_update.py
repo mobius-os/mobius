@@ -900,6 +900,44 @@ def test_a_leftover_with_anything_but_bytecode_caches_is_kept(clone_env, tmp_pat
   assert _all_files(target) == kept
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+@pytest.mark.parametrize("check", ["bytecode caches", "nested checkouts"])
+def test_a_folder_it_cannot_read_never_lets_a_copy_be_removed(clone_env, check):
+  # An unreadable folder may hold the owner's files or a checkout; walking
+  # past it would let the whole folder be moved aside.
+  origin, platform = clone_env
+  if check == "bytecode caches":
+    folder = platform.parent / "platform-update-candidate"
+    for name in _BYTECODE:
+      (folder / name).parent.mkdir(parents=True, exist_ok=True)
+      (folder / name).write_bytes(b"\x00")
+  else:
+    folder = _park_foo_conflict(origin, platform)
+  locked = folder / "private"
+  locked.mkdir()
+  (locked / "mine.txt").write_text("keep me\n")
+  locked.chmod(0)
+  try:
+    if check == "bytecode caches":
+      assert not pu._holds_only_bytecode_caches(folder)
+      assert pu._resolver_copy_kept_reason(platform, folder) == "update_copy_path_taken"
+    else:
+      assert pu._nested_checkouts_under(folder) == ["private/ (unreadable)"]
+      assert pu._resolver_copy_kept_reason(platform, folder) == "resolver_nested_checkout"
+  finally:
+    locked.chmod(0o755)
+  assert (locked / "mine.txt").read_text() == "keep me\n"
+
+
+def test_a_link_loop_in_a_copys_git_file_is_simply_not_this_clones_copy(clone_env, tmp_path):
+  _origin, platform = clone_env
+  folder = tmp_path / "looped"
+  folder.mkdir()
+  (tmp_path / "loop").symlink_to(tmp_path / "loop")
+  (folder / ".git").write_text(f"gitdir: {tmp_path / 'loop' / 'x'}\n")
+  assert not pu._is_worktree_of(platform, folder)
+
+
 def test_the_stall_check_reads_conflicts_only_from_this_clones_copy(clone_env, tmp_path, monkeypatch):
   # Running Git in a folder that is not this clone's worktree would follow a
   # link that folder chose; the flag's own list answers instead.
@@ -3610,15 +3648,18 @@ def test_the_inside_git_browser_test_recipe_tests_only_a_staged_answer_and_remov
   recipe = note.split("SCRIPT: `", 1)[1].split("`", 1)[0]
   tests = "scripts/wt-npm.sh run -s SCRIPT"
   assert tests in recipe
+  scratch = tmp_path / "scratch"
+  scratch.mkdir()
   env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t", "TMPDIR": str(scratch)}
 
   def run(command):
     return subprocess.run(["bash", "-c", recipe.replace(tests, command)], cwd=tmp_path, env=env,
                           capture_output=True, text=True)
 
   def copies():
-    return [line for line in git(repo, "worktree", "list").stdout.splitlines() if "/answer " in line]
+    # Any worktree beyond the clone and its candidate, or anything left in scratch.
+    return git(repo, "worktree", "list").stdout.splitlines()[2:] + list(scratch.iterdir())
 
   stopped = run("cat f.txt")
   assert stopped.returncode != 0 and not stopped.stdout
