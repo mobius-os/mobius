@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import (
   BigInteger,
-  Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, JSON,
+  Boolean, CheckConstraint, Column, DateTime, FetchedValue, Float, ForeignKey, Integer, JSON,
   Index, LargeBinary, String, Text, UniqueConstraint, event, false, or_, text,
   true,
 )
@@ -238,6 +238,20 @@ class Chat(Base):
       "title_locked", "created_at", "updated_at", "activity_at", "has_messages",
       "pending_question_id", "provider", "agent_settings_json", "agent_access",
     ).ddl_if(dialect="sqlite"),
+    # Recents in the order the drawer pages it (routes/chats._drawer_page):
+    # its filters, its sort, then the columns a page reads. A page costs its
+    # own rows, not a sort of every chat (migration 0149 adds it to existing
+    # databases, create_all to fresh ones).
+    Index(
+      "ix_chats_recents", "deleted_at", "archived_at", "pinned_at", "activity_at",
+      "id", "created_by_app_id", "agent_settings_json", "pending_question_id",
+    ).ddl_if(dialect="sqlite"),
+    # The few chats every drawer read shows wherever they sit
+    # (routes/chats._always_listed_chat_ids).
+    Index(
+      "ix_chats_always_listed", "deleted_at", "pinned_at", "pending_question_id", "id",
+      sqlite_where=text("pinned_at IS NOT NULL OR pending_question_id IS NOT NULL"),
+    ).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
@@ -395,7 +409,7 @@ class Chat(Base):
   # ordering key, deliberately decoupled from `updated_at` — which usually
   # bumps on row writes (run markers, session id, the agent's auto-retitle)
   # and would otherwise re-sort the chat to the top on activity the owner did
-  # not initiate. No onupdate here.
+  # not initiate. No onupdate here. Set on every chat: Recents sorts by it alone.
   activity_at = Column(
     DateTime, nullable=True, default=lambda: datetime.now(UTC)
   )
@@ -412,7 +426,9 @@ class ChatGoal(Base):
   id = Column(String(64), primary_key=True)
   chat_id = Column(String(36), ForeignKey("chats.id", ondelete="CASCADE"), nullable=False, index=True)
   objective = Column(Text, nullable=False)
-  status = Column(String(16), nullable=False, default="open", server_default="open")
+  status = Column(
+    String(16), nullable=False, default="open", server_default="open", index=True,
+  )
   plan_json = Column(JSON, nullable=True)
   hold_json = Column(JSON, nullable=True)
   # The texts a shared project's own agent wrote in this Goal, the only ones
@@ -456,6 +472,10 @@ class ChatRun(Base):
       "ix_chat_runs_lifecycle_snapshot",
       "id", "chat_id", "provider", "status", "started_at", "ended_at",
     ).ddl_if(dialect="sqlite"),
+    # A chat's runs, newest last: "its latest run" is one step into this index
+    # instead of a read and sort of all of them. It also serves every lookup by
+    # chat_id alone (migration 0149 adds it to existing databases).
+    Index("ix_chat_runs_latest", "chat_id", "started_at", "id"),
   )
 
   # The run_token, verbatim — one durable identity for the turn.
@@ -469,7 +489,7 @@ class ChatRun(Base):
     default=lambda context: context.get_current_parameters().get("id"),
   )
   chat_id = Column(
-    String(64), ForeignKey("chats.id"), nullable=False, index=True
+    String(64), ForeignKey("chats.id"), nullable=False
   )
   # "running" while in flight; terminal outcomes are "completed" for a clean
   # turn, "failed" for a provider/setup error, "stopped" for process Stop
@@ -598,6 +618,14 @@ class ChatFailureActivity(Base):
   """
 
   __tablename__ = "chat_failure_activity"
+  # The unseen ones, which every chat list reads; seen ones only accumulate
+  # (migration 0149 adds it to existing databases).
+  __table_args__ = (
+    Index(
+      "ix_chat_failure_activity_unseen", "chat_id", "activity_version",
+      sqlite_where=text("unseen IS 1"),
+    ).ddl_if(dialect="sqlite"),
+  )
 
   chat_id = Column(
     String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
@@ -629,6 +657,15 @@ class Delegation(Base):
     Index("uq_delegations_no_goal_root_task", "parent_root_run_id",
           "task_key", unique=True, sqlite_where=text("goal_id IS NULL"),
           postgresql_where=text("goal_id IS NULL")),
+    # The helpers whose current result has not reached their parent: a handful,
+    # however many helpers have finished. Its second line is
+    # delegations.current_result_undelivered; SQLite uses the index only while
+    # the two match (migration 0149 adds it to existing databases).
+    Index("ix_delegations_owed_result", "cancelled_at", "source_work_id", "parent_chat_id",
+          sqlite_where=text(
+            "notify_parent_on_complete IS 1 "
+            "AND (delivered_run_id IS NULL OR delivered_run_id != latest_run_id)"
+          )).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
@@ -656,6 +693,11 @@ class Delegation(Base):
   child_chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=False, unique=True, index=True
   )
+  # The child's newest ChatRun by (started_at, id); NULL before its first.
+  # Database triggers maintain it for every writer (migration 0149), so finding
+  # the results still owed never looks up every past helper's runs. Compare it
+  # in SQL: a loaded row keeps the value it was read with.
+  latest_run_id = Column(String(64), FetchedValue(), nullable=True)
   provider = Column(String(32), nullable=False)
   model = Column(String(256), nullable=True)
   effort = Column(String(32), nullable=True)
@@ -767,6 +809,13 @@ class ChatWait(Base):
   """
 
   __tablename__ = "chat_waits"
+  # Finished waits whose result is still owed, for chat_waits._FIRED_UNDELIVERED:
+  # a chat list looks at these few, not every past wait. Status comes last: an
+  # index led by it ties with the one on status alone, and SQLite then takes
+  # either (migration 0149 adds this one to existing databases).
+  __table_args__ = (
+    Index("ix_chat_waits_undelivered", "resume_delivered_at", "result_disposition", "status"),
+  )
 
   id = Column(String(64), primary_key=True)
   chat_id = Column(

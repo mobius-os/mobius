@@ -603,6 +603,19 @@ def wait_resume_blocker(db: Session, row: models.ChatWait) -> str | None:
   return None
 
 
+def wait_handoff(db: Session, row: models.ChatWait) -> dict:
+  """What a handoff needs of one saved wait: is its result owed, and why it has
+  not reached the chat. Far cheaper than the full ``serialize_wait``."""
+  pending = (
+    row.status in _OUTCOMES and row.resume_delivered_at is None
+    and row.result_disposition is None
+  )
+  return {
+    "delivery_pending": pending,
+    "resume_blocker": wait_resume_blocker(db, row) if pending else None,
+  }
+
+
 def serialize_wait(
   row: models.ChatWait, *, db: Session, withdrawal_outcome: dict | None = None,
 ) -> dict:
@@ -624,16 +637,12 @@ def serialize_wait(
       and (withdrawal_outcome if withdrawal_outcome is not None
         else wait_withdrawal_outcome(db, row))["disposition"] in _WITHDRAWN_DISPOSITIONS
     ),
-    "delivery_pending": row.status in _OUTCOMES and row.resume_delivered_at is None and row.result_disposition is None,
+    **wait_handoff(db, row),
     "result_disposition": row.result_disposition,
     "received_run_id": row.received_run_id,
     "result_disposed_at": row.result_disposed_at.isoformat() if row.result_disposed_at else None,
     "resume_delivered_at": (
       row.resume_delivered_at.isoformat() if row.resume_delivered_at else None
-    ),
-    "resume_blocker": (
-      wait_resume_blocker(db, row)
-      if row.status in _OUTCOMES and row.resume_delivered_at is None and row.result_disposition is None else None
     ),
     "interval_secs": row.interval_secs,
     "due_at": row.due_at.isoformat() if row.due_at else None,
@@ -1677,11 +1686,14 @@ async def withdraw_delivered_resume_notices(chat_id: str) -> int:
   return len(delivered)
 
 
-def outstanding_wait_chat_ids(db: Session) -> set[str]:
-  """Return chats still owed either a check or a continuation result."""
-  return {
-    chat_id
-    for (chat_id,) in db.query(models.ChatWait.chat_id).filter(
-      (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
-    ).distinct().all()
-  }
+def outstanding_waits_by_chat(db: Session) -> dict[str, list[models.ChatWait]]:
+  """Every chat still owed a check or a continuation result, with those waits.
+
+  Two indexes hold just these rows, so past waits cost nothing here.
+  """
+  waits: dict[str, list[models.ChatWait]] = {}
+  for row in db.query(models.ChatWait).filter(
+    (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
+  ).order_by(models.ChatWait.created_at.asc()):
+    waits.setdefault(row.chat_id, []).append(row)
+  return waits

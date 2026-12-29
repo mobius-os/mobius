@@ -211,7 +211,7 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
   if goal_id is None and root_run_id is None:
     raise ValueError("Goal-less handoffs require an exact causal root")
   from app import models, questions
-  from app.chat_waits import _goal_waits, _FIRED_UNDELIVERED, serialize_wait
+  from app.chat_waits import _goal_waits, _FIRED_UNDELIVERED, wait_handoff
   from app.delegations import _self_resuming_helper_rows
   from app.chat import continuation_handoff_for_chat
 
@@ -245,10 +245,8 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
     wait_query = wait_query.filter(models.ChatWait.root_run_id == root_run_id)
   wait_rows = wait_query.all()
   waits = tuple(GoalWaitHandoff(
-    wait_id=saved["id"], kind=saved["kind"],
-    delivery_pending=saved["delivery_pending"],
-    resume_blocker=saved["resume_blocker"],
-  ) for saved in (serialize_wait(row, db=db) for row in wait_rows))
+    wait_id=row.id, kind=row.kind, **wait_handoff(db, row),
+  ) for row in wait_rows)
   helpers = tuple(
     GoalHelperHandoff(delegation_id=row.id, kind="self_resuming")
     for row, _status in _self_resuming_helper_rows(db, {chat_id})
@@ -375,7 +373,7 @@ def chat_handoff(db: Session, chat: models.Chat | None, *, running: bool | None 
   """
   from app import secure_inputs
   from app.chat import continuation_handoff_for_chat, is_chat_running
-  from app.chat_waits import outstanding_waits_for_chat, serialize_wait
+  from app.chat_waits import outstanding_waits_for_chat, wait_handoff
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
   from app.owner_input_requests import owner_waiting as shown_requests_wait
@@ -390,7 +388,7 @@ def chat_handoff(db: Session, chat: models.Chat | None, *, running: bool | None 
       chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
-    waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
+    waits=[wait_handoff(db, wait) for wait in outstanding_waits_for_chat(db, chat.id)],
     helper_count=bool(background_helper_chat_ids(db, chat_ids)),
     park=continuation_handoff_for_chat(db, chat.id),
   )
