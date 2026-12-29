@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from app import contribution_direct_merge as direct_merge, contribution_pr_facts as pr_facts
 from app import contribution_pr_machine as machine, contribution_pull_status as pull_status
 from app import contribution_review_merge_actions as merge_actions, contribution_review_runs as reviews
-from app import models, owner_input_requests
+from app import agent_work_claims, models, owner_input_requests
 from app.config import get_settings
 from app.database import get_db
 from app.deps import Principal, get_principal, refuse_app_agent, require_account_owner
@@ -226,7 +226,6 @@ def _run_entry(db, row, names, number) -> tuple[dict, list[dict]]:
     "job": job and {"state": job["state"]},
     "release": f"POST {reviews.run_endpoint(row)}/release" if job else None,
     "verdict": proposal and {"event": proposal.get("event"), "state": proposal.get("state")},
-    "public_merge_blocker": reviews.public_merge_blocker(row, saved),
   }
   reviewed = [{"run_id": row.id, "run_mode": row.mode, "state": r.get("state"), "head_sha": r.get("head_sha"),
                "base_sha": r.get("base_sha"), "tests_passed": r.get("tests_passed") is True,
@@ -235,14 +234,48 @@ def _run_entry(db, row, names, number) -> tuple[dict, list[dict]]:
   return entry, reviewed
 
 
-async def _run_merge_refusal(db, owner_id, row, names, found) -> str | None:
-  """What the review_merge run's own merge refuses on the live head now: its pinned base, GitHub's rules and the
-  PR machine's readiness, with its own job left out, as merge_reviewed_target asks them."""
-  target = {**found["target"], **reviews.effective_target(row, _original(row, names, found["body"].number))}
+def _run_ended(db, row, entry, saved) -> str | None:
+  """Why the review_merge run can no longer reach its own merge, by what this Möbius recorded, or None."""
+  chat = db.get(models.Chat, row.chat_id)
+  if chat is None or chat.deleted_at is not None:
+    return "Its conversation is gone."
   try:
+    routes._owner_decision_authority(db, row)  # not stopped, and the app that started it still has GitHub access
+  except HTTPException as exc:
+    return str(exc.detail)
+  if not routes._frozen_model_matches(row.options_json or {}, chat):
+    return "Its conversation's model choice changed, so it cannot continue."
+  if entry["merge_attempted"]:
+    return "It already attempted a merge."
+  if entry["job"] and entry["job"]["state"] == "stalled":
+    return "Nothing is working on it any more."
+  # An approval GitHub confirmed leaves the item with its chat, which only has to continue the merge.
+  if entry["item_state"] in ("reviewing", "all_clear") or reviews.approved_merge_waiting(row, saved):
+    return reviews.public_merge_blocker(row, saved) if saved.get("state") == "all_clear" else None
+  return reviews.public_merge_blocker(row, saved) or f"Its last result is {entry['item_state']}."
+
+
+async def _run_merge_refusal(db, owner_id, row, entry, names, found) -> str | None:
+  """Why the review_merge run would not merge the live head itself now, or None: its own state, then what
+  merge_reviewed_target and arm_merge refuse (the account, the pinned base, GitHub's rules and the PR machine's
+  readiness with its own job left out, another chat's claim, and a public attempt that may still land)."""
+  original = _original(row, names, found["body"].number)
+  ended = _run_ended(db, row, entry, (row.outcomes_json or {}).get(reviews.key(original)) or {})
+  if ended:
+    return ended
+  if str(found["actor"].get("id") or "") != row.github_actor_id:
+    return merge_actions.ACCOUNT_CHANGED
+  target = {**found["target"], **reviews.effective_target(row, original)}
+  claim = db.query(models.AgentWorkClaim).filter_by(
+    owner_id=owner_id, work_key=agent_work_claims.clean_work_key(reviews.merge_work_key(target)), released_at=None).first()
+  if claim and (claim.completed_at is not None or claim.owner_chat_id != row.chat_id):
+    return "Another conversation holds this exact merge, or already finished it."
+  try:
+    reviews.require_public_transition_clear(db, row, target)
+    await asyncio.to_thread(reviews.current_pull, routes._gh, _cwd(), target)  # unsettled: read-only (GitHub repository and pull request)
     await asyncio.to_thread(reviews.assert_current_base, routes._gh, _cwd(), target)  # unsettled: read-only (GitHub pull request and target base)
   except pr_facts.READ_FAILURES as exc:
-    return str(exc.detail) if isinstance(exc, HTTPException) else "Its pinned base could not be checked on GitHub."
+    return str(exc.detail) if isinstance(exc, HTTPException) else "Its pinned version could not be checked on GitHub."
   job = routes._pr_job(db, owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id)
   return await merge_actions._merge_refusal(routes._gh, _cwd(), row, target, found["repo"], found["pull"],
                                             found["checks"], job)
@@ -491,7 +524,7 @@ async def snapshot(db: Session, principal: Principal, name: str, number: int) ->
   for row in rows:
     entry, receipts = _run_entry(db, row, names, number)
     if facts and row.mode == "review_merge" and entry["head_sha"] == live_head:
-      entry["merge_refusal"] = await _run_merge_refusal(db, owner_id, row, names, found)
+      entry["merge_refusal"] = await _run_merge_refusal(db, owner_id, row, entry, names, found)
     runs.append(entry)
     reviewed += receipts
   value["runs"] = runs
@@ -535,6 +568,16 @@ def _card_words(value, action, what, head) -> str | None:
     return (f"{what} head {short(head)} waits on approval {waiting[-1]['id']}, already open for the owner in chat "
             f"{waiting[-1]['chat_id']}, so do not ask again")
   return None
+
+
+def _verdict_waits(value, head) -> str | None:
+  """A review run's proposed approval of the live head that only the owner can submit, already waiting for them."""
+  waiting = [run for run in value["runs"] if run["head_sha"] == head and not run["stopped"]
+             and run["verdict"] == {"event": "APPROVE", "state": "proposed"}]
+  if not waiting:
+    return None
+  return (f"review run {waiting[-1]['id']}'s proposed approval waits for the owner to submit it in Contribute, "
+          "so do not ask again")
 
 
 def _review_problem(review, head, base) -> str | None:
@@ -582,19 +625,19 @@ def next_step(value) -> str:
                                              or "marking it ready needs the owner's approval"))
   elif merge["refusal"] and not merge["waits_for_checks"]:
     blockers.append(f"the merge guard refuses it: {clause(merge['refusal'])}")
+    waits = _verdict_waits(value, head)
+    blockers += [waits] if waits else []
   if blockers:
     return "Blocked: " + "; ".join(blockers) + "." + GUIDANCE
-  # A review_merge run whose grant still stands merges this head on its own all-clear, with no approval card.
-  merging = [run for run in value["runs"] if "merge_refusal" in run and not run["stopped"] and not run["merge_attempted"]]
+  # A review_merge run that can still merge does so on its own all-clear, with no approval card.
+  merging = [run for run in value["runs"] if "merge_refusal" in run and run["merge_refusal"] is None]
   if merging:
     run = merging[-1]
-    why = run["public_merge_blocker"] or run["merge_refusal"]
-    last = f" (its last result is {run['item_state']})" if run["item_state"] not in ("reviewing", "all_clear") else ""
     approval = (f"review run {run['id']} merges head {short(head)} on its own all-clear once its chat "
-                f"({run['chat_id']}) reports it{last}" + (f", but it refuses now: {clause(why)}" if why else ""))
+                f"({run['chat_id']}) reports it")
   else:
     cited = value["cited_message"]["merge"]
-    approval = _card_words(value, "merge", "merging", head) or (
+    approval = _card_words(value, "merge", "merging", head) or _verdict_waits(value, head) or (
       f"merging head {short(head)} needs the owner's approval card, or a message the owner typed in this chat: "
       + ("one may approve it here" if cited["may_cite"] else f"a cited message is refused here ({clause(cited['why'])})"))
   problem = None if merging else _review_problem(value["review"], head, github["base"]["sha"])

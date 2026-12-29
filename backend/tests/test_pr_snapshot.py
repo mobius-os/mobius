@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import (auth as auth_mod, contribution_direct_merge as direct_merge, contribution_pr_machine as machine,
+                 contribution_review_merge_actions as merge_actions, contribution_review_runs as reviews,
                  contribution_pull_status as pull_status, models, owner_typed_messages, transcript_rows)
 from app.chat_writer import create_chat
 from app.database import Base
@@ -364,6 +365,147 @@ def test_a_review_merge_run_on_the_live_head_is_named_as_the_way_it_merges(desk)
   assert value["next_step"].startswith(f"Ready: the merge guard accepts head {SHA[:12]} now; review run run-1 merges")
   desk.github.base_tips.append("9" * 40)
   assert "The target branch changed" in desk.snap()["runs"][0]["merge_refusal"]
+
+
+CLEAR = {"state": "all_clear", "head_sha": SHA, "independent_reviews": [receipt("all_clear", "one")]}
+
+
+def _not_the_way(desk):
+  """The run's reason, on a snapshot that never names run-1 as the way to merge."""
+  value = desk.snap()
+  assert "run-1 merges" not in value["next_step"]
+  return value["runs"][0]["merge_refusal"], value["next_step"]
+
+
+def test_a_review_merge_run_whose_review_found_problems_asks_for_a_new_review(desk):
+  run(desk, status="completed", item={"state": "needs_you", "head_sha": SHA,
+                                      "independent_reviews": [receipt("needs_you", "one")]})
+  why, step = _not_the_way(desk)
+  assert why == "Its last result is needs_you."
+  assert step.startswith("Review first") and "says needs_you, so address it and review again" in step
+
+
+@pytest.mark.parametrize("status", ["stopped", "failed", "interrupted", "completed"])
+def test_a_run_nothing_works_on_any_more_leaves_the_approved_card_as_the_way_to_merge(desk, status):
+  run(desk, status=status)
+  card(desk, "card-1")
+  why, step = _not_the_way(desk)
+  assert why == "Nothing is working on it any more."
+  assert "no independent review is recorded" in step and "approval card-1 approves merging head" in step
+
+
+def test_a_run_whose_chat_is_deleted_leaves_the_approved_card_as_the_way_to_merge(desk):
+  run(desk, status="completed", item=CLEAR)
+  card(desk, "card-1")
+  desk.db.get(models.Chat, "review-chat").deleted_at = routes.now_naive_utc()
+  desk.db.commit()
+  why, step = _not_the_way(desk)
+  assert why == "Its conversation is gone."
+  assert step.startswith("Ready:") and "approval card-1 approves merging head" in step
+
+
+def test_a_run_whose_base_moved_asks_for_a_new_review_and_names_the_approved_card(desk):
+  run(desk, status="completed", item=CLEAR)
+  card(desk, "card-1")
+  desk.github.base_tips = ["9" * 40]
+  why, step = _not_the_way(desk)
+  assert "The target branch changed" in why
+  assert "needs a fresh independent review against the new base" in step
+  assert "approval card-1 approves merging head" in step
+
+
+@pytest.mark.parametrize("state", ["unknown", "unattributable"])
+def test_a_run_whose_readiness_attempt_is_unconfirmed_is_not_the_way_to_merge(desk, state):
+  run(desk, status="completed", item={**CLEAR, "ready_attempt": {"state": state, "head_sha": SHA}})
+  why, _step = _not_the_way(desk)
+  assert why == f"Its last result is ready_{state}."
+
+
+def test_a_run_whose_chat_now_uses_another_model_is_not_the_way_to_merge(desk):
+  row = run(desk, status="completed", item=CLEAR)
+  row.options_json = {"provider": "claude", "model": "a-model-the-chat-left"}
+  desk.db.commit()
+  why, _step = _not_the_way(desk)
+  assert why.startswith("Its conversation's model choice changed")
+
+
+@pytest.mark.parametrize("change", [{"github_access": False}, {"token_nonce": "rotated"}, {"deleted_at": "now"}])
+def test_a_run_whose_app_lost_its_permission_is_not_the_way_to_merge(desk, change):
+  app = desk.db.query(models.App).filter_by(slug="contribute").one()
+  row = run(desk, status="completed", item=CLEAR)
+  row.app_id, row.app_nonce = app.id, app.token_nonce
+  desk.db.commit()
+  assert desk.snap()["runs"][0]["merge_refusal"] is None
+  for name, value in change.items():
+    setattr(app, name, routes.now_naive_utc() if value == "now" else value)
+  desk.db.commit()
+  why, _step = _not_the_way(desk)
+  assert why.startswith("Contribute's permission changed.")
+
+
+def test_a_stopped_run_is_not_the_way_to_merge(desk):
+  run(desk, status="completed", item=CLEAR).outcomes_json = {
+    f"{NAME}#{NUMBER}": CLEAR, routes.REVIEW_STOP_KEY: {"state": "requested"}}
+  desk.db.commit()
+  assert _not_the_way(desk)[0]
+
+
+def test_a_run_that_selected_another_pull_request_identity_is_not_the_way_to_merge(desk):
+  run(desk, status="completed", item=CLEAR).targets_json = [{**TARGET, "pr_id": "PR_before"}]
+  desk.db.commit()
+  assert _not_the_way(desk)[0] == "This pull request no longer matches the approved selection."
+
+
+def test_a_run_saved_under_another_github_account_is_not_the_way_to_merge(desk):
+  run(desk, status="completed", item=CLEAR).github_actor_id = "7"
+  desk.db.commit()
+  why, _step = _not_the_way(desk)
+  assert why == merge_actions.ACCOUNT_CHANGED
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_a_run_whose_exact_merge_another_chat_holds_is_not_the_way_to_merge(desk, completed):
+  row = run(desk, status="completed", item=CLEAR)
+  desk.db.add(models.AgentWorkClaim(id="claim-1", acquisition_id="acq-1", owner_id=desk.owner.id, summary="merge",
+                                    work_key=reviews.merge_work_key(row.targets_json[0]), owner_chat_id="desk-chat",
+                                    owner_run_id="desk-run", completed_at=routes.now_naive_utc() if completed else None))
+  desk.db.commit()
+  why, _step = _not_the_way(desk)
+  assert why == "Another conversation holds this exact merge, or already finished it."
+
+
+def test_a_run_beside_an_unconfirmed_push_is_not_the_way_to_merge(desk):
+  run(desk, status="completed", item=CLEAR)
+  run(desk, "run-2", chat="other-chat", mode="review_fix_merge", status="completed",
+      item={"state": "needs_you", "head_sha": SHA, "repair_attempts": [{"id": "push-1", "state": "push_unknown"}]})
+  why, _step = _not_the_way(desk)
+  assert why.startswith("An earlier public attempt in review run run-2")
+
+
+def _proposed(desk, state, **more):
+  row = run(desk, status="completed", item={**CLEAR, "verdict_proposal": {
+    "id": "proposal-1", "head_sha": SHA, "event": "APPROVE", "state": state, "body_sha256": "1" * 64, **more}})
+  row.options_json = {"post_review": True, "propose_verdict": True}
+  desk.db.commit()
+
+
+def test_a_run_waiting_for_the_owner_to_submit_its_approval_says_so(desk):
+  _proposed(desk, "proposed")
+  why, step = _not_the_way(desk)
+  assert why.startswith("Submit or discard the proposed approval in Contribute.")
+  waits = "review run run-1's proposed approval waits for the owner to submit it in Contribute, so do not ask again"
+  assert step.startswith("Ready:") and waits in step
+  # Where GitHub requires that approval, the merge guard refuses until the owner submits it.
+  desk.github.checks.update(reviewDecision="REVIEW_REQUIRED", mergeStateStatus="BLOCKED")
+  step = desk.snap()["next_step"]
+  assert step.startswith("Blocked:") and waits in step
+
+
+def test_a_run_whose_approval_the_owner_submitted_is_still_the_way_to_merge(desk):
+  _proposed(desk, "posted")
+  value = desk.snap()
+  assert (value["runs"][0]["item_state"], value["runs"][0]["merge_refusal"]) == ("needs_you", None)
+  assert "review run run-1 merges head" in value["next_step"]
 
 
 def test_a_run_that_holds_nothing_offers_no_release(desk):
