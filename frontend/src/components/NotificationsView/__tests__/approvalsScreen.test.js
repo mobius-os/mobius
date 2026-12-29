@@ -14,14 +14,16 @@ const DARK = `:root { color-scheme: dark; --bg: #000; --surface: #171717; --surf
   body { background: var(--bg); }`
 
 const press = (mobile, target) => (mobile ? target.tap() : target.click())
+// The screen's button is gone once it closes: the line has the focus, so what was sent is heard.
+const lineHasFocus = page => page.evaluate(() => !!document.activeElement?.matches('.approvals-line'))
 
 // The app with its Notifications panel open on the approvals line.
-async function withLine({ viewport, mobile }, run) {
+async function withLine({ viewport, mobile, query = '' }, run) {
   const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 2, isMobile: mobile, hasTouch: mobile })
   try {
     const page = await context.newPage()
     page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-    await page.goto(`${shell.origin}/shell/?chat=quiet&elsewhere=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&elsewhere=1${query}`)
     await page.waitForSelector('.owner-requests', { timeout: 60000 })
     await page.addStyleTag({ url: '/src/index.css?direct' })
     await page.addStyleTag({ url: '/vendor/fonts/mobius-fonts.css' })
@@ -96,43 +98,88 @@ for (const [device, viewport, mobile] of [['phone', { width: 426, height: 860 },
       await press(mobile, box.nth(2))
       await press(mobile, panel.getByRole('button', { name: 'Select all' }))
       await press(mobile, panel.getByRole('button', { name: 'Approve all 2' }))
-      await panel.locator('[data-request-id="r-e3"][data-state="sent"]').waitFor()
-      await press(mobile, panel.getByRole('button', { name: 'Back to notifications' }))
-      assert.equal(await line.count(), 0)
+      // Everything ticked went through: the screen closes itself, and the line says what was sent.
+      await panel.getByRole('heading', { name: 'Notifications' }).waitFor()
+      assert.match(await line.innerText(), /Approved 4\s+In 3 chats/)
+      assert.ok(await lineHasFocus(page), 'focus is on the line')
+      assert.equal(await panel.locator('[data-request-id]').count(), 0)
+      await settled(page)
+      await shot(page, `approvals-screen-${device}-done.png`)
     })
   })
 
-  test(`sending approvals moves and resizes nothing on the screen (${device})`, { skip }, async () => {
+  test(`approving some closes the screen with nothing moved first, and the rest wait on the line (${device})`, { skip }, async () => {
     await withLine({ viewport, mobile }, async (page, line) => {
+      // By key, focus goes in with the screen and comes back out with it.
+      const back = page.getByRole('button', { name: 'Back to notifications' })
+      await line.focus()
+      await page.keyboard.press('Enter')
+      await back.waitFor()
+      assert.ok(await back.evaluate(node => node === document.activeElement), 'Back has the focus')
+      await page.keyboard.press('Enter')
+      await back.waitFor({ state: 'detached' })
+      assert.ok(await lineHasFocus(page), 'focus is back on the line')
+
       await press(mobile, line)
       const panel = page.locator('#notification-preview')
-      const states = () => panel.locator('[data-request-id]').evaluateAll(rows => rows.map(row => row.dataset.state))
       await press(mobile, panel.getByRole('button', { name: 'Select all' }))
       await press(mobile, panel.getByRole('checkbox').nth(2))
       await settled(page)
-      // Every row's place and size, and the panel's own, in every frame from here.
+      // Every row's place and size, and the panel's own, in every frame until the screen closes.
       await page.evaluate(() => {
         window.shapes = new Set()
         const watch = () => {
           const node = document.querySelector('#notification-preview')
+          const foot = node?.querySelector('.approvals__foot')
+          if (!foot) return
+          if (node.querySelector('[data-state="sending"]')) window.sendingSeen = true
           const box = part => { const { left, top, width, height } = part.getBoundingClientRect(); return [left, top, width, height].map(Math.round).join() }
-          window.shapes.add(JSON.stringify([box(node), box(node.querySelector('.approvals__foot')), ...[...node.querySelectorAll('[data-request-id], .approvals__chat-name, .owner-requests__check-head')].map(box)]))
-          if (window.shapes) requestAnimationFrame(watch)
+          window.shapes.add(JSON.stringify([box(node), box(foot), ...[...node.querySelectorAll('[data-request-id], .approvals__chat-name, .owner-requests__check-head')].map(box)]))
+          requestAnimationFrame(watch)
         }
         watch()
       })
-      // One chat's only request, part of another's, and a third left alone; then the rest.
+      // One chat's only request, part of another's, and a third left alone.
       await press(mobile, panel.getByRole('button', { name: 'Approve 3 of 4' }))
-      await panel.getByText('Approved 3').waitFor()
-      assert.deepEqual(await states(), ['sent', 'sent', 'offered', 'sent'])
+      await panel.getByRole('heading', { name: 'Notifications' }).waitFor()
+      assert.ok(await page.evaluate(() => window.sendingSeen), 'watched while it sent')
+      assert.equal(await page.evaluate(() => window.shapes.size), 1, JSON.stringify(await page.evaluate(() => [...window.shapes])))
+      assert.match(await line.innerText(), /1 approval waiting\s+Approved 3/)
+      assert.ok(await lineHasFocus(page), 'focus is on the line')
       await settled(page)
       await shot(page, `approvals-screen-${device}-sent.png`)
-      await press(mobile, panel.getByRole('checkbox').nth(2))
+
+      // The one left alone is still there to approve.
+      await press(mobile, line)
+      await press(mobile, panel.getByRole('checkbox'))
       await press(mobile, panel.getByRole('button', { name: 'Approve', exact: true }))
-      await panel.getByRole('button', { name: 'Sent' }).waitFor()
-      assert.deepEqual(await states(), ['sent', 'sent', 'sent', 'sent'])
-      await settled(page)
-      assert.equal(await page.evaluate(() => window.shapes.size), 1, JSON.stringify(await page.evaluate(() => [...window.shapes])))
+      await panel.getByRole('heading', { name: 'Notifications' }).waitFor()
+      assert.match(await line.innerText(), /Approved 1\s+Garden planner/)
+      assert.ok(await lineHasFocus(page), 'focus is on the line')
+    })
+  })
+
+  test(`approving the last one, from a single chat, leads to that chat (${device})`, { skip }, async () => {
+    await withLine({ viewport, mobile, query: '&only=site' }, async (page, line) => {
+      await press(mobile, line)
+      const panel = page.locator('#notification-preview')
+      await press(mobile, panel.getByRole('checkbox'))
+      // A tap while the draft's keyboard is up leaves the focus in the draft
+      // (NotificationCenter); a press that moves no focus stands in for it.
+      // Here the chat is behind the drawer, out of the keyboard's reach, so a
+      // draft of its own stands in for the chat's.
+      const draft = page.locator('textarea.chat__input[data-stand-in]')
+      await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<textarea class="chat__input" data-stand-in></textarea>'))
+      await draft.focus()
+      assert.ok(await draft.evaluate(node => node === document.activeElement), 'the draft has the focus')
+      await panel.getByRole('button', { name: 'Approve', exact: true }).dispatchEvent('click')
+      await panel.getByText('Approved 1').waitFor()
+      assert.match(await line.innerText(), /Approved 1\s+Site clean-up/)
+      assert.ok(await draft.evaluate(node => node === document.activeElement), 'the focus stays in the draft')
+      await page.evaluate(() => window.asked.clear())
+      await press(mobile, line)
+      await panel.waitFor({ state: 'detached' })
+      await page.waitForFunction(() => window.asked.has('/api/chats/site'))
     })
   })
 }
