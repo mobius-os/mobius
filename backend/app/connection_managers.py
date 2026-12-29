@@ -54,6 +54,9 @@ class ToolAdapter(Protocol):
   ) -> tuple[object, Callable[[dict, dict[str, str]], Awaitable[dict]] | None]:
     """The arguments the service gets, and what finishes its result, if
     anything. ``headers`` sign in to the service. Raises ``CallRefused``."""
+  async def owner_summary(self, name: str, arguments: object, headers: dict[str, str]) -> str:
+    """What a held call sends that its arguments only point at, as Markdown
+    lines for the card that approves it, or ""."""
 
 
 class Permission(Protocol):

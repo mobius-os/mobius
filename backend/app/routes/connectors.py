@@ -1263,12 +1263,17 @@ async def _managed_call(
         headers=headers,
       )
     held_request, state = held
+    details = connection_files.owner_summary(files)
+    if service is not None and service.adapter is not None:
+      details += await service.adapter.owner_summary(
+        tool, message["params"].get("arguments"), _service_headers(snapshot),
+      )
     answer = await confirmations.ask_owner(
       held_request,
       chat_id=chat_id,
       service=snapshot.name or "This connection",
       provider=manager.connection,
-      files=connection_files.owner_summary(files),
+      details=details,
     )
     waited = True
     # The owner may have disconnected while deciding, and the access token may

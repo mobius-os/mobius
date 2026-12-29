@@ -6,7 +6,8 @@ Möbius adds a ``from`` input to the two draft tools and, once Google has saved
 the draft, sets its From line through the Gmail API with the connection's own
 sign-in. ``update_draft`` keeps the sender a draft already had. An email then
 goes out from that address by sending the draft (``send_message`` with its
-``draftId``), which Google still holds for the owner's OK.
+``draftId``), which Google still holds for the owner's OK. The card that asks
+for it names the draft's sender and files, which the call itself does not.
 
 Only an address the owner has set up and verified in Gmail ("Send mail as") is
 accepted, so a mistake is refused before anything is saved.
@@ -21,12 +22,14 @@ import json
 import logging
 import re
 import secrets
+from email.errors import HeaderParseError
 from email.header import decode_header, make_header
 from email.utils import formataddr, parseaddr
 from urllib.parse import quote
 
 import httpx
 
+from app.connection_files import SentFile, owner_summary as files_summary, plain
 from app.connection_managers import CallRefused
 
 log = logging.getLogger(__name__)
@@ -56,6 +59,7 @@ _SEND_NOTES = {
                   "save it with `create_draft` and `from`, then pass that `draftId` here.",
   "reply": "It goes out from the account's own address. To use another of the owner's addresses, save it "
            "with `create_draft`, `replyToMessageId` and `from`, then send that draft with `send_message`.",
+  "forward": "It goes out from the account's own address; another cannot be chosen for a forward.",
 }
 
 
@@ -76,10 +80,22 @@ def describe(name: str, tool: dict) -> dict:
 async def prepare(name: str, arguments: object, headers: dict[str, str]):
   """``arguments`` for Google, and what to do with its result: a function of
   the result and fresh headers, or None when the sender needs no change."""
-  if name not in DRAFT_TOOLS or not isinstance(arguments, dict):
+  if not isinstance(arguments, dict):
+    return arguments, None
+  if name not in DRAFT_TOOLS and name not in _SEND_NOTES:
     return arguments, None
   wanted = arguments.get(FROM)
   arguments = {key: value for key, value in arguments.items() if key != FROM}
+  if name in _SEND_NOTES:
+    # Google ignores both, so the email would go out other than was asked.
+    if wanted:
+      raise CallRefused(f"{name} takes no `{FROM}`. {_SEND_NOTES[name]}")
+    if name == "send_message" and arguments.get("draftId") and arguments.get("attachments"):
+      raise CallRefused(
+        "A draft is sent as it is, without `attachments` given here. Add them to the draft first with "
+        "`update_draft`, passing the files it already has again, then send it.",
+      )
+    return arguments, None
   if wanted:
     sender = await _own_address(wanted, headers)
   elif name == "update_draft" and arguments.get("draftId"):
@@ -93,6 +109,31 @@ async def prepare(name: str, arguments: object, headers: dict[str, str]):
     return await _set_sender(result, sender, headers)
 
   return arguments, finish
+
+
+async def owner_summary(name: str, arguments: object, headers: dict[str, str]) -> str:
+  """The sender and files of a draft about to be sent by its id."""
+  if name != "send_message" or not isinstance(arguments, dict) or not arguments.get("draftId"):
+    return ""
+  try:
+    async with _client(headers) as gmail:
+      draft = await _json(gmail, "GET", _draft(str(arguments["draftId"])), params={"format": "full"})
+  except (httpx.HTTPError, ValueError):
+    log.warning("a draft could not be read for its approval card", exc_info=True)
+    return "Möbius could not read this draft’s sender and files. Check them in Gmail before you allow it.  "
+  sender = parseaddr(_from_line(draft) or "")[1]
+  lines = [f"**From:** {plain(sender)}  "] if sender else []
+  if files := files_summary(_files((draft.get("message") or {}).get("payload") or {})):
+    lines.append(files)
+  return "\n".join(lines)
+
+
+def _files(part: dict) -> list[SentFile]:
+  """The files in one part of an email and the parts inside it."""
+  files = [file for inner in part.get("parts") or [] for file in _files(inner)]
+  if name := part.get("filename"):
+    files.insert(0, SentFile(name, name, (part.get("body") or {}).get("size") or 0))
+  return files
 
 
 async def _own_address(wanted: object, headers: dict[str, str]) -> str:
@@ -204,7 +245,11 @@ def _from_line(draft: dict) -> str | None:
   for header in (draft.get("message") or {}).get("payload", {}).get("headers") or []:
     if str(header.get("name")).casefold() == "from":
       name, address = parseaddr(str(header.get("value")))
-      return _address_line(str(make_header(decode_header(name))), address) if address else None
+      try:
+        name = str(make_header(decode_header(name)))
+      except (HeaderParseError, LookupError, UnicodeError):
+        name = ""  # an encoding Python does not know: the address alone still names the sender
+      return _address_line(name, address) if address else None
   return None
 
 

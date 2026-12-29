@@ -330,6 +330,16 @@ def test_a_call_from_no_chat_or_with_both_inputs_sends_nothing(db, google, uploa
   assert google == []
 
 
+@pytest.mark.parametrize("name, kind", [
+  ("data.csv", "text/csv"), ("data.csv.gz", "application/octet-stream"), ("stored", "application/octet-stream"),
+])
+def test_a_compressed_file_is_not_labelled_as_what_is_inside_it(uploads, name, kind):
+  (uploads / name).write_bytes(b"x")
+  arguments, _ = connection_files.insert_files(
+    {"attachments": [{"filePath": str(uploads / name)}]}, GMAIL.files["create_draft"], CHAT)
+  assert arguments["attachments"][0]["mimeType"] == kind
+
+
 @pytest.mark.parametrize("unused", [None, ""])
 def test_an_unused_path_input_is_dropped(unused):
   typed_out = {"content": "aGk=", "filename": "note.txt"}

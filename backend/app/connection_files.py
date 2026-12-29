@@ -138,12 +138,17 @@ def _insert(entry: object, takes: FileInput, chat_id: str | None, sent: list[Sen
     name = str(filled.get(takes.name) or name)
     filled[takes.name] = name
   if not filled.get(takes.mime_type):
-    guessed = mimetypes.guess_type(name)[0] or mimetypes.guess_type(path.name)[0]
-    filled[takes.mime_type] = guessed or "application/octet-stream"
+    filled[takes.mime_type] = _guessed_type(name) or _guessed_type(path.name) or "application/octet-stream"
   if takes.keep_as_is is not None and filled.get(takes.keep_as_is) is None:
     filled[takes.keep_as_is] = True
   sent.append(SentFile(name, path.name, len(data)))
   return filled
+
+
+def _guessed_type(name: str) -> str | None:
+  """The type ``name`` suggests; for a compressed file not that of what is inside it."""
+  guessed, compression = mimetypes.guess_type(name)
+  return "application/octet-stream" if compression else guessed
 
 
 def _allowed_path(value: object, chat_id: str | None) -> Path:
@@ -182,13 +187,13 @@ def owner_summary(files: list[SentFile]) -> str:
   """The files, as the owner reads them on the card that approves sending them."""
   lines = []
   for file in files:
-    renamed = f", sent from {_plain(file.source)}" if file.source != file.name else ""
-    lines.append(f"**File:** {_plain(file.name)} ({_size(file.size)}{renamed})  ")
+    renamed = f", sent from {plain(file.source)}" if file.source != file.name else ""
+    lines.append(f"**File:** {plain(file.name)} ({_size(file.size)}{renamed})  ")
   return "\n".join(lines)
 
 
-def _plain(name: str) -> str:
-  """A file name as one line of code text that reads as it is: it cannot add
+def plain(name: str) -> str:
+  """A name as one line of code text that reads as it is: it cannot add
   lines or formatting, nor reorder or hide its letters (Unicode Cf)."""
   line = " ".join(name.replace("`", "'").split())
   return f"`{''.join(char for char in line if unicodedata.category(char) != 'Cf')}`"

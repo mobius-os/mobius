@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import connector_confirmations as confirmations
 from app import connectors as core
 from app import gmail_sender, models
 from app.google_workspace import SERVICES
@@ -78,6 +79,12 @@ class FakeGoogle:
         self.raw = email.partition(b"\r\n\r\n")[2].removesuffix(b"\r\n")
       return httpx.Response(200, json=self.message())
     assert path == "/gmail/v1/users/me/drafts/draft-1"
+    if request.url.params["format"] == "full":
+      return httpx.Response(200, json=self.message(payload={
+        "headers": [{"name": "From", "value": self.sender}], "filename": "",
+        "parts": [{"filename": "", "parts": [{"filename": "", "body": {"size": 9}}]},
+                  {"filename": "report.pdf", "body": {"attachmentId": "a1", "size": 2048}}],
+      }))
     if request.url.params["format"] == "raw":
       return httpx.Response(200, json=self.message(raw=base64.urlsafe_b64encode(self.raw).decode().rstrip("=")))
     value = message_from_bytes(self.raw)["from"]
@@ -85,6 +92,15 @@ class FakeGoogle:
 
   def mcp(self, body):
     self.calls.append(body["params"])
+    if body["params"]["name"] == "send_message":
+      held = "inputResponses" not in body["params"]
+      return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+        "resultType": "input_required", "requestState": "s", "inputRequests": {"choice": {"params": {
+          "message": "**To:** them@example.com", "requestedSchema": {"properties": {"choice": {
+            "title": "Allow?", "enum": ["ALLOW_ONCE", "DENY_ONCE"],
+          }}},
+        }}},
+      } if held else {"content": [{"type": "text", "text": "sent"}]}})
     self.save(MAIN)
     draft = {"id": "draft-1", "messageId": f"m{self.version}", "threadId": self.thread}
     return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
@@ -229,9 +245,53 @@ def test_a_name_cannot_add_a_header(db, google, tool, arguments):
   assert google.sender.endswith(f"<{ALIAS}>")
 
 
+@pytest.fixture
+def cards(monkeypatch):
+  asked = []
+
+  async def ask_in_chat(chat_id, question):
+    asked.append(question["question"])
+    return "ALLOW_ONCE"
+
+  monkeypatch.setattr(confirmations, "_ask_in_chat", ask_in_chat)
+  monkeypatch.setattr(confirmations, "running_turn", lambda chat_id: ("sink", 1))
+  return asked
+
+
+def test_the_card_for_sending_a_draft_names_its_sender_and_files(db, google, cards):
+  google.save(f"Company <{ALIAS}>")
+  result = _call(db, "send_message", {"draftId": "draft-1", "attachments": [], "from": None})
+  assert result["content"][0]["text"] == "sent"
+  assert "from" not in google.calls[-1]["arguments"]
+  (card,) = cards
+  assert f"> **From:** `{ALIAS}`" in card
+  assert "> **File:** `report.pdf` (2 KB)" in card
+  assert "> **To:** them@example.com" in card
+
+
+def test_the_card_says_so_when_the_draft_cannot_be_read(db, google, cards):
+  google.fail[("GET", "/drafts/draft-1")] = 500
+  _call(db, "send_message", {"draftId": "draft-1"})
+  assert "could not read this draft’s sender and files" in cards[0]
+
+
+@pytest.mark.parametrize("tool, arguments, says", [
+  ("send_message", {"draftId": "draft-1", "attachments": [{"content": "aGk=", "filename": "a.txt"}]}, "`update_draft`"),
+  ("send_message", {"to": ["them@example.com"], "from": ALIAS}, "`create_draft`"),
+  ("reply", {"messageId": "m", "from": ALIAS}, "`replyToMessageId`"),
+  ("forward", {"messageId": "m", "from": ALIAS}, "cannot be chosen"),
+])
+def test_a_send_that_would_ignore_a_file_or_sender_is_refused(db, google, cards, tool, arguments, says):
+  result = _call(db, tool, arguments)
+  assert result["isError"] is True
+  assert says in result["content"][0]["text"]
+  assert google.calls == [] and cards == []
+
+
 def test_the_tools_say_how_to_choose_the_sender():
   tool = {"name": "create_draft", "inputSchema": {"type": "object", "properties": {"to": {}}}}
   offered = gmail_sender.describe("create_draft", tool)["inputSchema"]["properties"]
   assert set(offered) == {"to", "from"}
   assert "from" not in tool["inputSchema"]["properties"]
   assert "draftId" in gmail_sender.describe("send_message", {"description": "Sends."})["description"]
+  assert "own address" in gmail_sender.describe("forward", {"description": "Forwards."})["description"]

@@ -279,12 +279,12 @@ async def ask_owner(
   chat_id: str | None,
   service: str,
   provider: str,
-  files: str = "",
+  details: str = "",
 ) -> dict:
   """Ask the owner about a held action; the ``inputResponses`` entry for it.
 
-  ``files`` lists the files Möbius put into the call, shown first in the
-  preview: the service's own preview may leave them out.
+  ``details`` is what Möbius knows the action sends (its files, a draft's
+  sender), shown first in the preview: the service's own may leave it out.
 
   An unanswered or unaskable request becomes ``{"action": "cancel"}`` so the
   service, not Möbius, decides what a cancelled action returns.
@@ -296,7 +296,7 @@ async def ask_owner(
   # recipient, subject and the email itself) in the chat's quote box. Kept in
   # the question itself so a shell loaded before an update still shows the
   # preview the owner is approving.
-  preview = "\n\n".join(part for part in (files, request.message) if part)
+  preview = "\n\n".join(part for part in (details, request.message) if part)
   body = _card_text(
     request.question,
     f"{service} only does this once you OK it.",
