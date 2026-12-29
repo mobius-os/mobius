@@ -1,5 +1,4 @@
-import { useId } from 'react'
-import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import { lazy, Suspense, useId } from 'react'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import LifecycleIcon from './LifecycleIcon.jsx'
@@ -11,6 +10,16 @@ import { providerInfoFor } from './providerRegistry.jsx'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import Notice from '../ui/Notice.jsx'
+
+// Few chats ever wait for a retry, so its switch (and the library behind it)
+// downloads when one does. If it can't, the browser's own does the same.
+const Switch = lazy(() => import('@openai/apps-sdk-ui/components/Switch').then(
+  ({ Switch: SdkSwitch }) => ({ default: SdkSwitch }),
+  () => ({ default: PlainSwitch }),
+))
+function PlainSwitch({ onCheckedChange, ...props }) {
+  return <input type="checkbox" role="switch" onChange={onCheckedChange} {...props} />
+}
 
 // The single renderer for the error/pause/park card family. MsgContent consumes
 // both persisted blocks and the converted live stream, so source selection
@@ -143,13 +152,15 @@ export function RetryNextRow({ retryAt, autoResumeControl }) {
           <label className="chat__retry-next-label" htmlFor={switchId}>
             {autoResumeControl.saving ? 'Saving…' : 'Auto-continue'}
           </label>
-          <Switch
-            className="chat-policy-switch"
-            id={switchId}
-            checked={!!autoResumeControl.enabled}
-            onCheckedChange={() => autoResumeControl.onToggle()}
-            disabled={!!autoResumeControl.saving}
-          />
+          <Suspense fallback={<span className="chat__retry-switch-space" />}>
+            <Switch
+              className="chat-policy-switch"
+              id={switchId}
+              checked={!!autoResumeControl.enabled}
+              onCheckedChange={() => autoResumeControl.onToggle()}
+              disabled={!!autoResumeControl.saving}
+            />
+          </Suspense>
         </div>
       )}
     </div>

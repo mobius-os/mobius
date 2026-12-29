@@ -2040,11 +2040,22 @@ the clip, `aria-hidden` and the barrier, because it must keep its layout. None
 of them is a property its elements inherit (`visibility`, `pointer-events`,
 `user-select`, `inert`): toggling one of those on the page or a transcript
 restyles every element of every open chat in the first frame of the very gesture
-it serves. The barrier sets `inert` only once Tab is pressed. The browser skips
-the contents of a chat hidden this way, so observers in it report everything as
-out of view: code that acts on such a report ignores it while
-`ChatSurfaceHiddenContext` is true and measures again on return
-(`useViewReports`, `useOffscreenNudge`).
+it serves. The barrier sets `inert` only once a key reaches for them (Tab,
+Select all, find); find opened from the browser's own menu sends no key, so it
+still finds text behind the drawer or a dialog. The browser skips the contents
+of a chat hidden this way, so observers in it report everything as out of view:
+code that acts on such a report ignores it while `ChatSurfaceHiddenContext` is
+true and measures again on return (`useViewReports`, `useOffscreenNudge`).
+
+A gesture must not cost more as the chat grows. A dialog (`useDialogFocus`)
+therefore blocks what it covers the way the drawer does, and makes inert only
+what it leaves in view. Two kinds of style rule break this from anywhere in the
+stylesheet, because the browser applies them to every element under the parent
+of whatever was added or removed: a sibling rule whose left side names no class
+(`li + li`, `:not(.x) + .y`; write `li:not(:first-child)` or name it), and
+`:has()` on an ancestor of something each message has, or on one whose rule ends
+in no name (`.card:has(> .action) > *`; give the card a class).
+`gestureGrowth.test.js` compares a short chat with a long one.
 
 A chat open in both Standard and Builder has a `ChatView` mounted in each, and
 the hidden one is not updated. On a switch the copy leaving hands over what only

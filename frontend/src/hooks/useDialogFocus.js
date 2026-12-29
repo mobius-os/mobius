@@ -21,7 +21,7 @@ export function dialogFocusableElements(container) {
 }
 
 /**
- * Find the branches that must be inert for a dialog with a local modality
+ * Find the branches that must be out of reach for a dialog with a local modality
  * boundary. The boundary itself stays live so sibling panes outside it are
  * never reached by the global modal contract.
  */
@@ -84,6 +84,121 @@ export function releaseInert(element) {
   }
   inertHolds.delete(element)
   element.inert = hold.original
+}
+
+// `aria-hidden` while a dialog covers the element. React sets it on some of the same elements and may
+// rewrite it meanwhile (Back closes the drawer under a sheet), even to the value it already has. The
+// dialog's stays until the last one lets go; the element then returns to what its owner wrote last.
+const hiddenHolds = new WeakMap()
+
+function hideFromScreenReaders(element) {
+  const held = hiddenHolds.get(element)
+  if (held) {
+    held.count += 1
+    return
+  }
+  const hold = { count: 1 }
+  const cover = () => {
+    hold.original = element.getAttribute('aria-hidden')
+    element.setAttribute('aria-hidden', 'true')
+    hold.ownerWrites.takeRecords()
+  }
+  hold.ownerWrites = new MutationObserver(cover)
+  cover()
+  hold.ownerWrites.observe(element, { attributeFilter: ['aria-hidden'] })
+  hiddenHolds.set(element, hold)
+}
+
+function showToScreenReaders(element) {
+  const hold = hiddenHolds.get(element)
+  hold.count -= 1
+  if (hold.count > 0) return
+  hiddenHolds.delete(element)
+  const rewritten = hold.ownerWrites.takeRecords().length > 0
+  hold.ownerWrites.disconnect()
+  if (rewritten) return
+  if (hold.original === null) element.removeAttribute('aria-hidden')
+  else element.setAttribute('aria-hidden', hold.original)
+}
+
+const returnFocus = ({ target, relatedTarget }) => {
+  if (relatedTarget?.isConnected) relatedTarget.focus({ preventScroll: true })
+  else target.blur()
+}
+
+// Keys that leave the dialog without a focus event: Tab, Select all, and the
+// browser's find, which looks through everything not inert.
+const reachesBehind = ({ key, ctrlKey, metaKey }) => (
+  key === 'Tab' || key === 'F3' || ((ctrlKey || metaKey) && /^[afg]$/i.test(key)))
+
+/** The keyboard half of `inert`, paid for only by someone who uses it: see useKeyboardBarrier. */
+export function raiseKeyboardBarrier(blockedElements, takeFocusBack = returnFocus) {
+  let held = null
+  const hold = () => {
+    if (held) return
+    held = blockedElements().filter(Boolean)
+    held.forEach(holdInert)
+  }
+  const onKeyDown = event => { if (reachesBehind(event)) hold() }
+  // A selection could otherwise be extended, or "Select all" run, into what is behind.
+  const onSelection = () => { if (window.getSelection()?.isCollapsed === false) hold() }
+  const onFocusIn = event => {
+    if (blockedElements().some(element => element?.contains(event.target))) takeFocusBack(event)
+  }
+  window.addEventListener('keydown', onKeyDown, true)
+  document.addEventListener('selectionchange', onSelection)
+  window.addEventListener('focusin', onFocusIn)
+  return () => {
+    window.removeEventListener('keydown', onKeyDown, true)
+    document.removeEventListener('selectionchange', onSelection)
+    window.removeEventListener('focusin', onFocusIn)
+    held?.forEach(releaseInert)
+  }
+}
+
+/* Whether something drawn over this element takes every touch meant for it, by
+   asking the browser at nine points of its visible area. When in doubt (nothing
+   of it is visible, or another dialog already holds it inert, which hides it from
+   this question), it counts as in reach. So does a layer that lets touches through,
+   which the browser never reports although its controls may lie over the dialog. */
+function isCovered(element) {
+  if (inertHolds.has(element) || !document.elementFromPoint) return false
+  if (window.getComputedStyle(element).pointerEvents === 'none') return false
+  const { left, top, right, bottom } = element.getBoundingClientRect()
+  const x = [Math.max(left, 0) + 1, Math.min(right, window.innerWidth) - 1]
+  const y = [Math.max(top, 0) + 1, Math.min(bottom, window.innerHeight) - 1]
+  if (!(x[0] <= x[1] && y[0] <= y[1])) return false
+  return [x[0], (x[0] + x[1]) / 2, x[1]].every(px => (
+    [y[0], (y[0] + y[1]) / 2, y[1]].every(py => !element.contains(document.elementFromPoint(px, py)))
+  ))
+}
+
+/* Take everything behind a dialog out of reach; returns how to give it back.
+
+   `inert` does that in one step, but every element below inherits it, so on a
+   chat it restyles every message as the dialog opens and again as it closes. A
+   part the dialog covers cannot be touched anyway: take the focus out of it, hide
+   it from screen readers, keep its app frames still, and leave the keyboard to the
+   barrier. That costs the same however long the chat is. A part still in reach
+   (the header above a dialog in one pane, the pane beside it, a control drawn
+   over every dialog) becomes inert. This is settled once, as the dialog opens, so
+   a dialog that covers a surface keeps covering it with its own backdrop. */
+function blockBehind(elements) {
+  const covered = elements.filter(isCovered)
+  // A frame's own wrapper, so a frame the app swaps in meanwhile is still too.
+  const frames = covered.flatMap(element => (element.tagName === 'IFRAME'
+    ? element : [...element.querySelectorAll('iframe')].map(frame => frame.parentElement)))
+  const inert = new Set([...elements.filter(element => !covered.includes(element)), ...frames])
+  // A dialog with nothing to focus leaves the focus where it was.
+  if (covered.some(element => element.contains(document.activeElement))) document.activeElement.blur()
+  inert.forEach(holdInert)
+  covered.forEach(hideFromScreenReaders)
+  const lowerBarrier = covered.length ? raiseKeyboardBarrier(() => covered) : null
+  return () => {
+    lowerBarrier?.()
+    covered.forEach(showToScreenReaders)
+    inert.forEach(releaseInert)
+  }
 }
 
 function lockBodyScroll() {
@@ -165,7 +280,7 @@ export default function useDialogFocus({
   shouldCloseOnEscapeRef.current = shouldCloseOnEscape
   const inertBoundaryRefRef = useRef(inertBoundaryRef)
   inertBoundaryRefRef.current = inertBoundaryRef
-  // What the open dialog currently blocks: { container, boundaryRef, elements }.
+  // What the open dialog currently blocks: { container, boundaryRef, release }.
   const blockedRef = useRef(null)
 
   useEffect(() => {
@@ -188,8 +303,7 @@ export default function useDialogFocus({
     // modal stops at its explicit boundary, so only the owning surface is
     // blocked and sibling workspace panes remain interactive.
     const boundaryRef = inertBoundaryRefRef.current
-    const blocked = { container, boundaryRef, elements: blockedElements(container, modal, boundaryRef) }
-    blocked.elements.forEach(holdInert)
+    const blocked = { container, boundaryRef, release: null }
     blockedRef.current = blocked
 
     const focusInitial = () => {
@@ -204,7 +318,11 @@ export default function useDialogFocus({
         || container
       target?.focus?.({ preventScroll: true })
     }
-    queueMicrotask(focusInitial)
+    queueMicrotask(() => {
+      // Focus first: a browser refuses to hide the part that holds focus.
+      focusInitial()
+      if (active) blocked.release ??= blockBehind(blockedElements(container, modal, boundaryRef))
+    })
 
     function onKeyDown(event) {
       // One dialog owns each Escape and Tab: the newest one holding the key's
@@ -249,7 +367,7 @@ export default function useDialogFocus({
       document.removeEventListener('keydown', onKeyDown, true)
       const stackIndex = dialogStack.lastIndexOf(stackEntry)
       if (stackIndex !== -1) dialogStack.splice(stackIndex, 1)
-      blocked.elements.forEach(releaseInert)
+      blocked.release?.()
       if (blockedRef.current === blocked) blockedRef.current = null
       if (lockScroll) unlockBodyScroll()
       if (shouldRestoreFocus?.() === false) return
@@ -279,12 +397,12 @@ export default function useDialogFocus({
       .filter(element => !newer.some(entry => element.contains(entry.container)))
     const active = document.activeElement
     const stranded = !!active && !container.contains(active) && next.some(element => element.contains(active))
-    next.forEach(holdInert)
-    blocked.elements.forEach(releaseInert)
-    Object.assign(blocked, { boundaryRef: inertBoundaryRef, elements: next })
     if (stranded && dialogStack.at(-1)?.container === container) {
       const target = initialFocusRef?.current || dialogFocusableElements(container)[0] || container
       target?.focus?.({ preventScroll: true })
     }
+    const releasePrevious = blocked.release
+    Object.assign(blocked, { boundaryRef: inertBoundaryRef, release: blockBehind(next) })
+    releasePrevious?.()
   }, [modal, inertBoundaryRef, initialFocusRef])
 }

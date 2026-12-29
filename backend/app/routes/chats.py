@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import AfterValidator, BaseModel, Field, field_validator
-from sqlalchemy import JSON, Text, and_, case, cast, func, or_, select
+from sqlalchemy import JSON, Text, and_, case, cast, func, or_, select, tuple_, type_coerce
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1215,8 +1215,11 @@ class _DrawerAttention:
     parked = db.query(models.ChatRun.chat_id).filter(
       models.ChatRun.status.in_(("parked", "resume_pending")),
     )
-    if chat_ids is not None:
+    if chat_ids is None:
+      unseen, listed_unseen = chat_failure_activity.all_unseen(db)
+    else:
       parked = parked.filter(models.ChatRun.chat_id.in_(chat_ids))
+      unseen, listed_unseen = chat_failure_activity.unseen_versions(db, chat_ids), set()
     return cls(
       secure_input_chats=secure_input_chats,
       request_chat_ids=request_chat_ids,
@@ -1227,10 +1230,8 @@ class _DrawerAttention:
       # it is the one most worth scoping when the rows are already known.
       helper_chat_ids=background_helper_chat_ids(db, chat_ids),
       park_chat_ids={str(row[0]) for row in parked.distinct().all()},
-      unseen_failures=chat_failure_activity.unseen_versions(db, chat_ids),
-      listed_unseen_failures=(
-        chat_failure_activity.drawer_unseen_chat_ids(db) if chat_ids is None else set()
-      ),
+      unseen_failures=unseen,
+      listed_unseen_failures=listed_unseen,
       goal_chat_ids=goal_handoff_candidate_chat_ids(db),
     )
 
@@ -1252,9 +1253,9 @@ DRAWER_PAGE_SIZE = 60
 _MAX_DRAWER_PAGE_SIZE = 200
 # The position after a page's last row, or absent when nothing follows. Its
 # value is ``<sort stamp>|<chat id>``: the stamp is the row's stored sort time
-# (``activity_at`` falling back to ``updated_at`` in Recents, ``archived_at``
-# in Archived), which the shell compares to its rows to know which part of
-# the list a response covered. The response body stays a plain row list.
+# (``activity_at`` in Recents, ``archived_at`` in Archived), which the shell
+# compares to its rows to know which part of the list a response covered. The
+# response body stays a plain row list.
 CHAT_LIST_NEXT_CURSOR_HEADER = "X-Chat-List-Next-Cursor"
 
 
@@ -1269,7 +1270,8 @@ def _drawer_segment_order(archived: bool):
     return models.Chat.archived_at.is_not(None), cast(models.Chat.archived_at, Text)
   return (
     models.Chat.archived_at.is_(None) & models.Chat.pinned_at.is_(None),
-    cast(func.coalesce(models.Chat.activity_at, models.Chat.updated_at), Text),
+    # The bare column (its stored text), so ix_chats_recents holds the order.
+    type_coerce(models.Chat.activity_at, Text),
   )
 
 
@@ -1295,11 +1297,13 @@ def _drawer_page(
 ) -> tuple[list[str], str | None]:
   """One page of listed drawer rows after ``cursor``, and the cursor after it.
 
-  Reads only the ``ix_chats_drawer_v2`` covering index, in batches, keeping the
-  rows the drawer lists (``listed_in_owner_drawer``). Hidden app and helper
-  chats are most rows, so a page reads past them. A hidden chat that could be
-  waiting on its owner keeps its place in the page (``list_chats`` settles it
-  once running is known), so a later page never drops a surfaced row.
+  Reads only covering indexes, in batches, keeping the rows the drawer lists
+  (``listed_in_owner_drawer``). Recents comes from ``ix_chats_recents``, already
+  in this order, so a page reads its own stretch of the list and never sorts
+  every chat. Hidden app and helper chats are most rows, so a page reads past
+  them. A hidden chat that could be waiting on its owner keeps its place in the
+  page (``list_chats`` settles it once running is known), so a later page never
+  drops a surfaced row.
   """
   scope, sort_at = _drawer_segment_order(archived)
   base = db.query(
@@ -1321,9 +1325,7 @@ def _drawer_page(
   while len(listed) <= limit:
     query = base
     if after is not None:
-      query = query.filter(
-        (sort_at < after[0]) | ((sort_at == after[0]) & (models.Chat.id < after[1])),
-      )
+      query = query.filter(tuple_(sort_at, models.Chat.id) < after)
     rows = query.limit(batch).all()
     listed.extend(row for row in rows if listed_in_owner_drawer(
       row, waiting_on_owner=_owner_waiting_kind(
@@ -1476,11 +1478,10 @@ def list_chats(
   # a `desc()` on a nullable column would put NULL last under our
   # SQLite collation, but making the boolean explicit is clearer and
   # portable.
-  # Drawer projection only, served entirely by the ``ix_chats_drawer_v2``
-  # covering index (migration 0077, which replaces 0067's ``ix_chats_drawer``):
-  # a column read from the row itself would walk past the inline transcript.
-  # A new projected column needs a new migration that replaces the index
-  # under a new name (IF NOT EXISTS matches names only).
+  # Drawer projection only. ``ix_chats_drawer_v2`` (migration 0077) holds every
+  # column, so a long list never visits the chat rows. A new projected column
+  # needs a new migration that replaces the index under a new name (IF NOT
+  # EXISTS matches names only).
   # ``has_messages`` is recomputed from the transcript rows in the same commit
   # as every row change (transcript_rows), so this hot query never reads a
   # transcript.
@@ -1521,15 +1522,12 @@ def list_chats(
     ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
   )
   if scope is not None:
-    # Match the id as an expression, not the bare column: given an id list
-    # SQLite may otherwise choose the primary-key index, whose row reads walk
-    # each chat's inline transcript, instead of scanning the covering index.
-    q = q.filter(cast(models.Chat.id, Text).in_(scope))
+    q = q.filter(models.Chat.id.in_(scope))
   chats = (
     q.order_by(
       models.Chat.pinned_at.is_(None),
       models.Chat.pinned_at.desc(),
-      func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
+      models.Chat.activity_at.desc(),
     )
     .all()
   )

@@ -13,8 +13,9 @@
 // what the server does.
 // `window.outage(true)` makes the backend unreachable; `window.creates` lists
 // the ids New chat asked to create since the page loaded. A test may set, before
-// the page loads, `pin`'s `window.pinGoal` and `window.pinWaits`, and at any time
-// `window.readLatency`. All content is invented.
+// the page loads, `pin`'s `window.pinGoal`, `window.pinWaits` and
+// `window.pinExchanges` (its length), and at any time `window.readLatency`. All
+// content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd } from './ownerFakeServer.js'
 
 const now = Date.now()
@@ -26,7 +27,7 @@ const chat = (id, title, offset) => ({
 const chats = [chat('pin', 'Garden plan', 60000), chat('other', 'Reading list', 120000)]
 const para = 'The beds along the south fence get the most sun, so the tomatoes and peppers go there, with basil between them and the herbs in pots by the steps. '
 const transcripts = { pin: [], other: [] }
-for (let i = 0; i < 8; i += 1) {
+for (let i = 0; i < (window.pinExchanges ?? 8); i += 1) {
   transcripts.pin.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: (now - 3000000 + i * 60000), content: `Plan bed ${i + 1}, please.` })
   transcripts.pin.push({ role: 'assistant', id: `a${i}`, ts: (now - 2990000 + i * 60000), run_ended_ts: (now - 2980000 + i * 60000), blocks: [{ type: 'text', content: para + para }] })
 }

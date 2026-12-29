@@ -1,10 +1,10 @@
 /* People with access (PersonRow.jsx): one card, a divider between people. */
 .share-card { margin-top: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
 [data-theme="dark"] .share-card { background: var(--bg); }
-.share-card > * + * { border-top: 1px solid var(--border); }
+.share-card > :where(:not(:first-child)) { border-top: 1px solid var(--border); }
 .share-people { display: grid; margin: 0; padding: 0; list-style: none; }
 .share-people.share-card { margin-top: 14px; }
-.share-people > li + li { border-top: 1px solid var(--border); }
+.share-people > li:not(:first-child) { border-top: 1px solid var(--border); }
 .share-people > li {
   min-height: 66px; box-sizing: border-box; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center; gap: 12px; padding: 12px 0;
