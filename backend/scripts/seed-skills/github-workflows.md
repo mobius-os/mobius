@@ -189,21 +189,27 @@ posted, whatever the grant says: the result stays private.
   `review_merge`): `publish: true` saves a proposal instead of posting, APPROVE
   for `all_clear` or REQUEST_CHANGES for `needs_you`, plus the same findings as
   a plain comment (`comment_body`). Send `publish: true` for every verdict,
-  findings included. Only the owner submits or discards it, through
-  `POST <run>/verdict` from their own session (an agent bearer is refused), and
-  may send it as the plain comment (`event: "COMMENT"`). A pending, discarded,
+  findings included. Only the owner submits or discards it: in Contribute,
+  through `POST <run>/verdict` from their own session (an agent bearer is
+  refused), or for a core run this chat owns by ticking a `verdict` card
+  ("Chat-approved actions"). Either may send it as the plain comment
+  (`event: "COMMENT"`). A pending, discarded,
   unconfirmed, REQUEST_CHANGES or COMMENT verdict never merges: a comment is
   never an approval. After the owner submits an APPROVE in a merge grant, the
   server resumes the review chat, which re-sends the identical outcome once to
-  run the merge gates.
+  run the merge gates; after a `verdict` card, the apply's `next` names that
+  same step, so do it at once.
 - **`agent_submits_verdict: true`** (Review only, with `propose_verdict`): the
   server submits the proposal right after the agent sends it; if GitHub refuses
   it, it waits for the owner. Only the owner turns it on, by choosing "Agent
   posts" in Contribute's review window: an agent's preview or start that asks
   for it is refused (403), whatever the owner said in chat, so start with
   `propose_verdict` alone. Never for `review_merge`. In a run that has it, send
-  the verdict without showing it or asking in chat first; in a run without it,
-  the proposal waits in Contribute and you do not ask in chat either. When a
+  the verdict without showing it or asking in chat first. In a run without it,
+  a core run this chat owns asks once with the `verdict` card; any other
+  proposal waits in Contribute and you do not ask in chat either. Never paste
+  a Contribute card (a `mobius-app` block) in chat, for a run, a PR or a
+  reminder. When a
   review could not be sent because the PR moved, say so and let the owner start
   the next one there.
 
@@ -351,11 +357,54 @@ even for a PR outside a review run. Say “needs your explicit approval,” not
 “the agent cannot do this.” Do not treat permission to merge one PR as
 permission to close another. Each card shows only the pull request's title,
 its files and lines changed, and what the action itself sends or allows (people asked, an
-exact note, test files added); it pins the exact version and connected GitHub account, and its apply
+exact note, a review's exact words, test files added); it pins the exact version and connected GitHub account, and its apply
 runs the same guarded path as the owner's button.
 
-When the owner already approved the action in this conversation, cite
-their message instead of asking again: add `"owner_message": {"chat_id":
+Submitting a review run's proposed verdict, such as the owner's approval of
+somebody else's PR that a `review_merge` waits for, is the `verdict` card. It
+works only in the core run's own conversation (a run Contribute started keeps
+its Submit there), quotes the review exactly as it will be posted in the
+owner's name, and is asked for by the card alone: a cited message never submits
+a verdict.
+
+Posting a prepared reply to reviewers (Contribute's Respond result) is the
+`respond-post` card, asked from the conversation that saved the result. It
+quotes every reply, the new description and the people asked to review again
+exactly as they go out, names each screenshot and the commits pushed, and pins
+the result, its digest and the account. Its apply saves the same Post decision
+Contribute's own Post button does (so Withdraw and Discard there still apply)
+and returns the one `respond_result.py post` command to run at once: the
+helper spends the approval and keeps its own checks. Only the card approves
+it. A conversation Contribute opened cannot ask for these cards, so a reply
+prepared there is posted with Post in Contribute.
+
+Switching automatic follow-ups on for a pull request Contribute sent, or
+changing how an existing follow pushes, is the `follow` card. It says the push
+mode and that an agent may answer review comments in the owner's name, pins the
+record, the version a first follow covers and the account, and writes the same
+follow-up grant as Contribute's Follow. Only the card approves it.
+
+Sending an update prepared for a pull request followed in ask-before-push
+mode, which otherwise only the owner's own Update PR press sends, is the
+`update` card. It quotes the new title and description exactly as posted,
+names the version pushed and its branch, and pins the exact prepared record
+and the account. Its apply returns that record as `expected_record`: POST it
+unchanged to the record's `update-existing` once from this conversation, which
+then accepts this conversation's agent in place of the owner's press, for that
+record only. A merged-parent successor is not offered; only the card approves
+it.
+
+For a core review run this conversation owns, two more cards replace
+Contribute's buttons (a run Contribute started keeps them). `post-findings`
+posts a finished private review of somebody else's open PR once, as a plain
+comment, quoting it exactly as previewed. `held-verdict` is Post it anyway for
+a review held back because the PR moved: it saves the proposal, worded for the
+version it covered, and sends nothing; then ask once with that proposal's
+`verdict` card. Only their cards approve them.
+
+When the owner already approved any other action in this conversation,
+cite their message instead of asking again (the six cards above refuse a
+citation): add `"owner_message": {"chat_id":
 "<this chat>", "cid": "<the message's cid>"}` (or `"index": <0-based
 transcript position>` instead of `cid`) beside `action` and `payload` in
 step 1. Read this chat (`GET /api/chats/<id>`: its messages carry their
@@ -397,7 +446,18 @@ are reminders only: cite the owner's message in this chat.
    takes an optional `method` (`squash`, `merge` or `rebase`).
    Two actions belong to a takeover run this chat owns and add its `run_id`:
    `repair-push` (`attempt_id` of the proposal, with the predecessor head) and
-   `repair-scope` (the `<run>/repair-scope` body above).
+   `repair-scope` (the `<run>/repair-scope` body above). `verdict` belongs to
+   any core review run this chat owns: its `run_id`, the proposal's `id` as
+   `proposal_id` and its head, plus `"event": "COMMENT"` only when the owner
+   wants the findings sent as a plain comment instead. `respond-post` takes
+   `repo`, `number` and the saved result's `result_id` and `digest`.
+   `follow` takes Contribute's `record_id`, `repo`, `number`, `push_mode`
+   (`auto` or `ask`) and, to start following, the PR's current `head_sha`.
+   `update` takes the `record_id`, `repo`, `number` and the prepared `head_sha`.
+   `post-findings` takes the run's `run_id`, the PR and its reviewed head, and
+   the review's `preview_sha256` (POST the PR and head to
+   `/api/github/review-runs/<run>/post-preview`, which only reads);
+   `held-verdict` takes the `run_id`, the PR and the reviewed head.
 2. Keep the payload and returned approval ID in the owning chat. This creates
    its exact, one-use owner approval and claims the action; do not make another
    approval card. With `owner_message` it is already approved; go to step 3.
@@ -415,7 +475,8 @@ are reminders only: cite the owner's message in this chat.
    when it refused it. A confirmed answer includes the head observed after the
    write; mention if it differs. Finish the claim with the actual outcome. If
    confirmation is lost, check GitHub read-only; never replay an uncertain write.
-   This path grants no review verdict, repair discard, review start or branch
+   This path grants no verdict beyond the run's saved proposal (a `verdict`
+   card posts only that, as worded), no repair discard, review start or branch
    deletion, and one approval never covers another action, PR, head or
    account. With a cited message, exact head pinning, the PR machine,
    GitHub's own merge rules and queue, the account checks and the cross-run
