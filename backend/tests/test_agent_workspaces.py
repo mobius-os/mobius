@@ -191,7 +191,7 @@ def test_two_agents_editing_unrelated_files_both_land_without_anyone_merging(cli
   _step(a)
   assert (a.folder / "README.md").read_text() == "# Team\nFrontend auth by B\n"  # taken in
   credit = {(r.path, r.actor_key, r.display_name) for r in _rows(db, project) if r.actor_key.startswith("agent:")}
-  assert credit == {("app.py", a.actor_key, "Claude"), ("README.md", b.actor_key, "Codex")}
+  assert credit == {("app.py", a.actor_key, "Project agent"), ("README.md", b.actor_key, "Project agent")}
   assert _clashes(db, project) == []
 
 

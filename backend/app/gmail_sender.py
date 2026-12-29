@@ -7,7 +7,8 @@ the draft, sets its From line through the Gmail API with the connection's own
 sign-in. ``update_draft`` keeps the sender a draft already had. An email then
 goes out from that address by sending the draft (``send_message`` with its
 ``draftId``), which Google still holds for the owner's OK. The card that asks
-for it names the draft's sender and files, which the call itself does not.
+for it names the draft's sender and files, which the call itself does not, and
+a draft that changed while the card was open is not sent.
 
 Only an address the owner has set up and verified in Gmail ("Send mail as") is
 accepted, so a mistake is refused before anything is saved.
@@ -30,7 +31,7 @@ from urllib.parse import quote
 import httpx
 
 from app.connection_files import SentFile, owner_summary as files_summary, plain
-from app.connection_managers import CallRefused
+from app.connection_managers import CallRefused, PreparedCall
 
 log = logging.getLogger(__name__)
 
@@ -77,13 +78,11 @@ def describe(name: str, tool: dict) -> dict:
   return tool
 
 
-async def prepare(name: str, arguments: object, headers: dict[str, str]):
-  """``arguments`` for Google, and what to do with its result: a function of
-  the result and fresh headers, or None when the sender needs no change."""
+async def prepare(name: str, arguments: object, headers: dict[str, str]) -> PreparedCall:
   if not isinstance(arguments, dict):
-    return arguments, None
+    return PreparedCall(arguments)
   if name not in DRAFT_TOOLS and name not in _SEND_NOTES:
-    return arguments, None
+    return PreparedCall(arguments)
   wanted = arguments.get(FROM)
   arguments = {key: value for key, value in arguments.items() if key != FROM}
   if name in _SEND_NOTES:
@@ -95,7 +94,9 @@ async def prepare(name: str, arguments: object, headers: dict[str, str]):
         "A draft is sent as it is, without `attachments` given here. Add them to the draft first with "
         "`update_draft`, passing the files it already has again, then send it.",
       )
-    return arguments, None
+    if name == "send_message" and arguments.get("draftId"):
+      return await _sending_draft(arguments, headers)
+    return PreparedCall(arguments)
   if wanted:
     sender = await _own_address(wanted, headers)
   elif name == "update_draft" and arguments.get("draftId"):
@@ -103,37 +104,75 @@ async def prepare(name: str, arguments: object, headers: dict[str, str]):
   else:
     sender = None
   if sender is None:
-    return arguments, None
+    return PreparedCall(arguments)
 
   async def finish(result: dict, headers: dict[str, str]) -> dict:
     return await _set_sender(result, sender, headers)
 
-  return arguments, finish
+  return PreparedCall(arguments, finish=finish)
 
 
-async def owner_summary(name: str, arguments: object, headers: dict[str, str]) -> str:
-  """The sender and files of a draft about to be sent by its id."""
-  if name != "send_message" or not isinstance(arguments, dict) or not arguments.get("draftId"):
-    return ""
+async def _sending_draft(arguments: dict, headers: dict[str, str]) -> PreparedCall:
+  """Sending a draft by its id, with its sender and files for the owner's card.
+
+  It is read before Google is asked, so a change after that is noticed: every
+  save, also in Gmail itself, puts a new message in the draft.
+  """
+  draft_id = str(arguments["draftId"])
   try:
     async with _client(headers) as gmail:
-      draft = await _json(gmail, "GET", _draft(str(arguments["draftId"])), params={"format": "full"})
-  except (httpx.HTTPError, ValueError):
+      draft = await _json(gmail, "GET", _draft(draft_id), params={"format": "full"})
+    message = draft["message"]
+    approved = message["id"]
+  except (httpx.HTTPError, ValueError, KeyError):
     log.warning("a draft could not be read for its approval card", exc_info=True)
-    return "Möbius could not read this draft’s sender and files. Check them in Gmail before you allow it.  "
+    return PreparedCall(arguments, card=(
+      "Möbius could not read this draft’s sender and files, and cannot tell if it changes. "
+      "Check it in Gmail before you allow it.  "
+    ))
   sender = parseaddr(_from_line(draft) or "")[1]
   lines = [f"**From:** {plain(sender)}  "] if sender else []
-  if files := files_summary(_files((draft.get("message") or {}).get("payload") or {})):
+  if files := files_summary(_files(message.get("payload") or {})):
     lines.append(files)
-  return "\n".join(lines)
+
+  async def recheck(headers: dict[str, str]) -> None:
+    try:
+      async with _client(headers) as gmail:
+        now = (await _json(gmail, "GET", _draft(draft_id), params={"format": "minimal"}))["message"]["id"]
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+      log.warning("an approved draft could not be read again", exc_info=True)
+      raise CallRefused(
+        "The owner allowed it, but Gmail did not confirm that the draft is still the one they approved. "
+        "Tell them it was not sent. Check that it is still there, then call send_message again; it asks them again.",
+      ) from exc
+    if now != approved:
+      raise CallRefused(
+        "The owner allowed it, but the draft changed after it was read for their approval. Tell them it was "
+        "not sent. If the change is wanted, call send_message again; it asks them about the draft as it is now.",
+      )
+
+  return PreparedCall(arguments, card="\n".join(lines), recheck=recheck)
 
 
 def _files(part: dict) -> list[SentFile]:
   """The files in one part of an email and the parts inside it."""
   files = [file for inner in part.get("parts") or [] for file in _files(inner)]
-  if name := part.get("filename"):
+  if (name := part.get("filename")) or _is_unnamed_file(part):
+    name = name or "unnamed file"
     files.insert(0, SentFile(name, name, (part.get("body") or {}).get("size") or 0))
   return files
+
+
+def _is_unnamed_file(part: dict) -> bool:
+  """Whether a part without a file name is a file all the same: marked as an
+  attachment, or not text that Gmail shows as the email itself."""
+  disposition = next((
+    str(header.get("value")) for header in part.get("headers") or []
+    if str(header.get("name")).casefold() == "content-disposition"
+  ), "")
+  if disposition.partition(";")[0].strip().casefold() == "attachment":
+    return True
+  return not part.get("parts") and not str(part.get("mimeType") or "text/").startswith(("text/", "multipart/"))
 
 
 async def _own_address(wanted: object, headers: dict[str, str]) -> str:

@@ -262,6 +262,10 @@
   display: block;
   margin: 0;
 }
+/* The scroller is a flex column. A lists section with a height floor
+   (selectListTab) must still be as tall as its rows: squeezed to the floor, it
+   measures short, so the next list switch would lose the scroll position. */
+.drawer__section--lists { flex-shrink: 0; }
 
 
 /* Section headings (Pinned, Recents / Archived) share one level: a step
@@ -996,14 +1000,13 @@
 
 /* ── Empty state ──────────────────────────────────── */
 
-/* SDK EmptyMessage carries its own internal padding + typography.
-   We only tighten the surrounding scope (keep it left-aligned and
-   not centred-block) so the empty hint sits flush with the rest
-   of the list. */
+/* An empty list says so in the rows' own column, where the first row would be. */
 .drawer__empty {
-  padding: 4px 10px 8px;
-  text-align: left;
-  align-items: flex-start;
+  margin: 0;
+  padding: 8px 10px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
 }
 
 .drawer__list-status {
@@ -1253,7 +1256,7 @@
   box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
-/* ── Recents / Archived tabs ──────────────────────── */
+/* ── Chats / Shared / Archived tabs ──────────────── */
 .drawer__tabs {
   gap: 2px;
   padding: 0 6px;

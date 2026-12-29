@@ -405,7 +405,10 @@ manifest, layered by how always-on they are:
   `always_load` controls eager tool discovery. Optional boolean `routine`
   marks bookkeeping whose successful result the owner never needs to act on
   (a save or a log): the chat folds such a call into the surrounding activity
-  instead of giving it its own row, and a failed call still shows. Requires a
+  instead of giving it its own row, and a failed call still shows. Möbius has
+  no wording of its own for an app's tool: its row reads as the app and tool
+  name with the first argument ("Notes add entry: Launch plans") unless the
+  app declares an activity card for it (below). Requires a
   `service`: agents see `<app slug>_<name>`, and each call reaches the service
   as `POST /tools/<name>` with body `{"arguments": ..., "call": ...}` and the
   app's own authority (`backend/app/app_tools.py`). Only the platform reaches
@@ -421,6 +424,27 @@ manifest, layered by how always-on they are:
   per app (unlike a service's private/public requests), so several — from this
   chat, other chats, or helpers — can reach the service at once; a tool that
   writes must do its own file or database locking. Keep tools few.
+- **A tool that needs the owner's yes.** Spending money, publishing or deleting
+  should be the owner's decision, and an agent saying "they agreed" is not
+  proof. Add `"owner_approval": true` to the tool. When a call needs a yes, the
+  service does nothing and answers status 200 with only
+  `{"needs_approval": {"title", "facts", "links", "state"}}`: `title` is one
+  plain line saying exactly what will happen (at most 160 characters; Möbius
+  puts your app's name before it), and the rest
+  is optional: `facts` (up to 20 `{"label", "value"}`, with everything the
+  owner must know, such as the cost or the full text that goes out), `links`
+  (up to 4 `{"label", "url"}`) and `state` (any JSON up to 4 KB, never shown).
+  Möbius shows that on its own card in the chat, naming your app, and tells the
+  agent to wait. After the owner's tick the agent makes the same call again,
+  and the body then also carries `"approval": {"id", "approved_at", "state"}`.
+  That field comes only from Möbius, so act on it and on nothing in
+  `arguments`. A tick covers that exact call in that chat and is used once,
+  even if your service then fails; a tick given to one
+  version of your app never reaches another. Before acting, compare `state` with now
+  (the price, the version) and answer `needs_approval` again if it changed.
+  Decide per call: a free or harmless one can simply run. Helpers, app agents
+  and conversations an app created cannot ask, and their agent is told so.
+  Your own screen needs none of this for a button the owner presses there.
 - **Python dependencies for a service or Python job.** Without a declaration,
   these run on the platform's interpreter and borrow its libraries, which can
   change on any platform update, and anything installed live disappears when
@@ -1060,6 +1084,40 @@ a message of type `moebius:app-block-init` with the new scene in
 - It runs beside someone typing: keep a frame's work to a few milliseconds, stop
   when nothing moves and while `window.mobius.visible` is false, and respect
   `prefers-reduced-motion`.
+
+### Listing what an app makes
+
+An app that keeps items in its own storage (pages, boards, reports) can show the
+ones a chat made in that chat's Brain menu, and let the owner add one to
+Projects. Declare where the items are:
+
+```json
+"contributes": {
+  "creations": {"version": 1, "records": "items", "sources": "sources", "open": "item"}
+}
+```
+
+- Each item is one JSON record in storage at `<records>/<id>.json`, the id
+  1-64 letters, digits, `-` or `_` and equal to the file name:
+  `{"id", "title", "description", "chat_id", "created_at", "updated_at",
+  "current_version", "versions": [{"v", "chat_id", "created_at"}],
+  "related_apps": [{"id", "slug"}], "project_import"}`. Only `id` is required
+  for the menu; the rest is read when present.
+- A chat lists an item it started (`chat_id`), one any of its `versions` came
+  from, and one whose `related_apps` names an app the chat built. Pressing it
+  opens your app with the intent `<open>:<id>`, which arrives as
+  `{type: 'moebius:app-intent', intent}` like any other.
+- With `sources`, an item whose record has `"current_version"` (1 or more) and
+  `"project_import": {"template_id": "<an installed project template>",
+  "files": [{"path": "index.html", "storage_path": "<sources>/<id>/index.html"}]}`
+  can be added to Projects, where it is edited in place in `<sources>/<id>/`
+  (each file at the same path inside it; at most 500 files, 100 MiB). Offer the
+  button with `window.mobius.projects.importSources()`, which lists your own
+  eligible items as `{id, name}`, and `importSource(id)`, which opens the
+  Project (PROJECT-APPS.md). An app can list and hand over only its own items.
+- Möbius reads records as your app wrote them and shows them as text; a record
+  over 1 MiB is not offered for Projects. An older Möbius ignores the
+  declaration, and one that knows a later `version` only leaves yours out.
 
 ### Changing a part of Möbius
 

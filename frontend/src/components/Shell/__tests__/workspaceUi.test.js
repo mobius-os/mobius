@@ -74,7 +74,7 @@ test('the app catalog runs the bounded storage cutover before any app opens', ()
     /const apps = appsQuery\.data \?\? EMPTY_LIST[\s\S]*?useEffect\(\(\) => \{[\s\S]*?for \(const app of apps\) migrateLegacyAppFrameStorage\(app\.id, app\.slug\)[\s\S]*?\}, \[apps\]\)/)
   const checkpoint = shell.slice(
     shell.indexOf('const apps = appsQuery.data ?? EMPTY_LIST'),
-    shell.indexOf('const artifactsAppId'),
+    shell.indexOf('const creationAppsSignature'),
   )
   assert.doesNotMatch(checkpoint, /renderedAppIds/)
 })
@@ -218,9 +218,11 @@ test('drawer lists distinguish loading, error, and confirmed empty data', () => 
   assert.match(shell, /chatsStatus=\{chatsStatus\}/)
   assert.match(drawer, /chatsStatus === 'loading' \|\| appsStatus === 'loading'/)
   assert.match(drawer, /chatsStatus === 'error' \|\| appsStatus === 'error'/)
-  assert.match(drawer, /Loading \{showingArchived \? 'archived chats' : 'recents'\}…/)
-  assert.match(drawer, /\{showingArchived \? 'Archived chats' : 'Recents'\} unavailable\./)
+  assert.match(drawer, /Loading \{listWords\.loading\}…/)
+  assert.match(drawer, /\{listWords\.unavailable\} unavailable\./)
+  assert.match(drawer, /\{listWords\.empty\}/)
   assert.match(drawer, /No archived chats\. Archive one from its menu to file it here\./)
+  assert.match(drawer, /Chats you share show here\. Share one from its menu\./)
   assert.match(drawer, /Nothing recent yet/)
 })
 
@@ -827,13 +829,14 @@ test('selecting a pane restyles its foot, never the transcript above it', () => 
   // the browser recheck every message in both panes on each switch.
   const subjects = [...css.matchAll(/\[data-pane-unselected\]([^{]*)\{/g)].map(([, subject]) => subject.trim())
   assert.deepEqual(subjects, ['.chat__foot:not(:focus-within)'])
-  assert.match(css, /\[data-needs-owner\] \{ --foot-content-opacity: 1; \}/)
+  // A row's brightness only says which chat is selected: none is exempt.
+  assert.equal((css.match(/--foot-content-opacity:/g) || []).length, 1)
   assert.match(css, /@media \(prefers-contrast: no-preference\) \{\s*\[data-pane-unselected\]/)
   const [, rows, spared] = css.match(/:where\(([^)]*)\) > :where\(:not\(([^)]*)\)\) \{\s*opacity: var\(--foot-content-opacity, 1\);/)
   assert.deepEqual(rows.split(', '), ['.chat__progress-rail', '.chat__wait-card', '.chat__wait-line', '.queued',
     '.chat__goal-draft', '.chat__jump-latest', '.chat__pill', '.chat__plus'])
   // The pinned line of an open wait covers the details that scroll under it.
-  assert.deepEqual(spared.split(', '), ['.chat__wait-line', '[role="alert"]'])
+  assert.deepEqual(spared.split(', '), ['.chat__wait-line'])
 })
 
 test('the pane focus action uses one unambiguous accessible state contract', () => {

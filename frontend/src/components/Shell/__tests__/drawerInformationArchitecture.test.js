@@ -245,6 +245,40 @@ test('an ordinary waiting chat keeps its usual Pinned or Recents place', () => {
   assert.deepEqual(result.recents.map(row => row.item.id), ['recent'])
 })
 
+test('a shared chat lists under Shared instead of Chats, newest activity first', () => {
+  const plain = { id: 'plain', has_messages: true, activity_at: '2026-12-20T09:00:00' }
+  const olderShared = { id: 'older-shared', has_messages: true, shared: true, activity_at: '2026-12-19T09:00:00' }
+  const newerShared = { id: 'newer-shared', has_messages: true, shared: true, activity_at: '2026-12-21T09:00:00' }
+
+  const result = buildDrawerSections([plain, olderShared, newerShared], [], [])
+
+  assert.deepEqual(result.recents.map(row => row.item.id), ['plain'])
+  assert.deepEqual(result.shared.map(row => row.item.id), ['newer-shared', 'older-shared'])
+})
+
+test('archiving wins over sharing and a pinned shared chat stays pinned', () => {
+  const archivedShared = {
+    id: 'archived-shared', has_messages: true, shared: true, archived_at: '2026-12-20T08:00:00',
+  }
+  const pinnedShared = {
+    id: 'pinned-shared', has_messages: true, shared: true, pinned_at: '2026-12-01T08:00:00',
+  }
+
+  const result = buildDrawerSections([archivedShared, pinnedShared], [], [])
+
+  assert.deepEqual(result.shared, [])
+  assert.deepEqual(result.recents, [])
+  assert.deepEqual(result.archived.map(row => row.item.id), ['archived-shared'])
+  assert.deepEqual(result.pinned.map(row => row.item.id), ['pinned-shared'])
+})
+
+test('a chat whose sharing stopped returns to Chats', () => {
+  const row = { id: 'was-shared', has_messages: true, shared: false }
+  const result = buildDrawerSections([row], [], [])
+  assert.deepEqual(result.recents.map(entry => entry.item.id), ['was-shared'])
+  assert.deepEqual(result.shared, [])
+})
+
 test('an empty archive is an empty Archived section', () => {
   const result = buildDrawerSections([{ id: 'a', has_messages: true }], [], [])
   assert.deepEqual(result.archived, [])

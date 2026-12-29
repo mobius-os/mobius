@@ -64,7 +64,6 @@ const ACTIVITY_LABELS = new Map([
   ['RestartControl', 'Asking to restart Möbius'],
   ['AppTool', 'Using app tools'],
   ['AppCheck', 'Checking apps'],
-  ['MemoryControl', 'Using Memory'],
   ['ConnectionCheck', 'Checking connections'],
   // Provider-native housekeeping that otherwise shows its raw name.
   ['TaskStop', 'Stopping background work'],
@@ -123,7 +122,6 @@ const PAST_LABELS = new Map([
   ['RestartControl', 'Asked to restart Möbius'],
   ['AppTool', 'Used app tools'],
   ['AppCheck', 'Checked apps'],
-  ['MemoryControl', 'Used Memory'],
   ['ConnectionCheck', 'Checked connections'],
   ['TaskStop', 'Stopped background work'],
   ['TaskCreate', 'Planned'],
@@ -206,7 +204,6 @@ const ACTIVITY_ICONS = new Map([
   ['ReadMore', 'files'],
   ['RestartControl', 'restart'],
   ['AppTool', 'sparkle'],
-  ['MemoryControl', 'memory'],
   ['ConnectionCheck', 'connector'],
   ['TaskStop', 'terminal'],
   ['TaskCreate', 'plan'],
@@ -254,17 +251,13 @@ const CONTROL_TOOLS = new Map([
   ['read_more', 'ReadMore'],
   ['read_goal', 'GoalControl'],
   ['request_deletion_confirmation', 'AskControl'],
-  ['reflection_log_friction', 'NoteControl'],
-  ['memory_search', 'MemoryControl'],
-  ['memory_read', 'MemoryControl'],
-  ['memory_remember', 'MemoryControl'],
   ['google_status', 'ConnectionCheck'],
 ])
 // Controls whose row reads as the activity alone (their input is not a name).
 const CATEGORY_ONLY = new Set([
   'HelperList', 'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'PeerControl',
   'NotifyControl', 'OpenControl', 'AppControl', 'AppCheck', 'NoteControl', 'ScreenControl', 'ReadMore',
-  'MemoryControl', 'ConnectionCheck',
+  'ConnectionCheck',
   // The input is the image prompt; the step reads as the activity alone.
   'ImageGen', 'ImageGenFailed',
   // Provider housekeeping whose input is an id, a patch or a task body.
@@ -313,10 +306,6 @@ const CONTROL_CALLS = new Map([
   ['screenshot', ['Taking a screenshot of', 'Took a screenshot of', 'route']],
   ['read_goal', ['Reading the plan', 'Read the plan']],
   ['request_deletion_confirmation', ['Asking to confirm deletions', 'Asked to confirm deletions']],
-  ['reflection_log_friction', ['Noting friction for Reflection', 'Noted friction for Reflection']],
-  ['memory_search', ['Searching Memory for', 'Searched Memory for', 'query']],
-  ['memory_read', ['Reading Memory notes', 'Read Memory notes']],
-  ['memory_remember', ['Saving to Memory:', 'Saved to Memory:', 'fact']],
   ['google_status', ['Checking the Google connection', 'Checked the Google connection']],
 ])
 

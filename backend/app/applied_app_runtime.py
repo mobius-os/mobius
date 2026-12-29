@@ -228,6 +228,54 @@ def bootstrap_legacy_runtimes(db) -> tuple[int, list[str]]:
   return migrated, warnings
 
 
+def _accepted_manifest(app) -> dict | None:
+  """The manifest frozen with the app's accepted runtime, or None without one."""
+  manifest_path = runtime_root(app) / "mobius.json"
+  if manifest_path.is_symlink() or not manifest_path.is_file():
+    return None
+  with manifest_path.open("rb") as handle:
+    raw = handle.read(MANIFEST_MAX_BYTES + 1)
+  if len(raw) > MANIFEST_MAX_BYTES:
+    raise ManifestContractError("Manifest exceeds the size limit.")
+  manifest = json.loads(raw)
+  return manifest if isinstance(manifest, dict) else None
+
+
+def adopt_accepted_creations(db) -> tuple[int, list[str]]:
+  """Pick up ``contributes.creations`` accepted by a Möbius that did not know it.
+
+  That host left the declaration out of the stored contract, so an app updated
+  before the platform would list nothing until its next update. It grants no
+  access and only an accepted runtime is read. A bad one is retried next boot.
+  """
+  from app import app_contributions, models
+  from app.app_capabilities import CONTRACT_SCHEMA
+  from sqlalchemy.orm.attributes import flag_modified
+
+  adopted = 0
+  warnings: list[str] = []
+  for app in db.query(models.App).all():
+    contract = app.capability_contract
+    if (not isinstance(contract, dict) or contract.get("schema") != CONTRACT_SCHEMA
+        or app_contributions.from_contract(contract)["creations"]):
+      continue
+    try:
+      declared = app_contributions.normalize(_accepted_manifest(app) or {})
+      if not declared or not declared.get("creations"):
+        continue
+      previous_updated = app.updated_at
+      app.capability_contract = {**contract, "contributes": {
+        **app_contributions.from_contract(contract), "creations": declared["creations"]}}
+      app.updated_at = previous_updated
+      flag_modified(app, "updated_at")
+      db.commit()
+      adopted += 1
+    except Exception as exc:
+      db.rollback()
+      warnings.append(f"app {app.id} accepted creations declaration: {exc}")
+  return adopted, warnings
+
+
 def migrate_accepted_service_contracts(db) -> tuple[int, list[str]]:
   """Adopt service declarations accepted by the previous platform version.
 
@@ -253,15 +301,8 @@ def migrate_accepted_service_contracts(db) -> tuple[int, list[str]]:
     ):
       continue
     try:
-      manifest_path = runtime_root(app) / "mobius.json"
-      if manifest_path.is_symlink() or not manifest_path.is_file():
-        continue
-      with manifest_path.open("rb") as handle:
-        raw = handle.read(MANIFEST_MAX_BYTES + 1)
-      if len(raw) > MANIFEST_MAX_BYTES:
-        raise ManifestContractError("Manifest exceeds the size limit.")
-      manifest = json.loads(raw)
-      if not isinstance(manifest, dict) or manifest.get("service") is None:
+      manifest = _accepted_manifest(app)
+      if manifest is None or manifest.get("service") is None:
         continue
       validate_manifest_contract(manifest)
       service = contract_from_manifest(manifest).get("service")

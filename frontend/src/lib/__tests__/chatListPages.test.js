@@ -132,6 +132,22 @@ test('a first read names stale always-shown rows outside its page for a scoped r
   assert.deepEqual(ids(rows), ['boundary', 'finished', 'pin', 'quiet'])
 })
 
+test('a shared chat claims every first read, so one missing from it is checked', () => {
+  const boundary = chat('boundary', 30)
+  const sharedElsewhere = chat('shared', 2, { shared: true })
+  const archivedShared = chat('archived-shared', 3, { shared: true, archived_at: '2026-01-01T00:00:00' })
+
+  const { unverified } = mergeChatListPage([boundary, sharedElsewhere, archivedShared], {
+    segment: 'recents',
+    after: null,
+    next: chatListCursorPosition(cursorAt(boundary)),
+    rows: [boundary],
+    alwaysShown: true,
+  })
+
+  assert.deepEqual(unverified, ['shared'])
+})
+
 test('paging advances from the deepest loaded page, and a first read never rewinds it', () => {
   let recents = chatListPagingAfter(EMPTY_CHAT_LIST_SEGMENT, { first: true, nextCursor: 'c1' })
   assert.deepEqual(recents, { depth: 1, next: 'c1', exhausted: false, loading: false, error: false })

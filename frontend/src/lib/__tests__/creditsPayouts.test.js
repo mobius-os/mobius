@@ -94,12 +94,51 @@ async function openCredits(t, initial = {}) {
   close = observer.subscribe(() => {})
   await flush()
   return {
-    server, withdraw: () => hook.result.current.confirmWithdrawal(terms),
+    client, server, withdraw: () => hook.result.current.confirmWithdrawal(terms),
     check: () => hook.result.current.checkWithdrawal(),
     render: () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
       createElement(AccountCredits, { wallet: hook.result.current }))),
   }
 }
+
+test('a second visit opens with the last wallet, marked as updating, with every money control off', async t => {
+  let release
+  const { client, server, render } = await openCredits(t, { quoted: false })
+  assert.match(render(), /<button(?![^>]*disabled)[^>]*>Withdraw</)
+
+  const visit = () => {
+    const hook = renderHook(useWallet, { queryClient: client, active: true })
+    t.after(() => hook.unmount())
+    return () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(AccountCredits, { wallet: hook.result.current })))
+  }
+  server.holdRead = new Promise(resolve => { release = resolve })
+  const opening = visit()
+  await flush()
+  const meanwhile = opening()
+  assert.match(meanwhile, /£2\.00 in credits available/)
+  assert.match(meanwhile, /Updating…/)
+  assert.match(meanwhile, /<button[^>]*disabled[^>]*>Withdraw</)
+  assert.match(meanwhile, /<button[^>]*disabled[^>]*>Keep as credits</)
+  assert.doesNotMatch(meanwhile, /Add credits|Loading your credits/)
+  release()
+  await flush()
+  assert.doesNotMatch(opening(), /Updating…/)
+  assert.match(opening(), /<button(?![^>]*disabled)[^>]*>Withdraw</)
+
+  // A read that fails ends with the reason, never with the old amounts, and
+  // the next visit has none to show either.
+  server.failure = 'summary'
+  const failing = visit()
+  await flush()
+  assert.match(failing(), /Your credits could not be read/)
+  assert.doesNotMatch(failing(), /£2\.00/)
+  server.holdRead = new Promise(resolve => { release = resolve })
+  const after = visit()
+  assert.match(after(), /Loading your credits/)
+  release()
+  await flush()
+})
 
 for (const failure of ['earnings', 'outage', 'summary']) {
   test(`a failed withdrawal check keeps a read-only retry after ${failure} failure`, async t => {

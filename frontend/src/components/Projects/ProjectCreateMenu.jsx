@@ -319,7 +319,9 @@ export default function ProjectCreateMenu({
 
   async function importSource(source) {
     if (busyKey || sources?.management !== 'linked') return
-    const key = `${source.kind}:${source.id}`
+    const key = source.kind === 'artifact'
+      ? `artifact:${source.catalog_app_id}:${source.id}`
+      : `${source.kind}:${source.id}`
     setBusyKey(key)
     setError('')
     try {
@@ -528,9 +530,9 @@ export default function ProjectCreateMenu({
               <div className="project-create-menu__source-list">
                 {artifactSources.length > 0 && <>
                   <h3>Websites & documents</h3>
-                  {artifactSources.map(source => <button key={`artifact:${source.id}`} type="button" disabled={busyKey != null} onClick={() => void importSource(source)}>
+                  {artifactSources.map(source => <button key={`artifact:${source.catalog_app_id}:${source.id}`} type="button" disabled={busyKey != null} onClick={() => void importSource(source)}>
                     <span className="project-create-menu__icon" aria-hidden="true"><ProjectTypeIcon value={{ kind: source.template_kind }} size={19} /></span>
-                    <span><strong>{busyKey === `artifact:${source.id}` ? 'Adding…' : source.name}</strong><small>{source.description || 'Manage existing builder work'}</small></span>
+                    <span><strong>{busyKey === `artifact:${source.catalog_app_id}:${source.id}` ? 'Adding…' : source.name}</strong><small>{source.description || 'Manage existing builder work'}</small></span>
                   </button>)}
                 </>}
                 {appSources.length > 0 && <>

@@ -1,7 +1,8 @@
 /* One-use secure input with a durable prompt-only receipt. */
 
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { ChatGuestContext } from './chatGuestContext.js'
 import './SecureInputCard.css'
 
 
@@ -95,7 +96,7 @@ export function SecureFields({ fields, disabled }) {
 
 
 /** The settled form: each prompt with what happened to it, never a value. */
-export function SecureReceipts({ fields, status }) {
+export function SecureReceipts({ fields, status, pendingLabel = 'Not provided' }) {
   return (
     <div className="secure-card__receipts" role="status">
       {(fields || []).map(field => (
@@ -104,7 +105,7 @@ export function SecureReceipts({ fields, status }) {
             <span className="secure-card__receipt-lock" aria-hidden="true" />
             <span>{field.label}</span>
           </span>
-          <strong>{secureSettledLabel(status) || 'Not provided'}</strong>
+          <strong>{secureSettledLabel(status) || pendingLabel}</strong>
         </div>
       ))}
     </div>
@@ -211,12 +212,17 @@ export function useSecureSubmission({
 }
 
 
-export default function SecureInputCard({ block, chatId, interactive = false }) {
+export default function SecureInputCard({ block, chatId, interactive: offered = false }) {
+  // A shared chat's guest sees the owner's request but never a form for it.
+  const guest = useContext(ChatGuestContext)
+  const interactive = offered && !guest
   const [localStatus, setLocalStatus] = useState(block.status || 'pending')
   const reveal = block.mode === 'reveal'
   const blockStatus = block.status || 'pending'
   const status = blockStatus === 'pending' ? localStatus : blockStatus
   const open = status === 'pending' && interactive
+  // While the turn waits on it; an old one shows the ordinary receipt.
+  const ownersToEnter = guest && offered && status === 'pending'
   const {
     formRef, submitting, cancelling, error, setError, submit, cancel,
   } = useSecureSubmission({
@@ -308,12 +314,13 @@ export default function SecureInputCard({ block, chatId, interactive = false }) 
           </div>
         </form>
       ) : (
-        <SecureReceipts fields={block.fields} status={status} />
+        <SecureReceipts fields={block.fields} status={status}
+          pendingLabel={ownersToEnter ? 'For the owner' : undefined} />
       )}
 
       {block.outcome && <p className="secure-card__description" role="status">{block.outcome}</p>}
       <p className="secure-card__foot">
-        {reveal
+        {ownersToEnter ? 'Only the chat’s owner can enter this' : reveal
           ? (open
               ? 'Explicit reveal sends values to AI; Möbius omits them from its transcript.'
               : status === 'failed'

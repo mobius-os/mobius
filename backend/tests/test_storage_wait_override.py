@@ -139,7 +139,7 @@ def test_only_the_installation_owner_may_continue_below_the_storage_floor(
   client, db, chat, monkeypatch, caller,
 ):
   from app.browser_access import BrowserLineage
-  from app.deps import Principal, get_chat_view_principal
+  from app.deps import Principal, _chat_view_principal
   from app.main import app
 
   park(db, chat)
@@ -154,7 +154,8 @@ def test_only_the_installation_owner_may_continue_below_the_storage_floor(
     fields["browser"] = BrowserLineage("guest-grant", "guest-session")
   principal = Principal(owner=owner, app_id=fields.pop("app_id", None), **fields)
   monkeypatch.setattr("app.routes.chats_stream.run_chat", capture)
-  monkeypatch.setitem(app.dependency_overrides, get_chat_view_principal, lambda: principal)
+  # The resolved principal under every chat-view dependency (with or without guests).
+  monkeypatch.setitem(app.dependency_overrides, _chat_view_principal, lambda: principal)
   response = client.post(f"/api/chats/{chat.id}/messages", json={
     "content": "", "cid": "guest-control", "continuation": "manual",
     "resume_run_id": "waiting-run", "allow_low_storage": True,

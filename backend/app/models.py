@@ -571,6 +571,11 @@ class ChatRun(Base):
   # distinguish a fresh provider context from a resumed one without relying on
   # Chat.session_id, which is only the latest pointer.
   provider_session_id = Column(String(128), nullable=True, default=None)
+  # True only for a turn that is guests' alone in a shared chat (no owner row,
+  # Goal, wait, app or schedule): the only turn a guest's Stop may end. The
+  # writer decides it from the starting rows and clears it when anyone else's
+  # message is steered in.
+  started_by_guests = Column(Boolean, nullable=True, default=None)
   # Provider-neutral per-turn totals. `input_tokens` means total context
   # processed for the turn, including cached input; the cache columns split
   # that total where the provider exposes the distinction. Raw/provider-
@@ -1133,6 +1138,13 @@ class ChatEmbedGrant(Base):
   app_nonce = Column(String(64), nullable=True)
   project_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=True, index=True,
+  )
+  # Or a shared chat's guest (``chat_shares``), writing in the owner's own
+  # chat. Added by migration 0145_chat_embed_guest_member; every embed check
+  # tests it first, so a guest's grant is never read as the owner's reader view.
+  chat_share_member_id = Column(
+    String(64), ForeignKey("chat_share_members.id", ondelete="CASCADE"),
     nullable=True, index=True,
   )
   chat_id = Column(
@@ -1842,6 +1854,126 @@ class ProjectSharedChat(Base):
     String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
   )
   shared_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ChatShare(Base):
+  """One of the owner's ordinary chats she shared with people or by link.
+
+  The row stays after sharing stops: it records that the chat has had other
+  people in it, so its messages keep naming their authors to the agent
+  (``chat_authors``). Whether the chat is listed under Shared is derived from
+  its live members and link (``chat_shares.is_live``). A new table, so
+  ``create_all`` adds it.
+  """
+
+  __tablename__ = "chat_shares"
+
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
+  )
+  # The owner's @handle when she first shared it, so attributing her messages
+  # never needs the account service on the send path.
+  owner_handle = Column(String(32), nullable=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  # The public read-only link: only its digest is kept. Turning the link off
+  # clears both; turning it on again mints a new one.
+  link_id = Column(String(64), nullable=True)
+  link_token_hash = Column(String(64), nullable=True, unique=True, index=True)
+  link_enabled_at = Column(DateTime, nullable=True)
+
+
+class ChatShareMember(Base):
+  """One person invited to write in a shared chat (``chat_shares``).
+
+  Not a project member: a guest writes in the owner's own chat with her own
+  agent. ``removed_at`` is terminal; inviting the same person again makes a
+  new row. A new table, so ``create_all`` adds it.
+  """
+
+  __tablename__ = "chat_share_members"
+
+  id = Column(String(64), primary_key=True)
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  # "@handle" as the directory knows it (lowercase, validated), or a label
+  # for a person who joined by a one-use link.
+  handle = Column(String(32), nullable=False)
+  # "handle": delivered to their Möbius. "link": a one-use join link.
+  kind = Column(String(16), nullable=False, default="handle")
+  invited_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  # Cleared when someone whose pass ended is invited again.
+  joined_at = Column(DateTime, nullable=True)
+  # Until when their newest guest pass works, and the owner's sign-in epoch it
+  # was made under (chat_shares.issue_pass, has_pass).
+  pass_expires_at = Column(DateTime, nullable=True)
+  pass_owner_epoch = Column(Integer, nullable=True)
+  removed_at = Column(DateTime, nullable=True, index=True)
+  # Set when the person left by themselves (their Möbius told this one);
+  # removed_at is set too. The sheet shows them as having left until the
+  # owner clears the row.
+  left_at = Column(DateTime, nullable=True)
+
+
+class ChatShareInvite(Base):
+  """A one-use invitation for one ``ChatShareMember``; only its digest is kept.
+
+  Redeeming it (``chat_shares.redeem``) marks the member joined and returns
+  a chat-only guest pass. The invitee's Möbius sends a key it saved before
+  trying, so a retry after a lost answer gets a fresh pass for the same
+  member, while a leaked secret alone finds the invitation spent. A new
+  table, so ``create_all`` adds it.
+  """
+
+  __tablename__ = "chat_share_invites"
+
+  id = Column(String(64), primary_key=True)
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  member_id = Column(
+    String(64), ForeignKey("chat_share_members.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  token_hash = Column(String(64), nullable=False, unique=True, index=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  expires_at = Column(DateTime, nullable=False)
+  consumed_at = Column(DateTime, nullable=True)
+  revoked_at = Column(DateTime, nullable=True)
+  redeem_key_hash = Column(String(64), nullable=True)
+  # The owner's sign-in epoch at redemption: signing out everywhere ends replay.
+  owner_epoch = Column(Integer, nullable=True)
+
+
+class ReceivedChatInvite(Base):
+  """A chat someone shared with this owner by handle, delivered by their Möbius.
+
+  The sender's host was confirmed as one of their handle's deployments and
+  asked to describe the invitation (``routes/chat_invites``). The one-use
+  secret, the redeem key and, once accepted, the chat-only guest pass are
+  sealed; the pass never leaves this server (the relay mints sessions with
+  it). A new table, so ``create_all`` adds it.
+  """
+
+  __tablename__ = "received_chat_invites"
+
+  id = Column(String(64), primary_key=True)
+  # sha256 of "<from_host>\n<secret>": one row per delivered invitation.
+  delivery_key = Column(String(64), nullable=False, unique=True, index=True)
+  from_handle = Column(String(32), nullable=False)
+  from_host = Column(String(253), nullable=False)
+  chat_title = Column(String(256), nullable=False)
+  invite_secret_sealed = Column(Text, nullable=True)
+  redeem_key_sealed = Column(Text, nullable=True)
+  received_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  expires_at = Column(DateTime, nullable=False)
+  # pending -> accepted | declined. Leaving deletes the row.
+  status = Column(String(16), nullable=False, default="pending", index=True)
+  responded_at = Column(DateTime, nullable=True)
+  remote_chat_id = Column(String(64), nullable=True)
+  pass_sealed = Column(Text, nullable=True)
 
 
 class AgentRelayGrant(Base):
@@ -2933,49 +3065,10 @@ class ThinkingTrace(Base):
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
 
 
-class ReviewerAutomationGrant(Base):
-  """Owner-approved bounds for one Reviewer's automatic public comments.
-
-  The mini-app settings are agent-writable app data, so they cannot authorize
-  a GitHub write. This platform-owned row is the durable grant and the shared
-  counter state used to serialize daily and per-PR limits.
-
-  Normal startup's ``create_all`` adds these new tables on both fresh and
-  existing installations. No existing table needs an ``ALTER`` migration.
-  """
-
-  __tablename__ = "reviewer_automation_grants"
-
-  app_id = Column(Integer, ForeignKey("apps.id"), primary_key=True)
-  enabled = Column(Boolean, nullable=False, default=True)
-  repositories_json = Column(JSON, nullable=False, default=list)
-  guide_hash = Column(String(64), nullable=False)
-  max_rounds_per_pr = Column(Integer, nullable=False, default=5)
-  daily_post_ceiling = Column(Integer, nullable=False, default=12)
-  daily_window = Column(String(10), nullable=True, default=None)
-  daily_posts_used = Column(Integer, nullable=False, default=0)
-  rounds_json = Column(JSON, nullable=False, default=dict)
-  granted_at = Column(DateTime, nullable=True, default=None)
-  updated_at = Column(DateTime, nullable=True, default=None)
-
-
-class ReviewerAutomationPost(Base):
-  """Exactly-once public-comment claim and outcome for one review identity."""
-
-  __tablename__ = "reviewer_automation_posts"
-
-  app_id = Column(Integer, ForeignKey("apps.id"), primary_key=True)
-  identity = Column(String(64), primary_key=True)
-  repository = Column(String(256), nullable=False)
-  pr_number = Column(Integer, nullable=False)
-  head_sha = Column(String(64), nullable=False)
-  base_sha = Column(String(64), nullable=False)
-  guide_hash = Column(String(64), nullable=False)
-  status = Column(String(16), nullable=False)
-  github_url = Column(String(1024), nullable=True, default=None)
-  error = Column(String(500), nullable=True, default=None)
-  claimed_at = Column(DateTime, nullable=True, default=None)
-  posted_at = Column(DateTime, nullable=True, default=None)
+# Retired Reviewer automatic comments leave the ``reviewer_automation_grants``
+# and ``reviewer_automation_posts`` tables unmapped but in place: the previous
+# release still maps them, and another installation may hold rows. Drop them
+# only once no rollback target maps them.
 
 
 class ContributionAutopilot(Base):

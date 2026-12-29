@@ -1,6 +1,7 @@
 /* A finished reply's one block (activityGrouping.foldFinishedReply): a quiet
    line saying how long the agent worked, and under it, once opened, all the
-   work in the order it happened. */
+   work in the order it happened. Someone the chat is shared with isn't sent the
+   steps: the line opens on the notes between them, if there are any. */
 import { useId } from 'react'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
 import { replyFoldLabel } from './activityGrouping.js'
@@ -18,7 +19,7 @@ export default function ReplyFoldLine({ plan, open, onToggle, children }) {
             ariaLabel={label}
             displayState="done"
             iconKind="work"
-            interactive
+            interactive={plan.opens}
             open={open}
             controlsId={bodyId}
             onToggle={event => {
@@ -30,7 +31,7 @@ export default function ReplyFoldLine({ plan, open, onToggle, children }) {
           />
         </div>
       </div>
-      <ul id={bodyId} className="chat__reply-fold-body" hidden={!open}>{open && children}</ul>
+      {plan.opens && <ul id={bodyId} className="chat__reply-fold-body" hidden={!open}>{open && children}</ul>}
     </>
   )
 }

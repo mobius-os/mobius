@@ -677,14 +677,15 @@ def validate_agent_tools(tools, *, has_service: bool) -> None:
       {"name", "description", "input_schema"} <= set(tool)
       <= {
         "name", "description", "input_schema", "always_load", "routine",
-        "result_independent",
+        "owner_approval", "result_independent",
       }
     ):
       _fail(
         f"Manifest `{field}` must contain `name`, `description`, and "
-        "`input_schema`, and optionally `always_load` and `routine`."
+        "`input_schema`, and optionally `always_load`, `routine` and "
+        "`owner_approval`."
       )
-    for flag in ("always_load", "routine"):
+    for flag in ("always_load", "routine", "owner_approval"):
       if not isinstance(tool.get(flag, False), bool):
         _fail(f"Manifest `{field}.{flag}` must be true or false.")
     # Retired: `result_independent` once routed calls through a hidden reply

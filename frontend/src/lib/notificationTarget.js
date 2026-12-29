@@ -20,6 +20,7 @@
 //   /shell/?settings[=<section>]            → { view: 'settings', section }
 //   /shell/?project=<id>                    → { view: 'project', projectId }
 //   /shell/?projects=1                      → { view: 'projects' }
+//   /shell/?drawer=shared                   → { view: 'shared-chats' }
 //
 // A settings target only navigates. Its section is narrowed to the known ids
 // (settingsSections.js); an unknown one opens Settings with no focus, so a
@@ -92,6 +93,8 @@ export function parseNotificationTarget(target) {
     const project = params.get('project')
     if (project && ID_RE.test(project)) return { view: 'project', projectId: project }
     if (params.get('projects') === '1') return { view: 'projects' }
+    // The sidebar's Shared list, where invitations to other people's chats wait.
+    if (params.get('drawer') === 'shared') return { view: 'shared-chats' }
     return null
   }
 

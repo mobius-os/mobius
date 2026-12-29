@@ -153,18 +153,19 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
 /* The foot says the same: in a pane that is not selected, the composer and the
    rows around it (Goal and build progress, helpers, waits, queued messages, the
    jump arrow) dim what they hold, so the bright foot is where typing goes. Only
-   the contents dim: the cards behind them do not change. What asks for the owner
-   (a row marked data-needs-owner, an alert, question nudges, a lost connection,
-   prompts) keeps full strength, and so does a foot that holds focus.
+   the contents dim: the cards behind them do not change. A row's brightness says
+   only which chat is selected, so one that needs the owner dims with the rest and
+   says so in words. Question and resume nudges, the connection notice and the
+   prompts and progress below the rows are not in this list. A foot that holds
+   focus keeps full strength.
    A wait's line pins over its open details, so what it holds dims and its own
    background stays solid.
    The strength is inherited from the foot, so selecting a pane restyles its
    foot and never its whole transcript. */
 @media (prefers-contrast: no-preference) {
   [data-pane-unselected] .chat__foot:not(:focus-within) { --foot-content-opacity: 0.6; }
-  [data-needs-owner] { --foot-content-opacity: 1; }
 }
-:where(.chat__progress-rail, .chat__wait-card, .chat__wait-line, .queued, .chat__goal-draft, .chat__jump-latest, .chat__pill, .chat__plus) > :where(:not(.chat__wait-line, [role="alert"])) {
+:where(.chat__progress-rail, .chat__wait-card, .chat__wait-line, .queued, .chat__goal-draft, .chat__jump-latest, .chat__pill, .chat__plus) > :where(:not(.chat__wait-line)) {
   opacity: var(--foot-content-opacity, 1);
 }
 

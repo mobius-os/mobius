@@ -1212,16 +1212,16 @@ async def _managed_call(
     with SessionLocal() as db:
       snapshot = await _attach_oauth_token(db, connector_id, snapshot)
     echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
-  finish = None
+  prepared = connection_managers.PreparedCall(None)
   if service is not None and service.adapter is not None and isinstance(message.get("params"), dict):
     try:
-      arguments, finish = await service.adapter.prepare(
+      prepared = await service.adapter.prepare(
         tool, message["params"].get("arguments"), _service_headers(snapshot),
       )
     except connection_managers.CallRefused as exc:
       return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
     if "arguments" in message["params"]:
-      message["params"] = {**message["params"], "arguments": arguments}
+      message["params"] = {**message["params"], "arguments": prepared.arguments}
   for round_number in range(confirmations.MAX_CONFIRMATION_ROUNDS + 1):
     # After any wait on the owner, the call goes out only if its turn is
     # still the chat's live one, checked last, just before it is sent.
@@ -1239,7 +1239,7 @@ async def _managed_call(
     )
     held = confirmations.parse_input_required(rpc.get("result")) if rpc else None
     if held is None or round_number == confirmations.MAX_CONFIRMATION_ROUNDS:
-      finished = finish is not None and rpc is not None and isinstance(rpc.get("result"), dict)
+      finished = prepared.finish is not None and rpc is not None and isinstance(rpc.get("result"), dict)
       if finished:
         # Sending a large file may have used up the access token.
         try:
@@ -1251,7 +1251,7 @@ async def _managed_call(
             "Do not run it again without checking what it saved."
           ))
         echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
-        rpc["result"] = await finish(rpc["result"], _service_headers(snapshot))
+        rpc["result"] = await prepared.finish(rpc["result"], _service_headers(snapshot))
       if rpc is not None and (round_number or finished):
         # A replay carried its own JSON-RPC id; answer under the provider's.
         rpc["id"] = original_id
@@ -1263,17 +1263,12 @@ async def _managed_call(
         headers=headers,
       )
     held_request, state = held
-    details = connection_files.owner_summary(files)
-    if service is not None and service.adapter is not None:
-      details += await service.adapter.owner_summary(
-        tool, message["params"].get("arguments"), _service_headers(snapshot),
-      )
     answer = await confirmations.ask_owner(
       held_request,
       chat_id=chat_id,
       service=snapshot.name or "This connection",
       provider=manager.connection,
-      details=details,
+      details=connection_files.owner_summary(files) + prepared.card,
     )
     waited = True
     # The owner may have disconnected while deciding, and the access token may
@@ -1285,6 +1280,11 @@ async def _managed_call(
       snapshot = await _attach_oauth_token(db, connector_id, snapshot)
     if snapshot.secret != previous_secret:
       echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+    if prepared.recheck is not None and held_request.allowed_by(answer):
+      try:
+        await prepared.recheck(_service_headers(snapshot))
+      except connection_managers.CallRefused as exc:
+        return _tool_error(original_id, f"{exc} Nothing was sent.")
     message["params"] = confirmations.replay_params(
       message["params"], state, held_request.field, answer,
     )

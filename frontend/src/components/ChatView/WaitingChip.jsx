@@ -126,9 +126,9 @@ function HandoffNotes({ unlistedHelpers, automatic }) {
 
 // Many handoffs fold into one line of calm counts; opening it lists every row
 // above it, grouped by who acts next, inside the foot's own scroll.
-function HandoffSummary({ label, needsYou, open, onToggle }) {
+function HandoffSummary({ label, open, onToggle }) {
   return (
-    <section className="chat__wait-card chat__handoff-summary" data-needs-owner={needsYou ? '' : undefined} aria-label="In progress">
+    <section className="chat__wait-card chat__handoff-summary" aria-label="In progress">
       <button type="button" className="chat__wait-summary" title={label}
         aria-expanded={open} aria-label={`${open ? 'Collapse' : 'Expand'} in-progress work: ${label}`}
         onPointerDown={event => event.preventDefault()}
@@ -140,17 +140,20 @@ function HandoffSummary({ label, needsYou, open, onToggle }) {
   )
 }
 
-function ResourceCard({ resourcePause, handoff, expanded, onToggle, onRevealRecovery }) {
+function ResourceCard({ resourcePause, handoff, expanded, onToggle, onRevealRecovery, onRevealQuestion }) {
   const presentation = resourcePausePresentation(resourcePause, handoff)
+  // The link leads to what the owner has to do: the open question, or the
+  // saved recovery card.
+  const [label, reveal] = presentation.answerNeeded ? ['View question', onRevealQuestion] : ['View recovery', onRevealRecovery]
   return (
     <WaitingCard
       expanded={expanded}
       onToggle={onToggle}
       ariaLabel="resource handoff details"
-      action={presentation.manual && onRevealRecovery ? { label: 'View recovery', onClick: onRevealRecovery } : null}
+      action={presentation.manual && reveal ? { label, onClick: reveal } : null}
       needsYou={presentation.manual}
-      title={`${presentation.summary} — ${presentation.next}`}
-      text={presentation.summary}
+      title={[presentation.cause, presentation.next].filter(Boolean).join(' — ')}
+      text={presentation.rowText}
       meta={presentation.next}
       rows={[
         { label: 'Waiting on', value: presentation.pressure },
@@ -200,6 +203,7 @@ export default memo(function WaitingChip({
   chatId,
   onCancel,
   onRevealRecovery,
+  onRevealQuestion,
 }) {
   // Rows move to a new parent when the stack folds into its summary or a row
   // changes group, and React remounts a row whose parent changed. So what the
@@ -252,6 +256,7 @@ export default memo(function WaitingChip({
             resourcePause={resourcePause}
             handoff={handoff}
             onRevealRecovery={onRevealRecovery}
+            onRevealQuestion={onRevealQuestion}
             expanded={!!opened.resource}
             onToggle={() => toggle('resource')}
           />
@@ -277,7 +282,6 @@ export default memo(function WaitingChip({
           </FootRise>
           <HandoffSummary
             label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
-            needsYou={waits.some(waitNeedsOwner)}
             open={listOpen}
             onToggle={toggleList}
           />

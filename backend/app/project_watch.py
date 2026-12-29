@@ -107,7 +107,7 @@ def look(project_id: str, chat_id: str) -> bool:
   files. True when a change was recorded."""
   from app import models
   from app.database import SessionLocal
-  from app.project_activity import append_project_change
+  from app.project_activity import PROJECT_AGENT, append_project_change
   from app.routes.projects import _project_root, _publish_project_change
 
   with SessionLocal() as db:
@@ -122,12 +122,9 @@ def look(project_id: str, chat_id: str) -> bool:
       and _fingerprints.get(project_id) == current
     ):
       return False
-    chat = db.get(models.Chat, chat_id)
     row = append_project_change(
       db, project_id=project_id, kind="agent_edited", path=None,
-      actor_key=f"agent:{chat_id}",
-      display_name=(chat.title if chat and chat.title else "Project agent"),
-      builds=False,
+      actor_key=f"agent:{chat_id}", display_name=PROJECT_AGENT, builds=False,
     )
     db.commit()
     # Only a durable change can serve as the next look’s baseline, and only

@@ -29,6 +29,7 @@ class FakeGoogle:
     self.calls = []      # what the MCP server was asked
     self.requests = []   # (method, path) at the Gmail API
     self.raw = None
+    self.more_parts = []
     self.thread = "thread-1"
     self.version = 0
     self.auth = set()
@@ -79,11 +80,13 @@ class FakeGoogle:
         self.raw = email.partition(b"\r\n\r\n")[2].removesuffix(b"\r\n")
       return httpx.Response(200, json=self.message())
     assert path == "/gmail/v1/users/me/drafts/draft-1"
+    if request.url.params["format"] == "minimal":
+      return httpx.Response(200, json=self.message())
     if request.url.params["format"] == "full":
       return httpx.Response(200, json=self.message(payload={
         "headers": [{"name": "From", "value": self.sender}], "filename": "",
         "parts": [{"filename": "", "parts": [{"filename": "", "body": {"size": 9}}]},
-                  {"filename": "report.pdf", "body": {"attachmentId": "a1", "size": 2048}}],
+                  {"filename": "report.pdf", "body": {"attachmentId": "a1", "size": 2048}}, *self.more_parts],
       }))
     if request.url.params["format"] == "raw":
       return httpx.Response(200, json=self.message(raw=base64.urlsafe_b64encode(self.raw).decode().rstrip("=")))
@@ -245,13 +248,19 @@ def test_a_name_cannot_add_a_header(db, google, tool, arguments):
   assert google.sender.endswith(f"<{ALIAS}>")
 
 
+class Cards(list):
+  answer = "ALLOW_ONCE"
+  while_open = staticmethod(lambda: None)
+
+
 @pytest.fixture
 def cards(monkeypatch):
-  asked = []
+  asked = Cards()
 
   async def ask_in_chat(chat_id, question):
     asked.append(question["question"])
-    return "ALLOW_ONCE"
+    asked.while_open()
+    return asked.answer
 
   monkeypatch.setattr(confirmations, "_ask_in_chat", ask_in_chat)
   monkeypatch.setattr(confirmations, "running_turn", lambda chat_id: ("sink", 1))
@@ -273,6 +282,56 @@ def test_the_card_says_so_when_the_draft_cannot_be_read(db, google, cards):
   google.fail[("GET", "/drafts/draft-1")] = 500
   _call(db, "send_message", {"draftId": "draft-1"})
   assert "could not read this draft’s sender and files" in cards[0]
+  assert len(google.calls) == 2  # sent, once the owner allowed it
+
+
+@pytest.mark.parametrize("part, listed", [
+  ({"mimeType": "text/plain", "headers": [{"name": "content-disposition", "value": "Attachment"}]}, True),
+  ({"mimeType": "application/pdf"}, True),
+  ({"mimeType": "text/html", "headers": [{"name": "Content-Disposition", "value": "inline"}]}, False),
+])
+def test_the_card_lists_a_file_without_a_name(db, google, cards, part, listed):
+  google.save(ALIAS)
+  google.more_parts = [{**part, "filename": "", "body": {"size": 3072}}]
+  _call(db, "send_message", {"draftId": "draft-1"})
+  assert ("> **File:** `unnamed file` (3 KB)" in cards[0]) == listed
+  assert cards[0].count("**File:**") == 1 + listed
+
+
+@pytest.mark.parametrize("why, says", [("changed", "the draft changed"), ("unreadable", "did not confirm")])
+def test_a_draft_that_may_have_changed_while_the_owner_decided_is_not_sent(db, google, cards, why, says):
+  google.save(ALIAS)
+  cards.while_open = (
+    (lambda: google.save(MAIN)) if why == "changed"
+    else (lambda: google.fail.update({("GET", "/drafts/draft-1"): 500}))
+  )
+  result = _call(db, "send_message", {"draftId": "draft-1"})
+  assert result["isError"] is True
+  assert says in result["content"][0]["text"] and "Nothing was sent" in result["content"][0]["text"]
+  assert len(google.calls) == 1  # held, never repeated
+
+
+def test_a_change_before_the_card_is_noticed_too(db, google, cards, monkeypatch):
+  google.save(ALIAS)
+  held = google.mcp
+
+  def changed_meanwhile(body):
+    google.save(MAIN)
+    return held(body)
+
+  monkeypatch.setattr(google, "mcp", changed_meanwhile)
+  assert _call(db, "send_message", {"draftId": "draft-1"})["isError"] is True
+  assert len(google.calls) == 1
+
+
+@pytest.mark.parametrize("label, answer", [
+  ("DENY_ONCE", {"action": "accept", "content": {"choice": "DENY_ONCE"}}), (None, {"action": "cancel"}),
+])
+def test_a_refusal_or_no_answer_reaches_google_even_if_the_draft_changed(db, google, cards, label, answer):
+  google.save(ALIAS)
+  cards.answer, cards.while_open = label, lambda: google.save(MAIN)
+  _call(db, "send_message", {"draftId": "draft-1"})
+  assert google.calls[-1]["inputResponses"] == {"choice": answer}
 
 
 @pytest.mark.parametrize("tool, arguments, says", [
