@@ -832,6 +832,32 @@ def test_app_cannot_take_platform_owned_skill_basename(
   assert "contributing.md" not in _sidecar()
 
 
+def test_an_app_keeps_its_skill_when_the_platform_later_seeds_that_basename(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """A basename the platform starts shipping (Connect's connect.md) stays with
+  the app that already owns it: its updates still land, so an installed app's
+  instructions never go stale, and the seed waits for the app to release it."""
+  from app import skills as skills_mod
+
+  shutil.rmtree(_skills_dir(), ignore_errors=True)
+  _skills_dir().mkdir(parents=True)
+  first = _install(client, auth, _skill_manifest(), {
+    "index.jsx": JSX, "contributing.md": SKILL_V1,
+  })
+  assert first.status_code == 201, first.text
+  monkeypatch.setattr(skills_mod, "_seed_names", lambda: {"contributing"})
+
+  update = _install(client, auth, _skill_manifest(version="2.0.0"), {
+    "index.jsx": JSX, "contributing.md": SKILL_V2,
+  })
+
+  assert update.status_code == 201, update.text
+  assert not any("owned by the platform" in w for w in update.json()["warnings"])
+  assert (_skills_dir() / "contributing.md").read_text() == SKILL_V2
+  assert _sidecar()["contributing.md"]["app_id"] == first.json()["id"]
+
+
 # --- folder skills ----------------------------------------------------------
 
 FOLDER_CORE = "---\nname: contributing\ndescription: Folder core\n---\n# core\nSee [cycle](cycle.md).\n"

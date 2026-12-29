@@ -276,6 +276,35 @@ def test_app_owned_historical_name_is_never_retired(boot):
   assert not archive.exists()
 
 
+def test_a_seed_waits_while_an_app_owns_its_basename_then_lands(boot):
+  """Connect's connect.md: an instance with the app keeps the app's copy (active
+  or recoverable after uninstall); once the app's record is purged, the next
+  start writes the platform's own copy."""
+  module, seed, skills, _, repo = boot
+  (seed / "sample.md").write_text("platform copy")
+  _commit(repo, "platform copy")
+  skills.mkdir(parents=True)
+  (skills / "sample.md").write_text("app copy")
+  app_records = skills / ".app-skills.json"
+  app_records.write_text(json.dumps({"sample.md": {"app_id": 42}}))
+
+  module.init()
+  assert (skills / "sample.md").read_text() == "app copy"
+  sidecar = skills / ".seed-skills.json"
+  assert not sidecar.exists() or "sample.md" not in _records(skills)
+
+  # Uninstalled but recoverable: the record stays and so does the claim.
+  (skills / "sample.md").unlink()
+  app_records.write_text(json.dumps({"sample.md": {"app_id": 42, "active": False}}))
+  module.init()
+  assert not (skills / "sample.md").exists()
+
+  app_records.write_text("{}")
+  module.init()
+  assert (skills / "sample.md").read_text() == "platform copy"
+  assert _records(skills)["sample.md"]["status"] == "current"
+
+
 def test_missing_history_never_guesses_legacy_ownership(boot):
   module, seed, skills, archive, repo = boot
   _commit(repo, "v1")
