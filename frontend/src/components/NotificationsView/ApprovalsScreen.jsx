@@ -12,7 +12,7 @@ import { useCallback, useId, useReducer, useRef, useState } from 'react'
 import { ArrowLeft, ArrowUpRight, CheckCircle, ChevronRight, ShieldCheck } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { notificationQueries } from '../../hooks/queries.js'
-import { parseNotificationTarget } from '../../lib/notificationTarget.js'
+import { shellLinkTarget } from '../ChatView/internalLink.js'
 import {
   SUBMIT_ERRORS, answerEntry, checklistEntry, checklistHead, entryClass, newCid, refusalCode, useChecklistDetails,
 } from '../ChatView/OwnerRequestsPanel.jsx'
@@ -98,10 +98,7 @@ function ChatApprovals({ chat, view, local, dispatch, onSend, canSend, onOpenTar
             dispatch,
             onSubmitShortcut: onSend,
             canSubmit: canSend,
-            onInternalNav: url => {
-              const target = parseNotificationTarget(url.href)
-              if (target) onOpenTarget?.(target)
-            },
+            onInternalNav: url => onOpenTarget?.(shellLinkTarget(url)),
             chatId: chat.chat_id,
             locked,
             withFiles: false,

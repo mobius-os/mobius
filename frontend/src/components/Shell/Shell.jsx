@@ -40,7 +40,6 @@ import useNavigation, { deepLink, recoveringFromCrash } from '../../hooks/useNav
 import useLatch from '../../hooks/useLatch.js'
 import { makeAppChatController } from '../../lib/appChatControl.js'
 import { subscribeShellLaunchTargets } from '../../lib/shellLaunchTargets.js'
-import { requestChatQuestionReveal } from '../../lib/chatQuestionReveal.js'
 import { requestedSettingsSection, settingsFocusRequest, settingsSectionOrNull } from '../../lib/settingsSections.js'
 import { recordClientError } from '../../lib/errorLog.js'
 import { setChatCompacting } from '../ChatView/chatCompactionStore.js'
@@ -3145,29 +3144,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openSettingsSection(null, { page: providerId })
   }, [openSettingsSection])
 
-  const { openAppWithIntent, handleChatInternalNav: handleAppOrChatLink } = useAppIntentNavigation({
-    appsRef,
-    refreshApps,
-    notifyShell,
-    setAppIntents,
-    navToRef,
-    requestComposer,
-    openSettingsSection,
-  })
-
   // The line the latest file link asked for. A fresh object asks again.
   const [fileReveal, setFileReveal] = useState(() => {
     const url = new URL(window.location.href)
     return { path: workspaceFileLink(url), line: workspaceFileLine(url) }
   })
-  const handleChatInternalNav = useCallback((url, composer) => {
-    const filePath = workspaceFileLink(url)
-    if (!filePath) return handleAppOrChatLink(url, composer)
+  const openFileTarget = useCallback(({ filePath, line }) => {
     if (sharedBrowserAccess) return
-    const contentRect = contentRectRef.current
-    setFileReveal({ path: filePath, line: workspaceFileLine(url) })
-    navToRef.current('file', { filePath, contentRect })
-  }, [contentRectRef, handleAppOrChatLink, sharedBrowserAccess])
+    setFileReveal({ path: filePath, line })
+    navToRef.current('file', { filePath, contentRect: contentRectRef.current })
+  }, [contentRectRef, sharedBrowserAccess])
 
   const openProjectTarget = useProjectTarget({
     initialId: deepLink?.view === 'project' ? deepLink.projectId : null,
@@ -3181,24 +3167,18 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openList: () => navToRef.current('projects'),
   })
 
-  const openShellTarget = useCallback((target) => {
-    openProjectTarget(target?.view === 'project' ? target.projectId : null)
-    if (target?.view === 'settings') {
-      openSettingsSection(target.section)
-    } else if (target?.view === 'canvas') {
-      void openAppWithIntent(target.app, target.intent)
-    } else if (target?.view === 'chat') {
-      if (target.focusQuestion === true) requestChatQuestionReveal(target.chatId, target.questionId)
-      navToRef.current('chat', { chatId: target.chatId })
-      if (target.focusComposer === true && supportsDesktopPaneComposerFocus()) {
-        requestComposer(target.chatId, { focus: true })
-      }
-    } else if (target?.view === 'projects') {
-      navToRef.current('projects')
-    } else if (target?.view === 'shared-chats') {
-      openSharedChatsRef.current()
-    }
-  }, [openAppWithIntent, openProjectTarget, openSettingsSection, requestComposer])
+  const { openAppWithIntent, openShellTarget, handleChatInternalNav } = useAppIntentNavigation({
+    appsRef,
+    refreshApps,
+    notifyShell,
+    setAppIntents,
+    navToRef,
+    requestComposer,
+    openSettingsSection,
+    openProjectTarget,
+    openSharedChatsRef,
+    openFileTarget,
+  })
 
   const coldDeepLinkHandledRef = useRef(false)
   useEffect(() => {
