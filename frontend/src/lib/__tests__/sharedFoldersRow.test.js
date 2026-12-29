@@ -12,16 +12,19 @@ const labelOf = node => node?.props?.['aria-label']?.startsWith('Shared folders:
   ? node.props['aria-label']
   : [node?.props?.children].flat(3).filter(child => child?.props).map(labelOf).find(Boolean)
 
-test('a failed read keeps the saved row, and the next answer replaces it', async t => {
+const ROW = ['settings', 'row', 'shared-folders']
+const SAVED = { here: 0, elsewhere: 2, devices: 1, needsYou: 0 }
+const failed = () => new Response('', { status: 503 })
+
+/** The row over `saved`, reading the server through `read`; `comeBack` is the owner returning to the tab. */
+async function openRow(t, { saved, read }) {
   const client = new QueryClient()
   setShimQueryClient(client)
-  client.setQueryData(['settings', 'row', 'shared-folders'], { here: 0, elsewhere: 2, devices: 1, needsYou: 0 })
+  if (saved) client.setQueryData(ROW, saved)
   const page = Object.assign(new EventTarget(), { visibilityState: 'visible', createElement: () => ({}) })
   const hadDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
   Object.defineProperty(globalThis, 'document', { value: page, configurable: true })
-  let up = false
-  t.mock.method(globalThis, 'fetch', async () => up ? Response.json({ folders: [] }) : new Response('', { status: 503 }))
-
+  t.mock.method(globalThis, 'fetch', read)
   publish({ status: 'ready' })
   const summary = SharedFoldersSummary({ onOpen: () => {} })
   const view = renderHook(() => summary.type(summary.props))
@@ -30,13 +33,44 @@ test('a failed read keeps the saved row, and the next answer replaces it', async
     if (hadDocument) Object.defineProperty(globalThis, 'document', hadDocument)
     else delete globalThis.document
   })
-  await tick()
-  view.rerender()
-  assert.equal(labelOf(view.result.current), 'Shared folders: 2 folders on 1 browser')
+  const label = async () => {
+    await tick()
+    view.rerender()
+    return labelOf(view.result.current)
+  }
+  return { client, label, comeBack: () => page.dispatchEvent(new Event('visibilitychange')) }
+}
 
-  up = true
-  page.dispatchEvent(new Event('visibilitychange'))
+// The hook keeps the last answer for the page's lifetime, so the cases without one come first.
+test('a failed read with nothing saved does not claim that nothing is shared', async t => {
+  const { client, label } = await openRow(t, { read: async () => failed() })
+  assert.equal(await label(), 'Shared folders: No folders on this browser')
+  assert.equal(client.getQueryData(ROW), undefined)
+})
+
+test('a failed read keeps the saved row', async t => {
+  const { client, label } = await openRow(t, { saved: SAVED, read: async () => failed() })
+  assert.equal(await label(), 'Shared folders: 2 folders on 1 browser')
+  assert.deepEqual(client.getQueryData(ROW), SAVED)
+})
+
+test('an answer overtaken by a read that fails is neither shown nor saved as an empty list', async t => {
+  const reads = []
+  const { client, label, comeBack } = await openRow(t, { saved: SAVED, read: () => new Promise(done => reads.push(done)) })
+  comeBack()
   await tick()
-  view.rerender()
-  assert.equal(labelOf(view.result.current), 'Shared folders: No folders shared')
+  assert.equal(reads.length, 2)
+  reads[0](Response.json({ folders: [
+    { id: 'a', state: 'ready', device: { id: 'laptop' } }, { id: 'b', state: 'ready', device: { id: 'laptop' } },
+  ] }))
+  await tick()
+  reads[1](failed())
+  assert.equal(await label(), 'Shared folders: 2 folders on 1 browser')
+  assert.deepEqual(client.getQueryData(ROW), SAVED)
+})
+
+test('the next answer replaces the counts', async t => {
+  const { client, label } = await openRow(t, { saved: SAVED, read: async () => Response.json({ folders: [] }) })
+  assert.equal(await label(), 'Shared folders: No folders shared')
+  assert.equal(client.getQueryData(ROW).elsewhere, 0)
 })

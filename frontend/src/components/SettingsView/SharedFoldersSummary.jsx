@@ -8,6 +8,12 @@ import { folderCount, needsYouCount } from './sharedFolderLabels.js'
 import './SharedFoldersSection.css'
 
 function summaryOf({ here, elsewhere, devices }) {
+  if (elsewhere === null) {
+    return {
+      title: here ? `${folderCount(here)} on this browser` : 'No folders on this browser',
+      detail: 'Other browsers couldn’t be checked',
+    }
+  }
   if (here + elsewhere === 0) {
     return { title: 'No folders shared', detail: 'Let agents use files on your devices' }
   }
@@ -51,7 +57,7 @@ function Summary({ onOpen }) {
   // The counts come from this browser and from the server; until both have
   // settled the row keeps what it last said, or says nothing, so the text
   // never recounts from a half answer. A failed server read keeps the saved
-  // figures for the other browsers.
+  // figures for the other browsers, or says they could not be checked.
   const off = state.status === 'restart'
   const live = state.status === 'loading' || !loaded || off ? null : {
     here: state.folders.length,
@@ -60,8 +66,8 @@ function Summary({ onOpen }) {
     needsYou: needsYouCount(state.folders),
   }
   const saved = useSavedRow('shared-folders', answered ? live : null)
-  const row = live && saved && !answered
-    ? { ...live, elsewhere: saved.elsewhere, devices: saved.devices }
+  const row = live && !answered
+    ? { ...live, elsewhere: saved?.elsewhere ?? null, devices: saved?.devices }
     : live || saved
   if (!off && !row) return <SummarySkeleton />
   const { title, detail } = off
