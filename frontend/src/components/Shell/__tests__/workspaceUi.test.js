@@ -822,6 +822,14 @@ test('tab hover is lighter than selection, pointer-only, and every pane keeps it
     'a pane that is not selected keeps the base fill, so its open tab stays visible')
 })
 
+test('selecting a pane restyles its foot, never the transcript above it', () => {
+  // A rule reaching past the foot from the pane's attribute (`… > *`) would make
+  // the browser recheck every message in both panes on each switch.
+  const subjects = [...css.matchAll(/\[data-pane-unselected\]([^{]*)\{/g)].map(([, subject]) => subject.trim())
+  assert.deepEqual(subjects, ['.chat__foot:not(:focus-within)'])
+  assert.match(css, /\[data-needs-owner\] \{ --foot-content-opacity: 1; \}/)
+})
+
 test('the pane focus action uses one unambiguous accessible state contract', () => {
   assert.match(paneStrip, /const label = focused \? 'Show all panes' : 'Focus pane'/)
   assert.match(paneStrip, /aria-label=\{label\}/)

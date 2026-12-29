@@ -153,14 +153,17 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
 /* The foot says the same: in a pane that is not selected, the composer and the
    rows around it (Goal and build progress, helpers, waits, queued messages, the
    jump arrow) dim what they hold, so the bright foot is where typing goes. Only
-   the contents dim: the cards behind them do not change. What asks for
-   the owner (question nudges, a wait with an action, a lost connection, prompts)
-   keeps full strength, and so does a foot that holds focus. */
-@media not (prefers-contrast: more) {
-  [data-pane-unselected] .chat__foot:not(:focus-within)
-    :is(.chat__progress-rail, .chat__wait-card:not(.chat__wait-card--action), .queued, .chat__goal-draft, .chat__jump-latest, .chat__pill, .chat__plus) > * {
-    opacity: 0.6;
-  }
+   the contents dim: the cards behind them do not change. What asks for the owner
+   (a row marked data-needs-owner, an alert, question nudges, a lost connection,
+   prompts) keeps full strength, and so does a foot that holds focus.
+   The strength is inherited from the foot, so selecting a pane restyles its
+   foot and never its whole transcript. */
+@media (prefers-contrast: no-preference) {
+  [data-pane-unselected] .chat__foot:not(:focus-within) { --foot-content-opacity: 0.6; }
+  [data-needs-owner] { --foot-content-opacity: 1; }
+}
+:where(.chat__progress-rail, .chat__wait-card, .queued, .chat__goal-draft, .chat__jump-latest, .chat__pill, .chat__plus) > :where(:not([role="alert"])) {
+  opacity: var(--foot-content-opacity, 1);
 }
 
 /* Keyboard-only pane-focus signal. The strips carry no default focus ring
