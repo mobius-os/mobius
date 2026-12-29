@@ -1396,7 +1396,7 @@ def _listed_chat_handoffs(db, chat_ids):
   """
   from app import secure_inputs
   from app.chat import is_chat_running
-  from app.chat_waits import outstanding_waits_by_chat
+  from app.chat_waits import outstanding_wait_chat_ids
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
   from app.owner_input_requests import owner_waiting_chat_ids
@@ -1409,7 +1409,7 @@ def _listed_chat_handoffs(db, chat_ids):
   # attention, never the review's lifecycle.
   candidates = (
     secure_inputs.pending_chat_ids()
-    | set(outstanding_waits_by_chat(db)) | background_helper_chat_ids(db, chat_ids)
+    | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
     | {r.chat_id for r in parked} | owner_waiting_chat_ids(db, list(chat_ids))
     | set(presented_deferred_goals(db, chat_ids))
     | set(presented_dependency_goals(db, chat_ids))

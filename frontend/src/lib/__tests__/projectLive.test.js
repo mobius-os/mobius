@@ -7,7 +7,8 @@ globalThis.CustomEvent ??= class CustomEvent extends Event {
 }
 globalThis.location ??= { protocol: 'https:', host: 'me.example' }
 
-const { followProject, projectFeedUrl, applyProjectChanges, refreshProjectKnowledge } = await import('../projectLive.js')
+const { followProject, projectFeedUrl, applyProjectChanges } = await import('../projectLive.js')
+const { refreshProjectKnowledge } = await import('../projectRefresh.js')
 
 function fakeClient() {
   const invalidated = []

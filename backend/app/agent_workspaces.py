@@ -148,6 +148,12 @@ class Workspace:
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
+  # {old name: new name} of every rename in a batch the last publish held
+  # back whole: one of them moves a file removed from the project meanwhile
+  # to a name another file took (``held_by``). Taking in leaves all their
+  # names alone (``_take_in``), so each is still a rename next time.
+  held_moves: dict = field(default_factory=dict)
+  held_by: str | None = None  # that taken name (``publish``)
   left_out: dict = field(default_factory=dict)  # files made here that are never shared: path -> why (last publish)
   # What the run's first step found, until the agent has read it in its first message (``opening_note``).
   opening: StepReport | None = None
@@ -200,6 +206,8 @@ class StepReport:
   # Project files that this copy may not hold as they are, because one side
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
+  # The taken new name a rename's batch is held back for (``Workspace.held_by``).
+  held_moves: list[str] = field(default_factory=list)
   # A member's agent has used the room it is given: what they are told.
   over_room: str | None = None
   out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
@@ -265,6 +273,12 @@ class StepReport:
       parts.append(
         f"You wrote {_names(kept_newer)} from a version older than the one in your workspace; others' newer "
         "lines in it were kept alongside your changes. Read it again; if you meant to remove them, edit it again."
+      )
+    if self.held_moves:
+      parts.append(
+        f"Nothing was published: you renamed a file to {_names(self.held_moves)}, but someone removed that "
+        "file from the project meanwhile and another file now has that name. Rename yours to a free name "
+        "(or remove it) and your changes publish."
       )
     if self.held_deletions:
       earlier = f", after {self.removed_earlier} removed earlier in this chat" if self.removed_earlier else ""
@@ -1266,6 +1280,8 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
+  ws.held_moves, ws.held_by = {}, None
+  batch_renames = dict(renames)
   while True:
     try:
       return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
@@ -1273,11 +1289,21 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
       # Planned against files moved meanwhile: splitting the renames into
       # removals and new files would land this copy's older files over the
       # newer ones. Nothing lands until the agent frees the name, and its
-      # renames' old names are kept from taking in (``_take_in``): forgetting
-      # one would publish its file later as a new one, not as the move.
-      ws.reused, ws.reused_moves = [reused.path], sorted(renames)
+      # renames' old names (also of one split off below, since nothing
+      # landed) are kept from taking in (``_take_in``): forgetting one would
+      # publish its file later as a new one, not as the move.
+      ws.reused, ws.reused_moves = [reused.path], sorted(batch_renames)
       return []
     except pm.MoveBlocked as taken:
+      if taken.source_gone:
+        # The renamed file was removed in the project meanwhile and another
+        # file took the new name: there is nothing to move, and publishing
+        # the new name as a new file would replace that other file. The
+        # batch waits, every rename's two names kept from taking in
+        # (``_take_in``): another of its renames may be the same case, its
+        # base needed to tell so once this one has a free name.
+        ws.held_moves, ws.held_by = batch_renames, taken.path
+        return []
       # That new name is taken in the project meanwhile: its old file goes
       # and its new one comes as separate changes (combined with the one
       # there). Every other rename stays one move.
@@ -1345,13 +1371,19 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     combined = _meta_json(ws, "combined.json")
     _write_meta_json(ws, "combined.json", {**combined, **{path: [*combined.get(path, []), txn] for path in merged}})
   sources = {dest: source for source, dest in renames.items()}
+  # A write that was not made (refused, in the way, no room) is still made on
+  # the older version, so the next try keeps that base (and the newer lines
+  # it never saw).
+  not_made = (pm.REFUSED, pm.BLOCKED, pm.NO_ROOM)
+  followed = {}  # old name -> new name, for files here that followed a rename made in the project
   for change, outcome in zip(changes, outcomes):
     if outcome.path in sources and outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # Moved in the project as here: the old name is gone.
       bases.pop(sources[outcome.path], None)
     if outcome.moved_from and outcome.moved_from in sent:
-      # Written to a file renamed since: it landed on the renamed file; this
-      # workspace follows the rename (never through a link the agent made).
+      # Written to a file renamed since: it went to the renamed file (landed
+      # or not); this workspace follows the rename (never through a link the
+      # agent made).
       try:
         moved = await asyncio.to_thread(move_file, ws.folder, outcome.moved_from, outcome.path)
       except (OSError, AgentChanged):
@@ -1360,7 +1392,16 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       sent_mode = sent_executable.pop(outcome.moved_from)
       if moved:
         sent[outcome.path], sent_executable[outcome.path] = sent_revision, sent_mode
-      bases.pop(outcome.moved_from, None)
+        followed[outcome.moved_from] = outcome.path
+      if outcome.result not in not_made:
+        bases.pop(outcome.moved_from, None)
+      elif moved and outcome.moved_from in bases:
+        # Not written: the version this copy agreed on goes with the file,
+        # so the retry is made on it, never sent as a new file.
+        bases[outcome.path] = bases.pop(outcome.moved_from)
+        if outcome.moved_from in agreed_executable:
+          agreed_executable.discard(outcome.moved_from)
+          agreed_executable.add(outcome.path)
     if outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # What this workspace sent is now part of the project; a combined
       # result reaches the workspace when it next takes in.
@@ -1385,14 +1426,20 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     ws, [o.path for o in outcomes if o.path in removals and o.result in (pm.APPLIED, pm.UNCHANGED)],
     approved, list(sent),
   )
+  unlanded = {path for outcome in outcomes if outcome.result in not_made
+              for path in (outcome.path, outcome.moved_from, sources.get(outcome.path)) if path}
   if sent:
     # Published: the next write of these files is made on what they hold now.
     taken = _meta_json(ws, "taken.json")
+    for old, new in followed.items():
+      if old in taken:
+        taken[new] = taken.pop(old)  # the older version it was written from goes with it
     for path in list(sent) + list(renames):
-      taken.pop(path, None)
+      if path not in unlanded:
+        taken.pop(path, None)
     _write_meta_json(ws, "taken.json", taken)
-  ws.kept_newer = [outcome.path for outcome in outcomes
-                   if outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale]
+  ws.kept_newer = [outcome.path for outcome in outcomes if outcome.result not in not_made and (
+    outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale)]
   return outcomes
 
 
@@ -1575,9 +1622,10 @@ def _take_in(ws: Workspace, until: float | None = None) -> tuple[list[str], list
   copied = _meta_json(ws, "as-copied.json")
   ws.shadowing = sorted(path for path in private if path in project_seen.files)
   ws.large_behind = _large_behind(ws, project_seen, copied)
-  # A held batch's renames keep their old names' bases, so each still
-  # publishes as a move once the agent frees the name (``publish``).
-  held = set(ws.reused_moves)
+  # A held batch's renames keep their old names' bases (and, when one of
+  # their files was removed in the project, both names as they are), so each
+  # still publishes as a move once the agent frees the name (``publish``).
+  held = set(ws.reused_moves) | set(ws.held_moves) | set(ws.held_moves.values())
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
@@ -1710,8 +1758,8 @@ def _finish_step(ws: Workspace, published: list, take_in: bool, until: float | N
     list(ws.too_large), list(ws.never_published), list(ws.large_unsent), ws.partial, blocked, unread=list(ws.unread),
     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room, over_room=ws.over_room,
-    reused=list(ws.reused), unheld=list(ws.unheld), out_of_time=take_in and _out_of_time(until),
-    left_out=dict(ws.left_out),
+    reused=list(ws.reused), held_moves=[ws.held_by] if ws.held_by else [], unheld=list(ws.unheld),
+    out_of_time=take_in and _out_of_time(until), left_out=dict(ws.left_out),
   )
   _keep_untold(ws, _with_untold(ws, report, "untold.json"), "untold.json")
   return report

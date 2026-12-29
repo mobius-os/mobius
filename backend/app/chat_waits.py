@@ -57,6 +57,7 @@ from app.timeutil import now_naive_utc
 from app.wait_checks import GitHubChecks, read_check_observation
 
 if TYPE_CHECKING:
+  from app.chat import ChatLifecycleFacts
   from app.restart_util import RestartSourceInvalid
 
 _LOG = logging.getLogger("moebius.chat_waits")
@@ -576,11 +577,17 @@ def _cancel_active_check(wait_id: str) -> None:
     _kill_process_group(pid)
 
 
-def wait_resume_blocker(db: Session, row: models.ChatWait) -> str | None:
+def wait_resume_blocker(
+  db: Session, row: models.ChatWait, *, facts: ChatLifecycleFacts | None = None,
+  carriers: dict[str, models.ChatRun] | None = None,
+) -> str | None:
   """Explain an owed result using the same owners that admit its wake.
 
   This is a read-only projection, never permission to release a safety hold.
   Check deadlines bound polling, not an owner action or provider recovery.
+  A page of Waits passes its chat's ``facts`` (``chat.read_chat_lifecycle_facts``)
+  and the page's ``carriers`` (``wait_resume_carriers``) instead of reading
+  them per Wait.
   """
   from app.chat import is_chat_running, programmatic_start_blocker
   from app.project_agent_access import holds_background_results
@@ -589,13 +596,14 @@ def wait_resume_blocker(db: Session, row: models.ChatWait) -> str | None:
   blocker = programmatic_start_blocker(
     db, row.chat_id,
     activation_wait_id=row.id if row.kind == "platform_activation" else None,
+    facts=facts,
   )
   if blocker:
     return blocker
   if is_chat_running(row.chat_id):
     return "live_turn"
   if row.kind != "platform_activation":
-    carrier_id, carrier = _selected_wait_carrier(db, row)
+    carrier_id, carrier = _selected_wait_carrier(db, row, carriers=carriers)
     if carrier is not None and not _wait_carrier_can_schedule(carrier):
       if carrier_id.endswith(_RESUME_RETRY) and carrier.status in {"failed", "interrupted"}:
         return "resume_failed"
@@ -603,17 +611,28 @@ def wait_resume_blocker(db: Session, row: models.ChatWait) -> str | None:
   return None
 
 
-def wait_handoff(db: Session, row: models.ChatWait) -> dict:
-  """What a handoff needs of one saved wait: is its result owed, and why it has
-  not reached the chat. Far cheaper than the full ``serialize_wait``."""
-  pending = (
+def wait_handoff_facts(
+  db: Session, row: models.ChatWait, *, facts: ChatLifecycleFacts | None = None,
+  carriers: dict[str, models.ChatRun] | None = None,
+) -> dict:
+  """The facts a handoff classifies a Wait by (``project_handoff``): whether
+  its result is still owed to a turn, and what holds that delivery back.
+  ``facts`` and ``carriers`` are as for ``wait_resume_blocker``."""
+  pending = wait_delivery_pending(row)
+  return {
+    "delivery_pending": pending,
+    "resume_blocker": (
+      wait_resume_blocker(db, row, facts=facts, carriers=carriers) if pending else None
+    ),
+  }
+
+
+def wait_delivery_pending(row: models.ChatWait) -> bool:
+  """Whether this Wait's result is still owed to a turn."""
+  return (
     row.status in _OUTCOMES and row.resume_delivered_at is None
     and row.result_disposition is None
   )
-  return {
-    "delivery_pending": pending,
-    "resume_blocker": wait_resume_blocker(db, row) if pending else None,
-  }
 
 
 def serialize_wait(
@@ -637,7 +656,7 @@ def serialize_wait(
       and (withdrawal_outcome if withdrawal_outcome is not None
         else wait_withdrawal_outcome(db, row))["disposition"] in _WITHDRAWN_DISPOSITIONS
     ),
-    **wait_handoff(db, row),
+    **wait_handoff_facts(db, row),
     "result_disposition": row.result_disposition,
     "received_run_id": row.received_run_id,
     "result_disposed_at": row.result_disposed_at.isoformat() if row.result_disposed_at else None,
@@ -1129,11 +1148,21 @@ def _wait_carrier_can_retry(row: models.ChatWait, carrier: models.ChatRun) -> bo
   )
 
 
-def _selected_wait_carrier(db: Session, row: models.ChatWait) -> tuple[str, models.ChatRun | None]:
-  """The bounded carrier identity shared by delivery and recovery projection."""
+def _selected_wait_carrier(
+  db: Session, row: models.ChatWait, *,
+  carriers: dict[str, models.ChatRun] | None = None,
+) -> tuple[str, models.ChatRun | None]:
+  """The bounded carrier identity shared by delivery and recovery projection.
+
+  ``carriers`` (``wait_resume_carriers``, for a read-side projection only)
+  replaces the carrier reads.
+  """
   activation = row.kind == "platform_activation"
   run_id = f"activation-resume-{row.id}" if activation else f"wait-resume-{row.id}"
   def existing(identity):
+    if carriers is not None:
+      carrier = carriers.get(identity)
+      return carrier if carrier is not None and carrier.chat_id == row.chat_id else None
     return db.query(models.ChatRun).filter(
       models.ChatRun.id == identity, models.ChatRun.chat_id == row.chat_id,
     ).first()
@@ -1144,6 +1173,20 @@ def _selected_wait_carrier(db: Session, row: models.ChatWait) -> tuple[str, mode
     run_id += _RESUME_RETRY
     carrier = existing(run_id)
   return run_id, carrier
+
+
+def wait_resume_carriers(db: Session, rows) -> dict[str, models.ChatRun]:
+  """Every carrier ``_selected_wait_carrier`` could pick for these Waits, by
+  run id, in one read."""
+  identities = [
+    identity for row in rows if row.kind != "platform_activation"
+    for identity in (f"wait-resume-{row.id}", f"wait-resume-{row.id}{_RESUME_RETRY}")
+  ]
+  if not identities:
+    return {}
+  return {run.id: run for run in db.query(models.ChatRun).filter(
+    models.ChatRun.id.in_(identities),
+  )}
 
 
 def _wait_carrier_can_schedule(carrier: models.ChatRun) -> bool:
@@ -1615,6 +1658,21 @@ def outstanding_waits_for_chat(db: Session, chat_id: str) -> list[models.ChatWai
   ).order_by(models.ChatWait.created_at.asc()).all()
 
 
+def outstanding_waits_by_chat(
+  db: Session, chat_ids: list[str],
+) -> dict[str, list[models.ChatWait]]:
+  """``outstanding_waits_for_chat`` for each of these chats, in one read."""
+  waits: dict[str, list[models.ChatWait]] = {chat_id: [] for chat_id in chat_ids}
+  if not waits:
+    return waits
+  for row in db.query(models.ChatWait).filter(
+    models.ChatWait.chat_id.in_(list(waits)),
+    (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
+  ).order_by(models.ChatWait.created_at.asc()):
+    waits[row.chat_id].append(row)
+  return waits
+
+
 def _goal_waits(db: Session, chat_id: str, goal_id: str):
   """Saved Wait affinity; first attachment may adopt exact-attempt unowned work."""
   return db.query(models.ChatWait).filter(
@@ -1686,14 +1744,11 @@ async def withdraw_delivered_resume_notices(chat_id: str) -> int:
   return len(delivered)
 
 
-def outstanding_waits_by_chat(db: Session) -> dict[str, list[models.ChatWait]]:
-  """Every chat still owed a check or a continuation result, with those waits.
-
-  Two indexes hold just these rows, so past waits cost nothing here.
-  """
-  waits: dict[str, list[models.ChatWait]] = {}
-  for row in db.query(models.ChatWait).filter(
-    (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
-  ).order_by(models.ChatWait.created_at.asc()):
-    waits.setdefault(row.chat_id, []).append(row)
-  return waits
+def outstanding_wait_chat_ids(db: Session) -> set[str]:
+  """Return chats still owed either a check or a continuation result."""
+  return {
+    chat_id
+    for (chat_id,) in db.query(models.ChatWait.chat_id).filter(
+      (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
+    ).distinct().all()
+  }
