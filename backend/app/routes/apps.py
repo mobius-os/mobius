@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import functools
+import hashlib
 import io
 import json
 import logging
@@ -24,7 +25,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy.orm import Session, defer
 
 from app import chat_writer
@@ -719,10 +720,19 @@ def _live_apps_for_drawer(db: Session) -> list[models.App]:
   ))
 
 
+_APP_LIST = TypeAdapter(list[schemas.AppOut])
+
+
+def _drawer_list_json(db: Session) -> bytes:
+  rows = _APP_LIST.validate_python(_live_apps_for_drawer(db))
+  return _APP_LIST.dump_json(rows, by_alias=True)
+
+
 @router.get("/", response_model=list[schemas.AppOut])
 async def list_apps(
   db: Session = Depends(get_db),
   _: Principal = Depends(get_principal_or_public_service),
+  request: Request = None,
 ):
   """Returns all LIVE registered mini-apps (tombstoned ones are hidden).
 
@@ -772,7 +782,17 @@ async def list_apps(
               "hard-delete purge failed for app %s; leaving tombstone", app.id
             )
             db.rollback()
-  return await settled.run_settled(_live_apps_for_drawer, db)
+  body = await settled.run_settled(_drawer_list_json, db)
+  # The shell reads this list on every start and reconnect, and it rarely
+  # differs. Its service worker keeps the last copy and sends its tag back
+  # (frontend/src/sw-shell-lists.js). No-store keeps the list out of the
+  # browser's own cache, which logout cannot wipe.
+  etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
+  headers = {"ETag": f"W/{etag}", "Cache-Control": "no-store"}
+  known = request.headers.get("if-none-match", "") if request else ""
+  if etag in (tag.strip().removeprefix("W/") for tag in known.split(",")):
+    return Response(status_code=304, headers=headers)
+  return Response(body, media_type="application/json", headers=headers)
 
 
 @router.get("/uninstalled", response_model=list[schemas.UninstalledAppOut])
