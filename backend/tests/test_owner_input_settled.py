@@ -54,8 +54,19 @@ async def test_an_owner_answer_reaches_the_next_turn_until_a_turn_completes(
                        op="list").json()
   assert listed["settled"] == [expected]
 
-  # Once a turn that saw it completes, it is no longer reported.
+  # A turn parked before its agent started also ends "completed", but nobody
+  # saw the answer: the retry still gets it.
   await inputs.complete_turn(chat.id, monkeypatch, "next-turn")
+  with SessionLocal() as session:
+    assert session.get(models.ChatRun, "next-turn").status == "completed"
+  assert _settled_block(_context(chat.id)) == [expected]
+
+  # Once a turn that saw it completes, it is no longer reported.
+  inputs.start_turn(chat.id, "retry")
+  with SessionLocal() as session:
+    session.get(models.ChatRun, "retry").provider_execution_admitted = True
+    session.commit()
+  await inputs.complete_turn(chat.id, monkeypatch, "retry")
   with SessionLocal() as session:
     assert requests.settled_since_last_turn(session, chat.id) == []
   assert "<settled_owner_requests>" not in _context(chat.id)

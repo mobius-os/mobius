@@ -1212,9 +1212,14 @@ def _naive_utc(value: Any) -> Any:
 
 
 def _last_completed_turn_start(db: Session, chat_id: str) -> Any:
-  """When the chat's most recent successfully completed turn started."""
+  """When the chat's most recent successfully completed turn started.
+
+  A turn parked before its provider started also ends "completed", but no
+  agent saw what it carried, so it does not count.
+  """
   return _naive_utc(db.query(func.max(models.ChatRun.started_at)).filter(
     models.ChatRun.chat_id == chat_id, models.ChatRun.status == "completed",
+    models.ChatRun.provider_execution_admitted.is_not(False),
   ).scalar())
 
 
