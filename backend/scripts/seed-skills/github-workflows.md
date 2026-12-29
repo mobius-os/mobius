@@ -402,6 +402,13 @@ a review held back because the PR moved: it saves the proposal, worded for the
 version it covered, and sends nothing; then ask once with that proposal's
 `verdict` card. Only their cards approve them.
 
+A conversation an app created (its chat has `created_by_app_id`) can only
+merge, and only on the owner's yes from their own signed-in Möbius: their tick
+on the merge card there, or a message they typed there. The app may show that
+chat in its own frame, where an answer does not prove the owner's hand, so a
+yes given there is refused and the card stays open: say where to answer. For
+every other action use an ordinary chat or Contribute.
+
 When the owner already approved any other action in this conversation,
 cite their message instead of asking again (the six cards above refuse a
 citation): add `"owner_message": {"chat_id":
@@ -410,11 +417,11 @@ transcript position>` instead of `cid`) beside `action` and `payload` in
 step 1. Read this chat (`GET /api/chats/<id>`: its messages carry their
 `cid`, and `offset` is the page's first position) to find the message.
 
-- **Only this conversation's messages count.** A message in another chat,
-  a helper's chat or an embedded chat cannot be cited, so a standing
-  approval ("merge my own PRs once an independent review is all clear") is
-  stated in the chat that takes the action, and may be cited there for
-  every later action it covers.
+- **Only this conversation's messages count.** A message in another chat
+  or a helper's chat, or one sent while an app shows the chat in its own
+  frame, cannot be cited, so a standing approval ("merge my own PRs once an
+  independent review is all clear") is stated in the chat that takes the
+  action, and may be cited there for every later action it covers.
 - **Only sent messages count.** A message still queued behind a running
   turn cannot be cited until it reaches the transcript.
 - **The server checks where the words came from, not what they mean:** the
