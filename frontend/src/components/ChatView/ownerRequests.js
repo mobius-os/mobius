@@ -605,6 +605,40 @@ export function recordedSettlements(records) {
   return [...recordedSettlementIds(records), ...cids]
 }
 
+/** Answers' records the server has saved, by cid, whether or not the loaded
+ * transcript has them. An answer given while another turn runs or is about to
+ * start waits in the chat's queue (`pending_messages`), for as long as that
+ * turn takes, and joins the transcript only when its own turn starts. `data`
+ * is a newer server value: a queue or a transcript it carries adds its
+ * records, and one that carries both and has neither (the row is gone, or
+ * outside this window) drops it. A value older than one already applied is
+ * never passed, so a slow read begun before a Submit drops nothing. */
+export function savedAnswerRecords(kept, data) {
+  const queued = Array.isArray(data?.pending_messages) ? data.pending_messages : null
+  const saved = Array.isArray(data?.messages) ? data.messages : null
+  if (!queued && !saved) return kept
+  const listed = new Map([...(queued || []), ...(saved || [])]
+    .filter(row => row?.cid && isAnswerRecord(row)).map(row => [String(row.cid), row]))
+  const next = new Map([...kept].filter(([cid]) => !(queued && saved) || listed.has(cid)))
+  // Only what waited is remembered: a transcript's other records are its own.
+  for (const [cid, row] of listed) {
+    if (next.has(cid) || queued?.includes(row)) next.set(cid, next.get(cid) || row)
+  }
+  return next.size === kept.size && [...next].every(([cid, row]) => kept.get(cid) === row) ? kept : next
+}
+
+/** `messages` with the saved answer records it does not hold yet after its
+ * last row, for what draws or places answers only (`recordPlaces` draws each
+ * at the reply it was answered at; nothing else may count these rows). A
+ * window that is not the latest shows only those whose reply it holds. */
+export function withSavedAnswerRecords(messages, saved, { hasUnloadedNewer = false, rootOf } = {}) {
+  if (!saved?.size) return messages
+  const has = new Set(messages.map(msg => msg?.cid).filter(Boolean).map(String))
+  const missing = [...saved].filter(([cid, row]) => !has.has(cid)
+    && (!hasUnloadedNewer || messages.some(msg => rootOf(msg) === row.owner_block_run_id)))
+  return missing.length ? [...messages, ...missing.map(([, row]) => row)] : messages
+}
+
 /** The Restart now presses this tab made that its block still holds (`held`,
  * the block's local record): `{ id, cid, status }`, `cid` naming the Submit a
  * press went out with, absent for one made alone. */
@@ -896,8 +930,10 @@ export function askedItem(request) {
  * An approval given in a message answered no block: it stays where it was
  * saved, just above the reply that used it. The site it was saved with is the
  * last finished reply, which is above the message that approved it.
+ * Rows from `savedCount` on are not in the transcript yet
+ * (withSavedAnswerRecords): one whose reply is not loaded follows its last row.
  */
-export function recordPlaces(messages, { rootOf }) {
+export function recordPlaces(messages, { rootOf, savedCount = messages.length }) {
   const places = new Map()
   const firstByRoot = new Map()
   const lastByRoot = new Map()
@@ -916,6 +952,10 @@ export function recordPlaces(messages, { rootOf }) {
         places.set(i, places.get(target) ?? target)
         return
       }
+    }
+    if (i >= savedCount) {
+      places.set(i, savedCount - 1)
+      return
     }
     // Old records only: the server no longer writes `answered_during_run`
     // (every record carries its site), but saved ones still place by it.
