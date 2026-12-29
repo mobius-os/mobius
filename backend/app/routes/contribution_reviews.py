@@ -504,19 +504,23 @@ def _save_notice(db, row, item_key, notice) -> None:
   reviews.save_effect_outcome(db, row, TAKEOVER_NOTICE_KEY, lambda current: {**current, item_key: notice})
 
 
+def _notice_unconfirmed(notice) -> bool:
+  """GitHub may have this takeover comment: it was neither confirmed nor refused before dispatch."""
+  return notice.get("state") not in {"posted", "not_dispatched"}
+
+
 def _require_takeover_announced(row) -> None:
   """A takeover starts only once GitHub confirmed its comment; a lost answer is never resent."""
   for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values():
     if notice.get("state") == "not_dispatched":
       raise HTTPException(409, f"The takeover comment was not posted, so nothing was started. {notice.get('summary', '')}".strip())
-    if notice.get("state") != "posted":
+    if _notice_unconfirmed(notice):
       raise HTTPException(502, TAKEOVER_NOTICE_UNCONFIRMED)
 
 
 def _takeover_unconfirmed(row) -> bool:
   """A takeover comment is still on its way or GitHub's answer to it was lost: it may be posted."""
-  return any(notice.get("state") in {"posting", "unknown"}
-             for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values())
+  return any(map(_notice_unconfirmed, ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values()))
 
 
 def _takeover_refusal(db, row, actor) -> str | None:
