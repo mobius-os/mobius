@@ -1,8 +1,9 @@
 // An app's model controls over an "app" whose one button opens them, for
 // appModelControlsMounted.test.js. `?x=&y=` puts that button's middle there,
 // `?slow=1` leaves the model list loading until `window.load()` and
-// `?slow=choices` the picker's saved choices for eight models, `?light=1` uses
-// the light theme. `window.saves` lists every write.
+// `?slow=choices` the picker's saved choices for eight models, `?failed=1` cannot
+// read those choices, `?light=1` uses the light theme. `window.saves` lists
+// every write and `window.reads` counts the choices' reads.
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -23,8 +24,14 @@ const row = (provider, model) => ({ provider, enabled: true, model, effort: 'med
 const settings = { provider: 'claude', background_agents: { providers: [row('claude', 'claude-x'), row('app-52', 'glm'), row('codex', 'gpt-x')] } }
 const prefs = { hidden_ids: ['tuned'] }
 window.saves = []
+window.reads = 0
+const failed = query.get('failed')
 window.fetch = async (url, { method = 'GET', body } = {}) => {
   if (method !== 'GET') window.saves.push(JSON.parse(body))
+  if (failed && String(url).includes('prefs')) {
+    window.reads += 1
+    return Response.json({ detail: 'Down.' }, { status: 503 })
+  }
   return Response.json(String(url).includes('prefs') ? prefs : settings)
 }
 
@@ -36,7 +43,7 @@ function load(key, data, held) {
   client.setQueryDefaults(key, { queryFn: () => new Promise(resolve => { window.load = () => resolve(data) }) })
   return client.prefetchQuery({ queryKey: key })
 }
-void load(modelQueries.prefs.key, prefs, slow === 'choices')
+if (!failed) void load(modelQueries.prefs.key, prefs, slow === 'choices')
 client.setQueryData(authQueries.provider.statuses.key, Object.fromEntries(['claude', 'codex', 'app-52'].map(id => [id, {
   name: id === 'app-52' ? 'Example Lab' : id, configured: true, authenticated: true, available: true,
 }])))

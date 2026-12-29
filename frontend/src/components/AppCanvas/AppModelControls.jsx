@@ -90,9 +90,11 @@ export default function AppModelControls({ appId, onClose }) {
   const active = activeBackgroundOrder(rows, configuredProviders)
   const inBackground = active.includes(provider)
   // The controls appear together, with what was saved, so none turns up late
-  // or moves under a finger once they are awake.
+  // or moves under a finger once they are awake. A failed read counts as
+  // answered: the list tries it again as it mounts, so waiting for that too
+  // would unmount the list and start over.
   const loading = statusQuery.isPending
-    || (connected && [registryQuery, settingsQuery, prefsQuery].some(query => query.isPending))
+    || (connected && [registryQuery, settingsQuery, prefsQuery].some(query => query.isPending && !query.isFetched))
   const shown = connected && !loading
 
   return (

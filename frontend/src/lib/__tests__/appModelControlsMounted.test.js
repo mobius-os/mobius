@@ -80,6 +80,18 @@ test('no control moves once awake, however late the saved picker choices load', 
   assert.deepEqual(await middle(earlier(page)), at)
 })
 
+test('saved picker choices that cannot be read leave the background controls usable', { skip }, async () => {
+  const page = await open({ failed: 1 }, { viewport, reducedMotion: 'reduce' })
+  await page.getByText('App button').click()
+  await page.getByText('Could not load which models are shown. Try again later.').waitFor()
+  await awake(page)
+  await earlier(page).click()
+  await page.waitForFunction(() => window.saves.length === 1)
+  const reads = await page.evaluate(() => window.reads)
+  await pause(500)
+  assert.equal(await page.evaluate(() => window.reads), reads, 'it does not keep asking')
+})
+
 test('once awake, several switches flip in a row, and a tap beside the sheet closes it', { skip }, async () => {
   const page = await open({}, { viewport, reducedMotion: 'reduce' })
   await page.getByText('App button').click()
