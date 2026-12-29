@@ -462,9 +462,12 @@ def test_private_chats_are_not_looked_over_while_an_invitation_is_open(client, a
   else:
     db.get(models.ProjectInvite, invite["id"]).expires_at = now_naive_utc()
     db.commit()
+  # Nothing else happens in the project, and the next night still gets to it.
+  week = now_naive_utc() + timedelta(days=7)
+  assert project_filing.due(week) == [pid]
   answers.append(_answer(facts=0))
   _file(pid)
-  assert PRIVATE in asked[1][0]
+  assert PRIVATE in asked[1][0] and project_filing.due(week) == []
 
 
 def test_an_invitation_sent_while_chats_are_read_keeps_them_out(client, auth, db, model, monkeypatch):

@@ -652,9 +652,11 @@ def _tonight(now: datetime, zone: ZoneInfo) -> datetime:
 
 def due(now: datetime) -> list[str]:
   """Projects not filed yet tonight whose last time failed, or that have had
-  something new since: a saved fact, or a chat that was used."""
+  something new since: a saved fact, a chat that was used, or an invitation
+  that ended unused, for its chats were held back while it was open."""
   project, filing = models.Project, models.ProjectFiling
-  fact, chat = models.ProjectFact, models.Chat
+  fact, chat, invite = models.ProjectFact, models.Chat, models.ProjectInvite
+  invite_ended = func.coalesce(invite.revoked_at, invite.expires_at)
   with SessionLocal() as db:
     tonight = _tonight(now, _owner_zone(db))
     before = func.coalesce(filing.tried_at, tonight - FIRST_LOOK_BACK)
@@ -667,6 +669,10 @@ def due(now: datetime) -> list[str]:
       | exists().where(
         chat.project_id == project.id, chat.deleted_at.is_(None),
         chat.created_at <= tonight, chat.updated_at > before,
+      )
+      | exists().where(
+        invite.project_id == project.id, invite.consumed_at.is_(None),
+        invite_ended > before, invite_ended <= tonight,
       ),
     )]
 
