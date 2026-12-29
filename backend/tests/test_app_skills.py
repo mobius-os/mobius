@@ -858,6 +858,100 @@ def test_an_app_keeps_its_skill_when_the_platform_later_seeds_that_basename(
   assert _sidecar()["contributing.md"]["app_id"] == first.json()["id"]
 
 
+def _connect_app(client, auth, monkeypatch):
+  """An app holding connect.md from before the platform shipped that name."""
+  from app import skills as skills_mod
+
+  for path in (_skills_dir(), _skills_dir().parent / "retired-skills"):
+    shutil.rmtree(path, ignore_errors=True)
+  _skills_dir().mkdir(parents=True)
+  shipped = skills_mod._seed_names
+  monkeypatch.setattr(skills_mod, "_seed_names", lambda: shipped() - {"connect"})
+  manifest = _skill_manifest(source_files=["connect.md"], skills=["connect.md"])
+  first = _install(client, auth, manifest, {"index.jsx": JSX, "connect.md": SKILL_V1})
+  assert first.status_code == 201, first.text
+  monkeypatch.setattr(skills_mod, "_seed_names", shipped)
+  # The owner's own edit, which recovery must never lose.
+  (_skills_dir() / "connect.md").write_text(SKILL_AGENT)
+  return first.json()["id"], manifest
+
+
+def _platform_connect() -> str:
+  from app import skills as skills_mod
+
+  return (skills_mod.PLATFORM_SKILL_RECONCILER.parent / "seed-skills" / "connect.md").read_text()
+
+
+def test_uninstall_hands_a_platform_name_back_and_recovery_keeps_one_copy(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """Uninstalling the Connect app gives agents the platform's connect skill at
+  once. Recovering the app leaves the platform's copy in place and keeps the
+  owner's edited copy archived; the app's updates are then refused the name,
+  as a fresh install is."""
+  app_id, manifest = _connect_app(client, auth, monkeypatch)
+
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  assert (_skills_dir() / "connect.md").read_text() == _platform_connect()
+  record = _sidecar()["connect.md"]
+  assert record["active"] is False and record["uninstalled"] is True
+  seeds = json.loads((_skills_dir() / ".seed-skills.json").read_text())
+  assert seeds["connect.md"]["status"] == "current"
+
+  recovered = client.post(f"/api/apps/{app_id}/recover", headers=auth)
+  assert recovered.status_code == 200, recovered.text
+  assert (_skills_dir() / "connect.md").read_text() == _platform_connect()
+  assert "connect.md" not in _sidecar()
+  assert not (_skills_dir() / ".inactive" / str(app_id) / "connect.md").exists()
+  archived = list((_skills_dir().parent / "retired-skills").glob("connect-*.md"))
+  assert [path.read_text() for path in archived] == [SKILL_AGENT]
+
+  update = _install(client, auth, {**manifest, "version": "2.0.0"}, {
+    "index.jsx": JSX, "connect.md": SKILL_V2,
+  })
+  assert update.status_code == 201, update.text
+  assert any("connect.md: owned by the platform" in w for w in update.json()["warnings"])
+  assert (_skills_dir() / "connect.md").read_text() == _platform_connect()
+
+
+def test_recovery_before_the_platform_copy_lands_restores_the_apps_own(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """If the platform's copy could not be written at uninstall, recovery
+  simply restores the app's skill, edits included."""
+  from app import app_skills
+
+  app_id, _ = _connect_app(client, auth, monkeypatch)
+  monkeypatch.setattr(app_skills, "_seed_platform_skills", lambda names: ["not written"])
+
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  assert not (_skills_dir() / "connect.md").exists()
+
+  recovered = client.post(f"/api/apps/{app_id}/recover", headers=auth)
+  assert recovered.status_code == 200, recovered.text
+  assert (_skills_dir() / "connect.md").read_text() == SKILL_AGENT
+  record = _sidecar()["connect.md"]
+  assert record["active"] is True and "uninstalled" not in record
+
+
+def test_a_dormant_apps_platform_name_is_not_handed_over(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """An installed app whose skills are set aside (consent not given) keeps
+  its claim: the platform's copy waits, and approval brings the app's back."""
+  import asyncio
+
+  from app import app_skills
+
+  app_id, _ = _connect_app(client, auth, monkeypatch)
+  asyncio.run(app_skills.deactivate_app_skills(app_id))
+  assert not (_skills_dir() / "connect.md").exists()
+  assert "uninstalled" not in _sidecar()["connect.md"]
+
+  asyncio.run(app_skills.restore_app_skills(app_id))
+  assert (_skills_dir() / "connect.md").read_text() == SKILL_AGENT
+
+
 # --- folder skills ----------------------------------------------------------
 
 FOLDER_CORE = "---\nname: contributing\ndescription: Folder core\n---\n# core\nSee [cycle](cycle.md).\n"

@@ -277,9 +277,9 @@ def test_app_owned_historical_name_is_never_retired(boot):
 
 
 def test_a_seed_waits_while_an_app_owns_its_basename_then_lands(boot):
-  """Connect's connect.md: an instance with the app keeps the app's copy (active
-  or recoverable after uninstall); once the app's record is purged, the next
-  start writes the platform's own copy."""
+  """Connect's connect.md: an installed app keeps its own copy, also while it
+  is dormant (installed, consent declined). Once the app is uninstalled the
+  platform's copy lands, though the app is still recoverable."""
   module, seed, skills, _, repo = boot
   (seed / "sample.md").write_text("platform copy")
   _commit(repo, "platform copy")
@@ -293,16 +293,43 @@ def test_a_seed_waits_while_an_app_owns_its_basename_then_lands(boot):
   sidecar = skills / ".seed-skills.json"
   assert not sidecar.exists() or "sample.md" not in _records(skills)
 
-  # Uninstalled but recoverable: the record stays and so does the claim.
+  # Dormant: set aside for the app's return, and the name stays its own.
   (skills / "sample.md").unlink()
   app_records.write_text(json.dumps({"sample.md": {"app_id": 42, "active": False}}))
   module.init()
   assert not (skills / "sample.md").exists()
 
-  app_records.write_text("{}")
+  # Uninstalled, still recoverable: the platform's copy lands now.
+  app_records.write_text(json.dumps({"sample.md": {"app_id": 42, "active": False, "uninstalled": True}}))
   module.init()
   assert (skills / "sample.md").read_text() == "platform copy"
   assert _records(skills)["sample.md"]["status"] == "current"
+
+
+def test_an_uninstalled_apps_name_the_platform_does_not_ship_stays_reserved(boot):
+  module, seed, skills, _, repo = boot
+  (seed / "sample.md").write_text("platform copy")
+  _commit(repo, "platform copy")
+  skills.mkdir(parents=True)
+  (skills / ".app-skills.json").write_text(json.dumps({
+    "own.md": {"app_id": 42, "active": False, "uninstalled": True},
+  }))
+  module.init()
+  assert not (skills / "own.md").exists()
+  assert "own.md" not in _records(skills)
+
+
+def test_only_reconciles_the_names_it_is_given(boot):
+  module, seed, skills, _, repo = boot
+  (seed / "sample.md").write_text("sample")
+  (seed / "other.md").write_text("other")
+  _commit(repo, "two seeds")
+
+  module.init({"sample.md"})
+
+  assert (skills / "sample.md").read_text() == "sample"
+  assert not (skills / "other.md").exists()
+  assert set(_records(skills)) == {"sample.md"}
 
 
 def test_missing_history_never_guesses_legacy_ownership(boot):
