@@ -27,9 +27,9 @@ apply wins. A push names the card on Contribute's submit or update-existing
 and is checked by `require_push_approved`, the one function a second caller
 uses to accept the card as an approval for a push.
 
-A newer approved card in the same chat decides for each pull request it
-lists, ticked or not (`deciding_card`); it never extends or ends an older
-card's other rows.
+A newer card the owner answered in the same chat, Not now included, decides
+for each pull request it lists, ticked or not (`deciding_card`); it never
+extends or ends an older card's other rows.
 """
 from __future__ import annotations
 
