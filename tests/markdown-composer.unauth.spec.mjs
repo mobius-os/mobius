@@ -25,7 +25,7 @@ test.beforeAll(async () => {
 
 // `holdEditor` (an empty object) delays the lazily loaded Markdown editor
 // until `holdEditor.release()`, leaving the stand-in textarea in place.
-async function open(page, { touch = false, holdEditor = null } = {}) {
+async function open(page, { touch = false, holdEditor = null, query = '' } = {}) {
   if (touch) await page.addInitScript(() => {
     const original = window.matchMedia.bind(window)
     window.matchMedia = query => {
@@ -49,7 +49,7 @@ async function open(page, { touch = false, holdEditor = null } = {}) {
     const released = new Promise(resolve => { holdEditor.release = resolve })
     await page.route(/\/MarkdownComposer-[^/]*\.js$/, async route => { await released; await route.fallback() })
   }
-  await page.goto('http://composer-fixture.test/')
+  await page.goto('http://composer-fixture.test/' + query)
   const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
   if (!holdEditor) await expect(page.locator('.cm-content')).toBeVisible()
   await expect(editor).toBeVisible()
@@ -535,11 +535,10 @@ test('a reader scroll down past a near-top caret survives a same-frame shrink', 
 })
 
 test('a caret placed far from the lines in view is scrolled into view', async ({ page }) => {
-  await page.setViewportSize({ width: 412, height: 915 })
-  await open(page)
-  // The far jump is only reliable at some text widths, because CodeMirror's
-  // scroll anchoring can undo it. Keep one where it holds until that is fixed.
-  await page.addStyleTag({ content: '.chat__markdown-input .cm-line { padding-right: 8px; }' })
+  // The far jump only holds at some editor widths, because CodeMirror's scroll
+  // anchoring can undo it. The full-width composer on a 375px phone is one.
+  await page.setViewportSize({ width: 375, height: 915 })
+  await open(page, { query: '?shell=1' })
   const lines = Array.from({ length: 400 }, (_, index) => `Line ${index + 1} of a very long draft.`)
   await page.evaluate(value => window.composerFixture.replace(value), lines.join('\n'))
   await expect.poll(() => caretInView(page)).toBe(true)

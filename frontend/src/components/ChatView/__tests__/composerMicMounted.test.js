@@ -142,3 +142,39 @@ test('the mic and Stop coexist while a reply is running', { skip }, async () => 
     assert.equal(await activeMic.isVisible(), true, 'the owner can always stop a recording')
   } finally { await page.close() }
 })
+
+test('an empty box keeps the mic beside Stop, however narrow', { skip }, async () => {
+  const page = await shell.browser.newPage({ viewport: { width: 260, height: 860 } })
+  try {
+    await page.goto(`${shell.origin}/shell/?shell=1&sending=1`)
+    await page.locator('.chat__input-actions .chat__stop').waitFor({ timeout: 60000 })
+    const placeholder = page.locator('.chat__markdown-input .cm-placeholder:visible')
+    await placeholder.waitFor({ timeout: 60000 })
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+    assert.equal(await page.locator('.chat__input-actions[data-mic-covered]').count(), 0)
+    const mic = page.getByRole('button', { name: 'Voice input', exact: true })
+    assert.ok(await mic.isVisible())
+    const reach = await placeholder.evaluate(el => {
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      return range.getBoundingClientRect().right
+    })
+    assert.ok(reach > (await mic.boundingBox()).x - 24, 'the placeholder does reach the mic here')
+  } finally { await page.close() }
+})
+
+test('a draft in the plain textarea hides the mic when the editor cannot load', { skip }, async () => {
+  const page = await shell.browser.newPage({ viewport: { width: 390, height: 860 } })
+  try {
+    await page.route(/MarkdownComposer/, route => route.abort())
+    await page.goto(`${shell.origin}/shell/?shell=1`)
+    const textarea = page.locator('textarea.chat__input')
+    const mic = page.locator('.chat__mic')
+    await textarea.waitFor({ timeout: 60000 })
+    assert.ok(await mic.isVisible())
+    await textarea.fill('Hello')
+    await mic.waitFor({ state: 'hidden' })
+    await textarea.fill('')
+    await mic.waitFor({ state: 'visible' })
+  } finally { await page.close() }
+})

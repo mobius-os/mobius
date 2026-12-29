@@ -3672,7 +3672,8 @@
   --mic-shift: var(--mic-travel);
 }
 
-/* Avoid one control's expanded touch target reaching the next control. */
+/* Side by side, each touch target stops at its neighbour, so it is narrower
+   than the 44px a lone control gets. */
 .chat__input-actions:has(> .chat__action + .chat__action) > .chat__action::after {
   width: calc(var(--composer-slot) + 2px);
 }

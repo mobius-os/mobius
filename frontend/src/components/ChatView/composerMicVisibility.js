@@ -13,8 +13,11 @@ export function watchComposerMic(group) {
     frame = 0
     const content = row.querySelector('.chat__markdown-input .cm-content')
     const scroller = content?.closest('.cm-scroller')
-    let covered = false
-    if (scroller && mic.nextElementSibling) {
+    // The plain textarea shown until the editor loads has no text boxes to
+    // measure, so there any draft hides the mic.
+    let covered = Boolean(mic.nextElementSibling && row.querySelector('textarea.chat__input')?.value)
+    // The placeholder is painted inside a line, but it is not a draft.
+    if (scroller && mic.nextElementSibling && !content.querySelector('.cm-placeholder')) {
       // Compute the mic's landing slot, not its in-flight position. A pasted
       // draft can already cover the slot before the slide animation finishes.
       const bounds = group.getBoundingClientRect()
@@ -53,6 +56,8 @@ export function watchComposerMic(group) {
   const size = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule)
   size?.observe(row)
   row.addEventListener('scroll', schedule, { capture: true, passive: true })
+  // Typing in the textarea changes its value, not the DOM.
+  row.addEventListener('input', schedule)
   row.ownerDocument.fonts?.addEventListener('loadingdone', schedule)
   schedule()
   return () => {
@@ -60,6 +65,7 @@ export function watchComposerMic(group) {
     text.disconnect()
     size?.disconnect()
     row.removeEventListener('scroll', schedule, true)
+    row.removeEventListener('input', schedule)
     row.ownerDocument.fonts?.removeEventListener('loadingdone', schedule)
     group.removeAttribute('data-mic-covered')
   }
