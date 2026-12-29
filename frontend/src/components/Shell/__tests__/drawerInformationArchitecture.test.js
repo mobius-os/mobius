@@ -47,7 +47,7 @@ test('mounted Apps tile admits ordinary and keyboard clicks but not a chord rele
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
           + '\nexport { DrawerAppTile }\n'
       }
-      if (id.endsWith('/useItemMenuGestures.js')) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+      if (/\/(useItemMenuGestures|heldTouchPan)\.js$/.test(id)) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
     },
   }] })
   t.after(() => vite.close())

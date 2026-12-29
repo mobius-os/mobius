@@ -51,8 +51,10 @@ import {
   confirmAppOwnerGrant,
   navPushOutcome,
   retireStaleAppFileExport,
+  retireStaleAppModelControls,
   retireStaleAppOwnerGrant,
   serveAppFileExportRequest,
+  serveAppModelControlsRequest,
   serveAppOwnerGrantRequest,
   serveClipboardWrite,
   serveModuleRequest,
@@ -68,6 +70,7 @@ import { writeClipboardText } from '../../runtime/clipboard.js'
 import { answerRefusalSheet, paysWithCredits } from '../../lib/creditsPayment.js'
 import { fileExportInk, finishAppFileExport } from '../../lib/appFileExport.js'
 import { closeAppOwnerGrant } from '../../lib/appOwnerGrant.js'
+import { finishAppModelControls } from '../../lib/appModelControls.js'
 import OwnerConfirmSheet from './OwnerConfirmSheet.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import {
@@ -78,6 +81,8 @@ import Spinner from '../ui/Spinner.jsx'
 import { MOBIUS_RUNTIME_URL } from '../../lib/publicFile.js'
 import './AppCanvas.css'
 
+// The owner's controls for the app's own models, loaded only when an app opens them.
+const AppModelControls = lazy(() => import('./AppModelControls.jsx'))
 const AppKeyRequestCard = lazy(() => import('./AppKeyRequestCard.jsx'))
 // Carries the chat's owner-request card, so it loads only when an app asks.
 const OwnerRequestAnswerSheet = lazy(() => import('./OwnerRequestAnswerSheet.jsx'))
@@ -173,6 +178,10 @@ function AppFileExportDialog({ appName, themeColor, request, onCancel, onConfirm
 //      short-lived grant minted with the owner's bearer; result is
 //      owner-grant-result {ok | cancelled | error, code?}. No app id, no grant id.
 //
+//   Model controls: {type:'moebius:model-controls', requestId}
+//      live visible frame → parent, acked at once and answered by
+//      moebius:model-controls-result when the shell's own sheet closes. Only
+//      an app that provides models, in the owner's shell, may open it.
 //   2. {type: 'moebius:frame-mounted', appId, supportsAppBlocks} frame → parent
 //      Fired by the frame AFTER its first render COMMITS (MountSignal's
 //      stable DOM ref in app-frame.html — NOT right after
@@ -556,8 +565,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   edgeSwipeBack = false,
   // Whether this canvas is the owner's own shell (never a shared browser or a
   // chat block): only there does it ask its app's key requests over it
-  // (AppKeyRequestCard) and show another chat's request for the owner to
-  // answer (`chat.owner-requests.answer`, OwnerRequestAnswerSheet).
+  // (AppKeyRequestCard), show another chat's request for the owner to
+  // answer (`chat.owner-requests.answer`, OwnerRequestAnswerSheet) and open
+  // the controls for the app's own models (AppModelControls).
   ownerShell = false,
   // `(chatId)`: in the owner's shell, a chat's saved composer draft changed
   // (OwnerRequestAnswerSheet), for a copy of that chat the shell keeps open.
@@ -587,6 +597,8 @@ const AppCanvas = forwardRef(function AppCanvas({
   const pendingFileExportRef = useRef(null)
   const [pendingOwnerGrant, setPendingOwnerGrant] = useState(null)
   const pendingOwnerGrantRef = useRef(null)
+  const [pendingModelControls, setPendingModelControls] = useState(null)
+  const pendingModelControlsRef = useRef(null)
   // Another chat's request the owner is answering over this app:
   // {chatId, chatTitle, request, stale, suggested, finish}.
   const [pendingOwnerAnswer, setPendingOwnerAnswer] = useState(null)
@@ -883,6 +895,7 @@ const AppCanvas = forwardRef(function AppCanvas({
             finishFileExport(pendingExport, { cancelled: true })
           }
           if (pendingOwnerGrantRef.current?.source === detachedSource) cancelOwnerGrant()
+          if (pendingModelControlsRef.current?.source === detachedSource) closeModelControls({ cancelled: true })
           capabilityHostRef.current?.detachSource?.(
             detachedSource,
           )
@@ -976,6 +989,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   }
   function cancelOwnerGrant() {
     closeAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant })
+  }
+  function closeModelControls(result = { ok: true }) {
+    finishAppModelControls({ pendingRef: pendingModelControlsRef, setPending: setPendingModelControls, result })
   }
   function confirmOwnerGrant() {
     return confirmAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant,
@@ -1232,6 +1248,11 @@ const AppCanvas = forwardRef(function AppCanvas({
         frames: framesRef.current, liveVersion: liveVersionRef.current,
         visible: visibleRef.current, pendingRef: pendingOwnerGrantRef,
         setPending: setPendingOwnerGrant, appId })) return
+      if (serveAppModelControlsRequest({ message: msg, source: e.source,
+        frames: framesRef.current, liveVersion: liveVersionRef.current,
+        visible: visibleRef.current, ownerShell: ownerShellRef.current,
+        providesModels: Boolean(capabilityContractRef.current?.model_provider),
+        pendingRef: pendingModelControlsRef, setPending: setPendingModelControls })) return
       // ATTRIBUTE the message to the exact frame that sent it. Two frames are
       // alive during a swap, so we must NOT assume a single contentWindow —
       // compare e.source to each mounted frame's window and recover its version.
@@ -1670,11 +1691,14 @@ const AppCanvas = forwardRef(function AppCanvas({
     retireStaleAppOwnerGrant({ pendingRef: pendingOwnerGrantRef,
       setPending: setPendingOwnerGrant, appId, visible,
       liveVersion: swap.liveVersion, frames: framesRef.current })
+    retireStaleAppModelControls({ pendingRef: pendingModelControlsRef,
+      setPending: setPendingModelControls, visible, liveVersion: swap.liveVersion })
   }, [appId, visible, swap.liveVersion])
   useEffect(() => () => {
     const request = pendingFileExportRef.current
     if (request) finishFileExport(request, { cancelled: true })
     cancelOwnerGrant()
+    closeModelControls({ cancelled: true })
   }, [appId])
 
   // Capabilities belong to a visible workspace pane, not merely the focused
@@ -2302,7 +2326,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   // dialogs, or a loading or intent cover. A shell question asked over the app
   // (a key request, a call prompt) stays out of sight meanwhile and waits again
   // once revealed.
-  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || pendingOwnerAnswer || shownPayment
+  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || pendingOwnerAnswer || shownPayment || pendingModelControls
     || covered || !swap.liveLoaded || intentHandoffPending)
 
   // The iframe key OMITS `token` (a token refresh must not remount and drop
@@ -2381,6 +2405,14 @@ const AppCanvas = forwardRef(function AppCanvas({
         <Suspense fallback={null}>
           <OwnerRequestAnswerSheet key={pendingOwnerAnswer.request.id} appName={appName} themeColor={themeColor}
             offer={pendingOwnerAnswer} onFinish={pendingOwnerAnswer.finish} onChatDraftSaved={onChatDraftSaved} />
+        </Suspense>
+      )}
+      {/* The app's model controls wait for every other sheet, a payment
+          included: the app may ask for them at any moment, and a sheet opened
+          later would take focus from the one the owner is answering. */}
+      {pendingModelControls && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && !ownerAnswerHeld && !shownPayment && (
+        <Suspense fallback={null}>
+          <AppModelControls appId={appId} onClose={() => closeModelControls()} />
         </Suspense>
       )}
       {/* A payment waits while the owner answers a chat's request in this

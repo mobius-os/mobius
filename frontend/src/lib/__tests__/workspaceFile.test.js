@@ -5,7 +5,7 @@ import {
   distinguishingFolders, fileKind, filesNamedIn, looksLikeFile, workspaceFileHref, workspaceFileLine,
   workspaceFileLink, workspaceFilePath, workspaceFileReference,
 } from '../workspaceFile.js'
-import { resolveWorkspaceFile } from '../resolveWorkspaceFile.js'
+import { resolveProjectFile, resolveWorkspaceFile } from '../resolveWorkspaceFile.js'
 import { parseShellDeepLink } from '../navigationPersistence.js'
 
 test('file links round-trip spaces and reserved URL characters', () => {
@@ -52,6 +52,16 @@ test('links inside a file resolve against its folder and cannot leave /data', ()
   assert.equal(resolveWorkspaceFile(from, '/data/shared/a.pdf'), '/data/shared/a.pdf')
   for (const href of ['https://example.com/a.md', '//example.com/a.md', 'mailto:a@example.com', '#setup', '../../../etc/passwd', '../../../../etc/passwd', '/etc/passwd', '%E0%A4%A', '']) {
     assert.equal(resolveWorkspaceFile(from, href), null, href)
+  }
+})
+
+test('links inside a project file stay in the project, and never stand for a /data file', () => {
+  const from = 'data/docs/guide.md'
+  assert.equal(resolveProjectFile(from, '../plan.md#beds'), 'data/plan.md')
+  assert.equal(resolveProjectFile(from, 'my%20shot.png'), 'data/docs/my shot.png')
+  assert.equal(resolveProjectFile('guide.md', './plan.md'), 'plan.md')
+  for (const href of ['/data/shared/list.md', '../../../plan.md', 'https://example.com/a.md', '#beds', '', null]) {
+    assert.equal(resolveProjectFile(from, href), null, href)
   }
 })
 

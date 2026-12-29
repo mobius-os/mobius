@@ -177,7 +177,10 @@ reason to hide or skip validation. Inside Möbius:
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage. When the
   browser test dependencies are installed, `wt-npm.sh` uses the image's
-  managed Chromium unless you set `CHROME_BIN` yourself;
+  managed Chromium unless you set `CHROME_BIN` yourself, lends a worktree the
+  root `node_modules` that holds them, and exits 6 rather than let mounted
+  browser tests skip when Chromium is missing or another checkout holds the
+  package this one cannot use; it only warns when no checkout has it;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
@@ -218,6 +221,14 @@ affect, and the merge queue runs both in full. Neither runs the browser suite:
 a browser test covers, or edits one, start that workflow on its branch before
 merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
+
+Before any public step on a pull request (update, ready, merge, re-review),
+run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
+instead of rebuilding its state by hand. It reads, never writes, and prints
+what GitHub and this Möbius record about the pull request, ending with a
+next-step line. That line is guidance only: it grants no approval, says
+unknown when a read failed, and the guarded routes still decide. When it
+blocks or names an approval, the lines above it show why.
 
 ## Preparing a change for upstream
 

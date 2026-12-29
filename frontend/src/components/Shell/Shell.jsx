@@ -2282,8 +2282,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   sceneInputsRef.current = { projection, mode: workspaceMode, contentRect }
   const labelForTabRef = useRef(labelForTab)
   labelForTabRef.current = labelForTab
-  const openTabMenuAtRef = useRef(openTabMenuAt)
-  openTabMenuAtRef.current = openTabMenuAt
+  const tabMenuGestureRef = useRef(null)
+  tabMenuGestureRef.current = { openAt: openTabMenuAt, close: closeTabMenu }
   const drawerRowGesturesRef = useRef(new Map())
   // A single-mode drag previews the builder world through the ONE descriptor
   // (INV 5): arm is phase 'drag-preview', and the id it mints is carried to the
@@ -2400,7 +2400,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     drawerRowGesturesRef,
     closeDrawer,
     openDrawer,
-    openTabMenuAtRef,
+    tabMenuGestureRef,
     onPreviewBuilder: onModeDragPreview,
   })
 
@@ -5725,8 +5725,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 covered={modalDrawerOpen || drawerOpening}
                 edgeSwipeBack={hostEdgeSwipeBack()}
                 // The owner's own shell: an app's key request waits over the app
-                // while the owner looks at it, and an app may show another
-                // chat's request for the owner to answer there.
+                // while the owner looks at it, an app may show another chat's
+                // request for the owner to answer there, and an app that
+                // provides models may open the owner's controls for them.
                 ownerShell={!isSharedBrowserAccess}
                 onChatDraftSaved={adoptSavedChatDraft}
                 version={versionForApp(id)}

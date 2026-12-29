@@ -3,7 +3,7 @@ import { useEffect, useRef } from 'react'
 import {
   mouseDragWentStale, shouldSuppressReleaseClick, wheelRowScrollDelta,
 } from '../Drawer/drawerInformationArchitecture.js'
-import { PRESS_DRAG_HOLD_MS, drawerRowMoveIntent } from '../Shell/dragController.js'
+import { PRESS_HOLD_MS, drawerRowMoveIntent } from '../Shell/dragController.js'
 
 // A wheel glide closes about 63% of its remaining distance every this many ms.
 // It eases toward a target that later notches move, so it never restarts.
@@ -185,7 +185,7 @@ export default function useIconStripScroll(rowRef, {
         if (Math.abs(dy) > 10) endRowDragSession(dragRef, detachRelease, event.pointerId)
         return
       }
-      if (event.pointerType !== 'mouse' && performance.now() - drag.downAt >= PRESS_DRAG_HOLD_MS) {
+      if (event.pointerType !== 'mouse' && performance.now() - drag.downAt >= PRESS_HOLD_MS) {
         endRowDragSession(dragRef, detachRelease, event.pointerId)
         return
       }

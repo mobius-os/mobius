@@ -10,9 +10,18 @@ import { workspaceFileHref } from '../../lib/workspaceFile.js'
 const FILE_MARKDOWN = new Marked({ gfm: true, breaks: false })
 const SANITIZE = {
   FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'dialog', 'audio', 'video'],
-  FORBID_ATTR: ['style', 'id', 'name', 'tabindex', 'srcset', 'popover', 'popovertarget'],
+  FORBID_ATTR: ['style', 'tabindex', 'srcset', 'popover', 'popovertarget'],
+  // The data attributes on the page are the ones written below.
+  ALLOW_DATA_ATTR: false,
+  // Every id and name is taken off below, so none can stand in for one of the
+  // shell's own, whatever it says.
+  SANITIZE_DOM: false,
   RETURN_DOM: true,
 }
+
+/** Where a document's links and pictures lead: `resolve(path, address)` names
+ *  the file one means, or null, and `href(file)` is the link to it. */
+const WORKSPACE_FILES = { resolve: resolveWorkspaceFile, href: workspaceFileHref }
 
 /** Properties at the top of a note, shown as a block rather than parsed as a
  *  rule followed by a heading. */
@@ -27,11 +36,17 @@ export function headingSlug(text) {
   return text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-')
 }
 
-export async function fileDocumentHtml(text, path) {
+export async function fileDocumentHtml(text, path, files = WORKSPACE_FILES) {
   // DOMPurify builds this body in an inert document: nothing loads or runs
   // while links and pictures are being pointed at the right place.
   const body = DOMPurify.sanitize(String(FILE_MARKDOWN.parse(frontmatterAsCode(text)) || ''), SANITIZE)
 
+  // A place the file names itself (`<a id="setup">`), for its `#setup` links.
+  for (const place of body.querySelectorAll('[id], [name]')) {
+    place.setAttribute('data-section', place.getAttribute('id') || place.getAttribute('name'))
+    place.removeAttribute('id')
+    place.removeAttribute('name')
+  }
   for (const input of body.querySelectorAll('input')) {
     if (input.type === 'checkbox') input.disabled = true
     else input.remove()
@@ -43,7 +58,7 @@ export async function fileDocumentHtml(text, path) {
     if (language) code.innerHTML = await highlightFileText(code.textContent, language)
   }
   for (const image of body.querySelectorAll('img')) {
-    const file = resolveWorkspaceFile(path, image.getAttribute('src'))
+    const file = files.resolve(path, image.getAttribute('src'))
     if (file) {
       image.removeAttribute('src')
       image.dataset.filePath = file
@@ -55,9 +70,14 @@ export async function fileDocumentHtml(text, path) {
   for (const link of body.querySelectorAll('a[href]')) {
     const href = link.getAttribute('href')
     if (href.startsWith('#')) continue
-    const file = resolveWorkspaceFile(path, href)
-    if (file) link.setAttribute('href', workspaceFileHref(file))
-    else {
+    const file = files.resolve(path, href)
+    if (file) {
+      link.setAttribute('href', files.href(file))
+      link.setAttribute('data-file-path', file)
+    } else {
+      // A /data file the document's own files do not include still opens as one.
+      const elsewhere = href.startsWith('/') && resolveWorkspaceFile(path, href)
+      if (elsewhere) link.setAttribute('href', workspaceFileHref(elsewhere))
       // Attributes, not properties: on a link inside an inline SVG those are read-only.
       link.setAttribute('target', '_blank')
       link.setAttribute('rel', 'noopener noreferrer')

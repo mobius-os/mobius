@@ -226,6 +226,10 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   z-index: 200;
   pointer-events: none;
 }
+/* As .drawer__item-action-layer: a press beside the menu only closes it. */
+@media (pointer: coarse) {
+  .workspace__menu-layer { pointer-events: auto; touch-action: none; }
+}
 
 .workspace__menu {
   --own-menu-row-radius: 6px;

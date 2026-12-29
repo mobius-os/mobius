@@ -2,14 +2,12 @@
 import { useState } from 'react'
 import ModelSheet from '../ui/ModelSheet.jsx'
 import ChatModelsList from './ChatModelsList.jsx'
-import { modelEfforts, validEffort } from '../ui/modelEfforts.js'
+import { modelEfforts } from '../ui/modelEfforts.js'
 import { AI_STUDIO, GoogleLink } from '../ProviderAuth/GeminiConnection.jsx'
+import { backgroundModelEffort } from './useBackgroundAgents.js'
 
-export function backgroundModelEffort(providerEfforts, model, previousEffort) {
-  return validEffort(modelEfforts(providerEfforts, model), previousEffort, model?.default_effort)
-}
-
-function BackgroundModel({ provider, info, models, enabled, model, effort, onModelChange, onEffortChange }) {
+/** The row choosing a provider's background model, or none to leave it out of background work. */
+export function BackgroundModel({ provider, info, models, enabled, model, effort, onModelChange, onEffortChange }) {
   const [sheetOpen, setSheetOpen] = useState(false)
   const Logo = info?.Logo
   const label = info?.label || provider

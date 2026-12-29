@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import {
-  POINTER_SLOP, PRESS_DRAG_HOLD_MS, PRESS_MENU_HOLD_MS,
-  PRE_HOLD_MOVE_PX, DRAWER_HOLD_MOVE_PX, RELEASE_IN_PLACE_PX,
+  POINTER_SLOP, HELD_MOVE_PX, PRESS_HOLD_MS,
+  PRE_HOLD_MOVE_PX, RELEASE_IN_PLACE_PX,
   HYSTERESIS_PX, ROOT_EDGE_PX, CARET_W, CARET_H, CENTER_INSET, DRAWER_EXIT_PX,
   CHIP_MOUSE_DX, CHIP_MOUSE_DY, CHIP_TOUCH_ABOVE,
   EDGE_BAND_MIN, EDGE_BAND_FRACTION,
@@ -68,7 +68,7 @@ test('an Apps-row icon pans its row on a sideways mouse drag and lifts when move
   assert.equal(drawerRowMoveIntent(22, 8, strip), 'yield',
     'a later direction is different, so both handlers must latch their first decision')
   assert.equal(drawerRowMoveIntent(8, 0, strip), 'yield', 'a first horizontal move owns later turns')
-  assert.equal(drawerRowMoveIntent(9, 2, { ...strip, isTouch: true, held: true }), 'workspace',
+  assert.equal(drawerRowMoveIntent(HELD_MOVE_PX + 1, 2, { ...strip, isTouch: true, held: true }), 'workspace',
     'a held touch still lifts the icon')
 })
 
@@ -99,25 +99,25 @@ test('drawerRowMoveIntent resolves one gesture without competing owners', () => 
     'horizontal movement before the hold returns to drawer swipe')
   assert.equal(drawerRowMoveIntent(0, 9, { isTouch: true }), 'yield',
     'an unpinned row keeps native momentum scrolling')
-  assert.equal(drawerRowMoveIntent(0, 9, { ...touchPin, held: true }), 'reorder')
-  assert.equal(drawerRowMoveIntent(9, 0, { ...touchPin, held: true }), 'workspace')
-  assert.equal(drawerRowMoveIntent(-9, 0, { ...touchPin, held: true }), 'cancel')
-  assert.equal(drawerRowMoveIntent(0, 9, { isTouch: true, held: true }), 'cancel',
+  assert.equal(drawerRowMoveIntent(0, HELD_MOVE_PX + 1, { ...touchPin, held: true }), 'reorder')
+  for (const lean of [HELD_MOVE_PX + 1, -HELD_MOVE_PX - 1]) {
+    assert.equal(drawerRowMoveIntent(lean, 0, { ...touchPin, held: true }), 'reorder',
+      'a thumb that sets off sideways can still move a pin up or down')
+    assert.equal(drawerRowMoveIntent(lean, 0, { isTouch: true, held: true }),
+      lean > 0 ? 'workspace' : 'cancel', 'any other row lifts outward')
+  }
+  assert.equal(drawerRowMoveIntent(0, HELD_MOVE_PX + 1, { isTouch: true, held: true }), 'cancel',
     'an unpinned row cannot enter the reorder branch')
   assert.equal(drawerRowMoveIntent(0, 6, { pinned: true }), 'reorder',
     'mouse rows use ordinary drag slop without a hold')
 })
 
-test('a slowly starting pinned swipe cancels the hold before native pan slop', () => {
-  assert.equal(drawerRowMoveIntent(0, DRAWER_HOLD_MOVE_PX, {
-    isTouch: true, pinned: true,
-  }), 'pending', 'stationary touch jitter can still become a hold')
-  assert.equal(drawerRowMoveIntent(0, 4, {
-    isTouch: true, pinned: true,
-  }), 'yield', 'early intentional motion must cancel the hold')
-  assert.equal(drawerRowMoveIntent(0, 4, { isTouch: true }), 'pending',
-    'ordinary rows keep the native scroll threshold')
-  assert.equal(drawerRowMoveIntent(0, 6, {
+test('a pinned press tolerates the same wobble as any row before its hold', () => {
+  for (const pinned of [true, false]) {
+    assert.equal(drawerRowMoveIntent(0, PRE_HOLD_MOVE_PX, { isTouch: true, pinned }), 'pending')
+    assert.equal(drawerRowMoveIntent(0, PRE_HOLD_MOVE_PX + 1, { isTouch: true, pinned }), 'yield')
+  }
+  assert.equal(drawerRowMoveIntent(0, HELD_MOVE_PX + 1, {
     isTouch: true, pinned: true, held: true,
   }), 'reorder', 'a deliberate stationary hold still reorders')
 })
@@ -127,13 +127,11 @@ test('releasedInPlace is true only within the release radius', () => {
   assert.equal(releasedInPlace(RELEASE_IN_PLACE_PX + 0.1, 0), false)
 })
 
-test('a press exposes drag before a stationary hold opens actions', () => {
-  assert.equal(PRESS_DRAG_HOLD_MS, 180)
-  assert.equal(PRESS_MENU_HOLD_MS, 600)
-  // The drag stage must precede the menu stage, so a short hold moves and only a
-  // longer stationary hold opens actions — the single contract drawer rows,
-  // launcher cards, and workspace tabs all share.
-  assert.ok(PRESS_DRAG_HOLD_MS < PRESS_MENU_HOLD_MS)
+test('a hold opens actions at 200ms and a settling finger does not leave them', () => {
+  assert.equal(PRESS_HOLD_MS, 200, 'short enough to feel immediate, long enough not to be a tap')
+  const held = { held: true, isTouch: true, pinned: true }
+  assert.equal(drawerRowMoveIntent(0, HELD_MOVE_PX, held), 'pending')
+  assert.equal(drawerRowMoveIntent(HELD_MOVE_PX + 1, 0, held), 'reorder')
 })
 
 test('chipOffset floats above a touch point and trails a mouse', () => {
@@ -578,6 +576,7 @@ if (!process.env.MOBIUS_SHELL_HOOK_CHILD) {
 } else {
   const { renderHook } = await import('../../ChatView/hooks/__tests__/react-hook-shim.mjs')
   const { default: useWorkspaceDrag } = await import('../useWorkspaceDrag.js')
+  const { watchHeldTouchPan } = await import('../heldTouchPan.js')
   const { seedFromFlatTabs } = paneModel
 function eventSurface() {
   const listeners = new Map()
@@ -614,7 +613,8 @@ function harness(t, {
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 700 }) },
     createElement: () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} },
       removed: false, remove() { this.removed = true }, offsetWidth: 50 }),
-    getElementById: () => null,
+    getElementById: () => workspaceDrag ? { currentCSSZoom: 1, clientWidth: 340, clientHeight: 700,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 340, height: 700 }) } : null,
   }
   for (const [name, value] of Object.entries({ window, document })) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name)
@@ -708,13 +708,18 @@ function harness(t, {
     if (type === 'pointerdown') window.fire(type, event) // capture precedes document
     ;(type === 'pointerdown' ? document : window).fire(type, event)
   }
-  return { scroller, source, actions, pointer, advance, frames, hook, window, overlays }
+  watchHeldTouchPan(source)
+  function panBlocked() {
+    let prevented = false
+    source.fire('touchmove', { touches: [{}], preventDefault() { prevented = true } })
+    return prevented
+  }
+  return { scroller, source, actions, pointer, advance, frames, hook, window, overlays, panBlocked }
 }
 
 test('a mouse chord retires an unmoved shell session before right-only travel', t => {
   const h = harness(t, { pointerType: 'mouse', pinned: false })
   h.pointer('pointerdown', 0, 0, { buttons: 1 })
-  assert.equal(h.source.listenerCount('touchmove'), 0)
   h.pointer('pointerdown', 0, 0, { button: 2, buttons: 3 })
   assert.equal(h.window.listenerCount('pointermove'), 0, 'secondary down cannot keep a pending primary session')
   // Chromium keeps the same pointer stream through the second button press;
@@ -740,6 +745,31 @@ test('a mouse primary release during a chord cannot become a drop', t => {
   assert.equal(h.window.listenerCount('pointermove'), 1)
   h.pointer('pointerup', 0, 0, { buttons: 0 })
 })
+
+for (const pointerType of ['touch', 'mouse']) {
+  test(`a pin carried past the drawer's edge by ${pointerType} becomes a workspace drag`, t => {
+    const h = harness(t, { pointerType, workspaceDrag: true })
+    h.pointer('pointerdown', 0, 0, { buttons: 1 })
+    h.advance(210)
+    h.pointer('pointermove', 20, 4, { buttons: 1 })
+    const [session] = h.actions.reorders
+    assert.equal(h.overlays.length, 0, 'inside the drawer it only reorders')
+    assert.equal(session.leavesDrawer({ clientX: 340 + DRAWER_EXIT_PX }), false)
+    const out = { pointerId: 1, buttons: 1, clientX: 341 + DRAWER_EXIT_PX, clientY: 300, preventDefault() {} }
+    assert.equal(session.leavesDrawer(out), true)
+    session.releaseHeldTouchPan?.()
+    session.placeOutside(out)
+    assert.equal(h.overlays.length, 3, 'lifted at once, with no second hold')
+    assert.equal(h.actions.menus.length, pointerType === 'touch' ? 1 : 0)
+    assert.equal(h.panBlocked(), pointerType === 'touch',
+      'the browser still cannot take the finger for scrolling')
+    h.advance(1000)
+    assert.equal(h.actions.menus.length, pointerType === 'touch' ? 1 : 0, 'no menu reopens mid-drag')
+    h.pointer('pointercancel')
+    assert.equal(h.panBlocked(), false)
+    assert.ok(h.overlays.every(node => node.removed))
+  })
+}
 
 test('right-only movement tears down an established shell drag and capture', t => {
   const h = harness(t, { pointerType: 'mouse', workspaceDrag: true, pinned: false })

@@ -55,6 +55,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -214,11 +216,26 @@ _PRE_UPDATE_REF = "refs/mobius/platform-pre-update"
 # this is wedged, not busy. Fetch gets its own (network-bound) budget.
 _GIT_TIMEOUT = 120
 _FETCH_TIMEOUT = 120
-# The candidate worktree an update reconciles the final trees in. It lives inside
-# the clone's own git directory so neither the outer ``/data`` safety repo nor
-# the platform tree ever sees it as content, and a conflicting merge can stay
-# parked there for a resolver without touching the served checkout.
-_OVERLAY_CANDIDATE_DIRNAME = "mobius-overlay-candidate"
+# The candidate worktree an update reconciles the final trees in: a sibling of
+# the clone (``/data/platform-update-candidate``), so the platform tree never
+# sees it as content and a conflicting merge can stay parked there for a
+# resolver without touching the served checkout. Never under ``.git``: Vite
+# refuses to serve any path with a ``.git`` component, so every mounted browser
+# test a resolver ran there failed with 403 and looked like a regression.
+_OVERLAY_CANDIDATE_SUFFIX = "-update-candidate"
+# Where updaters before that parked it, and where a park goes when something
+# this clone cannot prove it made holds the sibling path: refusing there would
+# stop boot, which parks late-edit conflicts, from starting the server. A
+# parked flag records its candidate's own path, so a merge parked here is
+# finished or abandoned in place, and _legacy_candidate_browser_note tells its
+# resolver how to run mounted browser tests; the sweeps that replace or retire
+# the candidate clear both locations.
+_LEGACY_OVERLAY_CANDIDATE_DIRNAME = "mobius-overlay-candidate"
+# A proven copy is renamed here (inside ``.git``, so certainly this clone's)
+# and deleted from here. The rename is atomic, so an interrupted removal never
+# leaves a half-deleted copy, without its ``.git`` link, at a public path; a
+# leftover here is cleared by the next removal.
+_REMOVED_CANDIDATE_DIRNAME = "mobius-removed-candidate"
 # Hook installation only copies a handful of local files and updates one
 # repo-local config value. A long run is a wedged filesystem/process, not work.
 _HOOK_INSTALL_TIMEOUT = 15
@@ -589,6 +606,10 @@ class ReconcileResult:
   target_sha: str | None
   conflict_paths: list[str] = field(default_factory=list)
   error: str | None = None
+  # The machine code of the PlatformUpdateError that ended an ``error`` pass
+  # (``error`` keeps its repr for diagnostics), so Apply refuses with the
+  # code the owner's message is keyed by.
+  error_code: str | None = None
   # Exact reviewed release/upstream commit captured while RECONCILE_LOCK is
   # still held. Hook refresh reads every allowlisted blob from this immutable
   # generation rather than trusting a locally merged HEAD or a moving ref.
@@ -1369,7 +1390,17 @@ def _fetch_unshallow(repo: Path = PLATFORM_REPO) -> None:
 
 
 def _overlay_candidate_path(repo: Path) -> Path:
-  return repo / ".git" / _OVERLAY_CANDIDATE_DIRNAME
+  return repo.parent / f"{repo.name}{_OVERLAY_CANDIDATE_SUFFIX}"
+
+
+def _overlay_candidate_locations(repo: Path) -> tuple[Path, Path]:
+  """Where a new candidate goes, then where older updaters left theirs."""
+  return _overlay_candidate_path(repo), repo / ".git" / _LEGACY_OVERLAY_CANDIDATE_DIRNAME
+
+
+def _parked_worktree(repo: Path, parked: dict) -> Path:
+  """The parked merge's own candidate, wherever the updater that parked it put it."""
+  return Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
 
 
 def _parked_overlay_for(repo: Path, tip: str) -> dict | None:
@@ -1383,7 +1414,7 @@ def _parked_overlay_for(repo: Path, tip: str) -> dict | None:
   parked = (_read_conflict_flag() or {}).get("overlay")
   if not parked or not tip:
     return None
-  worktree = Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
+  worktree = _parked_worktree(repo, parked)
   served = str(parked.get("served") or "")
   if not served or not (worktree / ".git").exists():
     return None
@@ -3488,31 +3519,168 @@ def _nested_checkouts_in_the_way(repo: Path, target: str) -> list[str]:
   ]
 
 
-def _nested_checkouts_under(worktree: Path) -> list[str]:
+def _nested_checkouts_under(worktree: Path) -> tuple[list[str], list[str]]:
   """Every Git checkout inside ``worktree`` but its own, ignored or not, with
   a commit or without: a directory holding a ``.git``. Removing ``worktree``
   whole would delete each, its history and uncommitted files with it, and no
-  snapshot of ``worktree`` holds those (a commit is only a gitlink)."""
-  found = []
-  for top, dirs, files in os.walk(worktree):
+  snapshot of ``worktree`` holds those (a commit is only a gitlink). Second,
+  every folder it could not read, which may hold one."""
+  found, unreadable = [], []
+
+  def note_unreadable(error: OSError) -> None:
+    if not isinstance(error, FileNotFoundError):  # Gone already: nothing left to keep.
+      unreadable.append(f"{Path(error.filename).relative_to(worktree).as_posix()}/")
+
+  for top, dirs, files in os.walk(worktree, onerror=note_unreadable):
     here = Path(top)
     if here != worktree and (".git" in dirs or ".git" in files):
       found.append(f"{here.relative_to(worktree).as_posix()}/")
       dirs.clear()
     else:
       dirs[:] = [name for name in dirs if name != ".git"]
-  return sorted(found)
+  return sorted(found), sorted(unreadable)
 
 
-def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
-  """Remove the resolver's copy (the update candidate worktree) whole, only
-  while no Git checkout is inside it (``_nested_checkouts_under``). With one,
-  nothing is removed and this returns False: the copy stays where it is."""
-  if worktree.is_dir() and (nested := _nested_checkouts_under(worktree)):
-    log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
+def _holds_only_bytecode_caches(path: Path) -> bool:
+  """Whether the folder at ``path`` holds nothing but folders and ``.pyc``
+  files inside ``__pycache__`` folders, and no link anywhere. Python writes
+  those caches itself and writes them again when needed, and a process that
+  imported from a removed copy can leave or recreate them there, so such a
+  folder is nobody's work and may be removed whole. A folder it cannot
+  read may hold anything, so it answers no."""
+  if path.is_symlink() or not path.is_dir():
     return False
-  app_git.remove_overlay_worktree(repo, worktree)
-  return True
+  unreadable = []
+  for top, dirs, files in os.walk(path, onerror=unreadable.append):
+    here = Path(top)
+    if any((here / name).is_symlink() for name in (*dirs, *files)):
+      return False
+    if files and (here.name != "__pycache__" or not all(name.endswith(".pyc") for name in files)):
+      return False
+  return not unreadable
+
+
+def _is_unlinked_copy_inside_git(repo: Path, path: Path) -> bool:
+  """Whether ``path`` is the copy location inside ``.git``, a name only the
+  updater uses, holding a real folder an interrupted removal left without its
+  ``.git`` link, with no checkout or folder it cannot read inside. Nothing
+  there is the owner's and nothing can finish from it (``_parked_answer``
+  refuses a copy without its link), so it may be removed whole, as the
+  updater always removed that location."""
+  location = repo / ".git" / _LEGACY_OVERLAY_CANDIDATE_DIRNAME
+  if os.path.abspath(path) != os.path.abspath(location):
+    return False
+  if path.is_symlink() or not path.is_dir() or os.path.lexists(path / ".git"):
+    return False
+  nested, unreadable = _nested_checkouts_under(path)
+  return not nested and not unreadable
+
+
+def _is_worktree_of(repo: Path, path: Path) -> bool:
+  """Whether the folder at ``path`` is certainly a worktree this clone made.
+
+  The candidate sits among the owner's own folders, so neither its name nor
+  Git still listing that path proves it may be deleted. Git links a worktree
+  both ways, and both must agree: its ``.git`` names a record of this clone,
+  and that record names this very folder. Anything less is not ours."""
+  if path.is_symlink():
+    return False
+  try:
+    here = path.parent.resolve() / path.name
+    link = (here / ".git").read_text(encoding="utf-8", errors="surrogateescape")
+    if not link.startswith("gitdir: "):
+      return False
+    record = (here / link.removeprefix("gitdir: ").strip()).resolve()
+    if record.parent != (repo / ".git" / "worktrees").resolve():
+      return False
+    back = (record / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").strip()
+    return (record / back).parent.resolve() == here
+  except (OSError, RuntimeError):  # Python 3.12 raises RuntimeError for a link loop.
+    return False
+
+
+def _resolver_copy_kept_reason(repo: Path, worktree: Path) -> str | None:
+  """Why the resolver's copy (the update candidate worktree) at ``worktree``
+  must be kept, as the code the owner's message is keyed by, or None when
+  nothing is there or it may be removed whole: it is this clone's worktree
+  (``_is_worktree_of``) and no Git checkout or folder it cannot read is
+  inside it (``_nested_checkouts_under``); it holds only Python's bytecode
+  caches (``_holds_only_bytecode_caches``), which would otherwise keep every
+  later park inside ``.git``; or it is a copy inside ``.git`` an interrupted
+  removal left without its link (``_is_unlinked_copy_inside_git``). Only reads
+  the folder, never runs Git in it: Git there would follow a link the folder
+  chose, so check this first."""
+  if not os.path.lexists(worktree):
+    return None
+  if not _is_worktree_of(repo, worktree):
+    if _holds_only_bytecode_caches(worktree) or _is_unlinked_copy_inside_git(repo, worktree):
+      return None
+    log.warning("platform: kept %s; it is not certainly an update copy", worktree)
+    return "update_copy_path_taken"
+  nested, unreadable = _nested_checkouts_under(worktree)
+  if nested:
+    log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
+    return "resolver_nested_checkout"
+  if unreadable:
+    log.warning("platform: kept %s whole; it cannot read %s", worktree, ", ".join(unreadable))
+    return "resolver_copy_unreadable"
+  return None
+
+
+def _discard_removed_candidate(repo: Path) -> None:
+  """Delete what an earlier removal renamed aside (``_REMOVED_CANDIDATE_DIRNAME``)."""
+  removed = repo / ".git" / _REMOVED_CANDIDATE_DIRNAME
+  if os.path.lexists(removed):
+    log.info("platform: deleting %s", removed)
+  if removed.is_symlink() or removed.is_file():
+    removed.unlink()
+  elif removed.exists():
+    shutil.rmtree(removed, ignore_errors=True)
+
+
+def _remove_resolver_copy(repo: Path, worktree: Path) -> str | None:
+  """Remove the resolver's copy whole when ``_resolver_copy_kept_reason``
+  allows it: renamed into ``.git`` first, then deleted there. None once
+  nothing is left at the path; else why it was kept, ``update_copy_path_taken``
+  when part of it could not be removed."""
+  _discard_removed_candidate(repo)
+  if reason := _resolver_copy_kept_reason(repo, worktree):
+    return reason
+  if os.path.lexists(worktree):
+    if not _is_worktree_of(repo, worktree):
+      log.info("platform: removing %s; Git no longer links it and it holds nothing to keep", worktree)
+    try:
+      os.rename(worktree, repo / ".git" / _REMOVED_CANDIDATE_DIRNAME)
+    except OSError as exc:  # Another filesystem, or an undeletable leftover there: remove it in place.
+      log.warning("platform: could not set %s aside to remove it: %s", worktree, exc)
+    _discard_removed_candidate(repo)
+  app_git.remove_overlay_worktree(repo, worktree)  # prunes its record
+  return "update_copy_path_taken" if os.path.lexists(worktree) else None
+
+
+def _kept_copy_boot_error(reason: str) -> BootTransactionError:
+  """Boot's stop for a kept resolver's copy; ``reason`` keys the owner's message."""
+  return BootTransactionError(f"Kept the resolver's copy ({reason}); recovery marker retained")
+
+
+def _remove_resolver_copies(repo: Path) -> str | None:
+  """Clear every default candidate location before a new park or after the
+  candidate's update finished, so one an older updater parked inside ``.git``
+  never outlives its update. Why the first kept one was kept, else None."""
+  reasons = [_remove_resolver_copy(repo, path) for path in _overlay_candidate_locations(repo)]
+  return next((reason for reason in reasons if reason), None)
+
+
+def _clear_for_new_candidate(repo: Path) -> Path:
+  """The path for a new candidate: every earlier one removed, then the first
+  location left free, so a folder kept at the sibling path sends the park
+  inside ``.git`` instead of refusing it. Refused only when both are kept."""
+  locations = _overlay_candidate_locations(repo)
+  reasons = [_remove_resolver_copy(repo, path) for path in locations]
+  for path, reason in zip(locations, reasons):
+    if not reason:
+      return path
+  raise PlatformUpdateError(reasons[0])
 
 
 def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
@@ -3675,14 +3843,17 @@ def _reconcile_pass(
     # Nothing here is actionable by a resolver, and any earlier flag belonged
     # to an attempt this pass already superseded: leave the served tree at PRE
     # with no stale conflict/rollback state to mislead the next status read.
-    _remove_resolver_copy(repo, _overlay_candidate_path(repo))
+    _remove_resolver_copies(repo)
     CONFLICT_FLAG.unlink(missing_ok=True)
     ROLLED_BACK_FLAG.unlink(missing_ok=True)
     marked_pre, marked_tip = _read_reconcile_pre()
     if (marked_pre == pre and (marked_tip is None
         or _checkout_matches_transition_target(repo, pre, marked_tip))):
       _clear_reconcile_pre()
-    return ReconcileResult.unchanged("error", pre, target, error=repr(exc))
+    return ReconcileResult.unchanged(
+      "error", pre, target, error=repr(exc),
+      error_code=str(exc) if isinstance(exc, PlatformUpdateError) else None,
+    )
 
 
 def _roll_back_update(
@@ -3762,7 +3933,7 @@ def _finalize_update(
     # latest replaced chain reachable for undo; main's reflog has older ones.
     _git("update-ref", _PRE_UPDATE_REF, pre, repo=repo)
   _activate_candidate(repo, local, pre, tip)
-  _remove_resolver_copy(repo, _overlay_candidate_path(repo))
+  _remove_resolver_copies(repo)
 
   # A text-clean merge can fail at import or the candidate startup smoke. Roll it
   # back before accepting the update. Skip the probe when no served backend
@@ -4033,9 +4204,7 @@ def _park_net_conflict(
   committed ``source`` other than ``served`` is the commit that retired merged
   local copies; the resolver starts there (``left``).
   """
-  worktree = _overlay_candidate_path(repo)
-  if not _remove_resolver_copy(repo, worktree):
-    raise PlatformUpdateError("resolver_nested_checkout")
+  worktree = _clear_for_new_candidate(repo)
   _git("worktree", "add", "--detach", "-q", str(worktree), source, repo=repo)
   paths = app_git.start_conflict_merge(
     worktree, merge_base=base, local_branch="HEAD", upstream_branch=right,
@@ -4150,9 +4319,7 @@ def _park_for_repair(
     _write_conflict_flag(target, list(flag.get("paths") or []), overlay=parked)
     return
   left = merged.local_oid
-  worktree = _overlay_candidate_path(repo)
-  if not _remove_resolver_copy(repo, worktree):
-    raise PlatformUpdateError("resolver_nested_checkout")
+  worktree = _clear_for_new_candidate(repo)
   _git("worktree", "add", "--detach", "-q", str(worktree), left, repo=repo)
   # Leave the clean merge open so the agent's staged answer is picked up by
   # the same continue step a conflict resolution uses.
@@ -5487,15 +5654,22 @@ def _revert_swap(repo: Path, record: PreparedUpdate, *, reason: str) -> None:
   # a resolver answer whose worktree may be removed before a process dies.
   if _replay_parked(record):
     flag = _read_conflict_flag() or {}
-    worktree = Path(str(
-      (flag.get("overlay") or {}).get("worktree") or _overlay_candidate_path(repo)
-    ))
-    # Its snapshot cannot hold a checkout inside it: stop, never delete one.
-    if worktree.is_dir() and _nested_checkouts_under(worktree):
-      raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
-    _set_aside_resolver_work(repo, worktree)
-    if not _remove_resolver_copy(repo, worktree):
-      raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
+    worktree = _parked_worktree(repo, flag.get("overlay") or {})
+    # Check the folder before saving the resolver's work runs Git in it. A
+    # checkout inside this clone's copy, which its snapshot cannot hold,
+    # stops boot until it is moved out. A copy with a folder this process
+    # cannot read has its work saved (Git reads past that folder) and is left
+    # where it is, as is a folder that is not certainly this clone's copy
+    # (the owner's), which holds no work Git can save: neither stops boot.
+    kept = _resolver_copy_kept_reason(repo, worktree)
+    if kept in (None, "resolver_copy_unreadable"):
+      _set_aside_resolver_work(repo, worktree)
+    if not kept:
+      kept = _remove_resolver_copy(repo, worktree)
+    if kept == "resolver_nested_checkout":
+      raise _kept_copy_boot_error(kept)
+    if kept:
+      log.warning("platform: image revert left %s in place (%s)", worktree, kept)
     CONFLICT_FLAG.unlink(missing_ok=True)
   _set_aside_unsaved_update_work(repo, local, record)
   _abort_interrupted(repo)
@@ -5546,10 +5720,8 @@ def _set_aside_unsaved_update_work(
 
 def _set_aside_resolver_work(repo: Path, worktree: Path | None = None) -> list[str]:
   """Preserve the complete resolver checkout before removing its worktree."""
-  worktree = worktree or Path(str(
-    ((_read_conflict_flag() or {}).get("overlay") or {}).get("worktree")
-    or _overlay_candidate_path(repo)
-  ))
+  if worktree is None:
+    worktree = _parked_worktree(repo, (_read_conflict_flag() or {}).get("overlay") or {})
   head = _rev(worktree, "HEAD") if (worktree / ".git").exists() else ""
   if not head:
     return []  # A resumed revert may already have removed the journaled worktree.
@@ -5922,24 +6094,25 @@ def continue_platform_overlay_update(repo: Path = PLATFORM_REPO) -> str:
   after an update's boot merge into the live checkout directly (``updated``,
   ``conflict`` or ``rolled_back``).
 
-  This synchronous form runs in the caller's process. Agents finish through
+  This synchronous form runs in the caller's process and logs the outcome's
+  cause (a kept copy, a rollback) that agents read from
   ``finish_platform_overlay_update``, which the backend owns past a turn.
   """
   with _reconcile_flock():
     flag, parked, answer = _parked_answer(repo)
     candidate = _candidate_state(_parked_worktree(repo, parked))
-    return _continue_parked_resolution(repo, flag, parked, answer, candidate)[0]
+    outcome, cause = _continue_parked_resolution(repo, flag, parked, answer, candidate)
+  if cause:
+    log.warning("platform: update %s: %s", outcome, cause)
+  return outcome
 
 
-def _parked_worktree(repo: Path, parked: dict) -> Path:
-  return Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
-
-
-def _refuse_checkout_in_resolver_copy(worktree: Path) -> None:
-  """Refuse, before anything is read or moved, to finish a parked merge whose
-  copy holds a Git checkout: finishing removes that copy whole."""
-  if worktree.is_dir() and _nested_checkouts_under(worktree):
-    raise PlatformUpdateError("resolver_nested_checkout")
+def _refuse_kept_resolver_copy(repo: Path, worktree: Path) -> None:
+  """Refuse, before Git runs in it or anything is read or moved, to finish a
+  parked merge whose copy finishing could not remove whole
+  (``_resolver_copy_kept_reason``)."""
+  if reason := _resolver_copy_kept_reason(repo, worktree):
+    raise PlatformUpdateError(reason)
 
 
 def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
@@ -5953,12 +6126,12 @@ def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
   if parked.get("mode") != "net":
     raise PlatformUpdateError("No parked net-tree platform resolution.")
   worktree = _parked_worktree(repo, parked)
+  _refuse_kept_resolver_copy(repo, worktree)
   if (
     not parked.get("target") or not parked.get("served")
     or not (worktree / ".git").exists()
   ):
     raise PlatformUpdateError("The parked net merge is incomplete.")
-  _refuse_checkout_in_resolver_copy(worktree)
   return flag, parked, _resolved_tree(parked, worktree)
 
 
@@ -6003,13 +6176,23 @@ def _continue_parked_resolution(
       image_digest=parked.get("image_digest"), progress=progress,
     )
     keep_candidate()
-    _remove_resolver_copy(repo, worktree)
+    kept = _remove_resolver_copy(repo, worktree)
     if flag.get("chat_id"):
       _atomic_write_text(_completed_resolver_path(repo), json.dumps({
         "target": target, "chat_id": flag["chat_id"],
       }))
     CONFLICT_FLAG.unlink(missing_ok=True)
-    return "prepared", None
+    # The update is prepared either way, so a copy that changed during the
+    # checks is reported with the outcome, not as a failure. While it stays,
+    # the next park goes inside .git, where mounted browser tests cannot load
+    # (_clear_for_new_candidate), and refuses only if that place is held too.
+    return "prepared", kept and (
+      f"{kept}: the update is prepared, but the resolver's copy at {worktree} was kept; "
+      + {
+        "resolver_nested_checkout": "move the Git checkout inside it out",
+        "resolver_copy_unreadable": "make the folder inside it that cannot be read readable, or move it out",
+      }.get(kept, "move it out") + " before the next update"
+    )
   # Late edits were parked against the booted update; live edits made since
   # that boot merge with the answer from there, and are unwound again below.
   live = str(parked.get("live") or source)
@@ -6173,9 +6356,9 @@ def _drop_parked_resolution(repo: Path) -> None:
   Refused, and still parked, while that copy holds a Git checkout."""
   flag = _read_conflict_flag() or {}
   parked = flag.get("overlay") or {}
-  worktree = Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
-  if not _remove_resolver_copy(repo, worktree):
-    raise PlatformUpdateError("resolver_nested_checkout")
+  worktree = _parked_worktree(repo, parked)
+  if reason := _remove_resolver_copy(repo, worktree):
+    raise PlatformUpdateError(reason)
   CONFLICT_FLAG.unlink(missing_ok=True)
   _restore_working_edits(repo, _local_branch(repo))
   if parked.get("replay"):
@@ -6532,7 +6715,9 @@ def update_progress_signals(repo: Path = PLATFORM_REPO) -> dict[str, float | Non
   newest of the candidate worktree's index (the resolver staged an answer)
   and the flag (the updater re-parked or rebound it). ``prepared_at``: the
   prepared update record, and ``activation_marked_at``: the activation
-  marker, for ``finish``.
+  marker, for ``finish``. Git runs in the recorded folder only once it is
+  certainly this clone's worktree (``_is_worktree_of``): in any other folder
+  it reads another repository's index, whose time would hide a stall.
   """
   flag_mtime = _mtime(CONFLICT_FLAG)
   overlay = ((_read_conflict_flag() or {}).get("overlay") or {}) if flag_mtime else {}
@@ -6543,7 +6728,7 @@ def update_progress_signals(repo: Path = PLATFORM_REPO) -> dict[str, float | Non
     pass
   changed = [flag_mtime]
   worktree = overlay.get("worktree")
-  if worktree and Path(worktree).is_dir():
+  if worktree and Path(worktree).is_dir() and _is_worktree_of(repo, Path(worktree)):
     index = _git("rev-parse", "--git-path", "index", repo=Path(worktree), check=False).stdout.strip()
     if index:
       changed.append(_mtime(Path(worktree) / index))
@@ -6590,11 +6775,13 @@ def _resolver_is_busy(db: Session, chat) -> bool:
   )
 
 
-def _remaining_conflict_paths(flag: dict) -> list[str]:
+def _remaining_conflict_paths(flag: dict, repo: Path) -> list[str]:
   """Files the parked update still has unresolved: the candidate's unmerged
-  paths, or the flag's recorded ones when there is no candidate."""
+  paths, or the flag's recorded ones when there is no candidate. Git runs in
+  the recorded folder only once it is certainly this clone's worktree
+  (``_is_worktree_of``), as everywhere else that folder is used."""
   worktree = (flag.get("overlay") or {}).get("worktree")
-  if worktree and Path(worktree).is_dir():
+  if worktree and Path(worktree).is_dir() and _is_worktree_of(repo, Path(worktree)):
     return _unmerged_paths(Path(worktree))
   return list(flag.get("paths") or [])
 
@@ -6651,7 +6838,7 @@ def detect_update_stall(
   last = max((value for value in moved if value is not None), default=now)
   if now - last < _update_stall_hours() * 3600:
     return None
-  remaining = _remaining_conflict_paths(flag)
+  remaining = _remaining_conflict_paths(flag, repo)
   return StalledUpdate(
     since=datetime.fromtimestamp(last, timezone.utc).isoformat(timespec="seconds"),
     idle_hours=round((now - last) / 3600, 1),
@@ -7701,7 +7888,7 @@ def _apply_platform_update_sync(
         activation = record_current_activation(head)
         state = _state_for_activation(activation)
       else:  # offline / skipped — nothing changed; tell the UI plainly.
-        raise PlatformUpdateError(res.error or res.status)
+        raise PlatformUpdateError(res.error_code or res.error or res.status)
 
       if res.status in {"conflict", "rolled_back"}:
         activation = _platform_activation_impact(repo, read_host=True)
@@ -7815,7 +8002,7 @@ def _finish_overlay_operation_sync(
         # It already ended and cleared its park (a lost reply): report it.
         return latest
       raise PlatformUpdateError("No parked net-tree platform resolution.")
-    _refuse_checkout_in_resolver_copy(_parked_worktree(repo, parked))
+    _refuse_kept_resolver_copy(repo, _parked_worktree(repo, parked))
     candidate = _candidate_state(_parked_worktree(repo, parked))
     flag, parked, answer = _parked_answer(repo)
     if parked.get("target") != target_sha:
@@ -8253,7 +8440,7 @@ async def resume_platform_conflict_resolver(
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
       content=await asyncio.to_thread(
-        _platform_conflict_resolver_resume_message, flag,
+        _platform_conflict_resolver_resume_message, flag, repo,
       ),
     )
   except ProgrammaticChatModelRequired:
@@ -8273,14 +8460,14 @@ def _automatic_run_awaits_agent(target_sha) -> bool:
     return False
 
 
-def _platform_conflict_resolver_resume_message(flag: dict) -> str:
+def _platform_conflict_resolver_resume_message(flag: dict, repo: Path) -> str:
   """Where the stopped resolution stands, then the same instructions this
   kind of conflict was opened with (``_platform_conflict_resolver_message``):
   an older updater's conflict is abandoned, not continued."""
   overlay = flag.get("overlay") or None
   state = ""
   if overlay and (overlay.get("replay") or overlay.get("mode") == "net"):
-    remaining = _remaining_conflict_paths(flag)
+    remaining = _remaining_conflict_paths(flag, repo)
     state = (
       " These files still have conflict markers: " + ", ".join(remaining) + "."
       if remaining else
@@ -8417,7 +8604,13 @@ def _platform_conflict_resolver_message(
       "both sides in the candidate (`scripts/wt-pytest.sh <tests>` for Python; "
       "`scripts/wt-npm.sh run -s <test-script>` for frontend). These "
       "worktree runners share the main checkout's installed dependencies, "
-      "including `node_modules`; do not run bare npm in the candidate. Passing "
+      "including the frontend and repository-root `node_modules` (the root "
+      "one holds the browser-test package); `wt-npm.sh` stops with an error "
+      "when it would skip mounted browser tests (Chromium is missing, or another "
+      "checkout holds the browser-test package this one cannot use), and only "
+      "warns when no checkout has that package. Do not run bare npm "
+      "in the candidate, except the install `wt-npm.sh` names when it stops. "
+      + _legacy_candidate_browser_note(overlay) + "Passing "
       "only the tests left after resolution does not prove preservation.\n\n"
     )
   if overlay and overlay.get("replay"):
@@ -8452,8 +8645,9 @@ def _platform_conflict_resolver_message(
       f"in the isolated candidate at `{overlay.get('worktree')}`.\n\n"
       + (review + "Then " if review else (
         "Preserve the intended local behavior and the incoming upstream "
-        "behavior, including both sides' tests. "
-        "Stage the resolved files, run the tests covering them from the "
+        "behavior, including both sides' tests. Stage the resolved files. "
+        + _legacy_candidate_browser_note(overlay) +
+        "Run the tests covering them from the "
         "candidate (`scripts/wt-pytest.sh <tests>` for Python or "
         "`scripts/wt-npm.sh run -s <test-script>` for frontend; both share "
         "the main checkout's installed dependencies), then "
@@ -8474,6 +8668,33 @@ def _platform_conflict_resolver_message(
     "app.platform_update import abandon_platform_overlay_update as a; "
     "print(a())\"` and ask the owner to review the update again, which "
     "compares the final local and upstream trees once."
+  )
+
+
+def _legacy_candidate_browser_note(overlay: dict) -> str:
+  """How to run mounted browser tests for a candidate parked inside ``.git``
+  (by an older updater, or because the sibling path was held), where Vite
+  refuses every file (403, then a timeout that looks like a regression).
+  Empty for a candidate anywhere else."""
+  worktree = str(overlay.get("worktree") or "")
+  if ".git" not in Path(worktree).parts:
+    return ""
+  candidate = shlex.quote(worktree)
+  # One command, since a shell variable does not outlive an agent's tool
+  # call: chained so a failed step (an unstaged conflict makes write-tree
+  # fail) stops it before a copy of HEAD is added, and once the copy is added
+  # it is removed whatever the tests say, which they then report.
+  return (
+    "This candidate is parked inside `.git`, where Vite "
+    "refuses to serve files, so mounted browser tests fail there with 403 "
+    "whatever the answer. Once the resolved files are staged, run those from "
+    "a copy of the staged answer instead, as one command with the frontend "
+    "test script in place of SCRIPT: "
+    f"`(tree=$(git -C {candidate} write-tree) && "
+    f"c=$(git -C {candidate} commit-tree \"$tree\" -p HEAD -m answer) && T=$(mktemp -d) && "
+    f"git -C {candidate} worktree add -q --detach \"$T\" \"$c\" && "
+    "{ (cd \"$T\" && scripts/wt-npm.sh run -s SCRIPT); s=$?; "
+    f"git -C {candidate} worktree remove --force \"$T\"; exit $s; }})`. "
   )
 
 

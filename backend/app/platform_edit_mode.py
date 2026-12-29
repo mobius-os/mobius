@@ -2,7 +2,8 @@
 
 "Möbius itself" is the working tree of ``/data/platform``: the shell, the
 server, the constitution and the skills Möbius ships. Its ``.git`` folder is
-not part of it, so the updater's frozen merge copies stay reachable. Apps,
+not part of it, and neither is the updater's merge copy, a sibling folder
+(older updaters parked it inside ``.git``), so both stay reachable. Apps,
 pages, the theme, Memory and ``/data/shared`` are outside the switch, except
 giving an app a part of Möbius to draw (``app_contributions``), which is asked
 for the same way.
@@ -213,7 +214,8 @@ def turn_context(chat_id: str) -> str:
 
 def _in_platform_tree(file_path: str, cwd: str | None) -> bool:
   """Whether a path (resolved through links) is in /data/platform's working
-  tree. Its .git folder is not: updates merge there on frozen copies."""
+  tree. Its .git folder is not: Git's own state, where older updaters also
+  parked their frozen merge copies."""
   root = os.path.realpath(platform_root())
   path = os.path.realpath(os.path.join(cwd or root, file_path))
   if path != root and not path.startswith(root + os.sep):
