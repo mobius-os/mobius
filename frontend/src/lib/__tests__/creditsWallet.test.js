@@ -35,6 +35,16 @@ test('the wallet balance is the headline and names where it is kept', () => {
   assert.doesNotMatch(html, /\$5/)
 })
 
+test('the iPhone app shows the wallet without offering credits for sale', () => {
+  const html = render({ forSale: false })
+  assert.match(html, /£2\.25 in credits available/)
+  assert.doesNotMatch(html, /Add credits/)
+  const connect = forSale => renderToStaticMarkup(createElement(WalletConnect, { forSale }))
+  assert.match(connect(true), /buy credits and/)
+  assert.match(connect(false), />Connect credits</)
+  assert.doesNotMatch(connect(false), /buy credits/)
+})
+
 test('adding credits offers the service amounts, the test-mode note and the waiver', () => {
   const html = renderToStaticMarkup(createElement(WalletBuyForm, {
     terms: TERMS, busy: false, onBuy: () => {}, onCancel: () => {},
