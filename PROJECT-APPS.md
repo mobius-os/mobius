@@ -94,6 +94,10 @@ Creation owns navigation: do not also call `open()` after `create()`.
 Handle loading, unavailable runtime, request failure and empty lists separately.
 The shell broker checks ownership; an app cannot select a foreign template to
 bypass that boundary. Project-owned imports are not exposed as app-owned work.
+An app that declares `contributes.creations` with `sources` (building-apps.md,
+"Listing what an app makes") can also offer its own items: `importSources()`
+lists its eligible ones as `{id, name}` and `importSource(id)` adds one to
+Projects in place and opens it.
 
 ## Build contract and custom display
 

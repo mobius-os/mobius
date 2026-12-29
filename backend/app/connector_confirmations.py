@@ -61,6 +61,12 @@ class ConfirmationRequest:
   message: str
   options: list[dict]  # [{"value", "label"}]
 
+  def allowed_by(self, response: dict) -> bool:
+    """Whether ``response`` (from ``ask_owner``) may let the action happen.
+    Judged by the value the service gets: a label may be worded any way."""
+    value = (response.get("content") or {}).get(self.field)
+    return value is not None and not value.upper().startswith(_REFUSALS)
+
 
 def parse_input_required(result: object) -> tuple[ConfirmationRequest, str] | None:
   """Read an ``input_required`` result into (request, requestState), or None."""
@@ -261,8 +267,11 @@ def _card_text(prompt: str, why: str, preview: str = "") -> str:
   return "\n\n".join(part for part in (f"**{prompt}**", why, preview) if part)
 
 
+_REFUSALS = ("DENY", "REJECT")
+
+
 def _is_refusal(option: dict) -> bool:
-  return option["value"].upper().startswith(("DENY", "REJECT")) or option["label"].lower().startswith(("don", "deny"))
+  return option["value"].upper().startswith(_REFUSALS) or option["label"].lower().startswith(("don", "deny"))
 
 
 def _option_note(option: dict, provider: str) -> str:

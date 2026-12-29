@@ -519,7 +519,7 @@ export default function ChatView({
   // chat has a stable frame to paint. Empty/error chats are already stable;
   // transcript chats wait for useScrollMode's existing hide-then-reveal gate.
   onDisplayReady = null,
-  artifactsAppId = null,
+  creationApps = undefined,
   onOpenArtifact = null,
 }) {
   const queryClient = useQueryClient()
@@ -8182,7 +8182,7 @@ export default function ChatView({
                 onOpenNetwork={() => showPanel('network')}
                 onOpenChanges={handleOpenChanges}
                 initialChangeEntries={chatDiffEntries}
-                artifactsAppId={artifactsAppId}
+                creationApps={creationApps}
                 onOpenArtifact={onOpenArtifact}
                 appArtifacts={builtApps}
                 appArtifactsReady={builtAppsReady && !hidden}

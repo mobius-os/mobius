@@ -516,6 +516,7 @@ def _read_restart_authorization(context: StartupContext) -> None:
 def _freeze_legacy_app_runtimes(context: StartupContext) -> None:
   """Freeze pre-isolation live files before any editing or scheduled work resumes."""
   from app.applied_app_runtime import (
+    adopt_accepted_creations,
     bootstrap_legacy_runtimes,
     migrate_accepted_service_contracts,
     migrate_legacy_job_declarations,
@@ -529,6 +530,7 @@ def _freeze_legacy_app_runtimes(context: StartupContext) -> None:
     service_count, service_warnings = migrate_accepted_service_contracts(db)
     job_count, job_warnings = migrate_legacy_job_declarations(db)
     warnings.extend(service_warnings)
+    warnings.extend(adopt_accepted_creations(db)[1])
     warnings.extend(job_warnings)
     for app in db.query(models.App).all():
       try:

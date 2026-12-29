@@ -5401,8 +5401,9 @@ function cleanText(value, maximum = 256) {
 /** Host-mediated Projects access for opaque mini-app frames.
 *
 * The shell attributes every request to the exact AppCanvas window and only
-* exposes projects created from that app's own installed templates. Pages can
-* additionally add its own eligible builder output through the attributed host. Apps never
+* exposes projects created from that app's own installed templates. An app that
+* declares `contributes.creations` can also add its own eligible items to
+* Projects through the attributed host. Apps never
 * receive the owner's bearer token or arbitrary project filesystem access.
 */
 function makeProjects() {

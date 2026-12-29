@@ -13,7 +13,7 @@ SHELL = Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" 
 TEXT = {"type": "text", "content": "Tuesday at nine."}
 READ = {"type": "tool", "tool": "Read", "input": "/data/private/diary.md", "output": "secret", "tool_use_id": "t1"}
 THOUGHT = {"type": "thinking", "content": "secret"}
-SAVED = {"type": "tool", "tool": "mcp__mobius_control__memory_remember", "input": "secret"}
+SAVED = {"type": "tool", "tool": "mcp__mobius_control__memory_remember", "input": "secret", "routine": True}
 
 CLOSED = {"type": "tool", "tool": "mcp__mobius_control__update_goal", "input": "secret"}
 

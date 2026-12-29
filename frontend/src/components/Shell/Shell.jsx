@@ -94,6 +94,7 @@ import {
   isImmersiveActive,
 } from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
+import { creationAppsFrom, creationAppsKey } from '../ChatView/chatArtifacts.js'
 import {
   invalidateChatActivityForSystemEvent,
 } from '../ChatView/chatActivityQueries.js'
@@ -863,7 +864,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   useEffect(() => {
     for (const app of apps) migrateLegacyAppFrameStorage(app.id, app.slug)
   }, [apps])
-  const artifactsAppId = apps.find(app => app.slug === 'pages')?.id ?? null
+  // Apps that list their creations in a chat's menu. Keyed by declaration so
+  // an apps refetch does not hand every chat pane a new array.
+  const creationAppsSignature = creationAppsKey(creationAppsFrom(apps))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const creationApps = useMemo(() => creationAppsFrom(apps), [creationAppsSignature])
   const projects = projectsQuery.data ?? EMPTY_LIST
   const projectTemplates = projectTemplatesQuery.data ?? EMPTY_LIST
   const chats = chatsQuery.data ?? EMPTY_LIST
@@ -2163,6 +2168,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const response = await api.projects.importSource({
       kind: source.kind,
       source_id: String(source.id),
+      ...(source.kind === 'artifact' ? { catalog_app_id: Number(source.catalog_app_id) } : {}),
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project import failed:')
@@ -2175,7 +2181,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     queryClient.setQueryData(projectQueries.keys.importSources, current => current && ({
       ...current,
       apps: current.apps?.filter(row => source.kind !== 'app' || String(row.id) !== String(source.id)),
-      artifacts: current.artifacts?.filter(row => source.kind !== 'artifact' || String(row.id) !== String(source.id)),
+      artifacts: current.artifacts?.filter(row => source.kind !== 'artifact'
+        || String(row.id) !== String(source.id)
+        || String(row.catalog_app_id) !== String(source.catalog_app_id)),
     }))
     void projectQueries.importSources.invalidate(queryClient)
     openProject(project)
@@ -5293,7 +5301,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           projectId={projectId}
           onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
-          artifactsAppId={artifactsAppId}
+          creationApps={creationApps}
           runtimeActive={active}
           keepTranscriptPainted={false}
           focusedPresentation={false}
@@ -5905,7 +5913,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNewChatRetry={retryDraftFirstNewChat}
                 onNewChatCommand={handleNewChatCommand}
                 onBranchChat={handleBranchChat}
-                artifactsAppId={artifactsAppId}
+                creationApps={creationApps}
                 // Runtime activity and painting are independent during a handoff:
                 // staging owns the work while held remains the visual cover.
                 runtimeActive={surfaceVisible && chatPanesVisible && role !== 'held'}

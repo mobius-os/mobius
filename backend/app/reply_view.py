@@ -39,15 +39,15 @@ WORK = "work"
 _MINOR_ITEMS = frozenset({
   "thinking", "context_compaction", "context_compacting", "helper_result", "goal_history",
 })
-# The shell's BOOKKEEPING (activityGrouping.js), by the tools' own names.
+# The shell's BOOKKEEPING (activityGrouping.js), by the tools' own names. An
+# app marks its own as `routine`.
 _MINOR_TOOLS = frozenset({
   "promote_goal", "update_goal", "update_goal_tasks", "read_goal",
   "declare_wait", "wait_for_decision", "cancel_wait",
   "owner_input", "request_question", "request_approval", "request_secret", "request_key",
   "request_deletion_confirmation",
   "claim_agent_work", "finish_agent_work", "read_work_claim",
-  "memory_search", "memory_read", "memory_remember",
-  "checkpoint_chat", "reflection_log_friction",
+  "checkpoint_chat",
 })
 
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",

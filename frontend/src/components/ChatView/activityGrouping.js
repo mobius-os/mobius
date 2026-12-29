@@ -156,7 +156,7 @@ const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|live)|^\s*\[[^\]]*\]\(\S
 // Closing up after an answer: thinking, saves, plans, and Goal, Wait, request and
 // claim calls. None of it makes the prose before it a progress note.
 const BOOKKEEPING = new Set([
-  'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'MemoryControl', 'NoteControl', 'TodoWrite',
+  'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'NoteControl', 'TodoWrite',
 ])
 
 /** Another agent's message as the chat's activity shows it, not a tool call. */

@@ -30,6 +30,22 @@ from app.generated_files import chat_folder, open_regular_file
 
 FILE_PATH = "filePath"
 _CHAT_FOLDERS = ("uploads", "deliverables", "media")
+# Python's own table, plus common types it leaves to the system's, which the
+# image does not have.
+_TYPES = mimetypes.MimeTypes()
+for _ending, _type in {
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+  ".odp": "application/vnd.oasis.opendocument.presentation",
+  ".epub": "application/epub+zip",
+  ".rtf": "application/rtf",
+  ".ics": "text/calendar",
+  ".webp": "image/webp",
+}.items():
+  _TYPES.add_type(_type, _ending)
 
 
 @dataclass(frozen=True)
@@ -147,7 +163,7 @@ def _insert(entry: object, takes: FileInput, chat_id: str | None, sent: list[Sen
 
 def _guessed_type(name: str) -> str | None:
   """The type ``name`` suggests; for a compressed file not that of what is inside it."""
-  guessed, compression = mimetypes.guess_type(name)
+  guessed, compression = _TYPES.guess_type(name)
   return "application/octet-stream" if compression else guessed
 
 
