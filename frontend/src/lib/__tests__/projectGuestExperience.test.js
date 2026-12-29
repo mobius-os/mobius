@@ -1222,6 +1222,31 @@ test('leaving with unsaved Settings text offers it to copy and keeps nothing beh
   }
 })
 
+test('Copy on the end screen says so only when the text was copied', async () => {
+  const drafts = [{ path: 'notes.md', label: 'File', text: 'my last words' }]
+  const view = renderHook(() => UnsavedTextToCopy({ drafts, onDone() {} }))
+  const all = () => elementsOf(view.result.current)
+  const button = label => all().find(element => element.props.children === label)
+  const alert = () => all().find(element => element.props.role === 'alert')
+  // Nothing in Node can copy.
+  button('Copy').props.onClick()
+  await flush()
+  assert.match(alert().props.children, /Couldn’t copy/)
+  assert.ok(button('Copy'), 'the button does not claim it')
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => {} } })
+  try {
+    button('Copy').props.onClick()
+    await flush()
+    assert.ok(button('Copied'))
+    assert.equal(alert(), undefined)
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else delete navigator.clipboard
+    view.unmount?.()
+  }
+})
+
 test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
   const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass' } } })
   try {

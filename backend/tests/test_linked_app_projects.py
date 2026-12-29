@@ -8,7 +8,6 @@ import pytest
 
 from app import models
 from app.project_templates import LINKED_APP_GUIDANCE
-from app.schema_migrations import _link_app_project_runtime
 from tests.test_project_collaboration import _invite, _redeem
 
 
@@ -42,33 +41,6 @@ def test_linked_import_has_one_app_no_duplicate_preview_and_explicit_update_guid
   assert (source / 'index.jsx').read_text() == '// saved draft'
   db.refresh(app)
   assert app.jsx_source == 'last-working'
-
-
-def test_linked_preview_migration_preserves_sources_other_outputs_and_old_copy_projects(client, auth, db, linked):
-  app, project, source = linked
-  row = db.get(models.Project, project['id'])
-  row.artifacts_json = [{'id': 'app', 'builder': 'app'}, {'id': 'guide', 'builder': 'website'}]
-  output = source / 'artifacts/app/output/index.html'
-  output.parent.mkdir(parents=True)
-  output.write_text('old preview kept for recovery')
-  copy = models.Project(id='legacy-copy', name='Copy', project_type='app', root_path='projects/copy',
-    template_snapshot_json={'imported_from': {'kind': 'app', 'id': str(app.id)}},
-    artifacts_json=[{'id': 'app', 'builder': 'app'}])
-  db.add(copy)
-  db.commit()
-  previous_time = row.updated_at
-  _link_app_project_runtime(db.get_bind())
-  _link_app_project_runtime(db.get_bind())
-  db.expire_all()
-  assert row.artifacts_json == [{'id': 'guide', 'builder': 'website'}]
-  assert row.template_snapshot_json['retired_app_previews'] == ['app']
-  assert row.template_snapshot_json['guidance'] == LINKED_APP_GUIDANCE
-  assert row.updated_at == previous_time
-  assert copy.artifacts_json == [{'id': 'app', 'builder': 'app'}]
-  assert (source / 'index.jsx').is_file()
-  assert output.read_text() == 'old preview kept for recovery'
-  assert client.get(f"/api/projects/{project['id']}/artifacts/app/output/index.html", headers=auth).status_code == 410
-  assert client.get(f"/api/projects/{project['id']}/artifacts", headers=auth).json()['artifacts'][0]['id'] == 'guide'
 
 
 def test_theme_is_effective_read_only_and_confined_to_active_project_members(client, auth, db, linked):

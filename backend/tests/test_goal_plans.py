@@ -4,13 +4,14 @@ from app.chat_writer import create_chat
 
 from tests.goal_fixtures import goal_run as make_goal_run
 
+import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app import auth as auth_mod, models
+from app import auth as auth_mod, goals, models
 from app import broadcast as broadcast_mod
 from app.runner_registry import RunnerKind, registry
 
@@ -51,6 +52,29 @@ def _update(client, db, chat_id, body, run_id="goal-root"):
     f"/api/chats/{chat_id}/goal/update", json=body,
     headers=_agent_run_auth(db, chat_id, run_id),
   )
+
+
+def test_a_goal_update_is_saved_off_the_event_loop(client, owner_token, db, monkeypatch):
+  """Its first write waits up to 5 seconds for another writer. On the event
+  loop that froze every open page, and then the update failed."""
+  _auth, chat_id = _active_goal(client, owner_token, db)
+  saved = []
+  real_update = goals.update_goal_record
+
+  def update(*args, **kwargs):
+    try:
+      asyncio.get_running_loop()
+      saved.append("on the loop")
+    except RuntimeError:
+      saved.append("in a worker")
+    return real_update(*args, **kwargs)
+
+  monkeypatch.setattr(goals, "update_goal_record", update)
+
+  response = _update(client, db, chat_id, {"next_action": "Write the report"})
+
+  assert response.status_code == 200, response.text
+  assert saved == ["in a worker"]
 
 
 def test_terminal_goal_history_projects_onto_final_assistant_message(

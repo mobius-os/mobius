@@ -26,6 +26,7 @@ from app.goal_plans import (
   serialize_plan,
 )
 from app.resource_access import get_active_chat_for_principal
+from app.settled import run_settled
 
 
 router = APIRouter(prefix="/api/chats", tags=["goal-plans"])
@@ -472,8 +473,9 @@ async def update_goal(
       if any(value is not None for value in (
         body.tasks, body.next_action, body.complete, body.cannot_complete, body.cancel, body.defer,
       )):
-        record = update_goal_record(
-          db, run, goal, goal.revision,
+        # Off the loop: this first write waits for SQLite's one write lock.
+        record = await run_settled(
+          update_goal_record, db, run, goal, goal.revision,
           tasks=body.tasks,
           checkpoint="Plan saved." if body.next_action is not None else None,
           next_action=body.next_action, complete=body.complete,
@@ -550,7 +552,9 @@ async def update_helper_goal_tasks(
       raise HTTPException(status_code=409, detail="This helper no longer owns the assignment.")
     try:
       stage_helper_task_edits(assignment, body.tasks)
-      update_goal_record(db, run, assignment.goal, assignment.goal.revision, tasks=body.tasks)
+      await run_settled(
+        update_goal_record, db, run, assignment.goal, assignment.goal.revision, tasks=body.tasks,
+      )
     except (GoalPlanError, GoalPlanConflict) as exc:
       db.rollback()
       if isinstance(exc, GoalPlanError):

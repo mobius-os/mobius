@@ -374,6 +374,9 @@ def data_domains(
     "apps": data / "apps",
     "shared": data / "shared",
     "platform": data / "platform",
+    # The parked update merge copy, a sibling of the clone
+    # (platform_update._overlay_candidate_path).
+    "platform_update_candidate": data / "platform-update-candidate",
     "logs": data / "logs",
     "app_secrets": data / "app-secrets",
   }

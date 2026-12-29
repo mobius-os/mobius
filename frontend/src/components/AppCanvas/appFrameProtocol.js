@@ -6,6 +6,7 @@ import {
 import {
   beginAppOwnerGrant, finishAppOwnerGrant, mintAppOwnerGrant, previewAppOwnerGrant,
 } from '../../lib/appOwnerGrant.js'
+import { beginAppModelControls, finishAppModelControls } from '../../lib/appModelControls.js'
 import {
   clearAppFrameStorage,
   isSharedVirtualStorageKey,
@@ -114,6 +115,29 @@ export function confirmAppOwnerGrant({ pendingRef, setPending, appId, visible,
     return undefined
   }
   return mintAppOwnerGrant({ request, pendingRef, setPending })
+}
+
+// The app's own model controls take the same gate: only the live visible frame
+// may open the shell's sheet, and it closes with that frame.
+export function serveAppModelControlsRequest({ message, source, frames, liveVersion, visible,
+  ownerShell, providesModels, pendingRef, setPending }) {
+  if (message?.type !== 'moebius:model-controls') return false
+  const sourceVersion = attributedFrameVersion(frames, source)
+  if (sourceVersion == null) return true // an unknown/retired frame gets no reply
+  const request = beginAppModelControls({ message, source, sourceVersion, liveVersion, visible,
+    ownerShell, providesModels, pending: pendingRef.current })
+  if (request) {
+    pendingRef.current = request
+    setPending(request)
+  }
+  return true
+}
+
+export function retireStaleAppModelControls({ pendingRef, setPending, visible, liveVersion }) {
+  const request = pendingRef.current
+  if (request && !(visible && request.sourceVersion === liveVersion)) {
+    finishAppModelControls({ pendingRef, setPending, result: { cancelled: true } })
+  }
 }
 
 export function attributedShellShortcutAction(message, advertisedShortcuts) {

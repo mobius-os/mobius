@@ -37,13 +37,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 
 from app import models
 from app.config import get_settings
 from app.deps import get_owner_or_app_with_filesystem_access, reject_cross_site
 from app.path_utils import has_overlong_segment, validate_path_within_base
+from app.storage_io import read_capped_body
 
 router = APIRouter(prefix="/api/fs", tags=["fs"])
 
@@ -566,11 +567,24 @@ def _is_writable(resolved: Path) -> bool:
   return parent.exists() and os.access(parent, os.W_OK)
 
 
+async def _text_to_write(
+  request: Request,
+  _owner: models.Owner = Depends(get_owner_or_app_with_filesystem_access),
+) -> bytes:
+  """The file's new text, read only once the caller is known: a ``Body``
+  parameter would be read before the login, for anyone."""
+  body = await read_capped_body(request, _WRITE_MAX, too_large="File too large to write.")
+  try:
+    body.decode("utf-8")
+  except UnicodeDecodeError as exc:
+    raise HTTPException(status_code=422, detail="The file must be UTF-8 text.") from exc
+  return body
+
+
 @router.put("/write", dependencies=[Depends(reject_cross_site)])
 def fs_write(
   path: str = Query(..., description="path relative to the data dir"),
-  content: str = Body(..., media_type="text/plain"),
-  _owner: models.Owner = Depends(get_owner_or_app_with_filesystem_access),
+  data: bytes = Depends(_text_to_write),
 ):
   """Write (create or overwrite) a TEXT file under `/data`.
 
@@ -588,9 +602,6 @@ def fs_write(
     raise HTTPException(status_code=403, detail="This file is protected.")
   if resolved.is_dir():
     raise HTTPException(status_code=400, detail="Path is a directory.")
-  data = content.encode("utf-8")
-  if len(data) > _WRITE_MAX:
-    raise HTTPException(status_code=413, detail="File too large to write.")
   try:
     resolved.parent.mkdir(parents=True, exist_ok=True)
     tmp = resolved.with_name(resolved.name + ".fswrite.tmp")

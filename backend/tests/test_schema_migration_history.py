@@ -159,3 +159,108 @@ def test_full_identity_not_numeric_prefix_owns_a_shipped_migration():
       '_SCHEMA_MIGRATIONS = (("0042_same", first), ("0042_same", second))\n',
       source='duplicate.py',
     )
+
+
+def test_published_migrations_at_the_floor_may_be_deleted_and_the_rest_stay_frozen():
+  guard = _migration_guard()
+  published = {"0001_initial": "one", "0002_floor": "two", "0003_above": "three"}
+  floor = frozenset({"0001_initial", "0002_floor"})
+
+  assert guard.append_only_error(published, {"0003_above": "three"}, floor) is None
+  assert guard.append_only_error(
+    published, {"0002_floor": "two", "0003_above": "three", "0004_new": "four"}, floor,
+  ) is None
+  assert guard.append_only_error(published, {}, floor) == (
+    "published migration 0003_above was removed"
+  )
+  assert guard.append_only_error(published, {"0003_above": "changed"}, floor) == (
+    "published migration 0003_above changed"
+  )
+  # A floor entry that is kept is still frozen.
+  assert guard.append_only_error(
+    published, {"0002_floor": "changed", "0003_above": "three"}, floor,
+  ) == "published migration 0002_floor changed"
+  # Without a published floor nothing may go.
+  assert guard.append_only_error(published, {"0003_above": "three"}) == (
+    "published migration 0001_initial was reordered, removed, or renamed to 0003_above"
+  )
+
+
+def test_a_release_may_bring_a_raised_floor_and_its_deletions_together():
+  guard = _migration_guard()
+  raised = frozenset({"0001_initial", "0002_floor"})
+  # Stable before it had a floor, and with an older one. What it has above the
+  # raised floor stays frozen.
+  assert guard.deletable_ids(
+    {"0001_initial": "one", "0002_floor": "two", "0003_above": "three"}, frozenset(), raised,
+  ) == raised
+  assert guard.deletable_ids({"0002_floor": "two"}, frozenset({"0001_initial"}), raised) == raised
+  # A stable branch still below the raised floor has databases it would refuse.
+  assert guard.deletable_ids({"0001_initial": "one"}, frozenset(), raised) == frozenset()
+  older = frozenset({"0001_initial"})
+  assert guard.deletable_ids({}, older, raised) == older
+
+
+def test_this_checkout_can_be_released_over_the_floor_release():
+  """The next release replaces the floor release or a later one."""
+  from app.data_floor import FLOOR_COMMIT
+
+  guard = _migration_guard()
+  if subprocess.run(
+    ["git", "cat-file", "-e", f"{FLOOR_COMMIT}^{{commit}}"], cwd=guard.ROOT, capture_output=True,
+  ).returncode:
+    pytest.skip("the floor release is not in this checkout")
+  completed = subprocess.run(
+    [sys.executable, str(guard.ROOT / "backend/scripts/check-schema-migrations.py"), "--against", FLOOR_COMMIT],
+    text=True, capture_output=True,
+  )
+  assert completed.returncode == 0, completed.stderr
+
+
+def test_the_floor_only_grows():
+  guard = _migration_guard()
+  assert guard.floor_error(frozenset({"a"}), frozenset({"a", "b"})) is None
+  assert guard.floor_error(frozenset({"a", "b"}), frozenset({"b"})) == (
+    "FLOOR_MIGRATIONS lost published ID(s) a; the floor only grows"
+  )
+
+
+def test_the_floor_is_read_from_data_floor():
+  from app.data_floor import FLOOR_MIGRATIONS
+
+  guard = _migration_guard()
+  assert guard.floor_ids(guard.FLOOR.read_text(encoding="utf-8"), source="data_floor.py") == (
+    FLOOR_MIGRATIONS
+  )
+  for source in (
+    "FLOOR_MIGRATIONS = frozenset(compute())\n",
+    'FLOOR_MIGRATIONS = frozenset({"a", "b"})\nFLOOR_MIGRATIONS = FLOOR_MIGRATIONS - {"b"}\n',
+    'FLOOR_MIGRATIONS = frozenset({"a", "b"})\nFLOOR_MIGRATIONS -= {"b"}\n',
+    'FLOOR_MIGRATIONS = set({"a", "b"})\nFLOOR_MIGRATIONS.remove("b")\n',
+  ):
+    with pytest.raises(SystemExit):
+      guard.floor_ids(source, source="unreadable.py")
+
+
+def test_the_registry_is_bound_once():
+  guard = _migration_guard()
+  registry = 'def _one(eng): pass\n_SCHEMA_MIGRATIONS = (("0001_one", _one),)\n'
+  assert list(guard.inspect_history(registry, source="one.py")) == ["0001_one"]
+  for second in ("_SCHEMA_MIGRATIONS = ()\n", "_SCHEMA_MIGRATIONS += ()\n"):
+    with pytest.raises(SystemExit):
+      guard.inspect_history(registry + second, source="two.py")
+  with pytest.raises(SystemExit):  # A list could still change after the literal.
+    guard.inspect_history(
+      'def _one(eng): pass\n_SCHEMA_MIGRATIONS = [("0001_one", _one)]\n', source="list.py",
+    )
+
+
+def test_a_floor_id_is_never_registered_again():
+  guard = _migration_guard()
+  floor = frozenset({"0001_initial"})
+  assert guard.floor_entry_error({"0002_above": "two"}, {"0002_above": "two"}, floor) is None
+  # Raising the floor over migrations still registered is the first step.
+  assert guard.floor_entry_error({"0001_initial": "one"}, {"0001_initial": "one"}, floor) is None
+  assert "0001_initial is at the upgrade floor" in guard.floor_entry_error(
+    {"0002_above": "two"}, {"0002_above": "two", "0001_initial": "new"}, floor,
+  )

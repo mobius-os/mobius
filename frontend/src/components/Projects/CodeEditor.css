@@ -11,7 +11,8 @@
 .project-code-editor__reading {
   flex: 1; min-height: 0; margin: 0; overflow: hidden; padding: clamp(14px, 3vw, 24px);
   color: var(--text); background: var(--bg); white-space: pre; tab-size: 2;
-  font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 13px/1.65 var(--mono);
+  font-variant-ligatures: none;
 }
 .project-code-editor__reading--wrap { white-space: pre-wrap; overflow-wrap: break-word; }
 /* Syntax colours derived from the theme's own, so the editor follows light,

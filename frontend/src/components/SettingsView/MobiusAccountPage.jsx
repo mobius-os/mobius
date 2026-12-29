@@ -47,11 +47,12 @@ import {
 } from '../../lib/mobiusAccount.js'
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { showsCreditsRow, walletGlance } from '../../lib/creditsWallet.js'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
 import LauncherSideSection from './LauncherSideSection.jsx'
 import useLauncherSide from './useLauncherSide.js'
 import Spinner from '../ui/Spinner.jsx'
-import { MOBIUS_LOGO_URL } from '../../lib/publicFile.js'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 import './SettingsPage.css'
 import './MobiusAccountPage.css'
 
@@ -614,7 +615,7 @@ export function MobiusModelAccess({ onSignIn = null }) {
  * The account page points to its own Credits page, with the balance on the
  * row. Figures read like the wallet headline: "£2.25 in credits available".
  */
-export function CreditsLink({ summary, updating = false, onOpen }) {
+export function CreditsLink({ summary, updating = false, onOpen, forSale = canBuyCredits() }) {
   if (!onOpen || !showsCreditsRow(summary)) return null
   const glance = walletGlance(summary)
   const label = glance?.kind === 'balance'
@@ -629,7 +630,7 @@ export function CreditsLink({ summary, updating = false, onOpen }) {
           <span className="settings-item__icon"><Credits width={18} height={18} aria-hidden="true" /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Credits wallet</span>
-            <span className="settings-item__sub">Buy credits, see activity and withdraw earnings</span>
+            <span className="settings-item__sub">{forSale ? 'Buy credits, see activity and withdraw earnings' : 'See activity and withdraw earnings'}</span>
           </span>
           {(glance?.kind === 'balance' || glance?.kind === 'owed') && (
             <span className={`mobius-account__balance${glance.kind === 'owed' ? ' mobius-account__balance--owed' : ''}`} aria-hidden="true">
@@ -844,7 +845,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
   return (
     <div className="mobius-account__deployment">
       <div className={`settings-item${environment ? ' mobius-account__row--tagged' : ''}`}>
-        <span className="settings-item__icon mobius-account__deploy-mark"><img src={MOBIUS_LOGO_URL} alt="" /></span>
+        <span className="settings-item__icon mobius-account__deploy-mark"><MobiusLogo alt="" /></span>
         <span className="settings-item__body">
           <span className="settings-item__title">{name}</span>
           <span className="settings-item__sub">

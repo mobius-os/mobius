@@ -155,10 +155,21 @@ def test_disconnect_waits_for_inflight_login_before_removal(provider_home, monke
   asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('scope', ['app', 'chat_embed', 'project_collaborator'])
+def test_an_app_cannot_disconnect_owner_providers(client, owner_token, provider_home):
+  from test_app_fixtures import create_local_app, mint_app_token
+  app = create_local_app(client, {'Authorization': f'Bearer {owner_token}'}, name='disconnect-app')
+  headers = {'Authorization': f'Bearer {mint_app_token(app["id"])}'}
+  # The app itself is signed in; only this owner action is refused.
+  assert client.get(f'/api/storage/apps/{app["id"]}/missing.json', headers=headers).status_code == 404
+  response = client.post('/api/auth/provider/codex/disconnect', headers=headers)
+  assert response.status_code == 403
+  assert (provider_home / 'cli-auth/codex/auth.json').exists()
+
+
+@pytest.mark.parametrize('scope', ['chat_embed', 'project_collaborator'])
 def test_scoped_tokens_cannot_disconnect_owner_providers(client, owner_token, provider_home, scope):
   from app.auth import create_access_token
-  token = create_access_token({'sub': 'test', 'scope': scope, 'app_id': 1})
+  token = create_access_token({'sub': 'test', 'scope': scope, 'app_id': 1}, token_epoch=0)
   response = client.post('/api/auth/provider/codex/disconnect', headers={'Authorization': f'Bearer {token}'})
   assert response.status_code in (401, 403)
   assert (provider_home / 'cli-auth/codex/auth.json').exists()

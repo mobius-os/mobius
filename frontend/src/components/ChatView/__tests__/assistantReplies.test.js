@@ -249,3 +249,18 @@ test('a reply is opening while it has shown only activity and compaction notices
   assert.equal(replyOpening([row(tool, { type: 'generated_file', path: 'a.png' })]), false)
   assert.equal(replyOpening([]), false, 'no rows shown is not a reply')
 })
+
+test('a refresh keeps the group of every reply it did not change', () => {
+ const list = [{ role: 'user', id: 'q', content: 'Hi' }, assistant('First'), { role: 'user', id: 'q2', content: 'More' }, { ...assistant('Second'), id: 'run-2' }]
+ const note = { id: 'peer-note' }
+ const before = assistantReplyGroups(list, { slots: new Map([[1, [note]]]) })
+ const again = assistantReplyGroups(list, { slots: new Map([[1, [note]]]), previousGroups: before })
+ assert.equal(again.get(1), before.get(1), 'an equal list of the same notes is not a change')
+ assert.equal(again.get(3), before.get(3))
+
+ const edited = assistantReplyGroups([...list.slice(0, 3), { ...list[3], content: 'Second, longer' }], {
+  slots: new Map([[1, [note]]]), previousGroups: before,
+ })
+ assert.equal(edited.get(1), before.get(1))
+ assert.notEqual(edited.get(3), before.get(3))
+})

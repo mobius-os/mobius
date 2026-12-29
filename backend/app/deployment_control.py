@@ -1165,12 +1165,13 @@ async def _request_reviewed_rebuild_transaction(
     prepared and prepared["state"] == "prepared"
     and prepared["target"] == target_sha
   )
-  if deployment != "railway":
+  if not platform_update.account_service_names_release():
     # An update a resolver already prepared is the digest it was prepared for,
     # whatever the caller echoes. Either way the digest must be the one the
     # followed release proves now: Stable installs the image its release proved
     # and never a bare tag, and a release that was withdrawn, replaced or left
-    # behind by a channel switch stops here. Main has none to name.
+    # behind by a channel switch stops here. Main has none to name; on a hosted
+    # instance the account service named it and checks it again.
     if resolver_prepared:
       image_digest = prepared["image_digest"]
     if image_digest != await asyncio.to_thread(
@@ -1358,7 +1359,13 @@ async def _request_managed_rebuild(
   # prepare a binding left on the record belongs to an attempt that ended.
   operation = {"controller": "railway", "id": operation_id}
   replacing = await asyncio.to_thread(_bound_operation)
-  await _bind_operation(expected_sha, operation, replacing)
+  # A Stable release is checked once more under the lock a Check holds. Main's
+  # was named by the account service, which has just confirmed the exact pair.
+  on_main = platform_update.account_service_names_release()
+  await _bind_operation(
+    expected_sha, operation, replacing,
+    require_followed_release=not on_main, image_digest=expected_digest,
+  )
   _managed_handoff = operation_id
   drained = False
   provider_start_attempted = False

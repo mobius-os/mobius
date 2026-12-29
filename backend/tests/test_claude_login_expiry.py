@@ -15,7 +15,7 @@ import pytest
 
 from app import providers
 from app.providers import ClaudeProvider, claude_login_expires_at
-from test_app_fixtures import create_local_app
+from test_app_fixtures import create_local_app, mint_app_token
 
 END_MS = 1793985933000  # 2026-11-06T17:25:33Z
 DAY_MS = 24 * 60 * 60 * 1000
@@ -258,9 +258,8 @@ def test_provider_status_shows_login_end_only_to_the_owner(client, auth, monkeyp
   assert owner["claude"]["login_expires_at"] == "2026-11-06T17:25:33Z"
   assert "login_expires_at" not in owner["codex"]
 
-  from app.auth import create_access_token
   app = create_local_app(client, auth, name="Expiry picker", description="x")
-  app_token = create_access_token({"sub": "test", "scope": "app", "app_id": app["id"]})
+  app_token = mint_app_token(app["id"])
   as_app = client.get(
     "/api/auth/providers/status", headers={"Authorization": f"Bearer {app_token}"},
   ).json()

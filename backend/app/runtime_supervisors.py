@@ -823,6 +823,9 @@ class RuntimeSupervisors:
     # period.
     from app.project_versions import supervise as supervise_project_versions
     self._spawn("project-versions", supervise_project_versions())
+    # Facts agents saved for a project become its linked notes overnight.
+    from app.project_filing import supervise as supervise_project_filing
+    self._spawn("project-filing", supervise_project_filing())
     # The test runtime drives these directly instead of reaching peers.
     if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
       # Projects opened from another Möbius keep their access fresh.

@@ -1010,10 +1010,14 @@ async def _apply_source_revision(
       published = publish_staged_bundle(app.id, staged)
       staged = None
 
+      # A new compiled bundle is a change even when the source is not: the
+      # same source built against a newer @mobius/ui (or runtime) differs, and
+      # keeping the old bundle would leave the app on the old kit.
       changed = (
         created
         or committed is not None
         or previous_state != _live_runtime_state(app)
+        or published != previous_bundle
       )
       if not changed:
         db.rollback()

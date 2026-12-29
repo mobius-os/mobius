@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app import models
@@ -17,27 +17,7 @@ from app.chat_writer import (
   _PersistFailed, _require_browser_grant, _root_browser_lineage,
 )
 from app.routes.chats_stream import _browser_may_steer_run
-from app.schema_migrations import _add_chat_run_browser_lineage
 from tests.browser_access_fixtures import link_grant
-
-
-def test_chat_run_lineage_migration_is_idempotent_on_existing_table(tmp_path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'lineage.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE chat_runs (id VARCHAR(64) PRIMARY KEY)"))
-    conn.execute(text("CREATE TABLE delegations (id VARCHAR(64) PRIMARY KEY)"))
-    conn.execute(text("INSERT INTO chat_runs (id) VALUES ('old')"))
-  _add_chat_run_browser_lineage(eng)
-  _add_chat_run_browser_lineage(eng)
-  columns = {c['name'] for c in inspect(eng).get_columns('chat_runs')}
-  assert {'browser_grant_id', 'browser_grant_epoch'} <= columns
-  assert {'browser_grant_id', 'browser_grant_epoch'} <= {
-    c['name'] for c in inspect(eng).get_columns('delegations')
-  }
-  with eng.connect() as conn:
-    assert conn.execute(text(
-      "SELECT browser_grant_id, browser_grant_epoch FROM chat_runs WHERE id='old'"
-    )).one() == (None, None)
 
 
 def test_run_lineage_revalidation_and_guest_steer_boundary(tmp_path):

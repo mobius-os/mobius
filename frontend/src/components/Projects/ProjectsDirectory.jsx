@@ -12,6 +12,8 @@ import ProjectInvitations from './ProjectInvitations.jsx'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
 import { listedProjectChats } from '../../lib/projectChats.js'
+import { confirmDialog } from '../../lib/confirmDialog.js'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 // The page title and each row's name and line are Möbius Settings' own.
 import '../SettingsView/SettingsPage.css'
@@ -78,6 +80,7 @@ export default function ProjectsDirectory({
   onImportGithub,
   onImportSource,
   onImportFiles,
+  onNotice,
   onRename,
   onColor,
   onPin,
@@ -130,7 +133,7 @@ export default function ProjectsDirectory({
                 </label>
               )}
               {projects.length > 1 && <ProjectSortMenu sort={sort} onChange={chooseSort} />}
-              <ProjectCreateMenu openRef={openCreateRef} onOpenAccount={onOpenAccount} templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
+              <ProjectCreateMenu openRef={openCreateRef} onOpenAccount={onOpenAccount} templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} onNotice={onNotice} className="projects-add-menu" />
             </div>
           </header>
           <ProjectInvitations onOpenRemote={onOpenRemote} />
@@ -181,7 +184,9 @@ export default function ProjectsDirectory({
 function ProjectSortMenu({ sort, onChange }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
-  usePopoverDismiss(open, rootRef, useCallback(() => setOpen(false), []))
+  const close = useCallback(() => setOpen(false), [])
+  usePopoverDismiss(open, rootRef, close)
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
 
   return (
     <div ref={rootRef} className="projects-sort">
@@ -189,7 +194,7 @@ function ProjectSortMenu({ sort, onChange }) {
         <ArrowUpDown width={19} height={19} strokeWidth={1.8} aria-hidden="true" />
       </button>
       {open && (
-        <div className="projects-sort__menu" role="menu" aria-label="Sort by">
+        <div ref={menuRef} className="projects-sort__menu" role="menu" aria-label="Sort by" onKeyDown={onKeyDown}>
           <div className="projects-sort__heading">Sort by</div>
           {SORTS.map(option => (
             <button key={option.key} type="button" role="menuitemradio" aria-checked={sort === option.key} onClick={() => { onChange(option.key); setOpen(false) }}>
@@ -224,6 +229,8 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
   const [busy, setBusy] = useState(false)
   const [unpinning, setUnpinning] = useState(false)
   const [error, setError] = useState('')
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const rowRef = useRef(null)
   const inputRef = useRef(null)
 
@@ -258,6 +265,18 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
     }
   }
 
+  // The row says that a delete is running and why one failed: by then the
+  // person may be anywhere on the page, so nothing opens or takes focus.
+  async function remove() {
+    if (!(await confirmDialog({ title: `Delete “${project.name}”?`, message: 'Files and chats can be recovered for 7 days.', confirmLabel: 'Delete', tone: 'danger' }))) return
+    setDeleting(true); setDeleteError('')
+    try {
+      if (await onDelete?.(project) === false) setDeleteError('This project could not be deleted.')
+    } catch (cause) {
+      setDeleteError(cause?.message || 'This project could not be deleted.')
+    } finally { setDeleting(false) }
+  }
+
   return (
     <div ref={rowRef} className="projects-collection__row">
       {renaming ? (
@@ -280,7 +299,9 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
           <ProjectIdentityIcon project={project} size={44} />
           <span className="projects-collection__copy">
             <span className="projects-collection__title"><strong className="settings-item__title">{project.name}</strong>{project.shared && <Users className="projects-collection__shared" size={14} role="img" aria-label="Shared" />}</span>
-            {live === 'working' ? (
+            {deleting ? (
+              <small className="settings-item__sub">Deleting…</small>
+            ) : live === 'working' ? (
               <small className="settings-item__sub projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
             ) : live === 'needs' ? (
               <small className="settings-item__sub projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
@@ -297,7 +318,8 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
           onRename={() => setRenaming(true)}
           onColor={onColor}
           onPin={onPin}
-          onDelete={onDelete}
+          deleting={deleting}
+          onDelete={() => void remove()}
         />
       )}
       {!renaming && project.pinned_at && (
@@ -316,6 +338,7 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
           <PinOff className="projects-collection__pin-off" size={17} strokeWidth={2} aria-hidden="true" />
         </button>
       )}
+      {!renaming && deleteError && <p className="projects-collection__failed" role="alert">{deleteError}</p>}
     </div>
   )
 }
