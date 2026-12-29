@@ -256,9 +256,11 @@ _SENDS_RE = re.compile(
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
-  """Whether the owner must see all of a request's context before a tick: a
-  GitHub approval that sends or allows something of its own."""
-  return bool(spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or ""))
+  """Whether the owner must see all of a request's context before a tick: an
+  installed app's approval (app_approvals), or a GitHub approval that sends or
+  allows something of its own."""
+  return bool(spec.get("app_approval")
+              or (spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or "")))
 
 
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1089,6 +1091,24 @@ def _forget_changed(session: Session, transaction) -> None:
   # A rolled-back unit of work changed nothing.
   if transaction.parent is None:
     session.info.pop(_CHANGED_CHATS, None)
+
+
+def owner_approved(row: models.OwnerInputRequest) -> bool:
+  """Whether the owner chose this approval's first option, at the wording it has now."""
+  return (row.status == "answered" and row.answered_by in OWNER_APPROVERS
+          and row.answered_revision == row.revision and (row.answer_json or {}).get("selected") == ["0"])
+
+
+def stage_approval_spent(db: Session, row: models.OwnerInputRequest) -> bool:
+  """Use an answered approval once, in the caller's transaction; False when it already was.
+
+  The conditional write decides a race. A caller commits it before the action
+  it allows, so a lost response can never start that action a second time.
+  """
+  return db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_(None)).update(
+      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False) == 1
 
 
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:

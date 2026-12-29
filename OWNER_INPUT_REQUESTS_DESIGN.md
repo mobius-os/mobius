@@ -472,6 +472,25 @@ registered when first shown and stamped when the request closes.
 
 Legacy Restart cards (a saved `question` block whose `platform_action.type` is `restart`) are history only. Migration `0134_close_legacy_owner_cards` closed every open one: an unanswered `awaiting_owner` card became `expired` and its unpressed armed wait was withdrawn (a wait that had already seen its ready boot was left to deliver); a `restart_requested` or `deferred` card whose wait no longer runs took its outcome (`activated`, `activation_uncertain` or `expired`); a chat whose `pending_question_id` named such a card was released. No code creates, presses or replies to one any more: the send route answers 410 `question_state_changed`, and the view draws it read-only with its status label. One path remains: a pressed or deferred card whose activation wait is still pending is moved to `activated` or `activation_uncertain` by the ready boot that settles that wait, as before.
 
+## Approvals an app asks for
+
+An installed app asks for the owner's yes through one of its own agent tools
+(`app/app_approvals.py`). The tool declares `owner_approval`; its service
+answers a call with `needs_approval`, and the platform records an ordinary
+approval row whose words are the app's, under a heading that opens with the
+app's name. The row's `app_approval` mark binds the app's installed version, the
+tool and the exact arguments. The next identical call from that chat uses the owner's answer once
+(`owner_approved`, `stage_approval_spent`) and hands the service the proof.
+The platform knows no app and no action here: what needs a yes, what to say
+and what to do with it stay in the app. An agent's edit rebuilds the row
+without its mark, so a reworded card approves nothing. Such a row takes no
+work claim, because its action runs inside the approved call.
+
+GitHub's own approvals (`routes/contribution_reviews.py`) use the same row, the
+same check and the same one-time use, and add what only they need: words read
+live from GitHub, a pinned account, and handing back a tick that certainly
+sent nothing.
+
 ## Guarantees
 
 | Guarantee | Mechanism | Test |

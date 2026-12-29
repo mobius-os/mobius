@@ -14,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 
 from app import app_tools, connect_outbound, database, models
 from app.app_capabilities import contract_from_manifest
+from app.deps import Principal
 from app.database import SessionLocal, checked_out_connections
 from app.routes import connect as connect_routes, connect_offers
 
@@ -209,7 +210,7 @@ async def test_a_running_app_tool_holds_no_connection(db, monkeypatch):
   try:
     [offered] = app_tools.live_app_tools(session)
     result = await app_tools.call_app_tool(
-      session, models.Owner(username="test"), exposed_name=offered.exposed_name,
+      session, Principal(owner=models.Owner(username="test"), app_id=None), exposed_name=offered.exposed_name,
       arguments={}, moment={}, actor={},
     )
   finally:

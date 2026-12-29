@@ -2475,12 +2475,9 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   authorize()
   # Spent before the action, so a concurrent or lost-response apply can never
   # start a second write; only this call may hand it back, below.
-  burned = db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
-    models.OwnerInputRequest.outcome_json.is_(None)).update(
-      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False)
+  burned = owner_input_requests.stage_approval_spent(db, row)
   db.commit()
-  if burned != 1:
+  if not burned:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
   merge_guard = (_cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
@@ -2508,9 +2505,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
 
 def status_approval_answered(row, binding: str) -> bool:
   """Whether a status card holds the owner's current yes to exactly the request ``binding`` names."""
-  return (row.status == "answered" and row.answered_by in owner_input_requests.OWNER_APPROVERS
-          and row.answered_revision == row.revision and (row.spec_json or {}).get("platform_status") == binding
-          and (row.answer_json or {}).get("selected") == ["0"])
+  return owner_input_requests.owner_approved(row) and (row.spec_json or {}).get("platform_status") == binding
 
 
 def status_approval_released(db, owner_id, row) -> str | None:

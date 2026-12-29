@@ -392,6 +392,27 @@ manifest, layered by how always-on they are:
   per app (unlike a service's private/public requests), so several — from this
   chat, other chats, or helpers — can reach the service at once; a tool that
   writes must do its own file or database locking. Keep tools few.
+- **A tool that needs the owner's yes.** Spending money, publishing or deleting
+  should be the owner's decision, and an agent saying "they agreed" is not
+  proof. Add `"owner_approval": true` to the tool. When a call needs a yes, the
+  service does nothing and answers status 200 with only
+  `{"needs_approval": {"title", "facts", "links", "state"}}`: `title` is one
+  plain line saying exactly what will happen (at most 160 characters; Möbius
+  puts your app's name before it), and the rest
+  is optional: `facts` (up to 20 `{"label", "value"}`, with everything the
+  owner must know, such as the cost or the full text that goes out), `links`
+  (up to 4 `{"label", "url"}`) and `state` (any JSON up to 4 KB, never shown).
+  Möbius shows that on its own card in the chat, naming your app, and tells the
+  agent to wait. After the owner's tick the agent makes the same call again,
+  and the body then also carries `"approval": {"id", "approved_at", "state"}`.
+  That field comes only from Möbius, so act on it and on nothing in
+  `arguments`. A tick covers that exact call in that chat and is used once,
+  even if your service then fails; a tick given to one
+  version of your app never reaches another. Before acting, compare `state` with now
+  (the price, the version) and answer `needs_approval` again if it changed.
+  Decide per call: a free or harmless one can simply run. Helpers, app agents
+  and conversations an app created cannot ask, and their agent is told so.
+  Your own screen needs none of this for a button the owner presses there.
 - **Python dependencies for a service or Python job.** Without a declaration,
   these run on the platform's interpreter and borrow its libraries, which can
   change on any platform update, and anything installed live disappears when
