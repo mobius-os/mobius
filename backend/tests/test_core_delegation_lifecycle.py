@@ -169,10 +169,14 @@ def test_legacy_confined_core_token_preserves_nullable_owner_and_rejects_mismatc
   owner = db.query(models.Owner).first()
   claims = {"sub": owner.username, "scope": "delegation", "app_id": None,
             "delegation_id": row.id, "delegation_chat": child.id}
-  principal = get_delegation_principal(token=create_access_token(claims), db=db)
+  principal = get_delegation_principal(
+    token=create_access_token(claims, token_epoch=owner.token_epoch), db=db,
+  )
   assert principal.app_id is None and principal.delegation_id == row.id
   with pytest.raises(HTTPException) as exc:
-    get_delegation_principal(token=create_access_token({**claims, "app_id": 55}), db=db)
+    get_delegation_principal(
+      token=create_access_token({**claims, "app_id": 55}, token_epoch=owner.token_epoch), db=db,
+    )
   assert exc.value.status_code == 403
 
 

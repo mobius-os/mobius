@@ -165,13 +165,13 @@ function GoalHistory({ msg, onInternalNav }) {
 
 // Whatever started this answer leads it and stays visible while it streams:
 // a recovery resume (projected from its run) or a wait that woke the chat.
-function AnswerCause({ msg, onInternalNav }) {
+function AnswerCause({ msg, chatId, onInternalNav }) {
   if (msg.role !== 'assistant') return null
   const waits = (msg.wait_summaries || []).filter(waitWokeItsAnswer)
   if (!msg.continuation_reason && !waits.length) return null
   return (
     <div className="chat__answer-cause">
-      {msg.continuation_reason && <ContinuationCard msg={msg} />}
+      {msg.continuation_reason && <ContinuationCard msg={msg} chatId={chatId} />}
       {waits.map(summary => <WaitHistoryCard key={summary.id} summary={summary} onInternalNav={onInternalNav} />)}
     </div>
   )
@@ -291,6 +291,9 @@ function MsgContentInner({
   // active thinking timer; it never selects a different component tree.
   isActiveAnswer = false,
   isStreaming = false,
+  // The reply this row belongs to is still running. AssistantReply passes it
+  // to every row; isStreaming is only the row the turn is writing.
+  replyStreaming = isStreaming,
   // Set of questionKey strings currently live in streamItems. When
   // non-null, any question block whose key appears here is already
   // rendered by the streaming <li> and should be suppressed to prevent
@@ -356,7 +359,7 @@ function MsgContentInner({
   }
 
   if (isContinuationMessage(msg)) {
-    return <ContinuationCard msg={msg} />
+    return <ContinuationCard msg={msg} chatId={chatId} />
   }
 
   if (isSideQuestionMessage(msg)) {
@@ -547,6 +550,7 @@ function MsgContentInner({
                   text={text}
                   markdownRange={block.markdown_range}
                   isStreaming={block.reply_live_text || (isStreaming && i === lastEntryIdx)}
+                  replyStreaming={replyStreaming}
                   renderFraction={block._coldRenderFraction}
                   onInternalNav={onInternalNav}
                   mediaDimensions={msg.media_dimensions}
@@ -563,13 +567,19 @@ function MsgContentInner({
         )
       }
       if (block.type === 'context_compaction') {
+        const running = block.status === 'running'
+        const live = isActiveAnswer && isStreaming && i === lastEntryIdx
+        // Its turn ended while it ran, so it never took effect. A pause note
+        // after it is that end, not work that proves it finished.
+        const lastWork = finalEntries.findLast(({ item }) => item?.type !== 'error')
+        if (running && !live && i === lastWork?.idx) return null
         return (
           <ContextCompactionMarker
             key={assistantBlockKey(block, i)}
-            running={block.status === 'running'}
-            // Anything after it, or the turn's end, means it is over even when
-            // its own end was never reported.
-            live={isActiveAnswer && isStreaming && i === lastEntryIdx}
+            running={running}
+            // Anything after it means it is over even when its own end was
+            // never reported.
+            live={live}
           />
         )
       }
@@ -885,7 +895,7 @@ function MsgContentInner({
 
     return (
       <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
-        <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+        <AnswerCause msg={msg} chatId={chatId} onInternalNav={onInternalNav} />
         {lead}
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
         {nodes.flatMap((node, nodeIdx) => [
@@ -906,7 +916,7 @@ function MsgContentInner({
 
   return (
     <MarkdownCopySurface msg={msg} tail={isLastMsg}>
-      <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+      <AnswerCause msg={msg} chatId={chatId} onInternalNav={onInternalNav} />
       {lead}
       {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
       {text ? (
@@ -919,6 +929,7 @@ function MsgContentInner({
                 text={text}
                 markdownRange={msg.markdown_range}
                 isStreaming={isStreaming}
+                replyStreaming={replyStreaming}
                 onInternalNav={onInternalNav}
                 mediaDimensions={msg.media_dimensions}
                 allowAppBlocks
@@ -995,6 +1006,7 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.resumeCardRef === next.resumeCardRef
     && prev.isActiveAnswer === next.isActiveAnswer
     && prev.isStreaming === next.isStreaming
+    && prev.replyStreaming === next.replyStreaming
     // suppressedQuestionKeys is a Set (new reference each render) or null.
     // Compare by size + content when both are Sets; treat null vs Set as unequal.
     // This is intentionally conservative — a false inequality triggers a

@@ -106,7 +106,7 @@ def app_frame_csp(
     # `'wasm-unsafe-eval'` is the narrow modern source for WebAssembly, but older
     # WebKit-based installed apps (older iOS Safari / installed-PWA engines)
     # ignore it and still gate WebAssembly compilation on `'unsafe-eval'`.
-    # On-device Pocket TTS runs as Wasm inside these opaque, sandboxed mini-app
+    # On-device speech runs as Wasm inside these opaque, sandboxed mini-app
     # frames, so both sources are required for it to start on those browsers.
     # The permission stays confined to the isolated app-frame policy; the shell
     # and other documents keep only the narrow modern source.
@@ -145,7 +145,7 @@ def shell_csp(gateway_origin: str = "") -> str:
   """Policy for platform-code responses, independent of proxy syntax.
 
   ``'wasm-unsafe-eval'`` permits WebAssembly and nothing else, rather than the
-  general ``'unsafe-eval'``. On-device Pocket TTS runs as Wasm in a same-origin
+  general ``'unsafe-eval'``. On-device speech runs as Wasm in a same-origin
   shell-owned worker, which cannot compile without it. ``worker-src 'self'``
   keeps that worker restricted to the real same-origin asset rather than a
   generated or third-party worker.

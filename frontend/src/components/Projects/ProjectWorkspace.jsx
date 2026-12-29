@@ -869,6 +869,7 @@ export default function ProjectWorkspace({
               <div className="project-tabs__panel" hidden={activeTab !== 'settings'}>
                 <ProjectSettings
                   project={project}
+                  shown={activeTab === 'settings'}
                   section={settingsSection}
                   onSection={setSettingsSection}
                   canShare={!member}
@@ -877,6 +878,7 @@ export default function ProjectWorkspace({
                   onDelete={onDelete}
                   onLeave={onLeave}
                   onOpenChat={onOpenChat}
+                  onDiscussNote={canEdit ? note => newChat({ prompt: `About the project note “${note.title}” (${note.path}): ` }) : null}
                 />
               </div>
             )}

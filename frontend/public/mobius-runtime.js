@@ -721,6 +721,8 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					retained.push(mutation);
 				}
 				const merged = [...byName.values()].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+				box.value = merged;
+				if (belongsToInstance(current) && current.walk?.runtimeId === requestMarker.runtimeId && current.walk.seq > requestMarker.seq) return;
 				store.put({
 					key,
 					prefix,
@@ -729,9 +731,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					entries: merged,
 					complete: true,
 					mutations: retained,
+					walk: requestMarker,
 					updatedAt: Date.now()
 				});
-				box.value = merged;
 			};
 		});
 	}
@@ -812,7 +814,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const rnd = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
 		return ++_verSeq + "-" + rnd;
 	}
-	function cachePut(path, data, kind = "json", contentType = null, ver = nextVer(), serverVersion = void 0) {
+	function cachePut(path, data, kind = "json", contentType = null, ver = nextVer(), serverVersion = void 0, walk = null) {
 		return withStore(CACHE_STORE, "readwrite", (store) => {
 			const put = (prior) => store.put({
 				key: cacheKey(path),
@@ -824,6 +826,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				contentType,
 				present: data !== null,
 				ver,
+				walk,
 				serverVersion: serverVersion === void 0 ? prior?.serverVersion || null : serverVersion || null,
 				ts: Date.now()
 			});
@@ -833,6 +836,32 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			}
 			const existing = store.get(cacheKey(path));
 			existing.onsuccess = () => put(existing.result || null);
+		});
+	}
+	function nextReadMarker() {
+		return {
+			runtimeId: listingRuntimeId,
+			seq: ++listingMutationSeq,
+			at: Date.now()
+		};
+	}
+	function cacheRefreshVersion(path, expectedVer, serverVersion, marker) {
+		if (expectedVer == null) return Promise.resolve(false);
+		return withStore(CACHE_STORE, "readwrite", (store, box) => {
+			box.value = false;
+			const get = store.get(cacheKey(path));
+			get.onsuccess = () => {
+				const current = get.result;
+				if (!current || current.ver !== expectedVer) return;
+				store.put({
+					...current,
+					ver: nextVer(),
+					walk: marker,
+					serverVersion: serverVersion || null,
+					ts: Date.now()
+				});
+				box.value = true;
+			};
 		});
 	}
 	function cacheConfirmVersion(path, expectedVer, serverVersion) {
@@ -1391,23 +1420,19 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				});
 			}
 		};
-		const requestMarker = {
-			runtimeId: listingRuntimeId,
-			seq: listingMutationSeq,
-			at: Date.now()
-		};
-		const cacheVersionsAtStart = new Map((options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]));
-		const server = await listServer(norm, options);
+		const requestMarker = nextReadMarker();
 		let complete = false;
 		let source = "derived";
 		let updatedAt = null;
+		const cacheVersionsAtStart = new Map((options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]));
+		const server = await listServer(norm, options);
+		const pendingOps = server === null ? [] : await listOps();
+		const stored = server === null ? null : await listingPut(norm, server, requestMarker, pendingOps).catch(() => null);
 		if (server !== null) {
 			for (const e of server) byName.set(e.name, e);
 			complete = true;
 			source = "server";
 			updatedAt = Date.now();
-			const pendingOps = await listOps();
-			const stored = await listingPut(norm, server, requestMarker, pendingOps).catch(() => null);
 			if (stored) {
 				const authoritative = new Map(byName);
 				byName.clear();
@@ -1420,8 +1445,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await Promise.all(batch.map(async (entry) => {
 					await withPathLock(entry.path, async () => {
 						if (pendingPaths.has(entry.path)) return;
-						if (((await cacheGet(entry.path))?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return;
-						await cachePut(entry.path, entry.content, "json", entry.mime_type || "application/json");
+						const current = await cacheGet(entry.path);
+						if (!(current?.walk?.runtimeId === requestMarker.runtimeId && current.walk.seq < requestMarker.seq) && (current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return;
+						await cachePut(entry.path, entry.content, "json", entry.mime_type || "application/json", nextVer(), current?.kind === "json" && sameJson(current.data, entry.content) ? current.serverVersion ?? null : null, requestMarker);
 					}).catch(() => {});
 				}));
 			}
@@ -1479,6 +1505,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		withPathLock(path, async () => {
 			if (await hasPendingWrite(path)) return;
 			let refreshed;
+			const marker = nextReadMarker();
 			try {
 				refreshed = await fetchValueWithVersion(path, kind, true);
 			} catch (e) {
@@ -1488,10 +1515,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			if (await hasPendingWrite(path)) return;
 			const prev = await cacheGet(path);
 			if (prev && sameJson(prev.data, data)) {
-				await cacheConfirmVersion(path, prev.ver, version);
+				await cacheRefreshVersion(path, prev.ver, version, marker);
 				return;
 			}
-			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version);
+			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version ?? null, marker);
 			notify(path, data, READ_DELIVERY);
 		}).catch(() => {});
 	}
@@ -1504,9 +1531,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path);
 		}
 		if (onlineNow()) try {
+			const marker = nextReadMarker();
 			const { value: data, version } = await fetchValueWithVersion(path, kind, true);
 			const ct = kind === "blob" ? data instanceof Blob ? data.type : null : kind === "text" ? "text/plain;charset=utf-8" : null;
-			await cachePut(path, data, kind, ct, nextVer(), version);
+			await cachePut(path, data, kind, ct, nextVer(), version ?? null, marker);
 			return finalizeRead(await effectiveValue(path, data), kind, ct, path);
 		} catch (e) {}
 		return finalizeRead(await effectiveValue(path, null), kind, null, path);
@@ -1756,6 +1784,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	async function getWithVersion(path, kind = "json") {
 		return withPathLock(path, async () => {
+			const marker = nextReadMarker();
 			const hasIdb = await hasIndexedDb();
 			if (!hasIdb && bridgeCall) return bridgeCall("getWithVersion", [path, kind]);
 			if (!onlineNow()) {
@@ -1779,7 +1808,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				version
 			};
 			const ct = kind === "blob" ? value instanceof Blob ? value.type : null : kind === "text" ? "text/plain;charset=utf-8" : null;
-			await cachePut(path, value, kind, ct, nextVer(), version);
+			await cachePut(path, value, kind, ct, nextVer(), version ?? null, marker);
 			return {
 				value: finalizeRead(value, kind, ct, path),
 				version
@@ -4092,11 +4121,108 @@ var init_speechDocument = __esmMin((() => {
 }));
 
 // src/lib/speech/speechWorkerAsset.js
-var SPEECH_WORKER_PATH, SPEECH_WORKER_URL, SPEECH_WASM_URL;
+/**
+* The runtime a load manifest names. An app keeps the speech code it was
+* compiled with, so its manifest can come from a shell of another generation;
+* one naming any other runtime is refused rather than run on the wrong engine.
+*/
+function speechRuntime(id) {
+	if (id !== SPEECH_RUNTIME.id) throw new Error("This speech model needs a newer version of Möbius.");
+	return SPEECH_RUNTIME;
+}
+var SPEECH_WORKER_PATH, SPEECH_WORKER_PATHS, SPEECH_RUNTIME, RELAXED_SIMD_PROBE;
 var init_speechWorkerAsset = __esmMin((() => {
-	SPEECH_WORKER_PATH = "speech/pocket-tts-worker.js";
-	SPEECH_WORKER_URL = `/${SPEECH_WORKER_PATH}`;
-	SPEECH_WASM_URL = "/speech/pocket-tts-xn.wasm";
+	SPEECH_WORKER_PATH = "speech/phonon-tts-worker.js";
+	SPEECH_WORKER_PATHS = Object.freeze([SPEECH_WORKER_PATH]);
+	SPEECH_RUNTIME = Object.freeze({
+		id: "phonon",
+		worker: `/${SPEECH_WORKER_PATH}`,
+		wasm: "/speech/phonon-tts-simd.wasm"
+	});
+	RELAXED_SIMD_PROBE = new Uint8Array([
+		0,
+		97,
+		115,
+		109,
+		1,
+		0,
+		0,
+		0,
+		1,
+		5,
+		1,
+		96,
+		0,
+		1,
+		123,
+		3,
+		2,
+		1,
+		0,
+		10,
+		61,
+		1,
+		59,
+		0,
+		253,
+		12,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		253,
+		12,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		253,
+		12,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		253,
+		133,
+		2,
+		11
+	]);
 }));
 
 // src/runtime/speech.js
@@ -4140,27 +4266,17 @@ function parkEngine(engine) {
 	idleEngine = engine;
 	idleTimer = setTimeout(releaseSpeechEngine, IDLE_RELEASE_MS);
 }
-function sameVoice(left, right) {
-	if (left === right) return true;
-	if (!left || !right || left.length !== right.length) return false;
-	for (let index = 0; index < left.length; index += 1) if (left[index] !== right[index]) return false;
-	return true;
-}
-function engineKey(input, manifest) {
-	const voice = input?.clonedVoiceSamples || manifest.clonedVoiceSamples;
-	return {
-		model: JSON.stringify([
-			input?.modelId || "",
-			input?.engineId || "",
-			manifest.temperature ?? null,
-			manifest.assetBytes
-		]),
-		voice: voice instanceof Float32Array ? voice.slice() : null
-	};
+function engineKey(input, manifest, runtime) {
+	return JSON.stringify([
+		runtime.id,
+		manifest.modelId || input?.modelId || "",
+		manifest.temperature ?? null,
+		manifest.assetBytes
+	]);
 }
 function takeIdleEngine(key) {
 	const engine = idleEngine;
-	if (engine && engine.key.model === key.model && sameVoice(engine.key.voice, key.voice)) return unparkEngine();
+	if (engine && engine.key === key) return unparkEngine();
 	releaseSpeechEngine();
 	return null;
 }
@@ -4304,17 +4420,18 @@ function synthesizeInFrame({ input, channel, openModelStream, maxTextChars }) {
 	};
 	const bindEngine = (value) => {
 		engine = value;
-		engine.worker.onerror = (event) => fail(speechError("engine_blocked", event?.message || `The speech engine could not start: ${"/speech/pocket-tts-worker.js"} did not load.`));
+		engine.worker.onerror = (event) => fail(speechError("engine_blocked", event?.message || `The speech engine could not start: ${value.runtime.worker} did not load.`));
 		engine.worker.onmessage = ({ data }) => onWorkerMessage(data);
 	};
-	const startEngine = async (key) => {
-		const response = await fetch(SPEECH_WORKER_URL, { credentials: "same-origin" });
+	const startEngine = async (key, runtime) => {
+		const response = await fetch(runtime.worker, { credentials: "same-origin" });
 		if (!response.ok) throw speechError("engine_missing", `The speech engine script returned ${response.status}.`);
 		const source = await response.text();
 		if (finished) return;
 		const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
 		bindEngine({
 			key,
+			runtime,
 			worker: new Worker(blobUrl),
 			blobUrl
 		});
@@ -4326,11 +4443,17 @@ function synthesizeInFrame({ input, channel, openModelStream, maxTextChars }) {
 	});
 	stream = openModelStream({
 		modelId: input?.modelId,
-		engineId: input?.engineId,
 		onManifest: (value) => {
 			armStartupTimeout();
 			if (finished) return;
-			const key = engineKey(input, value);
+			let runtime;
+			try {
+				runtime = speechRuntime(value.runtime?.id);
+			} catch (error) {
+				fail(speechError("engine_missing", error.message));
+				return;
+			}
+			const key = engineKey(input, value, runtime);
 			const warm = takeIdleEngine(key);
 			if (warm) {
 				bindEngine(warm);
@@ -4338,14 +4461,13 @@ function synthesizeInFrame({ input, channel, openModelStream, maxTextChars }) {
 				startGenerating();
 				return;
 			}
-			ready = startEngine(key);
+			ready = startEngine(key, runtime);
 			ready.catch(fail);
 			send({
 				type: "load-start",
-				wasmUrl: new URL(SPEECH_WASM_URL, globalThis.location.href).href,
+				wasmUrl: new URL(runtime.wasm, globalThis.location.href).href,
 				assetBytes: value.assetBytes,
-				temperature: value.temperature,
-				clonedVoiceSamples: input?.clonedVoiceSamples || value.clonedVoiceSamples || void 0
+				temperature: value.temperature
 			});
 		},
 		onChunk: (value) => {
@@ -4606,11 +4728,10 @@ function makeCapabilities({ declarations = {}, hostWindow, selfWindow, visibilit
 				input,
 				maxTextChars: Number(declaration?.limits?.max_text_chars) || 5e4,
 				channel: { event: emit },
-				openModelStream({ modelId, engineId, onManifest, onChunk, onProgress, onComplete, onError }) {
+				openModelStream({ modelId, onManifest, onChunk, onProgress, onComplete, onError }) {
 					const stream = openBridge(SPEECH_CAPABILITY, {
 						operation: "model-stream",
-						modelId,
-						engineId
+						modelId
 					});
 					stream.on("manifest", onManifest);
 					stream.on("chunk", onChunk);
@@ -4837,13 +4958,13 @@ function execCopy(value) {
 		ta.value = value;
 		ta.setAttribute("aria-hidden", "true");
 		ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;margin:0;opacity:0;font-size:16px;";
-		document.body.appendChild(ta);
+		(previousActive?.closest?.("dialog[open]") || [...document.querySelectorAll("dialog[open]")].pop() || document.body).appendChild(ta);
 		let copied = false;
 		try {
 			ta.focus();
 			ta.select();
 			if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, value.length);
-			copied = Boolean(document.execCommand("copy"));
+			copied = document.activeElement === ta && Boolean(document.execCommand("copy"));
 		} catch {
 			copied = false;
 		}
@@ -4954,10 +5075,12 @@ function makeFileExport() {
 	};
 }
 
-// src/runtime/ownerGrant.js
+// src/runtime/shellSheet.js
 const ACK_TIMEOUT_MS = 3e3;
 const UNANSWERED = "Möbius did not answer. Reload Möbius, then try again.";
-function makeOwnerGrant() {
+/** `{ ask(fields), _destroy() }`. `ask` resolves true when the owner finished
+*  the sheet and false when it was cancelled or taken away. */
+function makeShellSheet({ name, unansweredCode, failure }) {
 	const pending = /* @__PURE__ */ new Map();
 	function settleWith(requestId, finish) {
 		const settle = pending.get(requestId);
@@ -4969,24 +5092,23 @@ function makeOwnerGrant() {
 	function onMessage(event) {
 		if (event.source !== window.parent || event.origin !== window.location.origin) return;
 		const message = event.data;
-		if (message?.type === "moebius:owner-grant-ack") {
+		if (message?.type === `moebius:${name}-ack`) {
 			clearTimeout(pending.get(message.requestId)?.timer);
 			return;
 		}
-		if (message?.type !== "moebius:owner-grant-result") return;
+		if (message?.type !== `moebius:${name}-result`) return;
 		settleWith(message.requestId, (settle) => {
 			if (message.ok) settle.resolve(true);
 			else if (message.cancelled) settle.resolve(false);
-			else settle.reject(Object.assign(new Error(message.error || "Confirmation failed."), message.code ? { code: message.code } : {}));
+			else settle.reject(Object.assign(new Error(message.error || failure), message.code ? { code: message.code } : {}));
 		});
 	}
 	window.addEventListener("message", onMessage);
 	return {
-		request(action, scope = {}, body = {}) {
-			if (typeof action !== "string" || !action) return Promise.reject(/* @__PURE__ */ new Error("Action is required."));
-			const requestId = globalThis.crypto?.randomUUID?.() || `owner-grant-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+		ask(fields = {}) {
+			const requestId = globalThis.crypto?.randomUUID?.() || `${name}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 			return new Promise((resolve, reject) => {
-				const timer = setTimeout(() => settleWith(requestId, () => reject(Object.assign(/* @__PURE__ */ new Error(UNANSWERED), { code: "owner_grant_unanswered" }))), ACK_TIMEOUT_MS);
+				const timer = setTimeout(() => settleWith(requestId, () => reject(Object.assign(/* @__PURE__ */ new Error(UNANSWERED), { code: unansweredCode }))), ACK_TIMEOUT_MS);
 				pending.set(requestId, {
 					resolve,
 					reject,
@@ -4994,11 +5116,9 @@ function makeOwnerGrant() {
 				});
 				try {
 					window.parent.postMessage({
-						type: "moebius:owner-grant",
-						requestId,
-						action,
-						scope,
-						body
+						...fields,
+						type: `moebius:${name}`,
+						requestId
 					}, "*");
 				} catch (error) {
 					settleWith(requestId, () => reject(error));
@@ -5013,6 +5133,39 @@ function makeOwnerGrant() {
 			}
 			pending.clear();
 		}
+	};
+}
+
+// src/runtime/ownerGrant.js
+function makeOwnerGrant() {
+	const sheet = makeShellSheet({
+		name: "owner-grant",
+		unansweredCode: "owner_grant_unanswered",
+		failure: "Confirmation failed."
+	});
+	return {
+		request(action, scope = {}, body = {}) {
+			if (typeof action !== "string" || !action) return Promise.reject(/* @__PURE__ */ new Error("Action is required."));
+			return sheet.ask({
+				action,
+				scope,
+				body
+			});
+		},
+		_destroy: sheet._destroy
+	};
+}
+
+// src/runtime/modelControls.js
+function makeModelControls() {
+	const sheet = makeShellSheet({
+		name: "model-controls",
+		unansweredCode: "model_controls_unanswered",
+		failure: "Could not open the model controls."
+	});
+	return {
+		open: () => sheet.ask(),
+		_destroy: sheet._destroy
 	};
 }
 
@@ -5619,6 +5772,7 @@ const runtimeFeatures = Object.freeze({
 	immersiveMenu: true,
 	idleDocument: true,
 	liveRooms: true,
+	modelControls: true,
 	navLocation: true,
 	projects: true,
 	settingsUpdates: true
@@ -5639,6 +5793,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		_runtimeContext.chat?._destroy?.();
 		_runtimeContext.fileExport?._destroy?.();
 		_runtimeContext.ownerGrant?._destroy?.();
+		_runtimeContext.modelControls?._destroy?.();
 		_runtimeContext.keys?._destroy?.();
 		_runtimeContext.live?._destroy?.();
 	}
@@ -5674,6 +5829,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 	});
 	const fileExport = makeFileExport();
 	const ownerGrant = makeOwnerGrant();
+	const modelControls = makeModelControls();
 	const keys = makeKeys();
 	const api = {
 		appId,
@@ -5714,6 +5870,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		clipboard: makeClipboard(),
 		fileExport,
 		ownerGrant,
+		modelControls,
 		keys,
 		projects,
 		live
@@ -5729,6 +5886,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		chat,
 		fileExport,
 		ownerGrant,
+		modelControls,
 		keys,
 		live,
 		api

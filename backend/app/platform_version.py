@@ -19,7 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from app import app_git, platform_activation, platform_update, source_status
+from app import app_git, platform_update, source_status
 
 
 class RunningVersion(TypedDict):
@@ -55,7 +55,6 @@ class StableRelease(TypedDict):
 
 class VersionView(TypedDict):
   channel: str | None
-  stable_available: bool
   waiting: str | None
   stable_release: StableRelease | None
   running: RunningVersion | None
@@ -129,9 +128,6 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
       )
   return VersionView(
     channel=baseline.channel,
-    # A hosted instance takes its release from the account service, which
-    # serves Main only (``set_release_channel`` refuses Stable there).
-    stable_available=platform_activation.deployment_kind() != "railway",
     waiting=baseline.waiting,
     stable_release=(
       StableRelease(sha=baseline.stable_sha, version=baseline.stable_version)

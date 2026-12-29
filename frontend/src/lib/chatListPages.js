@@ -22,6 +22,7 @@
  * state and read bookkeeping this module writes.
  */
 import { api } from '../api/client.js'
+import { followAborts } from './followAborts.js'
 import {
   chatListKey,
   chatListPagingKey,
@@ -198,13 +199,9 @@ function writePaging(client, segment, update) {
 }
 
 // Number a list read as it starts; `landed(ids)` records the rows it answered,
-// and `signal` ends it when the caller's does or at the deadline. Not
-// AbortSignal.any: iOS has it only from 17.4, and every list read comes here.
+// and `signal` ends it when the caller's does or at the deadline.
 async function asListRead(run, callerSignal) {
-  const controller = new AbortController()
-  const relayCallerAbort = () => controller.abort(callerSignal.reason)
-  if (callerSignal?.aborted) relayCallerAbort()
-  callerSignal?.addEventListener('abort', relayCallerAbort)
+  const { controller, release } = followAborts([callerSignal])
   const deadline = setTimeout(() => {
     controller.abort(new DOMException('Chat list read timed out', 'TimeoutError'))
   }, LIST_READ_TIMEOUT_MS)
@@ -219,7 +216,7 @@ async function asListRead(run, callerSignal) {
   } finally {
     listReads.inFlight -= 1
     clearTimeout(deadline)
-    callerSignal?.removeEventListener('abort', relayCallerAbort)
+    release()
   }
 }
 

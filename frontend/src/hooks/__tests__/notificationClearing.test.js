@@ -42,14 +42,12 @@ function fixture() {
   let startedFetch
   const fetching = new Promise(resolve => { startedFetch = resolve })
   const response = new Promise((resolve, reject) => { finishFetch = resolve; failFetch = reject })
-  const observer = new InfiniteQueryObserver(client, {
-    ...notificationQueries.list.options,
-    staleTime: Infinity,
-    queryFn: () => { startedFetch(); return response },
-  })
+  const list = api.notifications.list
+  api.notifications.list = async () => { startedFetch(); return { ok: true, json: () => response } }
+  const observer = new InfiniteQueryObserver(client, { ...notificationQueries.list.options, staleTime: Infinity })
   const updates = []
   const unsubscribe = observer.subscribe(result => updates.push(result))
-  return { client, history, observer, updates, fetching, finishFetch, failFetch, cleanup() { unsubscribe(); client.clear() } }
+  return { client, history, observer, updates, fetching, finishFetch, failFetch, cleanup() { api.notifications.list = list; unsubscribe(); client.clear() } }
 }
 
 // What the loaded pages show once the server confirms, before any refetch lands.

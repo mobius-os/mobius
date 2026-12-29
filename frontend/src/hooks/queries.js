@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useSyncExternalStore } from 'react'
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, isSharedBrowserAuth } from '../api/client.js'
+import { api, isSharedBrowserAuth, jsonOrThrow as readJson } from '../api/client.js'
 import { appTokenRefreshInterval } from '../lib/appToken.js'
 import {
   chatListKey,
@@ -941,7 +941,7 @@ export const projectQueries = {
   importSources: {
     useQuery: (enabled = false) => useQuery({
       queryKey: ['projects', 'import-sources'],
-      queryFn: async () => jsonOrThrow(await api.projects.importSources(), 'Existing work failed:'),
+      queryFn: async () => readJson(await api.projects.importSources(), 'Existing work failed:'),
       enabled,
       staleTime: 0,
     }),

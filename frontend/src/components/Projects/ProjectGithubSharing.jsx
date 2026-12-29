@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { githubCollaborationLink } from '../../lib/projectGithubSharing.js'
 import Button from '../ui/Button.jsx'
+import SettingsFold from '../SettingsView/SettingsFold.jsx'
 
 export default function ProjectGithubSharing({ project, onOpenGithub }) {
   const [copied, setCopied] = useState(false)
@@ -32,10 +33,10 @@ export default function ProjectGithubSharing({ project, onOpenGithub }) {
           <label className="settings-field__label">GitHub collaboration link<input className="m-input" readOnly value={link} onFocus={event => event.currentTarget.select()} /></label>
           <Button onClick={copyLink}>{copied ? 'Link copied' : 'Copy GitHub link'}</Button>
           {copyError && <p role="alert">{copyError}</p>}
-          <details><summary>How it works</summary><p>Private projects require access and permission to fork.</p>
+          <div className="settings-list"><SettingsFold title="How it works"><p>Private projects require access and permission to fork.</p>
             <ol><li>They make their own version on GitHub, called a fork.</li><li>In their Möbius, they open Projects → New project → Import from GitHub and bring in that version.</li><li>They can send their changes back through GitHub for you to review. Your project stays unchanged until you accept them.</li></ol>
             <a href="https://docs.github.com/en/pull-requests/how-tos/work-with-forks/fork-a-repo" target="_blank" rel="noopener noreferrer">GitHub’s guide to working this way</a>
-          </details>
+          </SettingsFold></div>
           <Button variant="outline" onClick={onOpenGithub}>Review publishing</Button>
         </>}
   </section>

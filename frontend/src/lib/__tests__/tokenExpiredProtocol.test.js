@@ -206,6 +206,8 @@ function canvasHarness(queryClient, appId) {
     pendingFileExportRef: { current: null }, setPendingFileExport() {},
     serveAppOwnerGrantRequest: () => false,
     pendingOwnerGrantRef: { current: null }, setPendingOwnerGrant() {},
+    serveAppModelControlsRequest: () => false, ownerShellRef: { current: true }, capabilityContractRef: { current: null },
+    pendingModelControlsRef: { current: null }, setPendingModelControls() {},
   })
   assert.equal(typeof listener, 'function')
   return { source, message(data, overrides = {}) {

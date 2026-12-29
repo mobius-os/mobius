@@ -22,10 +22,11 @@ import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAcceptedMessages.mjs'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
-import { DRAG_HOLD_HAPTIC_MS, PRESS_MENU_HOLD_MS } from '../frontend/src/components/Shell/dragController.js'
+import { PRESS_HOLD_MS } from '../frontend/src/components/Shell/dragController.js'
 import { settledBox } from './_geometry.mjs'
 import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { seedWorkspace } from './_workspaceSeed.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'
@@ -287,7 +288,7 @@ async function sendInPane(page, chatId, text) {
   await pane.getByRole('textbox', { name: 'Message Möbius…' }).fill(text)
   await waitForComposerSendable(pane)
   await page.keyboard.press('Enter')
-  await expect(pane.locator('.chat__scroll')).toBeVisible({ timeout: 4000 })
+  await expect(shownTranscript(page, pane)).toBeVisible({ timeout: 4000 })
   await page.evaluate(() => new Promise(r =>
     requestAnimationFrame(() => requestAnimationFrame(r))))
 }
@@ -313,10 +314,10 @@ async function rememberedChatRootIsCurrent(page) {
   })
 }
 
-async function rememberedChatWrapperIsInert(page) {
+async function rememberedChatWrapperIsOutOfReach(page) {
   return page.evaluate(() => {
     const wrapper = window.__workspacePaneChatRoot?.closest('.shell__chat-view')
-    return wrapper ? wrapper.hasAttribute('inert') : null
+    return wrapper ? wrapper.inert || wrapper.ariaHidden === 'true' : null
   })
 }
 
@@ -477,7 +478,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
     expect(afterMove, 'chat A scroller present after move').not.toBeNull()
     expect(afterMove.nearBottom, 'still following after cross-pane move').toBe(true)
     await expect(page.locator('.shell__chat-view--held')).toHaveCount(0, { timeout: 3000 })
-    expect(await rememberedChatWrapperIsInert(page),
+    expect(await rememberedChatWrapperIsOutOfReach(page),
       'the retained one-pane wrapper is interactive after handoff').toBe(false)
   })
 
@@ -536,7 +537,8 @@ test.describe('Workspace panes (PR2 gate)', () => {
     await expect(page.locator('.shell__chat-view--held')).toHaveCount(0)
     await expect(page.locator('.shell__chat-view.shell__view--active')).toHaveCount(1)
     await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('inert', '')
-    await expect(page.locator('.shell__chat-view.shell__view--active .chat__scroll')).toBeVisible()
+    await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('aria-hidden', 'true')
+    await expect(shownTranscript(page, page.locator('.shell__chat-view.shell__view--active'))).toBeVisible()
 
     await ensureNavigationOpen(page)
     await page.locator('.drawer__item').filter({ hasText: a.title }).click()
@@ -545,6 +547,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
     }).toBe(String(a.id))
     await expect(page.locator('.shell__chat-view--held')).toHaveCount(0, { timeout: 3000 })
     await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__chat-view.shell__view--active')).not.toHaveAttribute('aria-hidden', 'true')
   })
 
   test('drawer activation focuses an already-open pane and reveals its clipped active tab', async ({ page }) => {
@@ -709,7 +712,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
       clientX: touchPoint.x,
       clientY: touchPoint.y,
     })
-    await page.waitForTimeout(PRESS_MENU_HOLD_MS + 50)
+    await page.waitForTimeout(PRESS_HOLD_MS + 50)
     await activeTab.dispatchEvent('pointerup', {
       pointerId: 41,
       pointerType: 'touch',
@@ -790,6 +793,45 @@ test.describe('Workspace panes (PR2 gate)', () => {
       { timeout: 3000, message: 'phone projection still commits pane focus' },
     ).toBe('p1')
     await expect(otherStrip).toHaveClass(/workspace__strip--focused/)
+  })
+
+  test('every pane shows its open tab, and only the selected chat keeps a bright composer', async ({ page }) => {
+    await boot(page, WIDE)
+    const a = await createTaggedChat(page, 'wpFocusA')
+    const b = await createTaggedChat(page, 'wpFocusB')
+    await mockApps(page, [])
+    await seedWorkspace(page, twoChatPanes(a.id, b.id))
+    await page.goto(`${BASE}/shell/?chat=${a.id}`, { waitUntil: 'domcontentloaded' })
+    await waitTiled(page)
+
+    const look = () => page.evaluate(([chatA, chatB]) => {
+      const pane = (paneId, chatId) => {
+        const tab = document.querySelector(`[data-pane-strip="${paneId}"] .shell__tab--active`)
+        const line = document.querySelector(`[data-tab-key="chat:${chatId}"] .chat__input-line`)
+        return {
+          fill: getComputedStyle(tab).backgroundColor,
+          width: tab.getBoundingClientRect().width,
+          composer: Number(getComputedStyle(line).opacity),
+        }
+      }
+      return { p0: pane('p0', chatA), p1: pane('p1', chatB) }
+    }, [a.id, b.id])
+    await expect(page.locator(`[data-tab-key="chat:${b.id}"] .chat__input-line`)).toBeVisible()
+
+    const first = await look()
+    expect(first.p1.fill, 'the other pane still shows which tab is open').not.toBe('rgba(0, 0, 0, 0)')
+    expect(first.p0.fill, 'the selected pane stands out').not.toBe(first.p1.fill)
+    expect(first.p0.composer).toBe(1)
+    expect(first.p1.composer).toBeLessThan(1)
+
+    await page.locator('[data-pane-strip="p1"] .shell__tab--active .shell__tab-open').click()
+    await expect.poll(async () => (await look()).p1.composer).toBe(1)
+    const second = await look()
+    expect(second.p0.composer).toBeLessThan(1)
+    expect(second.p1.fill).toBe(first.p0.fill)
+    expect(second.p0.fill).toBe(first.p1.fill)
+    expect(second.p0.width, 'selection never resizes a tab').toBe(first.p0.width)
+    expect(second.p1.width).toBe(first.p1.width)
   })
 
 })
@@ -903,30 +945,11 @@ async function touchDrag(
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
   const point = (x, y) => [{ x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 }]
-  // The drag stage is a bare timer with no DOM marker; observe its haptic
-  // (the arm cue differs) instead of sleeping past it. The stage stays open
-  // until PRESS_MENU_HOLD_MS, leaving room for the move that follows.
-  if (awaitDragHold) {
-    await page.evaluate(() => {
-      window.__dragHoldCues = []
-      const real = navigator.vibrate ? navigator.vibrate.bind(navigator) : null
-      Object.defineProperty(navigator, 'vibrate', {
-        configurable: true,
-        value: (pattern) => {
-          window.__dragHoldCues.push(pattern)
-          return real ? real(pattern) : true
-        },
-      })
-    })
-  }
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: point(sx, sy) })
-  if (awaitDragHold) {
-    await page.waitForFunction(
-      cue => (window.__dragHoldCues || []).includes(cue),
-      DRAG_HOLD_HAPTIC_MS,
-      { timeout: 5000 },
-    )
-  }
+  // The hold opens the item's menu; the moves that follow close it and pick the
+  // item up.
+  const heldMenu = page.getByRole('menu')
+  if (awaitDragHold) await expect(heldMenu).toBeVisible({ timeout: 5000 })
   await cdp.send('Input.dispatchTouchEvent', {
     type: 'touchMove', touchPoints: point(sx + firstDx, sy + firstDy),
   })
@@ -940,6 +963,7 @@ async function touchDrag(
       ),
     })
   }
+  if (awaitDragHold) await expect(heldMenu).toHaveCount(0)
   if (release) {
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     await cdp.detach()
@@ -1224,10 +1248,6 @@ test.describe('Workspace drag (PR3)', () => {
     const target = await settledBox(page.locator(`[data-tab-key="chat:${b.id}"]`))
     const src = page.locator(`[data-pane-strip="p0"] .shell__tab-open[data-drag-key="chat:${c.id}"]`)
     await touchDrag(page, src, target.x + target.width / 2, target.y + target.height / 2, {
-      // Move once the shared drag stage (PRESS_DRAG_HOLD_MS) has actually won
-      // but before the stationary menu stage (PRESS_MENU_HOLD_MS). Waiting
-      // through the menu threshold correctly opens actions and therefore must
-      // not be used to model this short-hold drag.
       awaitDragHold: true,
     })
     await expect.poll(
@@ -1609,7 +1629,7 @@ test.describe('Workspace view-mode toggle', () => {
     const builderSurface = page.locator(
       `[data-chat-world="builder"][data-chat-id="${a.id}"]`,
     )
-    await expect(standardSurface.locator('.chat__scroll')).toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page, standardSurface)).toBeVisible({ timeout: 15000 })
 
     // The parked Builder owner must keep the rect it will paint. Expanding it
     // to Standard's box before its ownership cleanup changes wrapping and makes
@@ -1625,7 +1645,7 @@ test.describe('Workspace view-mode toggle', () => {
     await page.keyboard.press('Shift+Enter')
     await waitTiled(page)
     const builderScroll = builderSurface.locator('.chat__scroll')
-    await expect(builderScroll).toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page, builderSurface)).toBeVisible({ timeout: 15000 })
 
     // One reader scroll: pointer contact around a scrollTop write. It returns
     // the last saved-position time read in the same task, before the gesture,

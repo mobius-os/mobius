@@ -42,6 +42,8 @@ if "uvicorn" not in sys.modules:
     raise RuntimeError(_refusal.message)
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -156,6 +158,7 @@ from app.routes import (
   project_copies_router,
   project_handle_invites_router,
   project_clashes_router,
+  project_facts_router,
   project_agent_router,
   project_agent_relay_router,
   project_member_access_router,
@@ -539,6 +542,15 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 @app.exception_handler(IntegerOutOfRange)
 async def _integer_out_of_range_handler(_request: Request, exc: IntegerOutOfRange):
   return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request_handler(_request: Request, exc: RequestValidationError):
+  # FastAPI's own answer repeats the refused body. Encoding it took most of the
+  # time a bad request cost: over half a second of the event loop for each MiB,
+  # before any login. The caller already has what it sent.
+  errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
+  return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
 @app.exception_handler(SharedAccessError)
@@ -1351,6 +1363,7 @@ app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
+app.include_router(project_facts_router)
 app.include_router(project_agent_router)
 app.include_router(project_agent_relay_router)
 app.include_router(project_member_access_router)
@@ -1888,10 +1901,10 @@ _SERVICE_WORKER_SCRIPTS = frozenset({"sw.js", "sw-push.js"})
 # stable URLs, so each load must revalidate instead of retaining old executable
 # bytes under HTTP heuristic freshness. Dedicated workers also run under the
 # Content-Security-Policy of their OWN response: a stale response is how
-# on-device Pocket TTS stayed WebAssembly-blocked after shell_csp restored the
+# on-device speech stayed WebAssembly-blocked after shell_csp restored the
 # 'wasm-unsafe-eval' source.
 _UNPRECACHED_WORKER_SCRIPTS = frozenset({
-  "speech/pocket-tts-worker.js",
+  "speech/phonon-tts-worker.js",
   "speech/soundtouch-processor.js",
 })
 

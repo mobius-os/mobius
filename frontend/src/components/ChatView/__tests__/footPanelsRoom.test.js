@@ -198,8 +198,8 @@ test('the jump to the latest message and the nudges stay on screen above open ro
       const { top, height } = el.getBoundingClientRect()
       return top + (height - Number.parseFloat(getComputedStyle(el, '::before').height)) / 2
     })
-    assert.ok(disc >= 0, `the arrow starts ${disc}px from the top`)
-    assert.ok(disc < 24, 'with no room to spare')
+    // The gap a full screen keeps; each open row may be up to half a pixel off (setLength).
+    assert.ok(Math.abs(disc - 8) < 2, `the arrow starts ${disc}px from the top`)
     assert.equal((await row.boundingBox()).y, y)
     await page.evaluate(() => window.openChat.nudge(false))
     await page.waitForFunction(from => Math.abs(document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top - from) < 1, before, { timeout: 5000 })

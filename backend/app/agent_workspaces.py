@@ -92,8 +92,9 @@ BACKGROUND_PUBLISH_SECS = 3.0
 # and databases private to the copy; 2 shares them as the project does, but
 # skipped every folder the .gitignore matched through its contents
 # (``assets/*``), with any file re-included in it (``!assets/logo.png``);
-# 3 shares those files too.
-SHARING_RULE = 3
+# 3 shares those files too; 4 reads runs of stars as Git does, so a rule like
+# ``src/**.txt`` no longer hides files in subfolders (``src/a/note.txt``).
+SHARING_RULE = 4
 # What a new copy adds besides the project's own files, at most: its two outer
 # folders, the eight files in ``meta`` before its agent starts, and what Git
 # writes in a fresh clone (for a member's, also where its history begins).
@@ -147,6 +148,12 @@ class Workspace:
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
+  # {old name: new name} of every rename in a batch the last publish held
+  # back whole: one of them moves a file removed from the project meanwhile
+  # to a name another file took (``held_by``). Taking in leaves all their
+  # names alone (``_take_in``), so each is still a rename next time.
+  held_moves: dict = field(default_factory=dict)
+  held_by: str | None = None  # that taken name (``publish``)
   left_out: dict = field(default_factory=dict)  # files made here that are never shared: path -> why (last publish)
   # What the run's first step found, until the agent has read it in its first message (``opening_note``).
   opening: StepReport | None = None
@@ -199,6 +206,8 @@ class StepReport:
   # Project files that this copy may not hold as they are, because one side
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
+  # The taken new name a rename's batch is held back for (``Workspace.held_by``).
+  held_moves: list[str] = field(default_factory=list)
   # A member's agent has used the room it is given: what they are told.
   over_room: str | None = None
   out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
@@ -264,6 +273,12 @@ class StepReport:
       parts.append(
         f"You wrote {_names(kept_newer)} from a version older than the one in your workspace; others' newer "
         "lines in it were kept alongside your changes. Read it again; if you meant to remove them, edit it again."
+      )
+    if self.held_moves:
+      parts.append(
+        f"Nothing was published: you renamed a file to {_names(self.held_moves)}, but someone removed that "
+        "file from the project meanwhile and another file now has that name. Rename yours to a free name "
+        "(or remove it) and your changes publish."
       )
     if self.held_deletions:
       earlier = f", after {self.removed_earlier} removed earlier in this chat" if self.removed_earlier else ""
@@ -1007,20 +1022,30 @@ def _write_identity(ws: Workspace) -> None:
 
 
 def _shared_before(path: str, rule: int, rules: project_scan.IgnoreRules) -> bool:
-  """Whether sharing rule ``rule`` published ``path``, beside what the
-  .gitignore (``rules``) excludes under every rule."""
+  """Whether sharing rule ``rule`` published ``path``, a file the current
+  rule publishes. ``rules`` is the .gitignore as that rule read it."""
   from app.routes import project_copies
   if rule < 2 and not project_copies.eligible(path, project_copies.EXCLUDED - {".mobius"}):
+    return False
+  if rules.ignores(path):
     return False
   # Before rule 3 a folder was skipped when the rules ignored a file in it,
   # so a file re-included there (``assets/*``, ``!assets/logo.png``) was not.
   parts = path.split("/")
-  return not any(rules.ignores("/".join(parts[:depth]) + "/x") for depth in range(1, len(parts)))
+  if rule < 3:
+    return not any(rules.ignores("/".join(parts[:depth]) + "/x") for depth in range(1, len(parts)))
+  return len(parts) < 2 or not rules.ignores("/".join(parts[:-1]), folder=True)
 
 
-def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
+def _earlier_rules(ws: Workspace, rule: int) -> project_scan.IgnoreRules:
+  """The project's .gitignore as sharing rule ``rule`` read it: before rule 4
+  runs of stars were not read as Git reads them."""
+  return project_scan.IgnoreRules.for_root(ws.root, git_star_runs=rule >= 4)
+
+
+def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> None:
   """Bring a copy made under an earlier sharing rule up to the current one,
-  from the scan its publish is about to use (``seen``).
+  from the scan its publish is about to use (``seen``, under ``rules``).
 
   Files that rule kept private to the copy (its saved data, uploads, build
   output) would otherwise publish, though nobody chose to share them, and
@@ -1033,17 +1058,104 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
 
   The copy counts as brought up only once nothing of it is left unknown (a
   file or folder it could not read, or past the file cap): until then each
-  publish classifies what it can read first, so nothing escapes unclassified."""
-  rules = project_scan.IgnoreRules.for_root(ws.root)
+  publish classifies what it can read first, so nothing escapes unclassified.
+  What the .gitignore hid then was not classified: the upgrade records those
+  files and what each held (``_hidden_now``), so one is classified when it
+  first shows (``_classify_files_hidden_at_upgrade``)."""
   rule = _recorded(ws).get("sharing_rule", 1)
+  _hold_unless_shared_before(ws, seen, rules, {path: rule for path in seen.files})
+  earlier = _earlier_rules(ws, rule)
+  unknown = [path for path in _unread(seen, rules)
+             if path in seen.unread_folders or not _shared_before(path, rule, earlier)]
+  if seen.complete and not unknown:
+    hidden = _hidden_now(ws, rules)
+    if hidden["files"] or hidden["unread"] or not hidden["complete"]:
+      upgrades = _meta_json(ws, "upgrades.json")
+      upgrades["upgrades"] = [*(upgrades.get("upgrades") or []), {"from": rule, "to": SHARING_RULE, **hidden}]
+      _write_meta_json(ws, "upgrades.json", upgrades)
+    _write_identity(ws)
+
+
+def _hides(path: str, rules: project_scan.IgnoreRules) -> bool:
+  """Whether a scan under ``rules`` never reaches ``path``."""
+  parts = path.split("/")
+  return not _publishes(path, rules) or not all(
+    project_scan.enters("/".join(parts[:depth]), rules) for depth in range(1, len(parts)))
+
+
+def _hidden_now(ws: Workspace, rules: project_scan.IgnoreRules) -> dict:
+  """The files in the copy that only the .gitignore (``rules``) keeps out of
+  its scan, each with its revision, and what this look could not tell: files
+  and folders it could not read, and whether it stopped at the file cap."""
+  found = _scan_published(ws.folder, project_scan.IgnoreRules(), None)
+  return {"files": {path: revision for path, revision in found.files.items() if _hides(path, rules)},
+          "unread": sorted(found.unread), "complete": found.complete, "gitignore": rules.text}
+
+
+def _classify_files_hidden_at_upgrade(ws: Workspace, seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> None:
+  """Classify, as the upgrade would have, each file the .gitignore hid when
+  the copy was brought up to the current sharing rule (so the upgrade never
+  saw it) and that now publishes for the first time: unchanged, it may be a
+  draft the earlier rule still keeps private (``src/archive/`` dropped, and
+  ``src/**.txt`` hid ``src/archive/note.txt`` as that rule read it). Each such
+  path is classified once (``judged``), so an edit after it publishes.
+
+  Only what the copy held then can be such a draft (``_hidden_now``). A file
+  made or moved there since is new work and publishes: holding a moved one
+  would publish only its removal. Where the upgrade could not look, a file
+  its .gitignore hid may be a draft, unless it holds the text of a shared
+  file now gone from its old path: that is the shared file, moved."""
+  record = _meta_json(ws, "upgrades.json")
+  if not record.get("upgrades"):
+    return
+  bases = _read_bases(ws)
+  held = _meta_json(ws, "kept-private.json")
+  judged = set(record.get("judged") or [])
+  unseen = [path for path in seen.files if path not in bases and path not in held and path not in judged]
+  if not unseen:
+    return
+  moved = {revision for path, revision in bases.items() if seen.gone(path)}
+  hidden: dict[str, int] = {}
+  for upgrade in record["upgrades"]:
+    rule, reading = int(upgrade["from"]), int(upgrade["to"]) >= 4
+    rules_then = project_scan.IgnoreRules(upgrade["gitignore"], git_star_runs=reading)
+    then = project_scan.Scan(upgrade["files"], frozenset(), upgrade["complete"], frozenset(upgrade["unread"]))
+    for path in unseen:
+      if seen.files[path] in moved:
+        continue
+      if path in then.files:
+        may_be_draft = then.files[path] == seen.files[path]
+      else:
+        may_be_draft = not then.gone(path) and _hides(path, rules_then)
+      if may_be_draft:
+        hidden[path] = min(rule, hidden.get(path, rule))
+  if not hidden:
+    return
+  _hold_unless_shared_before(ws, seen, rules, hidden)
+  record["judged"] = sorted(judged | set(hidden))
+  _write_meta_json(ws, "upgrades.json", record)
+
+
+def _hold_unless_shared_before(ws: Workspace, seen: project_scan.Scan, rules: project_scan.IgnoreRules,
+                               made_under: dict[str, int]) -> None:
+  """Of the files in ``made_under`` (path -> the sharing rule the copy was made
+  under), hold each one that rule would not have published, unless the
+  project has it exactly as it is (then that is its base)."""
   bases = _read_bases(ws)
   agreed = _read_executable(ws, bases)
   held = _meta_json(ws, "kept-private.json")
-  project = _scan_published(ws.root, rules, ws.project_cache)
-  for path, revision in seen.files.items():
-    if path in bases or path in held or _shared_before(path, rule, rules):
+  earlier: dict[int, project_scan.IgnoreRules] = {}
+  project = None
+  for path, rule in made_under.items():
+    if path in bases or path in held:
       continue
-    executable = path in seen.executable
+    if rule not in earlier:
+      earlier[rule] = _earlier_rules(ws, rule)
+    if _shared_before(path, rule, earlier[rule]):
+      continue
+    revision, executable = seen.files[path], path in seen.executable
+    if project is None:
+      project = _scan_published(ws.root, rules, ws.project_cache)
     if (project.files.get(path) == revision and (path in project.executable) == executable
         and _kept_as_base(ws, path, revision)):
       _agree(bases, agreed, path, (revision, executable))
@@ -1052,10 +1164,6 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
   _write_bases(ws, bases)
   _write_executable(ws, agreed, bases)
   _write_meta_json(ws, "kept-private.json", held)
-  unknown = [path for path in _unread(seen, rules)
-             if path in seen.unread_folders or not _shared_before(path, rule, rules)]
-  if seen.complete and not unknown:
-    _write_identity(ws)
 
 
 def _kept_as_base(ws: Workspace, path: str, revision: str) -> bool:
@@ -1140,7 +1248,9 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
   if _recorded(ws).get("sharing_rule", 1) != SHARING_RULE:
-    await asyncio.to_thread(_keep_earlier_private_files, ws, seen)
+    await asyncio.to_thread(_keep_earlier_private_files, ws, seen, rules)
+  else:
+    await asyncio.to_thread(_classify_files_hidden_at_upgrade, ws, seen, rules)
   bases = await asyncio.to_thread(_read_bases, ws)
   private = await asyncio.to_thread(_still_private, ws, seen, rules)
   ws.kept_private = sorted(private)
@@ -1170,6 +1280,8 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
+  ws.held_moves, ws.held_by = {}, None
+  batch_renames = dict(renames)
   while True:
     try:
       return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
@@ -1177,11 +1289,21 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
       # Planned against files moved meanwhile: splitting the renames into
       # removals and new files would land this copy's older files over the
       # newer ones. Nothing lands until the agent frees the name, and its
-      # renames' old names are kept from taking in (``_take_in``): forgetting
-      # one would publish its file later as a new one, not as the move.
-      ws.reused, ws.reused_moves = [reused.path], sorted(renames)
+      # renames' old names (also of one split off below, since nothing
+      # landed) are kept from taking in (``_take_in``): forgetting one would
+      # publish its file later as a new one, not as the move.
+      ws.reused, ws.reused_moves = [reused.path], sorted(batch_renames)
       return []
     except pm.MoveBlocked as taken:
+      if taken.source_gone:
+        # The renamed file was removed in the project meanwhile and another
+        # file took the new name: there is nothing to move, and publishing
+        # the new name as a new file would replace that other file. The
+        # batch waits, every rename's two names kept from taking in
+        # (``_take_in``): another of its renames may be the same case, its
+        # base needed to tell so once this one has a free name.
+        ws.held_moves, ws.held_by = batch_renames, taken.path
+        return []
       # That new name is taken in the project meanwhile: its old file goes
       # and its new one comes as separate changes (combined with the one
       # there). Every other rename stays one move.
@@ -1249,13 +1371,19 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     combined = _meta_json(ws, "combined.json")
     _write_meta_json(ws, "combined.json", {**combined, **{path: [*combined.get(path, []), txn] for path in merged}})
   sources = {dest: source for source, dest in renames.items()}
+  # A write that was not made (refused, in the way, no room) is still made on
+  # the older version, so the next try keeps that base (and the newer lines
+  # it never saw).
+  not_made = (pm.REFUSED, pm.BLOCKED, pm.NO_ROOM)
+  followed = {}  # old name -> new name, for files here that followed a rename made in the project
   for change, outcome in zip(changes, outcomes):
     if outcome.path in sources and outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # Moved in the project as here: the old name is gone.
       bases.pop(sources[outcome.path], None)
     if outcome.moved_from and outcome.moved_from in sent:
-      # Written to a file renamed since: it landed on the renamed file; this
-      # workspace follows the rename (never through a link the agent made).
+      # Written to a file renamed since: it went to the renamed file (landed
+      # or not); this workspace follows the rename (never through a link the
+      # agent made).
       try:
         moved = await asyncio.to_thread(move_file, ws.folder, outcome.moved_from, outcome.path)
       except (OSError, AgentChanged):
@@ -1264,7 +1392,16 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       sent_mode = sent_executable.pop(outcome.moved_from)
       if moved:
         sent[outcome.path], sent_executable[outcome.path] = sent_revision, sent_mode
-      bases.pop(outcome.moved_from, None)
+        followed[outcome.moved_from] = outcome.path
+      if outcome.result not in not_made:
+        bases.pop(outcome.moved_from, None)
+      elif moved and outcome.moved_from in bases:
+        # Not written: the version this copy agreed on goes with the file,
+        # so the retry is made on it, never sent as a new file.
+        bases[outcome.path] = bases.pop(outcome.moved_from)
+        if outcome.moved_from in agreed_executable:
+          agreed_executable.discard(outcome.moved_from)
+          agreed_executable.add(outcome.path)
     if outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # What this workspace sent is now part of the project; a combined
       # result reaches the workspace when it next takes in.
@@ -1289,14 +1426,20 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     ws, [o.path for o in outcomes if o.path in removals and o.result in (pm.APPLIED, pm.UNCHANGED)],
     approved, list(sent),
   )
+  unlanded = {path for outcome in outcomes if outcome.result in not_made
+              for path in (outcome.path, outcome.moved_from, sources.get(outcome.path)) if path}
   if sent:
     # Published: the next write of these files is made on what they hold now.
     taken = _meta_json(ws, "taken.json")
+    for old, new in followed.items():
+      if old in taken:
+        taken[new] = taken.pop(old)  # the older version it was written from goes with it
     for path in list(sent) + list(renames):
-      taken.pop(path, None)
+      if path not in unlanded:
+        taken.pop(path, None)
     _write_meta_json(ws, "taken.json", taken)
-  ws.kept_newer = [outcome.path for outcome in outcomes
-                   if outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale]
+  ws.kept_newer = [outcome.path for outcome in outcomes if outcome.result not in not_made and (
+    outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale)]
   return outcomes
 
 
@@ -1479,9 +1622,10 @@ def _take_in(ws: Workspace, until: float | None = None) -> tuple[list[str], list
   copied = _meta_json(ws, "as-copied.json")
   ws.shadowing = sorted(path for path in private if path in project_seen.files)
   ws.large_behind = _large_behind(ws, project_seen, copied)
-  # A held batch's renames keep their old names' bases, so each still
-  # publishes as a move once the agent frees the name (``publish``).
-  held = set(ws.reused_moves)
+  # A held batch's renames keep their old names' bases (and, when one of
+  # their files was removed in the project, both names as they are), so each
+  # still publishes as a move once the agent frees the name (``publish``).
+  held = set(ws.reused_moves) | set(ws.held_moves) | set(ws.held_moves.values())
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
@@ -1614,8 +1758,8 @@ def _finish_step(ws: Workspace, published: list, take_in: bool, until: float | N
     list(ws.too_large), list(ws.never_published), list(ws.large_unsent), ws.partial, blocked, unread=list(ws.unread),
     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room, over_room=ws.over_room,
-    reused=list(ws.reused), unheld=list(ws.unheld), out_of_time=take_in and _out_of_time(until),
-    left_out=dict(ws.left_out),
+    reused=list(ws.reused), held_moves=[ws.held_by] if ws.held_by else [], unheld=list(ws.unheld),
+    out_of_time=take_in and _out_of_time(until), left_out=dict(ws.left_out),
   )
   _keep_untold(ws, _with_untold(ws, report, "untold.json"), "untold.json")
   return report

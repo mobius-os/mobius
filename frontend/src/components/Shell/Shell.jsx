@@ -73,7 +73,7 @@ import {
   settingsQueries,
   WaitingPaymentsPushedContext,
 } from '../../hooks/queries.js'
-import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopies.js'
+import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopyLink.js'
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
@@ -81,13 +81,18 @@ import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
-import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectLive.js'
+import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectRefresh.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
   parseAppSourceProjectId,
 } from '../../lib/appSourceProject.js'
-import { immersiveReducer, isImmersiveActive } from '../../lib/immersive.js'
+import {
+  immersiveModeForFrame,
+  immersiveReducer,
+  immersiveRequestFor,
+  isImmersiveActive,
+} from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
 import {
   invalidateChatActivityForSystemEvent,
@@ -592,17 +597,18 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     // desktopSidebarMode tracks the density breakpoint, so the strip height
     // follows a window resized across it.
   }), [desktopSidebarWidth, desktopSidebarMode])
-  // Immersive mode (moebius:immersive, .pm/128). One state value owns the app
-  // id and requested mode; it's APPLIED — bar hidden, canvas
+  // Immersive mode (moebius:immersive, .pm/128). One state value holds each
+  // app's requested mode; the active app's is APPLIED — bar hidden, canvas
   // full-viewport — only while that app is the active canvas of the FOCUSED
   // pane, so switching to chat/settings/another app restores chrome
-  // automatically. A cached frame can make a new request on return. The request
-  // reaches us through AppCanvas, which verifies the message's event.source
-  // against its own iframe before forwarding — the ACTIVE-iframe-only guarantee
-  // lives there. Declared here (before the content-visibility derivation) so
-  // immersive can solo its pane over the whole workspace (§4/§9). Full contract:
-  // lib/immersive.js.
-  const [immersiveRequest, dispatchImmersive] = useReducer(immersiveReducer, null)
+  // automatically. A compact-menu request stays for the app's next visit; the
+  // others are asked for again. The request reaches us through AppCanvas, which
+  // verifies the message's event.source against its own iframe before
+  // forwarding — the ACTIVE-iframe-only guarantee lives there. Declared here
+  // (before the content-visibility derivation) so immersive can solo its pane
+  // over the whole workspace (§4/§9). Full contract: lib/immersive.js.
+  const [immersiveRequests, dispatchImmersive] = useReducer(immersiveReducer, {})
+  const immersiveRequest = immersiveRequestFor(immersiveRequests, activeAppId)
   const immersiveAppId = immersiveRequest?.appId ?? null
   const immersiveMode = immersiveRequest?.mode ?? 'full'
   const [nowPlaying, setNowPlaying] = useState(null)
@@ -632,16 +638,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // (screenShareRect); the live workspaceMode would loop at a phone split.
   const immersiveShareLatchRef = useRef({ applied: false, rect: contentRect })
   const shareRect = screenShareRect(immersiveShareLatchRef.current, contentRect)
+  const immersiveConditions = (mode) => ({
+    compactMenuViewportWidth: desktopSidebarMode || isSharedBrowserAccess ? 0 : contentRect.w,
+    sharesScreen: panesShareScreen({
+      viewMode: effectiveViewMode, projection,
+      layoutMode: paneModel.modeForRect(shareRect),
+      immersiveMode: mode,
+    }),
+  })
   const immersiveActive = isImmersiveActive(
-    immersiveRequest, activeView, activeAppId,
-    {
-      compactMenuViewportWidth: desktopSidebarMode || isSharedBrowserAccess ? 0 : contentRect.w,
-      sharesScreen: panesShareScreen({
-        viewMode: effectiveViewMode, projection,
-        layoutMode: paneModel.modeForRect(shareRect),
-        immersiveMode,
-      }),
-    },
+    immersiveRequest, activeView, activeAppId, immersiveConditions(immersiveMode),
   )
   const immersiveMenuActive = immersiveActive && immersiveMode === 'menu'
   const immersiveHidesDrawer = immersiveActive && !immersiveMenuActive
@@ -996,9 +1002,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     focus = false,
     submit = false,
     restoreExistingDraft = false,
+    adoptSavedDraft = false,
   } = {}) => {
     if (chatId == null) return
-    if (draft == null && !focus && !restoreExistingDraft) return
+    if (draft == null && !focus && !restoreExistingDraft && !adoptSavedDraft) return
     composerRequestTokenRef.current += 1
     const request = {
       chatId,
@@ -1007,10 +1014,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       focus: focus === true,
       submit: submit === true,
       restoreExistingDraft: restoreExistingDraft === true,
+      adoptSavedDraft: adoptSavedDraft === true,
     }
     composerRequestRef.current = request
     setComposerRequest(request)
   }, [])
+
+  // A chat's saved draft changed outside its composer (an app's answer sheet
+  // added a reply it could not send, with its files): a ChatView the shell
+  // retains takes the saved draft whole, never as typed text.
+  const adoptSavedChatDraft = useCallback(chatId => requestComposer(chatId, { adoptSavedDraft: true }), [requestComposer])
 
   function focusDesktopChatPaneComposer(chatId) {
     if (!supportsDesktopPaneComposerFocus()) return
@@ -2076,7 +2089,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
   }
 
-  async function createProjectFromTemplate(template, { name = null } = {}) {
+  // `beforeOpen` settles what New project chose for the project it made, so its
+  // first chat already follows that.
+  async function createProjectFromTemplate(template, { name = null, beforeOpen } = {}) {
     const templateId = template?.key || 'blank'
     const response = await api.projects.create({
       name: name || defaultProjectName(template),
@@ -2089,19 +2104,21 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
     ]
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
+    await beforeOpen?.(project)
     // A project named in the New project dialog opens ready; otherwise invite a rename.
     if (!name) setProjectRenameId(String(project.id))
     openProject(project)
     return project
   }
 
-  async function importProjectFromGithub({ repository, name }) {
+  async function importProjectFromGithub({ repository, name, beforeOpen }) {
     const response = await api.projects.importGithub({
       repository,
       name,
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'GitHub import failed:')
+    await beforeOpen?.(project)
     projectsRef.current = [
       project,
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
@@ -2113,13 +2130,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
   // New project › From your computer: a private blank project, then every
   // chosen file written into it (four at a time), then open it.
-  async function importProjectFromFiles({ name, files, onProgress }) {
+  async function importProjectFromFiles({ name, files, beforeOpen, onProgress }) {
     const response = await api.projects.create({
       name: String(name || 'Imported project').slice(0, 256),
       template_id: 'blank',
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project creation failed:')
+    await beforeOpen?.(project)
     const { writeImportedFiles } = await import('../../lib/projectImportFiles.js')
     const failures = await writeImportedFiles(files, async (path, bytes) => {
       await jsonOrThrow(await api.projects.writeBytes(project.id, path, bytes, null), `${path}:`)
@@ -2137,7 +2155,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return project
   }
 
-  async function importProjectSource(source) {
+  async function importProjectSource(source, { beforeOpen } = {}) {
     const eligibility = await jsonOrThrow(await api.projects.importSources(), 'Existing work failed:')
     if (eligibility?.management !== 'linked') {
       throw new Error('Add to Projects will be available after the pending server update.')
@@ -2148,6 +2166,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project import failed:')
+    await beforeOpen?.(project)
     projectsRef.current = [
       project,
       ...projectsRef.current.filter(row => String(row.id) !== String(project.id)),
@@ -2263,8 +2282,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   sceneInputsRef.current = { projection, mode: workspaceMode, contentRect }
   const labelForTabRef = useRef(labelForTab)
   labelForTabRef.current = labelForTab
-  const openTabMenuAtRef = useRef(openTabMenuAt)
-  openTabMenuAtRef.current = openTabMenuAt
+  const tabMenuGestureRef = useRef(null)
+  tabMenuGestureRef.current = { openAt: openTabMenuAt, close: closeTabMenu }
   const drawerRowGesturesRef = useRef(new Map())
   // A single-mode drag previews the builder world through the ONE descriptor
   // (INV 5): arm is phase 'drag-preview', and the id it mints is carried to the
@@ -2381,7 +2400,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     drawerRowGesturesRef,
     closeDrawer,
     openDrawer,
-    openTabMenuAtRef,
+    tabMenuGestureRef,
     onPreviewBuilder: onModeDragPreview,
   })
 
@@ -5499,7 +5518,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         onRetryChats={() => chatsQuery.refetch()}
         activeChatId={activeChatId}
         onChat={selectChat}
-        onApp={(id) => navTo('canvas', { appId: id })}
+        onApp={(id, { intent } = {}) => {
+          if (intent) void openAppWithIntent(id, intent)
+          else navTo('canvas', { appId: id })
+        }}
         onAddSourceToProjects={addSourceToProjects}
         onNewChat={startUserChat}
         onDeleteChat={deleteChat}
@@ -5537,11 +5559,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         </Suspense>
       )}
 
-      {/* inert on the main content while the modal drawer is open — mirrors
-          the drawer's own inert-when-closed contract, but inverted.
-          Prevents pointer / keyboard events from reaching the chat or
-          app canvas while the drawer is overlaid in front of it. React 19's
-          boolean prop form emits the attribute only while this is true. */}
+      {/* While the modal drawer is open the page behind it is out of reach:
+          the drawer's scrim takes every pointer, aria-hidden keeps screen
+          readers out, and Drawer's useKeyboardBarrier keeps the keyboard out
+          of everything marked data-behind-drawer. Not `inert` here: every
+          element below inherits it, so opening the drawer restyled every open
+          chat before its first frame. */}
       {/* Tab strip: pinned chats/apps to swap between with one tap.
           Switching a tab is ordinary navTo, so back works through the
           existing navStack. A one-pane Builder strip is positioned over the
@@ -5562,7 +5585,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           // a mode scene, so it is pointer/keyboard inert throughout — not just under
           // the drawer (M4). It matches the WorkspaceChrome strips, which already go
           // inert for the full mode beat.
-          inert={modalDrawerOpen || modeBeatActive}
+          inert={modeBeatActive}
+          data-behind-drawer=""
+          aria-hidden={modalDrawerOpen || undefined}
           aria-label="Open tabs"
           // The single-pane strip is the PRIMARY drag source once the flag is on
           // Tag it with the sole pane's id so the drag controller resolves a
@@ -5610,7 +5635,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           : ''}`}
         id="main-content"
         tabIndex={-1}
-        inert={modalDrawerOpen}
+        data-behind-drawer=""
+        aria-hidden={modalDrawerOpen || undefined}
         ref={contentElRef}
       >
         {/* Content layer (design §2): app-iframe wrappers (id-sorted) and chat
@@ -5701,8 +5727,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 // heavy game cannot starve the drawer and its sound stops first.
                 covered={modalDrawerOpen || drawerOpening}
                 edgeSwipeBack={hostEdgeSwipeBack()}
-                // An app's key request waits over the app while the owner looks at it.
-                keyRequests={!isSharedBrowserAccess}
+                // The owner's own shell: an app's key request waits over the app
+                // while the owner looks at it, an app may show another chat's
+                // request for the owner to answer there, and an app that
+                // provides models may open the owner's controls for them.
+                ownerShell={!isSharedBrowserAccess}
+                onChatDraftSaved={adoptSavedChatDraft}
                 version={versionForApp(id)}
                 storageGeneration={app?.storage_generation}
                 appName={app?.name}
@@ -5712,9 +5742,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 capabilityContract={app?.capability_contract || null}
                 subscribeManagedAppEvents={subscribeManagedAppEvents}
                 pendingIntent={appIntents[String(id)] || null}
-                immersiveMode={immersiveActive && String(immersiveAppId) === String(id)
-                  ? immersiveMode
-                  : null}
+                immersiveMode={immersiveModeForFrame(immersiveRequests, id, {
+                  applied: immersiveActive && String(immersiveAppId) === String(id),
+                  visible: appRuntimeVisible,
+                  conditions: immersiveConditions('menu'),
+                })}
                 supportsImmersiveMenu
                 onNavPush={appNavPush}
                 onNavPop={appNavPop}
@@ -5813,14 +5845,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               // actually interactive; browser contracts must not accidentally
               // target a retained hidden world or an in-flight handoff layer.
               data-chat-surface={surfaceVisible && role === 'active' ? 'painted' : undefined}
+              // Dims this chat's foot while another pane is selected (workspace.css).
+              data-pane-unselected={paned && layoutPaneId !== workspace.focusedPaneId ? '' : undefined}
               className={paned
                 ? `shell__view shell__view--paned shell__chat-view${handoffClass}`
                 : `shell__view shell__chat-view ${fullBleed ? 'shell__view--active' : ''}${handoffClass}`}
               style={chatViewStyle}
-              // A retained owner that belongs to the other world is physically
-              // inert as well as visibility-hidden.
-              inert={!chatSurfaceInteractive || undefined}
-              aria-hidden={!chatSurfaceInteractive
+              // A retained chat that is not on screen is out of reach through
+              // its own hiding (Shell.css), and one behind the drawer through
+              // the drawer's barrier. `inert` here would restyle the whole
+              // transcript each time it is shown again, so only Settings over a
+              // chat and a handoff between two chats set it.
+              inert={(surfaceVisible && (!!settingsOverlay || role !== 'active')) || undefined}
+              aria-hidden={!surfaceVisible || settingsOverlay || role !== 'active'
                 ? 'true' : undefined}
               onPointerDownCapture={paned && role === 'active' && !modeBeatActive
                 ? (event) => {
@@ -5867,11 +5904,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 externalRunSignal={chatRunSignalFor(chatId)}
                 // A modal drawer owns focus until its close commits. Keeping
                 // the request pending avoids a focus-trap/restore race while
-                // the already-visible blank closes navigation.
+                // the already-visible blank closes navigation. The handler is
+                // passed only with a request: opening the drawer must not
+                // rebuild the chat behind it.
                 composerRequest={chatSurfaceInteractive
                   ? composerRequest
                   : null}
-                onComposerRequestHandled={chatSurfaceInteractive
+                onComposerRequestHandled={chatSurfaceInteractive && composerRequest
                   ? handleComposerRequestHandled
                   : null}
                 onSystemEvent={handleSystemEvent}
@@ -5989,6 +6028,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onImportGithub={importProjectFromGithub}
                     onImportSource={importProjectSource}
                     onImportFiles={importProjectFromFiles}
+                    onNotice={notifyShell}
                     onRename={renameProject}
                     onColor={setProjectColor}
                     onPin={pinProject}
@@ -6364,7 +6404,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             // pointer-transparent (CSS) but fully INERT — keyboard-unfocusable and
             // aria-hidden — so a tab/divider that already held focus can't process
             // Enter/arrow input while its captured scene is moving.
-            inert={modalDrawerOpen || modeBeatActive}
+            inert={modeBeatActive}
             workspace={workspace}
             projection={projection}
             mode={workspaceMode}
@@ -6395,8 +6435,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           type="button"
           className="shell__immersive-exit"
           aria-label="Exit full screen"
-          inert={modalDrawerOpen}
-          onClick={() => dispatchImmersive({ type: 'exit' })}
+          data-behind-drawer=""
+          aria-hidden={modalDrawerOpen || undefined}
+          onClick={() => dispatchImmersive({ type: 'exit', appId: immersiveAppId })}
         >
           <CollapseSm width={18} height={18} aria-hidden="true" />
         </button>

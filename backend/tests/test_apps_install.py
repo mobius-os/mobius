@@ -32,7 +32,7 @@ from app import (
 )
 from app.config import get_settings
 from app.timeutil import now_naive_utc
-from test_app_fixtures import accept_app_consent, create_local_app
+from test_app_fixtures import accept_app_consent, create_local_app, mint_app_token
 from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
 
 
@@ -3338,10 +3338,9 @@ def test_install_accepts_opaque_app_frame_with_manage_apps(
   # owner_token is requested for its side-effect: it creates the Owner
   # row with sub='test' that the minted app-scoped JWT below resolves
   # against. Without it the dep returns 401 "Owner not found."
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="none", manage_apps=True)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   base = "https://packages.test/x/app-installable/main/"
   with patch(
@@ -3370,10 +3369,9 @@ def test_install_rejects_app_token_with_cross_write_but_no_manage_apps(
   """cross_app_access='write' alone is NOT enough — manage_apps is the
   install-authority key now. Apps that want to drive installs must
   declare permissions.manage_apps=true in their manifest."""
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="write", manage_apps=False)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   r = client.post(
     "/api/apps/install",
@@ -3388,10 +3386,9 @@ def test_install_rejects_app_token_with_cross_read(
   client, db, owner_token, bypass_url_validation,
 ):
   """cross_app_access='read' alone is not install authority."""
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="read", manage_apps=False)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   r = client.post(
     "/api/apps/install",
@@ -3406,10 +3403,9 @@ def test_install_rejects_app_token_with_cross_none(
   client, db, owner_token, bypass_url_validation,
 ):
   """Default-perms app (cross_app_access='none', manage_apps=False) is denied."""
-  from app.auth import create_access_token
   app_id = _seed_app_with_perms(db, perms_cross_write="none", manage_apps=False)
   db.commit()
-  token = create_access_token({"sub": "test", "scope": "app", "app_id": app_id})
+  token = mint_app_token(app_id)
 
   r = client.post(
     "/api/apps/install",
@@ -3651,6 +3647,33 @@ def test_app_update_leaves_the_database_writable_until_its_final_commit(
   assert db.get(models.App, app_id).name == "Lock Probe Renamed"
   aliases = db.query(models.AppServiceAlias).filter_by(app_id=app_id).all()
   assert sorted(alias.service_id for alias in aliases) == ["lock-kept", "lock-new"]
+
+
+def test_an_installs_files_are_written_off_the_event_loop(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """Each file waits for the disk. On the event loop, one app update once
+  froze the whole server for 14.9 seconds."""
+  written = []
+  real_write = install._write_source_file
+
+  def write(target, *args):
+    try:
+      asyncio.get_running_loop()
+      written.append((target.name, "on the loop"))
+    except RuntimeError:
+      written.append((target.name, "in a worker"))
+    real_write(target, *args)
+
+  monkeypatch.setattr(install, "_write_source_file", write)
+
+  installed = _install_simple(
+    client, auth, "https://off-loop.test/repo/", _simple_manifest("off-loop"),
+  )
+
+  assert installed.status_code == 201, installed.text
+  assert ("index.jsx", "in a worker") in written
+  assert {where for _name, where in written} == {"in a worker"}
 
 
 def test_app_rename_leaves_the_database_writable_until_its_final_commit(
@@ -4444,7 +4467,9 @@ def test_update_check_reports_the_live_chat_working_on_a_pending_update(
   monkeypatch.setattr("app.app_consent.session_valid", lambda *_args: True)
   with SessionLocal() as db:
     owner = db.query(models.Owner).one()
-    token = create_app_token(app_id, owner.username, owner.token_epoch)
+    token = create_app_token(
+      app_id, owner.username, owner.token_epoch, db.get(models.App, app_id).token_nonce,
+    )
   as_app = {"Authorization": f"Bearer {token}"}
   assert resolver(as_app) is None
   with SessionLocal() as db:
@@ -6947,7 +6972,6 @@ def test_update_check_manager_token_reads_installed_local_version(
   client, db, auth, bypass_url_validation,
 ):
   """The App Store can check updates for apps it manages."""
-  from app.auth import create_access_token
   base = "https://preview-manager.test/repo/"
   m = {**MANIFEST_NEWS, "id": "preview-manager-target"}
   r1 = _install_v1(client, auth, base, m, JSX_MULTI)
@@ -6962,9 +6986,7 @@ def test_update_check_manager_token_reads_installed_local_version(
     db, perms_cross_write="none", manage_apps=True,
   )
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": manager_app_id,
-  })
+  token = mint_app_token(manager_app_id)
 
   checked = client.get(
     f"/api/apps/{target_app_id}/update-check",
@@ -6978,7 +7000,6 @@ def test_update_checks_reject_ordinary_app_token_for_other_app(
   client, db, auth, bypass_url_validation,
 ):
   """App tokens without manage_apps cannot inspect another app's updates."""
-  from app.auth import create_access_token
   base = "https://preview-denied.test/repo/"
   m = {**MANIFEST_NEWS, "id": "preview-denied-target"}
   r1 = _install_v1(client, auth, base, m, JSX_MULTI)
@@ -6989,9 +7010,7 @@ def test_update_checks_reject_ordinary_app_token_for_other_app(
     db, perms_cross_write="none", manage_apps=False,
   )
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": caller_app_id,
-  })
+  token = mint_app_token(caller_app_id)
 
   for path in ("update-check", "update-candidate-preview"):
     denied = client.get(
@@ -10391,7 +10410,6 @@ def test_update_check_accepts_app_token_with_manage_apps_for_other_app(
   client, db, auth, bypass_url_validation,
 ):
   """A manage_apps token (the App Store) may check apps it manages."""
-  from app.auth import create_access_token
   base = "https://uc-manager.test/repo/"
   m = {**MANIFEST_NEWS, "id": "uc-manager-target"}
   r1 = _install_v1(client, auth, base, m, JSX)
@@ -10402,9 +10420,7 @@ def test_update_check_accepts_app_token_with_manage_apps_for_other_app(
     db, perms_cross_write="none", manage_apps=True,
   )
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": manager_app_id,
-  })
+  token = mint_app_token(manager_app_id)
 
   res = _update_check(
     client, {"Authorization": f"Bearer {token}"}, base, target_app_id, m, JSX,

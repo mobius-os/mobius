@@ -25,6 +25,7 @@ import { filterEntries, foldersOfFiles, moveChoices, parentPath, typedFolder } f
 import { gitAnnotationForEntry } from '../../lib/projectGit.js'
 import Button from '../ui/Button.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 
 export const CODE_EXTS = new Set([
@@ -130,7 +131,6 @@ function TreeRow({ entry, depth, open, tree }) {
   const [menu, setMenu] = useState(null) // { left, top } while open
   const [mode, setMode] = useState(null) // 'rename' | 'move' | null
   const [value, setValue] = useState('')
-  const menuRef = useRef(null)
   // Window-scoped by design (PaneHost.jsx): the row action menu is placed by
   // on-screen coordinates and may extend past the pane. Resolves to the body.
   const windowHost = useOverlayHost('window').host
@@ -140,7 +140,9 @@ function TreeRow({ entry, depth, open, tree }) {
   const artifactType = !isDir && tree.onBuildAs ? artifactTypeForFile(entry.name, tree.artifactTypes, tree.excludedBuilders) : null
   const hasMenu = !tree.readOnly || !isDir
 
-  usePopoverDismiss(!!menu, menuRef, useCallback(() => setMenu(null), []))
+  const closeMenu = useCallback(() => setMenu(null), [])
+  const { menuRef, onKeyDown } = useMenuKeys(!!menu, closeMenu)
+  usePopoverDismiss(!!menu, menuRef, closeMenu)
 
   // On a touch screen a long press opens the menu too, beside the ⋯ button;
   // iOS never sends the contextmenu event that does it on Android.
@@ -244,7 +246,7 @@ function TreeRow({ entry, depth, open, tree }) {
         ><Ellipsis size={15} /></button>
       )}
       {menu && createPortal(
-        <div ref={menuRef} className="project-tree__menu" role="menu" style={menu}>
+        <div ref={menuRef} className="project-tree__menu" role="menu" aria-label={`Actions for ${entry.name}`} style={menu} onKeyDown={onKeyDown}>
           {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('move')}><FolderInput size={16} /> Move…</button>}
           {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('rename')}><Pencil size={16} /> Rename</button>}
           {!isDir && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onDownload(entry.path) }}><Download size={16} /> Download</button>}

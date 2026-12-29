@@ -137,8 +137,11 @@ async function inviteOpens(secret) {
 // is gone. Read-only: nothing here reads or writes the project.
 export function UnsavedTextToCopy({ drafts, onDone }) {
   const [copied, setCopied] = useState('')
+  const [failed, setFailed] = useState('')
   async function copy(entry) {
-    try { await writeClipboardText(entry.text); setCopied(entry.key) } catch { setCopied('') }
+    const done = await writeClipboardText(entry.text)
+    setCopied(done ? entry.key : '')
+    setFailed(done ? '' : entry.key)
   }
   return (
     <section className="project-share__unsaved" aria-labelledby="project-share-unsaved-title">
@@ -149,6 +152,7 @@ export function UnsavedTextToCopy({ drafts, onDone }) {
           <label htmlFor={`unsaved-${entry.key}`}>{entry.label} <code>{entry.path}</code></label>
           <textarea id={`unsaved-${entry.key}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
           <Button variant="outline" onClick={() => void copy(entry)}>{copied === entry.key ? 'Copied' : 'Copy'}</Button>
+          {failed === entry.key && <div className="project-share__error" role="alert">Couldn’t copy. Select the text above and copy it from there.</div>}
         </div>
       ))}
       <Button className="project-share__unsaved-done" onClick={onDone}>Done</Button>
