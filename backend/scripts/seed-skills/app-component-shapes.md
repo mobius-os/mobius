@@ -561,7 +561,7 @@ are an example, not a default.
     linear-gradient(135deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 12px center / 6px 6px no-repeat, var(--surface) padding-box;
   font: 500 14px/1.2 var(--font); text-overflow: ellipsis; cursor: pointer;
 }
-.ma-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ma-select:focus-visible { outline: 2px solid transparent; box-shadow: inset 0 0 0 2px var(--accent); }   /* the clear outline shows in forced colours */
 .ma-select:disabled { opacity: 0.5; cursor: default; }
 @media (pointer: coarse) { .ma-select { font-size: 16px; } }   /* stops iOS zooming in on focus */
 /* /mobius-ui:Picker */
