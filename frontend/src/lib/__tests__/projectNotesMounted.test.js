@@ -141,6 +141,15 @@ test('on a phone the reader covers the page and nothing runs off the side', { sk
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390)
 })
 
+test('on a phone a wide table in a note scrolls on its own', { skip }, async () => {
+  const page = await listed(await memoryPage({ compact: 1 }, PHONE))
+  await page.getByRole('button', { name: /Beans before tomatoes/ }).click()
+  await reader(page).getByRole('cell', { name: 'keep' }).waitFor()
+  const over = selector => page.locator(selector).evaluate(node => node.scrollWidth - node.clientWidth)
+  assert.equal(await over('.note-reader__scroll'), 0)
+  assert.ok(await over('.file-document__table') > 0)
+})
+
 test('facts not filed yet can be read, and the owner has them filed now', { skip }, async () => {
   const page = await memoryPage({ waiting: 1 })
   await page.getByText('2 new facts become notes tonight').click()
