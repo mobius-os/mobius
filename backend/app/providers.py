@@ -68,6 +68,7 @@ KNOWN_MODELS = {
   "claude": [
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
@@ -128,6 +129,7 @@ MODEL_EFFORT_LEVELS: dict[str, list[str]] = {
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
   "claude-fable-5-1": 1_000_000,
   "claude-fable-5": 1_000_000,
+  "claude-opus-5-6": 1_000_000,
   "claude-opus-5-5": 1_000_000,
   "claude-opus-5": 1_000_000,
   "claude-opus-4-8": 1_000_000,
@@ -154,7 +156,7 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 # saved value must not silently opt an unattended retry into usage credits.
 # Read them through default_model(), which follows a family past a retirement.
 DEFAULT_MODELS = {
-  "claude": "claude-opus-4-8",
+  "claude": "claude-opus-5-6",
   "codex": "gpt-6.2-sol",
 }
 
@@ -183,11 +185,14 @@ DEFAULT_HIDDEN_MODELS: dict[str, frozenset[str]] = {
 # Unattended work gets deliberately conservative provider-specific defaults,
 # independent of the first model shown in the interactive chat picker.
 DEFAULT_BACKGROUND_MODELS = {
-  "claude": "claude-opus-4-8",
+  "claude": "claude-opus-5-6",
   "codex": "gpt-6.1-terra",
 }
 
 # Earlier built-in defaults that Settings saved as if the owner had picked them.
+# List one only once its provider has retired it (claude-opus-4-8 is still
+# offered): a listed model is replaced whenever the catalog has not been read
+# yet, which would swap a model the owner may really have picked.
 PAST_BACKGROUND_DEFAULTS = {"codex": frozenset({"gpt-5.6-terra"})}
 
 # Initial effort when no global default exists. Aligns with the
@@ -1128,8 +1133,9 @@ CODEX_FOREIGN_MODEL_TEXT_OFF = (
 )
 
 # Codex has no tool allow-list (no single `tools=[]` flag): a built-in tool
-# stays on until it is switched off, and Codex silently ignores a switch it
-# does not know. Tool-less runs (compaction, and session forks for /btw and
+# stays on until it is switched off, and Codex refuses to start on a switch it
+# does not know (0.180; test_codex_sdk_contract.py starts it with every one we
+# pass). Tool-less runs (compaction, and session forks for /btw and
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #

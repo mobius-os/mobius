@@ -273,8 +273,8 @@ async def _codex_features(codex: Any, thread_id: str) -> dict[str, _CodexFeature
 async def _assert_codex_tools_off(codex: Any, thread_id: str) -> None:
   """Fail before the prompt unless every tool switch is known and off.
 
-  Codex ignores a switch it does not know, so a renamed or removed feature
-  would otherwise leave its tool on with no error at all.
+  Codex accepting a switch does not prove its tool is off: a feature it has
+  removed, or no longer honours, would leave the tool on with no error at all.
   """
   from app.providers import CODEX_TOOL_FEATURES_OFF
 
