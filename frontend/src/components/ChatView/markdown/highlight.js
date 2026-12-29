@@ -34,10 +34,11 @@ function loadHighlighter() {
         import('highlight.js/lib/languages/xml'),
         import('highlight.js/lib/languages/typescript'),
         import('highlight.js/lib/languages/sql'),
+        import('highlight.js/lib/languages/yaml'),
       ])
       const names = [
         'javascript', 'python', 'bash', 'json',
-        'css', 'xml', 'typescript', 'sql',
+        'css', 'xml', 'typescript', 'sql', 'yaml',
       ]
       langs.forEach((lang, i) => hljs.registerLanguage(names[i], lang.default))
       return hljs

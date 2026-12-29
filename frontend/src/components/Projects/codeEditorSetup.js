@@ -34,7 +34,7 @@ const syntax = HighlightStyle.define([
 ])
 
 const theme = EditorView.theme({
-  '&': { height: '100%', color: 'var(--text)', backgroundColor: 'var(--bg)', fontSize: '13px' },
+  '&': { height: '100%', color: 'var(--code-text)', backgroundColor: 'var(--bg)', fontSize: '13px' },
   '&.cm-focused': { outline: 'none' },
   '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.6', fontVariantLigatures: 'none' },
   '.cm-content': { padding: '12px 0', caretColor: 'var(--accent)' },

@@ -1,6 +1,6 @@
 /* Syntax colours for a whole file, chosen by its extension. Only code has any:
-   a Markdown file's source is prose and stays in the text colour.
-   It shares the chat's highlighter and adds the languages only files need. */
+   a Markdown file's source is prose and stays in the text colour. It shares
+   the chat's highlighter, so a language looks the same in both. */
 import DOMPurify from 'dompurify'
 import { fileExtension } from '../../../lib/workspaceFile.js'
 import { whenHighlighterReady } from './highlight.js'
@@ -11,11 +11,6 @@ const LANGUAGES = {
   json: 'json', jsonl: 'json', ndjson: 'json', ipynb: 'json', webmanifest: 'json',
   html: 'xml', htm: 'xml', svg: 'xml', xml: 'xml', css: 'css', sql: 'sql',
   yml: 'yaml', yaml: 'yaml',
-}
-
-const FILE_ONLY = {
-  markdown: () => import('highlight.js/lib/languages/markdown'),
-  yaml: () => import('highlight.js/lib/languages/yaml'),
 }
 
 /** Python writes its documentation as bare strings. Alone at the start of a
@@ -34,13 +29,8 @@ export function fileLanguage(path) {
  *  language is unknown or the highlighter could not load. */
 export async function highlightFileText(text, language) {
   const hljs = language ? await whenHighlighterReady() : null
-  if (!hljs) return escapeHtml(text)
+  if (!hljs?.getLanguage(language)) return escapeHtml(text)
   try {
-    if (!hljs.getLanguage(language)) {
-      if (!FILE_ONLY[language]) return escapeHtml(text)
-      const { default: grammar } = await FILE_ONLY[language]()
-      hljs.registerLanguage(language, grammar)
-    }
     const html = hljs.highlight(text, { language, ignoreIllegals: true }).value
     return DOMPurify.sanitize(language === 'python' ? docstringsAsComments(html) : html)
   } catch {
