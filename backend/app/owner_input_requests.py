@@ -2466,7 +2466,8 @@ def stage_owner_answers(
   text or files is refused, so a reply never rides along with a grant. A participant other
   than the owner (``owner`` False) may answer only a question, and a
   shared-browser guest (``guest``, the submission's grant lineage) never
-  answers an edit mode request: it decides an installation setting. ``files``
+  answers an edit mode request, which decides an installation setting, nor an
+  approval used as the owner's own word: an app's or a GitHub action's. ``files``
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
   secret takes none.
@@ -2545,8 +2546,8 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid("a secret is entered through its own sealed form")
   if not owner and kind != QUESTION:
     raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
-  if guest and kind == EDIT_MODE:
-    raise AnswerInvalid("only the installation owner answers an edit_mode request")
+  if guest and (kind == EDIT_MODE or row.spec_json.get("app_approval") or row.spec_json.get("platform_status")):
+    raise AnswerInvalid(f"only the installation owner answers this {kind} request")
   if kind in _CHOICE_KINDS and len(selected) > 1:
     raise AnswerInvalid(f"{row.key!r}: {article(kind)} {kind} request takes exactly one option")
   if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):

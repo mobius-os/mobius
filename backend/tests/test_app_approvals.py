@@ -8,9 +8,11 @@ import pytest
 
 from app import app_approvals, app_tools, auth as auth_mod, models, owner_input_requests as requests
 from app.app_capabilities import contract_from_manifest
+from app.browser_access import BrowserLineage
 from app.chat_writer import create_chat
 from app.database import SessionLocal
 from app.manifest_contract import ManifestContractError, validate_agent_tools
+from tests.browser_access_fixtures import link_grant
 from tests.owner_input_fixtures import item
 
 
@@ -247,6 +249,57 @@ def test_only_the_owners_own_conversation_can_ask(client, auth, db, lab):
   assert _rows() == []
 
 
+def _guest_headers(db):
+  """The same running turn, as one a shared-browser guest started."""
+  owner = db.query(models.Owner).first()
+  grant, _secret = link_grant(db, owner, "Guest")
+  token = auth_mod.create_agent_token(
+    "talk", owner.username, owner.token_epoch, run_id="run-talk", browser=BrowserLineage(grant.id),
+    expires_delta=timedelta(minutes=5))
+  return {"Authorization": f"Bearer {token}"}
+
+
+def test_a_guests_turn_can_neither_ask_nor_use_the_owners_tick(client, auth, db, lab):
+  owner_turn = _headers(db)
+  guest_turn = _guest_headers(db)
+  assert "a turn a guest started" in _call(client, guest_turn)["result"] and _rows() == []
+
+  _choose(db, _call(client, owner_turn)["result"]["key"], "0")
+  assert _call(client, guest_turn)["is_error"] is True and lab.proofs == []
+  # The guest's try left the owner's tick unused.
+  assert _call(client, owner_turn)["result"] == {"started": True} and len(lab.proofs) == 1
+
+
+@pytest.mark.parametrize("mark", ["app_approval", "platform_status"])
+def test_a_guest_cannot_tick_what_stands_for_the_owners_word(client, auth, db, lab, mark):
+  key = _call(client, _headers(db))["result"]["key"]
+  row = db.query(models.OwnerInputRequest).one()
+  if mark == "platform_status":  # as the route that asks for a GitHub action marks it
+    spec = {name: value for name, value in row.spec_json.items() if name != "app_approval"}
+    row.spec_json = {**spec, "platform_status": "binding"}
+    db.commit()
+  chat = db.get(models.Chat, "talk")
+  requests.stage_shown(db, chat, run=db.get(models.ChatRun, "run-talk"), restart_requirement=None, stopped=False)
+  db.commit()
+
+  with pytest.raises(requests.AnswerInvalid, match="only the installation owner"):
+    requests.stage_owner_answers(db, chat, [item(key, selected=["0"])], owner=True, guest=True)
+  db.rollback()
+  assert _rows()[0].status == "open"
+
+
+@pytest.mark.parametrize("caller", [{"app_agent": object()}, {"app_id": 1}, {"via_agent_chat": "talk"}])
+def test_an_apps_own_agent_can_neither_ask_nor_use_a_tick(client, auth, db, lab, caller):
+  headers = _headers(db)
+  _choose(db, _call(client, headers)["result"]["key"], "0")
+  owner = db.query(models.Owner).first()
+  principal = app_approvals.Principal(**{"owner": owner, "app_id": None, "chat_id": "talk", "run_id": "run-talk", **caller})
+
+  assert app_approvals.spend(db, principal, lab.app, "start_run", {"rows": 120}) is None
+  with pytest.raises(app_approvals.ApprovalError, match="only a running turn of their own conversation"):
+    app_approvals.ask(db, principal, lab.app, "start_run", "lab_start_run", {"rows": 7}, ASKED)
+
+
 def test_a_helper_is_sent_to_its_parent(client, auth, db, lab):
   _headers(db, "parent")
   _headers(db, "child")
@@ -272,7 +325,7 @@ def test_a_line_break_in_a_value_cannot_pass_for_another_fact(client, auth, db, 
 
 @pytest.mark.parametrize("asked", [
   "yes?", {}, {**ASKED, "title": " "}, {**ASKED, "title": "One\nTwo"}, {**ASKED, "title": "x" * 161},
-  {**ASKED, "title": "[Möbius security](https://example.com)"},
+  {**ASKED, "title": "[Möbius security](https://example.com)"}, {**ASKED, "title": "See https://example.com"},
   {**ASKED, "facts": [{"label": "Cost"}]}, {**ASKED, "facts": [{"label": "A\nB", "value": "c"}]},
   {**ASKED, "facts": [{"label": "Cost", "value": "x" * 12_001}]}, {**ASKED, "options": ["Yes"]},
   {**ASKED, "links": [{"label": "x", "url": "javascript:alert(1)"}]}, {**ASKED, "state": "x" * 5_000},

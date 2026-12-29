@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session
 
 from app import models, owner_input_requests as requests
 from app.agent_work_claims import _goal_id
-from app.deps import Principal
+from app.deps import Principal, acts_for_guest
 from app.owner_grants import sha256_json
 
 
@@ -50,7 +50,7 @@ APPROVE, NOT_NOW = "Approve this exact action", "Not now"
 
 NOT_THIS_CONVERSATION = (
   "This needs the owner's approval, which only a running turn of their own conversation can ask for: not a helper, "
-  "an app's own agent or a conversation an app created. Nothing was done. A helper reports this to its parent, "
+  "an app's own agent, a turn a guest started or a conversation an app created. Nothing was done. A helper reports this to its parent, "
   "which can make the call itself."
 )
 
@@ -111,9 +111,12 @@ def waiting(db: Session, chat_id: str, app: models.App, tool: str, exposed_name:
   return _receipt(row, exposed_name) if row is not None and row.status == "open" else None
 
 
-def spend(db: Session, chat_id: str, app: models.App, tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
-  """Use the owner's tick for this exact call, or None when there is none left to use."""
-  row = _newest(db, chat_id, app, tool, arguments)
+def spend(db: Session, principal: Principal, app: models.App, tool: str,
+          arguments: dict[str, Any]) -> dict[str, Any] | None:
+  """Use the owner's tick for this exact call, or None when this caller has none to use."""
+  if not _acts_for_owner(principal):
+    return None
+  row = _newest(db, principal.chat_id, app, tool, arguments)
   if row is None or not requests.owner_approved(row) or not requests.stage_approval_spent(db, row):
     return None
   approval = {"id": row.id, "approved_at": row.answered_at.isoformat() + "Z",
@@ -122,13 +125,19 @@ def spend(db: Session, chat_id: str, app: models.App, tool: str, arguments: dict
   return approval
 
 
+def _acts_for_owner(principal: Principal) -> bool:
+  """The owner's own agent: not an app, an app's agent, a helper or a shared-browser guest's turn."""
+  return (principal.scope == "owner" and principal.app_id is None and principal.app_agent is None
+          and principal.via_agent_chat is None and principal.delegation_id is None
+          and not acts_for_guest(principal))
+
+
 def _owner_conversation(db: Session, principal: Principal) -> bool:
   """The owner's own top-level conversation, in a turn that still runs. An app
   can show a conversation it created inside its own frame, where an answer
   does not prove the owner's hand. A turn stopped during the app's work would
   leave a card nobody is waiting for."""
-  if (principal.scope != "owner" or principal.app_id is not None or principal.app_agent is not None
-      or principal.via_agent_chat is not None or principal.delegation_id is not None):
+  if not _acts_for_owner(principal):
     return False
   return db.query(models.ChatRun.id).join(models.Chat).filter(
     models.ChatRun.id == principal.run_id, models.ChatRun.status == "running",
@@ -146,9 +155,9 @@ def _title(app: models.App, value: Any) -> str:
   """The card's heading, which opens with the app's name so its words never read as Möbius's own.
   The heading is drawn as Markdown, so neither part may hold a link."""
   title = _line(value, "title", MAX_TITLE_CHARS)
-  if re.search(r"[\[\]<>]", title):
-    raise ApprovalError("title must be plain words, without [ ] < or >; put pages in links")
-  return f"{re.sub(r'[^\w .&+-]', '', app.name).strip()}: {title}"
+  if re.search(r"[\[\]<>]|://|www\.", title, re.IGNORECASE):
+    raise ApprovalError("title must be plain words, without a web address, [ ] < or >; put pages in links")
+  return f"{re.sub(r'[^\w .&+-]', '', app.name).strip() or app.slug}: {title}"
 
 
 def _spec(app: models.App, binding: str, asked: Any) -> dict[str, Any]:

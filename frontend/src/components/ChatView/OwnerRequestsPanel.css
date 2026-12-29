@@ -69,6 +69,15 @@
   white-space: pre-line;
 }
 
+/* One fact of a whole context: what wraps hangs under its first words. */
+.owner-requests__fact {
+  display: block;
+  padding-inline-start: 1.25em;
+  text-indent: -1.25em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* "Updated" beside an entry's header. */
 .qcard__header:has(.owner-requests__tag) {
   display: flex;

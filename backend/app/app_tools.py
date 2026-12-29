@@ -185,7 +185,7 @@ async def call_app_tool(
     if asked is not None:
       return asked, False
     asked_version = (app.runtime_revision, app.token_nonce)
-    approval = app_approvals.spend(db, principal.chat_id, app, tool.name, arguments)
+    approval = app_approvals.spend(db, principal, app, tool.name, arguments)
     if approval is not None:
       request["approval"] = approval
       # The commit that used the tick expired what the call below still reads,
