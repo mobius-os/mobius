@@ -233,6 +233,19 @@ def test_the_retired_subagents_apps_choices_are_imported_once(tmp_path):
   assert providers.helper_agent_settings(data_dir) == imported
 
 
+def test_the_subagents_apps_first_codex_only_settings_are_imported(tmp_path):
+  from app import providers
+  data_dir = str(tmp_path)
+  (tmp_path / "shared").mkdir()
+  assert providers.import_subagents_app_choices(data_dir, {}) is False
+  assert providers.import_subagents_app_choices(
+    data_dir, {"enabled": False, "default": "gpt-5.5"},
+  ) is True
+  assert providers.helper_agent_settings(data_dir) == {
+    "codex": {"enabled": False, "model": "gpt-5.5", "effort": None},
+  }
+
+
 @pytest.mark.parametrize("gate", ["app", "parent"])
 @pytest.mark.parametrize("advance_root", [False, True])
 def test_legacy_owner_attachment_pins_root_while_waiting_for_admission(

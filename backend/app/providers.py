@@ -802,6 +802,11 @@ def import_subagents_app_choices(data_dir: str, config: Any) -> bool:
   owns these choices and the app's copy is history.
   """
   saved = config.get("providers") if isinstance(config, dict) else None
+  if not isinstance(saved, dict) and isinstance(config, dict) and config:
+    # The app's first settings covered Codex alone, at the top level.
+    saved = {"codex": {
+      "enabled": config.get("enabled"), "default_model": config.get("default"),
+    }}
   if not isinstance(saved, dict) or "helper_agents" in _load_agent_settings(data_dir):
     return False
   rows = _clean_helper_agents({
