@@ -331,8 +331,11 @@ async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
       base_revision=revision[path], expected_revision=revision[path], check_expected=True,
     ) for path, text in files.items()],
   )
-  await asyncio.to_thread(_announce, work.project_id, outcomes, set(files))
   left = [outcome.path for outcome in outcomes if outcome.result in pm.NOT_MADE]
+  started = [path for path, text in files.items() if text and not book.texts.get(path) and path not in left]
+  if started:
+    await asyncio.to_thread(project_knowledge.add_filed, Path(get_settings().data_dir), work.project_id, started)
+  await asyncio.to_thread(_announce, work.project_id, outcomes, set(files))
   if left:
     raise Unusable(f"could not write {left}")
 
@@ -464,11 +467,13 @@ def _chats_readable_from(db, project: models.Project) -> int | None:
 
   Not in a shared project: there a chat may be private to one person, and
   only what an agent saved on purpose may reach everyone. Once it is private
-  and trusted again, only what came after that counts. Nor while files from
-  outside await the owner's review."""
+  and trusted again, only what came after that counts. Nor while knowledge
+  that came with the project awaits the owner's review."""
   from app import project_agent_access
-  state = project_knowledge.load_state(Path(get_settings().data_dir), project.id)
-  if project_agent_access.is_confined(db, project) or project_knowledge.review_pending(project, state):
+  from app.routes.projects import _project_root
+  if project_agent_access.is_confined(db, project) or project_knowledge.withheld(
+    Path(get_settings().data_dir), project, _project_root(project),
+  ):
     return None
   return 0 if project.trusted_at is None else _ms(project.trusted_at)
 

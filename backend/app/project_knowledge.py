@@ -84,7 +84,8 @@ class Knowledge:
   memory_index: str
   skills: tuple[Skill, ...]
   references: tuple[dict, ...]
-  # An outside project whose knowledge the owner has not reviewed yet.
+  # Knowledge that came with an outside project, which the owner has not
+  # reviewed yet.
   review_pending: bool
   # Knowledge files exist (even if withheld) — drives the review prompt.
   has_files: bool = False
@@ -119,12 +120,15 @@ def load_state(data_root: Path, project_id: str) -> dict:
 _STATE_LOCK = threading.Lock()
 
 
-def _update_state(data_root: Path, project_id: str, **changes: bool) -> None:
-  """Save one choice and keep the others, also one made at the same moment."""
+def _update_state(data_root: Path, project_id: str, *, filed: Iterable[str] = (), **changes: bool) -> None:
+  """Save one choice, or more ``filed`` paths, and keep the others, also one
+  made at the same moment."""
   directory = state_dir(data_root, project_id)
   directory.mkdir(parents=True, exist_ok=True)
   with _STATE_LOCK:
     state = {**load_state(data_root, project_id), **changes}
+    if filed:
+      state["filed"] = sorted({*state.get("filed", ()), *filed})
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
       json.dump(state, handle, indent=2, sort_keys=True)
@@ -142,7 +146,21 @@ def from_outside(project: Project) -> bool:
 
 
 def review_pending(project: Project, state: dict) -> bool:
+  """Whether knowledge that came with this project would be withheld. Only
+  ``withheld`` says whether there is any."""
   return from_outside(project) and not state.get("imported_reviewed")
+
+
+def withheld(data_root: Path, project: Project, root: Path) -> bool:
+  """Whether knowledge someone else wrote awaits the owner's review here."""
+  return review_pending(project, load_state(data_root, project.id)) and read(data_root, project, root).review_pending
+
+
+def add_filed(data_root: Path, project_id: str, paths: Iterable[str]) -> None:
+  """Remember notes that Möbius itself started here (``project_filing``). They
+  did not come with an outside project, so they are never what withholds its
+  knowledge. Kept by path, so correcting one changes nothing."""
+  _update_state(data_root, project_id, filed=paths)
 
 
 def forget_history_of_filed_chat(db, data_root: Path, project: Project, chat: Chat) -> None:
@@ -307,6 +325,10 @@ def read(data_root: Path, project: Project, root: Path) -> Knowledge:
 
   references = _references(root)
   has_files = bool(rel or memory or notes or tree_skills)
+  filed = state.get("filed", ())
+  came_with_it = bool(
+    rel or tree_skills or (memory and MEMORY not in filed) or any(note.path not in filed for note in notes)
+  )
   return Knowledge(
     instructions_path=rel,
     instructions=instructions,
@@ -314,7 +336,7 @@ def read(data_root: Path, project: Project, root: Path) -> Knowledge:
     memory_index=index,
     skills=tuple(skills),
     references=tuple(references),
-    review_pending=review_pending(project, state) and has_files,
+    review_pending=review_pending(project, state) and came_with_it,
     has_files=has_files,
     truncated=truncated,
     notes=notes,
