@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { testChatAgentSettings, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8000'
 
@@ -177,7 +178,7 @@ async function mountScenario(page) {
   })
   const surface = page.locator('[data-chat-surface="painted"]')
   const scroll = surface.locator('.chat__scroll')
-  await expect(scroll).toBeVisible({ timeout: 30000 })
+  await expect(shownTranscript(page)).toBeVisible({ timeout: 30000 })
   await expect(surface.locator('.chat__msg')).toHaveCount(20, { timeout: 30000 })
 
   return {

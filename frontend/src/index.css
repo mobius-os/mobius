@@ -22,6 +22,8 @@
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/globals.css";
 @import "./components/ui/Menu.css";
 @import "./components/ui/Dialog.css";
+@import "./components/ui/Input.css";
+@import "./components/ui/Checkbox.css";
 
 /* Tailwind v4 custom variant: lets us write `light:` utility
    prefixes that compile to `[data-theme="light"]` scoped rules.
@@ -500,7 +502,8 @@ textarea:focus-visible {
   .workspace__strip:has(.shell__tab-open[data-quiet-focus]:focus-visible),
   :is(.qcard__opt, .owner-requests__opt):has(> .qcard__opt-choice[data-quiet-focus]:focus-visible),
   label:has(> input[data-quiet-focus]:focus-visible),
-  .chat__stop[data-quiet-focus]:focus-visible .chat__action-glyph--stop {
+  .chat__stop[data-quiet-focus]:focus-visible .chat__action-glyph--stop,
+  .back-title > .back-link[data-quiet-focus]:focus-visible::before {
     outline-style: none !important;
   }
 
@@ -597,18 +600,17 @@ textarea:focus-visible {
    button when the textarea was focused — visible as a "bounding
    box" larger than the pill itself. The composer contract
    (ChatView.css invariants #5 and #6) gives the pill and Brain one
-   lift whose shadow alone takes the focus tint. Do not reintroduce
+   finish whose rim alone brightens on focus. Do not reintroduce
    a form-level focus ring without re-reading that contract. */
 
 .shell__wordmark {
   color: var(--text);
 }
 
-/* Shared raised surfaces: your own message bubble, the composer field and
-   Brain, and the selected drawer row. Light from above gives a raised
-   surface a slightly brighter top edge; on white it reads as one even
-   hairline instead. --composer-fill is the frosted pigment the composer and
-   a selected drawer row share. */
+/* Shared raised surfaces: your own message bubble and the selected drawer
+   row. Light from above gives a raised surface a slightly brighter top edge;
+   on white it reads as one even hairline instead. --composer-fill is the
+   frosted pigment the composer field and a selected drawer row share. */
 .drawer, .chat__input-row {
   --composer-fill: color-mix(in srgb, var(--surface-2) 60%, transparent);
 }
@@ -687,6 +689,19 @@ textarea:focus-visible {
    tool block content is EXCLUDED (stays selectable) — only shell
    chrome gets the lock.  buttons already get this via the rule above;
    these selectors cover labelled containers that aren't `<button>`. */
+
+/* While a touch hold keeps its finger down, the browser's own long press must
+   land on the held item's target (components/Shell/holdPulse.js), not on the
+   menu opening beside the finger or on an icon. */
+[data-hold-target] {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+:root[data-touch-hold] :is(.drawer__item-action-layer, .workspace__menu-layer, [role="menu"], [role="menu"] *, img) {
+  pointer-events: none !important;
+}
 
 /* Shell header (logo, wordmark, brand area, connection status). */
 .shell__bar,

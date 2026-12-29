@@ -119,6 +119,30 @@ test('an install under way never blocks the window or another type', { skip }, a
   await button(page, 'Review access').waitFor()
 })
 
+for (const [leaving, leave, closes] of [
+  ['a press outside', page => page.mouse.click(5, 5), true],
+  ['one Escape', page => page.keyboard.press('Escape'), true],
+  ['Not now', page => button(page, 'Not now').click(), false],
+]) {
+  test(`an install that finishes behind the open Import menu takes the menu with it: ${leaving}`, { skip }, async () => {
+    const page = await open()
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    await page.evaluate(() => { window.server.holdInstall = new Promise(done => { window.finishInstall = done }) })
+    await page.getByRole('radio', { name: LATEX_MISSING }).click()
+    await button(page, 'Get LaTeX').click()
+    await button(page, 'Import').click()
+    await page.getByRole('menu').waitFor()
+    await page.evaluate(() => window.finishInstall())
+    await page.getByRole('dialog', { name: 'LaTeX requests access' }).waitFor()
+    await leave(page)
+    await page.getByRole('dialog', { name: 'LaTeX requests access' }).waitFor({ state: 'detached', timeout: 5000 })
+    assert.equal(await page.getByRole('dialog').count(), closes ? 0 : 1)
+    assert.equal(await page.getByRole('menu').count(), 0)
+    assert.deepEqual(errors, [])
+  })
+}
+
 test('an allowed app offers only its own type, never a second copy', { skip }, async () => {
   const page = await open({ installed: 'latex,webstudio', allowed: 'latex,webstudio' })
   assert.deepEqual(await typeNames(page), ['Blank project', 'App project', 'LaTeX document · LaTeX', 'Website · Web Studio'])

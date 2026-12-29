@@ -23,12 +23,10 @@
   -webkit-tap-highlight-color: transparent;
 }
 .release-channel__option[aria-pressed="true"] { background: var(--m-seg-thumb, var(--surface-2)); color: var(--text); }
-.release-channel__option:disabled,
-.release-channel__option[aria-disabled="true"] { opacity: var(--m-disabled-opacity, 0.6); }
-.release-channel__option:disabled { cursor: default; }
+.release-channel__option:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: default; }
 .release-channel__option:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) {
-  .release-channel__option:hover:not(:disabled, [aria-disabled="true"]) { color: var(--text); }
+  .release-channel__option:hover:not(:disabled) { color: var(--text); }
 }
 /* Touch: a 44px tall target around the 28px choice. */
 @media (pointer: coarse) {

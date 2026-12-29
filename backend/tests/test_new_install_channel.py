@@ -1,4 +1,4 @@
-"""A new self-hosted install follows Stable; every other instance keeps its channel."""
+"""A new install follows Stable where its image is one; every other instance keeps its channel."""
 
 import shutil
 import subprocess
@@ -83,17 +83,23 @@ def test_a_second_owner_attempt_leaves_an_existing_instance_on_main(db):
   assert platform_channel.read_channel() == "main"
 
 
-def test_an_install_on_railway_records_no_channel(db, monkeypatch):
+@pytest.mark.parametrize("told", [None, "", "main", "beta"])
+def test_a_hosted_install_not_started_from_the_stable_image_follows_main(db, monkeypatch, told):
+  """It is newer than the last release, so on Stable it would be offered nothing."""
   monkeypatch.setenv("RAILWAY_PROJECT_ID", "project")
+  if told is not None:
+    monkeypatch.setenv(platform_channel.NEW_INSTALL_CHANNEL_ENV, told)
 
   _provision(db)
 
   assert not platform_channel.STATE_PATH.exists()
 
 
-def test_the_managed_sign_in_first_owner_records_no_channel(client, db, monkeypatch):
+def test_a_new_hosted_instance_follows_stable_until_its_owner_chooses(client, db, monkeypatch):
   from tests.test_auth import configure_managed_sso, configure_runtime_identity
 
+  monkeypatch.setenv("RAILWAY_PROJECT_ID", "project")
+  monkeypatch.setenv(platform_channel.NEW_INSTALL_CHANNEL_ENV, "stable")
   settings = configure_managed_sso(monkeypatch)
   configure_runtime_identity(monkeypatch, {
     "linked": True, "issuer": settings.mobius_sso_issuer, "subject": "user_managed-owner",
@@ -102,7 +108,30 @@ def test_the_managed_sign_in_first_owner_records_no_channel(client, db, monkeypa
 
   assert client.get("/api/auth/setup/status").json()["auth_mode"] == "mobius"
   assert db.query(models.Owner).count() == 1
+  assert platform_channel.read_channel() == "stable"
+
+  platform_channel.write_channel("main")
+  assert client.get("/api/auth/setup/status").status_code == 200
+  assert platform_channel.read_channel() == "main"
+
+
+def test_a_running_hosted_instance_stays_on_main(client, db, monkeypatch):
+  """Its owner exists already, so neither a sign-in nor an update records a channel."""
+  from tests.test_auth import configure_managed_sso, configure_runtime_identity
+
+  _provision(db)
+  platform_channel.STATE_PATH.unlink()
+  monkeypatch.setenv("RAILWAY_PROJECT_ID", "project")
+  monkeypatch.setenv(platform_channel.NEW_INSTALL_CHANNEL_ENV, "stable")
+  settings = configure_managed_sso(monkeypatch)
+  configure_runtime_identity(monkeypatch, {
+    "linked": True, "issuer": settings.mobius_sso_issuer, "subject": "user_managed-owner",
+    "instance_id": settings.mobius_sso_instance_id,
+  })
+
+  assert client.get("/api/auth/setup/status").json()["auth_mode"] == "mobius"
   assert not platform_channel.STATE_PATH.exists()
+  assert platform_channel.read_channel() == "main"
 
 
 def test_a_failed_write_still_creates_the_owner_and_follows_main(db, monkeypatch):

@@ -3,7 +3,7 @@ import { assistantBlockKey } from './streamPromotion.js'
 import { marked } from 'marked'
 import { peerRecordTool, peerTime, storedBlockRange } from './peerTimeline.js'
 import { cardMessageBlock, suppressedQuestionToolIndices } from './streamReducers.js'
-import { isActivityRunEntry } from './activityGrouping.js'
+import { isActivityRunEntry, staysOutsideReplyFold } from './activityGrouping.js'
 import { sliceMarkdownRange } from './markdown/steerMarkdownRange.js'
 
 function sliceTextBlock(block, start, end = block.content.length) {
@@ -108,10 +108,10 @@ export function mergeAdjacentPeerActivityEntries(entries = []) {
   })
 }
 
-const isMergeableActivityEntry = entry => {
+const isMergeableActivityEntry = (entry, folding) => {
   const item = entry?.item
   return item?.type === 'activity'
-    || isActivityRunEntry(entry)
+    || (isActivityRunEntry(entry) && !(folding && staysOutsideReplyFold(item)))
 }
 
 const namespacedEntries = (entries, namespace) => entries.map(entry => ({
@@ -122,8 +122,10 @@ const namespacedEntries = (entries, namespace) => entries.map(entry => ({
 /** Compact activity blocks are storage/render optimization boundaries, not
  * conversation boundaries. When several saved assistant fragments meet with
  * no prose or card between them, represent their adjacent compact/raw runs as
- * one disclosure while retaining every lazy-detail range for expansion. */
-export function mergeAdjacentCompactActivityEntries(entries = []) {
+ * one disclosure while retaining every lazy-detail range for expansion.
+ * `folding`: a finished reply's work folds into one block, and what stands
+ * outside it (a failed service call) keeps its own row between runs. */
+export function mergeAdjacentCompactActivityEntries(entries = [], { folding = false } = {}) {
   // Providers can persist empty text separators at stream-cut boundaries.
   // They are already invisible to groupActivityRuns and must not split the
   // higher-level compact activity either.
@@ -134,13 +136,13 @@ export function mergeAdjacentCompactActivityEntries(entries = []) {
   ))
   const output = []
   for (let start = 0; start < visibleEntries.length;) {
-    if (!isMergeableActivityEntry(visibleEntries[start])) {
+    if (!isMergeableActivityEntry(visibleEntries[start], folding)) {
       output.push(visibleEntries[start])
       start += 1
       continue
     }
     let end = start + 1
-    while (end < visibleEntries.length && isMergeableActivityEntry(visibleEntries[end])) end += 1
+    while (end < visibleEntries.length && isMergeableActivityEntry(visibleEntries[end], folding)) end += 1
     const run = visibleEntries.slice(start, end)
     if (run.length < 2 || !run.some(isCompactActivityEntry)) {
       output.push(...run)
@@ -187,7 +189,6 @@ export function mergeAdjacentCompactActivityEntries(entries = []) {
         type: 'activity',
         activity_id: run[0].item.activity_id || assistantBlockKey(run[0].item, run[0].idx),
         reply_activity_live: run.some(entry => entry.item.reply_activity_live),
-        reply_tail_held: run.some(entry => entry.item.reply_tail_held),
         entries: segments.flatMap(segment => segment.entries),
         detail_segments: segments,
         activity_sources: run

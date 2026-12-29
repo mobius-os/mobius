@@ -22,8 +22,8 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app import (
-  app_git, app_project_chats, app_python_env, chat_app_artifacts, icon_assets,
-  managed_paths, models, pending_update, service_preload, timeutil, tracing,
+  app_contributions, app_git, app_page_code, app_project_chats, app_python_env,
+  chat_app_artifacts, icon_assets, managed_paths, models, pending_update, service_preload, timeutil, tracing,
 )
 from app.app_capabilities import (
   contract_from_app_state,
@@ -605,6 +605,7 @@ def _apply_local_manifest_runtime(
     model_provider=manifest.get("model_provider"),
     agent_access=manifest.get("agent"),
     setup=manifest.get("setup"),
+    contributes=app_contributions.normalize(manifest),
   )
 
 
@@ -758,6 +759,7 @@ async def _apply_source_revision(
   previous_bundle = None
   published = None
   staged = None
+  page_staged = None
   runtime_staged = None
   python_env = None
   published_env = None
@@ -863,6 +865,10 @@ async def _apply_source_revision(
         source_path=snapshot_dir / entry_relative,
         source_root=snapshot_dir,
       )
+      if manifest is not None and app_contributions.page_code_allowed(app):
+        page_staged = await app_page_code.compile_staged(
+          app_contributions.normalize(manifest), snapshot_dir,
+        )
 
       stable = await _git_operation(
         "re-snapshot", app_git.snapshot_worktree, source_path,
@@ -994,6 +1000,9 @@ async def _apply_source_revision(
         python_env = None
       applied_app_runtime.publish_runtime(app, runtime_staged)
       runtime_staged = None
+      if page_staged is not None:
+        app_page_code.publish(app, page_staged)
+        page_staged = None
       app_staged = _compiled_dir() / f"app-{app.id}.js.staging"
       staged.replace(app_staged)
       staged = app_staged
@@ -1001,13 +1010,18 @@ async def _apply_source_revision(
       published = publish_staged_bundle(app.id, staged)
       staged = None
 
+      # A new compiled bundle is a change even when the source is not: the
+      # same source built against a newer @mobius/ui (or runtime) differs, and
+      # keeping the old bundle would leave the app on the old kit.
       changed = (
         created
         or committed is not None
         or previous_state != _live_runtime_state(app)
+        or published != previous_bundle
       )
       if not changed:
         db.rollback()
+        app_page_code.keep_originals(app)
         warnings = await _sync_accepted_app_side_effects(
           db, app, manifest, drop_prior_cron=False,
         )
@@ -1043,6 +1057,7 @@ async def _apply_source_revision(
           unlink_app_bundle(app.id, published)
         raise
       durable_commit = True
+      app_page_code.keep_originals(app)
       _finish_static_assets(static_commit)
       static_materialized = False
       if previous_bundle != published:
@@ -1075,6 +1090,8 @@ async def _apply_source_revision(
     db.rollback()
     if runtime_staged is not None:
       shutil.rmtree(runtime_staged.root)
+    if page_staged is not None:
+      page_staged.unlink(missing_ok=True)
     app_python_env.discard_env(python_env)
     if not durable_commit:
       # No row may reference it; a rolled-back new app has none to drive GC.

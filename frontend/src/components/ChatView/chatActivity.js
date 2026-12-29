@@ -1,6 +1,15 @@
 /* Activity is a read-only projection, not conversation or permission to resume. */
 import { peerTime, projectPeerTimeline } from './peerTimeline.js'
 
+// One display copy per helper event, so a row that carries the event keeps its
+// identity across recomputes and its memoized answer does not render again.
+const helperNotes = new WeakMap()
+function helperNote(event) {
+  let note = helperNotes.get(event)
+  if (!note) helperNotes.set(event, note = { ...event, activityId: event.id })
+  return note
+}
+
 export function projectChatActivity(messages, events, chatId, activeTools = []) {
   const unique = new Map(events.map(event => [event.id, event]))
   const peers = [...unique.values()].filter(event => event.type === 'peer_message').map(event => ({
@@ -20,7 +29,7 @@ export function projectChatActivity(messages, events, chatId, activeTools = []) 
     const positionedMessageId = event.display_position?.assistant_message_id
     if (positionedMessageId) {
       const rows = positions.get(positionedMessageId) || []
-      rows.push({ ...event, activityId: event.id })
+      rows.push(helperNote(event))
       positions.set(positionedMessageId, rows)
       continue
     }
@@ -29,7 +38,7 @@ export function projectChatActivity(messages, events, chatId, activeTools = []) 
     let index = messages.findIndex(message => message.ts > arrival)
     if (index < 0) index = messages.length
     const rows = slots.get(index) || []
-    rows.push({ ...event, activityId: event.id })
+    rows.push(helperNote(event))
     slots.set(index, rows)
   }
   for (const rows of slots.values()) {

@@ -87,7 +87,7 @@ const close = { asking_run_id: 'a-ask', id: 'r-close', key: 'close', kind: 'appr
   options: [{ id: '0', label: 'Close #99 (Recommended)', description: 'With a comment linking its replacement.' }, { id: '1', label: 'Not now' }] }
 // `?elsewhere=1`: approvals open in three chats, as the Notifications panel
 // lists them: the one waiting longest first, `asked` telling which that is.
-// `window.refuse` names a chat whose next answers are refused.
+// `&only=<chat>` keeps one of them; `window.refuse` names a chat whose next answers are refused.
 const asked = ['r-e1', 'r-e3', 'r-e2', 'r-close']
 const pull = (id, repo, number, prompt, about, changes) => ({ asking_run_id: `run-${id}`, id, key: id, kind: 'approval', revision: 1, action_key: `pr-status:${id}`,
   prompt: `${prompt} ${repo}#${number}`, context: about, changes, links: [{ label: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}` }],
@@ -99,7 +99,7 @@ let elsewhere = params.get('elsewhere') === '1' ? [
   { chat_id: 'garden', title: 'Garden planner: watering reminders that follow the weather', requests: [
     pull('r-e3', 'acme/garden', 31, 'Push the proposed repair to', 'Skip a reminder after rain', { files: 12, added: 1480, removed: 902 })] },
   { chat_id: 'site', title: 'Site clean-up', requests: [close] },
-] : []
+].filter(chat => !params.get('only') || chat.chat_id === params.get('only')) : []
 const elsewhereSent = window.elsewhereSent = []
 let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
   : params.get('secret') === '1' ? [secret]
@@ -319,7 +319,9 @@ window.fetch = async (input, options = {}) => {
   return respond(() => serve(parsed.pathname, options))
 }
 
+window.asked = new Set() // every path the app has asked for
 async function serve(path, options) {
+  window.asked.add(path)
   if (path === '/api/chats/input-requests/approvals') {
     // Slower than the panel opens, unless it was read before.
     if (elsewhere.length) await new Promise(resolve => setTimeout(resolve, 400))

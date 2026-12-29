@@ -5,8 +5,6 @@ export const RELEASE_CHANNELS = [
   { id: 'stable', name: 'Stable', detail: 'Tested releases. Updates arrive when a release is finished.' },
 ]
 
-export const STABLE_NOT_HOSTED = 'Stable releases are not available on hosted Möbius yet.'
-
 export function channelName(channel) {
   return RELEASE_CHANNELS.find(option => option.id === channel)?.name || null
 }

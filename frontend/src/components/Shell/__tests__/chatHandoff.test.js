@@ -33,7 +33,7 @@ test('chat display readiness admits only coordinate-complete cached transcripts'
     /: savedReadingAnchorHasNestedPart\(chatId\)\s*const initialSavedAnchorKey = handoffMode \? handoffAnchorKey : savedReadingAnchorKey\(chatId\)[\s\S]*const initialCacheEntryState = chatCacheEntryState\([\s\S]*savedCoordinateHasNestedPart[\s\S]*initialCacheEntryState === 'missing'[\s\S]*'cache-validating'/,
     'mount paints a safe cache or mounts an exact-part cache behind validation')
   assert.match(chatView,
-    /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*activationCacheEntryState === 'validating'[\s\S]*'cache-validating'/,
+    /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*const activationEntryPhase = cacheEntryPhase\(activationCacheEntryState\)/,
     'a retained chat revalidates cache coverage on every visible activation')
   assert.match(scrollMode,
     /initialEntryPhaseRef\.current !== 'cached'[\s\S]*initialEntryPhaseRef\.current !== 'stream-catchup'[\s\S]*initialEntryPhaseRef\.current !== 'ready'[\s\S]*forceRevealRef/,
@@ -278,12 +278,12 @@ test('only the painted workspace world can expose its handoff layers', () => {
   )
   assert.match(
     shell,
-    /const chatSurfaceInteractive = surfaceVisible[\s\S]*?inert=\{!chatSurfaceInteractive \|\| undefined\}/,
-    'a retained chat in the parked workspace world must remain inert',
+    /inert=\{\(surfaceVisible && \(!!settingsOverlay \|\| role !== 'active'\)\) \|\| undefined\}/,
+    'a chat under Settings, or one being handed over, stays out of reach',
   )
   assert.match(
     shell,
-    /aria-hidden=\{!chatSurfaceInteractive[\s\S]*?'true' : undefined\}/,
+    /aria-hidden=\{!surfaceVisible \|\| settingsOverlay \|\| role !== 'active'\s*\? 'true' : undefined\}/,
     'a retained chat in the parked workspace world must leave the accessibility tree',
   )
   assert.match(
@@ -296,6 +296,12 @@ test('only the painted workspace world can expose its handoff layers', () => {
     /visible=\{appRuntimeVisible\}[\s\S]*?frameVisible=\{appFrameVisible\}[\s\S]*?interactive=\{appRuntimeVisible/,
     'the visually retained app keeps its frame foreground while navigation and interaction stay inactive',
   )
+  // Its contents are skipped whole, so nothing in it can be tapped or focused,
+  // through properties its elements do not inherit: showing it again must not
+  // restyle its transcript.
+  const parked = shellCss.match(/\.shell__chat-view:not\(\.shell__view--active, \.shell__view--paned\) \{([^}]*)\}/)?.[1] || ''
+  assert.match(parked, /content-visibility: hidden;/)
+  assert.match(parked, /clip-path: inset\(100%\);/)
 })
 
 test('app-supplied drafts update retained composers as well as remounted chats', () => {
@@ -307,6 +313,17 @@ test('app-supplied drafts update retained composers as well as remounted chats',
     'a retained ChatView must apply the requested draft to controlled state')
   assert.match(chatView, /if \(!shouldApplyComposerFocusRequest\(\{[\s\S]*onComposerRequestHandled\?\.\(token\)/,
     'a draft-only handoff must settle without stealing focus')
+})
+
+test('a draft saved outside the composer is adopted whole by a retained composer, never typed over it', () => {
+  // The answer sheet over an app saves a rescued reply and its files as the
+  // chat's draft; the open composer re-reads that saved draft (files and a
+  // draft set aside for history included) instead of taking text as input.
+  assert.match(shell,
+    /adoptSavedChatDraft = useCallback\(chatId => requestComposer\(chatId, \{ adoptSavedDraft: true \}\)/)
+  assert.match(shell, /onChatDraftSaved=\{adoptSavedChatDraft\}/)
+  assert.match(chatView,
+    /if \(composerRequest\.adoptSavedDraft\) \{\s*restoreDurableDraft\(\)\s*onComposerRequestHandled\?\.\(token\)\s*return\s*\}/)
 })
 
 test('direct chat actions hand focus to the destination composer', () => {
@@ -470,7 +487,7 @@ test('every outgoing chat-entry surface becomes neutral until the atomic swap', 
 
 test('chat selection swaps atomically without flashing or animating text layers', () => {
   const drawerItem = ruleBody('.drawer__item', drawerCss)
-  const drawerPress = ruleBody('.drawer__item:not(.drawer__item--active):active', drawerCss)
+  const drawerPress = ruleBody('.drawer__item:not(.drawer__item--active, [data-menu-open]):active', drawerCss)
   assert.equal(
     drawerItem.match(/transition:\s*([^;]+);/)?.[1],
     'background-color 0.12s',
@@ -538,7 +555,7 @@ test('cold activation keeps one composer visible but refuses sends until runtime
     /chatId: String\(activationIdentity\), attempts: 0, timer: null,\s*\}\s*offlineLatestFallbackRef\.current = null/,
     'another chat never inherits an offline frame')
   assert.match(chatView,
-    /const keepsOfflineFrame = activationKeepsOfflineFrame\(\{\s*offlineFrameShown: offlineLatestFallbackRef\.current === String\(activationIdentity\),\s*searchActivation,\s*cacheState: activationCacheEntryState,\s*latestCacheState: activationLatestCacheState,\s*\}\)/,
+    /const keepsOfflineFrame = activationKeepsOfflineFrame\(\{\s*offlineFrameShown: returnedFrameShown\s*\|\| offlineLatestFallbackRef\.current === String\(activationIdentity\),\s*searchActivation,\s*cacheState: activationCacheEntryState,\s*latestCacheState: activationLatestCacheState,\s*\}\)/,
     'a retry recognises the offline frame its failed activation opened, but a reveal never inherits it')
   assert.match(chatView,
     /setLoading\(activationShownCacheState === 'missing'\)[\s\S]{0,600}keepsOfflineFrame \|\| \(activationEntryPhase === 'cache-validating' && current === 'cached'\)\s*\? current/,

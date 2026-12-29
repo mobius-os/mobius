@@ -3,7 +3,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { renderHook } from '../../ChatView/hooks/__tests__/react-hook-shim.mjs'
 import useItemMenuGestures from '../../Drawer/useItemMenuGestures.js'
-import { PRESS_MENU_HOLD_MS, PRE_HOLD_MOVE_PX } from '../dragController.js'
+import { holdDocument, holdHost } from './holdPulseDom.mjs'
+import { pulseHold } from '../holdPulse.js'
+import { HELD_MOVE_PX, PRESS_HOLD_MS, PRE_HOLD_MOVE_PX } from '../dragController.js'
 
 function harness(t) {
   const listeners = new Map()
@@ -14,12 +16,20 @@ function harness(t) {
     },
     removeEventListener(type, callback) { listeners.get(type)?.delete(callback) },
   }
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: window })
-  t.after(() => {
-    if (original) Object.defineProperty(globalThis, 'window', original)
-    else delete globalThis.window
-  })
+  let pulses = 0
+  for (const [host, name, value] of [
+    [globalThis, 'window', window],
+    [globalThis, 'document', holdDocument()],
+    [globalThis, 'getComputedStyle', () => ({ position: 'static' })],
+    [navigator, 'vibrate', () => { pulses += 1 }],
+  ]) {
+    const original = Object.getOwnPropertyDescriptor(host, name)
+    Object.defineProperty(host, name, { configurable: true, value })
+    t.after(() => {
+      if (original) Object.defineProperty(host, name, original)
+      else delete host[name]
+    })
+  }
 
   let now = 1000
   let id = 0
@@ -32,12 +42,16 @@ function harness(t) {
   t.mock.method(globalThis, 'clearTimeout', timer => timers.delete(timer))
 
   const opened = []
+  let closed = 0
   const hook = renderHook(() => useItemMenuGestures(
     (point, trigger, options) => opened.push({ point, trigger, options }),
+    () => { closed += 1 },
   ))
   return {
     gestures: () => hook.result.current,
     opened,
+    closed: () => closed,
+    pulses: () => pulses,
     unmount: hook.unmount,
     advance(ms) {
       now += ms
@@ -63,7 +77,7 @@ function syntheticEvent(fields) {
   }
 }
 
-const row = { id: 'project-chat-row' }
+const row = { id: 'project-chat-row', style: {}, ...holdHost() }
 
 test('Shift+F10 and the ContextMenu key open the menu with keyboard focus', t => {
   const h = harness(t)
@@ -87,11 +101,15 @@ test('a stationary touch hold opens the menu once and its release does not open 
   triggerProps.onPointerDown(syntheticEvent({
     pointerType: 'touch', button: 0, clientX: 40, clientY: 60, currentTarget: row,
   }))
-  h.advance(PRESS_MENU_HOLD_MS - 1)
+  h.advance(PRESS_HOLD_MS - 1)
   assert.equal(h.opened.length, 0, 'a shorter hold stays a tap')
   h.advance(1)
   assert.deepEqual(h.opened, [{ point: { x: 40, y: 60 }, trigger: row, options: undefined }])
+  assert.equal(h.pulses(), 1, 'the hold pulses once, as the menu opens')
+  assert.equal(row.held.length, 1)
   triggerProps.onPointerUp()
+  assert.equal(row.held.length, 0)
+  assert.equal(h.pulses(), 1)
   assert.equal(h.gestures().consumeHeldClick(), true, 'the release click is consumed')
   assert.equal(h.gestures().consumeHeldClick(), false, 'only that one click is consumed')
 })
@@ -102,7 +120,7 @@ test('a hold that ends without a click cannot swallow the next tap or key press'
     h.gestures().triggerProps.onPointerDown(syntheticEvent({
       pointerType: 'touch', button: 0, clientX: 40, clientY: 60, currentTarget: row,
     }))
-    h.advance(PRESS_MENU_HOLD_MS)
+    h.advance(PRESS_HOLD_MS)
     h.gestures().triggerProps.onPointerCancel()
   }
 
@@ -125,9 +143,43 @@ test('moving a held touch scrolls instead of opening the menu', t => {
     pointerType: 'touch', button: 0, clientX: 40, clientY: 60, currentTarget: row,
   }))
   triggerProps.onPointerMove({ clientX: 40, clientY: 60 + PRE_HOLD_MOVE_PX + 1 })
-  h.advance(PRESS_MENU_HOLD_MS)
+  h.advance(PRESS_HOLD_MS)
   assert.equal(h.opened.length, 0)
   assert.equal(h.gestures().consumeHeldClick(), false)
+})
+
+test('a press that travels on past its open menu closes it once; a settling finger does not', t => {
+  const h = harness(t)
+  const { triggerProps } = h.gestures()
+  triggerProps.onPointerDown(syntheticEvent({
+    pointerType: 'touch', button: 0, clientX: 40, clientY: 60, currentTarget: row,
+  }))
+  h.advance(PRESS_HOLD_MS)
+  triggerProps.onPointerMove({ clientX: 40, clientY: 60 + HELD_MOVE_PX })
+  assert.equal(h.closed(), 0)
+  triggerProps.onPointerMove({ clientX: 40, clientY: 60 + HELD_MOVE_PX + 1 })
+  triggerProps.onPointerMove({ clientX: 40, clientY: 120 })
+  triggerProps.onPointerCancel()
+  assert.equal(h.closed(), 1)
+  assert.equal(h.gestures().consumeHeldClick(), true, 'its release still does not open the item')
+})
+
+test('the browser taking the press to scroll closes the menu; cancelling a still press keeps it', t => {
+  const h = harness(t)
+  const { triggerProps } = h.gestures()
+  const hold = () => {
+    triggerProps.onPointerDown(syntheticEvent({
+      pointerType: 'touch', button: 0, clientX: 40, clientY: 60, currentTarget: row,
+    }))
+    h.advance(PRESS_HOLD_MS)
+  }
+  hold()
+  triggerProps.onPointerCancel()
+  assert.equal(h.closed(), 0)
+  hold()
+  triggerProps.onPointerMove({ clientX: 40, clientY: 70 })
+  triggerProps.onPointerCancel()
+  assert.equal(h.closed(), 1)
 })
 
 test('the native touch contextmenu cannot pre-empt the hold', t => {
@@ -169,6 +221,20 @@ test('unmounting cancels a pending hold', t => {
     pointerType: 'touch', button: 0, clientX: 1, clientY: 1, currentTarget: row,
   }))
   h.unmount()
-  h.advance(PRESS_MENU_HOLD_MS)
+  h.advance(PRESS_HOLD_MS)
   assert.equal(h.opened.length, 0)
+})
+
+test('two fingers holding two items keep the page in its hold state until both lift', t => {
+  const previous = { document: globalThis.document, getComputedStyle: globalThis.getComputedStyle }
+  t.after(() => Object.assign(globalThis, previous))
+  globalThis.document = holdDocument()
+  globalThis.getComputedStyle = () => ({ position: 'relative' })
+  const item = () => ({ ...holdHost(), style: {} })
+  const root = globalThis.document.documentElement
+  const [endFirst, endSecond] = [pulseHold(item()), pulseHold(item())]
+  endFirst()
+  assert.equal(root.hasAttribute('data-touch-hold'), true)
+  endSecond()
+  assert.equal(root.hasAttribute('data-touch-hold'), false)
 })

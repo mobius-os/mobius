@@ -20,6 +20,7 @@ import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+  BigInteger,
   Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, JSON,
   Index, LargeBinary, String, Text, UniqueConstraint, event, false, or_, text,
   true,
@@ -108,13 +109,10 @@ class Owner(Base):
   # 30-day login token, the 8h app token, the run-bound agent token, the
   # 90-day service token) is stamped with the owner's token_epoch at
   # mint time; the owner-resolving dependency in deps.py rejects any
-  # token whose stamped epoch is behind this value. Incrementing it is
-  # "sign out everywhere" — it invalidates every outstanding token at
-  # once without rotating SECRET_KEY (which would also break encrypted app
-  # secrets and the CLI credential derivation). A
-  # token minted before this column existed carries no epoch claim and
-  # reads as epoch 0, which equals a freshly-migrated owner's epoch, so
-  # legacy tokens stay valid until the first bump.
+  # token whose stamped epoch differs from this value, or that has none.
+  # Incrementing it is "sign out everywhere" — it invalidates every
+  # outstanding token at once without rotating SECRET_KEY (which would also
+  # break encrypted app secrets and the CLI credential derivation).
   token_epoch = Column(Integer, nullable=False, default=0)
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
 
@@ -227,6 +225,19 @@ class Chat(Base):
       "ix_chats_prompt_unsnapshotted", "created_at", "id",
       sqlite_where=text("system_prompt_snapshot_id IS NULL"),
     ).ddl_if(dialect="sqlite"),
+    # Covering indexes: the drawer (routes/chats) and an app's chat list
+    # (GET /api/app-chats) read only these columns, so SQLite answers them
+    # from the index without reading the wide rows.
+    Index(
+      "ix_chats_drawer_v2", "deleted_at", "id", "title", "updated_at",
+      "activity_at", "pinned_at", "archived_at", "created_by_app_id",
+      "has_messages", "pending_question_id", "project_id", "agent_settings_json",
+    ).ddl_if(dialect="sqlite"),
+    Index(
+      "ix_chats_app_list", "created_by_app_id", "deleted_at", "id", "title",
+      "title_locked", "created_at", "updated_at", "activity_at", "has_messages",
+      "pending_question_id", "provider", "agent_settings_json", "agent_access",
+    ).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
@@ -318,8 +329,9 @@ class Chat(Base):
   # point in it the branch's first turn copies (None when it cannot).
   branch_origin = Column(JSON, nullable=True, default=None)
   # Where this chat's agent began in its shared project's room: {"access":
-  # which stretch of sharing, "rows": how many transcript rows came before
-  # (project_agent_access.start_in_room)}. Any other access makes it stale.
+  # which stretch of sharing, "rows": how many transcript rows came before,
+  # "run" and "cid": its first run and message (absent in older rows)}
+  # (project_agent_access.place_in_room). Any other access makes it stale.
   room_start = Column(JSON, nullable=True, default=None)
   # Content-addressed system-prompt snapshot selected when this chat starts
   # its first turn. The provider receives the referenced bytes on every API
@@ -403,6 +415,10 @@ class ChatGoal(Base):
   status = Column(String(16), nullable=False, default="open", server_default="open")
   plan_json = Column(JSON, nullable=True)
   hold_json = Column(JSON, nullable=True)
+  # The texts a shared project's own agent wrote in this Goal, the only ones
+  # it may read back (goals.as_agent_reads): {"access": which stretch of
+  # sharing, "texts": {task id, or "" for the Goal: {field: text digest}}}.
+  room_texts = Column(JSON, nullable=True)
   revision = Column(Integer, nullable=False, default=0, server_default="0")
   checkpoint = Column(Text, nullable=True)
   next_action = Column(Text, nullable=True)
@@ -525,6 +541,10 @@ class ChatRun(Base):
   initiated_by_app_id = Column(
     Integer, ForeignKey("apps.id"), nullable=True, default=None
   )
+  # The shared project in whose room this turn's agent ran, or NULL when it had
+  # the owner's whole reach. It decides which peer notes a room may read: only
+  # those its own project's rooms wrote (``agent_coordination``).
+  room_project_id = Column(String(64), nullable=True, default=None)
   # Per-run provider cost. Rows created before usage telemetry remain NULL.
   cost_usd = Column(Float, nullable=True, default=None)
   # Provider session/thread id active for this run. This lets diagnostics
@@ -1203,9 +1223,8 @@ class App(Base):
   # the row: a freshly-created app gets a fresh random nonce, so a token
   # minted for a DELETED app can't authenticate against a DIFFERENT app
   # that later reused its SQLite integer id (which `INTEGER PRIMARY KEY`
-  # does, lacking AUTOINCREMENT). Nullable so the additive migration can
-  # backfill existing rows; tokens minted before the `app_nonce` claim
-  # existed fall back to row-existence only.
+  # does, lacking AUTOINCREMENT). Nullable only because the additive
+  # migration added it before backfilling existing rows; every row has one.
   token_nonce = Column(
     String(32), nullable=True, default=lambda: secrets.token_hex(16)
   )
@@ -1553,9 +1572,8 @@ class Project(Base):
   color = Column(String(7), nullable=True, default=None)
   project_type = Column(String(128), nullable=False, default="blank")
   root_path = Column(String(1024), nullable=False, unique=True)
-  # Rolling-upgrade compatibility for projects created by the original
-  # one-primary-chat implementation. Migration 0021 moves that relationship
-  # to Chat.project_id and clears this pointer. New projects leave it NULL.
+  # Unused: chats link to their project through Chat.project_id. Migration
+  # 0021 cleared this column, and nothing fills it.
   chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=True, unique=True, index=True,
   )
@@ -1856,8 +1874,10 @@ class ProjectInvite(Base):
   expires_at = Column(DateTime, nullable=False, index=True)
   consumed_at = Column(DateTime, nullable=True, default=None)
   revoked_at = Column(DateTime, nullable=True, default=None)
-  # Who used it. On an unused link, the member it brings back
-  # (``create_member_link``).
+  # Who used it. While it is unused: on a link, the member whose new link it is
+  # (``create_member_link``); on an @handle invitation, the membership of the
+  # same Möbius it was delivered to, which using it replaces
+  # (``project_handle_invites``).
   accepted_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
     nullable=True,
@@ -1888,9 +1908,13 @@ class ReceivedProjectInvite(Base):
   redeem_key_sealed = Column(Text, nullable=True)
   received_at = Column(DateTime, nullable=False, default=now_naive_utc)
   expires_at = Column(DateTime, nullable=False)
-  # pending -> accepted | declined. Removal deletes the row.
+  # pending -> accepted | declined. Removal deletes the row; leaving an
+  # accepted project keeps it as "leaving" until its host has heard
+  # (``remote_project_access``).
   status = Column(String(16), nullable=False, default="pending", index=True)
   responded_at = Column(DateTime, nullable=True)
+  # The project's id on the inviting Möbius, known from its ``/check`` answer
+  # or, from an older one, once accepted.
   remote_project_id = Column(String(64), nullable=True)
   access_token_sealed = Column(Text, nullable=True)
   access_expires_at = Column(DateTime, nullable=True)
@@ -2166,6 +2190,16 @@ class OwnerInputRequest(Base):
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
+_PENDING_CLAIM = (
+  "target_kind='claim_acquisition' AND resolved_at IS NULL AND result_disposition IS NULL "
+  "AND withdrawn_at IS NULL AND owner_suppressed_at IS NULL"
+)
+_PENDING_DELIVERY = (
+  "resolved_at IS NOT NULL AND result_disposition IS NULL AND withdrawn_at IS NULL "
+  "AND owner_suppressed_at IS NULL"
+)
+
+
 class GoalDependency(Base):
   """One Goal's durable subscription to an exact external acquisition/card.
 
@@ -2181,6 +2215,11 @@ class GoalDependency(Base):
           "target_acquisition_id", unique=True,
           sqlite_where=text("target_kind = 'claim_acquisition' AND result_disposition IS NULL AND withdrawn_at IS NULL"),
           postgresql_where=text("target_kind = 'claim_acquisition' AND result_disposition IS NULL AND withdrawn_at IS NULL")),
+    # Live claim sources and owed results, without scanning follow history.
+    Index("ix_goal_dependencies_pending_claims", "id",
+          sqlite_where=text(_PENDING_CLAIM), postgresql_where=text(_PENDING_CLAIM)),
+    Index("ix_goal_dependencies_pending_delivery", "waiting_chat_id", "id",
+          sqlite_where=text(_PENDING_DELIVERY), postgresql_where=text(_PENDING_DELIVERY)),
   )
 
   id = Column(String(64), primary_key=True)
@@ -2290,6 +2329,54 @@ class ProjectChange(Base):
   author_keys = Column(JSON(none_as_null=True), nullable=True)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
+
+
+class ProjectFact(Base):
+  """One fact an agent saved for a project's memory, waiting to be filed into
+  its linked notes (``project_facts``). Deleted once it is settled."""
+
+  __tablename__ = "project_facts"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  chat_id = Column(String(64), nullable=False)
+  text = Column(Text, nullable=False)
+  saved_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ProjectLeftOutFact(Base):
+  """A saved fact that filing left out of the project's notes, and why; kept
+  a while so its owner can check (``project_facts``)."""
+
+  __tablename__ = "project_left_out_facts"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  text = Column(Text, nullable=False)
+  why = Column(Text, nullable=False)
+  left_out_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ProjectFiling(Base):
+  """How far a project's memory is filed (``project_filing``)."""
+
+  __tablename__ = "project_filings"
+
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
+  )
+  # The latest message of its chats that was looked over for facts agents did
+  # not save, as that message's own time (ms since the epoch).
+  read_until = Column(BigInteger, nullable=False)
+  # When it was last filed, or that was last tried: once a night by itself.
+  tried_at = Column(DateTime, nullable=False)
+  failed = Column(Boolean, nullable=False, default=False)
 
 
 class AppSourceReview(Base):
@@ -2604,6 +2691,10 @@ class Notification(Base):
   icon = Column(Text, nullable=True)
   target = Column(Text, nullable=True)
   actions = Column(JSON, nullable=True)
+  tag = Column(String(128), nullable=True)
+  # {"steps": [...], "current": n} while the work it reports is running; the
+  # next send with this tag then updates the row (see push.py).
+  progress = Column(JSON(none_as_null=True), nullable=True)
   sent_at = Column(DateTime, default=lambda: datetime.now(UTC))
   clicked_at = Column(DateTime, nullable=True)
   # Explicitly marked read in the notification panel (individually or in bulk).

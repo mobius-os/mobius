@@ -59,8 +59,11 @@ import shutil
 import stat
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from sqlalchemy.orm import Session
 
 from app import (
   file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files,
@@ -78,7 +81,8 @@ NOT_MADE = frozenset({KEPT, REFUSED, BLOCKED, NO_ROOM})
 class BaseMissing(Exception):
   """A change names a base version this server does not hold, so it cannot
   be combined with what changed since. The writer hands that version over
-  (``PUT /api/projects/{id}/versions/{revision}``) and sends the change again."""
+  (``PUT /api/projects/{id}/versions/{revision}``) and sends the change again.
+  ``path`` is the one the change named, wherever its file is now."""
 
   def __init__(self, path: str, revision: str):
     super().__init__(f"{path}: base {revision} is not held here")
@@ -197,6 +201,7 @@ class Outcome:
 def apply_changes(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, builds: bool = True, check_names: bool = False, agents_turn: bool = False,
+  recheck: Callable[[Session], None] | None = None,
 ) -> tuple[str, list[Outcome]]:
   """Decide and land one changeset (see the module docstring). The caller
   holds the project's source lock. Returns the transaction id and one
@@ -207,7 +212,8 @@ def apply_changes(
   its change really goes to and beside everything else the changeset adds.
   ``agents_turn``: what an agent's own copy publishes. Before anything is
   removed, the project's history keeps what it holds
-  (``project_history.before_delete``)."""
+  (``project_history.before_delete``). ``recheck``: see
+  ``project_writes.land_many``."""
   from app import edit_clashes, project_history, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
@@ -282,10 +288,12 @@ def apply_changes(
       ours = target.read_bytes()
       if base is None:
         theirs_base = b""
+      elif base == revision:
+        theirs_base = change.content  # only moved, or its mode changed
       else:
         theirs_base = project_versions.read(project_id, base)
         if theirs_base is None:
-          raise BaseMissing(change.path, base)
+          raise BaseMissing(moved.get(id(change), change.path), base)
       # Combined line by line, and checked: a combination that breaks the
       # file where both edits alone did not is a clash too (``file_checks``).
       merged = file_checks.combine(change.path, theirs_base, ours, change.content)
@@ -317,17 +325,20 @@ def apply_changes(
     raise PathReused(reused)
   if removed := {write.path for write in writes if write.deletes}:
     project_history.before_delete(project_id, removed, turn_of=actor_key if agents_turn else None)
-  landing = project_writes.plan(writes)
+  # Removals land first: one that followed a rename can remove the file
+  # whose name another change writes.
+  order = sorted(range(len(writes)), key=lambda index: not writes[index].deletes)
+  landing = project_writes.plan([writes[index] for index in order])
   try:
     with project_member_storage.counted(project_id, root, actor_key, landing) as count:
-      landed_list = count.report(project_writes.land_many(
-        landing, txn_id, builds=builds, check_names=check_names,
-      ))
+      landed_by_write = dict(zip(order, count.report(project_writes.land_many(
+        landing, txn_id, builds=builds, check_names=check_names, recheck=recheck,
+      ))))
   except project_writes.DestinationTaken as taken:
     # Taken directly after the check above: the same answer, and the same
     # outcome (nothing of the changeset landed).
     raise MoveBlocked(taken.path) from None
-  landed_writes = iter(landed_list)
+  landed_writes = (landed_by_write[index] for index in range(len(writes)))
   outcomes: list[Outcome] = []
   for change, result, content in plans:
     if result in (UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM):
@@ -653,7 +664,7 @@ def already_landed(
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,
-  check_names: bool = False, agents_turn: bool = False,
+  check_names: bool = False, agents_turn: bool = False, recheck: Callable[[Session], None] | None = None,
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock, once its author is
   confirmed to still be allowed to edit (``AuthorMayNotWrite``). A co-editing
@@ -665,5 +676,5 @@ async def apply_changeset(
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id, builds=builds,
-      check_names=check_names, agents_turn=agents_turn,
+      check_names=check_names, agents_turn=agents_turn, recheck=recheck,
     )

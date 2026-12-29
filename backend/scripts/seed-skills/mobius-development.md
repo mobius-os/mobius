@@ -17,6 +17,10 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   memory, storage, network, and agent usage. Pursue material, evidenced
   efficiency gains as user-facing improvements, but never at the cost of
   behavior, correctness, maintainability, or future flexibility.
+- A change one owner wants to the message box, the sidebar, replies, code
+  blocks or the new-chat screen belongs in an app that wraps that part
+  (`building-apps.md`, "Changing a part of Möbius"), not in platform source:
+  updates then never conflict with it. Edit the source for what no part covers.
 - Fix forward inside the platform. Preserve compatibility for owner data and the
   published app contract; otherwise update every caller in the same change
   rather than adding shims, fallbacks, or parallel systems.
@@ -97,7 +101,8 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   changes loaded.
 - **Changing Möbius itself.** The owner's switch "Let the agent change Möbius
   itself" (Settings › Customization) covers the working tree of
-  `/data/platform`, not its `.git` folder. `app/platform_edit_mode.py` owns
+  `/data/platform`, not its `.git` folder, and giving an app a part of Möbius
+  to draw. `app/platform_edit_mode.py` owns
   it: no `/data/.platform-edit-mode.json` means on (an instance that existed
   before the switch), and creating the first owner writes it off. Only the
   owner's own input turns it on, from Settings or with Turn on on an
@@ -112,8 +117,9 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
   `backend/app/schema_migrations.py`; never edit a migration already in the
-  ledger. Test both a fresh database and the frozen previous-release upgrade
-  fixture.
+  ledger. Declare indexes on the model; what it cannot express (triggers, FTS
+  tables) also goes in `schema_baseline.py` for new databases. Test both a
+  fresh database and the frozen v0.0.4 upgrade fixture.
 - **Pane overlays.** A dialog, sheet, preview or viewer opened inside a
   workspace pane belongs to that pane: it mounts in the pane host
   (`frontend/src/components/ui/PaneHost.jsx`: `useOverlayHost()`, `PanePortal`),
@@ -171,7 +177,10 @@ reason to hide or skip validation. Inside Möbius:
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage. When the
   browser test dependencies are installed, `wt-npm.sh` uses the image's
-  managed Chromium unless you set `CHROME_BIN` yourself;
+  managed Chromium unless you set `CHROME_BIN` yourself, lends a worktree the
+  root `node_modules` that holds them, and exits 6 rather than let mounted
+  browser tests skip when Chromium is missing or another checkout holds the
+  package this one cannot use; it only warns when no checkout has it;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
@@ -212,6 +221,14 @@ affect, and the merge queue runs both in full. Neither runs the browser suite:
 a browser test covers, or edits one, start that workflow on its branch before
 merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
+
+Before any public step on a pull request (update, ready, merge, re-review),
+run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
+instead of rebuilding its state by hand. It reads, never writes, and prints
+what GitHub and this Möbius record about the pull request, ending with a
+next-step line. That line is guidance only: it grants no approval, says
+unknown when a read failed, and the guarded routes still decide. When it
+blocks or names an approval, the lines above it show why.
 
 ## Preparing a change for upstream
 

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 6
+CONTRACT_REVISION = 9
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -47,6 +47,7 @@ LIST_AGENTS_TOOL = "list_agents"
 ASK_PARENT_TOOL = "ask_parent"
 READ_MORE_TOOL = "read_more"
 APP_TOOL = "app_tool"
+REMEMBER_FOR_PROJECT_TOOL = "remember_for_project"
 
 # The key vault's card is the one owner card saved mid-turn: it ends the turn,
 # so it carries the turn's closing message. Everything else the owner is asked
@@ -653,6 +654,37 @@ TOOL_DEFINITIONS = {
       },
     },
   },
+  REMEMBER_FOR_PROJECT_TOOL: {
+    "name": REMEMBER_FOR_PROJECT_TOOL,
+    "description": (
+      "Save one fact that later work in this project will need, so nobody has to "
+      "say it again; Möbius files it into the project's shared notes. Call it in "
+      "the same turn the fact comes up, once per fact: a decision or rule and its "
+      "reason, a change to an earlier one and what it replaces, what something in "
+      "the project means or how it must be read or counted, how people here want "
+      "things done, a lesson learned, a question left open. Doing the task does "
+      "not save the reason behind it. Lead with the fact, then why, in words that "
+      "make sense on their own months from now. Keep names, amounts and dates "
+      "exact, with absolute dates. Record what people said or decided, not what you proposed. "
+      "Everyone on the project can read it, so leave out private facts about a "
+      "person, and any key, token or password. Not for progress reports, small "
+      "fixes, or what the files already say."
+    ),
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fact": {
+          "type": "string",
+          "description": (
+            "One fact that stands alone, with its reason, e.g. \"The report quotes "
+            "prices without tax, because its readers are all companies.\""
+          ),
+        },
+      },
+      "required": ["fact"],
+      "additionalProperties": False,
+    },
+  },
   NOTIFY_OWNER_TOOL: {
     "name": NOTIFY_OWNER_TOOL,
     "description": (
@@ -700,7 +732,8 @@ TOOL_DEFINITIONS = {
       "agent may change Möbius itself), github, google (Gmail, Calendar and "
       "Drive), keys, "
       "models, mobius-account (the Möbius "
-      "account page) or mobius-models (Möbius credit and models) "
+      "account page), mobius-models (Möbius credit and models) or updates "
+      "(Möbius's own updates) "
       "(omit id for Settings "
       "itself); use "
       "it when they asked to see it or accepted your offer to open it. It only "
@@ -979,7 +1012,7 @@ TOOL_DEFINITIONS = {
       "Transfer only for a specific strong reason, naming the observed owner "
       "in expected_owner_chat_id; transfer never grants owner authority. Use "
       "canonical lowercase keys such as "
-      "github:mobius-os/mobius:pr:1079:3134e050:merge."
+      "github:mobius-os/mobius:pr:1079:3134e050:review."
     ),
     "inputSchema": {
       "type": "object", "additionalProperties": False,
@@ -1159,4 +1192,7 @@ REVISION_DIGESTS = {
   4: "921e694698a89841b9fa8282e50b998c6323a44aaf6f71afa6129b12f1613064",
   5: "032bf4c77e42070497b4754a53912a3b6ea31989adfdb6c20aed48145b9df888",
   6: "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
+  7: "3637f21d4bbe6cee81e2d0c1f2958c3c3d8cca28626d55cc8825b6b906782a02",
+  8: "cb947020e704746afddd6c755d3eaf9e32cb08e2b894635da44f49acf0b9f801",
+  9: "be612cb3631b9c64bff9d640efb73325ff32225dd77a52de5051ead0edb737aa",
 }

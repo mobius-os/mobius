@@ -63,13 +63,20 @@ const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, aski
 const areas = { id: 'r-areas', key: 'areas', kind: 'question', revision: 1, multiple: true, asking_run_id: 'a-ask',
   prompt: 'Which areas should the notes cover?', options: [
     { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }] }
+// `replied=1`: the owner first typed a reply to the approval, which its record
+// shows and which left the approval open; the agent answered it.
+if (params.get('replied') === '1') messages.push(
+  { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', cid: 'replied-1', ts: now - 560000, content: '',
+    owner_block_run_id: 'a-ask', owner_answers: [{ key: publish.key, kind: publish.kind, prompt: publish.prompt, text: 'Who gets the email?', left_open: true,
+      asked: { id: publish.id, kind: publish.kind, prompt: publish.prompt, options: publish.options, asking_run_id: 'a-ask' } }] },
+  { role: 'assistant', id: 'a-replied', ts: now - 550000, run_ended_ts: now - 540000, blocks: [{ type: 'text', content: 'Only the people who subscribed.' }] })
 let open = params.get('one') === '1' ? [publish]
   : params.get('several') ? [publish, tone, areas, title] : [publish, tone, title]
 let running = false
 let finished = false
 let requestsVersion = 1
 // The server's block site: the latest finished reply.
-let blockRunId = 'a-ask'
+let blockRunId = params.get('replied') === '1' ? 'a-replied' : 'a-ask'
 
 // The running reply as the server has saved it so far: its text once some
 // has streamed, never its end.
@@ -285,6 +292,7 @@ window.blockFrames = {
         toneVisible: !!document.querySelector('.owner-requests-row [data-request-id="r-tone"]'),
         record: !!document.querySelector('.owner-requests-record [data-request-id="r-publish"]'),
         publishState: document.querySelector('.owner-requests-row [data-request-id="r-publish"]')?.dataset.state || null,
+        records: list?.querySelectorAll('.owner-requests-record [data-request-id="r-publish"]').length ?? 0,
         publishOpacity: (() => {
           const node = list?.querySelector(':is(.owner-requests-row, .owner-requests-record) [data-request-id="r-publish"]')
           return node ? getComputedStyle(node).opacity : null

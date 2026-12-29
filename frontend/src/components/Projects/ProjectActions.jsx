@@ -6,6 +6,7 @@ import Pin from 'lucide-react/dist/esm/icons/pin.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import './Projects.css'
+import useMenuKeys from './useMenuKeys.js'
 import useProjectAppIcon from '../../hooks/useProjectAppIcon.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 
@@ -26,6 +27,7 @@ export default function ProjectActions({
   project,
   contextTargetRef,
   disabled = false,
+  deleting = false,
   showTrigger = true,
   onRename,
   onColor,
@@ -37,30 +39,27 @@ export default function ProjectActions({
   // An app's own icon hides the project's color, so none is offered.
   const colorShows = !useProjectAppIcon(project)
   const [open, setOpen] = useState(false)
-  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [position, setPosition] = useState({ left: 12, top: 12 })
   const rootRef = useRef(null)
-  const menuRef = useRef(null)
 
   const close = useCallback(() => {
     if (busy) return
     setOpen(false)
-    setConfirmingDelete(false)
     setError('')
   }, [busy])
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
 
   const showMenu = useCallback((anchor) => {
     if (disabled) return
     const width = 224
-    const height = 250
+    const height = 290
     setPosition({
       left: Math.max(8, Math.min(anchor.x - width, window.innerWidth - width - 8)),
       top: Math.max(8, Math.min(anchor.y + 7, window.innerHeight - height - 8)),
     })
     setOpen(true)
-    setConfirmingDelete(false)
     setError('')
   }, [disabled])
 
@@ -92,25 +91,7 @@ export default function ProjectActions({
       document.removeEventListener('pointerdown', onPointer)
       document.removeEventListener('keydown', onKey)
     }
-  }, [open, close])
-
-  async function remove() {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    try {
-      const deleted = await onDelete?.(project)
-      if (deleted === false) {
-        setError('This project could not be deleted.')
-        setBusy(false)
-        return
-      }
-      setOpen(false)
-    } catch (cause) {
-      setError(cause?.message || 'This project could not be deleted.')
-      setBusy(false)
-    }
-  }
+  }, [open, close, menuRef])
 
   async function changeColor(color) {
     if (busy) return
@@ -155,54 +136,40 @@ export default function ProjectActions({
       {open && createPortal(
         <>
           <button type="button" className="project-menu__scrim" aria-label="Close project actions" onClick={close} />
-          <div ref={menuRef} className="project-menu__popover project-actions__popover" role="menu" style={position}>
-            <div className="project-actions__heading">
-              <strong>{confirmingDelete ? 'Delete project?' : project.name}</strong>
-              {confirmingDelete && <small>Files and chats can be recovered for 7 days.</small>}
-            </div>
-            {confirmingDelete ? (
-              <div className="project-actions__confirm">
-                {error && <p role="alert">{error}</p>}
-                <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>Cancel</button>
-                <button type="button" className="project-menu__danger project-actions__delete" disabled={busy} onClick={() => void remove()}>
-                  <Trash2 size={16} /> {busy ? 'Deleting…' : 'Delete project'}
-                </button>
+          <div ref={menuRef} className="project-menu__popover project-actions__popover" role="menu" aria-label={`Actions for ${project.name}`} style={position} onKeyDown={onKeyDown}>
+            <div className="project-actions__heading"><strong>{project.name}</strong></div>
+            {onColor && colorShows && (
+              <div className="project-actions__color">
+                <span>Color</span>
+                <div className="project-actions__palette" role="group" aria-label="Project color">
+                  {PROJECT_COLORS.map(option => {
+                    const selected = (project.color || null) === option.value
+                    return (
+                      <button
+                        key={option.name}
+                        type="button"
+                        className={`project-actions__swatch${option.value ? '' : ' project-actions__swatch--default'}${selected ? ' project-actions__swatch--selected' : ''}`}
+                        style={option.value ? { '--swatch-color': option.value } : undefined}
+                        title={option.name}
+                        aria-label={`${option.name} project color`}
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        disabled={busy}
+                        onClick={() => void changeColor(option.value)}
+                      />
+                    )
+                  })}
+                </div>
               </div>
-            ) : (
-              <>
-                {onColor && colorShows && (
-                  <div className="project-actions__color">
-                    <span>Color</span>
-                    <div className="project-actions__palette" role="group" aria-label="Project color">
-                      {PROJECT_COLORS.map(option => {
-                        const selected = (project.color || null) === option.value
-                        return (
-                          <button
-                            key={option.name}
-                            type="button"
-                            className={`project-actions__swatch${option.value ? '' : ' project-actions__swatch--default'}${selected ? ' project-actions__swatch--selected' : ''}`}
-                            style={option.value ? { '--swatch-color': option.value } : undefined}
-                            title={option.name}
-                            aria-label={`${option.name} project color`}
-                            aria-pressed={selected}
-                            disabled={busy}
-                            onClick={() => void changeColor(option.value)}
-                          />
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
-                {error && <p className="project-actions__error" role="alert">{error}</p>}
-                {onPin && (
-                  <button type="button" role="menuitem" disabled={busy} onClick={() => { close(); onPin(project, !project.pinned_at) }}>
-                    {project.pinned_at ? <><PinOff size={16} /> Unpin</> : <><Pin size={16} /> Pin</>}
-                  </button>
-                )}
-                <button type="button" role="menuitem" disabled={busy} onClick={() => { close(); onRename?.(project) }}><Pencil size={16} /> Rename</button>
-                <button type="button" role="menuitem" className="project-menu__danger" disabled={busy} onClick={() => setConfirmingDelete(true)}><Trash2 size={16} /> Delete project</button>
-              </>
             )}
+            {error && <p className="project-actions__error" role="alert">{error}</p>}
+            {onPin && (
+              <button type="button" role="menuitem" disabled={busy} onClick={() => { close(); onPin(project, !project.pinned_at) }}>
+                {project.pinned_at ? <><PinOff size={16} /> Unpin</> : <><Pin size={16} /> Pin</>}
+              </button>
+            )}
+            <button type="button" role="menuitem" disabled={busy} onClick={() => { close(); onRename?.(project) }}><Pencil size={16} /> Rename</button>
+            <button type="button" role="menuitem" className="project-menu__danger" disabled={busy || deleting} onClick={() => { close(); onDelete?.() }}><Trash2 size={16} /> {deleting ? 'Deleting…' : 'Delete project'}</button>
           </div>
         </>,
         windowHost,

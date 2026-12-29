@@ -275,10 +275,6 @@ def steered_into_turn_event(
       }
       for msg in stored_messages
     ],
-    # Backward-compatible shape for any existing client still expecting a
-    # single steered row.
-    "ts": stored_messages[-1].get("ts"),
-    "content": stored_messages[-1].get("content", ""),
     **(
       {"assistant_message_id": assistant_message_id}
       if assistant_message_id else {}
@@ -358,8 +354,8 @@ class ChatEventSink:
   # publish_question()'s save-before-broadcast barrier instead.)
   _IMMEDIATE_SAVE_TYPES = frozenset(
     {
-      "context_compacted", "tool_start", "tool_end", "task_start",
-      "task_done", "secure_input_request", "secure_input_settled", "error",
+      "context_compacting", "context_compacted", "tool_start", "tool_end",
+      "task_start", "task_done", "secure_input_request", "secure_input_settled", "error",
     }
   )
 
@@ -1645,7 +1641,7 @@ class ChatEventSink:
     fresh block list but submits no snapshot (publish gates on `_steering`).
     The two transcript writes run as fenced actor commands, so a coalescible
     snapshot enqueued earlier cannot clobber them. Returns the steered append
-    result (`stored` + remaining `pending`).
+    result (`stored_messages`, `pending`, `pending_revision`).
 
     When the pre-steer segment has no renderable content (an empty pre-steer
     turn, or only an empty/whitespace token streamed before the cut) the seal

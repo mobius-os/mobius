@@ -173,6 +173,22 @@ def test_the_first_boot_on_another_launcher_signs_everyone_out(
   assert auth_module.decode_access_token(service) is None  # staging-issued
 
 
+def test_a_second_boot_on_the_same_launcher_keeps_its_service_token(
+  client, owner_token, db, instance,
+):
+  instance.run_on(STAGING, side="staging")
+  tokens = []
+  for _boot in range(2):
+    launcher_side.settle_sessions(db, instance.data_dir)
+    db.expire_all()
+    owner = db.query(models.Owner).one()
+    auth_module.refresh_service_token(owner.username, owner.token_epoch)
+    tokens.append((instance.data_dir / "service-token.txt").read_text(encoding="utf-8"))
+
+  assert tokens[0] == tokens[1]
+  assert _signed_in(client, tokens[1])
+
+
 def test_a_boot_on_the_same_launcher_keeps_everyone_signed_in(
   client, owner_token, db, instance,
 ):

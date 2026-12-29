@@ -47,8 +47,12 @@ import {
   watchDismissPointerEnd,
 } from '../../lib/drawerLifecycle.js'
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
+import ExtraSheet from '../AppExtras/ExtraSheet.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { part } from '../AppExtras/part.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
+import useHeldTouchPan from '../Shell/heldTouchPan.js'
 import {
   buildDrawerSections,
   shouldSuppressReleaseClick,
@@ -74,6 +78,8 @@ import {
   DESKTOP_SIDEBAR_DEFAULT_WIDTH,
 } from '../Shell/useDesktopSidebar.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
+import { lockTextSelection } from '../../lib/textSelectionLock.js'
+import useKeyboardBarrier from '../../hooks/useKeyboardBarrier.js'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
@@ -112,8 +118,9 @@ function scrollBelowViewport(root) {
   return root.scrollHeight - root.scrollTop - root.clientHeight
 }
 
-export default function Drawer({
+function Drawer({
   open,
+  onInternalNav,
   persistent = false,
   width = DESKTOP_SIDEBAR_DEFAULT_WIDTH,
   onWidthChange,
@@ -556,7 +563,8 @@ export default function Drawer({
     openMenu(menu) {
       rowActionInputsRef.current.showItemMenu(menu)
     },
-    closeMenu() {
+    closeMenu({ restoreFocus = true } = {}) {
+      if (!restoreFocus) menuRestoreFocusRef.current = null
       rowActionInputsRef.current.closeItemMenu()
     },
     startRename(kind, id, surface = 'drawer') {
@@ -821,9 +829,20 @@ export default function Drawer({
         activeElement: document.activeElement,
         body: document.body,
       })
+      // Nothing to return to: a key must not press a row that slid away.
+      const left = document.activeElement
+      if (drawerRef.current?.contains(left)) left.blur()
       previousFocusRef.current = null
     }
   }, [open, persistent])
+
+  // While the modal drawer is open the keyboard stays out of the page behind
+  // it; while it is closed, out of the drawer.
+  const behindDrawer = useCallback(() => (open
+    ? persistent ? [] : [...document.querySelectorAll('[data-behind-drawer]')]
+    : [drawerRef.current]), [open, persistent])
+  const focusDrawer = useCallback(() => drawerRef.current?.focus({ preventScroll: true }), [])
+  useKeyboardBarrier(behindDrawer, open ? focusDrawer : undefined)
 
   // Escape key closes the drawer while it is open. Apps is ordinary workspace
   // content, so it never takes ownership away from navigation layered above it.
@@ -1071,19 +1090,17 @@ export default function Drawer({
           />
         </>
       )}
-      {/* React 19 reflects the boolean `inert` prop to the boolean
-          attribute (present when true, absent when false), so a closed
-          drawer is genuinely inert. The old `!open ? '' : undefined` form
-          was a no-op: React 19 normalizes the known boolean attribute and
-          an empty string serializes as falsy, so the attribute never
-          applied and focus/clicks still reached the off-screen drawer. */}
+      {/* A closed drawer is off screen, hidden from screen readers, kept out of
+          the Tab order by useKeyboardBarrier, and out of the browser's find by
+          Drawer.css. The desktop sidebar does not slide, so it can afford
+          `inert`, which does all of that. */}
       <nav
         ref={drawerRef}
         id="navigation-drawer"
         className={`drawer${persistent ? ' drawer--persistent' : ''}${interactionLocked ? ' drawer--locked' : ''}${open ? ' drawer--open' : ''}`}
         aria-label="Primary navigation"
         aria-hidden={!open}
-        inert={!open}
+        inert={(persistent && !open) || undefined}
         tabIndex={-1}
         onPointerDownCapture={clearClickSuppression}
         onPointerDown={onDrawerPointerDown}
@@ -1416,6 +1433,7 @@ export default function Drawer({
         projects={projects}
         actions={rowActions}
         restoreFocusRef={menuRestoreFocusRef}
+        onInternalNav={onInternalNav}
       />
       {installingApp && (
         <LazySurface label="install-sheet" onDismiss={() => setInstallingApp(null)}>
@@ -1440,6 +1458,8 @@ export default function Drawer({
     </>
   )
 }
+
+export default part('drawer', Drawer)
 
 function NowPlaying({ session, app, onOpen, onControl }) {
   const appName = app?.name || 'App'
@@ -1546,6 +1566,8 @@ const DrawerRow = memo(function DrawerRow({
   const suppressRowClickRef = useRef(false)
   const reorderCleanupRef = useRef(null)
   const drawerGestureHandlerRef = useRef(null)
+  // Renaming swaps the button for a field, so the claim follows it back.
+  useHeldTouchPan(itemButtonRef, pinned && variant !== 'card' && !renaming)
   const {
     triggerProps: cardMenuTriggerProps,
     consumeHeldClick,
@@ -1553,7 +1575,7 @@ const DrawerRow = memo(function DrawerRow({
     openMenuFromKey,
     recordItemMenuPointer,
     beginSecondaryMenuPress,
-  } = useItemMenuGestures(openItemMenuAt)
+  } = useItemMenuGestures(openItemMenuAt, () => actions.closeMenu({ restoreFocus: false }))
 
   useEffect(() => () => {
     reorderCleanupRef.current?.()
@@ -1561,6 +1583,7 @@ const DrawerRow = memo(function DrawerRow({
 
   drawerGestureHandlerRef.current = {
     openMenu: point => openItemMenuAt(point, itemButtonRef.current),
+    closeMenu: () => actions.closeMenu({ restoreFocus: false }),
     beginReorder: session => beginPinnedReorder(session),
   }
   useLayoutEffect(() => {
@@ -1634,7 +1657,9 @@ const DrawerRow = memo(function DrawerRow({
     )
   }
 
-  function beginPinnedReorder({ pointerId, start, moveEvent, releaseHeldTouchPan }) {
+  function beginPinnedReorder({
+    pointerId, start, moveEvent, releaseHeldTouchPan, leavesDrawer, placeOutside,
+  }) {
     if (!pinned || !moveEvent) return false
     // Finish any still-settling previous drag before this gesture can measure;
     // lingering transforms from the old preview would poison the new geometry.
@@ -1642,7 +1667,7 @@ const DrawerRow = memo(function DrawerRow({
 
     const sourceBtn = itemButtonRef.current
     if (!sourceBtn) return false
-    const previousBodySelect = document.body.style.userSelect
+    let unlockSelection = null
     let dragging = false
     let listenersOff = false
     let cancelOrderHandoff = null
@@ -1670,7 +1695,7 @@ const DrawerRow = memo(function DrawerRow({
         s.position = ''; s.willChange = ''
       }
       src?.btn.removeAttribute('data-reordering')
-      document.body.style.userSelect = previousBodySelect
+      unlockSelection?.()
       releaseDragClaim()
       try {
         if (sourceBtn.hasPointerCapture?.(pointerId)) sourceBtn.releasePointerCapture(pointerId)
@@ -1684,7 +1709,7 @@ const DrawerRow = memo(function DrawerRow({
       window.removeEventListener('pointermove', onMove, true)
       window.removeEventListener('pointerup', onUp, true)
       window.removeEventListener('pointercancel', onCancel, true)
-      window.removeEventListener('blur', forceFinish, true)
+      window.removeEventListener('blur', forceFinish)
       window.removeEventListener('pagehide', forceFinish, true)
       window.removeEventListener('contextmenu', suppressNativeContextMenu, true)
       document.removeEventListener('visibilitychange', onVisibility, true)
@@ -1765,12 +1790,19 @@ const DrawerRow = memo(function DrawerRow({
         r.wrap.style.transition = 'transform 170ms cubic-bezier(0.2, 0, 0, 1)'
         r.wrap.style.willChange = 'transform'
       }
-      document.body.style.userSelect = 'none'
+      unlockSelection = lockTextSelection()
       return true
     }
 
     function onMove(moveEvent) {
       if (moveEvent.pointerId !== pointerId) return
+      if (leavesDrawer?.(moveEvent)) {
+        // Carried out of the list: put it back as it was; the workspace drag
+        // takes the rest of this press.
+        forceFinish()
+        placeOutside(moveEvent)
+        return
+      }
       const dy = clientLengthToLayout(
         moveEvent.clientY - start.y,
         transformSpace,
@@ -1829,7 +1861,9 @@ const DrawerRow = memo(function DrawerRow({
     window.addEventListener('pointermove', onMove, { capture: true, passive: false })
     window.addEventListener('pointerup', onUp, true)
     window.addEventListener('pointercancel', onCancel, true)
-    window.addEventListener('blur', forceFinish, true)
+    // Not capture: that would also hear every element losing focus, which
+    // closing the held row's menu causes just as the drag begins.
+    window.addEventListener('blur', forceFinish)
     window.addEventListener('pagehide', forceFinish, true)
     window.addEventListener('contextmenu', suppressNativeContextMenu, true)
     document.addEventListener('visibilitychange', onVisibility, true)
@@ -1876,9 +1910,9 @@ const DrawerRow = memo(function DrawerRow({
           <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
             recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
         )}
-        // One shared controller resolves a held row only after intent is clear:
-        // staying still opens actions, vertical movement reorders a pin, and
-        // outward movement places it in the workspace.
+        // One shared controller owns a held row: the hold opens its actions, and
+        // moving on from there reorders a pin until it leaves the drawer, or
+        // places the row in the workspace.
         data-drawer-key={`${kind}:${id}`}
         data-drag-key={`${kind}:${id}`}
         data-pinned-key={pinned ? `${kind}:${id}` : undefined}
@@ -1930,6 +1964,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   projects,
   actions,
   restoreFocusRef,
+  onInternalNav,
 }) {
   const importSources = projectQueries.importSources.useQuery(Boolean(menu && item && menu.kind === 'app'))
   const projectAction = projectSourceAction(projects, importSources.data, menu?.kind, menu?.id)
@@ -1940,9 +1975,15 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const archived = kind === 'chat' && !!item?.archived_at
   const name = item ? (kind === 'chat' ? item.title : item.name) : ''
   const label = item ? itemDisplayName(kind, name) : ''
+  const extras = useAppExtras().actions(kind)
+  const [opened, setOpened] = useState(null)
+  // Its window covers whatever it opens, so opening something closes it.
+  const leaveExtra = useCallback((...target) => { setOpened(null); onInternalNav(...target) }, [onInternalNav])
 
   return (
-    <DrawerItemActionMenu
+    <><DrawerItemActionMenu
+      extras={extras}
+      onOpenExtra={extra => setOpened({ extra, item: { kind, id: String(id), name: label } })}
       open={Boolean(menu && item)}
       itemKind={kind}
       itemName={label}
@@ -1967,5 +2008,6 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onDelete={() => actions.remove(kind, id)}
       onDeleteData={() => actions.removeData(id)}
     />
+    {opened && <ExtraSheet scope="window" place={opened.item.kind} {...opened} onInternalNav={leaveExtra} onClose={() => setOpened(null)} />}</>
   )
 })

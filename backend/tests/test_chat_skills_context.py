@@ -258,6 +258,9 @@ def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
           "and say so") in asking
   assert "An approval, restart or secret is settled only by the owner, never by you" in asking
   assert "includes a **Not now** choice." in asking
+  # An ordinary card cannot be spent on a pull request's status, so the owner would be asked twice.
+  assert ("only the card `github-workflows` makes (\"Chat-approved actions\") can be applied, "
+          "so read it first and never write your own") in asking
   assert ("After a decline, release its claim with `finish_agent_work(..., release=true)`; "
           "a withdrawal releases it for you") in asking
   # Policy the tool description no longer repeats.

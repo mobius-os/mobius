@@ -15,10 +15,11 @@ test('accepted deferred steers leave the queue and appear inline immediately', (
     /pendingQueue\.promoteManyByCid\(consumePendingCids\)/,
     'starting a steer must not mutate the durable queue merely to hide its tray rows',
   )
+  const acceptedAt = source.indexOf(
+    "if (result?.status === 'steered') {", source.indexOf('async function steerRowsImpl'))
+  assert.ok(acceptedAt >= 0, 'expected the accepted-steer branch')
   const deferred = source.slice(
-    source.indexOf('if (result.cut_deferred) {', source.indexOf('async function steerRowsImpl')),
-    source.indexOf('} else if (', source.indexOf('if (result.cut_deferred) {', source.indexOf('async function steerRowsImpl'))),
-  )
+    acceptedAt, source.indexOf("if (result?.status !== 'steered') {", acceptedAt))
   assert.doesNotMatch(
     deferred,
     /releaseSteerReservation|hydrate|promote|cancelByCid/,
@@ -82,7 +83,7 @@ test('a steer request disables sibling row actions until it settles', () => {
   assert.match(source, /const \[steerBusy, setSteerBusy\] = useState\(false\)/)
   assert.match(source, /handlingSteerRef\.current = true\s+setSteerBusy\(true\)/)
   assert.match(source, /handlingSteerRef\.current = false\s+setSteerBusy\(false\)/)
-  assert.match(source, /steerBusy=\{steerBusy\}/,
+  assert.match(source, /steerBusy=\{steerBusy\b/,
     'the queued tray should receive the in-flight state for its row buttons')
 })
 

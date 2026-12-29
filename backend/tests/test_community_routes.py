@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import io
 import json
 import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -73,7 +74,7 @@ async def test_store_github_identity_is_empty_when_contribute_is_disconnected(mo
 def test_store_github_surface_requires_both_app_grants(
   client, db, owner_token, monkeypatch,
 ):
-  from app.auth import create_access_token
+  from test_app_fixtures import mint_app_token
 
   app = models.App(
     name="Store-shaped caller",
@@ -90,9 +91,7 @@ def test_store_github_surface_requires_both_app_grants(
   )
   db.add(app)
   db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": app.id,
-  })
+  token = mint_app_token(app.id)
   headers = {"Authorization": f"Bearer {token}"}
 
   missing_github = client.get("/api/community/github-status", headers=headers)
@@ -236,7 +235,7 @@ async def test_publication_preview_asset_serves_commit_bound_bytes(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_publication_lifecycle_reads_through_identity_broker(monkeypatch):
+async def test_publication_lifecycle_reads_through_identity_broker(db, monkeypatch):
   captured = {}
 
   async def fake_request(method, path, **kwargs):
@@ -244,7 +243,7 @@ async def test_publication_lifecycle_reads_through_identity_broker(monkeypatch):
     return {"items": []}, 200, {}
 
   monkeypatch.setattr(community, "_broker_result", fake_request)
-  response = await community.list_community_publications(100, 0, None)
+  response = await community.list_community_publications(100, 0, db, None)
 
   assert response.status_code == 200
   assert captured == {
@@ -328,6 +327,89 @@ async def test_review_routes_forward_account_review_payload_and_list(
   ]
 
 
+def _commit(repo, message):
+  subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+  subprocess.run(
+    ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+     "commit", "-qm", message], check=True, capture_output=True,
+  )
+  return subprocess.run(
+    ["git", "-C", str(repo), "rev-parse", "HEAD", "HEAD^{tree}"],
+    check=True, capture_output=True, text=True,
+  ).stdout.split()
+
+
+@pytest.mark.asyncio
+async def test_publications_carry_the_accepted_tree_not_unaccepted_edits(
+  db, monkeypatch, tmp_path,
+):
+  repo = tmp_path / "pocket-list"
+  repo.mkdir()
+  subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+  (repo / "index.jsx").write_text("one")
+  accepted, accepted_tree = _commit(repo, "accepted")
+  # A later commit and an unsaved edit are drafts: publishing would send
+  # neither, so neither may count as something new to publish.
+  (repo / "index.jsx").write_text("two")
+  _commit(repo, "draft")
+  (repo / "index.jsx").write_text("three")
+  app = _local_app(db)
+  app.source_dir = str(repo)
+  app.source_commit = accepted
+  db.commit()
+
+  def row(local_app_id, status="live"):
+    return {"local_app_id": local_app_id, "status": status}
+
+  async def remote(*_args, **_kwargs):
+    return {"items": rows}, 200, {}
+
+  monkeypatch.setattr(community, "_broker_result", remote)
+
+  async def trees():
+    response = await community.list_community_publications(100, 0, db, None)
+    return [
+      item.get("accepted_tree_sha") for item in json.loads(response.body)["items"]
+    ]
+
+  rows = [
+    row("app:42:pocket-list"),
+    row("app:7:not-installed"),
+    row("not-a-local-app"),
+  ]
+  assert await trees() == [accepted_tree, None, None]
+  # A first version that waits for review or was turned down was sent too.
+  rows = [row("app:42:pocket-list", status="in_review")]
+  assert await trees() == [accepted_tree]
+  rows = [row("app:42:pocket-list", status="rejected")]
+  assert await trees() == [accepted_tree]
+  # The id now belongs to another app, or the Store holds no version.
+  rows = [row("app:42:older-app")]
+  assert await trees() == [None]
+  # Both listed at once: the installed app keeps its field in either order.
+  rows = [row("app:42:pocket-list"), row("app:42:older-app")]
+  assert await trees() == [accepted_tree, None]
+  rows.reverse()
+  assert await trees() == [None, accepted_tree]
+  for status in ("withdrawn", "failed", "listing_pending"):
+    rows = [row("app:42:pocket-list", status=status)]
+    assert await trees() == [None], status
+  # An unreadable app never costs the owner the whole list.
+  rows = [row("app:42:pocket-list")]
+
+  def refused(*_args, **_kwargs):
+    raise PermissionError("not allowed")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(community_publish.app_git, "is_repo", refused)
+    assert await trees() == [None]
+  with monkeypatch.context() as patch:
+    patch.setattr(community_publish.subprocess, "run", refused)
+    assert await trees() == [None]
+  shutil.rmtree(repo / ".git")
+  assert await trees() == [None]
+
+
 @pytest.mark.asyncio
 async def test_editorial_routes_forward_bounded_hosted_feed_contract(monkeypatch):
   calls = []
@@ -381,7 +463,7 @@ async def test_editorial_routes_forward_bounded_hosted_feed_contract(monkeypatch
 
 @pytest.mark.asyncio
 async def test_authoritative_live_state_reconciles_only_an_older_local_journal(
-  monkeypatch,
+  db, monkeypatch,
 ):
   journal = community_publish.new_publication_journal(
     local_app_id="app:42:pocket-list",
@@ -407,14 +489,14 @@ async def test_authoritative_live_state_reconciles_only_an_older_local_journal(
     return {"items": [remote]}, 200, {}
 
   monkeypatch.setattr(community, "_broker_result", older_remote)
-  pending = await community.list_community_publications(100, 0, None)
+  pending = await community.list_community_publications(100, 0, db, None)
   assert json.loads(pending.body)["items"][0]["status"] == "listing_pending"
   saved = community_publish.read_publication_journal("app:42:pocket-list")
   assert saved is not None
 
   saved.admission_commit_sha = "d" * 40
   community_publish.write_publication_journal(saved)
-  live = await community.list_community_publications(100, 0, None)
+  live = await community.list_community_publications(100, 0, db, None)
   assert json.loads(live.body)["items"][0]["status"] == "live"
   assert community_publish.read_publication_journal("app:42:pocket-list") is None
 
@@ -1353,7 +1435,7 @@ async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
     {"status": "rejected", "commit_sha": "f" * 40, "version": "1.1.0", "note": "It does not start."},
     None,
   ):
-    listed = await community.list_community_publications(100, 0, None)
+    listed = await community.list_community_publications(100, 0, db, None)
     assert json.loads(listed.body)["items"] == [registry]
 
 
@@ -1445,7 +1527,7 @@ async def test_retryable_host_failure_survives_reload_and_resumes_without_republ
     )
 
   monkeypatch.setattr(community, "_broker_result", unavailable_registry)
-  publication_state = await community.list_community_publications(100, 0, None)
+  publication_state = await community.list_community_publications(100, 0, db, None)
   payload = json.loads(publication_state.body)
   assert payload["items"][0]["status"] == "listing_pending"
   assert payload["items"][0]["repository_url"] == "https://github.com/octo-owner/pocket-list"

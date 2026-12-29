@@ -4,7 +4,6 @@ import re
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
 
 from app import models
 from app.chat_event_sink import _pause_note
@@ -12,7 +11,6 @@ from app.chat_writer import (
   ChatWriterActor, FinishRun, RecoverWedgedRun, StartTurn, create_chat,
 )
 from app.database import SessionLocal
-from app.schema_migrations import _add_run_end_reason
 
 APP = Path(__file__).resolve().parents[1] / "app"
 
@@ -105,15 +103,3 @@ def test_every_reason_the_code_writes_is_in_the_shared_vocabulary():
   assert written, "no end_reason literals found"
   assert written <= models.RUN_END_REASONS, written - models.RUN_END_REASONS
   assert {"owner_input", "activation", "superseded", "server_restart"} <= written
-
-
-def test_migration_adds_the_column_once_to_an_existing_database(tmp_path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE chat_runs (id VARCHAR(64) PRIMARY KEY, status VARCHAR(16))"))
-    conn.execute(text("INSERT INTO chat_runs VALUES ('old', 'interrupted')"))
-  _add_run_end_reason(eng)
-  _add_run_end_reason(eng)
-  assert "end_reason" in {c["name"] for c in inspect(eng).get_columns("chat_runs")}
-  with eng.connect() as conn:
-    assert conn.execute(text("SELECT end_reason FROM chat_runs")).scalar() is None

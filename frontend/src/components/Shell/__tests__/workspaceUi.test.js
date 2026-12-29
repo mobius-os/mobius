@@ -99,8 +99,8 @@ test('the canonical workspace snapshot survives a closed PWA relaunch', () => {
   assert.match(shell, /const tabStorage = isSharedBrowserAccess \? sharedWorkspaceStorage : sessionStore\(\)/)
   assert.match(
     shell,
-    /useWorkspaceSession\(\{\s*storage: workspaceStorage,\s*legacyStorage: sharedBrowserAccess \? null : tabStorage,\s*recoveringFromCrash,\s*\}\)/,
-    'owner durability and one-time migration remain canonical; guest storage is separate',
+    /useWorkspaceSession\(\{\s*storage: workspaceStorage,\s*recoveringFromCrash,\s*\}\)/,
+    'owner durability is canonical; guest storage is separate',
   )
   assert.doesNotMatch(
     shell,
@@ -572,7 +572,7 @@ test('the brand logo img is pointer-inert so a hold never raises the native imag
   assert.match(logoRule, /user-select:\s*none/)
   assert.match(logoRule, /-webkit-user-select:\s*none/)
   // The element itself is not draggable (kills the drag-image path).
-  assert.match(shellBrand, /<img\s+className="shell__logo"[\s\S]*?draggable=\{false\}[\s\S]*?\/>/)
+  assert.match(shellBrand, /<MobiusLogo\s+className="shell__logo"[\s\S]*?draggable=\{false\}[\s\S]*?\/>/)
   // The button suppresses the native contextmenu for a FRESH touch/pen press —
   // recent pointer provenance, not merely a live press — closing the timing race
   // that leaked the native image menu just after a completed hold, while letting
@@ -657,12 +657,10 @@ test('one held drawer-row gesture resolves menu, reorder, or workspace drag', ()
     /sourceKind === 'drawer' && e\.pointerType !== 'mouse'\) return/,
     'touch drawer rows must remain available to the workspace drag controller',
   )
-  assert.match(dragBinding, /\}, PRESS_DRAG_HOLD_MS\)/,
-    'tabs and drawer rows share one first hold stage — no divergent tab timing')
+  assert.match(dragBinding, /holdTimer = setTimeout\(\(\) => \{[\s\S]*?\}, PRESS_HOLD_MS\)/,
+    'tabs and drawer rows share one hold — no divergent tab timing')
   assert.doesNotMatch(dragBinding, /TAB_HOLD_MS/,
     'the separate longer tab hold is gone; a short hold moves a tab too')
-  assert.match(dragBinding, /PRESS_MENU_HOLD_MS - PRESS_DRAG_HOLD_MS/,
-    'one sequential timer owns both hold stages for drawer rows and tabs')
   assert.match(dragBinding, /drawerRowMoveIntent\(dx, dy, \{[\s\S]*?held,[\s\S]*?isTouch,[\s\S]*?data-pinned-key/,
     'one pure decision boundary owns the held row directions')
   assert.match(dragBinding, /intent === 'reorder'[\s\S]*?beginReorder/,
@@ -679,18 +677,18 @@ test('one held drawer-row gesture resolves menu, reorder, or workspace drag', ()
     'raw zoom-sensitive rectangle coordinates cannot own the drawer exit threshold')
   assert.doesNotMatch(dragBinding, /sourceKind === 'drawer' && drawerOpenRef\.current[\s\S]{0,160}?glided/,
     'drawer-session behavior must not depend on a render-world ref that can change before the drawer DOM leaves')
-  assert.match(dragBinding, /const point = \{ \.\.\.lastPoint \}[\s\S]*?menuOpened = true[\s\S]*?handler\.openMenu\(point\)/,
-    'a stationary long hold opens actions before release')
-  assert.doesNotMatch(dragBinding, /const point = \{ \.\.\.lastPoint \}[\s\S]{0,120}?cleanup\(/,
+  assert.match(dragBinding, /closeHeldMenu = openHeldMenu\(\{ \.\.\.lastPoint \}\)\s*\}, PRESS_HOLD_MS\)/,
+    'a stationary hold opens actions before release')
+  assert.doesNotMatch(dragBinding, /const openHeldMenu = [\s\S]{0,600}?cleanup\(/,
     'selection suppression must stay active while the opening contact is still down')
   const drawerPointerUp = dragBinding.match(/const onUp = \(ev\) => \{[\s\S]*?\n      \}/)?.[0] || ''
   assert.doesNotMatch(drawerPointerUp, /openMenu/,
     'releasing a shorter stationary hold remains a normal tap')
-  assert.match(drawerPointerUp, /if \(menuOpened\)[\s\S]*?cleanup\(\{ suppressClick: true \}\)/,
+  assert.match(drawerPointerUp, /if \(closeHeldMenu\)[\s\S]*?cleanup\(\{ suppressClick: true \}\)/,
     'the menu-opening gesture restores selection only when its pointer ends')
-  assert.match(dragBinding, /const openTabMenu = openTabMenuAtRef\?\.current[\s\S]*?openTabMenu\(point\.x, point\.y, tabFromKey\(key\), paneId\)/,
+  assert.match(dragBinding, /const tabMenu = tabMenuGestureRef\?\.current[\s\S]*?tabMenu\.openAt\(point\.x, point\.y, tabFromKey\(key\), paneId\)/,
     'a stationary tab hold opens actions from the shared hold timer, while still held')
-  assert.doesNotMatch(drawerPointerUp, /openTabMenuAtRef/,
+  assert.doesNotMatch(drawerPointerUp, /tabMenuGestureRef/,
     'releasing a tab hold no longer opens actions — the hold timer does, like the drawer')
   assert.match(
     dragBinding,
@@ -847,23 +845,27 @@ test('the pane focus action stays compact at the far edge and reachable on overf
     'the control should not compensate for padding owned by its strip')
 })
 
-test('navigation surfaces keep the brand close path while the workspace is inert', () => {
+test('navigation surfaces keep the brand close path while the workspace is out of reach', () => {
   const header = shell.match(/<header className="shell__bar"[^>]*>/)?.[0] || ''
-  assert.doesNotMatch(header, /inert=/)
+  assert.doesNotMatch(header, /inert=|data-behind-drawer|aria-hidden/)
   assert.match(shell, /const modalDrawerOpen = !persistentDrawer && drawerOpen/)
   assert.doesNotMatch(shell, /const modalDrawerOpen = .*apps/,
     'the canonical Apps tab is workspace content, not a modal navigation surface')
   assert.match(
     shell,
-    /<main\s+[\s\S]*?className=\{`shell__content\$\{shellTabStripVisible[\s\S]*?inert=\{modalDrawerOpen\}/,
+    /<main\s+[\s\S]*?className=\{`shell__content\$\{shellTabStripVisible[\s\S]*?data-behind-drawer=""\s+aria-hidden=\{modalDrawerOpen \|\| undefined\}/,
+    'the scrim takes pointers, aria-hidden screen readers, and useKeyboardBarrier the keyboard',
   )
+  assert.doesNotMatch(shell, /inert=\{modalDrawerOpen/,
+    'inert is inherited: opening the drawer must not restyle every open chat')
+  assert.match(drawer, /useKeyboardBarrier\(behindDrawer, open \? focusDrawer : undefined\)/)
   assert.match(shellBrand, /aria-expanded=\{navigationOpen\}/)
   assert.match(shell, /drawerOpen \? closeDrawer\(\) : openDrawer\(\)/)
 })
 
 test('the Apps tab never disables the mobile drawer layered above it', () => {
   assert.doesNotMatch(drawer, /drawer__body" inert=/,
-    'workspace content is inert while the drawer is open; the drawer must stay interactive')
+    'workspace content is out of reach while the drawer is open; the drawer must stay interactive')
   assert.doesNotMatch(drawer, /interactionLocked \|\| appsActive/,
     'Apps is a tab underneath navigation, not a modal owner of Escape')
   assert.match(drawer, /appsViewActive=\{activeView === 'apps'\}/,
@@ -1026,16 +1028,16 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
   assert.match(
     drawerCss,
-    /\n\.drawer__row--project-owned\.drawer__row--active \{[^}]*background:\s*var\(--drawer-selected\);\s*background-clip: padding-box;/,
+    /\n\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\) \{[^}]*background:\s*var\(--drawer-selected\);\s*background-clip: padding-box;/,
   )
   assert.match(
     drawerCss,
-    /\.drawer__row--project-owned\.drawer__row--active \.drawer__item\s*\{[\s\S]*?background:\s*transparent/,
+    /\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\) \.drawer__item\s*\{[\s\S]*?background:\s*transparent/,
   )
 })
 
-test('a selected Recent is a full-contrast title on the composer pigment with a one-pixel rim, with no accent or weight change', () => {
-  const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
+test('a selected Recent, or one whose menu is open, is a full-contrast title on the composer pigment with a one-pixel rim, with no accent or weight change', () => {
+  const active = drawerCss.match(/\n\.drawer__item:is\(\.drawer__item--active, \[data-menu-open\]\) \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
   // Selection and unread state change ink, never weight, so a title keeps its width.
   assert.doesNotMatch(drawerCss, /(drawer__item--active|drawer__row--active|drawer__item-text--unread)[^{]*\{[^}]*font-weight/)
@@ -1049,7 +1051,7 @@ test('a selected Recent is a full-contrast title on the composer pigment with a 
   assert.equal(fill, indexCss.match(/--composer-fill: ([^;]+);/)?.[1])
   // The rim traces the padding box's 10px-by-8px corner, so pigment and rim
   // are one rounded shape.
-  const paint = drawerCss.match(/\.drawer__row--project-owned\.drawer__row--active::before \{([^}]+)\}/)?.[1] || ''
+  const paint = drawerCss.match(/\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\)::before \{([^}]+)\}/)?.[1] || ''
   assert.match(paint, /inset: 0;/)
   assert.match(paint, /border-radius: 10px \/ 8px;/)
   assert.doesNotMatch(paint, /background/, 'the rim never paints a second fill')
@@ -1083,14 +1085,14 @@ test('a selected Recent is a full-contrast title on the composer pigment with a 
   assert.match(drawerCss, /@media \(min-width: 1024px\) \{[\s\S]*?\.drawer__item,\s*\.drawer__item--new \{\s*min-height: 40px;\s*padding: 0 11px;/)
   // Hover fills set only the colour: the background shorthand would reset the
   // clip and paint over the gutters.
-  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover', '.drawer__row--project-owned:not(.drawer__row--active):hover']) {
-    const hover = drawerCss.match(new RegExp(`${selector.replace(/[.()]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
+  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover', '.drawer__row--project-owned:not(.drawer__row--active, :has(> [data-menu-open])):hover']) {
+    const hover = drawerCss.match(new RegExp(`${selector.replace(/[.()[\]]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
     assert.match(hover, /background-color: var\(--surface\);/, selector)
     assert.doesNotMatch(hover, /background:/, selector)
   }
   // It is declared after the pointer hover rule with the same specificity, so
   // hovering the selected row never swaps its fill for the hover fill.
-  assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))
+  assert.ok(drawerCss.indexOf('\n.drawer__item:is(.drawer__item--active, [data-menu-open]) {') > drawerCss.indexOf('.drawer__item:hover {'))
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
   // Forced colours paint transparent borders: the gutters are hidden on the
   // canvas and the forced ::before rim alone marks the selection.
@@ -1203,7 +1205,7 @@ test('drawer row actions have one opening path without a custom touch hold', () 
   assert.match(drawer, /onContextMenu=\{openItemMenu\}/)
   assert.match(itemMenuGestures, /onContextMenu: openItemMenu,/,
     'app cards and drawer rows must share one semantic opening function')
-  assert.match(drawer, /\} = useItemMenuGestures\(openItemMenuAt\)/)
+  assert.match(drawer, /\} = useItemMenuGestures\(openItemMenuAt, /)
   assert.match(itemMenuGestures, /if \(suppressTouchContextMenu\(event\)\) return/,
     'native touch contextmenu must never pre-empt the shared held gesture')
   assert.doesNotMatch(
@@ -1220,7 +1222,7 @@ test('drawer row actions have one opening path without a custom touch hold', () 
     'drawer rows rely on platform long-press feedback instead of adding a second vibration')
 })
 
-test('both context menus dismiss without stealing the destination press, including app frames', () => {
+test('a press beside a context menu only closes it, including over app frames', () => {
   // The tab menu's side is mounted in tabMenu.test.js.
   assert.match(drawerItemActionMenu, /useContextMenuOutsideDismiss\(\{[\s\S]*?open,[\s\S]*?menuRef,[\s\S]*?onDismiss: closeFromOutside/)
   assert.match(
@@ -1228,7 +1230,10 @@ test('both context menus dismiss without stealing the destination press, includi
     /const closeFromOutside = useCallback\(\(\) => \{[\s\S]*?pointerOwnerRef\.current = \{ press: null, clickAction: null \}[\s\S]*?restoreOnCloseRef\.current = false[\s\S]*?onClose\(\)/,
     'outside dismissal retires stale activation ownership and does not restore focus over the destination',
   )
-  assert.match(contextMenuOutsideDismiss, /document\.addEventListener\('pointerdown', dismissFromOutsidePointer, true\)/)
+  for (const layer of [drawerCss.match(/@media \(pointer: coarse\) \{\s*\.drawer__item-action-layer[^}]*\}/)?.[0],
+    css.match(/@media \(pointer: coarse\) \{\s*\.workspace__menu-layer[^}]*\}/)?.[0]]) {
+    assert.match(layer || '', /pointer-events: auto/, 'on touch, the layer keeps the press out of an app frame')
+  }
   assert.match(contextMenuOutsideDismiss, /menuRef\.current\?\.contains\(event\.target\)/)
   assert.match(contextMenuOutsideDismiss, /window\.addEventListener\('blur', dismissFromFrameFocus, true\)/)
   assert.match(contextMenuOutsideDismiss, /document\.activeElement\?\.tagName === 'IFRAME'/,
@@ -1246,19 +1251,29 @@ test('a secondary-button release cannot immediately select a flipped drawer menu
   assert.match(itemMenuGestures, /timer = setTimeout\(cleanup, 1500\)/)
 })
 
+test('closing the held menu does not cancel the reorder it hands over to', () => {
+  // A capturing window listener hears every element blur; only the window's own
+  // blur may end the drag.
+  assert.match(drawer, /window\.addEventListener\('blur', forceFinish\)/)
+})
+
+test('a pin dragged out of the list restores the list before the workspace drag takes over', () => {
+  assert.match(drawer, /if \(leavesDrawer\?\.\(moveEvent\)\) \{[\s\S]*?forceFinish\(\)\s+placeOutside\(moveEvent\)\s+return/)
+})
+
 test('launcher cards and drawer rows share the stationary menu threshold', () => {
   const dragImports = itemMenuGestures.match(
     /import \{([\s\S]*?)\} from '\.\.\/Shell\/dragController\.js'/,
   )?.[1] || ''
-  assert.match(dragImports, /PRESS_MENU_HOLD_MS/)
+  assert.match(dragImports, /PRESS_HOLD_MS/)
   assert.match(dragImports, /PRE_HOLD_MOVE_PX/)
-  assert.match(itemMenuGestures, /\}, PRESS_MENU_HOLD_MS\)/)
-  assert.match(itemMenuGestures, /> PRE_HOLD_MOVE_PX/)
-  assert.match(dragBinding, /\}, PRESS_DRAG_HOLD_MS\)/,
-    'the drag stage timing is shared across drawer rows and tabs')
+  assert.match(itemMenuGestures, /\}, PRESS_HOLD_MS\)/)
+  assert.match(itemMenuGestures, /endPulse \? HELD_MOVE_PX : PRE_HOLD_MOVE_PX/)
+  assert.match(dragBinding, /holdTimer = setTimeout\(\(\) => \{[\s\S]*?\}, PRESS_HOLD_MS\)/,
+    'the hold timing is shared across drawer rows and tabs')
   assert.doesNotMatch(
     drawer.match(/function beginPinnedReorder\([\s\S]*?\n  function onRowPointerDown/)?.[0] || '',
-    /PRESS_(?:DRAG|MENU)_HOLD_MS/,
+    /PRESS_HOLD_MS/,
     'the shared controller, not the reorder implementation, owns hold timing',
   )
   assert.doesNotMatch(drawer, /520/)
@@ -1377,7 +1392,7 @@ test('the builder preview cannot outlive its drag session past one visibility bo
   // guards keep it bounded:
   // (1) SOURCE — pagehide joins the per-session teardown, so a BFCache freeze that
   //     fires no pointercancel/blur/visibilitychange still cancels the drag.
-  assert.match(dragBinding, /const onPageHide = \(\) => cleanup\(\{ suppressClick: menuOpened \|\| armed \|\| scrolling \}\)/)
+  assert.match(dragBinding, /const onPageHide = \(\) => cleanup\(\{ suppressClick: ownsRelease\(\) \}\)/)
   assert.match(dragBinding, /window\.addEventListener\('pagehide', onPageHide\)/)
   assert.match(dragBinding, /window\.removeEventListener\('pagehide', onPageHide\)/)
   // (2) BACKSTOP — a persistent foreground reconcile force-cleans any session still

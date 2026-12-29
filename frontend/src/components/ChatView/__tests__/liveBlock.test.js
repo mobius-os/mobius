@@ -2,8 +2,10 @@
    real browser is in tests/live-blocks.spec.mjs. */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import vm from 'node:vm'
 import { withoutViews } from '../markdown/replyViews.js'
-import { LIVE_HEIGHT, liveBlockFromToken, liveDocument, liveReport, watchTextBoxLeft } from '../markdown/liveBlock.js'
+import { LIVE_HEIGHT, liveBlockFromToken } from '../markdown/liveBlock.js'
+import { liveDocument, liveReport, watchTextBoxLeft } from '../markdown/liveDocument.js'
 
 const token = (lang, text = '<p>Hi</p>') => ({ type: 'code', lang, text })
 const policy = html => /Content-Security-Policy" content="([^"]*)"/.exec(html)[1]
@@ -25,17 +27,47 @@ test('a block may load nothing, except the 3D library when it uses it', () => {
   assert.ok(scene.indexOf('src="https://mobius.test/assets/three.js"') < scene.indexOf('new THREE.Scene'))
 })
 
+test('a block taller or wider than its frame scrolls without drawing a scrollbar', () => {
+  const html = liveDocument('<p>Hi</p>')
+  assert.match(html, /\*\{[^}]*scrollbar-width:none/)
+  assert.match(html, /::-webkit-scrollbar\{display:none\}/)
+})
+
 test('a report is a bounded height, an error, or text for the message box', () => {
-  assert.deepEqual(liveReport({ mobiusLive: { height: 9e9 } }), { height: LIVE_HEIGHT.max })
-  assert.deepEqual(liveReport({ mobiusLive: { height: 0 } }), { height: LIVE_HEIGHT.min })
+  assert.deepEqual(liveReport({ mobiusLive: { height: 9e9 } }), { height: LIVE_HEIGHT.max, opening: false })
+  assert.deepEqual(liveReport({ mobiusLive: { height: 0, opening: true } }), { height: LIVE_HEIGHT.min, opening: true })
   assert.deepEqual(liveReport({ mobiusLive: { draft: 'Use 5%', key: '7' } }, '7'), { draft: 'Use 5%' })
   assert.equal(liveReport({ mobiusLive: { draft: 'Use 5%', height: 40 } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { entered: true, key: '7' } }, '7'), { entered: true })
   assert.equal(liveReport({ mobiusLive: { entered: true } }, '7'), null)
+  assert.deepEqual(liveReport({ mobiusLive: { touched: true, key: '7' } }, '7'), { touched: true })
+  assert.equal(liveReport({ mobiusLive: { touched: true } }, '7'), null)
+  assert.deepEqual(liveReport({ mobiusLive: { input: { type: 'touch', touches: 1 }, key: '7' } }, '7'), { input: { type: 'touch', touches: 1 } })
+  assert.equal(liveReport({ mobiusLive: { input: { type: 'wheel', deltaY: 9 } } }, '7'), null)
+  assert.equal(liveReport({ mobiusLive: { input: { type: 'click' }, key: '7' } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { error: 'x is not defined' } }), { error: 'x is not defined' })
   for (const data of [null, {}, { mobiusLive: 'x' }, { mobiusLive: { draft: ' ', key: undefined } }, { mobiusLive: { height: '40' } }]) {
     assert.equal(liveReport(data), null)
   }
+})
+
+test('fingers on a block are counted by the browser, whatever its own code makes of them', () => {
+  const heard = {}
+  const told = []
+  const frame = vm.createContext({
+    document: { currentScript: { remove() {} }, hasFocus: () => true }, performance, setTimeout, getComputedStyle: () => ({}),
+    parent: { postMessage: data => told.push(liveReport(data, '7')) },
+    addEventListener: (type, run) => { (heard[type] ||= []).push(run) },
+  })
+  vm.runInContext(`class TouchList { #n; constructor(n) { this.#n = n } get length() { return this.#n } }
+    class TouchEvent { #n; isTrusted = true; constructor(n) { this.#n = n } get touches() { return new TouchList(this.#n) } }
+    Object.assign(globalThis, { TouchList, TouchEvent })`, frame)
+  vm.runInContext(/<script>([\s\S]*?)<\/script>/.exec(liveDocument('', { key: '7' }))[1], frame)
+  vm.runInContext("Object.defineProperty(TouchEvent.prototype, 'touches', { get: () => ({ length: 1 }) })", frame)
+  const touch = (type, count) => { for (const run of heard[type]) run(vm.runInContext(`new TouchEvent(${count})`, frame)) }
+  touch('touchstart', 1)
+  touch('touchend', 0)
+  assert.deepEqual(told, [{ input: { type: 'touch', touches: 1 } }, { input: { type: 'touch', touches: 0 } }])
 })
 
 test('a frame took the keyboard when a text box lost it just now and Tab did not move it', () => {

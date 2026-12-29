@@ -97,7 +97,7 @@ function snapshotLocalDocument(doc = document) {
   const elements = []
   const nodes = Array.from(doc.querySelectorAll(INTERACTIVE_SELECTOR))
   for (const element of nodes) {
-    if (!visibleElement(element) || element.closest?.('[inert]')) continue
+    if (!visibleElement(element) || element.closest?.('[inert], [aria-hidden="true"]')) continue
     const ref = `e${elements.length + 1}`
     const rect = element.getBoundingClientRect()
     const item = {
@@ -334,32 +334,6 @@ async function executePageCommand(command) {
     return requestFrame(document.activeElement, command)
   }
   return localCommand(command)
-}
-
-export async function requestCurrentTabCapture() {
-  if (!navigator.mediaDevices?.getDisplayMedia) {
-    const error = new Error('Live screen sharing is not supported by this browser.')
-    error.name = 'NotSupportedError'
-    throw error
-  }
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: { frameRate: { ideal: 2, max: 5 } },
-    audio: false,
-    preferCurrentTab: true,
-    selfBrowserSurface: 'include',
-    surfaceSwitching: 'exclude',
-    monitorTypeSurfaces: 'exclude',
-  })
-  const video = document.createElement('video')
-  video.muted = true
-  video.playsInline = true
-  video.srcObject = stream
-  await new Promise((resolve, reject) => {
-    video.onloadedmetadata = resolve
-    video.onerror = () => reject(new Error('The shared screen could not be read.'))
-  })
-  await video.play()
-  return { stream, video }
 }
 
 function captureVideoFrame(video) {

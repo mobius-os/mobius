@@ -12,6 +12,7 @@ import { attachCleanup } from './_chatTracker.mjs'
 import { createChat, sendMessage, waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { mockPendingQuestionState } from './_mockPendingQuestion.mjs'
 import { mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -516,17 +517,20 @@ test.describe('Scroll position', () => {
       {
         role: 'assistant',
         content: textBlocks.map(block => block.content).join('\n\n'),
-        blocks: [
-          ...textBlocks,
-          {
-            type: 'tool',
-            tool: 'Bash',
-            input: 'verify keyboard scrolling',
-            output: 'done',
-            status: 'done',
-            tool_use_id: 'keyboard-scroll-tool',
-          },
-        ],
+        blocks: textBlocks,
+      },
+      { role: 'user', content: 'Scroll restore check', ts: 1700000001000 },
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [{
+          type: 'tool',
+          tool: 'Bash',
+          input: 'verify keyboard scrolling',
+          output: 'done',
+          status: 'done',
+          tool_use_id: 'keyboard-scroll-tool',
+        }],
       },
     ]
 
@@ -553,7 +557,7 @@ test.describe('Scroll position', () => {
       () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         return !!el
-          && getComputedStyle(el).visibility !== 'hidden'
+          && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
           && el.scrollHeight > el.clientHeight + 100
           && el.textContent.includes('Scroll restore paragraph 36')
       },
@@ -566,8 +570,8 @@ test.describe('Scroll position', () => {
     const initialTop = await page.evaluate(
       () => document.querySelector('[data-chat-surface="painted"] .chat__scroll')?.scrollTop ?? 0,
     )
-    // The finished reply's trailing command sits behind its one line (#2829);
-    // that line is the focusable control at the transcript's tail.
+    // The last reply is one command, folded into its block (#2829); the block's
+    // line is the focusable control at the transcript's tail.
     await page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header').focus()
     await page.keyboard.press('PageUp')
     await expect.poll(
@@ -599,7 +603,7 @@ test.describe('Scroll position', () => {
       () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         return !!el
-          && getComputedStyle(el).visibility !== 'hidden'
+          && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
           && el.scrollHeight > el.clientHeight + 100
           && el.textContent.includes('Scroll restore paragraph 36')
       },
@@ -661,7 +665,7 @@ test.describe('Scroll position', () => {
       () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         return !!el
-          && getComputedStyle(el).visibility !== 'hidden'
+          && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
           && el.scrollHeight > el.clientHeight + 100
           && el.textContent.includes('Initial follow paragraph 32')
       },
@@ -719,7 +723,7 @@ test.describe('Scroll position', () => {
       () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         return !!el
-          && getComputedStyle(el).visibility !== 'hidden'
+          && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
           && el.textContent.includes('Grown while away marker 18')
       },
       undefined,
@@ -833,7 +837,7 @@ test.describe('Scroll position', () => {
     await page.waitForFunction(
       () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-        return !!el && getComputedStyle(el).visibility !== 'hidden'
+        return !!el && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
       },
       undefined,
       { timeout: 10000 },
@@ -953,7 +957,7 @@ test.describe('Scroll position', () => {
     await page.waitForFunction(() => {
       const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
       const img = document.querySelector('[data-chat-surface="painted"] .md-image')
-      return !!el && getComputedStyle(el).visibility !== 'hidden'
+      return !!el && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
         && !!img && !!document.querySelector('[data-key="entry-anchor"]')
     }, undefined, { timeout: 10000 })
     // This fixture image sits after a deliberately tall prefix and therefore
@@ -1008,7 +1012,7 @@ test.describe('Scroll position', () => {
       const sample = () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         const target = document.querySelector('[data-key="entry-anchor"]')
-        const visible = !!el && getComputedStyle(el).visibility !== 'hidden'
+        const visible = !!el && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
         const held = !!document.querySelector('.shell__chat-view--held')
         const activeLayer = document.querySelector(
           '.shell__chat-view.shell__view--active',
@@ -1018,7 +1022,7 @@ test.describe('Scroll position', () => {
           || (() => {
             const activeScroll = activeLayer.querySelector('.chat__scroll')
             return !!activeScroll
-              && getComputedStyle(activeScroll).visibility !== 'hidden'
+              && getComputedStyle(activeScroll).clipPath === 'none' && activeScroll.checkVisibility({ checkVisibilityCSS: true })
           })()
         )
         window.__entryTrajectory.push({
@@ -1048,7 +1052,7 @@ test.describe('Scroll position', () => {
       )
       const el = painted?.querySelector('.chat__scroll')
       const target = painted?.querySelector('[data-key="entry-anchor"]')
-      return !!el && getComputedStyle(el).visibility !== 'hidden' && !!target
+      return !!el && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true }) && !!target
     }, chatId, { timeout: 5000 })
     await expect(page.locator('.shell__chat-view--held')).toHaveCount(0)
     // The saved reading position paints before the chat detail answers.
@@ -1062,7 +1066,7 @@ test.describe('Scroll position', () => {
     await page.waitForFunction(() => {
       const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
       const img = document.querySelector('[data-chat-surface="painted"] .md-image')
-      return !!el && getComputedStyle(el).visibility !== 'hidden'
+      return !!el && getComputedStyle(el).clipPath === 'none' && el.checkVisibility({ checkVisibilityCSS: true })
         && !!img?.src.includes('entry-image-return.png') && !!img.complete
         && !!document.querySelector('[data-key="entry-anchor"]')
     }, undefined, { timeout: 10000 })
@@ -1136,7 +1140,7 @@ test.describe('Enter key — desktop (no touch)', () => {
     await page.keyboard.press('Enter')
 
     // Should NOT be on empty state — message was sent.
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toBeVisible()
+    await expect(shownTranscript(page)).toBeVisible()
   })
 
   test('10c. Shift+Enter inserts newline on desktop', async ({ page }) => {
@@ -1211,7 +1215,7 @@ test.describe('Scroll after stream end', () => {
       const surface = document.querySelector('[data-chat-surface="painted"]')
       const scroll = surface?.querySelector('.chat__scroll')
       return !!scroll
-        && getComputedStyle(scroll).visibility === 'visible'
+        && getComputedStyle(scroll).clipPath === 'none' && scroll.checkVisibility({ checkVisibilityCSS: true })
         && scroll.textContent.includes('Paragraph 30.')
         && !surface.querySelector('.chat__stop')
     })).toBe(true)

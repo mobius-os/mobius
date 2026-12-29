@@ -7,7 +7,8 @@
  */
 export function chatWaitsOnOwner(chat) {
   return chat?.owner_input_kind != null
-    // Compatibility with the prior list shape during live activation.
+    // A secure input that settles clears the kind alone; a question still open
+    // on the same chat keeps it waiting.
     || chat?.pending_question_id != null
 }
 
@@ -146,9 +147,7 @@ export function ownerInputChangeFromEvent(event) {
   const hasQuestionId = Object.hasOwn(safeEvent, 'questionId')
   const inputKind = ['question', 'secure_input'].includes(safeEvent.inputKind)
     ? safeEvent.inputKind
-    // Compatibility while a new frontend and the prior backend generation can
-    // briefly overlap during a live platform update.
-    : hasQuestionId && safeEvent.questionId ? 'question' : null
+    : null
   return {
     kind: inputKind,
     ...(hasQuestionId ? { questionId: safeEvent.questionId || null } : {}),
@@ -160,12 +159,21 @@ export function withChatOwnerInput(
   chatId,
   { kind = null, questionId } = {},
 ) {
-  return withChatListRowPatch(rows, chatId, {
+  const change = {
     owner_input_kind: kind,
     ...(questionId !== undefined
       ? { pending_question_id: questionId || null }
       : {}),
-  })
+  }
+  const row = rows?.find?.(item => String(item?.id) === String(chatId))
+  // The handoff marks the row on its own, so it goes with the card that set it.
+  // One the row's card did not set (a blocked Wait, say) is not this event's to
+  // clear. The row read that follows brings the real one either way.
+  if (row?.handoff?.kind === 'owner_input'
+    && chatWaitsOnOwner(row) && !chatWaitsOnOwner({ ...row, ...change })) {
+    change.handoff = { kind: 'none', reason: null }
+  }
+  return withChatListRowPatch(rows, chatId, change)
 }
 
 export function withChatRename(rows, chatId, { title, updatedAt, activityAt } = {}) {

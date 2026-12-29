@@ -68,6 +68,7 @@ EventType = Literal[
   "thinking",
   "thinking_final",
   "text_boundary",
+  "context_compacting",
   "context_compacted",
   "context_usage",
   "tool_start",
@@ -260,8 +261,9 @@ def _persisted_block(block: dict) -> dict:
 
 # Event types that begin (or belong to) a DIFFERENT visible content block and
 # therefore legitimately END a trailing thinking run. This is EXACTLY the set of
-# branches below that APPEND a new sibling block: text, text_final, text_boundary,
-# context_compacted, tool_start, error, question, secure_input_request.
+# branches below that can APPEND a new sibling block: text, text_final, text_boundary,
+# context_compacting, context_compacted, tool_start, error, question,
+# secure_input_request.
 #
 # Every OTHER event type must be TRANSPARENT to thinking coalescing:
 #  - Bookkeeping events such as
@@ -279,6 +281,7 @@ _THINKING_INTERRUPTING_TYPES: frozenset[str] = frozenset({
   "text",
   "text_final",
   "text_boundary",
+  "context_compacting",
   "context_compacted",
   "tool_start",
   "question",
@@ -1322,13 +1325,26 @@ def process_event(event: dict, assistant_blocks: list) -> bool:
       return True
     return changed
 
-  if event_type == "context_compacted":
+  if event_type in ("context_compacting", "context_compacted"):
     # Provider-native compaction is a chronological product event, not tool
     # activity and not the readable cross-provider handoff summary stored as a
     # top-level ``kind=compaction`` message. Keep a deliberately small block so
     # it survives live snapshots, final persistence, and compact transcript
     # reads without pretending the provider exposed its private summary.
+    #
+    # Compacting takes many seconds, so its start opens the block as running
+    # and its end settles that same block. A provider that reports only the
+    # end appends a settled one.
+    if event_type == "context_compacted":
+      opened = next((
+        block for block in reversed(assistant_blocks)
+        if block.get("type") == "context_compaction"
+      ), None)
+      if opened is not None and opened.pop("status", None) == "running":
+        return True
     block = {"type": "context_compaction"}
+    if event_type == "context_compacting":
+      block["status"] = "running"
     provider = event.get("provider")
     if isinstance(provider, str) and provider in PROVIDERS:
       block["provider"] = provider
@@ -1570,6 +1586,27 @@ def build_assistant_message(
   }
 
 
+def _drop_cut_off_compaction(assistant_blocks: list) -> None:
+  """Remove a compaction the end of its reply cut off.
+
+  A restart or Stop can land while the provider is still compacting. That
+  compaction never took effect and the next run starts it over, so keeping its
+  marker would report one that did not happen, next to the real one. Work after
+  it proves it ended, even when its end was never reported. One that finished
+  just as its turn ended, before the report arrived, is dropped too.
+  """
+  tail = len(assistant_blocks)
+  while tail and assistant_blocks[tail - 1].get("type") == "error":
+    tail -= 1
+  if tail and _is_running_compaction(assistant_blocks[tail - 1]):
+    del assistant_blocks[tail - 1]
+
+
+def _is_running_compaction(block: dict) -> bool:
+  return (block.get("type") == "context_compaction"
+          and block.get("status") == "running")
+
+
 def blocks_have_renderable_content(assistant_blocks: list) -> bool:
   """True when the blocks carry something worth sealing as a message.
 
@@ -1578,11 +1615,12 @@ def blocks_have_renderable_content(assistant_blocks: list) -> bool:
   the internal `text_boundary` marker). Sealing that produces a stray empty
   assistant message sitting before the steered user row, which reads as an
   orphaned fragment (card 166). A single REAL token ("I ") IS renderable and
-  is kept; any non-text block (tool/question/error) is always renderable.
+  is kept; a compaction still running is dropped at the seal, so it does not
+  count; any other non-text block (tool/question/error) is always renderable.
   """
   for blk in assistant_blocks or []:
     btype = blk.get("type")
-    if btype == "text_boundary":
+    if btype == "text_boundary" or _is_running_compaction(blk):
       continue
     if btype == "text":
       if str(blk.get("content") or "").strip():
@@ -1593,16 +1631,19 @@ def blocks_have_renderable_content(assistant_blocks: list) -> bool:
 
 
 def finalize_blocks(assistant_blocks: list) -> None:
-  """Force-completes running tools and removes unused internal markers."""
+  """Settles running tools; removes cut-off compactions and internal markers."""
   assistant_blocks[:] = [
     _persisted_block(blk)
     for blk in assistant_blocks
     if blk.get("type") != "text_boundary"
   ]
+  _drop_cut_off_compaction(assistant_blocks)
   for blk in assistant_blocks:
     if (blk.get("type") == "tool"
         and blk.get("status") == "running"):
       blk["status"] = "done"
+    if blk.get("type") == "context_compaction":
+      blk.pop("status", None)
     if (
       blk.get("type") == "secure_input"
       and blk.get("status") in {"pending", "filled", "consuming"}

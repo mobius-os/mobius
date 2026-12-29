@@ -39,3 +39,7 @@ test('the key request card and the edit diff viewer stay out of the first paint'
     assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
   }
 })
+
+test('the live screen reader stays out of the first paint', () => {
+  assert.ok(DEFERRED_CHUNK_NAMES.includes('screenControlPage'))
+})

@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import DOMPurify from 'dompurify'
-import { Marked } from 'marked'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
@@ -13,6 +11,7 @@ import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
+import Button from '../ui/Button.jsx'
 import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import { useDiffLayout } from './DiffLayout.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, extensionOf } from './ProjectFileTree.jsx'
@@ -28,6 +27,7 @@ import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
+import { BackLink } from './BackLink.jsx'
 import CodeEditor, { loadCodeEditor } from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -60,6 +60,7 @@ import {
   PROJECT_CHANGES_ACTIVE_MS,
   nextProjectChangesDelay,
 } from '../../lib/projectChangeCadence.js'
+import ProjectMarkdown from './ProjectMarkdown.jsx'
 import ProjectPdfPreview, { PdfPages, usePdfView } from './ProjectPdfPreview.jsx'
 import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.jsx'
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
@@ -67,6 +68,7 @@ import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { highlightCode } from '../ChatView/markdown/highlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 import './ProjectSourceEditor.css'
@@ -86,7 +88,6 @@ const AFTER_SAVE_MS = 2_500
 // Highlighting/rendering the whole of a very large file janks the tab; window it
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
-const PROJECT_MARKDOWN = new Marked({ gfm: true, breaks: false })
 
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
@@ -745,10 +746,6 @@ export default function ProjectFinder({
   const htmlLike = selected && ['html', 'htm'].includes(extensionOf(selected))
   const markdownLike = selected && ['md', 'markdown'].includes(extensionOf(selected))
   const csvLike = selected && extensionOf(selected) === 'csv'
-  const markdownPreview = useMemo(() => {
-    if (fileKind !== 'text' || !markdownLike) return ''
-    return DOMPurify.sanitize(String(PROJECT_MARKDOWN.parse(content) || ''))
-  }, [content, fileKind, markdownLike])
   const csvRows = useMemo(
     () => (fileKind === 'text' && csvLike && !windowed ? parseProjectCsv(content) : []),
     [content, csvLike, fileKind, windowed],
@@ -1590,6 +1587,8 @@ export default function ProjectFinder({
 
   const hasVersioning = !!gitStatus?.available
   const canCommit = gitTotal > 0 && !readOnly && gitStatus?.repository_scope === 'project' && !!source.commitGit
+  // The conflict card's first answer is its filled button.
+  const savesMine = !!remoteChange?.unsure && !remoteChange.replaced
   // The project's changes: where its history stands, Commit, and every changed
   // file with Discard. Inside a project it is the sidebar's Changes level.
   const changesBody = (
@@ -1609,7 +1608,7 @@ export default function ProjectFinder({
       )}
       {canCommit && (
         <form className="project-finder__commit" onSubmit={commitChanges}>
-          <div><input aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</button></div>
+          <div><input className="m-input" aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><Button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</Button></div>
           {String(source.id).startsWith('member:') && <small>The owner controls publishing separately.</small>}
         </form>
       )}
@@ -1664,7 +1663,7 @@ export default function ProjectFinder({
           {changesBody}
         </details>
       )}
-      {!inProject && gitQuery.isError && <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button>}
+      {!inProject && gitQuery.isError && <Button size="sm" variant="outline" onClick={() => gitQuery.refetch()}>Retry changes</Button>}
 
       {!inProject && <div className="project-finder__bar">
         <label className="project-finder__search">
@@ -1757,7 +1756,7 @@ export default function ProjectFinder({
             <>
               <ProjectToolbar>
                 {!inProject && <>
-                  <ToolbarButton label="Back to files" Icon={ArrowLeft} action className="project-finder__pane-back" onClick={closeFileView} />
+                  <BackLink to="Files" className="project-finder__pane-back" onClick={closeFileView} />
                   <strong className="project-toolbar__title" title={selected}>{selectedName}</strong>
                 </>}
                 {(viewCount > 1 || fileView === 'changes') && <div className="project-toolbar__group" role="group" aria-label="File view">
@@ -1802,7 +1801,7 @@ export default function ProjectFinder({
                     <span>There’s no room left for collaborators’ changes, so what was typed here together is kept but not in the file. Saving puts it in the file as your change.</span>
                   </div>
                   <div>
-                    <button type="button" disabled={savingHeld} onClick={() => void saveHeld()}>{savingHeld ? 'Saving…' : 'Save it now'}</button>
+                    <Button size="sm" disabled={savingHeld} onClick={() => void saveHeld()}>{savingHeld ? 'Saving…' : 'Save it now'}</Button>
                   </div>
                 </div>
               ) : shownNotSaved && (
@@ -1832,14 +1831,15 @@ export default function ProjectFinder({
                             : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
                   </div>
                   <div>
-                    {remoteChange.unsure && !remoteChange.replaced && (
-                      <button type="button" disabled={busy || saving} onClick={saveMine}>Save mine</button>
+                    {savesMine && (
+                      <Button size="sm" disabled={busy || saving} onClick={saveMine}>Save mine</Button>
                     )}
-                    <button type="button" disabled={busy || saving} onClick={() => void saveConflictCopy()}>
+                    <Button size="sm" variant={savesMine ? 'outline' : 'filled'} disabled={busy || saving} onClick={() => void saveConflictCopy()}>
                       Keep as a new file
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
                       disabled={busy || saving}
                       onClick={() => {
                         if (!remoteChange.deleted) {
@@ -1852,7 +1852,7 @@ export default function ProjectFinder({
                       }}
                     >
                       {remoteChange.deleted ? 'Close file' : 'Load latest'}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
@@ -1863,8 +1863,8 @@ export default function ProjectFinder({
                   csvLike && fileView === 'preview' && !windowed ? (
                     <div className="project-sheet" data-editing={editing || undefined}>
                       {editing && <div className="project-sheet__toolbar" role="toolbar" aria-label="Spreadsheet actions">
-                        <button type="button" onClick={appendCsvRow}><Plus size={14} aria-hidden="true" /> Row</button>
-                        <button type="button" onClick={appendCsvColumn}><Plus size={14} aria-hidden="true" /> Column</button>
+                        <Button size="sm" variant="outline" onClick={appendCsvRow}><Plus size={14} aria-hidden="true" /> Row</Button>
+                        <Button size="sm" variant="outline" onClick={appendCsvColumn}><Plus size={14} aria-hidden="true" /> Column</Button>
                         <span>{csvRows.length > 1 ? `${csvRows.length - 1} rows` : 'No data rows'}</span>
                       </div>}
                       <div className="project-sheet__scroll">
@@ -1882,11 +1882,11 @@ export default function ProjectFinder({
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live reading preview">
                         <span>Reading view</span>
-                        <article className="project-markdown" dangerouslySetInnerHTML={{ __html: markdownPreview }} />
+                        <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                       </section>
                     </div>
                   ) : markdownLike && fileView === 'preview' ? (
-                    <div className="project-markdown__scroll"><article className="project-markdown" dangerouslySetInnerHTML={{ __html: markdownPreview }} /></div>
+                    <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                   ) : htmlLike && fileView === 'preview' && editing && !windowed ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">
@@ -1936,7 +1936,7 @@ export default function ProjectFinder({
                 ) : fileKind === 'pdf' ? (
                   <ProjectPdfPreview data={pdfData} title={selected} view={pdfView} />
                 ) : fileKind === 'binary' ? (
-                  <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><button type="button" onClick={() => downloadFile()}>Download</button></div>
+                  <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><Button variant="outline" onClick={() => downloadFile()}>Download</Button></div>
                 ) : fileKind === 'error' ? (
                   <div className="project-document__empty" role="alert"><File size={42} strokeWidth={1.4} /><h2>Couldn’t open this file</h2><p>{fileError || 'The file may have moved or become unavailable.'}</p></div>
                 ) : (
@@ -1972,7 +1972,9 @@ function countedLines(stats, clean = false) {
 function FilesAddMenu({ busy, folder, onCreate, onUpload }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
-  usePopoverDismiss(open, rootRef, useCallback(() => setOpen(false), []))
+  const close = useCallback(() => setOpen(false), [])
+  usePopoverDismiss(open, rootRef, close)
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
   const where = folder ? ` in ${folder}` : ''
   const items = [
     { id: 'file', label: `New file${where}`, Icon: FileText, onClick: () => onCreate('file') },
@@ -1985,7 +1987,7 @@ function FilesAddMenu({ busy, folder, onCreate, onUpload }) {
         <Plus size={16} aria-hidden="true" />
       </button>
       {open && (
-        <div className="project-finder__add-menu" role="menu" aria-label="Add to Files">
+        <div ref={menuRef} className="project-finder__add-menu" role="menu" aria-label="Add to Files" onKeyDown={onKeyDown}>
           {items.map(({ id, label, Icon, onClick }) => (
             <button key={id} type="button" role="menuitem" onClick={() => { setOpen(false); onClick() }}>
               <Icon size={16} aria-hidden="true" /><span>{label}</span>

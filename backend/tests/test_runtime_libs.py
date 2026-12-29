@@ -20,6 +20,7 @@ from app.app_compile_contract import (
   COMPILED_RUNTIME_BANNER,
   ROLLDOWN_WALL_LIMIT_SECS,
   mobius_runtime_path,
+  mobius_ui_path,
   rolldown_command,
   rolldown_report_contract_error,
   rolldown_runner_path,
@@ -98,11 +99,54 @@ def test_compile_command_bundles_the_complete_runtime_graph():
   assert config["runtimeInject"] == str(runtime_inject_path())
   aliases = dict(config["aliases"])
   assert aliases["mobius-runtime"] == str(mobius_runtime_path())
+  assert aliases["@mobius/ui"] == str(mobius_ui_path())
+  assert config["mobiusUi"] == str(mobius_ui_path())
   for specifier, path in runtime_library_aliases():
     assert aliases[specifier] == str(path)
   assert runtime_inject_path().is_file()
   assert rolldown_runner_path().is_file()
   assert mobius_runtime_path().is_file()
+
+
+def test_mobius_ui_kit_compiles_into_the_app_with_one_react(tmp_path):
+  """`import … from '@mobius/ui'` is bundled into the app at compile time.
+
+  The kit keeps React and the SDK icons as bare imports, so the app ends up
+  with the platform's single React rather than a second copy, and the frame
+  still fetches nothing at run time.
+  """
+  assert mobius_ui_path() == REPO_ROOT / "frontend" / "public" / "mobius-ui.js"
+  kit = mobius_ui_path().read_text()
+  assert 'from "react"' in kit and "function useState" not in kit
+
+  entry = tmp_path / "kit-app.jsx"
+  output = tmp_path / "kit-app.js"
+  report_path = tmp_path / "kit-app-meta.json"
+  entry.write_text(
+    """import { AppShell, AppHeader, Button, Card, SearchField, ListRow, List, EmptyState } from '@mobius/ui'
+
+export default function KitFixture() {
+  return (
+    <AppShell header={<AppHeader title="Kit" actions={<Button>New</Button>} />}>
+      <SearchField label="Search" />
+      <Card title="Card">Body</Card>
+      <List><ListRow title="Row" /></List>
+      <EmptyState title="Empty" />
+    </AppShell>
+  )
+}
+"""
+  )
+
+  completed = _compile(entry, output, report=report_path)
+  assert completed.returncode == 0, completed.stderr
+  report = json.loads(report_path.read_text())
+  entry_outputs = [details for details in report["outputs"] if details.get("isEntry")]
+  assert len(entry_outputs) == 1
+  assert entry_outputs[0].get("imports") == []
+  bundle = output.read_text()
+  assert ".m-app-header" in bundle, "the kit's stylesheet travels inside the app"
+  assert "mobius-ui" in bundle, "the kit's style element id is in the bundle"
 
 
 def test_compiler_prefers_the_live_frame_runtime():
@@ -248,6 +292,41 @@ export default function MarkedFixture() {
   inputs = json.loads(report_path.read_text())["inputs"]
   assert any(path.endswith("/marked/lib/marked.esm.js") for path in inputs)
   assert not any(path.endswith("/marked/lib/marked.umd.js") for path in inputs)
+
+
+def test_an_app_draws_the_shells_memory_graph_with_one_react(tmp_path):
+  """Projects and apps share one graph, from the shell's own source."""
+  graph = REPO_ROOT / "frontend" / "src" / "memoryGraph"
+  entry = tmp_path / "graph-app.jsx"
+  output = tmp_path / "graph-app.js"
+  report_path = tmp_path / "graph-app-meta.json"
+  entry.write_text(
+    """import { MemoryGraphRenderer } from '@mobius/memory-graph'
+
+export default function GraphFixture() {
+  return <MemoryGraphRenderer graphData={{ nodes: [], links: [] }} width={400} height={300} />
+}
+"""
+  )
+
+  completed = _compile(entry, output, report=report_path)
+  assert completed.returncode == 0, completed.stderr
+  report = json.loads(report_path.read_text())
+  assert str(graph / "render.jsx") in report["inputs"]
+  react = [path for path in report["inputs"] if path.endswith("/react/index.js")]
+  assert react == [str((runtime_node_path() / "react" / "index.js").resolve())]
+
+
+def test_an_app_cannot_reach_the_rest_of_the_shell_through_the_memory_graph(tmp_path):
+  entry = tmp_path / "app.jsx"
+  entry.write_text(
+    f"""import '{REPO_ROOT / "frontend" / "src" / "memoryGraph" / ".." / "App.jsx"}'
+export default function Fixture() {{ return null }}
+"""
+  )
+  completed = _compile(entry, tmp_path / "app.js")
+  assert completed.returncode != 0
+  assert "Refused" in completed.stderr
 
 
 def test_app_hosts_have_no_runtime_import_map_or_static_module_imports():

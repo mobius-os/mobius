@@ -387,6 +387,18 @@ def _open_threads(facts: dict) -> int:
   return facts.get("openThreads") or 0
 
 
+def job_busy(job) -> str:
+  """JOB_BUSY, followed by who holds the PR when the job fact was read for an agent.
+
+  Only a lookup made for an agent sets ``held_by`` (the review run, its chat
+  and how that chat releases it, or the Respond chat), so an agent can find
+  the holder. The owner's own taps read the job without it and keep the
+  plain words, as ``decide`` always does.
+  """
+  held_by = (_record(job) or {}).get("held_by")
+  return f"{JOB_BUSY} {held_by}" if held_by else JOB_BUSY
+
+
 def _job_idle(facts: dict) -> str:
   # A stalled job holds nothing: starting again (or another job) is the way out of it.
   job = _record(facts.get("job"))
@@ -649,4 +661,4 @@ def action_blocker(facts: dict, action_id: str) -> str:
   if action is None:
     role = "author" if facts.get("role") == "author" else "reviewer"
     return f"You can’t do that as the {role} of this PR."
-  return action["reason"]
+  return job_busy(facts.get("job")) if action["reason"] == JOB_BUSY else action["reason"]

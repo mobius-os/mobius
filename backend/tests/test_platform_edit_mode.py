@@ -615,6 +615,7 @@ def test_each_turn_says_it_is_off_and_nothing_while_it_is_on(chat):
   _off()
   context = platform_edit_mode.turn_context(chat.id)
   assert context.startswith("Changing Möbius itself is off on this Möbius")
+  assert "contributes.parts" in context, "an app that changes Möbius's screens too"
   assert "owner_input kind edit_mode" in context and "owner_message" in context
 
 
@@ -649,6 +650,7 @@ def test_the_guard_never_blocks_git_or_paths_outside_the_platform_tree(chat, tmp
   data = Path(get_settings().data_dir)
   for allowed in (
     _platform(".git", "mobius-overlay-candidate", "backend", "app", "main.py"),
+    str(Path(_platform()).parent / "platform-update-candidate" / "backend" / "app" / "main.py"),
     _platform(".git"),
     str(data / "apps" / "notes" / "index.jsx"),
     str(data / "shared" / "skills" / "notes.md"),

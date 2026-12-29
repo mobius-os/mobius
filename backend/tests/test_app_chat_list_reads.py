@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import event, text
 
-from app import models, schema_migrations
+from app import models
 from app.app_chat_scopes import chat_scope, chat_scope_is
 from app.chat_writer import create_chat
 from test_app_fixtures import create_local_app
@@ -39,7 +39,6 @@ def _create(client, auth, title, scope=None):
 def test_app_chat_list_never_reads_a_chat_transcript(client, owner_token, db):
   _, auth = _app_auth(client, owner_token, "transcript-free-lister")
   ids = {_create(client, auth, f"Review {n}") for n in range(3)}
-  schema_migrations._add_app_chat_list_covering_index(db.get_bind())
 
   loaded_chats = []
   chat_selects = []

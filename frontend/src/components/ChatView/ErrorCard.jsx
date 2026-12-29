@@ -8,6 +8,7 @@ import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
 import { useMinuteNow } from './countdownClock.js'
 import { providerInfoFor } from './providerRegistry.jsx'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import Notice from '../ui/Notice.jsx'
 
@@ -75,10 +76,14 @@ export function errorCardViewModel(block) {
 }
 
 // Credits belong to the provider account, which may be a shared workspace
-// someone else manages, so name it and offer both routes to a refill.
-function creditsCopy(provider) {
+// someone else manages, so name it and offer both routes to a refill, or none
+// where Möbius may not point to buying credits.
+export function creditsCopy(provider, forSale = canBuyCredits()) {
   const where = provider ? `Your ${providerInfoFor(provider).label} workspace` : 'Your workspace'
-  return `${where} is out of credits. Your progress is saved. Add credits, or ask whoever manages that workspace, then Resume.`
+  const next = forSale
+    ? 'Add credits, or ask whoever manages that workspace, then Resume.'
+    : 'Resume once it has credits again.'
+  return `${where} is out of credits. Your progress is saved. ${next}`
 }
 
 // The refusal card names only the moves this viewer is actually offered: the

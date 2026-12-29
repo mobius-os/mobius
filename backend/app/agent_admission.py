@@ -48,13 +48,17 @@ class TurnStartHold:
     self.copy_bytes = copy_bytes
 
   def copied(self) -> None:
-    """The copy is made: from now on the measured free space shows it."""
-    self.copy_bytes = 0
+    """The copy is made: from now on the measured free space shows it, and
+    the turn's agent starts."""
+    if self.copy_bytes:
+      self.copy_bytes = 0
+      self._holds._restart(self)
 
   def release(self) -> None:
     """End the hold early, for a turn that finished or failed while starting.
 
-    Idempotent; an unreleased hold still lapses after ``START_HOLD_SECONDS``.
+    Idempotent; an unreleased hold still lapses ``START_HOLD_SECONDS`` after
+    its agent could start.
     """
     self._holds._release(self)
 
@@ -71,7 +75,8 @@ class TurnStartHolds:
     with self._lock:
       cutoff = self._clock() - START_HOLD_SECONDS
       for hold, admitted_at in list(self._admitted_at.items()):
-        if admitted_at <= cutoff:
+        # A turn still making its copy has not started, however long it takes.
+        if admitted_at <= cutoff and not hold.copy_bytes:
           del self._admitted_at[hold]
       return list(self._admitted_at)
 
@@ -83,6 +88,11 @@ class TurnStartHolds:
     with self._lock:
       self._admitted_at[hold] = self._clock()
     return hold
+
+  def _restart(self, hold: TurnStartHold) -> None:
+    with self._lock:
+      if hold in self._admitted_at:
+        self._admitted_at[hold] = self._clock()
 
   def _release(self, hold: TurnStartHold) -> None:
     with self._lock:

@@ -107,7 +107,7 @@ Möbius is open source, MIT licensed. The agent, your apps, your memory, and the
 **On your own server.** You need Docker, a domain name, and a Claude Code or ChatGPT (Codex) account:
 
 ```bash
-git clone https://github.com/mobius-os/mobius.git
+git clone --branch stable https://github.com/mobius-os/mobius.git
 cd mobius
 cp .env.example .env
 sed -i 's/^DOMAIN=.*/DOMAIN=mobius.example.com/' .env
@@ -118,12 +118,15 @@ docker compose up -d --build
 sudo scripts/install-rebuild-helper.sh
 ```
 
-Caddy configures HTTPS. Open `https://mobius.example.com` and create your owner account. The setup page asks for a one-time setup code so that nobody else who finds the address first can claim your instance; read it with `docker compose exec app cat /data/setup-code` (it is also printed by `docker compose logs app`). Then connect your provider and start asking. Settings → Möbius applies platform updates; `docker compose exec -u 0 app bash` opens a root shell in the running container. See [.env.example](.env.example) and [ARCHITECTURE.md](ARCHITECTURE.md) for the trust boundaries.
+This installs the newest Stable release, and Möbius keeps following Stable. To get every change as soon as it lands, choose **Latest** in Settings › Updates › Version.
 
-The final setup step installs the narrow host controller used by **Settings →
-Rebuild container**. It grants only that fixed operation, not general host or
-Docker access. Older self-hosted installations need to run it once from their
-trusted host checkout; new installations get it in the normal setup above.
+Caddy configures HTTPS. Open `https://mobius.example.com` and create your owner account. The setup page asks for a one-time setup code so that nobody else who finds the address first can claim your instance; read it with `docker compose exec app cat /data/setup-code` (it is also printed by `docker compose logs app`). Then connect your provider and start asking. Settings › Updates installs platform updates; `docker compose exec -u 0 app bash` opens a root shell in the running container. See [.env.example](.env.example) and [ARCHITECTURE.md](ARCHITECTURE.md) for the trust boundaries.
+
+The final setup step installs the narrow host controller that **Settings ›
+Updates** uses when an update replaces the container. It grants only that fixed
+operation, not general host or Docker access. Older self-hosted installations
+need to run it once from their trusted host checkout; new installations get it
+in the normal setup above.
 
 ## Contribute to the platform
 

@@ -6,6 +6,11 @@
 // opens it while that reply is still running, streamed up to its answer (or
 // `?upto=N` steps, `window.next()` sending each next one; `?ask=1` ends the
 // stream on a question to the owner); `window.answer()` streams the answer
+// (`?cut=N`: a message arrived after N steps and the reply goes on below it;
+// the owner's, or with `&by=helper` a helper's result, which shows no row, or
+// with `&by=agent` another agent's, which the chat's activity places; that read
+// answers after `?activity=MS`, 20 unless set; `window.steerNow()` sends the
+// owner's message now, as the server cuts a running reply)
 // and `window.finish()` ends the run the way the server does (`done`, then
 // the saved reply). The test serves the picture. All content is invented.
 import { json, encode, eventStream, respond, respondStream, shellRead, systemStream } from './fakeShellServer.js'
@@ -48,8 +53,8 @@ const STEPS = [
   { tool: tool('t6', 'Bash', 'grep -rn darkMode src', '', { output_exit_code: 1 }) },
   { tool: tool('t7', 'Bash', 'npm run build', 'built in 2.1s') },
   { thinking: 'Build passed. Check the header at phone width in both themes.', ms: 4000 },
-  // `?check=1`: one more ordinary step after that thought.
-  ...(params.get('check') ? [{ tool: tool('t9', 'Bash', 'npm test', 'ok') }] : []),
+  // `?middle=1`: an answer fuller than the last one, which stays on screen between the steps.
+  ...(params.get('middle') ? [{ text: para + para }] : []),
   { tool: tool('t8', 'Read', SHOT, 'Viewed image') },
   // `?long=1`: a reply taller than the screen, more checks before the answer.
   ...(params.get('long') ? Array.from({ length: 8 }, (_, i) => [
@@ -105,21 +110,42 @@ let sentEvents = 0
 const ASK = { type: 'question', question_id: 'q-header', questions: [{ question: 'Keep the switch in the header, or move it to Settings?', options: [{ label: 'Header' }, { label: 'Settings' }] }] }
 
 const RUN = 'run-quiet'
-// `?started=<ms>`: how long ago the reply started (default two minutes).
-const replyStart = now - (Number(params.get('started')) || 120000)
+let cut = Number(params.get('cut')) || 0
+const section = () => (cut ? `${RUN}:assistant:1` : RUN)
+export const STEER = 'Keep the switch small, please.'
+const MAIL = { id: 'mail-1', sender_name: 'Garden plan', sender_chat_id: 'garden', body: 'The recipe pictures are ready.', kind: 'note', created_at: iso(60000) }
+const steer = params.get('by') === 'agent'
+  ? { role: 'user', id: 'u-steer', cid: 'c-steer', steered: true, hidden: true, kind: 'peer_message',
+      content: `<agent_coordination>${JSON.stringify({ messages: [MAIL] })}</agent_coordination>` }
+  : params.get('by') === 'helper'
+  ? { role: 'user', id: 'u-steer', cid: 'c-steer', content: 'Helper finished.', steered: true, hidden: true, kind: 'delegation_result' }
+  : { role: 'user', id: 'u-steer', cid: 'c-steer', content: STEER, steered: true, steered_owner: true }
+const replyStart = now - 120000
 let phase = params.get('state') === 'live' ? 'live' : 'done'
 let endedAt = now
 let live = null
 const system = systemStream()
 
-const saved = () => phase === 'live'
-  ? [...messages, { role: 'assistant', id: RUN, ts: replyStart, blocks: savedBlocks().slice(0, sentSteps) }]
-  : [...messages, { role: 'assistant', id: RUN, ts: replyStart, run_ended_ts: endedAt, blocks: savedBlocks() }]
+const saved = () => {
+  const blocks = phase === 'live' ? savedBlocks().slice(0, sentSteps) : savedBlocks()
+  const ended = phase === 'live' ? {} : { run_ended_ts: endedAt }
+  const row = (id, blocks) => ({ role: 'assistant', id, ts: replyStart, ...ended, blocks })
+  return [...messages, ...(cut
+    ? [row(RUN, blocks.slice(0, cut)), { ...steer, ts: now - 60000 }, row(section(), blocks.slice(cut))]
+    : [row(RUN, blocks)])]
+}
+// The activity read places the mail in the reply, and a helper's result before it.
+const activity = () => json({ next_before: null, events: params.get('by') !== 'agent' ? [] : [
+  { ...MAIL, type: 'peer_message', id: 'peer:mail-1', message_id: 'mail-1', recipient_chat_id: CHAT,
+    display_position: { assistant_message_id: RUN, block_index: cut } },
+  { type: 'helper_result', id: 'helper-1', status: 'completed', helper_name: 'review', name: 'review',
+    title: 'Checking the header', created_at: iso(126000) },
+] })
 const running = () => phase === 'live'
 const detail = () => ({
   ...chats[0], messages: saved(), offset: 0, total: saved().length, running: running(),
   run_id: running() ? RUN : null, run_status: running() ? 'running' : 'completed', runtime_revision: running() ? 3 : 4,
-  active_assistant_message_id: running() ? RUN : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+  active_assistant_message_id: running() ? section() : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: [], owner_block_run_id: null, owner_requests_version: 1,
 })
 const runtime = () => {
@@ -131,9 +157,9 @@ window.streamOpens = 0
 const stream = () => eventStream(controller => {
   live = controller
   window.streamOpens += 1
-  controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: RUN }))
+  controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: section() }))
   // The final reply has not arrived yet: the run is still working.
-  for (const event of STEPS.slice(0, sentSteps).flatMap(stepEvents)) controller.enqueue(encode(event))
+  for (const event of STEPS.slice(cut, sentSteps).flatMap(stepEvents)) controller.enqueue(encode(event))
   // `?ask=1`: the run now waits on the owner's answer.
   if (params.get('ask')) controller.enqueue(encode(ASK))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
@@ -148,6 +174,11 @@ window.next = (half = false) => {
   for (const event of events.slice(sentEvents, end)) live?.enqueue(encode(event))
   if (half) sentEvents = end
   else { sentSteps += 1; sentEvents = 0 }
+}
+window.steerNow = () => {
+  cut = sentSteps
+  live?.enqueue(encode({ type: 'steered_into_turn', pending_revision: 1, messages: [{ ...steer, ts: now - 60000 }],
+    assistant_message_id: RUN, sealed_items: savedBlocks().slice(0, cut), next_assistant_message_id: section(), items: [] }))
 }
 // The stream drops; the client reconnects and the server replays the run.
 window.drop = () => {
@@ -178,6 +209,7 @@ window.fetch = async (input, options = {}) => {
   if (path === `/api/chats/${CHAT}/stream`) {
     return respondStream(() => (running() ? stream() : new Response(null, { status: 204 })), 20)
   }
+  if (path === `/api/chats/${CHAT}/activity`) return respond(activity, Number(params.get('activity')) || 20)
   return respond(() => serve(path), 20)
 }
 

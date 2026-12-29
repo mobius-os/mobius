@@ -12,10 +12,12 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { QUERY_SHIM, HOOK_SHIM, elementsOf, shimHooksFor } from './componentHooksHarness.mjs'
 
 // The editors run their own hooks; the file calls are stand-ins a test answers.
+const CLIENT = `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), changes: (...args) => globalThis.__knowledge.changes(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
+      export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`
 const hooks = shimHooksFor({
+  '/lib/projectKnowledgeFile.js': { '../api/client.js': CLIENT },
   '/components/Projects/ProjectInstructions.jsx?hooks': {
-    '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), changes: (...args) => globalThis.__knowledge.changes(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
-      export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
+    '../../api/client.js': CLIENT,
     '../../api/projectFiles.js': `export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }
       export function keepProjectVersion(...args) { return globalThis.__knowledge.keep(...args) }`,
     // The real save, with this file's stand-ins for server answers.
@@ -86,6 +88,9 @@ function accept(content, by = server.saving) {
   return { ok: true, path: PATH, revision }
 }
 
+const isButton = element => element.type === 'button' || element.type?.name === 'Button'
+const isSave = element => isButton(element) && ['Save', 'Saving…'].includes(element.props.children)
+
 function editor(props = {}) {
   client.setQueryData(fileKey(PATH), { ...server.file })
   const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', ...props }))
@@ -94,7 +99,7 @@ function editor(props = {}) {
     view,
     textarea: () => find(isTextBox),
     type: text => find(isTextBox).props.onChange({ target: { value: text } }),
-    save: () => find(element => element.type === 'button' && element.props.className === 'knowledge__primary'),
+    save: () => find(isSave),
     status: () => find(element => element.props.className === 'knowledge__status')?.props.children,
   }
 }
@@ -259,14 +264,14 @@ test('random sessions double or lose no text, and replace no unseen line without
         textarea().props.onChange({ target: { value: change(textarea().props.value, 'mine') } })
         othersEdit()
         const pressed = textarea().props.value.split('\n')
-        find(element => element.props.className === 'knowledge__primary').props.onClick()
+        find(isSave).props.onClick()
         // Now and then typing goes on while the save is on its way.
         if (random() < 0.4) {
           await new Promise(resolve => setTimeout(resolve, 0))
           look()
           textarea().props.onChange({ target: { value: change(textarea().props.value, 'mine') } })
         }
-        do await settle(); while (find(element => element.props.className === 'knowledge__primary').props.children === 'Saving…')
+        do await settle(); while (find(isSave).props.children === 'Saving…')
         const lines = content.split('\n')
         const doubled = lines.filter((line, index) => lines.indexOf(line) !== index)
         if (doubled.length) problems.push(`doubled ${doubled}`)
@@ -601,7 +606,7 @@ test('an editor reopened while its kept draft is still saving sends nothing more
     view.save().props.onClick()
     await settle()
     assert.deepEqual(server.writes, [])
-    const discard = elementsOf(view.view.result.current).find(element => element.type === 'button' && element.props.children === 'Discard')
+    const discard = elementsOf(view.view.result.current).find(element => isButton(element) && element.props.children === 'Discard')
     assert.equal(discard.props.disabled, true)
     // Still protected until the first save settles.
     assert.equal(reported.get(PATH), 'Instructions')
@@ -641,7 +646,7 @@ test('a failed background refresh of Knowledge keeps the editors mounted', async
     await settle()
     const all = elementsOf(view.result.current)
     assert.ok(all.some(element => element.props.className === 'knowledge__refresh-error'), 'the error shows above the editors')
-    assert.ok(all.filter(element => element.type === FileEditor).length >= 2, 'Instructions and Memory editors stay mounted')
+    assert.ok(all.some(element => element.type === FileEditor), 'the Instructions editor stays mounted')
     assert.ok(all.some(element => element.type === SkillsSection), 'the skills stay mounted')
   } finally { view.unmount() }
 })
@@ -653,7 +658,7 @@ test('Knowledge that never loaded shows the error with Try again instead of edit
     await settle(); await settle()
     const all = elementsOf(view.result.current)
     assert.equal(all.some(element => element.type === FileEditor), false)
-    assert.ok(all.some(element => element.type === 'button' && element.props.children === 'Try again'))
+    assert.ok(all.some(element => isButton(element) && element.props.children === 'Try again'))
   } finally { view.unmount() }
 })
 
@@ -716,7 +721,7 @@ test('saving a kept Instructions draft writes its original file, then follows th
     const props = instructions().props
     view.unmount()
     const editorView = renderHook(() => FileEditor({ ...props }))
-    const save = elementsOf(editorView.result.current).find(element => element.type === 'button' && element.props.className === 'knowledge__primary')
+    const save = elementsOf(editorView.result.current).find(isSave)
     save.props.onClick()
     await settle(); await settle()
     editorView.unmount()
@@ -755,7 +760,7 @@ test('a save refused after the text went back to where it began keeps that text 
     view.rerender()
     let refuse
     server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('The disk is full.'), { status: 507 }) }) })
-    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    all().find(isSave).props.onClick()
     await settle(); view.rerender()
     // Back to where it began while the save is still being sent.
     all().find(isTextBox).props.onChange({ target: { value: 'v1' } })
@@ -779,7 +784,7 @@ test('a save whose answer never came keeps the later text and says it couldn’t
     view.rerender()
     let drop
     server.write = content => new Promise(resolve => { drop = () => { accept(content); resolve({ error: new TypeError('Failed to fetch') }) } })
-    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    all().find(isSave).props.onClick()
     await settle(); view.rerender()
     all().find(isTextBox).props.onChange({ target: { value: 'edited and more' } })
     // The write landed on the server, but its answer was lost on the way back.
@@ -821,12 +826,12 @@ test('a draft whose file was removed can only be saved as a new file, never over
   try {
     const all = () => elementsOf(view.result.current)
     assert.ok(all().some(element => element.props.className === 'knowledge__file-note'))
-    assert.equal(all().find(element => element.props.className === 'knowledge__primary').props.disabled, true)
-    all().find(element => element.type === 'button' && element.props.children === 'Save as a new file here').props.onClick()
+    assert.equal(all().find(isSave).props.disabled, true)
+    all().find(element => isButton(element) && element.props.children === 'Save as a new file here').props.onClick()
     view.rerender()
     // Someone put a file there again meanwhile: theirs is kept too.
     server.file = { content: 'their rules', revision: 'r5' }
-    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    all().find(isSave).props.onClick()
     await settle(); await settle()
     assert.deepEqual(server.writes[0], { content: 'my rules', expectedRevision: null })
     assert.equal(server.file.content, 'their rules\nmy rules')
@@ -841,9 +846,9 @@ test('a removed file that came back as it was is saved over, not added to', asyn
   const view = renderHook(() => FileEditor(props()))
   try {
     const all = () => elementsOf(view.result.current)
-    all().find(element => element.type === 'button' && element.props.children === 'Save as a new file here').props.onClick()
+    all().find(element => isButton(element) && element.props.children === 'Save as a new file here').props.onClick()
     view.rerender()
-    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    all().find(isSave).props.onClick()
     await settle(); await settle()
     assert.equal(server.file.content, 'old\nmy rules')
   } finally { view.unmount() }
@@ -863,8 +868,8 @@ test('someone who can no longer edit still sees a kept draft, can copy it, and c
     assert.equal(view.textarea().props.readOnly, true)
     const all = elementsOf(view.view.result.current)
     assert.ok(all.some(element => element.props.className === 'knowledge__file-note'))
-    assert.equal(all.some(element => element.props.className === 'knowledge__primary'), false)
-    all.find(element => element.type === 'button' && element.props.children === 'Discard').props.onClick()
+    assert.equal(all.some(isSave), false)
+    all.find(element => isButton(element) && element.props.children === 'Discard').props.onClick()
     assert.equal(kept, null)
   } finally { view.view.unmount() }
 })
@@ -966,7 +971,7 @@ test('a refresh never clears a draft, even one showing its exact text', async ()
     // Saving again finds its own text there and adds nothing twice; only that
     // acknowledged save ends the draft.
     server.file = { content: 'edited', revision: 'r2' }
-    elementsOf(view.result.current).find(element => element.props.className === 'knowledge__primary').props.onClick()
+    elementsOf(view.result.current).find(isSave).props.onClick()
     await settle(); await settle()
     assert.deepEqual(server.writes.at(-1), { content: 'edited', expectedRevision: 'r2' })
     assert.equal(kept, null)
@@ -995,7 +1000,7 @@ test('typing back to the original during a save survives a refetch that returns 
     // The refetch after the save comes back with the stale version (cancelled
     // by a change event, or failed): the server holds X at r2 meanwhile.
     globalThis.__knowledge.read = async () => ({ status: 200, body: { content: 'v1', revision: 'r1' } })
-    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    all().find(isSave).props.onClick()
     await settle(); view.rerender()
     all().find(isTextBox).props.onChange({ target: { value: 'v1' } })
     finish()
@@ -1018,7 +1023,7 @@ test('a save that failed keeps the draft, even when the text matches a version l
     view.rerender()
     let refuse
     server.write = () => new Promise(resolve => { refuse = () => resolve(unavailable()) })
-    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    all().find(isSave).props.onClick()
     await settle(); view.rerender()
     // A collaborator's B arrives by refresh; the person types B while saving.
     client.setQueryData(fileKey(PATH), { content: 'B', revision: 'rB' })
@@ -1029,7 +1034,7 @@ test('a save that failed keeps the draft, even when the text matches a version l
     await settle(); view.rerender(); await settle(); view.rerender()
     assert.equal(kept?.text, 'B')
     assert.equal(kept.error, UNCONFIRMED_MESSAGE)
-    assert.equal(all().find(element => element.props.className === 'knowledge__primary').props.disabled, false)
+    assert.equal(all().find(isSave).props.disabled, false)
   } finally { view.unmount() }
 })
 
@@ -1063,7 +1068,7 @@ test('a skill that leaves the list while it has a draft stays reachable until it
   const view = renderHook(() => useSkillsWithKeptDrafts({ knowledge, onDirtyChange }))
   try {
     const all = () => elementsOf(view.result.current)
-    const row = () => all().find(element => element.type === 'button' && String(element.props.className).startsWith('knowledge__skill'))
+    const row = () => all().find(element => isButton(element) && String(element.props.className).startsWith('knowledge__skill'))
     const skillEditor = () => all().find(element => element.type === FileEditor)
     row().props.onClick()
     skillEditor().props.onDraft(current => editDraft(current, 'better steps', { content: 'steps', revision: 'r7' }))

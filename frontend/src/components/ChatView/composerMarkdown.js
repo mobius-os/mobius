@@ -187,7 +187,11 @@ export function composerMarkdownDecorations(state, { focused = true, composing =
         if (/[\\@%\p{L}\p{N}]/u.test(doc.sliceString(node.to, node.to + 1))) return
         mark(node, 'cm-md-link')
       }
-      if (parent?.name === 'Link' && !active(link)) hide(node)
+      // The label of `[address](address)` is a URL of the same link: hide only
+      // the target, or nothing of the link would be left to see.
+      const opener = node.prevSibling
+      const isTarget = opener?.name === 'LinkMark' && doc.sliceString(opener.from, opener.to) === '('
+      if (parent?.name === 'Link' && isTarget && !active(link)) hide(node)
     }
     if (name === 'LinkTitle' && node.parent?.name === 'Link' && !active(node.parent)) hide(node)
     if (name === 'CodeInfo' && !active(node.parent)) hide(node)

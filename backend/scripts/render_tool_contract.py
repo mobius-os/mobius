@@ -28,6 +28,7 @@ from app import platform_tools, tool_contract  # noqa: E402
 # fixed role row here.
 ROLES = {
   "owner": {"top_level": True},
+  "owner_in_project": {"top_level": True, "in_project": True},
   "owner_without_coordination": {"top_level": True, "coordination_enabled": False},
   "helper": {"top_level": False},
 }

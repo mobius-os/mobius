@@ -191,14 +191,19 @@ def test_delivered_result_is_not_rewritten_as_withdrawn(db, chat, client, auth, 
 
 def test_withdrawal_auth_is_bound_to_waiting_chat_not_source_or_embed(db, chat, client, auth):
   from app.auth import create_access_token
+  from test_app_fixtures import create_local_app, mint_app_token
   from tests.test_chat_waits import _agent_run_auth
   _setup(db, chat)
   row = _follow(db, chat)
   path = f'/api/chat-waits/dependencies/{row.id}/withdraw'
   assert client.post(path).status_code == 401
-  for scope in ('app', 'chat_embed'):
-    token = create_access_token({'sub': 'owner', 'scope': scope, 'chat_id': chat.id, 'app_id': 'test-app'})
-    assert client.post(path, headers={'Authorization': f'Bearer {token}'}).status_code in {401, 403}
+  app = create_local_app(client, auth, name='withdraw-app')
+  app_token = mint_app_token(app['id'])
+  assert client.post(path, headers={'Authorization': f'Bearer {app_token}'}).status_code == 403
+  embed = create_access_token(
+    {'sub': 'owner', 'scope': 'chat_embed', 'chat_id': chat.id, 'app_id': 'test-app'}, token_epoch=0,
+  )
+  assert client.post(path, headers={'Authorization': f'Bearer {embed}'}).status_code in {401, 403}
   source_auth = _agent_run_auth(db, 'source', 'source-run')
   assert client.post(path, headers=source_auth).status_code == 403
   assert _withdraw('source', row.id) == 'missing'

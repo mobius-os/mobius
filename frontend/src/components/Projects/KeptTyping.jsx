@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { writeClipboardText } from '../../runtime/clipboard.js'
+import Button from '../ui/Button.jsx'
 import { forgetLeftTyping, leftTyping, onLeftTyping } from '../../lib/typingCopies.js'
 
 // Typing this recent may still be on its way from another open tab.
@@ -42,6 +43,11 @@ export default function KeptTyping({ source, busy, onKeep }) {
     setError('')
     try { await work() } catch (cause) { setError(cause?.message || 'That did not work. The text is still here.') }
   }
+  const copyText = async copy => {
+    const done = await writeClipboardText(copy.text)
+    setCopied(done ? copy.key : null)
+    if (!done) throw new Error('Couldn’t copy. Open Show text and copy it from there.')
+  }
   return left.map(copy => (
     <div key={copy.key} className="project-finder__conflict project-finder__kept" role="status">
       <div>
@@ -51,9 +57,9 @@ export default function KeptTyping({ source, busy, onKeep }) {
         {error && <span role="alert">{error}</span>}
       </div>
       <div>
-        <button type="button" onClick={() => attempt(async () => { await writeClipboardText(copy.text); setCopied(copy.key) })}>{copied === copy.key ? 'Copied' : 'Copy'}</button>
-        {onKeep && <button type="button" disabled={busy} onClick={() => attempt(() => onKeep(copy))}>Keep as a new file</button>}
-        <button type="button" disabled={busy} onClick={() => forgetLeftTyping(copy)}>Discard</button>
+        <Button size="sm" onClick={() => attempt(() => copyText(copy))}>{copied === copy.key ? 'Copied' : 'Copy'}</Button>
+        {onKeep && <Button size="sm" variant="outline" disabled={busy} onClick={() => attempt(() => onKeep(copy))}>Keep as a new file</Button>}
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => forgetLeftTyping(copy)}>Discard</Button>
       </div>
     </div>
   ))

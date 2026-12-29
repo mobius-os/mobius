@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 import json
 import logging
 import time
@@ -12,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 import uuid
 
-from sqlalchemy import LargeBinary, String, and_, cast, func, literal, or_, select
+from sqlalchemy import LargeBinary, String, and_, cast, exists, func, literal, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -25,6 +27,7 @@ from app.delegations import (
   humanize_task_key,
 )
 from app.goal_plans import paused_goal_run
+from app.project_agent_access import is_confined, room_project_id
 from app.timeutil import now_naive_utc
 
 
@@ -104,6 +107,8 @@ class CoordinationContextDelivery:
 
   text: str
   delivered_through: PeerMessageCursor | None
+  # The shared project whose room the notes were read for, if any.
+  room_project_id: str | None = None
 
 
 # A send has no recipient count limit, so queries over a recipient list run
@@ -1213,6 +1218,7 @@ def peer_message_page_for_agent(
             else func.convert_to(text, "UTF8"))
   row = chat_message_history_query(db, chat_id).filter(
     models.AgentCoordinationMessage.id == message_id,
+    _readable_by_agent(db, chat_id),
   ).with_entities(
     *_message_columns(),
     func.substr(binary, offset + 1, page_bytes).label("page"),
@@ -1236,6 +1242,43 @@ def peer_message_page_for_agent(
           "next_offset": end if end < row.total_bytes else None}
 
 
+def _written_in_room(project_id: str | None = None):
+  """Notes an agent wrote in a shared project's room, that project's or any.
+
+  A room reads no others: whoever wrote them had the owner's whole reach, so
+  they may hold what only that agent could read. Like a held result
+  (``project_agent_access.holds_background_results``), such a note stays
+  stored and reaches the chat once the owner trusts the project again."""
+  run = models.ChatRun
+  return exists().where(
+    run.id == models.AgentCoordinationMessage.from_run_id,
+    run.room_project_id == project_id if project_id else run.room_project_id.is_not(None),
+  )
+
+
+def _readable_by_agent(db: Session, chat_id: str):
+  """The notes the chat's agent may be given now: in a shared project's room
+  only those its agents wrote there, else any."""
+  room = room_project_id(db, chat_id)
+  return _written_in_room(room) if room else true()
+
+
+def _shown_with_chat(db: Session, chat_id: str):
+  """The notes people may read with the chat: in a project member's own chat
+  only those its agent may, else any."""
+  from app import project_guest_chats
+  if project_guest_chats.member_of(db, chat_id) is None:
+    return true()
+  return _readable_by_agent(db, chat_id)
+
+
+def _room_run_ids(db: Session, chat_id: str) -> set[str]:
+  """The chat's turns that ran in a shared project's room."""
+  return {run_id for (run_id,) in db.query(models.ChatRun.id).filter(
+    models.ChatRun.chat_id == chat_id, models.ChatRun.room_project_id.is_not(None),
+  )}
+
+
 def visible_peer_messages(
   db: Session,
   scope: CoordinationScope,
@@ -1247,8 +1290,10 @@ def visible_peer_messages(
   created_through: datetime | None = None,
   created_after_cursor: PeerMessageCursor | None = None,
   oldest_first: bool = False,
+  only: Any = true(),
 ) -> list[dict[str, Any]]:
-  """Return one chat's global direct mail plus current-scope broadcasts."""
+  """Return one chat's global direct mail plus current-scope broadcasts, of
+  those the ones the condition ``only`` keeps."""
   direct_visible = models.AgentCoordinationMessage.to_chat_id == chat_id
   if not inbox_only:
     direct_visible = or_(
@@ -1274,7 +1319,7 @@ def visible_peer_messages(
     )
   query = db.query(models.AgentCoordinationMessage).filter(or_(
     direct_visible, broadcast_visible,
-  ))
+  ), only)
   if created_after is not None:
     query = query.filter(
       models.AgentCoordinationMessage.created_at > created_after,
@@ -1305,12 +1350,14 @@ def _peer_carrier_cursor(
   *,
   chat: models.Chat | None = None,
   contiguous_only: bool = False,
+  without_runs: Collection[str] = (),
 ) -> PeerMessageCursor | None:
   """Latest mailbox boundary reserved in a hidden steer carrier.
 
   A carrier remains in ``pending_messages`` until provider acknowledgement,
   then moves atomically into ``messages``. Reading both sides makes that move
   one continuous constant-size delivery receipt without a second mailbox.
+  ``without_runs`` skips the carriers of those runs.
   """
   row = chat
   if row is None:
@@ -1329,6 +1376,8 @@ def _peer_carrier_cursor(
     if not isinstance(value, dict):
       continue
     if contiguous_only and item.get("peer_message_contiguous") is not True:
+      continue
+    if item.get("source_work_id") in without_runs:
       continue
     raw_created_at = value.get("created_at")
     message_id = value.get("id")
@@ -1393,6 +1442,8 @@ def _context_message_window(
   db: Session,
   chat_id: str,
   physical_run_id: str | None,
+  *,
+  outside_rooms: bool = False,
 ) -> tuple[datetime | None, datetime | None, PeerMessageCursor | None]:
   """Return the safe lower/upper boundaries for one provider admission.
 
@@ -1401,17 +1452,22 @@ def _context_message_window(
   persisted cursor—not physical-turn starts—continues the oldest unseen page.
   The legacy start-time fallback applies only when no cursor-bearing admission
   exists yet; a never-admitted newer run cannot advance that fallback.
+  ``outside_rooms`` counts only the turns outside a shared project's room.
   """
   current_started = run_started_at(db, chat_id, physical_run_id)
   if current_started is None:
     return None, None, None
+  earlier = (
+    models.ChatRun.chat_id == chat_id,
+    models.ChatRun.started_at < current_started,
+    models.ChatRun.room_project_id.is_(None) if outside_rooms else True,
+  )
 
   admitted_cursor = db.query(
     models.ChatRun.peer_message_through_created_at,
     models.ChatRun.peer_message_through_id,
   ).filter(
-    models.ChatRun.chat_id == chat_id,
-    models.ChatRun.started_at < current_started,
+    *earlier,
     models.ChatRun.provider_execution_admitted.is_(True),
     models.ChatRun.peer_message_through_created_at.isnot(None),
     models.ChatRun.peer_message_through_id.isnot(None),
@@ -1426,8 +1482,7 @@ def _context_message_window(
     )
 
   admitted = db.query(models.ChatRun.started_at).filter(
-    models.ChatRun.chat_id == chat_id,
-    models.ChatRun.started_at < current_started,
+    *earlier,
     models.ChatRun.provider_execution_admitted.is_(True),
     or_(
       models.ChatRun.peer_message_delivery_pending.is_(False),
@@ -1443,10 +1498,7 @@ def _context_message_window(
     models.ChatRun.started_at,
     models.ChatRun.provider_execution_admitted,
     models.ChatRun.peer_message_delivery_pending,
-  ).filter(
-    models.ChatRun.chat_id == chat_id,
-    models.ChatRun.started_at < current_started,
-  ).order_by(
+  ).filter(*earlier).order_by(
     models.ChatRun.started_at.desc(), models.ChatRun.id.desc(),
   ).first()
   if previous is None:
@@ -1463,6 +1515,41 @@ def _context_message_window(
     else previous.started_at
   )
   return legacy_after, current_started, None
+
+
+def _unread_messages(
+  db: Session, scope: CoordinationScope, chat_id: str, physical_run_id: str | None,
+  *, chat: models.Chat | None, limit: int, only: Any = true(),
+  without_runs: Collection[str] = (),
+) -> list[dict[str, Any]]:
+  """The oldest notes to this chat that no turn of it got yet. With
+  ``without_runs``, its turns in a shared project's room, do not count."""
+  created_after, created_through, admitted_through = _context_message_window(
+    db, chat_id, physical_run_id, outside_rooms=bool(without_runs),
+  )
+  # Only a steer carrier that explicitly proves it covered one contiguous
+  # prefix can advance ordinary next-turn delivery. A latest-first urgent
+  # carrier may have skipped older quiet mail and must never acknowledge that
+  # gap merely because the provider saw the urgent tail.
+  carried_through = _peer_carrier_cursor(
+    db, chat_id, chat=chat, contiguous_only=True, without_runs=without_runs,
+  )
+  cursor_candidates = [
+    cursor for cursor in (admitted_through, carried_through)
+    if cursor is not None
+  ]
+  return visible_peer_messages(
+    db,
+    scope,
+    chat_id=chat_id,
+    limit=limit,
+    inbox_only=True,
+    created_after=created_after,
+    created_through=created_through,
+    created_after_cursor=max(cursor_candidates) if cursor_candidates else None,
+    oldest_first=True,
+    only=only,
+  )
 
 
 def _delegation_scope_has_children(
@@ -1499,32 +1586,19 @@ def agent_context_snapshot(
     for peer in participants
     if not peer["is_current"] and (scope.kind == "project" or peer["online"])
   ]
-  created_after, created_through, admitted_through = _context_message_window(
-    db, chat_id, physical_run_id,
+  unread = partial(
+    _unread_messages, db, scope, chat_id, physical_run_id,
+    chat=chat, limit=MAX_CONTEXT_MESSAGES + 1,
   )
-  # Only a steer carrier that explicitly proves it covered one contiguous
-  # prefix can advance ordinary next-turn delivery. A latest-first urgent
-  # carrier may have skipped older quiet mail and must never acknowledge that
-  # gap merely because the provider saw the urgent tail.
-  carried_through = _peer_carrier_cursor(
-    db, chat_id, chat=chat, contiguous_only=True,
-  )
-  cursor_candidates = [
-    cursor for cursor in (admitted_through, carried_through)
-    if cursor is not None
-  ]
-  delivered_through = max(cursor_candidates) if cursor_candidates else None
-  message_window = visible_peer_messages(
-    db,
-    scope,
-    chat_id=chat_id,
-    limit=MAX_CONTEXT_MESSAGES + 1,
-    inbox_only=True,
-    created_after=created_after,
-    created_through=created_through,
-    created_after_cursor=delivered_through,
-    oldest_first=True,
-  )
+  message_window = unread(only=_readable_by_agent(db, chat_id))
+  room_runs = _room_run_ids(db, chat_id)
+  if room_runs and room_project_id(db, chat_id) is None:
+    # Its turns in the room passed over what they were not given.
+    kept = unread(only=~_written_in_room(), without_runs=room_runs)
+    message_window = sorted(
+      {row["id"]: row for row in kept + message_window}.values(),
+      key=lambda row: (datetime.fromisoformat(row["created_at"]), row["id"]),
+    )[:MAX_CONTEXT_MESSAGES + 1]
   delivered_rows = message_window[:MAX_CONTEXT_MESSAGES]
   messages = [context_message(message) for message in delivered_rows]
   snapshot = {
@@ -1626,7 +1700,7 @@ def chat_message_history_query(db: Session, chat_id: str):
     message.from_chat_id == chat_id,
     message.to_chat_id == chat_id,
     and_(message.to_chat_id.is_(None), or_(*scopes)) if scopes else False,
-  ))
+  ), _shown_with_chat(db, chat_id))
 
 
 def chat_message_history(
@@ -1859,6 +1933,7 @@ def embedded_chat_snapshot(
     next_peer_cursor=None,
     messages=visible_peer_messages(
       db, scope, chat_id=chat_id, limit=message_limit,
+      only=_shown_with_chat(db, chat_id),
     ),
   )
 
@@ -2509,6 +2584,19 @@ def _carrier_rows(rows: list[dict]) -> list[dict]:
   ]
 
 
+def without_carriers_kept_from_room(
+  db: Session, chat_id: str, rows: list[dict],
+) -> list[dict]:
+  """Queued rows without the peer notes queued for a turn before the project
+  was shared: they are undelivered again, and the chat now runs in its room."""
+  room = room_project_id(db, chat_id) if _carrier_rows(rows) else None
+  if room is None:
+    return rows
+  room_runs = _room_run_ids(db, chat_id)
+  kept = [row for row in _carrier_rows(rows) if row.get("source_work_id") not in room_runs]
+  return [row for row in rows if row not in kept]
+
+
 def _interrupt_peer_carrier(
   db: Session, chat_id: str, physical_run_id: str, *, chat: models.Chat,
 ) -> dict[str, Any] | None:
@@ -2552,6 +2640,7 @@ def _interrupt_peer_carrier(
     inbox_only=True,
     created_after=started_at if reserved_through is None else None,
     created_after_cursor=reserved_through,
+    only=_readable_by_agent(db, chat_id),
   )
   # An explicit interrupt stays urgent even when quiet next-turn notes fill the
   # bounded backlog. This path deliberately prefers the latest page. When that
@@ -2651,7 +2740,8 @@ async def _steer_running_recipient(chat_id: str) -> str:
       # Peer data must never jump ahead of owner-authored work, a Wait result,
       # or any other product continuation already in the chat queue. Rows a
       # Stop held wait for the owner, not for this turn.
-      pending = [row for row in chat.pending_messages or [] if not row.get("held")]
+      pending = without_carriers_kept_from_room(
+        db, chat_id, [row for row in chat.pending_messages or [] if not row.get("held")])
       if pending and len(_carrier_rows(pending)) != len(pending):
         return "queued"
       run = db.query(models.ChatRun).filter(
@@ -2673,7 +2763,9 @@ async def _steer_running_recipient(chat_id: str) -> str:
         user_msg=carrier,
         initiated_by_app_id=None,
       )))
-      pending = list(stored.get("pending") or [])
+      with SessionLocal() as db:
+        pending = without_carriers_kept_from_room(
+          db, chat_id, list(stored.get("pending") or []))
     peer_rows = _carrier_rows(pending)
     if not peer_rows:
       return "queued"
@@ -2734,6 +2826,7 @@ def _has_undelivered_interrupt(
     message.to_chat_id == chat_id,
     message.from_chat_id != chat_id,
     message.delivery == DELIVERY_INTERRUPT,
+    _readable_by_agent(db, chat_id),
   )
   if cursors:
     through = max(cursors)
@@ -2862,6 +2955,37 @@ def unreachable_reasons(
   return reasons
 
 
+KEPT_FROM_ROOM = (
+  "its project is shared, so its agent gets only notes from the project's own "
+  "agents; it gets this one once the owner makes the project private and "
+  "trusts it again"
+)
+
+
+def _kept_from_rooms(
+  db: Session, sender_chat_id: str, chat_ids: list[str],
+) -> dict[str, str]:
+  """Why each recipient in a shared project's room is not given the sender's
+  notes (``_written_in_room``)."""
+  filed = {
+    str(chat_id): str(project_id)
+    for batch in _batches(chat_ids)
+    for chat_id, project_id in db.query(models.Chat.id, models.Chat.project_id).filter(
+      models.Chat.id.in_(batch), models.Chat.project_id.is_not(None),
+      models.Chat.created_by_app_id.is_(None),
+    )
+  }
+  elsewhere = set(filed.values()) - {room_project_id(db, sender_chat_id)}
+  shared = {
+    str(project.id) for project_id in elsewhere
+    if (project := db.get(models.Project, project_id)) and is_confined(db, project)
+  }
+  return {
+    chat_id: KEPT_FROM_ROOM for chat_id, project_id in filed.items()
+    if project_id in shared
+  }
+
+
 def classify_undelivered(
   chat_ids: list[str], *, interrupt: bool = False,
   sender_chat_id: str | None = None,
@@ -2884,6 +3008,8 @@ def classify_undelivered(
       reasons = (unreachable_for_interrupt if interrupt else unreachable_reasons)(
         db, chat_ids, nameless=nameless,
       )
+      if sender_chat_id is not None:
+        reasons = {**_kept_from_rooms(db, sender_chat_id, chat_ids), **reasons}
   except Exception:
     # Reporting must never fail a committed send; queued is the safe claim.
     log.warning("peer reachability check failed", exc_info=True)
@@ -3008,6 +3134,7 @@ def build_coordination_context_delivery(
   alive_chat_ids: frozenset[str] | None = None,
 ) -> CoordinationContextDelivery:
   """Build peer context and retain its boundary for provider admission."""
+  room = room_project_id(db, chat_id)
   snapshot = agent_context_snapshot(
     db, chat_id, physical_run_id, chat=chat, alive_chat_ids=alive_chat_ids,
   )
@@ -3054,7 +3181,7 @@ def build_coordination_context_delivery(
     and not claims
   ):
     return CoordinationContextDelivery(
-      text="", delivered_through=delivered_through,
+      text="", delivered_through=delivered_through, room_project_id=room,
     )
   compact = json.dumps(
     snapshot, ensure_ascii=False, separators=(",", ":"),
@@ -3093,7 +3220,7 @@ def build_coordination_context_delivery(
     "</agent_coordination>",
   ])
   return CoordinationContextDelivery(
-    text=text, delivered_through=delivered_through,
+    text=text, delivered_through=delivered_through, room_project_id=room,
   )
 
 
