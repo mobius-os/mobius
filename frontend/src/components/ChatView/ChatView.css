@@ -5296,9 +5296,15 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   padding: 2px 9px 2px 8px;
 }
 
-/* The row whose conversation is raised above the card, and its way back down. */
+/* The row whose conversation is raised above the card, and its way back down.
+   Like the other lit foot rows, it and a hovered helper row darken their grey
+   text (see .chat__foot). */
 .chat__helper-list .chat__subagent[aria-expanded="true"] {
+  --muted: var(--foot-row-muted);
   background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+@media (hover: hover) {
+  .chat__helper-list .chat__subagent--openable:hover { --muted: var(--foot-row-muted); }
 }
 
 .chat__helper-list-note {
@@ -5961,8 +5967,12 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    editing, which hands the chat box back to the draft without saving. */
 .queued__row--in-composer {
   --muted: var(--foot-row-muted);
-  background: color-mix(in srgb, var(--text) 10%, transparent); /* CONTRACT: text tint over the composer panel */
+  background-color: color-mix(in srgb, var(--text) 10%, transparent); /* CONTRACT: text tint over the composer panel */
   box-shadow: inset 2px 0 0 var(--text);
+}
+/* Opened as well, it keeps the stronger tint over the opened row's. */
+.queued__row--in-composer:has(> .chat__foot-rise) {
+  background-color: color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .queued__in-composer {

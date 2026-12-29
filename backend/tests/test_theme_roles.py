@@ -477,8 +477,18 @@ def _composed_states():
   opened = _rule(chat, ".queued__row:has(> .chat__foot-rise)")
   assert "--muted: var(--foot-row-muted)" in opened
   opened_tint = _prop(opened, "background-color")
-  queued_row_fill = _prop(queued_row, "background")
+  queued_row_fill = _prop(queued_row, "background-color")
   assert "--muted: var(--foot-row-muted)" in queued_row
+  # A helper row in the Waiting card: hovered, open, and open under the pointer.
+  helper_open = _rule(chat, '.chat__helper-list .chat__subagent[aria-expanded="true"]')
+  assert "--muted: var(--foot-row-muted)" in helper_open
+  helper_open_fill = _prop(helper_open, "background")
+  assert "--muted: var(--foot-row-muted)" in _rule(chat, ".chat__helper-list .chat__subagent--openable:hover")
+  helper_hover_fill = _prop(_rule("components/ChatView/SubagentChips.css", ".chat__subagent--openable:hover"), "background")
+
+  def under(fill):
+    percent = re.search(r"([\d.]+)%", fill).group(1)
+    return f"color-mix(in srgb, var(--text) {percent}%, {menu_panel})"
   badges = [
     (f"app-block {tone} badge", _rule("components/ChatView/markdown/AppBlock.css", f".md-app-block__badge.is-{tone}"))
     for tone in ("success", "attention", "danger", "accent")
@@ -526,12 +536,13 @@ def _composed_states():
     ("selected model row hover", _prop(model_row, "color"), _prop(model_selected_hover, "background"), "var(--surface)"),
     ("queued message open in the composer", _prop(queued_label, "color"), queued_row_fill, menu_panel),
     ("queued message open in the composer, its grey text", row_muted, queued_row_fill, menu_panel),
-    ("queued message open in the composer, hovered", row_muted, row_wash,
-     f"color-mix(in srgb, var(--text) {re.search(r'([\d.]+)%', queued_row_fill).group(1)}%, {menu_panel})"),
+    ("queued message open in the composer, hovered", row_muted, row_wash, under(queued_row_fill)),
     ("hovered foot row's grey text", row_muted, row_wash, menu_panel),
     ("opened queued message's grey text", row_muted, opened_tint, menu_panel),
-    ("opened queued message, hovered", row_muted, row_wash,
-     f"color-mix(in srgb, var(--text) {re.search(r'([\d.]+)%', opened_tint).group(1)}%, {menu_panel})"),
+    ("opened queued message, hovered", row_muted, row_wash, under(opened_tint)),
+    ("hovered helper row's grey text", row_muted, helper_hover_fill, menu_panel),
+    ("open helper row's grey text", row_muted, helper_open_fill, menu_panel),
+    ("open helper row, hovered", row_muted, row_wash, under(helper_open_fill)),
     ("question submit", _prop(submit, "color"), _prop(submit, "background"), "var(--surface)"),
     ("question submit hover", _prop(submit, "color"),
      _prop(_rule("components/ChatView/QuestionCard.css",

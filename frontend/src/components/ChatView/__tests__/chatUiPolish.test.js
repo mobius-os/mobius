@@ -426,8 +426,13 @@ test('inside the foot cards, lines and the edited row are drawn from the text, a
     assert.match(body, /border-bottom: 1px solid var\(--foot-card-line\);/, `${selector}: a text-tint line`)
   }
   const edited = css.match(/\n\.queued__row--in-composer \{([^}]*)\}/)?.[1] || ''
-  assert.match(edited, /background: color-mix\(in srgb, var\(--text\) 10%, transparent\);/)
+  assert.match(edited, /background-color: color-mix\(in srgb, var\(--text\) 10%, transparent\);/)
   assert.match(edited, /--muted: var\(--foot-row-muted\);/)
+  // Opened as well, the edited row keeps its stronger tint over the opened row's.
+  assert.match(css, /\n\.queued__row--in-composer:has\(> \.chat__foot-rise\) \{\s*background-color: color-mix\(in srgb, var\(--text\) 10%, transparent\);/)
+  // The Waiting card's helper rows darken their grey text when open or hovered.
+  assert.match(css, /\n\.chat__helper-list \.chat__subagent\[aria-expanded="true"\] \{\s*--muted: var\(--foot-row-muted\);/)
+  assert.match(css, /\.chat__helper-list \.chat__subagent--openable:hover \{ --muted: var\(--foot-row-muted\); \}/)
   assert.match(css, /\n\.queued__row:has\(> \.chat__foot-rise\) \{\s*--muted: var\(--foot-row-muted\);/)
   const { gated } = splitFinePointerHover(css)
   assert.match(gated, /--foot-row-wash: [^;]+;\s*--muted: var\(--foot-row-muted\);/, 'a hovered row darkens its grey text')
