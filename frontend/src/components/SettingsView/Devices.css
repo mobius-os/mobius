@@ -60,6 +60,11 @@
 /* A row's trailing Full access switch reads as one control with its label. */
 .devices-switch { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; }
 
+/* Who has access: two controls go under the name rather than squeeze it. */
+.devices-access { flex-wrap: wrap; }
+.devices-access > .settings-item__body { flex: 1 1 11rem; }
+.devices-access > .settings-item__trail { margin-left: auto; }
+
 /* A group's heading and helper line shrink beside its button, and give it
    its own line only when less than 16rem would be left for them. */
 .devices-heading { flex: 1 1 16rem; }

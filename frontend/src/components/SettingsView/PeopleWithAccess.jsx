@@ -47,7 +47,7 @@ function Person({ grant, locked, pending, onFullAccess, onInviteAgain, onRevoke 
   const name = grant.kind === 'account' ? grant.recipient_handle || 'Account recipient' : grant.label
   const revoking = pending.includes(`revoke:${grant.id}`)
   return (
-    <div className="settings-item settings-item--icon-row">
+    <div className="settings-item settings-item--icon-row devices-access">
       <span className="settings-item__icon" aria-hidden="true"><Users width={18} height={18} /></span>
       <span className="settings-item__body">
         <span className="settings-item__title" title={name}>{name}</span>

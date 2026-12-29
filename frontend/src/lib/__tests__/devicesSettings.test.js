@@ -113,3 +113,12 @@ test('Full access is given only once the owner confirms it', { skip }, async () 
   await dialog.waitFor({ state: 'detached' })
   assert.deepEqual(await changes(), ['PATCH /api/connect/browser-access/g_morgan_000000000000000001'])
 })
+
+// 412px is a common phone, and wider than the 400px rule that stacks buttons.
+test("a person's name keeps its width beside two controls on a 412px phone", { skip }, async () => {
+  const page = await open({ settings: 'shared-mobius' }, { viewport: { width: 412, height: 915 } })
+  const person = row(page, 'morgan-demo')
+  const body = await person.locator('.settings-item__body').boundingBox()
+  const controls = await person.locator('.settings-item__trail').boundingBox()
+  assert.ok(controls.y >= body.y + body.height, 'the controls sit under the name')
+})

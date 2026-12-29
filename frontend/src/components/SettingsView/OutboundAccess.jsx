@@ -97,7 +97,7 @@ function Connection({ connection, locked, pending, agentSupported, access, onFul
   const revoking = pending.includes(`revoke:${connection.id}`)
   const reconnecting = pending.includes(`reconnect:${connection.id}`)
   return (
-    <div className="settings-item settings-item--icon-row">
+    <div className="settings-item settings-item--icon-row devices-access">
       {ICON}
       <span className="settings-item__body">
         <span className="settings-item__title" title={connection.label}>{connection.label}</span>
