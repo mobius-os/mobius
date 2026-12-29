@@ -172,7 +172,7 @@ function ignoredElement(node) {
     || tag === 'button'
     || node?.getAttribute?.('aria-hidden') === 'true'
     || classHas(node, 'md-code-lang')
-    || classHas(node, 'md-code-copy')
+    || classHas(node, 'md-block-copy')
     || classHas(node, 'chat__cursor')
     || classHas(node, 'katex-html')
     || classHas(node, 'app-extra-frame')

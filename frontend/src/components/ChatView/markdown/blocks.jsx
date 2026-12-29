@@ -3,7 +3,8 @@ import DOMPurify from 'dompurify'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import InlineContent from './InlineContent.jsx'
-import { copyPlainText } from '../messageCopy.js'
+import { copyPlainText, writeClipboard } from '../messageCopy.js'
+import { plainTextFromFragment } from '../markdownClipboard.js'
 import './codeColors.css'
 import { useMathHtml } from './math.js'
 import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight.js'
@@ -103,24 +104,40 @@ function useCodeHtml(code, lang, open) {
   return code.startsWith(latest.code) ? { html: latest.html, rest: code.slice(latest.code.length) } : null
 }
 
-function PlainCodeBlock({ token }) {
-  const lang = token.lang || ''
-  const code = token.text || ''
-  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
-
-  // Copy affordance: the raw token text goes to the clipboard (never the
-  // highlighted HTML), with a brief check-icon acknowledgement.
+/** The copy button in a block's lower-right corner, with a brief check-icon
+ *  acknowledgement. `copy(button)` resolves to whether anything was copied. */
+function BlockCopyButton({ label, copy }) {
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef(null)
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), [])
 
-  async function copyCode() {
-    if (!(await copyPlainText(code))) return
+  async function handleCopy(event) {
+    if (!(await copy(event.currentTarget))) return
     setCopied(true)
     clearTimeout(copyTimerRef.current)
     copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
   }
+
+  return (
+    <button
+      type="button"
+      className={`md-block-copy${copied ? ' md-block-copy--copied' : ''}`}
+      onClick={handleCopy}
+      aria-label={copied ? 'Copied' : label}
+      title={label}
+    >
+      {copied
+        ? <Check size={13} strokeWidth={2.3} aria-hidden="true" />
+        : <Copy size={13} strokeWidth={2} aria-hidden="true" />}
+    </button>
+  )
+}
+
+function PlainCodeBlock({ token }) {
+  const lang = token.lang || ''
+  const code = token.text || ''
+  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
 
   const codeClass = `md-code language-${lang}`
   let codeElement = <code className={codeClass}>{code}</code>
@@ -141,17 +158,8 @@ function PlainCodeBlock({ token }) {
         {lang && <span className="md-code-lang">{lang}</span>}
         {codeElement}
       </pre>
-      <button
-        type="button"
-        className={`md-code-copy${copied ? ' md-code-copy--copied' : ''}`}
-        onClick={copyCode}
-        aria-label={copied ? 'Copied' : 'Copy code'}
-        title="Copy code"
-      >
-        {copied
-          ? <Check size={13} strokeWidth={2.3} aria-hidden="true" />
-          : <Copy size={13} strokeWidth={2} aria-hidden="true" />}
-      </button>
+      {/* The raw token text, never the highlighted HTML. */}
+      <BlockCopyButton label="Copy code" copy={() => copyPlainText(code)} />
     </div>
   )
 }
@@ -285,6 +293,14 @@ export function Table({ token, onInternalNav, mediaDimensions }) {
   )
 }
 
+/** Copies what a quote says, without the quote markers: a quote in a reply is
+ *  usually a draft to send somewhere else. */
+function copyQuote(quote, markdown) {
+  const range = document.createRange()
+  range.selectNodeContents(quote)
+  return writeClipboard({ plainText: plainTextFromFragment(range.cloneContents()), markdown })
+}
+
 export function BlockQuote({ token, onInternalNav, mediaDimensions, allowAppBlocks = false }) {
   return (
     <blockquote className="md-blockquote">
@@ -297,6 +313,11 @@ export function BlockQuote({ token, onInternalNav, mediaDimensions, allowAppBloc
           allowAppBlocks={allowAppBlocks}
         />
       ))}
+      {/* Only in the owner's assistant replies, like the other extras; a quote
+          inside a quote is copied with it (markdown.css hides its button). */}
+      {allowAppBlocks && (
+        <BlockCopyButton label="Copy text" copy={button => copyQuote(button.parentNode, token.text)} />
+      )}
     </blockquote>
   )
 }
