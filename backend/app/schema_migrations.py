@@ -110,12 +110,28 @@ def _add_notification_progress(eng) -> None:
         conn.execute(text(f"ALTER TABLE notifications ADD COLUMN {name} {kind} NULL"))
 
 
+def _end_shares_of_left_projects(eng) -> None:
+  """Everyone had left these projects before leaving ended the owner's shares
+  (``project_guest_chats.end_owner_sharing``)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if not {"project_shared_chats", "project_members", "chats"} <= set(sa_inspect(eng).get_table_names()):
+    return
+  people = "SELECT 1 FROM project_members AS m WHERE m.project_id = c.project_id"
+  with eng.begin() as conn:
+    conn.execute(text(
+      "DELETE FROM project_shared_chats WHERE chat_id IN (SELECT c.id FROM chats AS c "
+      f"WHERE EXISTS ({people}) AND NOT EXISTS ({people} AND m.revoked_at IS NULL))"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
   ("0145_goal_room_texts", _add_goal_room_texts),
   ("0146_chat_run_room", _add_chat_run_room),
   ("0147_notification_progress", _add_notification_progress),
+  ("0148_end_shares_of_left_projects", _end_shares_of_left_projects),
 )
 
 

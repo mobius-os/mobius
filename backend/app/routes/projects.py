@@ -2512,7 +2512,8 @@ def end_project_membership(
   other way in their @handle has (a second membership, an invitation not used
   yet), or they left (``project_member_access``), which ends only this one:
   a leave can arrive long after they left, and the owner may have invited them
-  again since. False when it had already ended meanwhile, by another tab, the
+  again since. With the last person gone, the chats the owner shared are
+  private again, so whoever joins later is not shown them. False when it had already ended meanwhile, by another tab, the
   other of the two or their coming back: that one ended it, and said so. From
   a synchronous route."""
   places = {str(member.id)}
@@ -2521,6 +2522,9 @@ def end_project_membership(
     withdraw_handle_invites(db, project_id, f"@{member.handle}")
   ended = stage_end_places(db, places)
   _revoke_member_links(db, str(member.id))
+  from app import project_agent_access, project_guest_chats
+  if ended and not project_agent_access.is_shared(db, project_id):
+    project_guest_chats.end_owner_sharing(db, project_id)
   db.commit()
   db.refresh(member)
   if not ended:
@@ -2548,7 +2552,7 @@ def places_ended(project_id: str, places: set[str]) -> None:
   # do their co-editing connections, told directly.
   from app import project_feed
   project_feed.wake(project_id)
-  project_feed.touch(project_id, "members")
+  project_feed.touch(project_id, "members", "chats")
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
