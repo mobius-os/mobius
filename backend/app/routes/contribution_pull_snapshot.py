@@ -277,8 +277,14 @@ async def _run_merge_refusal(db, owner_id, row, entry, names, found) -> str | No
   except pr_facts.READ_FAILURES as exc:
     return str(exc.detail) if isinstance(exc, HTTPException) else "Its pinned version could not be checked on GitHub."
   job = routes._pr_job(db, owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id)
-  return await merge_actions._merge_refusal(routes._gh, _cwd(), row, target, found["repo"], found["pull"],
-                                            found["checks"], job)
+  refusal = await merge_actions._merge_refusal(routes._gh, _cwd(), row, target, found["repo"], found["pull"],
+                                               found["checks"], job)
+  if refusal:
+    return refusal
+  chat, last = routes._chat_and_last_run(db, row)
+  if (last and last.status == "running") or routes._has_next_move(db, chat):
+    return None
+  return "Nothing will continue its conversation by itself, so the owner has to continue the merge there."
 
 
 def _merge_attempts(db, owner_id, target) -> list[dict]:

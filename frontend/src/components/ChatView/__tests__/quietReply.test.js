@@ -15,14 +15,7 @@ import MOMENTS from '../../../../../backend/tests/fixtures/reply_moments.json' w
 globalThis.location = { origin: 'http://localhost' }
 globalThis.window = { location: globalThis.location, innerHeight: 800 }
 
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [{
-    name: 'dompurify-ssr-stub', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-    load: id => id === '\0dompurify-stub' ? 'export default { sanitize: value => String(value) }' : null,
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: AssistantReply } = await vite.ssrLoadModule('/src/components/ChatView/AssistantReply.jsx')
 const { assistantReplyGroups } = await vite.ssrLoadModule('/src/components/ChatView/assistantReplies.js')

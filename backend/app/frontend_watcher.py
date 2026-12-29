@@ -764,7 +764,9 @@ def _copy_vendor(dest: Path) -> None:
   checked into the source tree. Those two inputs are complementary: the baked
   tree may fill absent paths, but source-owned public files must win when a
   path exists in both. Replacing the directory here used to erase every newly
-  added public vendor asset at the final publish boundary.
+  added public vendor asset at the final publish boundary. Stable aliases
+  such as ``katex`` are symlinks to a versioned folder and are copied as
+  links: ``rglob`` does not descend into them.
   """
   vendor = _BAKED_VENDOR_DIR
   if not vendor.is_dir():
@@ -773,7 +775,10 @@ def _copy_vendor(dest: Path) -> None:
   vendor_dest.mkdir(parents=True, exist_ok=True)
   for source in vendor.rglob("*"):
     target = vendor_dest / source.relative_to(vendor)
-    if source.is_dir():
+    if source.is_symlink():
+      if not target.exists() and not target.is_symlink():
+        target.symlink_to(os.readlink(source))
+    elif source.is_dir():
       target.mkdir(parents=True, exist_ok=True)
     elif not target.exists():
       target.parent.mkdir(parents=True, exist_ok=True)

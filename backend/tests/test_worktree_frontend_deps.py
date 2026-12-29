@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -651,17 +652,24 @@ def test_wt_npm_keeps_tool_caches_in_command_scratch(tmp_path: Path):
   assert not (tmp_path / "shared-cache").exists()
 
 
+def _browser_test_package(modules: Path) -> None:
+  package = modules / "@playwright" / "test"
+  package.mkdir(parents=True)
+  (package / "package.json").write_text('{"name": "@playwright/test", "main": "index.js"}\n')
+  (package / "index.js").write_text("")
+
+
 def _browser_test_fixture(
   tmp_path: Path, *, primary_has_package: bool = True, same_root_lock: bool = True,
 ) -> tuple[Path, Path, dict]:
   """A review worktree whose mounted browser tests resolve @playwright/test
-  from the repository root, as Node does from frontend/. The fake node answers
-  wt-npm's package lookup from ``../node_modules`` and the install check ready;
+  from the repository root, as Node does from frontend/. The real node answers
+  wt-npm's package lookup and the fake one its install check, ready;
   the fake npm records the root install and the setting its tests would see."""
   primary, review, fake_bin = _worktree_fixture(tmp_path)
   (fake_bin / "node").write_text(
     "#!/bin/sh\n"
-    "if [ \"$1\" = -e ]; then [ -f ../node_modules/@playwright/test/package.json ]; exit; fi\n"
+    f"if [ \"$1\" = -e ]; then exec '{shutil.which('node')}' \"$@\"; fi\n"
     # The install check (check-frontend-deps.mjs DIR) fails for a marked tree.
     "if [ -e \"$2/node_modules/.not-from-lock\" ]; then printf 'lock-mismatch\\n'; exit 3; fi\n"
     "printf 'ready\\n'\n"
@@ -671,9 +679,7 @@ def _browser_test_fixture(
     '{"lockfileVersion": 3}\n' if same_root_lock else '{"lockfileVersion": 3, "x": 1}\n'
   )
   if primary_has_package:
-    package = primary / "node_modules" / "@playwright" / "test"
-    package.mkdir(parents=True)
-    (package / "package.json").write_text('{"name": "@playwright/test"}\n')
+    _browser_test_package(primary / "node_modules")
   (fake_bin / "npm").write_text(
     "#!/bin/sh\n"
     "{ readlink -f ../node_modules; echo \"required=$MOBIUS_REQUIRE_BROWSER_TESTS\"; } > \"$WT_NPM_OBSERVED\"\n"
@@ -714,6 +720,18 @@ def test_wt_npm_lends_the_root_browser_test_package_to_a_checkout_outside_the_ma
   assert not os.path.lexists(review / "node_modules")
   assert not list(review.glob(".node_modules.borrow.*"))
   assert (primary / "node_modules" / "@playwright" / "test").is_dir()
+
+
+def test_wt_npm_does_not_count_a_package_only_node_path_has(tmp_path: Path):
+  # The tests import the package, and import never searches NODE_PATH.
+  primary, review, env = _browser_test_fixture(tmp_path)
+  _browser_test_package(tmp_path / "elsewhere")
+
+  result, root_install, required = _run_wt_npm(
+    review, {**env, "NODE_PATH": str(tmp_path / "elsewhere")}, "test")
+
+  assert "borrowing the browser-test package" in result.stderr
+  assert (root_install, required) == (str(primary / "node_modules"), "1")
 
 
 @pytest.mark.parametrize("case", ["lock differs", "not built from its lock", "own root install"])

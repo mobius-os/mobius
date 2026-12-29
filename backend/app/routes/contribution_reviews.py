@@ -504,19 +504,23 @@ def _save_notice(db, row, item_key, notice) -> None:
   reviews.save_effect_outcome(db, row, TAKEOVER_NOTICE_KEY, lambda current: {**current, item_key: notice})
 
 
+def _notice_unconfirmed(notice) -> bool:
+  """GitHub may have this takeover comment: it was neither confirmed nor refused before dispatch."""
+  return notice.get("state") not in {"posted", "not_dispatched"}
+
+
 def _require_takeover_announced(row) -> None:
   """A takeover starts only once GitHub confirmed its comment; a lost answer is never resent."""
   for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values():
     if notice.get("state") == "not_dispatched":
       raise HTTPException(409, f"The takeover comment was not posted, so nothing was started. {notice.get('summary', '')}".strip())
-    if notice.get("state") != "posted":
+    if _notice_unconfirmed(notice):
       raise HTTPException(502, TAKEOVER_NOTICE_UNCONFIRMED)
 
 
 def _takeover_unconfirmed(row) -> bool:
   """A takeover comment is still on its way or GitHub's answer to it was lost: it may be posted."""
-  return any(notice.get("state") in {"posting", "unknown"}
-             for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values())
+  return any(map(_notice_unconfirmed, ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values()))
 
 
 def _takeover_refusal(db, row, actor) -> str | None:
@@ -749,9 +753,23 @@ def _reported_outcome(previous, body, row, principal):
   """Build private review evidence once; callers add only transition facts."""
   return {**previous, "state": body.state, "summary": body.summary, "scope": body.scope,
     "tests": body.tests, "tests_passed": body.tests_passed,
-    "reviewed_base_sha": body.reviewed_base_sha, "head_sha": body.head_sha, "blocking": body.blocking,
-    "blocked": body.blocked,
+    "reviewed_base_sha": body.reviewed_base_sha, "independent_receipt_id": body.independent_receipt_id,
+    "head_sha": body.head_sha, "blocking": body.blocking, "blocked": body.blocked,
     "review_chat_id": row.chat_id, "review_run_id": principal.run_id}
+
+
+async def _name_receipt_later(db, row, item_key, body, principal):
+  """A Review that reported all clear without its independent receipt, or before a newer one, may still name it.
+
+  Its judgment stays as recorded; `_all_clear_receipt` checks the receipt in full whenever it is used."""
+  async with chat_queue.get_transition_lock(f"review-admission:{row.id}"):
+    _parent(db, row, principal)  # Refresh before considering any private evidence.
+    current = (row.outcomes_json or {}).get(item_key, {})
+    named = body.independent_receipt_id
+    if (row.mode == "review" and current.get("state") == body.state == "all_clear"
+        and named != current.get("independent_receipt_id")
+        and any(receipt.get("id") == named for receipt in current.get("independent_reviews", []))):
+      reviews.save_outcome(db, row, item_key, {**current, "independent_receipt_id": named})
 
 
 async def _record_failed_live_read(db, row, item_key, body, principal, error):
@@ -862,12 +880,14 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
       raise HTTPException(409, "This head was not in the approved selection.")
     previous = row.outcomes_json.get(item_key, {})
     if public.require_same_evidence(previous, body.model_dump()) and not _merge_continues(row, previous):
+      await _name_receipt_later(db, row, item_key, body, principal)
       return {"run": _run_view(db, row)}
     attempted = _merge_attempted(previous)
     if previous.get("state") == "merged":
       return {"run": _run_view(db, row)}
     if row.mode == "review" and previous.get("state") == "all_clear":
       if not (row.options_json or {}).get("post_review"):
+        await _name_receipt_later(db, row, item_key, body, principal)
         return {"run": _run_view(db, row)}
       # Failed-live-read reporting also writes evidence without arming a post.
       # Preserve this precheck as well as the concurrent writer-fenced check.
@@ -904,8 +924,7 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
               "not_posted": held.not_posted_reply(str(exc.detail), target["head_sha"],
                                                   await held.current_head(_gh, cwd, target),
                                                   core=row.app_id is None and _proposes_verdict(row))}
-    outcome = {**_reported_outcome(previous, body, row, principal),
-               "independent_receipt_id": body.independent_receipt_id}
+    outcome = _reported_outcome(previous, body, row, principal)
     if attempted:
       reviews.settle_merge_observation(db, row, item_key, previous,
                                        await _observe_merge(previous, target, pull, cwd))
