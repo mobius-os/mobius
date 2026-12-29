@@ -3,7 +3,7 @@ import test from 'node:test'
 import { channelSavedNote, channelWaitNote, responseError, runningRelease, staleDetailsNote } from '../platformVersion.js'
 
 const sha = 'a'.repeat(40)
-const main = { channel: 'main', stable_available: true, waiting: null, stable_release: null,
+const main = { channel: 'main', waiting: null, stable_release: null,
   running: { sha, committed_at: null, version: null, behind: 0 }, local: null }
 const stable = { ...main, channel: 'stable', stable_release: { sha, version: 'v0.0.2' },
   running: { sha, committed_at: null, version: 'v0.0.2', behind: 0 } }

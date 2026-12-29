@@ -2976,7 +2976,7 @@ def test_check_route_distinguishes_fetched_target_from_installed_release(
     _MAIN_PY.replace("LINE_C = 3", "LINE_C = 78")})
   original_check = pu.check_for_updates
   monkeypatch.setattr(
-    "app.routes.platform.platform_activation.deployment_kind",
+    "app.platform_activation.deployment_kind",
     lambda: "self_hosted",
   )
   monkeypatch.setattr(
