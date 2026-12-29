@@ -66,6 +66,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import TypeVar
 
 from fastapi import (
   APIRouter,
@@ -73,8 +74,9 @@ from fastapi import (
   HTTPException,
   Request,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from slowapi import Limiter
 from sqlalchemy.orm import Session
 
@@ -93,7 +95,7 @@ from app.deps import (
 )
 from app.net_utils import rate_limit_client
 from app.settled import run_settled
-from app.storage_io import atomic_write
+from app.storage_io import MAX_REQUEST_BODY_BYTES, atomic_write, read_capped_body
 
 log = logging.getLogger(__name__)
 
@@ -755,6 +757,22 @@ def _auth_host(request: Request) -> dict:
       _host_id_by_token_hash[wanted] = host["id"]
       return host
   raise HTTPException(status_code=401, detail="Unknown or revoked host token.")
+
+
+_HostBody = TypeVar("_HostBody", bound=BaseModel)
+
+
+async def _host_body(request: Request, model: type[_HostBody]) -> _HostBody:
+  """A paired computer's report, read only once ``_auth_host`` accepted it.
+
+  Declared as a route parameter, FastAPI would read and parse up to 64 MiB
+  for anyone before the route could check the token.
+  """
+  raw = await read_capped_body(request, MAX_REQUEST_BODY_BYTES)
+  try:
+    return model.model_validate_json(raw)
+  except ValidationError as exc:
+    raise RequestValidationError(exc.errors(include_url=False)) from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -1809,8 +1827,9 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
 
 
 @router.post("/output")
-async def command_output(body: OutputBody, request: Request) -> dict:
+async def command_output(request: Request) -> dict:
   host = _auth_host(request)
+  body = await _host_body(request, OutputBody)
   command = _find_command(host["id"], body.request_id)
   if command is None and _ledger_read(connect_output.finished, host["id"], body.request_id) is None:
     raise HTTPException(status_code=409, detail="That command is unknown or no longer active.")
@@ -1828,8 +1847,9 @@ async def command_output(body: OutputBody, request: Request) -> dict:
 
 
 @router.post("/result")
-async def result(body: ResultBody, request: Request) -> dict:
+async def result(request: Request) -> dict:
   host = _auth_host(request)
+  body = await _host_body(request, ResultBody)
   try:
     _runner_result(host["id"], body)
   except (OSError, sqlite3.Error) as exc:

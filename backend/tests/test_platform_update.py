@@ -12737,6 +12737,54 @@ def test_a_checkout_git_cannot_read_is_refused_by_the_check_not_the_wait(
     pu.wait_for_swappable_source(platform)
 
 
+class _Killed(BaseException):
+  """The process died: nothing after this point ran."""
+
+
+@pytest.mark.parametrize("left_behind", [
+  "index.lock", "HEAD.lock", "refs/heads/main.lock", "packed-refs.lock", "packed-refs.new",
+])
+def test_boot_finishes_a_swap_killed_while_git_held_a_lock(clone_env, monkeypatch, left_behind):
+  """SIGKILL gives Git no chance to remove its lock. Every later boot then
+  failed on it, and the start script serves nothing when this step fails."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  lock = platform / ".git" / left_behind
+  move_checkout = pu._checkout_transition
+
+  def killed(repo, before, target, *, dry_run=False):
+    if dry_run:
+      return move_checkout(repo, before, target, dry_run=True)
+    lock.write_text("half written")
+    raise _Killed
+
+  monkeypatch.setattr(pu, "_checkout_transition", killed)
+  with pytest.raises(_Killed):
+    pu.settle_prepared_update_for_this_image(platform)
+  monkeypatch.setattr(pu, "_checkout_transition", move_checkout)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+
+  assert not lock.exists()
+  kept = platform / ".git" / "mobius-dead-locks" / left_behind
+  assert kept.read_text() == "half written"
+  assert (platform / "backend/app/uses_new_package.py").exists()
+  assert (platform / "backend/app/local.py").read_text() == "LOCAL = 'in progress'\n"
+
+
+def test_boot_leaves_lock_files_that_are_not_gits_alone(clone_env):
+  _origin, platform = clone_env
+  own = platform / ".git" / "mobius-wt-npm.lock"
+  own.touch()
+  _leave_index_lock(platform)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+
+  assert own.exists()
+  assert not (platform / ".git" / "index.lock").exists()
+
+
 def test_the_check_that_decides_never_waits_for_git(clone_env, monkeypatch):
   """The chat writer runs it, and every other chat's save waits behind it."""
   _origin, platform = clone_env

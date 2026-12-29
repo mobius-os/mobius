@@ -531,12 +531,6 @@ async def restart_this_worker(
   if not _claim_in_process_restart():
     return None
 
-  # An approved restart of source that passed its startup check is an explicit
-  # retry: a commit that boot set aside for not finishing its start gets new
-  # boots.
-  from app.platform_boot import forget_unready_boots
-  forget_unready_boots()
-
   from app import chat
 
   pid = os.getpid()
@@ -549,6 +543,16 @@ async def restart_this_worker(
   )
   timer.daemon = True
   timer.start()
+
+  # An approved restart of source that passed its startup check is an explicit
+  # retry: a commit that boot set aside for not finishing its start gets new
+  # boots. Not from a server that never got ready itself, though: Restart is all
+  # a failed database update leaves the owner, and forgetting its failed starts
+  # would serve the same broken release again every time.
+  from app.main import service_readiness
+  from app.platform_boot import forget_unready_boots
+  if (await asyncio.to_thread(service_readiness))["ready"]:
+    forget_unready_boots()
 
   from app import restart_ledger
 

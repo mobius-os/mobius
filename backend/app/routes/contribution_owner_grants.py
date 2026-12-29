@@ -70,7 +70,7 @@ QUIET_VERDICTS = {
 # What each push mode of a follow-up grant lets an agent do without asking.
 FOLLOW_MODES = {
   "auto": "When reviews, failing checks or conflicts arrive, an agent pushes its fix to this branch without asking.",
-  "ask": "An agent only prepares each fix. Nothing is pushed until you press Update PR.",
+  "ask": "An agent only prepares each fix. Nothing is pushed until you approve it: Update PR in Contribute, or its card in chat.",
 }
 
 
@@ -128,6 +128,12 @@ async def _read(fn, *args):
   return await asyncio.to_thread(fn, routes._gh, Path(get_settings().data_dir) / "platform", *args)
 
 
+async def connected_actor_id() -> str:
+  """The connected GitHub account's id, read now; empty when GitHub names none."""
+  actor = await _read(reviews.read, "user")
+  return str(actor.get("id") or "") if isinstance(actor, dict) else ""
+
+
 def _pull_facts(body, pull: dict) -> list[dict]:
   return [
     _fact("Pull request", f"{body.repo}#{body.number}: {pull.get('title')}"),
@@ -148,7 +154,8 @@ def _chat_card(sheet: dict, identity: dict, title, changes: dict | None = None, 
   size (`changes`, drawn as its own line), then only what this action itself
   sends or allows (`own`, which owner_input_requests.shown_whole keeps from
   being cut short), or what may stop it (a merge's tests nobody has started).
-  The version, branch and account are pinned and checked, not read out.
+  The version, branch and account are pinned and checked; an action reads
+  them out only when they are what it allows (a follow's or an update's pushes).
   """
   if not identity.get("actor_id"):
     raise HTTPException(409, "Connect GitHub before asking for this approval.")
@@ -239,7 +246,13 @@ def _stored_proposal(ask: Ask) -> dict:
   return proposal
 
 
-async def _describe_verdict(ask: Ask) -> dict:
+# A chat verdict card's headline, which says the review it sends in the owner's name.
+CHAT_VERDICT_HEADLINES = {"APPROVE": "Approve {pr} on GitHub", "REQUEST_CHANGES": "Request changes on {pr}",
+                          "COMMENT": "Post a review comment on {pr}"}
+VERDICT_MERGE_FOLLOWS = "The merge this review was started for continues once GitHub's checks and rules allow it."
+
+
+async def _describe_verdict(ask: Ask, *, chat_approval=False) -> dict:
   body = ask.body
   pr = f"{body.repo}#{body.number}"
   facts = [_fact("Pull request", pr), _fact("Version", body.head_sha[:7])]
@@ -252,10 +265,28 @@ async def _describe_verdict(ask: Ask) -> dict:
   if event not in REVIEW_EVENTS or not text:
     raise HTTPException(409, routes.VERDICT_CHANGED)
   verb, words = REVIEW_EVENTS[event]
-  return _sheet(f"Post {words} on {pr}", [*facts, _fact("Posted exactly as", text)], verb, "caution")
+  sheet = _sheet(f"Post {words} on {pr}", [*facts, _fact("Posted exactly as", text)], verb, "caution")
+  if not chat_approval:
+    return sheet
+  # Never ask the owner to approve a verdict that cannot be sent: one already
+  # decided, another account, or a pull request that moved on or closed.
+  if proposal.get("state") != "proposed":
+    raise HTTPException(409, "This verdict was already submitted or discarded. Nothing is waiting on the owner.")
+  row = routes._row(ask.db, ask.app_id, ask.scope["run_id"], ask.principal)
+  await _run_account(row)
+  pull = await _read_pull(body.repo, body.number)
+  if pull.get("state") != "open" or pull.get("merged"):
+    raise HTTPException(409, "The pull request is no longer open. Nothing was asked.")
+  if not proposal.get("moved_to") and (pull.get("head") or {}).get("sha") != body.head_sha:
+    raise HTTPException(409, routes.VERDICT_CHANGED)
+  sheet["headline"] = CHAT_VERDICT_HEADLINES[event].format(pr=pr)
+  own = [_fact("Review, exactly as posted", text)]
+  if event == "APPROVE" and row.mode == "review_merge":
+    own.append(_fact("Then", VERDICT_MERGE_FOLLOWS))
+  return _chat_card(sheet, routes.verdict_identity(row, proposal), pull.get("title"), _pull_changes(pull), own)
 
 
-async def _describe_post_findings(ask: Ask) -> dict:
+async def _describe_post_findings(ask: Ask, *, chat_approval=False) -> dict:
   """A finished private review going out as a plain comment: the sheet quotes the exact words."""
   body = ask.body
   row = routes._row(ask.db, ask.app_id, ask.scope["run_id"], ask.principal)
@@ -264,11 +295,68 @@ async def _describe_post_findings(ask: Ask) -> dict:
   if words["preview_sha256"] != body.preview_sha256:
     raise HTTPException(409, post_findings.CHANGED)
   pr = f"{body.repo}#{body.number}"
-  return _sheet(f"Post a comment on {pr}", [
+  sheet = _sheet(f"Post a comment on {pr}", [
     _fact("Pull request", pr), _fact("Version", body.head_sha[:7]),
     _fact("Result", "A plain comment review from your connected account. Not an approval or a change request."),
     _fact("Posted exactly as", words["body"]),
   ], REVIEW_EVENTS["COMMENT"][0], "caution")
+  if not chat_approval:
+    return sheet
+  # Never ask for a post the route will refuse: another account, or a pull request closed, moved or the owner's own.
+  await _run_account(row)
+  pull = await _read_pull(body.repo, body.number)
+  if pull.get("state") != "open" or pull.get("merged"):
+    raise HTTPException(409, "The pull request is no longer open. Nothing was asked.")
+  if (pull.get("head") or {}).get("sha") != body.head_sha:
+    raise HTTPException(409, "The pull request moved since this review. Nothing was asked.")
+  if str((pull.get("user") or {}).get("id") or "") == row.github_actor_id:
+    raise HTTPException(409, "A review of your own pull request stays private. Nothing was asked.")
+  sheet["headline"] = CHAT_VERDICT_HEADLINES["COMMENT"].format(pr=pr)
+  return _chat_card(sheet, routes.post_findings_identity(row, body), pull.get("title"), _pull_changes(pull),
+                    [_fact("Review, exactly as posted", words["body"])])
+
+
+async def describe_chat_held_verdict(ask: Ask) -> dict:
+  """A chat card for Post it anyway: saves the held-back review as a proposal worded for the commit it covered.
+
+  It sends nothing; the owner then approves sending that proposal on its own verdict card.
+  """
+  from app import contribution_review_held as held
+  body = ask.body
+  row = routes._row(ask.db, None, ask.scope["run_id"], ask.principal)
+  _item_key, target, item = routes._saved_item(row, body)
+  if not held.mark(item, routes._proposes_verdict(row)):
+    raise HTTPException(409, held.NOT_HELD)
+  await _run_account(row)
+  now = await held.current_head(routes._gh, Path(get_settings().data_dir) / "platform", target)
+  if not now:
+    raise HTTPException(409, held.UNCONFIRMED)
+  if now == target["head_sha"]:
+    raise HTTPException(409, held.NOT_MOVED)
+  pull = await _read_pull(body.repo, body.number)
+  pr = f"{body.repo}#{body.number}"
+  event = _held_verdict_event(item)
+  own = [_fact("Verdict", REVIEW_EVENTS[event][0]),
+         _fact("Reviewed version", f"{target['head_sha'][:7]}; the pull request is now at {now[:7]}"),
+         _fact("Result", "Saves this review, worded for the version it covered, as a proposal. Nothing is sent: "
+                         "you then approve sending it on its own card.")]
+  sheet = _sheet(f"Prepare the held-back review of {pr} for sending", [_fact("Pull request", pr), *own],
+                 "Post it anyway", "plain")
+  identity = {"run_id": row.id, "head_sha": target["head_sha"], "moved_to": now, "event": event,
+              "actor_id": row.github_actor_id}
+  return _chat_card(sheet, identity, pull.get("title"), _pull_changes(pull), own)
+
+
+def _held_verdict_event(item: dict) -> str:
+  """The verdict a held-back review proposes: from its reviewed judgment, as held.propose builds it."""
+  from app import contribution_review_verdicts as verdicts
+  try:
+    event = verdicts.proposed_event({**item, "state": item.get("reviewed_state", item.get("state"))})
+  except KeyError:
+    event = None
+  if event not in REVIEW_EVENTS:
+    raise HTTPException(409, "This review has no verdict to propose. Nothing was asked.")
+  return event
 
 
 async def _run_account(row) -> None:
@@ -376,6 +464,153 @@ def _respond_chat(db: Session, app_id: int, body: RespondPost) -> models.Chat:
   raise HTTPException(404, "That conversation is not linked to this pull request.")
 
 
+def is_contribute(app: models.App) -> bool:
+  """Contribute is the package installed from its own repository. A slug can be
+  retaken and any manifest can declare this id; only the install's source
+  repository is the provenance. (Contribute declares no package_id, so it has
+  no source_identity.) A fork install is refused until it is allowed here."""
+  root = parse_root_manifest(app.manifest_url or "")
+  return (requested_manifest_source(app.manifest_url or "")[1] == "contribute"
+          and root is not None and root.repository == _CONTRIBUTE_REPOSITORY)
+
+
+RESPOND_NOT_THIS_CHAT = ("Only the conversation that prepared this response can ask to post it. Nothing was asked.")
+RESPOND_PR_MOVED = ("The pull request moved or closed since this response was prepared, so it cannot be posted. "
+                    "Nothing was asked; ask for another Respond pass.")
+
+
+def _contribute_install(db: Session) -> models.App:
+  apps = [app for app in db.query(models.App).filter(models.App.deleted_at.is_(None)).all() if is_contribute(app)]
+  if len(apps) != 1:
+    raise HTTPException(409, "Contribute is not installed from its own repository, or is installed twice. "
+                             "Nothing was asked.")
+  return apps[0]
+
+
+# Text that shows an attached image as `](screenshot:NAME)`: Contribute's post links each such reference to the image
+# only once it has uploaded it (respond_screenshots.pin), so that text is quoted as approved, saying so.
+_SHOWS_SCREENSHOT = re.compile(r"\]\(screenshot:")
+SCREENSHOT_LINKS = "Each screenshot shown in the text below is posted as a link to that image."
+
+
+def _as_posted(text: str) -> str:
+  return "as posted with screenshot links" if _SHOWS_SCREENSHOT.search(text) else "exactly as posted"
+
+
+def _respond_facts(result: dict) -> list[dict]:
+  """Everything the saved result lets a post send in the owner's name, in the order it is sent.
+
+  Every step the digest covers is quoted, even one a failed post already
+  receipted: receipts lie outside the digest, so they never hide a step.
+  """
+  pr = result["pr"]
+  own = []
+  if result.get("screenshots"):
+    own.append(_fact("Screenshots added", "; ".join(
+      f"{shot['name']} ({shot['alt']})" if isinstance(shot.get("alt"), str) and shot["alt"] else shot["name"]
+      for shot in result["screenshots"]) + ". " + SCREENSHOT_LINKS))
+  if result["commits"]:
+    titles = "; ".join(str(commit.get("title") or commit["sha"][:7]) for commit in result["commits"])
+    own.append(_fact("Commits pushed", f"{len(result['commits'])} to {pr['head_repo']}, branch {pr['head_ref']}: "
+                                       f"{titles}"))
+  for reply in result["replies"]:
+    where = reply.get("reply_to")
+    label = f"Reply in review thread {where}" if isinstance(where, int) else "Comment"
+    own.append(_fact(f"{label}, {_as_posted(reply['body'])}", reply["body"]))
+  if result["description"] is not None:
+    own.append(_fact(f"Description, {_as_posted(result['description'])}", result["description"]))
+  if result["rerequest"]:
+    own.append(_fact("Asking", ", ".join(result["rerequest"])))
+  return own
+
+
+def _respond_changes(result: dict) -> dict | None:
+  files = result.get("files") if result["commits"] else None
+  if not isinstance(files, list):
+    return None
+  counts = [(entry.get("added"), entry.get("removed")) for entry in files if isinstance(entry, dict)]
+  if len(counts) != len(files) or not all(isinstance(a, int) and isinstance(r, int) for a, r in counts):
+    return None
+  return _changes(len(files), sum(a for a, _ in counts), sum(r for _, r in counts))
+
+
+async def describe_chat_respond_post(db: Session, principal: Principal, body: "routes.ChatRespondPost") -> dict:
+  """A chat card for Post: quotes exactly what the saved response sends, pins its result, digest, chat and account.
+
+  Never asks for a response that cannot be posted now: one replaced, changed,
+  discarded, still choosing or already posted, or a pull request that moved.
+  """
+  from app import contribution_respond_results as respond_results
+  app = _contribute_install(db)
+  result = respond_results.postable(app.id, body.repo, body.number, body.result_id, body.digest)
+  if result.get("chat_id") != principal.chat_id:
+    raise HTTPException(403, RESPOND_NOT_THIS_CHAT)
+  actor_id = await connected_actor_id()
+  pull = await _read_pull(result["repo"], body.number)
+  pr, head = result["pr"], (pull.get("head") or {})
+  allowed = {result["tip_sha"]} if result["receipts"]["push"] else {pr["head_sha"], result["tip_sha"]}
+  if (pull.get("state") != "open" or pull.get("merged") or head.get("sha") not in allowed
+      or head.get("ref") != pr["head_ref"] or str((head.get("repo") or {}).get("full_name") or "").lower()
+      != pr["head_repo"].lower()):
+    raise HTTPException(409, RESPOND_PR_MOVED)
+  pr_name = f"{result['repo']}#{body.number}"
+  own = _respond_facts(result)
+  sheet = _sheet(f"Post your prepared response on {pr_name}", [_fact("Pull request", pr_name), *own],
+                 "Post to GitHub", "caution")
+  identity = {"app_id": app.id, "repo": result["repo"], "number": body.number, "result_id": result["id"],
+              "digest": result["digest"], "chat_id": principal.chat_id, "head_sha": pr["head_sha"],
+              "tip_sha": result["tip_sha"], "actor_id": actor_id,
+              "decision_sha256": respond_results.decision_sha256(app.id, result["repo"], body.number)}
+  return _chat_card(sheet, identity, pull.get("title"), _respond_changes(result), own)
+
+
+def respond_grant_binding(identity: dict) -> str:
+  """The exact respond_post grant the helper spends for the result a card pins, in this card's chat, and only while
+  the card's GitHub account is the connected one (consume_post_grant reads it again before the helper writes)."""
+  return owner_grants.binding_sha256("respond_post", identity["app_id"], {"actor": identity["actor_id"]}, RespondPost(
+    repo=identity["repo"], number=identity["number"], result_id=identity["result_id"],
+    digest=identity["digest"], chat_id=identity["chat_id"]))
+
+
+async def grant_chat_respond_post(db: Session, principal: Principal, body: "routes.ChatRespondPost", identity: dict,
+                                  authorize) -> dict:
+  """The owner ticked the card: mint the one respond_post grant its Post helper spends, for this result and chat.
+
+  Nothing reaches GitHub here. The helper spends the grant before any write and
+  keeps every check of its own (the digest, the pull request, the screenshots).
+  """
+  from app import contribution_respond_results as respond_results
+  sheet = await describe_chat_respond_post(db, principal, body)
+  if sheet["identity"] != identity:
+    raise HTTPException(409, "The prepared response, its pull request or the GitHub account changed. "
+                             "Nothing was posted.")
+  authorize()
+  app = db.get(models.App, identity["app_id"])
+  # The decision Contribute's Post saves, then the grant, under the app's storage lock: a Discard or Withdraw
+  # pressed in Contribute since the card was shown refuses here, and a failed mint leaves the earlier decision.
+  await respond_results.record_approval(
+    db, app, identity["repo"], identity["number"], identity["result_id"], identity["digest"],
+    identity["decision_sha256"],
+    lambda: owner_grants.mint(db, principal.owner, app.id, app.token_nonce, "respond_post",
+                              respond_grant_binding(identity),
+                              owner_grants.sha256_json({"chat_card": sheet["context"], "identity": identity})))
+  helper = Path(app.source_dir) / "respond_result.py"
+  command = f"python3 {shlex.quote(str(helper))} post --pr {identity['repo']}#{identity['number']} --id {identity['result_id']}"
+  return {"state": "granted", "result_id": identity["result_id"],
+          "next": (f"The owner approved this Post. Run exactly this once, now (the approval lasts "
+                   f"{int(owner_grants.AGENT_TTL.total_seconds() // 60)} minutes), and report its result:\n\n"
+                   f"    {command}\n\n"
+                   "The helper spends the approval and checks the exact saved response. Never make a separate "
+                   "GitHub write, and never run it again after an unclear result: read the pull request instead.")}
+
+
+def respond_grant_unused(db: Session, identity: dict) -> bool:
+  """No respond_post grant for this card's result and chat was ever minted, so nothing could have been posted."""
+  return not db.query(models.OwnerGrant.id).filter(
+    models.OwnerGrant.app_id == identity.get("app_id"), models.OwnerGrant.action == "respond_post",
+    models.OwnerGrant.binding_sha256 == respond_grant_binding(identity)).first()
+
+
 async def _describe_respond_post(ask: Ask) -> dict:
   body = ask.body
   chat = _respond_chat(ask.db, ask.app_id, body)
@@ -404,15 +639,7 @@ async def deliver_respond_post(
     raise HTTPException(403, "Only the contributing app can deliver its response.")
   _validate_submit_app(app_id, principal, db)
   app = db.get(models.App, app_id)
-  # Contribute is the package installed from its own repository. A slug can be
-  # retaken and any manifest can declare this id; only the install's source
-  # repository is the provenance. (Contribute declares no package_id, so it has
-  # no source_identity.) A fork install is refused until it is allowed here.
-  root = parse_root_manifest(app.manifest_url or "")
-  if (
-    requested_manifest_source(app.manifest_url or "")[1] != "contribute"
-    or root is None or root.repository != _CONTRIBUTE_REPOSITORY
-  ):
+  if not is_contribute(app):
     raise HTTPException(403, "Only Contribute can deliver a prepared response.")
   helper = Path(app.source_dir) / "respond_result.py"
   chat = _respond_chat(db, app_id, body)
@@ -454,7 +681,7 @@ async def deliver_respond_post(
           "duplicate": result.get("status") == "duplicate"}
 
 
-async def _describe_follow(ask: Ask) -> dict:
+async def _describe_follow(ask: Ask, *, chat_approval=False) -> dict:
   """Following switched on for a sent pull request, or an existing grant's push mode changed."""
   change = await publication.autopilot_follow_change(ask.db, ask.app_id, ask.scope["record_id"], ask.body)
   pr = f"{change['repo']}#{change['number']}"
@@ -462,17 +689,210 @@ async def _describe_follow(ask: Ask) -> dict:
   if pull.get("state") != "open":
     raise HTTPException(409, "This pull request is no longer open, so it cannot be followed.")
   starts = change["grant"] is not None
-  # A new grant covers the head the owner reads here, as Merge covers its version.
-  version = [_fact("Version", f"{change['grant']['head_sha'][:7]}, as it is on GitHub now")] if starts else []
-  return _sheet(f"Follow {pr}" if starts else f"Change how {pr} is followed", [
+  pin = follow_pin(ask.db, ask.app_id, ask.scope["record_id"])
+  # A new grant covers the head the owner reads here, as Merge covers its version; a mode change, the existing
+  # grant's own version, which the card pins.
+  version = ([_fact("Version", f"{change['grant']['head_sha'][:7]}, as it is on GitHub now")] if starts else
+             [_fact("Version", f"{pin['granted_head_sha'][:7]}, the version it already follows")]
+             if pin and pin["granted_head_sha"] else [])
+  # The branch and version are what the pushes below cover, so the chat card reads them out too.
+  own = [_fact("Branch", change["branch"]), *version,
+         _fact("Pushes", FOLLOW_MODES[change["push_mode"]]),
+         _fact("Replies", "An agent may answer review comments on GitHub with your connected account."),
+         _fact("Result", "Stays on until you pause it or the pull request is merged or closed.")]
+  sheet = _sheet(f"Follow {pr}" if starts else f"Change how {pr} is followed", [
     _fact("Pull request", f"{pr}: {pull.get('title')}"),
     _fact("Author", (pull.get("user") or {}).get("login")),
-    _fact("Branch", change["branch"]),
-    *version,
-    _fact("Pushes", FOLLOW_MODES[change["push_mode"]]),
-    _fact("Replies", "An agent may answer review comments on GitHub with your connected account."),
-    _fact("Result", "Stays on until you pause it or the pull request is merged or closed."),
+    *own,
   ], "Follow" if starts else "Change", "caution")
+  if not chat_approval:
+    return sheet
+  identity = {"app_id": ask.app_id, "record_id": ask.scope["record_id"], "repo": change["repo"],
+              "number": change["number"], "branch": change["branch"], "push_mode": change["push_mode"],
+              "head_sha": change["grant"]["head_sha"] if starts else (pin or {}).get("granted_head_sha"),
+              "starts": starts, "grant_pin": pin, "actor_id": await connected_actor_id()}
+  return _chat_card(sheet, identity, pull.get("title"), _pull_changes(pull), own)
+
+
+def follow_pin(db: Session, app_id: int, record_id: str) -> dict | None:
+  """The existing follow-up grant a mode change acts on (its version, target and stamp), None when there is none."""
+  from app import contribution_autopilot as autopilot
+  db.expire_all()
+  row = autopilot.get_row(db, app_id, record_id)
+  if row is None:
+    return None
+  return {"granted_head_sha": row.granted_head_sha, "granted_at": row.granted_at.isoformat() if row.granted_at else None,
+          **{name: getattr(row, name) for name in publication._AUTOPILOT_TARGET_FIELDS}}
+
+
+def _chat_follow_ask(db: Session, principal: Principal, body) -> Ask:
+  """The owner's Follow sheet's own request, for Contribute's record that a chat card names."""
+  app = _contribute_install(db)
+  toggle = publication.AutopilotToggleBody(enabled=True, push_mode=body.push_mode, repo=body.repo,
+                                           number=body.number, head_sha=body.head_sha)
+  return Ask(db, principal, app.id, {"record_id": body.record_id}, toggle)
+
+
+async def describe_chat_follow(db: Session, principal: Principal, body) -> dict:
+  """A chat card for Follow: the same facts as the owner's sheet, pinning the record, mode, version and account."""
+  return await _describe_follow(_chat_follow_ask(db, principal, body), chat_approval=True)
+
+
+async def follow_from_chat(db: Session, principal: Principal, body, identity: dict, authorize) -> dict:
+  """The owner ticked the card: write the follow-up grant the owner's own Follow writes, once.
+
+  Nothing reaches GitHub here: later rounds re-check the ledger against the
+  grant on every action, and an ask-mode round still pushes nothing unasked.
+  """
+  from app import contribution_autopilot as autopilot
+  ask = _chat_follow_ask(db, principal, body)
+  sheet = await _describe_follow(ask, chat_approval=True)
+  if sheet["identity"] != identity:
+    raise HTTPException(409, "The pull request, its follow-up settings or the GitHub account changed. "
+                             "Nothing was switched on.")
+  change = await publication.autopilot_follow_change(db, ask.app_id, body.record_id, ask.body)
+  # After the last read of GitHub: the grant a mode change acts on is still the one the card pinned.
+  if follow_pin(db, ask.app_id, body.record_id) != identity.get("grant_pin"):
+    raise HTTPException(409, "The pull request, its follow-up settings or the GitHub account changed. "
+                             "Nothing was switched on.")
+  authorize()
+  row = publication._autopilot_apply_follow_change(db, ask.app_id, body.record_id, change)
+  if row is None:
+    raise HTTPException(404, "No autopilot grant for this record.")
+  if change["grant"] is None:
+    # A mode change resumes the grant, so it answers the hand-back shown, as the owner's own toggle does.
+    await autopilot.clear_ledger_attention(ask.app_id, body.record_id, ["human_required"], untyped=True,
+                                           shown_only=True)
+  await autopilot.mirror_to_ledger(ask.app_id, body.record_id)
+  return {"state": "following" if row.enabled else "paused", "enabled": row.enabled,
+          "push_mode": row.push_mode or "auto", "repo": identity["repo"], "number": identity["number"]}
+
+
+def follow_unwritten(db: Session, body) -> bool:
+  """The grant is not yet as the card asked, so this apply wrote nothing."""
+  from app import contribution_autopilot as autopilot
+  try:
+    app = _contribute_install(db)
+  except HTTPException:
+    return False
+  toggle = publication.AutopilotToggleBody(enabled=True, push_mode=body.push_mode)
+  db.expire_all()
+  return publication._autopilot_follow_needs_owner(autopilot.get_row(db, app.id, body.record_id), toggle)
+
+
+class AskUpdate(BaseModel):
+  """The one update-existing an ask-before-push pull request's chat card lets its own conversation's agent send."""
+  model_config = ConfigDict(extra="forbid")
+  record_id: str = Field(min_length=1, max_length=128)
+  # publication_approval_sha256 of the exact prepared record the card quoted (and update-existing's expected_record).
+  approval_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+  chat_id: str = Field(min_length=1, max_length=64)
+
+
+ASK_UPDATE_ONLY_ASK_MODE = ("Only an update to a pull request followed in ask-before-push mode is approved on this "
+                            "card; any other update needs no approval here. Nothing was asked.")
+
+
+async def _prepared_update(db: Session, app_id: int, body) -> dict:
+  """The prepared update the card names, exactly as update-existing will check it, or a plain 409."""
+  from app import contribution_autopilot as autopilot
+  from app import fs_locks
+  from app import github_contributions as contributions
+  from app.github_contributions import ContributionSubmitError, publication_approval_sha256
+  row = autopilot.get_row(db, app_id, body.record_id)
+  if row is None or row.push_mode != "ask":
+    raise HTTPException(409, ASK_UPDATE_ONLY_ASK_MODE)
+  if row.enabled and row.state == "responding":
+    raise HTTPException(409, "Autopilot is already updating this pull request. Nothing was asked.")
+  async with fs_locks.app_storage_lock(app_id):
+    record = publication._read_record(publication._record_paths(app_id, body.record_id)[0])
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  if record.get("status") != "prepared" or plan.get("action") != "pr_update":
+    raise HTTPException(409, "No update is prepared for this pull request. Nothing was asked.")
+  if isinstance(plan.get("successor"), dict):
+    # A merged-parent successor also rewrites the branch and retargets the base: the owner presses Update PR.
+    raise HTTPException(409, "This update replaces the branch after its parent merged, so only the owner's own "
+                             "Update PR in Contribute sends it. Nothing was asked.")
+  try:
+    repo, number, head_repository, branch = publication._prepared_existing_pr_target(record)
+    title, description = contributions._exact_reviewed_pr_text(record)
+    old_title, old_body = contributions._reviewed_existing_pr_metadata(record)
+  except ContributionSubmitError as exc:
+    raise HTTPException(409, exc.message) from exc
+  if (repo.lower(), number) != (body.repo.lower(), body.number) or plan.get("head_sha") != body.head_sha:
+    raise HTTPException(409, "The prepared update changed or names another pull request. Nothing was asked.")
+  live = await asyncio.to_thread(publication._autopilot_live_target, repo, number, head_repository, branch)
+  if live.get("error"):
+    raise HTTPException(409, f"The open pull request changed since this update was prepared: {live['error']}")
+  try:
+    contributions._assert_reviewed_existing_pr_metadata(record, live_title=live.get("title"),
+                                                      live_body=live.get("body"))
+  except ContributionSubmitError as exc:
+    raise HTTPException(409, exc.message) from exc
+  return {"record": record, "plan": plan, "repo": repo, "number": number, "head_repository": head_repository,
+          "branch": branch, "title": title, "description": description, "old_title": old_title,
+          "old_body": old_body, "live": live, "approval_sha256": publication_approval_sha256(record)}
+
+
+async def describe_chat_update(db: Session, principal: Principal, body) -> dict:
+  """A chat card for an ask-before-push update: quotes the exact new text and pins the exact prepared record."""
+  from app import contribution_screenshots
+  app = _contribute_install(db)
+  update = await _prepared_update(db, app.id, body)
+  plan, pr = update["plan"], f"{update['repo']}#{update['number']}"
+  own = [_fact("Pushes", f"version {plan['head_sha'][:7]} to {update['head_repository']}, branch {update['branch']}")]
+  shots = [str(entry.get("name")) for entry in contribution_screenshots.plan_entries(plan) if isinstance(entry, dict)]
+  if shots:
+    own.append(_fact("Screenshots added", ", ".join(shots)))
+  if update["title"] != update["old_title"]:
+    own.append(_fact("Title, exactly as posted", update["title"]))
+  if update["description"] != update["old_body"]:
+    own.append(_fact("Description, exactly as posted", update["description"]))
+  sheet = _sheet(f"Update {pr} on GitHub", [_fact("Pull request", pr), *own], "Update PR", "caution")
+  identity = {"app_id": app.id, "record_id": body.record_id, "approval_sha256": update["approval_sha256"],
+              "repo": update["repo"], "number": update["number"], "head_sha": plan["head_sha"],
+              "chat_id": principal.chat_id, "actor_id": await connected_actor_id()}
+  return _chat_card(sheet, identity, update["live"].get("title"), _stat_changes(plan.get("diff_stat")), own)
+
+
+def ask_update_binding(identity: dict) -> str:
+  """Bound like a respond_post grant, to the card's GitHub account too: update-existing reads it again."""
+  return owner_grants.binding_sha256("ask_update", identity["app_id"], {"actor": identity["actor_id"]}, AskUpdate(
+    record_id=identity["record_id"], approval_sha256=identity["approval_sha256"], chat_id=identity["chat_id"]))
+
+
+async def grant_chat_update(db: Session, principal: Principal, body, identity: dict, authorize) -> dict:
+  """The owner ticked the card: mint the one ask_update grant update-existing accepts in place of their press.
+
+  Nothing reaches GitHub here; update-existing keeps every check of its own.
+  """
+  from app import fs_locks
+  from app.github_contributions import PUBLICATION_APPROVAL_FIELDS, publication_approval_sha256
+  sheet = await describe_chat_update(db, principal, body)
+  if sheet["identity"] != identity:
+    raise HTTPException(409, "The prepared update, its pull request or the GitHub account changed. Nothing was sent.")
+  authorize()
+  app = db.get(models.App, identity["app_id"])
+  async with fs_locks.app_storage_lock(app.id):
+    record = publication._read_record(publication._record_paths(app.id, body.record_id)[0])
+  expected = {key: record.get(key) for key in PUBLICATION_APPROVAL_FIELDS}
+  if publication_approval_sha256(expected) != identity["approval_sha256"]:
+    raise HTTPException(409, "The prepared update changed after it was shown. Nothing was sent.")
+  owner_grants.mint(db, principal.owner, app.id, app.token_nonce, "ask_update", ask_update_binding(identity),
+                    owner_grants.sha256_json({"chat_card": sheet["context"], "identity": identity}))
+  route = f"/api/github/contributions/{app.id}/{body.record_id}/update-existing"
+  return {"state": "granted", "expected_record": expected,
+          "next": (f"The owner approved this update. Now POST {route} once from this conversation with "
+                   "{\"expected_record\": <expected_record above, unchanged>} (the approval lasts "
+                   f"{int(owner_grants.AGENT_TTL.total_seconds() // 60)} minutes) and report its result. "
+                   "Never send it again after an unclear result: read the pull request instead.")}
+
+
+def ask_update_unused(db: Session, identity: dict) -> bool:
+  """No ask_update grant for this card's record and chat was ever minted, so nothing could have been sent."""
+  return not db.query(models.OwnerGrant.id).filter(
+    models.OwnerGrant.app_id == identity.get("app_id"), models.OwnerGrant.action == "ask_update",
+    models.OwnerGrant.binding_sha256 == ask_update_binding(identity)).first()
 
 
 async def _describe_connection(ask: Ask) -> dict:
@@ -512,7 +932,10 @@ def _device_app(ask: Ask) -> str | None:
 # platform; no grant check may claim that gap closed while they stand. One
 # narrow case is settled: update-existing for a pull request followed in
 # ask-before-push mode refuses every caller but the owner's own press (no grant
-# is spent), so an agent cannot publish what it only prepared.
+# is spent), so an agent cannot publish what it only prepared, unless the owner
+# ticked that conversation's chat card for exactly that prepared update: its
+# agent then spends the one ``ask_update`` grant the tick minted
+# (grant_chat_update; it is not in GUARDED, so no app can mint it).
 #
 # Connection is not a GitHub action: it allows an app one of its declared
 # optional owner connections (app_connections.py), so the asking app is
@@ -599,12 +1022,17 @@ async def mint_grant(ask: GrantMint, principal: Principal = Depends(owner_hands)
 
 
 @router.post("/consume", dependencies=[Depends(reject_cross_site)])
-def consume_post_grant(ask: ConsumePost, principal: Principal = Depends(get_agent_run_principal),
-                       db: Session = Depends(get_db)):
+async def consume_post_grant(ask: ConsumePost, principal: Principal = Depends(get_agent_run_principal),
+                             db: Session = Depends(get_db)):
   """The Post helper spends the owner's grant before it reads or posts anything. 403 without one.
 
-  The chat is the caller's own, so a grant minted for another chat's agent never matches.
+  The chat is the caller's own, so a grant minted for another chat's agent never matches. Contribute's own Post
+  mints the grant as it is; a chat card's grant also names the GitHub account the card pinned
+  (respond_grant_binding), so it is spent only while that account is still the connected one.
   """
   body = RespondPost(chat_id=principal.chat_id, **ask.body.model_dump())
-  owner_grants.consume_owner_grant(db, principal, ask.app_id, ask.action, body)
+  chat_card = (owner_grants.live_grant_id(db, principal.owner, ask.app_id, ask.action, body) is None
+               and owner_grants.any_live(db, principal.owner, ask.app_id, ask.action))
+  scope = {"actor": await connected_actor_id()} if chat_card else {}
+  owner_grants.consume_owner_grant(db, principal, ask.app_id, ask.action, body, **scope)
   return {"consumed": True}
