@@ -261,7 +261,6 @@
 .projects-collection__title { min-width: 0; display: flex; align-items: center; gap: 8px; }
 .projects-collection__shared { flex: none; color: var(--muted); }
 
-.projects-collection--list { display: grid; gap: 1px; }
 .projects-collection__pin {
   flex: 0 0 auto;
   width: 36px;
