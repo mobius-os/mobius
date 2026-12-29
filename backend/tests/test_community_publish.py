@@ -312,6 +312,22 @@ def test_snapshot_reads_only_accepted_commit_not_editable_draft(tmp_path):
   assert b"not accepted" not in decoded["index.jsx"]
 
 
+def test_snapshot_leaves_out_the_projects_memory(tmp_path):
+  repo, app, _ = _app_repo(tmp_path)
+  for path in (".mobius/memory.md", ".mobius/memory/prices.md", ".mobius/skills/x/SKILL.md", "AGENTS.md"):
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("Text.\n", encoding="utf-8")
+  _git(repo, "add", "-A")
+  _git(repo, "commit", "-m", "memory")
+  app.source_commit = _git(repo, "rev-parse", "HEAD")
+
+  _commit, files = build_public_snapshot(app)
+
+  paths = {item["path"] for item in files}
+  assert not {path for path in paths if path.startswith(".mobius/memory")}
+  assert {".mobius/skills/x/SKILL.md", "AGENTS.md", "index.jsx"} <= paths
+
+
 def test_snapshot_rejects_tracked_secret_before_broker_upload(tmp_path):
   repo, app, _ = _app_repo(tmp_path)
   (repo / "key.txt").write_text("-----BEGIN PRIVATE KEY-----\nnot-a-real-key")

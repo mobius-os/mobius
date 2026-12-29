@@ -34,6 +34,7 @@ test('existing projects retain their type identity and owner color', () => {
   assert.deepEqual(projectIdentityTone({template:{kind:'latex'},color:'#E11D48'}), {kind:'latex',accent:'#e11d48',tinted:true})
   assert.equal(projectIdentityTone({template:{kind:'latex'}}).tinted, false)
   assert.equal(defaultProjectName(core[0]), 'Untitled project')
+  assert.equal(defaultProjectName({ key: 'latex:document', name: 'LaTeX document' }), 'Untitled LaTeX document')
 })
 
 test('a type’s tile says it in one word', () => {

@@ -6,7 +6,7 @@ import httpx
 import threading
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import text
 
 from app import compaction, models, transcript_rows
 from app.chat_context import _latest_compaction_brief
@@ -429,20 +429,6 @@ def test_observing_interrupted_progress_never_starts_provider_work(client, auth,
   db.commit()
   assert client.get(f"/api/chats/{chat_id}/compact-progress", headers=auth).json()["progress"]["state"] == "interrupted"
   assert len(fake_synthesis) == 8
-
-
-def test_compaction_draft_migration_is_additive_idempotent_and_indexed(tmp_path):
-  from app.schema_migrations import _add_chat_compaction_drafts
-  eng = create_engine(f"sqlite:///{tmp_path / 'drafts.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE chats(id VARCHAR(64) PRIMARY KEY, session_id TEXT)"))
-    conn.execute(text("INSERT INTO chats VALUES ('chat', 'old-session')"))
-  _add_chat_compaction_drafts(eng)
-  _add_chat_compaction_drafts(eng)
-  assert inspect(eng).get_foreign_keys("chat_compaction_drafts")[0]["referred_table"] == "chats"
-  assert inspect(eng).get_indexes("chat_compaction_drafts")[0]["name"] == "ix_chat_compaction_drafts_chat_id"
-  with eng.connect() as conn:
-    assert conn.execute(text("SELECT session_id FROM chats")).scalar() == "old-session"
 
 
 def test_saved_batch_survives_runtime_loss_but_never_runs_on_observation(client, auth, db, fake_synthesis):

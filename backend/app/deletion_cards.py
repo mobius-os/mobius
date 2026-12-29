@@ -42,6 +42,8 @@ def deletion_card_payload(paths: list[str], earlier: int = 0) -> dict:
     f"Your agent's changes would remove {len(paths)} files from the shared project at once:"
   )
   return {
+    # Marks the saved card as this platform card, so its receipt ends the turn.
+    "deletion_confirmation": True,
     "questions": [{
       "id": QUESTION_ID,
       "header": "Remove files",

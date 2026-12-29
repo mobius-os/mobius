@@ -13,6 +13,7 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, flush, shimHooksFor } from './compon
 const hooks = shimHooksFor({
   '/components/Projects/ProjectFinder.jsx?hooks': {
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
+    './DiffLayout.jsx': 'export function useDiffLayout() { return ["split", []] }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
   '/components/Projects/KeptTyping.jsx?hooks': {},
@@ -69,7 +70,7 @@ function fileSource(extra) {
       own.writes.push({ path, content })
       await own.holds.shift()
       if (own.down) return json({ detail: 'That could not be saved.' }, 500)
-      const now = own.files[path] === undefined ? null : await revisionOf(own.files[path])
+      const now = own.images.has(path) ? 'image' : own.files[path] === undefined ? null : await revisionOf(own.files[path])
       if (now !== expected) return json({ detail: { code: 'file_revision_conflict', message: 'Changed' } }, 409)
       own.files[path] = content
       return json({ revision: await revisionOf(content) })
@@ -104,7 +105,7 @@ function openFinder({ source, file = 'notes.txt', ...extra } = {}) {
     cell: label => all().find(element => element.type === 'input' && element.props['aria-label'] === label),
     kept: () => all().find(element => 'onKeep' in element.props),
     text: () => all().flatMap(element => [element.props.children].flat()).filter(child => typeof child === 'string').join('\n'),
-    button: label => all().find(element => (element.type === 'button' || element.type?.name === 'ToolbarButton') && [element.props.children].flat().some(child => child === label || child?.trim?.() === label)),
+    button: label => all().find(element => (element.type === 'button' || ['ToolbarButton', 'Button'].includes(element.type?.name)) && [element.props.children].flat().some(child => child === label || child?.trim?.() === label)),
   }
 }
 const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await flush() }
@@ -514,8 +515,31 @@ function card(props) {
   const view = renderHook(() => KeptTyping({ source, busy: false, onKeep: async () => {}, ...props }))
   opened.push(view)
   const all = () => elementsOf(view.result.current)
-  return { all, button: label => all().find(element => element.type === 'button' && element.props.children === label) }
+  return { all, button: label => all().find(element => (element.type === 'button' || element.type?.name === 'Button') && element.props.children === label) }
 }
+
+test('Copy on left text says so only when the text was copied', async () => {
+  leave('notes.txt', 'one\ntwo\nmine\n')
+  const { all, button } = card()
+  assert.ok(await until(() => button('Copy')))
+  const alert = () => all().find(element => element.props.role === 'alert')?.props.children
+  // Nothing in Node can copy.
+  button('Copy').props.onClick()
+  assert.ok(await until(() => /Couldn’t copy/.test(alert())))
+  assert.ok(button('Copy'), 'the button does not claim it')
+  const written = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { written.push(text) } } })
+  try {
+    button('Copy').props.onClick()
+    assert.ok(await until(() => button('Copied')))
+    assert.deepEqual(written, ['one\ntwo\nmine\n'])
+    assert.equal(alert(), undefined)
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else delete navigator.clipboard
+  }
+})
 
 test('text an earlier visit left is offered, except what its file already holds', async () => {
   leave('notes.txt', 'one\ntwo\nmine\n')

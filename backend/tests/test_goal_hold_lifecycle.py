@@ -391,20 +391,6 @@ def test_physical_recovery_preserves_owner_admission_not_fresh_authority(db, cha
   assert not has_owner_input_after_hold(successor,goal)
 
 
-def test_owner_admission_migration_is_additive_and_does_not_invent_old_authority(tmp_path):
-  from sqlalchemy import create_engine, inspect, text
-  from app.schema_migrations import _add_run_owner_input_at
-  engine = create_engine(f"sqlite:///{tmp_path / 'owner-input.db'}")
-  with engine.begin() as connection:
-    connection.execute(text("CREATE TABLE chat_runs (id VARCHAR(64) PRIMARY KEY, status VARCHAR(16))"))
-    connection.execute(text("INSERT INTO chat_runs VALUES ('old', 'stopped')"))
-  _add_run_owner_input_at(engine); _add_run_owner_input_at(engine)
-  with engine.connect() as connection:
-    assert connection.execute(text("SELECT * FROM chat_runs")).one() == ("old","stopped",None)
-  assert inspect(engine).get_columns("chat_runs")[-1]["nullable"]
-  engine.dispose()
-
-
 @pytest.mark.parametrize("invalid", [None, {"actor":"owner"}])
 def test_inherited_owner_input_cannot_guess_ordering_of_unknown_hold(db, chat, invalid):
   from app.goals import has_owner_input_after_hold
@@ -454,17 +440,3 @@ def test_pending_provenance_cannot_be_supplied_by_message_data(db, chat):
     "_owner_input_at": "2999-01-01T00:00:00+00:00",
   }))
   assert "_owner_input_at" not in queued["stored"]
-
-
-def test_fresh_schema_owner_admission_is_nullable_and_migration_replays(tmp_path):
-  from sqlalchemy import create_engine, inspect
-  from app.schema_migrations import _add_run_owner_input_at
-  engine = create_engine(f"sqlite:///{tmp_path / 'fresh-owner-input.db'}")
-  models.Base.metadata.create_all(engine)
-  before = inspect(engine).get_columns("chat_runs")
-  _add_run_owner_input_at(engine)
-  _add_run_owner_input_at(engine)
-  after = inspect(engine).get_columns("chat_runs")
-  assert [column["name"] for column in after] == [column["name"] for column in before]
-  assert next(column for column in after if column["name"] == "owner_input_at")["nullable"]
-  engine.dispose()

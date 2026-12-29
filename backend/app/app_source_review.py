@@ -21,6 +21,7 @@ carries an edit that may be a member's (``models.AppSourceReview``):
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -32,10 +33,10 @@ from app.config import get_settings
 from app.timeutil import now_naive_utc
 
 
-def note_change(db: Session, project_id: str, actor_key: str, *, with_member_edits: bool = False) -> None:
+def note_change(db: Session, project_id: str, author_keys: Iterable[str]) -> None:
   """A change was recorded in the project (the caller commits): note it on
   the app source the project works on, when it may carry a member's edit.
-  ``with_member_edits``: it holds a member's edits under someone else's name."""
+  ``author_keys``: everyone whose edits it holds."""
   from app.routes.projects import _project_root
   project = db.get(models.Project, project_id)
   if project is None:
@@ -43,7 +44,7 @@ def note_change(db: Session, project_id: str, actor_key: str, *, with_member_edi
   root = _project_root(project)
   if source_dirs.source_dir_kind(root, get_settings().data_dir) != "app":
     return
-  by_member = with_member_edits or actor_key.startswith("member:")
+  by_member = any(key.startswith("member:") for key in author_keys)
   if not by_member and not project_agent_access.is_confined(db, project):
     return
   at = now_naive_utc()

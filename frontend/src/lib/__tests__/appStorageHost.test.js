@@ -41,8 +41,8 @@ function fakeStorage(name) {
     },
     subscribeText(path, cb) { return storage.subscribe(path, cb) },
     subscribeBlob(path, cb) { return storage.subscribe(path, cb) },
-    emit(path, value) {
-      for (const cb of subscriptions.get(path) || []) cb(value)
+    emit(path, value, info) {
+      for (const cb of subscriptions.get(path) || []) cb(value, info)
     },
     emitConflict(value) {
       return [...conflictListeners].map((cb) => cb(value))
@@ -162,6 +162,20 @@ test('detaching an exact frame source removes only its subscriptions', async () 
   storage.emit('note.json', 'kept')
   assert.equal(h.sent.some(({ source }) => source === sourceA), false)
   assert.equal(h.sent.at(-1).source, sourceB)
+})
+
+test('the host tells a frame whether a delivery was a read or a change', async () => {
+  const h = harness()
+  const source = {}
+  await h.host.handleRpc(source, 'subscribe', ['a', 'note.json', 'json'])
+  const storage = h.creations[0].storage
+  storage.emit('note.json', 'snapshot', { origin: 'read' })
+  storage.emit('note.json', 'edited', { origin: 'change' })
+  storage.emit('note.json', 'untagged')
+  const changes = h.sent
+    .filter(({ message }) => message.type === 'moebius:storage-change')
+    .map(({ message }) => [message.value, message.origin])
+  assert.deepEqual(changes, [['snapshot', 'read'], ['edited', 'change'], ['untagged', 'change']])
 })
 
 test('a write from one buffered frame updates every subscribed sibling frame', async () => {

@@ -10,6 +10,13 @@
 // It is deliberately dependency-free and pane-agnostic. The workspace holds
 // these tabs per pane and computes active-ness against pane state.
 
+import { workspaceFilePath } from '../../lib/workspaceFile.js'
+
+export function fileTab(path) {
+  const id = workspaceFilePath(path)
+  return id ? makeTab('file', id) : null
+}
+
 // The Settings tab — a single-instance builder surface, not a chat/app.
 //
 // In builder mode (viewMode 'panes' with the feature enabled) Settings opens as
@@ -107,6 +114,7 @@ export function tabNavTarget(tab) {
   if (tab.kind === 'settings') return { view: 'settings' }
   if (tab.kind === 'apps') return { view: 'apps' }
   if (tab.kind === 'projects') return { view: 'projects' }
+  if (tab.kind === 'file') return { view: 'file', opts: { filePath: tab.id } }
   if (tab.kind === 'project') return { view: 'project', opts: { projectId: tab.id } }
   if (tab.kind === 'artifact') {
     const parsed = parseArtifactTabId(tab.id)
@@ -118,4 +126,19 @@ export function tabNavTarget(tab) {
   return tab.kind === 'app'
     ? { view: 'canvas', opts: { appId: Number(tab.id) } }
     : { view: 'chat', opts: { chatId: tab.id } }
+}
+
+// Restore destinations use the stored route rather than guessing ids from a pane.
+export function tabFromContentRoute(route) {
+  switch (route.view) {
+    case 'apps': return appsTab()
+    case 'projects': return projectsTab()
+    case 'file': return fileTab(route.filePath)
+    case 'project': return route.projectId == null ? null : projectTab(route.projectId)
+    case 'artifact': return route.artifactRef == null ? null : makeTab('artifact', route.artifactRef)
+    case 'remote-chat': return route.remoteChatRef == null ? null : makeTab('remote-chat', route.remoteChatRef)
+    case 'canvas': return route.appId == null ? null : makeTab('app', route.appId)
+    case 'chat': return route.chatId == null ? null : makeTab('chat', route.chatId)
+    default: return null
+  }
 }

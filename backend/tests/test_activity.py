@@ -3,7 +3,6 @@
 import json
 import os
 import time
-import tracemalloc
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +14,7 @@ from test_app_fixtures import create_local_app
 
 from app import activity
 from app.config import get_settings
+from tests.memory_peaks import settled_traced_peak
 
 
 def _activity_path() -> Path:
@@ -521,12 +521,8 @@ def test_activity_start_lookup_streams_a_long_cr_only_file():
   path.write_bytes((record + "\r").encode() * 20_000)
   assert path.stat().st_size > 4 * 1024 * 1024
 
-  tracemalloc.start()
-  try:
-    assert activity._active_file_started(path) == now
-    _, peak = tracemalloc.get_traced_memory()
-  finally:
-    tracemalloc.stop()
+  started, peak = settled_traced_peak(lambda: activity._active_file_started(path))
+  assert started == now
   assert peak < 1024 * 1024
 
 

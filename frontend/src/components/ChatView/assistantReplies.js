@@ -21,6 +21,7 @@ function uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKe
 /** Groups retain every source row/index, including the invisible delivery carriers.
  * Only a committed hidden steer can connect two explicit same-run identities. */
 const EMPTY_NOTES = Object.freeze([])
+const sameNotes = (a, b) => a === b || (a.length === b.length && a.every((note, index) => note === b[index]))
 
 export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), activeIndex = -1, activeKey, displayKeys = new Map(), previousGroups = null } = {}) {
   const groups = new Map()
@@ -63,17 +64,24 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
     // Physical indices shift on prepend, but the persisted message and its
     // absolute keys do not. Keep the expensive reply projection's inputs by
     // identity while still publishing current indices for active-row lookup.
-    const priorRows = previousByKey.get(keyedRows[0].key)?.presentationRows
+    const prior = previousByKey.get(keyedRows[0].key)
+    const priorRows = prior?.presentationRows
     const samePresentation = priorRows?.length === keyedRows.length
       && keyedRows.every((row, index) => {
-        const prior = priorRows[index]
-        return prior.message === row.message && prior.key === row.key
-          && prior.anchorKey === row.anchorKey && prior.notes === row.notes
+        const old = priorRows[index]
+        return old.message === row.message && old.key === row.key
+          && old.anchorKey === row.anchorKey && sameNotes(old.notes, row.notes)
       })
     const presentationRows = samePresentation ? priorRows : keyedRows.map(
       ({ message, key, anchorKey, notes }) => ({ message, key, anchorKey, notes }),
     )
-    const group = { start, end, lastVisibleIndex, rows: keyedRows, presentationRows }
+    // A group nothing changed or moved stays the same object, so a refresh of
+    // the list redraws only the replies it changed.
+    const samePlace = samePresentation && prior.start === start && prior.end === end
+      && prior.lastVisibleIndex === lastVisibleIndex
+      && keyedRows.every((row, index) => prior.rows[index].index === row.index)
+    const group = samePlace ? prior
+      : { start, end, lastVisibleIndex, rows: keyedRows, presentationRows }
     for (let index = start; index <= end; index += 1) groups.set(index, group)
     start = end
   }

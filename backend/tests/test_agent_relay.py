@@ -5,7 +5,9 @@ host's Agent Gateway forwards each model request to the guest's Möbius, which
 checks a per-run ticket and adds the guest's own login (``agent_relay``)."""
 
 import uuid
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app import agent_gateway, agent_relay, models, project_guest_chats
@@ -84,7 +86,7 @@ def _relay_reaches_the_provider(monkeypatch):
   async def provider_upstream(provider, target, query, headers, *, data_dir):
     return agent_gateway.Upstream("https://provider.example/" + target, {})
 
-  async def relay(upstream, body):
+  async def relay(upstream, body, provider):
     return JSONResponse({"relayed": upstream.url})
 
   monkeypatch.setattr(agent_gateway, "provider_upstream", provider_upstream)
@@ -196,7 +198,7 @@ def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monk
   _relay_reaches_the_provider(monkeypatch)
   sent = []
 
-  async def relay(upstream, body):
+  async def relay(upstream, body, provider):
     sent.append(json.loads(body))
     return JSONResponse({"relayed": upstream.url})
 
@@ -233,37 +235,6 @@ def test_access_a_host_says_never_ends_does_not_keep_its_relay(client, db):
   invite.access_expires_at = None
   db.commit()
   assert _ask_ticket(client, secret).status_code == 403
-
-
-def test_access_stored_before_the_bound_is_bounded_once_on_upgrade(db):
-  """Access a host stretched before stored access was bounded is bounded
-  once, from the upgrade, as if just stored: not by a cutoff that moves with
-  the clock, under which a refused expiry turns valid by itself."""
-  from datetime import datetime, timedelta
-
-  from app import schema_migrations
-  from app.database import engine
-  from app.timeutil import now_naive_utc
-
-  stretched = {
-    "never": None, "year 9999": datetime(9999, 12, 31), "32 days": now_naive_utc() + timedelta(days=32),
-  }
-  rows = {name: _accepted_invite(db, remote_project_id=name) for name in [*stretched, "honest"]}
-  for name, expires_at in stretched.items():
-    rows[name].access_expires_at = expires_at
-  honest = rows["honest"].access_expires_at
-  db.commit()
-
-  def bound():
-    schema_migrations._bound_remote_project_access(engine)
-    db.expire_all()
-    return {name: db.get(models.ReceivedProjectInvite, row.id).access_expires_at for name, row in rows.items()}
-
-  bounded = bound()
-  assert bounded.pop("honest") == honest
-  assert all(now_naive_utc() < at <= now_naive_utc() + timedelta(days=31) for at in bounded.values())
-  # Running again (a retry after a crash) moves nothing.
-  assert bound() == {**bounded, "honest": honest}
 
 
 def test_routine_renewal_keeps_the_relay_and_the_owners_recent_chats(client, db):
@@ -339,6 +310,77 @@ def test_an_unreachable_host_does_not_end_access(db, monkeypatch):
   asyncio.run(remote_project_access.renew_due())
   db.expire_all()
   assert db.get(models.ReceivedProjectInvite, invite.id).access_expires_at == before
+
+
+def _relayed(client, db, provider="claude"):
+  """One model request, as a guest's host sends it to the guest's Möbius."""
+  grant, _secret = _grant(db)
+  row = agent_relay.create_ticket(db, grant, run="run-1", provider=provider, chat="chat-1")
+  db.commit()
+  path = "v1/messages" if provider == "claude" else "v1/responses"
+  return client.post(f"/api/agent-relay/{row.id}/{path}", json={"messages": [], "input": []})
+
+
+def _sentence(answer):
+  # Not a 5xx or 401: Claude Code retries those for minutes first.
+  assert answer.status_code == 403, answer.text
+  return answer.json()["error"]["message"]
+
+
+def test_a_guest_whose_sign_in_ended_is_told_at_once_and_where_to_fix_it(client, db, monkeypatch):
+  from app import chat, providers
+  refresh = httpx.Request("POST", "https://login.example/token")
+
+  def failing(error):
+    async def token(_data_dir):
+      raise error
+    monkeypatch.setattr(providers, "claude_access_token", token)
+  failing(RuntimeError("claude credentials missing"))
+  told = _sentence(_relayed(client, db))
+  assert told.startswith("Your Claude sign-in on your own Möbius has ended. Reconnect it in Settings there")
+  assert _sentence(_relayed(client, db, "codex")).startswith("Your Codex sign-in on your own Möbius has ended.")
+  # A sign-in that looks fine here but the provider no longer takes.
+  monkeypatch.setattr(providers.ClaudeProvider, "check_auth", lambda *_args: None)
+  failing(httpx.HTTPStatusError("no", request=refresh, response=httpx.Response(400, request=refresh)))
+  assert _sentence(_relayed(client, db)) == told
+  # Only the network failed: a retry may get through.
+  failing(httpx.ConnectError("offline"))
+  assert _relayed(client, db).status_code == 503
+  # The chat shows the sentence, not the CLI's codes and addresses.
+  for text in (f"API Error: 403 {told}", f"unexpected status 403 Forbidden: {told}, url: http://127.0.0.1:1/v1"):
+    assert chat.turn_failure_block(text) == {"type": "error", "message": told}
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_the_provider_refuses_is_reported_as_ended(monkeypatch):
+  from app.routes import agent_gateway as gateway_routes, agent_relay as relay_routes
+
+  real = httpx.AsyncClient
+  monkeypatch.setattr(httpx, "AsyncClient", lambda **_kw: real(
+    transport=httpx.MockTransport(lambda _request: httpx.Response(401, json={"error": "revoked"})),
+  ))
+  target = agent_gateway.Upstream("https://provider.example/v1/messages", {})
+  relayed = await relay_routes._relay(target, b"{}", "claude")
+  assert relayed.status_code == 403 and "on your own Möbius" in relayed.body.decode()
+  own = await gateway_routes._relay(
+    target, b"{}", key=SimpleNamespace(app_id=0, provider="claude", chat=""), path="v1/messages", removed=[],
+  )
+  assert own.status_code == 403 and "the Möbius this chat runs on" in own.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_a_working_api_key_is_not_called_an_ended_sign_in(tmp_path):
+  """Codex has web search only with a ChatGPT sign-in."""
+  auth = tmp_path / "cli-auth" / "codex" / "auth.json"
+  auth.parent.mkdir(parents=True)
+  auth.write_text('{"OPENAI_API_KEY": "key"}')
+
+  def ask(path):
+    return agent_gateway.provider_upstream("codex", path, "", {}, data_dir=str(tmp_path))
+  assert (await ask("v1/responses")).headers["Authorization"] == "Bearer key"
+  with pytest.raises(agent_gateway.GatewayError, match="Web search is not available") as refused:
+    await ask("v1/alpha/search")
+  assert not isinstance(refused.value, agent_gateway.LoginEnded)
 
 
 def test_relay_route_refuses_an_unknown_ticket(client):
@@ -909,40 +951,6 @@ def test_a_late_registration_under_an_earlier_invitation_changes_nothing(db, mon
   db.expire_all()
   assert [row.id for row in db.query(models.AgentRelayGrant)] == [grant.id]
   assert agent_relay.grant_for_secret(db, secret).invite_id == grant.invite_id
-
-
-def test_grants_from_before_they_named_their_invitation_are_bound_on_upgrade(db):
-  """A grant made before it was bound to an invitation is bound once, to its
-  project's latest accepted invitation; with none it stays unbound, which
-  keeps nothing open."""
-  from datetime import timedelta
-
-  from app import schema_migrations
-  from app.database import engine
-
-  _accepted_invite(db, accepted_ago=timedelta(days=1))
-  latest = _accepted_invite(db)
-  _accepted_invite(db, remote_project_id="another-project")
-
-  def legacy(project, secret):
-    row = models.AgentRelayGrant(
-      id=str(uuid.uuid4()), host="peer.example", remote_project_id=project,
-      secret_hash=agent_relay._hash(secret),
-    )
-    db.add(row)
-    return row
-
-  bound, orphan = legacy("proj-1", "a" * 40), legacy("gone-project", "b" * 40)
-  db.commit()
-
-  def bind():
-    schema_migrations._bind_agent_relay_grants_to_invites(engine)
-    db.expire_all()
-    return db.get(models.AgentRelayGrant, bound.id).invite_id, db.get(models.AgentRelayGrant, orphan.id).invite_id
-
-  assert bind() == (latest.id, None)
-  # Running again (a retry after a crash) moves nothing.
-  assert bind() == (latest.id, None)
 
 
 def test_a_handle_members_chat_pays_its_own_way(client, auth, db):

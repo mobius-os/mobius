@@ -1265,6 +1265,11 @@ def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
   now = time.monotonic()
   if cached is None or now >= cached.next_check_at:
     return None
+  if not cached.stale and cached.snapshot.get("state") == "ready":
+    # A reset can fall inside the fresh hold. Let the first reader after
+    # it refresh under the usual lock, without shortening refusal backoff.
+    if not _snapshot_resets_are_current(cached.snapshot):
+      return None
   if cached.stale and not _stale_reading_is_servable(cached, now):
     # Still inside a refusal backoff, but the old reading has expired.
     return {
@@ -1284,15 +1289,38 @@ def _snapshot_resets_are_current(
 ) -> bool:
   """Never carry an observation across a provider allowance reset."""
   current = now or datetime.now(UTC)
-  for window in snapshot.get("windows", []):
-    if not isinstance(window, dict):
-      continue
-    normalized = _reset_iso(window.get("resets_at"))
-    if normalized is None:
-      continue
-    if datetime.fromisoformat(normalized) <= current:
-      return False
-  return True
+  return not any(
+    _window_has_reset(window, current)
+    for window in snapshot.get("windows", [])
+  )
+
+
+def _window_has_reset(window: Any, current: datetime) -> bool:
+  if not isinstance(window, dict):
+    return False
+  normalized = _reset_iso(window.get("resets_at"))
+  return normalized is not None and datetime.fromisoformat(normalized) <= current
+
+
+def _without_past_reset_windows(snapshot: dict[str, Any]) -> dict[str, Any]:
+  """Drop windows a lagging provider still reports from before their reset.
+
+  Only those rows are stale. The other windows and the account facts in the
+  same response (extra usage, reset offers) are current and kept, even when
+  no window survives and the reading is no longer a ready gauge.
+  """
+  current = datetime.now(UTC)
+  windows = [
+    window for window in snapshot.get("windows", [])
+    if not _window_has_reset(window, current)
+  ]
+  if len(windows) == len(snapshot.get("windows", [])):
+    return snapshot
+  return {
+    **snapshot,
+    "state": "ready" if windows else "unavailable",
+    "windows": windows,
+  }
 
 
 async def _provider_snapshot(provider_id: str, data_dir: str) -> dict[str, Any]:
@@ -1410,16 +1438,21 @@ async def read_provider_usage(
 
     now = time.monotonic()
     if snapshot.get("state") == "ready":
-      ready = copy.deepcopy(snapshot)
-      ready["observed_at"] = datetime.now(UTC).isoformat()
-      ready["stale"] = False
+      # A lagging provider may still return a window past its reset. Hold
+      # what remains rather than triggering another request on every poll.
+      # It is still a successful read: even with no gauge left, its account
+      # facts supersede the older reading here and on disk. A saved reading
+      # that is not ready is never restored, so no fallback revives it.
+      observed = copy.deepcopy(_without_past_reset_windows(snapshot))
+      observed["observed_at"] = datetime.now(UTC).isoformat()
+      observed["stale"] = False
       _provider_usage_cache[key] = _CachedProviderUsage(
         observed_at=now,
         next_check_at=next_check_at,
-        snapshot=ready,
+        snapshot=observed,
       )
-      _remember_reading(provider_id, data_dir, ready)
-      return copy.deepcopy(ready)
+      _remember_reading(provider_id, data_dir, observed)
+      return copy.deepcopy(observed)
 
     if snapshot.get("state") == "disconnected":
       _provider_usage_cache.pop(key, None)

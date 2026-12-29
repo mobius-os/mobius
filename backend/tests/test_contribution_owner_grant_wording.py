@@ -26,7 +26,12 @@ def preview(desk, monkeypatch, action, **github):
 def test_the_close_sheet_does_not_promise_a_confirmation_it_already_is(desk, monkeypatch):
   sheet = preview(desk, monkeypatch, "close")
   assert sheet["headline"] == f"Close pull request: {NAME}#{NUMBER}" and sheet["verb"] == "Close pull request"
-  assert [fact["label"] for fact in sheet["facts"]] == ["Pull request", "Author", "Merges into", "Version", "Where it stands"]
+  assert [fact["label"] for fact in sheet["facts"]] == ["Pull request", "Author", "Branch", "Version", "Where it stands"]
+
+
+def test_the_sheet_says_which_branch_goes_where(desk, monkeypatch):
+  facts = preview(desk, monkeypatch, "close")["facts"]
+  assert next(fact["value"] for fact in facts if fact["label"] == "Branch") == "feature → main"
 
 
 def test_the_machine_keeps_its_own_words_for_close(desk, monkeypatch):

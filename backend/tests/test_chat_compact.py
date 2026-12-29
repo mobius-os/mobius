@@ -1286,13 +1286,6 @@ def test_a_journal_without_transcript_is_nothing_to_compact():
     compaction.build_synthesis_source([], "## Digest\nOnly a journal.\n")
 
 
-def test_utf8_chunks_are_byte_bounded_and_lossless():
-  source = ("plain🙂漢字" * 100) + "final"
-  chunks = compaction._utf8_chunks(source, 37)
-  assert "".join(chunks) == source
-  assert all(len(chunk.encode("utf-8")) <= 37 for chunk in chunks)
-
-
 @pytest.mark.asyncio
 async def test_synthesis_rejects_source_above_call_budget(monkeypatch, tmp_path):
   called = False

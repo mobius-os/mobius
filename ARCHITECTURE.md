@@ -222,7 +222,9 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `frontend_watcher.py` | Polling watcher that auto-rebuilds the served frontend clone (`/data/platform/frontend`) on edit — debounced `vite build`, atomic `.dist-next`→`dist` swap |
 | `config.py` | `Settings` via pydantic-settings; reads `.env` |
 | `database.py` | SQLAlchemy engine, pool instrumentation, `SessionLocal`, `Base`, and `get_db`; contains no schema history |
-| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; published migration-owned code is target-branch frozen |
+| `schema_migrations.py` | One append-only schema/data migration runner, its durable ledger, and mapped table/column inspection; holds only migrations above the upgrade floor, whose published code is target-branch frozen. A new database gets the baseline, then those migrations, then the floor IDs |
+| `schema_baseline.py` | The schema the models cannot declare (chat search entries and their FTS5 index, transcript and identity triggers) for new databases, and the boot check that reinstalls a missing transcript trigger |
+| `data_floor.py` | The upgrade floor: the floor release, its frozen ledger IDs and a read-only check that refuses an older database whenever `app.main` is imported outside the server, and as the first step of lifespan (COMPATIBILITY.md) |
 | `startup.py` | Two-phase boot: process/database preflight first, then writer/reconciliation/database supervisors only after migrations and mapped-shape checks succeed |
 | `models.py` | ORM tables: `Owner`, `Chat`, `ChatRun`, `App`, `PushSubscription`, `Notification` |
 | `schemas.py` | Pydantic request/response models |
@@ -331,14 +333,19 @@ The shell's `connectivityStore.js` owns reachability, service readiness, and
 restart observation together. A response proves reachability even when the
 service is not ready; delivery requires readiness and no unresolved restart.
 `/api/ready` and `server_restarting` carry the worker's boot identity so an old
-worker cannot acknowledge its own replacement. During a frontend-first
-upgrade, an identity-less legacy restart event can be completed by a ready
-response that includes the new boot-identity field. One response proves both
+worker cannot acknowledge its own replacement. One response proves both
 readiness and identity; there is no secondary health probe or timer fallback.
 
-Boot runs `create_all`, append-only migrations, and `mapped_schema_gaps()` before
-starting any database owner. A migration/initialization failure or remaining
-mapped-shape gap enters one bounded degraded mode: ordinary APIs return a
+Boot first refuses a database older than the upgrade floor (`data_floor.py`):
+the server then stays in degraded mode `data_floor_not_met`, with a message for
+the owner as `detail`, having written nothing to the database and started
+nothing else. The shell explains it from the reason in its setup check or
+`/api/version`. A database it cannot check is refused the same way, as
+`database_not_checked`.
+Otherwise boot runs `create_all`, append-only migrations, and
+`mapped_schema_gaps()` before starting any database owner. A
+migration/initialization failure or remaining mapped-shape gap enters one
+bounded degraded mode: ordinary APIs return a
 deterministic 503, database startup tasks and supervisors do not run, cron
 remains disabled, and static shell plus health, version, browser-bootstrap, and
 the normally authenticated restart surface remain. External Recovery may alter
@@ -355,12 +362,11 @@ not part of the baked boot infrastructure.
 |------|------|
 | `bootstrap.py` | First-boot bootstrap (`ensure_bootstrap_apps_installed`) for the platform's recovery and management apps; called idempotently from the FastAPI lifespan |
 | `chat_log_redaction.py` | Server-side structural redaction for the gated chat-log read API |
-| `chat_media.py` | One-way startup migration that moves old chat images and stored URLs onto the canonical `/media/` path |
 | `http_caching.py` | Range/206 hardening for revalidating `FileResponse`s |
 | `settled.py` | Thread work a cancelled caller must wait out. Under a lock, each thread call uses `run_settled`, so a cancel lands at the next call and never starts a new step, such as a public GitHub write. A whole section is settled only where an in-process rollback must run (App Apply, the tombstone purge). A plain `asyncio.to_thread` is allowed only for a read, marked `# unsettled: read-only (<reason>)`. `test_settled.py` lints direct calls in lock blocks; the markers are reviewed claims |
 | `timeutil.py` | `now_naive_utc()` + `SOFT_DELETE_TTL`; SQLite stores naive datetimes (mixing aware/naive `TypeError`s on compare) |
 | `presence.py` | Chat-broadcast presence (`has_watchers(chat_id)`) — `push.notify_owner` uses it to skip a push when a live SSE subscriber is already watching |
-| `questions.py` | The AskUserQuestion pending-future registry + lifecycle (`_pending` dict; `register`/`deliver_answer`/`get`/`claim`/`claim_if`/`cancel`) — both SDK runners insert into it, `POST /messages` resolves, Stop cancels |
+| `questions.py` | The AskUserQuestion pending-future registry + lifecycle (`_pending` dict; `register`/`get`/`claim_if`/`cancel`) — both SDK runners insert into it, `POST /messages` resolves, Stop cancels |
 
 ### Routes (`backend/app/routes/`)
 
@@ -535,7 +541,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `streamReducers.js` | Stream-event reducers |
 | `chatRuntimeState.js` | Pure queue/stream branch helpers (`canFastForwardQueue`, referenced by the steer contract below) |
 | `streamPromotion.js` | Pure helpers sealing live stream items into the exact identity-owned durable assistant row on promote/steer (`promoteAssistantStream`, `streamItemsHaveRenderableContent`) — ChatView owns *when* promotion happens, this owns *how* |
-| `streamSnapshotCache.js` | Versioned `sessionStorage` cache of the visible streaming items plus their assistant-message identity (the R4 leave-and-return restore) |
+| `streamSnapshotCache.js` | Versioned `sessionStorage` cache of the visible streaming items plus their assistant-message identity (the R4 leave-and-return restore, and the handover between a chat's Standard and Builder copies) |
 | `msgText.js` | Strips `<agent_experience>` blocks + the hidden attachment manifest from message text |
 | `useStreamConnection.js` | SSE connection, text buffering, typewriter drain, sleep/wake reconnect |
 | `useScrollMode.js` | Scroll-mode state machine |
@@ -576,7 +582,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | Task | Start here |
 |------|------------|
 | New API route | New module in `backend/app/routes/` exposing `router` → register in `routes/__init__.py` (`_load(...)` line + `__all__`) → mount in `main.py` |
-| New ORM table / column | `backend/app/models.py` plus a new numbered function at the append-only end of `backend/app/schema_migrations.py`; run the frozen previous-release upgrade contract (`create_all` never alters an existing table) |
+| New ORM table / column | `backend/app/models.py` plus a new numbered function at the append-only end of `backend/app/schema_migrations.py`; run the frozen v0.0.4 upgrade contract (`create_all` never alters an existing table) and `test_schema_baseline.py` |
 | Change request/response shape | `backend/app/schemas.py` + the owning route |
 | Add an auth dependency / change CSRF | `backend/app/deps.py` |
 | Persist anything chat-domain | A domain command in `backend/app/chat_writer.py` — never write `Chat.messages`/`Chat.pending_messages` directly |
@@ -643,12 +649,10 @@ App and Skills-owned basenames are excluded from platform reconciliation.
 └── service-token.txt       owner JWT used only by the platform job wrapper (chmod 600)
 ```
 
-SQLite is the shipped and tested persistence runtime. Some frozen historical
-migrations retain PostgreSQL branches because already-published migration code
-is immutable; those branches are compatibility history, not a second supported
-deployment contract. Adding another database therefore requires an explicit
-driver, end-to-end migration/readiness coverage, and deployment documentation
-rather than relying on those old conditional statements.
+SQLite is the only supported persistence runtime: the floor check refuses any
+other database before boot, and the baseline schema is SQLite DDL. Adding
+another database therefore requires an explicit driver, end-to-end
+migration/readiness coverage, and deployment documentation.
 
 `/data` is itself a git repo owned by the `mobius` user, tracking `shared/memory/` and `shared/skills/` with a nightly safety-net commit, so a bad memory consolidation or skill overwrite is recoverable. Inspect it as that user (`docker exec -u mobius ... git -C /data ...`) — as root it dies with "dubious ownership," which reads misleadingly as an empty/non-repo tree.
 
@@ -1222,6 +1226,16 @@ the boot transition; the database owns run identity. An intent merely written
 before a crash/OOM, an acknowledgement skipped by a failed handshake, or an
 acknowledgement left across another boot authorizes nothing. Transcript text is
 presentation, never restart-cause evidence.
+
+A stop the host asks for (a machine reboot, `docker restart`, a redeploy) uses
+the same nonce, stamp and acknowledgement. On SIGTERM the platform stamps its
+live runs and records an intent within the five seconds the container supervisor
+gives a stopping boot. The supervisor, which received the stop signal itself, has the ledger
+accept that intent after the boot ends, and a boot within ten minutes continues
+the chats. A crash or OOM kill sends no stop signal, so its chats still wait for
+a manual Resume, and so do the chats of a second host stop within ten minutes of
+one that was continued: a host that keeps stopping Möbius must not keep
+relaunching the work that may be causing it.
 
 | Event | Durable result | Boot/sweep result |
 |-------|----------------|-------------------|
@@ -1918,8 +1932,9 @@ Transcripts are position-addressed `ChatMessage` rows; `transcript_rows.py`
 is the transaction-local read/write primitive. Optional message IDs never
 replace `(chat_id, seq)`. Creation goes through `chat_writer.create_chat`.
 The rows are each chat's only transcript copy: migration
-`0123_retire_transcript_mirror` converted any chat still without rows and
-retired the earlier whole-transcript `chats.messages` column, so a commit
+`0123_retire_transcript_mirror` (now below the upgrade floor) converted any
+chat still without rows and retired the earlier whole-transcript
+`chats.messages` column, so a commit
 touches only the changed rows plus one small `has_messages`/`updated_at`
 update. Search entries and purge cleanup are schema triggers. See
 `TRANSCRIPT_STORAGE_DESIGN.md`.
@@ -1935,8 +1950,14 @@ Settled transcript reads have a separate bounded presentation contract.
 `GET /api/chats/{id}?compact=1` keeps prose, cards, distinctive image-view
 beats, and small collapsed activity metadata, but replaces each multi-step
 thinking/tool run with an `activity` reference into the immutable stored
-message. Repeated steps are bounded by activity variety rather than raw call
-count. Only an explicit disclosure resolves that exact range through
+message. While a run works the shell shows all its work, above a message the
+owner sent meanwhile too; once the run ends the work folds into one block above
+each answer, except a failed service or app call. An `activity` ends at each
+such call and carries its tool and thought counts, so the block holds and
+counts the same steps before and after the reply is saved;
+`backend/tests/fixtures/reply_moments.json` holds the cases both sides are
+tested against. Repeated steps are bounded by activity variety rather than raw
+call count. Only an explicit disclosure resolves that exact range through
 `GET /api/chats/{id}/activity-detail`; the live assistant stays self-contained.
 Mounted runtime reconciliation uses `GET /api/chats/{id}/runtime`, whose ORM
 projection raiseloads every unrequested field. Both projections carry `updated_at` as the
@@ -2000,6 +2021,37 @@ retained `ChatView` surface and scroll controller. App frames remain in the
 global stable-id cache, so moving focus or resizing a pane does not reparent or
 reload an iframe. The global cache cap still applies across visible and retained
 apps.
+
+A surface that shows something else (an app opened from a chat, a project) keeps
+the last chat it painted mounted behind it, hidden and without a stream
+(`parkedChatOwners`), so Back shows that chat in its first frame instead of
+rebuilding it. There is at most one per surface; it goes when another chat is
+painted there, its Builder tab closes, or the chat is deleted. A `ChatView`
+returning from hidden opens its saved window before that first paint, and the
+activation read reconciles beneath it as for any reopened chat. A chat that
+goes off screen closes its panels, options menu, helper preview and picture: a
+modal panel left open there would keep the header and the drawer inert.
+
+A kept chat is hidden with `content-visibility: hidden` and an empty clip, and
+the page behind the open drawer is kept out of reach by the drawer's scrim,
+`aria-hidden` and `useKeyboardBarrier`. A transcript still finding its place has
+the clip, `aria-hidden` and the barrier, because it must keep its layout. None
+of them is a property its elements inherit (`visibility`, `pointer-events`,
+`user-select`, `inert`): toggling one of those on the page or a transcript
+restyles every element of every open chat in the first frame of the very gesture
+it serves. The barrier sets `inert` only once Tab is pressed. The browser skips
+the contents of a chat hidden this way, so observers in it report everything as
+out of view: code that acts on such a report ignores it while
+`ChatSurfaceHiddenContext` is true and measures again on return
+(`useViewReports`, `useOffscreenNudge`).
+
+A chat open in both Standard and Builder has a `ChatView` mounted in each, and
+the hidden one is not updated. On a switch the copy leaving hands over what only
+it knows (its live frame, running state and queue) in layout cleanups, and the
+copy arriving takes that and the cached runtime in layout effects of the same
+commit, so its first painted frame is current. The activation read still follows
+and stays the authority: Stop and Steer keep their place but do nothing until it
+settles.
 
 ### Placement and interaction
 
@@ -2133,7 +2185,12 @@ row rather than a previous partial while its authoritative GET revalidates, unle
 the write misses the deadline below. Both this write and the throttled one use
 `shouldPersistQuery`, which skips a query still on its first fetch: TanStack would
 dehydrate its in-flight Promise, IndexedDB cannot clone that, and one such entry
-would fail the whole write. The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
+would fail the whole write. Both go through `lib/queryCacheStore.js`, which keeps one
+IndexedDB record per query and, in one transaction, writes only those that changed.
+A sign-out erases them and counts itself in that transaction. A page that began its
+restore before it writes nothing more, so a tab left open cannot bring the erased chats
+back. One that begins later finds no saved chats.
+The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
 blocked by another browser lifecycle transaction, and a best-effort cache write must
 never strand an owner-requested refresh. The write may still finish after the deadline.
 
@@ -2199,17 +2256,17 @@ mobius.you handle: account grants pin a verified issuer and subject. The feature
 requires the configured HTTPS origin.
 
 Link invitations (`kind="invitation"`: an owner-labelled grant plus a hashed,
-one-use, one-day link) are retired: nothing creates or re-issues them.
-Existing link grants still list, keep their sessions and revoke like account
-grants, and a link issued before the upgrade can still be redeemed until it
-expires. Recipients are re-invited by handle.
+one-use, one-day link) are retired: nothing creates, re-issues or redeems
+them, so a link still unused when an installation upgrades stops working.
+Existing link grants still list, keep the sessions they already opened and
+revoke like account grants. Recipients are re-invited by handle.
 
 `routes/browser_access.py` owns grant listing, account invitations, revocation
 and the same-origin cookie exchange. A 15-minute bearer stays in memory; the
 renewal credential is HttpOnly/Secure/SameSite=Strict and path-confined to the
 session routes. Signing in atomically retires the previous session presented by
 its cookie.
-Only a sign-in (invite redemption or account finalization) writes that cookie,
+Only a sign-in (account finalization) writes that cookie,
 with a long fixed lifetime; renewal returns a bearer and never rewrites it, so a
 late renewal response cannot overwrite a newer sign-in. The server-side idle
 expiry is the authority. When two tabs sign this browser in, the last one wins

@@ -11,7 +11,8 @@ export const DIFF_VIEWER_STYLES = `
   border-radius: 8px;
   background: var(--bg);
   color: var(--text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--mono);
+  font-variant-ligatures: none;
   font-size: 11.5px;
   line-height: 1.5;
 }
@@ -113,11 +114,11 @@ export const DIFF_VIEWER_STYLES = `
 }
 
 .diff-view__line--add .diff-view__sign {
-  color: var(--green);
+  color: var(--green-text);
 }
 
 .diff-view__line--del .diff-view__sign {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .diff-view__line-text {
@@ -171,6 +172,17 @@ export const DIFF_VIEWER_STYLES = `
   cursor: pointer;
 }
 
+.file-diff-list__head {
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+}
+
+.file-diff-list__head .file-diff-list__row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .file-diff-list__row:hover,
   .file-diff-list__more:hover {
@@ -210,7 +222,8 @@ export const DIFF_VIEWER_STYLES = `
   align-items: baseline;
   min-width: 0;
   overflow: hidden;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--mono);
+  font-variant-ligatures: none;
   font-size: 12px;
   line-height: 1.3;
 }
@@ -275,18 +288,19 @@ export const DIFF_VIEWER_STYLES = `
   justify-content: flex-end;
   gap: 6px;
   min-width: 6.5ch;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--mono);
+  font-variant-ligatures: none;
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
 }
 
 .file-diff-list__add {
-  color: var(--green);
+  color: var(--green-text);
   font-weight: 600;
 }
 
 .file-diff-list__delete {
-  color: var(--danger);
+  color: var(--danger-text);
   font-weight: 600;
 }
 

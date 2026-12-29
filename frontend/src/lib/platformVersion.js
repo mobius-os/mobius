@@ -5,8 +5,6 @@ export const RELEASE_CHANNELS = [
   { id: 'stable', name: 'Stable', detail: 'Tested releases. Updates arrive when a release is finished.' },
 ]
 
-export const STABLE_NOT_HOSTED = 'Stable releases are not available on hosted Möbius yet.'
-
 export function channelName(channel) {
   return RELEASE_CHANNELS.find(option => option.id === channel)?.name || null
 }
@@ -38,7 +36,7 @@ export function channelWaitNote(view) {
     case 'installed_not_in_release':
       return `This Möbius is newer than Stable ${release || 'release'}. It stays as it is and updates when a Stable release includes it.`
     case 'no_finished_release':
-      return 'No Stable release is known yet. Check for updates to look for one; until then Möbius stays as it is.'
+      return 'Check for updates to find the newest Stable release, or choose Latest to get every change.'
     case 'release_not_on_stable':
     case 'release_image_unknown':
       return 'The latest Stable release could not be verified, so Möbius stays as it is.'

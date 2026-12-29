@@ -23,7 +23,9 @@ import { artifactTypeForFile } from '../../lib/projectArtifacts.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 import { filterEntries, foldersOfFiles, moveChoices, parentPath, typedFolder } from '../../lib/projectFinderNav.js'
 import { gitAnnotationForEntry } from '../../lib/projectGit.js'
+import Button from '../ui/Button.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 
 export const CODE_EXTS = new Set([
@@ -81,7 +83,7 @@ function openByFilter(tree, path) {
 export default function ProjectFileTree({ tree, rootQuery }) {
   const entries = rootQuery.data?.entries || []
   if (rootQuery.isLoading) return <p className="projects-empty" role="status">Loading files…</p>
-  if (rootQuery.isError) return <div className="projects-empty" role="alert"><p>Files are unavailable.</p><button type="button" onClick={() => rootQuery.refetch()}>Try again</button></div>
+  if (rootQuery.isError) return <div className="projects-empty" role="alert"><p>Files are unavailable.</p><Button variant="outline" onClick={() => rootQuery.refetch()}>Try again</Button></div>
   if (entries.length === 0) return <p className="projects-empty">This project has no files yet.</p>
   const rows = visibleRows(entries, tree.filter, tree.filterFolders)
   if (rows.length === 0) return <p className="projects-empty" role="status">Nothing matches “{tree.filter}”.</p>
@@ -129,7 +131,6 @@ function TreeRow({ entry, depth, open, tree }) {
   const [menu, setMenu] = useState(null) // { left, top } while open
   const [mode, setMode] = useState(null) // 'rename' | 'move' | null
   const [value, setValue] = useState('')
-  const menuRef = useRef(null)
   // Window-scoped by design (PaneHost.jsx): the row action menu is placed by
   // on-screen coordinates and may extend past the pane. Resolves to the body.
   const windowHost = useOverlayHost('window').host
@@ -139,7 +140,9 @@ function TreeRow({ entry, depth, open, tree }) {
   const artifactType = !isDir && tree.onBuildAs ? artifactTypeForFile(entry.name, tree.artifactTypes, tree.excludedBuilders) : null
   const hasMenu = !tree.readOnly || !isDir
 
-  usePopoverDismiss(!!menu, menuRef, useCallback(() => setMenu(null), []))
+  const closeMenu = useCallback(() => setMenu(null), [])
+  const { menuRef, onKeyDown } = useMenuKeys(!!menu, closeMenu)
+  usePopoverDismiss(!!menu, menuRef, closeMenu)
 
   // On a touch screen a long press opens the menu too, beside the ⋯ button;
   // iOS never sends the contextmenu event that does it on Android.
@@ -243,12 +246,12 @@ function TreeRow({ entry, depth, open, tree }) {
         ><Ellipsis size={15} /></button>
       )}
       {menu && createPortal(
-        <div ref={menuRef} className="project-tree__menu" role="menu" style={menu}>
-          {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('move')}><FolderInput size={14} /> Move…</button>}
-          {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('rename')}><Pencil size={14} /> Rename</button>}
-          {!isDir && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onDownload(entry.path) }}><Download size={14} /> Download</button>}
-          {artifactType && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onBuildAs(entry.path, artifactType) }}><Hammer size={14} /> Build as {artifactType.name}</button>}
-          {!tree.readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(null); tree.onDelete(entry.path, entry) }}><Trash2 size={14} /> Delete</button>}
+        <div ref={menuRef} className="project-tree__menu" role="menu" aria-label={`Actions for ${entry.name}`} style={menu} onKeyDown={onKeyDown}>
+          {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('move')}><FolderInput size={16} /> Move…</button>}
+          {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('rename')}><Pencil size={16} /> Rename</button>}
+          {!isDir && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onDownload(entry.path) }}><Download size={16} /> Download</button>}
+          {artifactType && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onBuildAs(entry.path, artifactType) }}><Hammer size={16} /> Build as {artifactType.name}</button>}
+          {!tree.readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(null); tree.onDelete(entry.path, entry) }}><Trash2 size={16} /> Delete</button>}
         </div>,
         windowHost,
       )}

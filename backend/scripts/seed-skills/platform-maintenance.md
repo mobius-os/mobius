@@ -181,7 +181,7 @@ the instance's own files, its database when a scan left more than a budget of it
 cached, and the Python install it runs from are what a pass can give back.
 
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
-the platform's own warnings, such as slow database checkouts. The container's
+the platform's own warnings, such as slow requests. The container's
 raw stdout is not stored anywhere an agent can read.
 
 `sleep-status` answers "could this instance have slept right now, and what falls
@@ -240,9 +240,10 @@ because `/data/platform` is the persistent served clone. The baked
 - A bad import keeps the edited tree from serving. Boot import-probes the
   persistent clone and falls back to the baked backend, leaving the local tree
   intact for repair. Always run `python3 -m py_compile <file>` before a restart.
-  A commit that imports but crashes or hangs while the server starts is set
-  aside the same way after two such boots in a row; `/data/logs/platform-boot.jsonl`
-  records an `admit` refusal. A new commit or an approved restart tries it again.
+  A commit that imports but whose server never gets ready is set aside the same
+  way after two such boots in a row; `/data/logs/platform-boot.jsonl` records an
+  `admit` refusal. The database or a full disk can cause this too: read "Database
+  readiness" below before you edit source, and for the way back.
 - A local fix is persistent but not upstream. Startup preserves installed source and local changes without fetching newer
   code. Explicit updates reconcile local changes onto the reviewed release;
   they can still conflict, and another installation will not receive a local fix. Ask
@@ -322,11 +323,23 @@ database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
 
-Dropping the older transcript format, or deleting chats, leaves free pages in the database file, and only a
-`VACUUM` returns them to the volume. It blocks every writer and needs about
-twice the compacted database free, so it is never automatic.
-`python3 /data/platform/backend/scripts/compact-database.py` only reports what
-it would return, which is safe for an agent to run. `--vacuum` is for the
+After two starts in a row that never got ready, the next one sets the running
+version aside (an `admit` refusal in `/data/logs/platform-boot.jsonl`): it goes
+back to the version before a just-installed update, or else serves the built-in
+copy without the partner's local changes. A damaged database or a full disk
+causes this as well as a bad version, so check `/api/ready`, free space and the
+database before editing any source. When the source was not at fault, change
+nothing in it: once the version now running is ready, one more approved restart
+tries the one that was set aside. An update that was returned has to be
+installed again.
+
+Deleting chats, or a migration that drops data, leaves free pages in the
+database file. A database created since this was added returns them by itself, in
+small steps every hour. An older one keeps them until a `VACUUM` rewrites the
+file once, which also turns the small steps on for good. That blocks every
+writer and needs about twice the compacted database free, so it is never automatic.
+`python3 /data/platform/backend/scripts/compact-database.py` reports what a
+manual `VACUUM` would return, which is safe for an agent to run. `--vacuum` is for the
 owner, from Recovery or a host shell with the service stopped: an agent runs as
 a child of the service, so it cannot stop it and the script refuses while the
 service holds the database.

@@ -1,8 +1,9 @@
 // What a member may do in a project someone else owns. The project's owner
 // decides every request (routes/projects `_project_for`); these only keep the
 // screen from offering what the member's role will be refused.
-import { api } from '../api/client.js'
+import { api, isEphemeralAuth } from '../api/client.js'
 import { keepProjectVersion, projectDocumentUrl, writeProjectFile } from '../api/projectFiles.js'
+import { guestTypingScope } from './typingCopies.js'
 
 const ROLE_LEVEL = { viewer: 0, editor: 1, maintainer: 2, owner: 3 }
 
@@ -16,11 +17,13 @@ export function projectCollaborationKey(projectId) {
 
 // The project's files as a member's role reaches them (ProjectFinder's
 // `fileSource`): everyone reads and follows changes, an editor writes, a
-// maintainer also commits.
-export function memberFileSource(projectId, role) {
+// maintainer also commits. `memberId` is theirs, once known: a link guest's
+// unsaved typing is kept for it (lib/typingCopies.js).
+export function memberFileSource(projectId, role, memberId = '') {
   const canEdit = roleAllows(role, 'editor')
   return {
     id: `member:${projectId}:${role}`,
+    ...(isEphemeralAuth() ? { typingScope: guestTypingScope(projectId, memberId) } : {}),
     readOnly: !canEdit,
     liveSync: true,
     filesKey: nextPath => ['projects', 'files', projectId, nextPath],
@@ -30,7 +33,6 @@ export function memberFileSource(projectId, role) {
     gitStatus: options => api.projects.gitStatus(projectId, options),
     gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
     ...(roleAllows(role, 'maintainer') ? {
-      initGit: () => api.projects.initGit(projectId),
       commitGit: payload => api.projects.commitGit(projectId, payload),
     } : {}),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),

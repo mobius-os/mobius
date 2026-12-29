@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { sameMessageList } from '../chatMessageList.js'
+import { keepUnchangedMessages } from '../chatMessageList.js'
 import { ownsRecoveryAction } from '../recoveryCard.js'
 
 // The one-tap Resume affordance (design §2.2): a turn paused by a drain-gated
@@ -156,22 +156,19 @@ test('MsgContent memo compares onResume so a stable ref skips re-render', () => 
 
 test('ChatView wires the shared live/saved recovery surface to the separate Resume transaction', () => {
   {
-    const element = sliceElement(chatView, '<AssistantReply')
+    const element = sliceElement(chatView, '<Reply')
     assert.match(element, /onResume=\{[^}]*handleResume\}/)
     assert.match(element, /resumeState=\{resumeState\}/)
     assert.doesNotMatch(element, /onResume=\{[^}]*doSend/)
   }
 })
 
-test('Resume button has styling', () => {
-  assert.match(css, /\.chat__resume\s*\{/,
-    'a .chat__resume style must exist for the Resume button')
-})
-
 test('Resume button clears the 44px touch floor with press feedback', () => {
   const block = css.match(/\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
-  assert.match(block, /min-height:\s*44px/,
-    'the Resume button must be at least 44px tall (touch floor)')
+  assert.match(block, /min-height:\s*32px/,
+    'the Resume button is drawn at the shared row-action size')
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__recovery-action::after \{[^}]*inset: -7px 0;/,
+    'a thumb still gets 44px (touch floor): 30px inside the border plus 7px on each side')
   assert.match(block, /background:\s*var\(--btn-fill\b/,
     'Resume carries the neutral button fill so it reads as the primary action')
   assert.match(block, /font-weight:\s*6\d\d/,
@@ -247,8 +244,8 @@ test('viewport-derived nudges never participate in footer geometry', () => {
     'the shared parent keeps every cue outside measured footer geometry')
   assert.match(
     stackCss,
-    /bottom:\s*calc\(100% \+ var\(--chat-foot-card-gap\)\)/,
-    'the transient stack stays geometry-neutral and clear of the composer',
+    /bottom:\s*calc\(100% - var\(--chat-foot-pad-block\) \+ var\(--chat-foot-card-gap\)\)/,
+    'the transient stack stays geometry-neutral, one gap above the foot’s first row',
   )
 
   const nudgeCss = css.match(
@@ -271,11 +268,11 @@ test('both attention nudges observe a node published by the card, not a lookup',
     'neither nudge may locate its card by query')
   assert.match(chatView, /const \[pendingQuestionEl, pendingQuestionRef\] = useNudgeTargetRef\(\)/,
     'the pending question card publishes its node through a callback ref')
-  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, hasPendingQuestion, pendingQuestionEl,/,
+  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, !hidden && hasPendingQuestion, pendingQuestionEl,/,
     'the question nudge observes the published node')
   assert.match(chatView, /const \[resumeCardEl, resumeCardRef\] = useNudgeTargetRef\(\)/,
     'the resume card publishes its node the same way — no parallel mechanism')
-  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, hasPendingResume, resumeCardEl,/,
+  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, !hidden && hasPendingResume, resumeCardEl,/,
     'the resume nudge observes the published node')
 
   // BOTH render paths must publish through the SAME ref so the live→durable
@@ -283,14 +280,16 @@ test('both attention nudges observe a node published by the card, not a lookup',
   // sliced to its OWN text first: an unbounded wildcard between the tag and the
   // prop lets one call site satisfy both patterns, which makes deleting the
   // refs from the shared live/saved reply — the reported bug — undetectable.
-  const replyElement = sliceElement(chatView, '<AssistantReply')
+  const replyElement = sliceElement(chatView, '<Reply')
   assert.match(replyElement, /pendingQuestionRef=\{pendingQuestionRef\}/,
     'all live and saved replies must publish the pending question through the shared ref')
   assert.match(replyElement, /resumeCardRef=\{resumeCardRef\}/,
     'all live and saved replies must publish the resume card through the shared ref')
   // One reply boundary forwards both publishers straight to the block renderer.
   const reply = readFileSync(new URL('../AssistantReply.jsx', import.meta.url), 'utf8')
-  const replyBody = sliceElement(reply, '<MsgContent')
+  // (Its rows, not the copy inside a finished reply's block of work, which
+  // never holds a card.)
+  const replyBody = sliceElement(reply.slice(reply.indexOf('data-active-assistant')), '<MsgContent')
   for (const prop of ['pendingQuestionRef', 'resumeCardRef']) {
     assert.match(replyBody, new RegExp(`${prop}=\\{${prop}\\}`),
       `the reply renderer must forward ${prop} directly to the block renderer`)
@@ -337,7 +336,7 @@ test('message equality compares the error-card fields (stale-red-card guard)', (
       pause: { kind: 'rate_limit', resets_at: '2026-07-15T00:00:00Z' },
     }],
   }]
-  assert.equal(sameMessageList(oldRows, recoveredRows), false)
+  assert.equal(keepUnchangedMessages(oldRows, recoveredRows), recoveredRows)
 })
 
 

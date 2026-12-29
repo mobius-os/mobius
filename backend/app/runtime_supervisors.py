@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -41,6 +42,10 @@ PROVIDER_SESSION_RETENTION_BACKLOG_INTERVAL_SECS = 5 * 60
 OOM_WATCHDOG_FAST_INTERVAL_SECS = 2.0
 OOM_WATCHDOG_SLOW_INTERVAL_SECS = 20.0
 OOM_WATCHDOG_FAST_WINDOW_SECS = 180.0
+# Membership reads after a detected kill, bounded so a kill storm can't stall a
+# tick. If the counter is still moving after the last one, the event covers the
+# count read before that sample; later kills stay pending for the next tick.
+OOM_RESAMPLE_ATTEMPTS = 3
 # A heavy WebGL page can grow by gigabytes within a minute.
 BROWSER_REAPER_INTERVAL_SECS = 30.0
 # Chat browsers may hold this share of the container memory limit; the server
@@ -225,6 +230,25 @@ class RuntimeSupervisors:
         )
         count = oom_diagnostics.cgroup_oom_kill_count()
         if count is not None and baseline is not None and count > baseline:
+          # The sample above predates this counter read, so a victim killed in
+          # between can still be listed there. Diff against membership read
+          # after the kill was seen. ``count`` is the count this event handles;
+          # it advances to a rechecked count only once a membership read taken
+          # after that recheck succeeds. A kill the recheck sees but no resample
+          # covers stays above the baseline, so the next tick diffs against
+          # this sample and still names its victim.
+          observed = count
+          for _ in range(OOM_RESAMPLE_ATTEMPTS):
+            resample = await asyncio.to_thread(
+              oom_diagnostics.lightweight_process_sample,
+            )
+            if resample is None:
+              break  # Unreadable: keep the sample and count already paired.
+            sample, count = resample, observed
+            recheck = oom_diagnostics.cgroup_oom_kill_count()
+            if recheck is None or recheck <= observed:
+              break
+            observed = recheck
           kills = count - baseline
           event = await asyncio.to_thread(
             oom_diagnostics.capture_oom_event,
@@ -344,6 +368,7 @@ class RuntimeSupervisors:
   async def _start_chat_supervisors(self) -> None:
     from app.agent_scratch import sweep_idle_scratch
     from app.broadcast import get_system_broadcast
+    from app.chat_archive import archive_finished_chats
     from app.chat import (
       ContinuationSweepResult,
       sweep_idle_pending_chats,
@@ -361,6 +386,7 @@ class RuntimeSupervisors:
           with SessionLocal() as db:
             await sweep_wedged_runs(db)
             await sweep_idle_pending_chats(db)
+            archive_finished_chats(db)
         except asyncio.CancelledError:
           raise
         except Exception as exc:
@@ -606,6 +632,26 @@ class RuntimeSupervisors:
           raise
         except Exception as exc:
           self.log.error("tool output retention failed: %s", exc, exc_info=True)
+        # Last, so it also returns what the retention pass just freed.
+        try:
+          from app.database import main_database_file
+          from app.database_compaction import release_free_pages
+          path = main_database_file()
+          if path is not None:
+            stop = threading.Event()
+            try:
+              result = await asyncio.to_thread(release_free_pages, path, stop)
+            finally:
+              stop.set()  # Cancelling the await does not stop the thread.
+            if result["released_bytes"]:
+              self.log.info(
+                "database returned %d free bytes (%s)",
+                result["released_bytes"], result["status"],
+              )
+        except asyncio.CancelledError:
+          raise
+        except Exception as exc:
+          self.log.error("database page release failed: %s", exc, exc_info=True)
         await asyncio.sleep(60 * 60)
 
     async def capacity_monitor_loop():
@@ -777,6 +823,9 @@ class RuntimeSupervisors:
     # period.
     from app.project_versions import supervise as supervise_project_versions
     self._spawn("project-versions", supervise_project_versions())
+    # Facts agents saved for a project become its linked notes overnight.
+    from app.project_filing import supervise as supervise_project_filing
+    self._spawn("project-filing", supervise_project_filing())
     # The test runtime drives these directly instead of reaching peers.
     if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
       # Projects opened from another Möbius keep their access fresh.

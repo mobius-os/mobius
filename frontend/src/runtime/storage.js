@@ -34,6 +34,10 @@ const MAX_PENDING_SIGNAL_BYTES = 2 * 1024 * 1024
 const MAX_GLOBAL_PENDING_SIGNALS = 2000
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8 * 1024 * 1024
 const SIGNAL_SEND_BATCH = 100
+// Subscription delivery origins (see notify()). Frozen so a listener cannot
+// relabel the shared object for the listeners after it.
+const CHANGE_DELIVERY = Object.freeze({ origin: 'change' })
+const READ_DELIVERY = Object.freeze({ origin: 'read' })
 
 // Per-blob ceiling for setBlob: rejected BEFORE any IDB/outbox/network write, so
 // neither the local mirror nor the offline outbox ever holds an over-cap binary
@@ -1028,11 +1032,28 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // per runtime instance — not persisted (it's view wiring, not data).
   const subscribers = new Map()   // path -> Set<cb>
 
-  function notify(path, data) {
+  // The same app can be open more than once: in two panes, or as a component
+  // in a chat beside its own screen. They share the cache and outbox but not
+  // this wiring, so each says which path changed and the others read
+  // their shared cache again. A sandboxed frame leaves this to its host's runtime.
+  let siblings = !bridgeSubscribe && typeof BroadcastChannel === 'function'
+    ? new BroadcastChannel(`mobius:app-storage:${appId}:${instanceKey}`) : null
+  siblings?.unref?.()   // Node only: never what keeps a test process alive
+  siblings?.addEventListener('message', ({ data: path }) => {
+    for (const cb of subscribers.get(path) || []) cb.reload()
+  })
+
+  // Every delivery names its origin as cb(value, { origin }). 'change' is a
+  // local mutation or a reconciled drain: it is newer than any read already in
+  // flight. 'read' only reports what a read observed (the initial snapshot or a
+  // background revalidation). Reads on one path are ordered by its path lock, so
+  // a read-origin value must never supersede a read the caller already started.
+  function notify(path, data, info = CHANGE_DELIVERY) {
+    if (info === CHANGE_DELIVERY) siblings?.postMessage(path)
     const set = subscribers.get(path)
     if (!set) return
     for (const cb of [...set]) {
-      try { cb(data) } catch (e) { /* a listener throwing must not break others */ }
+      try { cb(data, info) } catch (e) { /* a listener throwing must not break others */ }
     }
   }
 
@@ -1249,21 +1270,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // get() directly and the API survives destructuring — `const {get} = ...`.
   // Each runs inside withPathLock so operations on the same path are strictly
   // ordered within this runtime — no GET-vs-write or write-vs-write interleave.
-  function get(path) {
+  function read(path, kind, options) {
     return withPathLock(path, async () => (
-      await hasIndexedDb() ? getInner(path, 'json') : getDirect(path, 'json')
+      await hasIndexedDb() ? getInner(path, kind, options) : getDirect(path, kind)
     ))
   }
-  function getText(path) {
-    return withPathLock(path, async () => (
-      await hasIndexedDb() ? getInner(path, 'text') : getDirect(path, 'text')
-    ))
-  }
-  function getBlob(path) {
-    return withPathLock(path, async () => (
-      await hasIndexedDb() ? getInner(path, 'blob') : getDirect(path, 'blob')
-    ))
-  }
+  const get = path => read(path, 'json')
+  const getText = path => read(path, 'text')
+  const getBlob = path => read(path, 'blob')
   // Writers: the LOCAL mutation runs under the path lock (ordered vs reads + other
   // writes); the server drain runs in settle() OUTSIDE that lock (deadlock-safe).
   // set/setText/setBlob/remove resolve {synced} once the server accepted the
@@ -1820,11 +1834,11 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       await cachePut(
         path, data, kind, prev ? prev.contentType : null, nextVer(), version,
       )
-      notify(path, data)   // no pending op → effective value === server value
+      notify(path, data, READ_DELIVERY)   // no pending op → effective value === server value
     }).catch(() => {})
   }
 
-  async function getInner(path, kind = 'json') {
+  async function getInner(path, kind = 'json', { revalidate = true } = {}) {
     // STALE-WHILE-REVALIDATE read for json/text: with a cached mirror, serve it
     // INSTANTLY (overlaid with any pending write — read-your-writes) and refresh
     // in the background, notifying subscribers if the value changed. BLOBS are
@@ -1849,7 +1863,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       // throws (loud) instead of handing back a string-as-Blob. A tombstone
       // (present:false) has no value to type-check; it resolves null below.
       if (cached.present !== false) assertReadKind(path, cached.kind, kind)
-      if (kind !== 'blob' && onlineNow()) scheduleRevalidate(path, kind)
+      if (revalidate && kind !== 'blob' && onlineNow()) scheduleRevalidate(path, kind)
       return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path)
     }
     if (onlineNow()) {
@@ -2180,13 +2194,13 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   }
 
   // Subscribe to local changes for a path: cb(value) fires immediately with the
-  // current value (read via the kind-appropriate getter), then on every
+  // current value (read as `kind`), then on every
   // set/remove for that path. Returns an unsubscribe fn. (A successful background
   // drain does NOT re-fire — it confirms the already-notified value server-side
   // without changing it.) NOTE for subscribeBlob: each fire delivers a fresh
   // Blob; the APP owns object-URL lifetime (revoke the previous URL on the next
   // fire / on unmount).
-  function subscribeWith(path, cb, getter, kind = 'json') {
+  function subscribeWith(path, cb, kind) {
     if (bridgeSubscribe) {
       const detachBridge = bridgeSubscribe(kind, path, cb)
       let active = true
@@ -2206,10 +2220,12 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     // `delivered` flips the moment notify() reaches this cb; the initial get()
     // then suppresses itself. notify() wins ties.
     let delivered = false
-    const wrapped = (v) => { delivered = true; cb(v) }
+    const wrapped = (v, info) => { delivered = true; cb(v, info) }
+    wrapped.reload = () => read(path, kind, { revalidate: false })
+      .then((v) => { if (set.has(wrapped)) wrapped(v, CHANGE_DELIVERY) }).catch(() => {})
     set.add(wrapped)
-    getter(path).then((v) => {
-      if (set.has(wrapped) && !delivered) { delivered = true; cb(v) }
+    read(path, kind).then((v) => {
+      if (set.has(wrapped) && !delivered) { delivered = true; cb(v, READ_DELIVERY) }
     }).catch(() => {})
     return () => {
       const s = subscribers.get(path)
@@ -2260,9 +2276,9 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     remove,
     list,
     listWithStatus,
-    subscribe(path, cb) { return subscribeWith(path, cb, get, 'json') },
-    subscribeText(path, cb) { return subscribeWith(path, cb, getText, 'text') },
-    subscribeBlob(path, cb) { return subscribeWith(path, cb, getBlob, 'blob') },
+    subscribe(path, cb) { return subscribeWith(path, cb, 'json') },
+    subscribeText(path, cb) { return subscribeWith(path, cb, 'text') },
+    subscribeBlob(path, cb) { return subscribeWith(path, cb, 'blob') },
     async pendingCount() {
       if (await hasIndexedDb()) return (await listOps()).length
       return bridgeCall ? bridgeCall('pendingCount', []) : 0
@@ -2292,6 +2308,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         clearTimeout(_signalRetryTimer)
         _signalRetryTimer = null
       }
+      siblings?.close()
+      siblings = null
       subscribers.clear()
       deadLetterListeners.clear()
       conflictListeners.clear()
@@ -2421,6 +2439,16 @@ export function createUseDocument(storage, reactProvider = null) {
         value: initialValue,
         base: null,
         version: null,
+        // Storage operation order for this document. Every refresh read and
+        // save write takes the next `opSeq` ticket when it is issued; the path
+        // lock runs them in that order. A refresh applies only while it is the
+        // latest refresh and no edit, change or later-issued save has
+        // superseded its ticket (`readFloor`). `writeTicket` marks a save
+        // whose acknowledgement is still pending.
+        opSeq: 0,
+        refreshSeq: 0,
+        readFloor: 0,
+        writeTicket: null,
         chain: Promise.resolve(),
       }
       // The path/enable pair deliberately owns controller identity. A changing
@@ -2442,33 +2470,46 @@ export function createUseDocument(storage, reactProvider = null) {
       lastError: null,
     }))
 
-    const setValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
+    const showValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
       owner.value = value
       setState((previous) => previous.controller === owner
         ? { controller: owner, value, status, lastError }
         : previous)
     }, [])
 
+    const setValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
+      // An edit or a real change notification supersedes every read issued so
+      // far on this path. A read-origin subscription value is shown without
+      // this (below).
+      owner.readFloor = owner.opSeq
+      showValue(owner, value, status, lastError)
+    }, [showValue])
+
     const refresh = React.useCallback(async () => {
       if (!enabled) return controller.value
+      const seq = ++controller.opSeq
+      controller.refreshSeq = seq
+      const superseded = () => seq !== controller.refreshSeq || seq <= controller.readFloor
       try {
         const loaded = storage.getWithVersion
           ? await storage.getWithVersion(path, 'json')
           : { value: await storage.get(path), version: undefined }
+        if (superseded()) return controller.value
         const next = loaded.value == null ? initialValue : loaded.value
         const reconciled = reconcileIdentity(controller.value, next, identity)
         controller.base = reconciled
         controller.version = loaded.version || null
-        setValue(controller, reconciled, 'ready', null)
+        showValue(controller, reconciled, 'ready', null)
         return reconciled
       } catch (e) {
+        if (superseded()) throw e
         setState((previous) => previous.controller === controller
           ? { controller, value: controller.value, status: 'error', lastError: e }
           : previous)
         reportDocumentError(onError, e, { path, phase: 'refresh' })
         throw e
       }
-    }, [path, initialValue, identity, controller, enabled, onError, setValue])
+    }, [path, initialValue, identity, controller, enabled, onError, showValue])
 
     React.useEffect(() => {
       let alive = true
@@ -2483,14 +2524,28 @@ export function createUseDocument(storage, reactProvider = null) {
       ))
       if (!enabled) return undefined
       refresh().catch(() => {})
-      const unsub = storage.subscribe(path, (next) => {
+      const unsub = storage.subscribe(path, (next, info) => {
         if (!alive) return
         const value = next == null ? initialValue : reconcileIdentity(controller.value, next, identity)
         controller.base = value
-        setValue(controller, value, 'ready', null)
+        // The initial snapshot and background revalidation are reads ordered by
+        // the path lock before any refresh still pending here, so they must not
+        // cancel it. Untagged deliveries (older hosts) are treated as changes.
+        if (info && info.origin === 'read') showValue(controller, value, 'ready', null)
+        else if (controller.writeTicket != null) {
+          // While this document's save is in flight, a change is that save's
+          // own echo or is ordered around it on the path lock. It supersedes
+          // reads issued before the save, never a refresh queued behind it.
+          controller.readFloor = Math.max(controller.readFloor, controller.writeTicket)
+          showValue(controller, value, 'ready', null)
+        } else setValue(controller, value, 'ready', null)
       })
-      return () => { alive = false; if (unsub) unsub() }
-    }, [path, initialValue, identity, controller, enabled, refresh, setValue])
+      return () => {
+        alive = false
+        controller.readFloor = controller.opSeq
+        if (unsub) unsub()
+      }
+    }, [path, initialValue, identity, controller, enabled, refresh, setValue, showValue])
 
     const update = React.useCallback((fn) => {
       if (!enabled) {
@@ -2519,6 +2574,12 @@ export function createUseDocument(storage, reactProvider = null) {
           const conflictContext = typeof makeConflictContext === 'function'
             ? makeConflictContext({ base, mine, theirs, merged: reconciled, path })
             : makeConflictContext
+          // The write takes its place in storage order when it is issued. Reads
+          // issued before it observe the document before this save, so they are
+          // superseded now. A refresh issued after it reads behind it on the path
+          // lock; the acknowledgement below must not discard that newer read.
+          controller.writeTicket = ++controller.opSeq
+          controller.readFloor = controller.writeTicket
           try {
             const result = await storage.durableWrite(path, reconciled, {
               kind: 'json',
@@ -2526,11 +2587,13 @@ export function createUseDocument(storage, reactProvider = null) {
               ...(mode === 'cas' && !version ? { ifNoneMatch: true } : {}),
               ...(conflictContext === undefined ? {} : { conflictContext }),
             })
+            controller.writeTicket = null
             controller.base = reconciled
             controller.version = result.version || version || null
-            setValue(controller, reconciled, result.durability === 'queued' ? 'saving' : 'ready', null)
+            showValue(controller, reconciled, result.durability === 'queued' ? 'saving' : 'ready', null)
             return result
           } catch (e) {
+            controller.writeTicket = null
             if (e && e.code === 'conflict' && mode === 'cas' && attempt < maxRetries) {
               attempt += 1
               continue
@@ -2550,7 +2613,7 @@ export function createUseDocument(storage, reactProvider = null) {
       })
       controller.chain = next.then(() => {}, () => {})
       return next
-    }, [path, initialValue, identity, customMerge, makeConflictContext, mode, maxRetries, controller, enabled, onError, setValue])
+    }, [path, initialValue, identity, customMerge, makeConflictContext, mode, maxRetries, controller, enabled, onError, setValue, showValue])
 
     const setDoc = React.useCallback((next) => update(() => next), [update])
 

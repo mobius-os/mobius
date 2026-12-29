@@ -61,8 +61,9 @@ test('changes and touches after the first answer refresh what they name, and a d
   assert.ok(client.invalidated.includes('projects/artifacts/remote-inv1'))
 
   client.invalidated.length = 0
-  socket.frame({ type: 'touched', topics: ['chats', 'members'] })
+  socket.frame({ type: 'touched', topics: ['chats', 'history', 'members'] })
   await settle()
+  assert.ok(client.invalidated.includes('projects/history/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/guest-chats/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/collaboration/remote-inv1'))
 
@@ -252,4 +253,39 @@ test('the owner’s change events refresh Knowledge the same way', async () => {
   refreshProjectKnowledge(queryClient, 7)
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.deepEqual(read.sort(), [JSON.stringify(['projects', 'knowledge', '7']), JSON.stringify(['projects', 'knowledge-file', '7'])].sort())
+})
+
+test('hints that keep coming while a read is in flight let it land and share one read after them', async () => {
+  // An agent's tool steps on a project too large to fingerprint each send a
+  // change while the previous read is still on its way.
+  const { QueryClient, QueryObserver } = await import('@tanstack/query-core')
+  const client = new QueryClient()
+  const started = []
+  const observer = new QueryObserver(client, {
+    queryKey: ['projects', 'artifacts', 'p1'],
+    queryFn: () => {
+      started.push(Date.now())
+      const read = started.length
+      return new Promise(resolve => setTimeout(() => resolve(read), 60))
+    },
+  })
+  const unsubscribe = observer.subscribe(() => {})
+  try {
+    const hints = []
+    for (let i = 0; i < 6; i++) {
+      hints.push(Date.now())
+      applyProjectChanges(client, 'p1', [{ kind: 'agent_edited', path: null }])
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.ok(client.getQueryData(['projects', 'artifacts', 'p1']) != null, 'a read landed while the hints kept coming')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const last = started.length
+    // The screen's own first read and one per hint would be 7.
+    assert.ok(last <= 5, `hints in flight share reads (${last} reads for 6 hints)`)
+    assert.ok(started[last - 1] >= hints[hints.length - 1], 'the read that lands last started after the last hint')
+    assert.equal(client.getQueryData(['projects', 'artifacts', 'p1']), last)
+  } finally {
+    unsubscribe()
+    client.clear()
+  }
 })

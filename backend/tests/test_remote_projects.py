@@ -143,6 +143,18 @@ def test_a_removed_member_and_an_expired_token_cannot_renew(client, auth, db, jo
 
 # -- renewing on the invitee's side ----------------------------------------------------
 
+def test_the_list_says_access_ended_once_the_owner_removed_them(client, auth, db, peers, joined):
+  listed = lambda: client.get("/api/project-invites", headers=auth).json()[0]
+  assert listed()["access_expired"] is False
+  removed = client.delete(f"/api/projects/{joined['project']}/members/{joined['member']}", headers=auth)
+  assert removed.status_code in (200, 204), removed.text
+  # Asked a moment ago, and again once that is no longer recent.
+  assert listed()["access_expired"] is False
+  invites._asked_at.clear()
+  listed()
+  assert listed()["access_expired"] is True
+
+
 def _renewals(peers):
   return [path for _method, path in peers["calls"] if path.endswith("/member-access/renew")]
 

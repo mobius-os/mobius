@@ -2,7 +2,7 @@
 import { useId, useState } from 'react'
 import { Branch } from '@openai/apps-sdk-ui/components/Icon'
 import {
-  RELEASE_CHANNELS, STABLE_NOT_HOSTED, channelSavedNote, channelWaitNote, runningRelease,
+  RELEASE_CHANNELS, channelSavedNote, channelWaitNote, runningRelease,
 } from '../../lib/platformVersion.js'
 import useReleaseVersion from './useReleaseVersion.js'
 import './VersionRows.css'
@@ -17,10 +17,10 @@ export function VersionRowsView({ view, active = true, loadError, error, saving,
   const detail = view ? runningRelease(view) : loadError || 'Checking…'
   const waitNote = channelWaitNote(view)
 
-  async function press(option, unavailable) {
+  async function press(option) {
     if (saving) return
-    setNotice(unavailable ? STABLE_NOT_HOSTED : '')
-    if (unavailable || option.id === view.channel) return
+    setNotice('')
+    if (option.id === view.channel) return
     setPressed(option.id)
     if (await choose(option.id)) setNotice(channelSavedNote(option.id))
   }
@@ -34,15 +34,11 @@ export function VersionRowsView({ view, active = true, loadError, error, saving,
       </span>
       <span className="settings-item__trail">
         <span className="release-channel" role="group" aria-labelledby={titleId} aria-busy={saving || undefined}>
-          {RELEASE_CHANNELS.map(option => {
-            // Still pressable, so a press can say why (a phone has no hover).
-            const unavailable = option.id === 'stable' && view?.stable_available === false && view.channel !== 'stable'
-            return (
-              <button key={option.id} type="button" className="release-channel__option" title={option.detail}
-                aria-pressed={channel === option.id} aria-disabled={unavailable || undefined}
-                disabled={!active || !view} onClick={() => press(option, unavailable)}>{option.name}</button>
-            )
-          })}
+          {RELEASE_CHANNELS.map(option => (
+            <button key={option.id} type="button" className="release-channel__option" title={option.detail}
+              aria-pressed={channel === option.id} disabled={!active || !view}
+              onClick={() => press(option)}>{option.name}</button>
+          ))}
         </span>
       </span>
     </div>

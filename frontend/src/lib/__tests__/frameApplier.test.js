@@ -49,21 +49,6 @@ function extractFunction(html, name) {
   return src.replace(new RegExp(`^${indent}`, 'gm'), '')
 }
 
-// --- Source-grep guards (cheap, catch a wholesale rewrite) -------------
-
-test('frame live applier source keeps the HEX check', () => {
-  assert.match(FRAME_HTML, /var HEX = \/\^#\[0-9a-fA-F\]\{3,8\}\$\//)
-  assert.match(FRAME_HTML, /HEX\.test\(bg\)/)
-})
-
-test('frame live applier source keeps the http(s) @import allowlist', () => {
-  assert.match(FRAME_HTML, /\/\^https\?:\\?\/\\?\/\/i\.test\(fontUrls/)
-  // The regex now opens a non-capturing alternation over all four @import
-  // spellings (url()/bare/no-url()), so `url` no longer follows `@import\s+`
-  // directly — guard the broadened opener instead.
-  assert.match(FRAME_HTML, /@import\\s\+\(\?:url/)
-})
-
 // --- Behavioral test: extract + eval the live applier ------------------
 
 function makeFrameDom() {

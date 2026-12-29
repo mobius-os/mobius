@@ -7,6 +7,7 @@
 import { assistantAnchorKey } from '../../lib/chatDetailCache.js'
 import { startsFollowingTurn } from './chatRuntimeState.js'
 import { questionKey } from './questionKey.js'
+import { assistantReplyRoot } from './steerContinuity.js'
 
 
 /** Whether a regenerable stream snapshot is owned by the server's current
@@ -73,6 +74,7 @@ export function streamItemToBlock(item, { finalize = true } = {}) {
   if (item.type === 'context_compaction') {
     return {
       type: 'context_compaction',
+      ...(!finalize && item.status ? { status: item.status } : {}),
       ...(item.provider ? { provider: item.provider } : {}),
       ...(item.trigger ? { trigger: item.trigger } : {}),
     }
@@ -462,13 +464,24 @@ export function streamItemsToAssistantPayload(items, options) {
 // Sealing that produces a stray empty assistant bubble sitting before the
 // steered user row, which reads as an orphaned fragment. A single real token
 // ("I ") IS renderable and stays; only the empty/whitespace case is dropped.
-// Any non-text block (tool/question/error) is always renderable.
+// A compaction still running is dropped at the seal (withoutCutOffCompaction).
+// Any other non-text block (tool/question/error) is always renderable.
 export function streamItemsHaveRenderableContent(items) {
   if (!Array.isArray(items) || items.length === 0) return false
   return items.some(item => {
     if (item?.type === 'text') return !!String(item.content || '').trim()
-    return true
+    return !isRunningCompaction(item)
   })
+}
+
+const isRunningCompaction = item => item?.type === 'context_compaction' && item.status === 'running'
+
+/** A compaction the end of its reply cut off never took effect, so it leaves no
+ *  marker; work after it proves it ended. Same rule as the saved reply
+ *  (_drop_cut_off_compaction in events.py). */
+function withoutCutOffCompaction(items) {
+  const last = items.findLastIndex(item => item?.type !== 'error')
+  return isRunningCompaction(items[last]) ? items.filter((_, index) => index !== last) : items
 }
 
 export function carryDurableBlockState(blocks, existingBlocks = []) {
@@ -573,14 +586,26 @@ export function promoteAssistantStream(
   { items, assistantMessageId = null, bridgeTs = null, runEndedTs = null },
 ) {
   if (!Array.isArray(items) || items.length === 0) return messages
-  const { content, blocks } = streamItemsToAssistantPayload(items)
+  const kept = withoutCutOffCompaction(items)
+  const { content, blocks } = streamItemsToAssistantPayload(kept)
   const ended = runEndedTs != null ? { run_ended_ts: runEndedTs } : {}
+  // A message sent mid-run cuts one run into several rows, and the server
+  // stamps its end on all of them. The earlier rows take it here too, or their
+  // work reads as untimed until the chat is read again.
+  const root = runEndedTs != null
+    ? assistantReplyRoot({ role: 'assistant', id: assistantMessageId }) : null
+  const withEnd = rows => root == null ? rows : rows.map(row => (
+    assistantReplyRoot(row) === root ? { ...row, ...ended } : row
+  ))
 
   const bridgeIdx = findAssistantPromotionIndex(messages, {
     assistantMessageId,
     bridgeTs,
   })
   const bridgedMsg = bridgeIdx >= 0 ? messages[bridgeIdx] : null
+
+  // Nothing but a cut-off compaction: there is no reply to keep.
+  if (kept.length === 0) return withEnd(messages.filter(row => row !== bridgedMsg))
 
   if (bridgedMsg) {
     const merged = {
@@ -591,13 +616,13 @@ export function promoteAssistantStream(
       ...ended,
     }
     return [
-      ...messages.slice(0, bridgeIdx),
+      ...withEnd(messages.slice(0, bridgeIdx)),
       merged,
       ...messages.slice(bridgeIdx + 1),
     ]
   }
 
-  return [...messages, {
+  return [...withEnd(messages), {
     ...(assistantMessageId ? { id: assistantMessageId } : {}),
     role: 'assistant',
     content,
@@ -654,7 +679,8 @@ export function promoteAssistantStreamWithFollowingMessages(
   // With no bridge, promoteAssistantStream appends the completed assistant and
   // it is the boundary. With a bridge, preserve every newer local suffix row
   // but place the continuation before it.
-  const insertAt = bridgeIdx >= 0 ? bridgeIdx + 1 : promoted.length
+  const newerRows = bridgeIdx >= 0 ? source.length - bridgeIdx - 1 : 0
+  const insertAt = promoted.length - newerRows
   return [
     ...promoted.slice(0, insertAt),
     ...unseen,

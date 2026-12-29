@@ -6,6 +6,7 @@ import ActivityLineHeader from '../ChatView/ActivityLineHeader.jsx'
 import '../ChatView/ChatView.css'
 import { Typewriter, useLoopingTimeline } from './WalkthroughMotion.jsx'
 import { ComposerAction, MobiusMenu } from './WalkthroughChrome.jsx'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 
 const THEME_PROMPT = 'Give Möbius a bold Halloween theme.'
 // blank · typing · thinking · editing · done (ms each). The theme changes as the edit finishes.
@@ -31,7 +32,7 @@ export function ThemeChangeDemo() {
     <div className="wt-chatmock__chat" aria-hidden="true">
       <div className="wt-chatmock__log">
         {!sent && <div className="wt-landing">
-          <img className="chat__empty-glyph" src="/moebius.png" alt="" width="52" height="52" draggable={false} />
+          <MobiusLogo className="chat__empty-glyph" alt="" width="52" height="52" draggable={false} />
           <p className="chat__empty-title">What&apos;s on your mind?</p>
         </div>}
         {sent && <div className="wt-user">{THEME_PROMPT}</div>}

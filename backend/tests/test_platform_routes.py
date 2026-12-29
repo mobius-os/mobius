@@ -8,7 +8,7 @@ an apparently successful empty review or up-to-date status.
 
 from pathlib import Path
 
-from app import deployment_control, platform_update, platform_version
+from app import deployment_control, platform_channel, platform_update, platform_version
 from app.config import get_settings
 from app.platform_activation import classify_activation
 
@@ -316,7 +316,7 @@ def test_railway_preview_uses_latest_verified_ghcr_release(
     }
 
   monkeypatch.setattr(
-    "app.routes.platform.platform_activation.deployment_kind",
+    "app.platform_activation.deployment_kind",
     lambda: "railway",
   )
   monkeypatch.setattr(
@@ -378,7 +378,7 @@ def test_railway_status_and_check_use_latest_verified_ghcr_target(
     return status(target_sha=target_sha)
 
   monkeypatch.setattr(
-    "app.routes.platform.platform_activation.deployment_kind",
+    "app.platform_activation.deployment_kind",
     lambda: "railway",
   )
   monkeypatch.setattr(
@@ -447,7 +447,7 @@ def test_railway_passive_status_reuses_the_release_but_check_asks_live(
     }
 
   monkeypatch.setattr(
-    "app.routes.platform.platform_activation.deployment_kind", lambda: "railway",
+    "app.platform_activation.deployment_kind", lambda: "railway",
   )
   monkeypatch.setattr(deployment_control, "_managed_request", managed_request)
   monkeypatch.setattr("app.routes.platform.platform_update.platform_status", status)
@@ -468,6 +468,36 @@ def test_railway_passive_status_reuses_the_release_but_check_asks_live(
   assert targets == ["4" * 40, "4" * 40, "5" * 40, "5" * 40]
 
 
+def test_a_hosted_instance_on_stable_never_asks_which_main_image_is_newest(
+  client, auth, monkeypatch,
+):
+  platform_channel.write_channel("stable")
+  monkeypatch.setattr("app.platform_activation.deployment_kind", lambda: "railway")
+
+  def account_service(*_args):
+    raise AssertionError("the account service only names main's image")
+
+  asked = []
+
+  def refuse(name):
+    def call(*_args, **kwargs):
+      asked.append((name, kwargs))
+      raise platform_update.PlatformUpdateError("platform_fetch_failed")
+    return call
+
+  monkeypatch.setattr(deployment_control, "_managed_request", account_service)
+  for name in ("platform_status", "check_for_updates", "platform_update_preview"):
+    monkeypatch.setattr(platform_update, name, refuse(name))
+
+  client.get("/api/platform/status", headers=auth)
+  client.post("/api/platform/check", headers=auth)
+  client.get("/api/platform/update-preview", headers=auth)
+
+  assert asked == [
+    ("platform_status", {}), ("check_for_updates", {}), ("platform_update_preview", {}),
+  ]
+
+
 def test_platform_status_requires_owner(client):
   assert client.get("/api/platform/status").status_code == 401
   assert client.post("/api/platform/check").status_code in {401, 403}
@@ -477,7 +507,7 @@ def test_railway_status_does_not_call_unknown_release_current(
   client, auth, monkeypatch,
 ):
   monkeypatch.setattr(
-    "app.routes.platform.platform_activation.deployment_kind",
+    "app.platform_activation.deployment_kind",
     lambda: "railway",
   )
 
@@ -547,7 +577,7 @@ def test_status_offers_cancel_only_when_no_bound_replacement_may_run(
     return may_run[0]
 
   monkeypatch.setattr(
-    "app.routes.platform.platform_activation.deployment_kind", lambda: "self_hosted",
+    "app.platform_activation.deployment_kind", lambda: "self_hosted",
   )
   monkeypatch.setattr("app.routes.platform.platform_update.platform_status", status)
   monkeypatch.setattr("app.routes.platform.platform_update.check_for_updates", status)
@@ -858,7 +888,7 @@ _SHA = "a" * 40
 
 def test_version_requires_owner_and_returns_the_view(client, auth, monkeypatch):
   view = {
-    "channel": "stable", "stable_available": True, "waiting": None,
+    "channel": "stable", "waiting": None,
     "stable_release": {"sha": _SHA, "version": "v1.0.0"},
     "running": {"sha": _SHA, "committed_at": None, "version": "v1.0.0", "behind": 0},
     "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "tree_sha": "c" * 40,

@@ -109,6 +109,12 @@ def _file_changes(client, auth, project, path="n.txt"):
           if c["path"] == path]
 
 
+def _named_in_a_commit(db, project, path="n.txt"):
+  from app.routes.projects import _member_edits
+  db.expire_all()
+  return {edit.name for edit in _member_edits(db, db.get(models.Project, project)) if path in edit.paths}
+
+
 def _eventually(check, timeout=5.0):
   deadline = time.monotonic() + timeout
   while True:
@@ -498,6 +504,7 @@ def test_the_owner_saves_typing_held_for_want_of_members_room(live, auth, db, mo
   # Her save, naming who typed it; a member's limits are not charged for it.
   change = _file_changes(client, auth, project)[-1]
   assert "Mo" in change["display_name"]
+  assert _named_in_a_commit(db, project) == {"Mo"}
   # Nothing held: nothing more is written.
   assert client.post(save, headers=auth).json() == {"held": None}
   assert _file_changes(client, auth, project)[-1]["id"] == change["id"]
@@ -763,6 +770,27 @@ def test_people_typing_at_the_same_moment_share_one_checkpoint_naming_them_all(l
   changes = [c for c in client.get(f"/api/projects/{project}/changes?after=0", headers=auth).json()["changes"]
              if c["path"] == "n.txt"]
   assert [(c["revision"], c["display_name"]) for c in changes[1:]] == [(_rev("Aone\ntwo\nBC"), "test, Mo")]
+
+
+def test_a_commit_names_a_member_who_typed_less_than_the_owner(live, auth, db, monkeypatch):
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)  # one checkpoint, when asked
+  monkeypatch.setattr(text_sessions, "TURN_GAP_S", 60)
+  client = live
+  project, member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner, \
+      client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(owner, _token(auth))
+    _open(mo, mo_token)
+    for version, text in enumerate("ABC"):
+      _push(owner, version, [[0, text], 8 + version], "owner-1")
+      assert _accepted(owner)["ok"] is True
+    assert _named_in_a_commit(db, project) == set()
+    _push(mo, 3, [11, [0, "D"]], "mo-1")
+    assert _accepted(mo)["ok"] is True
+    client.portal.call(_checkpoint_now, text_sessions._sessions[(project, "n.txt")])
+  _eventually(lambda: _file(client, auth, project) == "CBAone\ntwo\nD")
+  assert _file_changes(client, auth, project)[-1]["actor_key"] != f"member:{member}"
+  assert _named_in_a_commit(db, project) == {"Mo"}
 
 
 def test_an_editor_far_behind_gets_the_whole_text(live, auth, monkeypatch):

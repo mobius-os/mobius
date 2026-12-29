@@ -17,6 +17,7 @@ import '../ChatView/QuestionCard.css'
 import { Typewriter, useLoopingTimeline, usePrefersReducedMotion } from './WalkthroughMotion.jsx'
 import { Touch, fingerPath } from './WalkthroughTouch.jsx'
 import { ComposerAction } from './WalkthroughChrome.jsx'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 
 const CHAT_PROMPT = 'Build an expense tracker app and load in my latest receipts'
 const CHAT_FILE = 'receipts.pdf'
@@ -87,7 +88,7 @@ export function AgentChatDemo() {
         </div>}
         {phase >= PHASE.done && <div className="chat__text chat__text--assistant wt-native">Done! Expenses is open beside our chat, with your latest receipts already added.</div>}
         {phase < PHASE.thinking && <div className="wt-landing">
-          <img className="chat__empty-glyph" src="/moebius.png" alt="" width="52" height="52" draggable={false} />
+          <MobiusLogo className="chat__empty-glyph" alt="" width="52" height="52" draggable={false} />
           <p className="chat__empty-title">What&apos;s on your mind?</p>
         </div>}
       </div>

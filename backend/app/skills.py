@@ -161,21 +161,7 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
   the recovery-adjacent import path. A file without a well-formed frontmatter
   block returns ({}, original-text).
   """
-  if not text.startswith("---"):
-    return {}, text
-  # The opening fence must be its own line (`---` then newline).
-  first_nl = text.find("\n")
-  if first_nl == -1 or text[:first_nl].strip() != "---":
-    return {}, text
-  rest = text[first_nl + 1 :]
-  end = rest.find("\n---")
-  if end == -1:
-    return {}, text
-  block = rest[:end]
-  # Body starts after the closing fence line.
-  after = rest[end + 1 :]
-  body_nl = after.find("\n")
-  body = after[body_nl + 1 :] if body_nl != -1 else ""
+  block, body = split_frontmatter(text)
   scalars: dict = {}
   for line in block.splitlines():
     if not line.strip() or line.lstrip().startswith("#"):
@@ -188,6 +174,26 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
     if key and value:
       scalars[key] = value
   return scalars, body
+
+
+def split_frontmatter(text: str) -> tuple[str, str]:
+  """(the frontmatter's own lines, the body), or ("", text) without one."""
+  if not text.startswith("---"):
+    return "", text
+  # The opening fence must be its own line (`---` then newline).
+  first_nl = text.find("\n")
+  if first_nl == -1 or text[:first_nl].strip() != "---":
+    return "", text
+  rest = text[first_nl + 1 :]
+  end = rest.find("\n---")
+  if end == -1:
+    return "", text
+  block = rest[:end]
+  # Body starts after the closing fence line.
+  after = rest[end + 1 :]
+  body_nl = after.find("\n")
+  body = after[body_nl + 1 :] if body_nl != -1 else ""
+  return block, body
 
 
 def _fallback_description(body: str) -> str:

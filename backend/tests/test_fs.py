@@ -61,6 +61,40 @@ def test_read_text_and_meta(client, auth, fsroot):
   assert m["name"] == "doc.md" and m["is_binary"] is False and m["writable"] is True
 
 
+def test_raw_read_returns_the_original_bytes_for_download(client, auth, fsroot):
+  _, work, _ = fsroot
+  original = b"line one\r\nline two\r\n"
+  (work / "crlf.txt").write_bytes(original)
+  params = {"path": "fstest/crlf.txt"}
+  assert client.get("/api/fs/read", params=params, headers=auth).content == b"line one\nline two\n"
+  r = client.get("/api/fs/read", params={**params, "raw": 1}, headers=auth)
+  assert r.status_code == 200 and r.content == original
+
+
+def test_raw_read_keeps_the_deny_list_and_size_cap(client, auth, fsroot):
+  root, work, made = fsroot
+  secret = root / "service-token.txt"
+  secret.write_text("jwt"); made.append(secret)
+  assert client.get("/api/fs/read", params={"path": "service-token.txt", "raw": 1},
+                    headers=auth).status_code == 403
+  (work / "big.txt").write_bytes(b"x" * (5 * 1024 * 1024 + 1))
+  assert client.get("/api/fs/read", params={"path": "fstest/big.txt", "raw": 1},
+                    headers=auth).status_code == 413
+
+
+def test_meta_offers_a_download_only_within_the_read_cap(client, auth, fsroot):
+  _, work, _ = fsroot
+  (work / "at-cap.bin").write_bytes(b"\0" * (5 * 1024 * 1024))
+  (work / "over-cap.bin").write_bytes(b"\0" * (5 * 1024 * 1024 + 1))
+  def meta(name):
+    return client.get("/api/fs/read", params={"path": f"fstest/{name}", "meta": 1},
+                      headers=auth).json()
+  assert meta("at-cap.bin")["downloadable"] is True
+  assert meta("over-cap.bin")["downloadable"] is False
+  assert client.get("/api/fs/read", params={"path": "fstest/over-cap.bin", "raw": 1},
+                    headers=auth).status_code == 413
+
+
 def test_read_denied_secret_403(client, auth, fsroot):
   root, _, made = fsroot
   secret = root / "service-token.txt"

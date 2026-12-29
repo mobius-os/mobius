@@ -65,7 +65,6 @@ def test_main_names_the_commit_it_runs_and_no_local_changes(clone_env, published
   view = platform_version.version_view(platform)
 
   assert view["channel"] == "main"
-  assert view["stable_available"] is True
   assert view["waiting"] is None and view["stable_release"] is None
   running = view["running"]
   assert running["sha"] == head and running["version"] is None and running["behind"] == 0
@@ -151,15 +150,6 @@ def test_stable_newer_than_its_release_waits_and_is_not_behind(clone_env, publis
   assert view["running"]["sha"] == ahead
   assert view["running"]["version"] is None and view["running"]["behind"] is None
   assert _counts(view) == _local(ahead, ahead)
-
-
-def test_a_hosted_instance_cannot_offer_stable(clone_env, published, monkeypatch):
-  _origin, platform = clone_env
-  monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
-
-  view = platform_version.version_view(platform)
-
-  assert view["channel"] == "main" and view["stable_available"] is False
 
 
 def test_no_recorded_upstream_names_no_version_and_no_local_changes(tmp_path, published):
