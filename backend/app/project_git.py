@@ -92,8 +92,13 @@ class GitProjectError(RuntimeError):
 _untrusted = contextvars.ContextVar("project_git_untrusted", default=False)
 _pinned = contextvars.ContextVar("project_git_pinned_repository", default=None)
 # Switched off for every command in an untrusted repository; they would
-# otherwise run on a plain status read.
-_INERT_CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# otherwise run on a plain status read. Git's own upkeep would detach from the
+# command that starts it and outlive its room (see ``_tidy``).
+_INERT_CONFIG = (
+  "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false",
+)
+
+
 @contextlib.contextmanager
 def untrusted_settings(untrusted: bool, *, repository: str | None = None):
   """Within this block, treat the repository's own settings as untrusted
@@ -214,6 +219,21 @@ def _run_git_write(
   return result.stdout.decode("utf-8", "replace").strip()
 
 
+def _tidy(repo: Path) -> None:
+  """Let Git pack a confined project's objects when it is due, in the
+  background as after any commit, but in a room of its own: past the end of
+  its room a program can open no file, and Git would give up unnoticed."""
+  if not _confined():
+    return  # its commands do this themselves
+  with contextlib.suppress(OSError):  # what came before it is done either way
+    subprocess.Popen(
+      _git(repo, "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+           "maintenance", "run", "--auto", "--quiet", writes=True),
+      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+      start_new_session=True,
+    )
+
+
 def _stage_project(root: Path) -> None:
   excluded = (f":(exclude){name}" for name in sorted(PROJECT_VISIBILITY.hidden_root_dirs))
   _run_git_write(root, "add", "-A", "--", ".", *excluded)
@@ -248,6 +268,7 @@ def _commit_staged(root: Path, message: str, member_edits: Sequence[MemberEdit])
     who = [arg for person in ("user", "author", "committer")
            for arg in ("-c", f"{person}.name={account[0]}", "-c", f"{person}.email={account[1]}")]
   _run_git_write(root, *who, "commit", "-m", _naming(message, _staged_editors(root, member_edits)))
+  _tidy(root)
 
 
 _TRAILER_RE = re.compile(r"[A-Za-z0-9-]+: \S")
@@ -765,6 +786,8 @@ def _fetch_origin(context: "_GitContext") -> None:
       )
     for ref in sorted(set(before) - set(after)):
       _run_git_write(context.repo, "update-ref", "-d", ref)
+    if fetched:
+      _tidy(context.repo)
 
 
 def _push_origin(context: "_GitContext", commit: str, destination: str) -> None:

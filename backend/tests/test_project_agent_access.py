@@ -1096,6 +1096,22 @@ def test_a_shared_projects_git_runs_its_programs_inside_a_room(tmp_path):
   assert not (outside / "marker").exists()
 
 
+@_needs_rooms
+def test_a_shared_projects_git_still_packs_its_objects(tmp_path):
+  """Git's upkeep after a commit runs on by itself; it needs its own room."""
+  repo = _repo(tmp_path / "p")
+  subprocess.run(["git", "-C", str(repo), "config", "gc.auto", "1"], check=True)
+  for number in range(1500):
+    (repo / f"{number}.txt").write_text(f"{number}\n")
+  with project_git.untrusted_settings(True):
+    project_git.commit_project(repo, "many files")
+  deadline = time.monotonic() + 30
+  while not list((repo / ".git/objects/pack").glob("*.pack")) or (repo / ".git/gc.pid").exists():
+    assert time.monotonic() < deadline, "the objects were never packed"
+    time.sleep(0.05)
+  subprocess.run(["git", "-C", str(repo), "fsck", "--strict"], check=True)
+
+
 @pytest.mark.parametrize("failure", ["timeout", "not json", '{"reasons": []}'])
 def test_a_room_check_that_cannot_run_refuses_shared_git_and_is_asked_again(
   tmp_path, monkeypatch, failure,

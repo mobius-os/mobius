@@ -29,7 +29,8 @@ inherits it and can only narrow it further:
   supervisor opens a room process's own details (``PROCESS_FILES``) for the
   room: ``/proc/self`` and ``ps`` work, and show nothing outside. Every open()
   therefore asks the supervisor first; it adds no more than that, and Landlock
-  still decides the rest.
+  still decides the rest. A signal whose handler does not restart calls can end
+  such an open() with EINTR, even of an ordinary file.
 - Doors (Landlock ports + seccomp user notification): a connect() succeeds
   only to an exact ``--door`` address. Landlock alone matches ports, not
   hosts, so a supervisor *outside* the room checks each connect(), makes the
@@ -40,6 +41,10 @@ inherits it and can only narrow it further:
   are lost.
   Only TCP sockets (and route netlink, to list interfaces) can be made;
   io_uring and TCP Fast Open (ways around the doors) are refused. If the supervisor dies, every connect() fails.
+- The supervisor lives as long as the program. What runs on after that, outside
+  a guest room, can neither connect nor open() a file any more, so a tool that
+  leaves work to a detached process (as Git does with its upkeep) must do it as
+  a room command of its own.
 
 - Guest limits (``--guest-limits``, for what a shared project's members can
   make the owner's server run): the lowest CPU priority, half the CPUs, no core dumps,
@@ -60,6 +65,7 @@ from __future__ import annotations
 
 import argparse
 import array  # noqa: F401  # socket.send_fds needs it when the room can no longer open files
+import contextlib
 import ctypes
 import ctypes.util
 import errno
@@ -76,6 +82,7 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Iterable
 
 EXIT_ROOM_UNAVAILABLE = 125
 # ABI 6 scopes signals: below it, the room could signal processes outside.
@@ -160,6 +167,7 @@ _PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1
 # follow it). Not every machine has open(). Any other way to open a file still
 # meets the walls.
 _OPEN_SYSCALLS = {"open": 0, "openat": 1}
+_AT_FDCWD = -100
 # What a room may read of its own processes, in ``/proc/<pid>`` and in
 # ``/proc/<pid>/task/<tid>``. No links (``root``, ``cwd``, ``fd``): the
 # supervisor, which has no walls, opens these.
@@ -364,8 +372,19 @@ def _add_path(ruleset: int, path: str, access: int, handled: int) -> None:
     os.close(fd)
 
 
+def _open_system_entries() -> dict[str, int]:
+  """The system's own entries in ``/proc``, by path, each held open."""
+  entries = {}
+  for name in os.listdir("/proc"):
+    path = f"/proc/{name}"
+    if not name.isdigit() and not os.path.islink(path):
+      with contextlib.suppress(FileNotFoundError):
+        entries[path] = os.open(path, os.O_PATH | os.O_CLOEXEC)
+  return entries
+
+
 def _apply_walls(
-  *, home: str, tmp: str, rw: list[str], ro: list[str], ports: set[int],
+  *, system: Iterable[str], home: str, tmp: str, rw: list[str], ro: list[str], ports: set[int],
   rw_links: list[str] = (),
 ) -> None:
   handled = ((1 << 13) - 1) | FS_REFER | FS_TRUNCATE | FS_IOCTL_DEV
@@ -383,10 +402,8 @@ def _apply_walls(
       _add_path(ruleset, path, READ_EXEC, handled)
     # The system's own entries; a process's are opened by the supervisor.
     _add_path(ruleset, "/proc", FS_READ_DIR, handled)
-    with os.scandir("/proc") as entries:
-      for entry in entries:
-        if not entry.name.isdigit() and not entry.is_symlink():
-          _add_path(ruleset, entry.path, READ_EXEC, handled)
+    for path in system:
+      _add_path(ruleset, path, READ_EXEC, handled)
     _add_path(
       ruleset,
       "/dev",
@@ -737,11 +754,11 @@ def _answer_open(listener: int, notif: _Notif, at: int, supervisor: int) -> None
   try:
     with open(f"/proc/{caller}/mem", "rb", buffering=0) as mem:
       name = os.fsdecode(os.pread(mem.fileno(), 64, notif.data.args[at]).split(b"\0")[0])
-    if at and not name.startswith("/"):
-      # openat() of a name in an open folder, as newer versions of ps do. The
-      # folder only completes the name, which is then checked like any other.
-      folder = ctypes.c_int(notif.data.args[0] & 0xFFFFFFFF).value
-      name = f"{os.readlink(f'/proc/{caller}/fd/{folder}')}/{name}"
+    if not name.startswith("/"):
+      # A name in an open folder, as newer versions of ps use, or in the current
+      # one. The folder only completes it; it is then checked like any other.
+      folder = ctypes.c_int32(notif.data.args[0]).value if at else _AT_FDCWD
+      name = f"{os.readlink(f'/proc/{caller}/' + ('cwd' if folder == _AT_FDCWD else f'fd/{folder}'))}/{name}"
     if name.startswith("/proc/") and not flags & os.O_ACCMODE:
       fd = _open_process_file(name, caller, supervisor)
       if fd is not None:
@@ -869,9 +886,15 @@ def run_in_room(
   if guest_limits:
     tasks = GuestTasks.for_container()
     tasks.full_mark = full_mark
-    if _libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-      print("mobius-fence: refused to run, room unavailable: no subreaper", file=sys.stderr)
-      return EXIT_ROOM_UNAVAILABLE
+  # What the room leaves in the background stays below the supervisor, and so
+  # in the room (``_in_room``), after the program that started it has exited.
+  if _libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    print("mobius-fence: refused to run, room unavailable: no subreaper", file=sys.stderr)
+    return EXIT_ROOM_UNAVAILABLE
+  # Never read or closed: a wall stands on an entry's inode, and the kernel
+  # makes a new one, without the wall, once an entry nobody holds has left its
+  # cache. The room would lose /proc/meminfo and most others within minutes.
+  system = _open_system_entries()
   parent_end, child_end = socket.socketpair()
   pid = os.fork()
   if pid == 0:
@@ -880,6 +903,7 @@ def run_in_room(
       if guest_limits:
         _apply_guest_limits()
       _apply_walls(
+        system=system,
         home=home,
         tmp=tmp,
         rw=list(map(os.path.realpath, rw)),
@@ -920,13 +944,11 @@ def run_in_room(
   threading.Thread(target=_guard, args=(fds[0], doors, tasks), daemon=True).start()
   for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig, lambda s, _f: os.kill(pid, s))
-  if tasks is None:
-    status = os.waitpid(pid, 0)[1]
-  else:
-    # The room's orphans are reaped as they exit, so they free their slots.
-    while (ended := os.waitpid(-1, 0))[0] != pid:
-      pass
-    status = ended[1]
+  # The room's orphans are reaped as they exit, so they free their slots.
+  while (ended := os.waitpid(-1, 0))[0] != pid:
+    pass
+  status = ended[1]
+  if tasks is not None:
     tasks.end_all()
   code = os.waitstatus_to_exitcode(status)
   return 128 - code if code < 0 else code

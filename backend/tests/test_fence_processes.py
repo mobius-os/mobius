@@ -90,19 +90,31 @@ def read_in(folder, name):
       return handle.read().decode()
   except OSError as exc:
     return type(exc).__name__
+def read_from(folder, name):
+  os.chdir(folder)
+  try:
+    return read(name)
+  finally:
+    os.chdir("/")
 child = subprocess.Popen(["sleep", "60"])
+# Its shell is gone at once, as an agent's is after "nohup something &".
+left = int(subprocess.run(["bash", "-c", "sleep 61 >/dev/null 2>&1 & echo $!"], capture_output=True, text=True).stdout)
 seen = {
   "outside": [read(f"/proc/{outside}/{name}") for name in ("cmdline", "comm", "stat", "environ", f"task/{outside}/cmdline")],
-  "through a folder": [read_in(f"/proc/{outside}", "cmdline"), read_in("/proc", f"{outside}/cmdline")],
+  "through a folder": [read_in(f"/proc/{outside}", "cmdline"), read_in("/proc", f"{outside}/cmdline"),
+                       read_from("/proc", f"{outside}/cmdline")],
   "all": [read(f"/proc/{pid}/cmdline") for pid in os.listdir("/proc") if pid.isdigit()],
   "self": read("/proc/self/cmdline"),
   "child": read(f"/proc/{child.pid}/cmdline"),
-  "own through a folder": [read_in("/proc/self", "cmdline"), read_in(f"/proc/{child.pid}/task", f"{child.pid}/cmdline")],
+  "own through a folder": [read_in("/proc/self", "cmdline"), read_in(f"/proc/{child.pid}/task", f"{child.pid}/cmdline"),
+                           read_from("/proc/self", "cmdline")],
+  "left": read(f"/proc/{left}/cmdline"),
   "system": bool(read("/proc/meminfo")),
   "pipes": subprocess.run(["bash", "-c", "cat <(echo through a pipe)"], capture_output=True, text=True).stdout,
   "ps": subprocess.run(["ps", "axww", "-o", "args="], capture_output=True, text=True).stdout,
 }
 child.kill()
+os.kill(left, 9)
 print(json.dumps(seen))
 """
 
@@ -122,6 +134,20 @@ def test_a_room_never_sees_a_command_running_outside_it(tmp_path, private_comman
   assert "selling-the-shop" not in json.dumps([seen["all"], seen["ps"]])
   # Its own processes, and what programs need from /proc, still work.
   assert "look.py" in seen["self"] and "look.py" in seen["ps"] and seen["child"].startswith("sleep")
+  assert seen["left"].startswith("sleep") and "sleep 61" in seen["ps"]
   # Newer versions of ps open the folder first.
-  assert seen["own through a folder"] == [seen["self"], seen["child"]]
+  assert seen["own through a folder"] == [seen["self"], seen["child"], seen["self"]]
   assert seen["system"] and seen["pipes"] == "through a pipe\n"
+
+
+@pytest.mark.skipif(not _fence().availability()["available"], reason="host cannot build rooms")
+def test_the_systems_entries_are_held_open_for_the_room(tmp_path):
+  """The kernel forgets the wall on an entry nobody holds, some minutes in."""
+  with subprocess.Popen(
+    [sys.executable, str(FENCE), "--home", str(tmp_path), "--", "bash", "-c", "echo; read"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+  ) as room:
+    room.stdout.readline()  # the program runs
+    held = {os.readlink(entry) for entry in Path(f"/proc/{room.pid}/fd").iterdir()}
+    room.stdin.close()
+  assert {"/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/uptime", "/proc/sys"} <= held
