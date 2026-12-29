@@ -487,7 +487,7 @@ test('every outgoing chat-entry surface becomes neutral until the atomic swap', 
 
 test('chat selection swaps atomically without flashing or animating text layers', () => {
   const drawerItem = ruleBody('.drawer__item', drawerCss)
-  const drawerPress = ruleBody('.drawer__item:not(.drawer__item--active):active', drawerCss)
+  const drawerPress = ruleBody('.drawer__item:not(.drawer__item--active, [data-menu-open]):active', drawerCss)
   assert.equal(
     drawerItem.match(/transition:\s*([^;]+);/)?.[1],
     'background-color 0.12s',
