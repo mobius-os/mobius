@@ -19,6 +19,9 @@ model, and one execution path.
   above the upgrade floor. Append a new migration instead of editing history.
   Entries at or below the floor may be deleted; their IDs stay in the floor's
   constant, and ledger rows are never removed.
+- A migration must not write rows to an empty database, such as a default
+  setting. The floor's IDs are recorded last, so a first start cut off after
+  that write would be refused as data from before the floor.
 - Preserve an old executable path only when a real independently deployed
   counterparty still has a documented contract with it. Version that contract
   at its owning boundary; do not disguise it as an internal fallback.
@@ -70,10 +73,12 @@ migration history from growing without end.
    by the floor release's own boot. The messages follow, and
    `test_the_frozen_ids_are_what_a_database_at_the_floor_holds` checks the IDs.
    Migrations still registered keep running for new databases.
-3. In a later change, once the raised floor is on the target branch, delete for
-   migrations in `FLOOR_MIGRATIONS` only: their functions, entries and hashes in `migration_history.json`, their
-   tests, and fixtures older than the floor; the history gate allows exactly
-   that. Keep the IDs and every ledger row. In that same change, move any
+3. In a later change, once the raised floor is on main, delete for migrations
+   in `FLOOR_MIGRATIONS` only: their functions, entries and hashes in
+   `migration_history.json`, their tests, and fixtures older than the floor.
+   The history gate allows only that. It also passes both steps at once when
+   the target branch already holds every ID of the raised floor, as a release
+   to stable does. Keep the IDs and every ledger row. In that same change, move any
    schema they made that the models cannot declare into `schema_baseline.py`
    (declare indexes on the models). `run_migrations` records the deleted ones
    once a new database lacks nothing, including after an interrupted first

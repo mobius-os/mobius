@@ -29,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -95,10 +95,16 @@ class FragmentSource:
   source_dir: str | None
   source_commit: str | None
   basename: str | None
+  # Left out because general memory is off for the chat's project.
+  withheld: bool = False
 
 
-def fragment_sources(db: Session) -> tuple[FragmentSource, ...]:
-  """Live installed apps that declare a fragment, in stable id order."""
+def fragment_sources(
+  db: Session, *, general_memory: bool = True,
+) -> tuple[FragmentSource, ...]:
+  """Live installed apps that declare a fragment, in stable id order; without
+  ``general_memory``, the app that owns it is marked withheld."""
+  from app.general_memory import provided_by
   rows = (
     db.query(models.App)
     .filter(
@@ -112,16 +118,29 @@ def fragment_sources(db: Session) -> tuple[FragmentSource, ...]:
   return tuple(
     FragmentSource(
       app.id, app.slug, app.source_dir, app.source_commit, app.system_prompt_file,
+      withheld=not general_memory and provided_by(app.capability_contract),
     )
     for app in rows
     if not app_consent.dormant(app)
   )
 
 
+_WITHHELD = "left out while general memory is off for this chat's project -->"
+
+
+def _withheld_line(source: FragmentSource) -> str:
+  """What stands in a prompt for a withheld fragment, so that the chat can
+  still get it once general memory is on (``_with_general_memory``)."""
+  return f"<!-- installed app: {source.slug}; {_WITHHELD}"
+
+
 def compose_from_sources(base: str, sources: tuple[FragmentSource, ...]) -> str:
   """Append each readable fragment; reads Git but never the database."""
   fragments: list[str] = []
   for source in sources:
+    if source.withheld:
+      fragments.append(_withheld_line(source))
+      continue
     fragment = _read_safe_fragment(
       source.source_dir, source.source_commit, source.basename,
     )
@@ -138,23 +157,27 @@ def compose_from_sources(base: str, sources: tuple[FragmentSource, ...]) -> str:
   return base.rstrip() + "\n\n" + "\n\n".join(fragments) + "\n"
 
 
-def compose_system_prompt(base: str, db: Session) -> str:
+def compose_system_prompt(
+  base: str, db: Session, *, general_memory: bool = True,
+) -> str:
   """Append prompt fragments from live installed apps in stable id order.
 
   Missing or unreadable fragments are skipped rather than taking chat down.
   When no live app contributes a readable fragment, the return value is exactly
   ``base`` so landing the mechanism is behavior-neutral.
   """
-  return compose_from_sources(base, fragment_sources(db))
+  return compose_from_sources(base, fragment_sources(db, general_memory=general_memory))
 
 
-async def compose_system_prompt_off_loop(base: str, db: Session) -> str:
+async def compose_system_prompt_off_loop(
+  base: str, db: Session, *, general_memory: bool = True,
+) -> str:
   """``compose_system_prompt`` with its per-app Git reads in a worker thread.
 
   The database is read on the caller's loop, so the session never crosses
   threads; a cancelled caller leaves only a read-only thread behind.
   """
-  sources = fragment_sources(db)
+  sources = fragment_sources(db, general_memory=general_memory)
   return await asyncio.to_thread(compose_from_sources, base, sources)
 
 
@@ -178,6 +201,25 @@ def read_prompt_snapshot(chat: models.Chat, db: Session) -> str | None:
   return content
 
 
+def _with_general_memory(prompt: str, chat: models.Chat, db: Session) -> str:
+  """A started chat's prompt, with the instructions that were left out while
+  general memory was off put in their place once it is on for the chat.
+
+  The one change an established prompt gets: the owner turned the switch, or
+  moved the chat, and nothing else would tell its agent to use general memory.
+  Turning it off again leaves the prompt alone; every turn says so then."""
+  from app.general_memory import withheld_project
+  if _WITHHELD not in prompt or withheld_project(db, chat) is not None:
+    return prompt
+  for source in fragment_sources(db, general_memory=False):
+    line = _withheld_line(source)
+    if source.withheld and line in prompt:
+      fragment = compose_from_sources("", (replace(source, withheld=False),)).strip()
+      if fragment:
+        prompt = prompt.replace(line, fragment, 1)
+  return prompt
+
+
 def prompt_for_chat(
   chat: models.Chat,
   base: str,
@@ -192,13 +234,19 @@ def prompt_for_chat(
   preview for observability; the first real turn passes ``persist=True`` and
   records the exact composed bytes before invoking a provider. A caller that
   composed ``base`` already (off its event loop) passes the result as
-  ``composed``; an existing snapshot still wins over it.
+  ``composed``; an existing snapshot still wins over it. That one changes only
+  when general memory comes on for the chat (``_with_general_memory``).
   """
   existing = read_prompt_snapshot(chat, db)
   if existing is not None:
-    return existing
-  if composed is None:
-    composed = compose_system_prompt(base, db)
+    composed = _with_general_memory(existing, chat, db)
+    if composed == existing:
+      return existing
+  elif composed is None:
+    from app.general_memory import withheld_project
+    composed = compose_system_prompt(
+      base, db, general_memory=withheld_project(db, chat) is None,
+    )
   if not persist:
     return composed
   digest = hashlib.sha256(composed.encode("utf-8")).hexdigest()

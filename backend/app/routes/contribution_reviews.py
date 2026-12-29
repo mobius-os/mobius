@@ -7,7 +7,7 @@ import subprocess
 import logging
 import time
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import datetime
 from functools import cache, partial
 from pathlib import Path
@@ -15,7 +15,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import Text, and_, cast, or_
+from sqlalchemy import Text, and_, cast, null, or_
 from sqlalchemy.orm import Session, load_only, object_session
 
 from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, owner_input_requests, providers, transcript_rows, settled
@@ -45,7 +45,7 @@ from app.chat_start import start_programmatic_chat_turn
 from app.chat_visibility import coerce_agent_settings
 from app.config import get_settings
 from app.contribution_autopilot import resolve_round_choice
-from app.contribution_review_effects import DispatchResult
+from app.contribution_review_effects import DispatchResult, WriteWatch
 from app.database import get_db
 from app.deps import (Principal, get_agent_run_principal, get_principal, is_owner_input_principal,
                       reject_cross_site, require_account_owner, require_account_owner_control,
@@ -2054,7 +2054,7 @@ def _cited_merge_guard(evidence: dict, head_sha: str, actor_id):
   return guard
 
 
-async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize,
+async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize, gh,
                              owner_message=None, merge_guard=None) -> dict:
   """Spend an approval through the guarded path the owner's own button uses.
 
@@ -2085,9 +2085,9 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
       return await _repair_decided(db, row, original, target, attempt, blocked)
   pr_job = partial(_chat_status_job, db, principal.owner.id, body.repo, body.number)
   if action == "merge":
-    return await direct_merge.merge_exact_pull(_gh, cwd, body, authorize, db, principal.owner.id,
+    return await direct_merge.merge_exact_pull(gh, cwd, body, authorize, db, principal.owner.id,
                                                pr_job=pr_job, expected_identity=identity, guard=merge_guard)
-  return await pull_status.change_pull_status(_gh, cwd, action, body, authorize,
+  return await pull_status.change_pull_status(gh, cwd, action, body, authorize,
                                               expected_identity=identity, pr_job=pr_job)
 
 
@@ -2209,7 +2209,13 @@ async def _chat_status_job(db, owner_id, repo, number):
 async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
                                      db: Session = Depends(get_db),
                                      principal: Principal = Depends(get_agent_run_principal)):
-  """Burn an owner's exact yes before any GitHub write; unknown effects are never replayed."""
+  """Spend an owner's exact yes before any GitHub write; unknown effects are never replayed.
+
+  When the action fails and it is certain that nothing was sent to GitHub, the
+  spend is handed back (``approval: "unspent"``), so the owner need not approve
+  the same action twice. A request GitHub received stays spent, even one it
+  refused.
+  """
   _chat_status_actor(db, principal)
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
@@ -2247,6 +2253,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
         released_at=None, completed_at=None).first():
       raise HTTPException(409, "This status approval's work is no longer held by this chat.")
   authorize()
+  # Spent before the action, so a concurrent or lost-response apply can never
+  # start a second write; only this call may hand it back, below.
   burned = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
     models.OwnerInputRequest.outcome_json.is_(None)).update(
@@ -2256,10 +2264,78 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
   merge_guard = (_cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
-  result = await _apply_chat_action(db, principal, approval_id, intent.action, body,
-                                    row.spec_json["github_identity"], authorize, owner_message=cited,
-                                    merge_guard=merge_guard)
+  watch = WriteWatch(_gh)
+  try:
+    result = await _apply_chat_action(db, principal, approval_id, intent.action, body,
+                                      row.spec_json["github_identity"], authorize, watch, owner_message=cited,
+                                      merge_guard=merge_guard)
+  except Exception as exc:  # never a cancellation: its work may still be running
+    db.rollback()
+    # 502 is the action's own word that its write may have landed: always believed.
+    unconfirmed = isinstance(exc, HTTPException) and exc.status_code == 502
+    if unconfirmed or not _hand_back(db, row, intent.action, body, watch, authorize):
+      raise
+    if not isinstance(exc, HTTPException):
+      _log.exception("Chat-approved %s of %s#%s failed before anything was sent", intent.action, body.repo, body.number)
+      raise HTTPException(503, f"The action failed before it reached GitHub. {APPROVAL_STANDS}") from exc
+    detail = ({**exc.detail, "approval": "unspent"} if isinstance(exc.detail, dict)
+              else f"{exc.detail} {APPROVAL_STANDS}")
+    raise HTTPException(exc.status_code, detail, headers=exc.headers) from exc
+  if intent.action == "repair-push" and _hand_back(db, row, intent.action, body, watch, authorize):
+    result = {**result, "approval": "unspent"}
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
+
+
+# True for every hand-back: a cause that clears lets the same approval through, while a pull
+# request or account that changed is refused again, because the approval names the old one.
+APPROVAL_STANDS = ("The owner's approval is still unused, since nothing reached GitHub: apply it again once the "
+                   "cause has cleared, such as a busy pull request or a failed read. If it cannot clear, or the "
+                   "pull request or account changed, ask the owner again instead.")
+
+
+def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
+  """Whether this apply certainly sent nothing to GitHub.
+
+  A repair push is a Git push, so its own saved attempt answers: it is armed
+  before the push, and only one still waiting for the owner's decision was
+  never sent and can be pushed again. A refusal after arming drops the attempt,
+  so there is nothing left to apply and the approval stays spent. A scope
+  amendment sends nothing by design, and its approval is never handed back:
+  the apply spends it whether or not the amendment was recorded.
+  """
+  if action == "repair-scope":
+    return False
+  if action != "repair-push":
+    return watch.close_unsent()
+  run = db.get(models.ContributionReviewRun, body.run_id, populate_existing=True)
+  states = [attempt.get("state") for item in ((run.outcomes_json if run else None) or {}).values()
+            for attempt in item.get("repair_attempts", []) if attempt.get("id") == body.attempt_id]
+  return states == [reviews.REPAIR_PROPOSED]
+
+
+def _hand_back(db, row, action: str, body, watch: WriteWatch, authorize) -> bool:
+  """Undo this apply's spend when nothing was sent and the approval itself still holds.
+
+  A withdrawn, replaced or released approval stays spent. The next apply
+  re-proves every binding. Whether anything was sent is read from the watch
+  over the ``gh`` this apply handed the action, so an action must reach GitHub
+  only through it.
+  """
+  if not _chat_action_unsent(db, action, body, watch):
+    return False
+  try:
+    authorize()
+  except HTTPException:
+    return False
+  updated = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_not(None)).update(
+      # SQL NULL, which the spend's `is_(None)` matches; a bare None would store JSON null.
+      {models.OwnerInputRequest.outcome_json: null()}, synchronize_session=False)
+  db.commit()
+  if updated == 1:
+    _log.info("Handed back the owner's approval %s for %s: nothing was sent to GitHub", row.id, action)
+  return updated == 1
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",
@@ -3002,6 +3078,30 @@ def _discard_repair(db, row, original, attempt):
     expected=previous)
 
 
+REPAIR_CHECKS_FAILED = ("The checks before the push could not finish, so nothing was pushed. It can be "
+                        "tried again; if it fails the same way, the pull request or its branch may have changed.")
+
+
+@contextmanager
+def _nothing_pushed_yet():
+  """Name a failure of the read-only checks before a repair's one push, never a bare 500.
+
+  Everything inside only reads GitHub or the server checkout, so a failure
+  here proves nothing was sent: a refusal keeps its own words and status, and
+  any other GitHub or command failure is a 503.
+  """
+  try:
+    yield
+  except ContributionSubmitError as exc:
+    if exc.code:
+      raise HTTPException(exc.status_code, exc.message) from exc
+    _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
+    raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
+  except (OSError, subprocess.SubprocessError, ValueError) as exc:  # ValueError covers bad JSON
+    _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
+    raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
+
+
 async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, approval=None) -> str | None:
   """The owner's push of one exact proposal: re-proved now, then the one guarded push.
 
@@ -3021,15 +3121,16 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
 
   owner = _RunAuthority(authorize, decider.run_id, decider.chat_id)
   async with _github_connection_transaction():
-    repo, pull = await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
-    facts = await asyncio.to_thread(pr_facts.read_facts, _gh, cwd, target, repo, pull,  # unsettled: read-only (GitHub reviews and checks)
-      actor_id=row.github_actor_id,
-      job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id,
-                  name_holder=approval is not None))  # an agent applies a card; the owner's tap keeps plain words
-    pr_facts.require_allowed(facts, "finish_it" if facts["role"] == "author" else "take_over")
-    # Proved again on the proposal's own base: a target branch that only advanced since
-    # does not stale it. The pushed head still needs its own fresh review and checks.
-    validation = await _validated_repair(db, row, owner, target, previous, cwd, proved_base=attempt["base_sha"])
+    with _nothing_pushed_yet():
+      repo, pull = await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
+      facts = await asyncio.to_thread(pr_facts.read_facts, _gh, cwd, target, repo, pull,  # unsettled: read-only (GitHub reviews and checks)
+        actor_id=row.github_actor_id,
+        job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id,
+                    name_holder=approval is not None))  # an agent applies a card; the owner's tap keeps plain words
+      pr_facts.require_allowed(facts, "finish_it" if facts["role"] == "author" else "take_over")
+      # Proved again on the proposal's own base: a target branch that only advanced since
+      # does not stale it. The pushed head still needs its own fresh review and checks.
+      validation = await _validated_repair(db, row, owner, target, previous, cwd, proved_base=attempt["base_sha"])
     if (validation["head_sha"], validation["diff_sha256"], validation["base_sha"],
         validation.get("scope_extension", [])) != (attempt["head_sha"], attempt["diff_sha256"],
                                                    attempt["base_sha"], attempt.get("scope_extension", [])):
@@ -3042,9 +3143,13 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       gh=_gh, cwd=cwd, authorize=owner.authorize)
 
 
-def _repair_resume_note(target, attempt) -> str:
+def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> str:
+  """What the run's agent is told: beside the answer for a card, or alone when the owner's tap wakes it."""
   pr = f"{target['repo']}#{target['number']}"
-  return {
+  again = ("Once that clears, the owner pushes it again." if owner_tap else
+           "Once that clears, apply the same approval again if this answer says it is unspent; "
+           "otherwise the owner pushes it again.")
+  notes = {
     "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
                f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
                "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap "
@@ -3053,8 +3158,24 @@ def _repair_resume_note(target, attempt) -> str:
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "
                   "it. Ask them what they want instead, or end here."),
-  }.get(attempt.get("state"), f"The owner's push of your repair of {pr} was refused before anything reached "
-                              "GitHub. Read the item's summary, then propose again only if it still applies.")
+    # Refused before anything was sent, with the proposal kept: pushing it again is the way on.
+    reviews.REPAIR_PROPOSED: (f"The push of your repair of {pr} was refused before anything reached GitHub. "
+                              f"{blocked or 'The item summary says why.'} The proposal still stands: do not "
+                              f"propose it again. {again}"),
+    # GitHub received the push and refused to update the branch; the proposal is dropped.
+    "rejected": (f"GitHub refused the push of your repair of {pr}, so the branch did not change and the "
+                 f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
+                 "still applies."),
+    # Released: refused before anything was sent, and the proposal was dropped with it.
+    "released": (f"The push of your repair of {pr} was refused before anything reached GitHub, and the "
+                 f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
+                 "still applies."),
+  }
+  # A state this note does not know claims nothing about GitHub: reconcile before acting on it.
+  return notes.get(attempt.get("state"), (
+    f"The push of your repair of {pr} ended in a state this note does not describe "
+    f"({attempt.get('state')}). Do not push or propose it again yet: POST /observe to reconcile it "
+    "read-only, then act on the item as it reads."))
 
 
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/repairs/decision",
@@ -3064,10 +3185,12 @@ async def decide_repair(app_id: int | None, run_id: str, body: RepairDecision,
   """The owner's own push or discard of one exact repair the run proposed.
 
   200 {run, repair, resumed, blocked?}: `repair` is the attempt as saved now
-  (pushed, push_unknown, discarded, or absent when a pre-dispatch refusal
-  released it), `resumed` whether the run's conversation was woken with the
-  decision. 403 for any agent bearer; 409 when the proposal was already
-  decided, no longer matches the PR's version, or the PR machine refuses.
+  (pushed, push_unknown, discarded, rejected when GitHub refused the push, or
+  absent when a pre-dispatch refusal released it), `resumed` whether the run's
+  conversation was woken with the decision. 403 for any agent bearer; 409 when
+  the proposal was already decided, no longer matches the PR's version, or the
+  PR machine refuses; 503 when the read-only checks before the push could not
+  finish, so nothing was pushed and the proposal still stands.
   """
   _require_owner_hands(principal, "Only you can push or discard a repair. An agent cannot approve its own push.")
   owner_grants.consume_owner_grant(db, principal, app_id, "repair", body, run_id=run_id)
@@ -3089,10 +3212,11 @@ async def _repair_decided(db, row, original, target, attempt, blocked, *, resume
   db.refresh(row)
   item = row.outcomes_json[reviews.key(original)]
   saved = next((a for a in item.get("repair_attempts", []) if a.get("id") == attempt["id"]), None)
-  if saved is None:
-    # A refusal proved before the push released the attempt; its reason is the item's summary.
+  if saved is None or saved.get("state") == "rejected":
+    # A refusal released or rejected the attempt; its reason is the item's summary.
     blocked = blocked or item.get("summary")
-  note = _repair_resume_note(target, saved or attempt)
+  # An attempt missing from the item was released, whatever state it had before the push.
+  note = _repair_resume_note(target, saved or {**attempt, "state": "released"}, blocked, owner_tap=resume)
   outcome = {"resumed": await _resume_run(db, row, note)} if resume else {"next": note}
   db.refresh(row)
   return {"run": _run_view(db, row), "repair": saved, **outcome, **({"blocked": blocked} if blocked else {})}

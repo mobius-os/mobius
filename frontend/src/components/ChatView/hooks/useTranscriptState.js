@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
-import { sameMessageList } from '../chatMessageList.js'
+import { keepUnchangedMessages } from '../chatMessageList.js'
 import { hasUnloadedNewerMessages } from '../../../lib/chatDetailCache.js'
 
 /**
@@ -16,7 +16,9 @@ import { hasUnloadedNewerMessages } from '../../../lib/chatDetailCache.js'
  * mutations in one batch compose against the same authority. Cache publication
  * happens exactly once per mutation and never from inside a React state updater.
  * `applyMessagesToView` deliberately skips publication for an already-published
- * authoritative activation snapshot.
+ * authoritative activation snapshot. A message that did not change keeps its
+ * object across every mutation (keepUnchangedMessages), so a refresh redraws
+ * only the replies it changed.
  */
 export default function useTranscriptState({ cacheKey, cached, queryClient }) {
   const [messages, setMessages] = useState(() => cached?.messages ?? [])
@@ -38,11 +40,12 @@ export default function useTranscriptState({ cacheKey, cached, queryClient }) {
   // the older UI. That render must not roll the already-accepted transcript
   // snapshot backward while the transition is still pending.
 
-  const applyMessagesToView = useCallback((next, nextOffset, force = false) => {
+  const applyMessagesToView = useCallback((incoming, nextOffset, force = false) => {
     const prev = messagesRef.current
+    const next = keepUnchangedMessages(prev, incoming)
     messagesRef.current = next
     if (nextOffset !== undefined) offsetRef.current = nextOffset
-    if (!force && sameMessageList(prev, next)) {
+    if (!force && next === prev) {
       if (nextOffset !== undefined) {
         setOffset(current => current === nextOffset ? current : nextOffset)
       }
@@ -57,7 +60,7 @@ export default function useTranscriptState({ cacheKey, cached, queryClient }) {
   const commitMessages = useCallback((updater, nextOffset, opts) => {
     const force = opts?.force === true
     const prev = messagesRef.current
-    const next = typeof updater === 'function' ? updater(prev) : updater
+    const next = keepUnchangedMessages(prev, typeof updater === 'function' ? updater(prev) : updater)
     const committedOffset = nextOffset !== undefined ? nextOffset : offsetRef.current
     queryClient.setQueryData(cacheKey, existing => ({
       ...(existing || {}),

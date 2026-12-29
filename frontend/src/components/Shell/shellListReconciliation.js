@@ -1,4 +1,5 @@
 // Own cancellable, live-required drawer reads for both chats and installed apps.
+import { followAborts } from '../../lib/followAborts.js'
 
 // The Shell's system stream reads both drawer lists live after every
 // (re)connect, and discards any read begun before its subscription existed,
@@ -27,14 +28,18 @@ export async function fetchFreshShellList(queryClient, queries, {
   const data = await queryClient.fetchQuery({
     queryKey: queries.keys.all,
     queryFn: async ({ signal: querySignal }) => {
-      const requestSignal = signal ? AbortSignal.any([signal, querySignal]) : querySignal
-      const rows = await queries.list.fetch({
-        client: queryClient, timeoutMs, signal: requestSignal, cache: 'no-store',
-      })
-      // A replaced reconnect may finish decoding late. Its result must never
-      // enter the shared query cache, even when the transport ignored abort.
-      requestSignal.throwIfAborted()
-      return reconcile(rows)
+      const { controller, release } = followAborts([signal, querySignal])
+      try {
+        const rows = await queries.list.fetch({
+          client: queryClient, timeoutMs, signal: controller.signal, cache: 'no-store',
+        })
+        // A replaced reconnect may finish decoding late. Its result must never
+        // enter the shared query cache, even when the transport ignored abort.
+        controller.signal.throwIfAborted()
+        return reconcile(rows)
+      } finally {
+        release()
+      }
     },
     staleTime: 0,
     // The system connection owns recovery/backoff, not an overlapping query retry.

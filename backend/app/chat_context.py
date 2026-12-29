@@ -99,34 +99,43 @@ def _build_platform_update_context() -> str:
   )
 
 
-def recent_chat_summary_order(db: Session) -> list[str]:
+def recent_chat_summary_order(db: Session, *, project_id: str | None = None) -> list[str]:
   """Chat ids whose summaries new sessions may see, most recent activity first.
 
   Deleted chats are gone and archived chats are filed away; neither belongs in
-  another session's picture of current work. Two more kinds are left out: a
+  another session's picture of current work. Three more kinds are left out: a
   chat its creator opted out with ``recent_context: false`` (an integration's
   per-thread or scheduled chats, which would otherwise crowd the owner's work
-  out of the few summaries a session receives), and a project guest's chat,
-  which is a member's work, not the owner's. Drawer visibility does not
-  decide: an app chat that opens inside its app is still the owner's work.
-  Any left-out chat's note stays readable by its Location.
+  out of the few summaries a session receives), a project guest's chat,
+  which is a member's work, not the owner's, and a chat of a project without
+  general memory, or of its helpers, which stays in that project. Drawer
+  visibility does not decide: an app chat that opens inside its app is still
+  the owner's work.
+  Any left-out chat's note stays readable by its Location. ``project_id``
+  keeps only that project's chats, for a project with general memory off.
   """
   from sqlalchemy import func
 
+  from app import general_memory
   from app.chat_visibility import coerce_agent_settings
 
   # Only the columns the rule reads: never load transcripts here.
-  rows = db.query(models.Chat.id, models.Chat.agent_settings_json).filter(
+  query = db.query(models.Chat.id, models.Chat.agent_settings_json).filter(
     models.Chat.deleted_at.is_(None),
     models.Chat.archived_at.is_(None),
     models.Chat.id.notin_(db.query(models.ProjectGuestChat.chat_id)),
-  ).order_by(
+  )
+  if project_id is not None:
+    query = query.filter(models.Chat.project_id == project_id)
+  rows = query.order_by(
     func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
     models.Chat.id.desc(),
   ).all()
+  kept_inside = general_memory.chats_kept_inside(db) if project_id is None else set()
   return [
     row.id for row in rows
-    if coerce_agent_settings(row.agent_settings_json).get("recent_context")
+    if row.id not in kept_inside
+    and coerce_agent_settings(row.agent_settings_json).get("recent_context")
     is not False
   ]
 
@@ -276,7 +285,10 @@ def project_reminder(db: Session, chat_id: str, data_dir: str) -> tuple[list[str
   project = _project_of(db, chat) if chat is not None else None
   if project is None:
     return [], ""
-  from app import project_agent_access, project_history, project_knowledge, project_scan
+  from app import (
+    general_memory, project_agent_access, project_guest_chats, project_history, project_knowledge,
+    project_scan,
+  )
   from app.silent_chat_note import PROJECT_CHANGE_RULE, SHARED_PROJECT_CHANGE_RULE
   root = _project_root(project, Path(data_dir))
   knowledge = project_knowledge.read(Path(data_dir), project, root)
@@ -294,8 +306,13 @@ def project_reminder(db: Session, chat_id: str, data_dir: str) -> tuple[list[str
   naming = ""
   if project_history.keeps(project) and (own_copy or room is None):
     naming = SHARED_PROJECT_CHANGE_RULE if own_copy else PROJECT_CHANGE_RULE
+  owners_chat = project_guest_chats.member_of(db, chat_id) is None
   return [
     *([reminder] if reminder else []),
+    *([
+      "general memory is off for this project: do not search, read or save personal Memory, or "
+      "read chats outside the project"
+    ] if owners_chat and not general_memory.chosen(project.id) else []),
     *([
       f"you work in your own copy of this shared project at {root}: change files only there, "
       "and every tool call publishes your changes and brings in others'"
@@ -406,11 +423,14 @@ def _build_app_context(
     # project itself and pointed at the folder this agent works in. A
     # member's own chat (``project_guest_chats``) gets them without the
     # owner's personal-Memory rules.
-    from app import project_guest_chats, project_knowledge
+    from app import general_memory, project_facts, project_guest_chats, project_knowledge
     knowledge_block = project_knowledge.agent_block(
       project_knowledge.read(data_root, project, project_root),
       root=canonical_root,
       for_owner=project_guest_chats.member_of(db, chat.id) is None,
+      saves=room is None or room.spec.data == "write",
+      waiting=[fact.text for fact in project_facts.waiting(db, project.id)],
+      general_memory=general_memory.chosen(project.id),
     )
     # The project's knowledge comes first: the project_context carrier closes
     # the block, as every carrier does.

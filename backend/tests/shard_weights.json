@@ -39,7 +39,6 @@
   "tests/test_app_compile_contract.py": 2.2,
   "tests/test_app_consent.py": 15.4,
   "tests/test_app_data_project_sources.py": 2.1,
-  "tests/test_app_events.py": 5.4,
   "tests/test_app_frame_version.py": 2.5,
   "tests/test_app_git.py": 37.9,
   "tests/test_app_git_repair_script.py": 0.2,

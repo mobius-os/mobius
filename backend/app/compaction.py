@@ -406,6 +406,17 @@ async def summarize_batch(
   }
 
 
+async def run_text(
+  prompt: str, *, data_dir: str, provider_id: str, model: str | None, effort: str | None,
+) -> str:
+  """One answer from a model with no tools, on this Möbius's own sign-in, for
+  other platform work on text it must not act on (``project_filing``)."""
+  await _summary_access(provider_id, data_dir, None)
+  return await _run_provider_summarize_turn(
+    prompt, data_dir=data_dir, provider_id=provider_id, model=model, effort=effort,
+  )
+
+
 async def _summary_access(provider_id: str, data_dir: str, chat_id: str | None) -> str | None:
   """Make the provider ready for this chat's summary turns. For a chat whose
   author pays with their own subscription, that is their Möbius's relay

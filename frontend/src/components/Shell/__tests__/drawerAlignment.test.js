@@ -86,6 +86,14 @@ test('the docked notifications panel covers the drawer content column', () => {
     new RegExp(`width:\\s*calc\\(var\\(--desktop-sidebar-width\\) - ${gutter * 2}px\\)`),
   )
   assert.doesNotMatch(panel, /max-width/)
+
+  // The docked panel starts lower than the top bar would put it, so it states
+  // the room that leaves; a screen that fills the panel (Approvals) grows to
+  // exactly that room and its foot stays on screen.
+  assert.match(panel, new RegExp(`--notifications-room:\\s*calc\\(100dvh - ${px(panel, 'top') + 12}px\\);`))
+  assert.match(panel, /max-height:\s*var\(--notifications-room\);/)
+  const approvalsCss = readFileSync(new URL('../../NotificationsView/ApprovalsScreen.css', import.meta.url), 'utf8')
+  assert.match(ruleBody(approvalsCss, '.notifications.notifications--approvals'), /max-height:\s*var\(--notifications-room\);/)
 })
 
 test('every Recents row is 44px on touch and DRAWER_ROW_HEIGHT on a mouse', () => {

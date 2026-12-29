@@ -36,6 +36,7 @@ from app import (
   browser_processes,
   browser_profiles,
   chat_queue,
+  general_memory,
   memory,
   models,
   questions,
@@ -7067,7 +7068,9 @@ async def _run_chat_impl_with_db(
   startup_context = ""
   if starts_fresh and run_policy is None and room_role is None:
     # `build_memory_block` is pure; the activity emit + envelope live here.
-    ordered_chat_ids = recent_chat_summary_order(db)
+    ordered_chat_ids = recent_chat_summary_order(
+      db, project_id=general_memory.withheld_project(db, chat_row),
+    )
     block = memory.build_memory_block(
       settings.data_dir,
       ordered_chat_ids=ordered_chat_ids,
@@ -7665,7 +7668,10 @@ async def _run_chat_impl_with_db(
       # snapshot yet composes off the event loop.
       composed = (
         None if chat_row.system_prompt_snapshot_id
-        else await compose_system_prompt_off_loop(base_prompt, db)
+        else await compose_system_prompt_off_loop(
+          base_prompt, db,
+          general_memory=general_memory.withheld_project(db, chat_row) is None,
+        )
       )
       system_prompt = prompt_for_chat(
         chat_row, base_prompt, db, persist=True, composed=composed,

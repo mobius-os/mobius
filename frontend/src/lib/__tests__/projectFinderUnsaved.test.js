@@ -518,6 +518,29 @@ function card(props) {
   return { all, button: label => all().find(element => (element.type === 'button' || element.type?.name === 'Button') && element.props.children === label) }
 }
 
+test('Copy on left text says so only when the text was copied', async () => {
+  leave('notes.txt', 'one\ntwo\nmine\n')
+  const { all, button } = card()
+  assert.ok(await until(() => button('Copy')))
+  const alert = () => all().find(element => element.props.role === 'alert')?.props.children
+  // Nothing in Node can copy.
+  button('Copy').props.onClick()
+  assert.ok(await until(() => /Couldn’t copy/.test(alert())))
+  assert.ok(button('Copy'), 'the button does not claim it')
+  const written = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { written.push(text) } } })
+  try {
+    button('Copy').props.onClick()
+    assert.ok(await until(() => button('Copied')))
+    assert.deepEqual(written, ['one\ntwo\nmine\n'])
+    assert.equal(alert(), undefined)
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else delete navigator.clipboard
+  }
+})
+
 test('text an earlier visit left is offered, except what its file already holds', async () => {
   leave('notes.txt', 'one\ntwo\nmine\n')
   leave('other.txt', 'other\n')

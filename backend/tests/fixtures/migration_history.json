@@ -3,6 +3,7 @@
   "hash_kind": "migration-owned-ast-v1",
   "migrations": {
     "0145_goal_room_texts": "47d00060226c1ad15d7e02bd98e9186da503c38d6a7656a68ee87b46adc0aecc",
-    "0146_chat_run_room": "4bb9eb07a9106841a4b0d52a077a1ef8773fe446af12d691fec58eb14049f433"
+    "0146_chat_run_room": "4bb9eb07a9106841a4b0d52a077a1ef8773fe446af12d691fec58eb14049f433",
+    "0147_notification_progress": "14b75358d3bf0c24ded0278b4070413f104fc07179065ef043184b7e120175c2"
   }
 }

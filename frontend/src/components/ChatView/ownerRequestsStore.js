@@ -68,15 +68,18 @@ export function dispatchOwnerRequests(record, action) {
   release(record)
 }
 
-/** The chat's record as `[state, dispatch]`. */
-export function useOwnerRequestsLocal(chatId) {
+const whole = state => state
+const heldOf = state => state.held
+
+/** What `select` picks from the chat's record, kept while mounted. */
+function useRecord(chatId, select) {
   const subscribe = useCallback(notify => {
     const live = recordFor(chatId)
     live.listeners.add(notify)
     return () => live.listeners.delete(notify)
   }, [chatId])
-  const state = useSyncExternalStore(subscribe, () => recordFor(chatId).state, () => recordFor(chatId).state)
-  const dispatch = useCallback(action => dispatchOwnerRequests(recordFor(chatId), action), [chatId])
+  const read = () => select(recordFor(chatId).state)
+  const picked = useSyncExternalStore(subscribe, read, read)
   // A layout effect, ahead of the panel's own, so a change they make while
   // mounting never finds the record unheld and drops it.
   useLayoutEffect(() => {
@@ -84,8 +87,19 @@ export function useOwnerRequestsLocal(chatId) {
     live.mounts += 1
     return () => { live.mounts -= 1; release(live) }
   }, [chatId])
+  return picked
+}
+
+/** The chat's record as `[state, dispatch]`. */
+export function useOwnerRequestsLocal(chatId) {
+  const state = useRecord(chatId, whole)
+  const dispatch = useCallback(action => dispatchOwnerRequests(recordFor(chatId), action), [chatId])
   return [state, dispatch]
 }
+
+/** Only what this tab sent or pressed (`held`), for the chat view: it does
+ * not change while the owner types or picks. */
+export const useOwnerRequestsHeld = chatId => useRecord(chatId, heldOf)
 
 /** Test seams: the live record of a chat (created from its saved drafts),
  * and forgetting every record, as a fresh page would. */

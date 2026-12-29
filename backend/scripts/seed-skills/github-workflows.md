@@ -402,7 +402,13 @@ are reminders only: cite the owner's message in this chat.
 3. After the owner approves, POST the identical body to
    `/api/github/pulls/status-approval/{approval_id}/apply` from the same chat.
    On decline release its work claim; send nothing. A changed head or payload
-   requires new approval. A confirmed answer includes the head observed after the
+   requires new approval. A failure that certainly sent nothing to GitHub says
+   the approval is unused (`approval: "unspent"` or the same in words). Keep
+   its work claim, and once the cause clears, for example a stale run releases
+   the PR, apply the identical body again instead of asking again. If the head
+   or account changed, or the cause cannot clear (a merge already attempted, a
+   stopped run), ask again rather than retrying. A request GitHub received is spent, even
+   when it refused it. A confirmed answer includes the head observed after the
    write; mention if it differs. Finish the claim with the actual outcome. If
    confirmation is lost, check GitHub read-only; never replay an uncertain write.
    This path grants no review verdict, repair discard, review start or branch

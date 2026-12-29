@@ -78,6 +78,7 @@ export default function ProjectsDirectory({
   onImportGithub,
   onImportSource,
   onImportFiles,
+  onNotice,
   onRename,
   onColor,
   onPin,
@@ -130,7 +131,7 @@ export default function ProjectsDirectory({
                 </label>
               )}
               {projects.length > 1 && <ProjectSortMenu sort={sort} onChange={chooseSort} />}
-              <ProjectCreateMenu openRef={openCreateRef} onOpenAccount={onOpenAccount} templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
+              <ProjectCreateMenu openRef={openCreateRef} onOpenAccount={onOpenAccount} templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} onNotice={onNotice} className="projects-add-menu" />
             </div>
           </header>
           <ProjectInvitations onOpenRemote={onOpenRemote} />
