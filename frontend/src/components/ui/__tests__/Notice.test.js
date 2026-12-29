@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -41,4 +42,12 @@ test('a caller with its own body and icon keeps its markup and classes', () => {
   }, createElement('div', { className: 'chat__error-status' }, 'Provider limit reached'))
   assert.equal(html,
     '<div class="m-notice chat__text--error chat__text--parked" data-tone="warning"><span class="chat__lifecycle-icon"></span><div class="chat__error-status">Provider limit reached</div></div>')
+})
+
+test('only the icon wears the tone; the card and its text are drawn like every other card', () => {
+  const css = readFileSync(new URL('../Notice.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  const toned = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, , body]) => body.includes('var(--notice-tone)'))
+    .map(([, selector]) => selector.trim())
+  assert.deepEqual(toned, ['.m-notice.m-notice.m-notice > .chat__lifecycle-icon', '.m-notice__icon'])
 })

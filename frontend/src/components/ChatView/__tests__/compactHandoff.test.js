@@ -171,6 +171,22 @@ test('helper, condition and resource handoffs all use the established bordered W
   }
 })
 
+test('a held resource row names the owner\'s move and links to it, on one line', async () => {
+  const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
+  const row = (kind) => render(h(WaitingChip, {
+    resourcePause: { pause: { kind: 'memory' } }, handoff: { kind }, onRevealRecovery: () => {}, onRevealQuestion: () => {},
+  }))
+  const question = row('owner_input')
+  assert.match(question, /Paused until you answer/)
+  assert.match(question, />View question</)
+  assert.doesNotMatch(question, /View recovery|Waiting for free RAM|chat__wait-meta/,
+    'a chat that needs an answer does not also say it waits for RAM, or trail words onto a second line')
+  const recovery = row('recovery')
+  assert.match(recovery, /Paused while RAM was full/)
+  assert.match(recovery, />View recovery</)
+  assert.doesNotMatch(recovery, /Waiting for free RAM|chat__wait-meta/)
+})
+
 test('one or many helpers start folded and reveal individually openable conversations', async () => {
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
   const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')

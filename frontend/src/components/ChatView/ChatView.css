@@ -893,9 +893,9 @@
    `block.type === 'error'` branch + useStreamConnection's 'error'
    event handler — both push the `{type: 'error', message}` shape
    so the visual stays consistent across promote). Full-width, no
-   bubble background; the shared Notice (ui/Notice.css) draws the tone's
-   icon, outline, wash and title so users can tell at a glance that the
-   agent didn't say this — the system did. */
+   bubble background; the shared Notice (ui/Notice.css) draws the card and
+   its toned icon so users can tell at a glance that the agent didn't say
+   this — the system did. */
 .chat__text--error {
   --lifecycle-tone: var(--notice-tone, var(--danger));
   display: grid;
@@ -937,7 +937,7 @@
   display: block;
   font-size: 13px;
   font-weight: 600;
-  color: var(--notice-ink, var(--danger));
+  color: var(--text);
 }
 /* Provider-limit park (design §2.4): a rate-limit note is a WAIT state, not a
    failure, so it is a plain card with a neutral edge; its small purple icon
@@ -947,10 +947,6 @@
 .chat__text--parked {
   --lifecycle-tone: var(--notice-tone, var(--accent));
 }
-/* A status card's title takes its tone (Notice's text-safe ink); the
-   explanation under it reads as plain text. */
-.m-notice .chat__recovery-title { color: var(--notice-ink, var(--text)); }
-.m-notice .chat__recovery-copy { color: var(--text); }
 .m-notice .chat__error-head { margin-bottom: 0; }
 .chat__recovery-title {
   color: var(--text);
@@ -979,8 +975,11 @@
   align-items: center;
   gap: 4px;
   width: fit-content;
-  min-height: 44px;
+  min-height: 32px;
   cursor: pointer;
+}
+@media (any-pointer: coarse) {
+  .chat__recovery-details summary { min-height: 44px; }
 }
 .chat__recovery-details-chevron {
   flex: 0 0 auto;
@@ -999,21 +998,27 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 12px;
+  gap: 6px 8px;
   margin-top: 4px;
 }
-/* The row-action size of ui/Button (sm): 32px drawn, 44px for a thumb. */
+/* A card's answers sit at its trailing edge, like the question block's Submit. */
+.m-notice .chat__recovery-actions { justify-content: flex-end; }
+/* Drawn as the question block's Submit (.qcard__submit): the card action size
+   (index.css --card-action-*) in the neutral button fill, with a 44px tap area
+   on a touch screen (the ::after below). */
 .chat__recovery-action {
   position: relative;
-  min-height: 32px;
-  padding: 5px 12px;
+  min-width: var(--card-action-min-width);
+  max-width: 100%;
+  min-height: var(--card-action-height);
+  padding: 6px var(--card-action-pad);
   border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  border-radius: 8px;
+  border-radius: var(--card-action-radius);
   background: var(--btn-fill, var(--surface-2));
   color: var(--text);
   font: inherit;
-  font-size: 13px;
-  font-weight: 650;
+  font-size: var(--card-action-font);
+  font-weight: 600;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s, transform 0.08s;
 }
@@ -1022,12 +1027,12 @@
   border-color: color-mix(in srgb, var(--text) 22%, transparent);
 }
 .chat__recovery-action:active:not(:disabled) { transform: scale(0.97); }
-@media (pointer: coarse) {
+@media (any-pointer: coarse) {
   .chat__recovery-action::after {
-    position: absolute;
-    /* Measured inside the 1px border. */
-    inset: -7px 0;
     content: "";
+    position: absolute;
+    /* Outlined: the band starts inside the 1px border. */
+    inset: calc(-1 * var(--card-action-outlined-reach)) 0;
   }
 }
 .chat__recovery-action--quiet {
@@ -1082,55 +1087,28 @@
 .chat-policy-switch button[role="switch"][data-disabled][data-state="checked"] {
   background: var(--switch-track-color-checked-disabled);
 }
-/* Resume uses the same action primitive as every other recovery option.
-   Grid items stretch by default; keep this action compact, not full-width. */
-.chat__resume {
-  justify-self: start;
-  max-width: 100%;
-  margin-top: 8px;
-}
-/* The retry is the main action of a paused card: the recovery action's
-   neutral fill and bold label, with the outlined "Switch provider" beside it
-   and the quiet auto-continue choice under both. */
+/* The retry is the main action of a paused card: it ends the row in the
+   neutral fill, with the outlined "Switch provider" before it. */
 .chat__recovery-actionbar {
-  display: grid;
-  justify-items: start;
-  gap: 2px;
-  margin-top: 4px;
-}
-.chat__recovery-actionbar > * { max-width: 100%; }
-.chat__recovery-actions--pair {
-  gap: 8px;
-  margin-top: 0;
-}
-.chat__recovery-actions .chat__resume { margin-top: 0; }
-/* Rows of actions stay far enough apart that two 44px targets never meet. */
-@media (pointer: coarse) {
-  .chat__recovery-actions,
-  .chat__recovery-actionbar,
-  .chat__recovery-actions--pair,
-  .chat__text--queued .chat__recovery-actionbar { row-gap: 12px; }
-  .chat__recovery-actions + .chat__recovery-actionbar { margin-top: 12px; }
-}
-/* A queued retry (automatic park): a full-width card like a marker, the
-   actions on one row (they wrap on a phone), details last. */
-.chat__text--queued { width: 100%; align-self: stretch; box-sizing: border-box; }
-.chat__text--queued .chat__recovery-actionbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: 8px;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
 }
-.chat__text--queued .chat__recovery-actions--pair { display: contents; }
-.chat__text--queued .chat__recovery-actionbar .chat__recovery-action--auto { font-weight: 500; }
-.chat__text--queued .chat__recovery-actionbar { margin-top: 10px; }
-/* Details end the card, so their row's own height is the space below them. */
-.chat__text--queued .chat__recovery-details { margin: 0 0 -10px; }
-.chat__text--queued .chat__recovery-details[open] { margin-bottom: 0; }
-/* The details row starts below the reach of the button above it. */
-@media (pointer: coarse) {
-  .chat__text--queued .chat__recovery-details { margin-top: 6px; }
+/* The Technical details row above a limit card's actions brings its own space. */
+.chat__text--limit .chat__recovery-actionbar { margin-top: 4px; }
+.chat__recovery-actionbar > * { max-width: 100%; }
+/* Rows of actions stay far enough apart that two 44px targets never meet. */
+@media (any-pointer: coarse) {
+  .chat__recovery-actions,
+  .chat__recovery-actionbar { row-gap: 12px; }
+  .chat__recovery-actions + .chat__recovery-actionbar { margin-top: 12px; }
+  .chat__text--limit .chat__recovery-actionbar { margin-top: 6px; }
 }
+/* A queued retry (automatic park) is a full-width card like a marker. */
+.chat__text--queued { width: 100%; align-self: stretch; box-sizing: border-box; }
 .chat__recovery-action--outline {
   border-color: var(--border);
   background: transparent;
@@ -1139,17 +1117,6 @@
 .chat__recovery-action--outline:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--text) 30%, var(--border));
   background: var(--surface-2);
-}
-.chat__recovery-action--text {
-  padding-inline: 0;
-  border-color: transparent;
-  background: transparent;
-  color: var(--muted);
-}
-.chat__recovery-action--text:hover:not(:disabled) {
-  border-color: transparent;
-  background: transparent;
-  color: var(--text);
 }
 .chat__recovery-action:focus-visible {
   outline: 2px solid var(--accent);
@@ -6285,22 +6252,42 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
 .chat__foot .chat__foot-handoffs[inert],
 .chat__foot .chat__foot-handoffs[inert] * { pointer-events: none; }
 
-/* Phone: a pending limit keeps its whole line (no ellipsis), the state words
-   sit under it, and View recovery shares the row instead of taking its own. */
+/* A wait that needs the owner keeps its whole line (no ellipsis), and the link
+   to what it needs shares the row. */
+.chat__handoffs .chat__wait-card:has(> .chat__wait-action) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+/* Named, never "all but the line and the action": under :has() that can match
+   anything, so each row that opened restyled the whole transcript. */
+.chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :is(.chat__foot-rise, .chat__wait-error) {
+  grid-column: 1 / -1;
+}
+.chat__handoffs .chat__wait-card > .chat__wait-action.chat__wait-action { padding: 0 8px 0 0; } /* outranks the :root:root spacing-token rule */
+/* An underlined text action in the row's own text size, so a row that needs the
+   owner is no taller than the rows around it. */
+.chat__handoffs .chat__wait-card > .chat__wait-action .chat__wait-cancel {
+  padding-inline: 4px;
+  border-color: transparent;
+  background: transparent;
+  font-size: var(--chat-status-font-size);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .chat__handoffs .chat__wait-card > .chat__wait-action .chat__wait-cancel:hover { text-decoration-thickness: 2px; }
+}
+.chat__handoffs .chat__wait-card:has(> .chat__wait-action) .chat__wait-summary { padding-right: 4px; }
+.chat__handoffs .chat__wait-card:has(> .chat__wait-action) .chat__wait-text {
+  flex: 1 1 0;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+/* Phone: every row keeps its whole line, and its state words sit under it. */
 @media (max-width: 560px) {
-  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-  }
-  /* Named, never "all but the line and the action": under :has() that can match
-     anything, so each row that opened restyled the whole transcript. */
-  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :is(.chat__foot-rise, .chat__wait-error) {
-    grid-column: 1 / -1;
-  }
-  .chat__handoffs .chat__wait-card > .chat__wait-action.chat__wait-action { padding: 5px 8px 5px 0; } /* outranks the :root:root spacing-token rule */
-  .chat__handoffs .chat__wait-card > .chat__wait-action .chat__wait-cancel { padding-inline: 8px; }
-  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) .chat__wait-summary { gap: 8px; padding-right: 4px; }
   .chat__handoffs .chat__wait-summary { flex-wrap: wrap; }
   .chat__handoffs .chat__wait-text {
     flex: 1 1 0;
@@ -6317,21 +6304,6 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   /* The last transcript card sits closer to the status bar above the composer. */
   .chat__list:has(.chat__recovery-actionbar) {
     padding-bottom: calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 4px);
-  }
-}
-
-/* Phone only: Auto-continue is a button like its pair; wider screens keep the quiet text choice. */
-@media (max-width: 560px) {
-  .chat__recovery-action--auto {
-    width: 100%;
-    padding-inline: 14px;
-    border-color: var(--border);
-    color: var(--text);
-  }
-  .chat__recovery-action--auto:hover:not(:disabled) {
-    border-color: color-mix(in srgb, var(--text) 30%, var(--border));
-    background: var(--surface-2);
-    color: var(--text);
   }
 }
 
@@ -6379,29 +6351,6 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   font-size: 12px;
 }
 
-/* A provider-limit card (.chat__text--limit, never a storage or other
-   pause) has one obvious next step: Try now is the filled action, Switch
-   provider the outlined one, auto-continue a quiet text choice on every
-   screen. */
-.chat__text--limit .chat__resume {
-  border-color: transparent;
-  background: var(--text);
-  color: var(--bg);
-}
-.chat__text--limit .chat__resume:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 86%, var(--bg));
-}
-.chat__text--limit .chat__recovery-action--auto,
-.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) {
-  width: auto;
-  margin-top: 0;
-  padding-inline: 0;
-  border-color: transparent;
-  background: transparent;
-}
-.chat__text--limit .chat__recovery-action--auto { color: var(--muted); }
-.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) { color: var(--text); }
-
 /* Technical details starts on the same edge as the title above it: the
    disclosure chevron follows the label instead of pushing it in. */
 .chat__recovery-details summary {
@@ -6409,52 +6358,74 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   justify-content: flex-end;
 }
 
-/* The next retry of a queued card: one line with the time and the
-   auto-continue policy that acts on it. */
-.chat__retry-next {
+/* A provider-limit card's quiet row: Technical details at its start, the
+   auto-continue choice at its end, or on its own line where both do not fit
+   (a small phone, large text). */
+.chat__limit-options {
+  container-type: inline-size;
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
+  align-items: flex-start;
   column-gap: 8px;
-  margin-top: 6px;
+  margin-top: 4px;
 }
-.chat__retry-next-when {
-  min-width: 0;
-  font-size: 13px;
-  line-height: 1.4;
-  font-variant-numeric: tabular-nums;
+.chat__limit-options > .chat__recovery-details {
+  max-width: 100%;
+  margin-top: 0;
 }
-.chat__retry-next-label { color: var(--muted); }
-.chat__retry-next-time {
-  color: var(--text);
-  font-weight: 600;
+/* Opened details take the card's full width below the row. The margin cancels
+   that width, so opening them never pushes the switch to another line. */
+.chat__limit-options > .chat__recovery-details > :not(summary) {
+  width: 100cqi;
+  margin-right: -100cqi;
 }
-/* Auto-continue is the same switch as the chat menu's "Automatically
-   continue after usage limits", its label beside it. */
-.chat__retry-auto {
+.chat__limit-options > .chat__recovery-details[open] { margin-bottom: 8px; }
+.chat__auto-continue {
   display: flex;
-  flex: 0 0 auto;
   align-items: center;
   gap: 8px;
   min-height: 32px;
+  margin-left: auto;
 }
 /* The switch's place while its code downloads. */
-.chat__retry-switch-space { width: 36px; }
+.chat__auto-continue-space { width: 36px; }
 /* The label fills the row, so a tap anywhere on its height toggles the
    switch; it is not focusable, so the switch stays the one tab stop. */
-.chat__retry-auto > label {
+.chat__auto-continue > label {
   display: flex;
   align-items: center;
   align-self: stretch;
+  color: var(--muted);
+  font-size: 12px;
   cursor: pointer;
-  font-size: 13px;
 }
-@media (pointer: coarse) {
-  .chat__retry-auto { min-height: 44px; }
+@media (any-pointer: coarse) {
+  .chat__auto-continue { min-height: 44px; }
 }
-.chat__text--queued .chat__retry-next + .chat__recovery-actionbar,
-.chat__text--queued .chat__retry-next + .chat__recovery-action-error + .chat__recovery-actionbar { margin-top: 6px; }
+
+/* The times a provider-limit card names. Each phrase wraps whole, and its
+   leading dot is clipped when it starts a line, so no line ends or begins
+   with a stray separator. */
+.chat__limit-times {
+  display: flex;
+  flex-wrap: wrap;
+  margin-left: -12px;
+  clip-path: inset(0 0 0 12px);
+  font-variant-numeric: tabular-nums;
+}
+.chat__limit-times > span {
+  position: relative;
+  padding-left: 12px;
+}
+.chat__limit-times > span::before {
+  content: '·';
+  position: absolute;
+  left: 4px;
+}
+.chat__limit-times b {
+  color: var(--text);
+  font-weight: 600;
+}
 
 /* A finished wait under a provider-limit card keeps the 12px the card
    keeps from the reply above it. */
