@@ -12,6 +12,7 @@ def test_a_direct_edit_between_two_looks_is_recorded_once(client, auth, db):
   project_watch.reset_for_tests()
   project_id = client.post("/api/projects", headers=auth, json={"name": "Live", "template_id": "blank"}).json()["id"]
   chat_id = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  client.patch(f"/api/chats/{chat_id}", headers=auth, json={"title": "Selling the shop"})
   root = _project_root(db.get(models.Project, project_id))
 
   # Every look follows a tool step: with nothing to compare, the first one
@@ -25,6 +26,7 @@ def test_a_direct_edit_between_two_looks_is_recorded_once(client, auth, db):
   db.expire_all()
   rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
   assert len(rows) == 2 and rows[0].path is None and rows[0].actor_key == f"agent:{chat_id}"
+  assert {row.display_name for row in rows} == {"Project agent"}  # never the chat's title
   project_watch.reset_for_tests()
 
 
