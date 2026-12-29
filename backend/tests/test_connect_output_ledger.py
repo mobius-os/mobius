@@ -154,6 +154,28 @@ async def test_recent_history_survives_without_storing_command_text(client, auth
   assert b'private-token' not in connect._host_path(host_id).read_bytes()
 
 
+@pytest.mark.asyncio
+async def test_a_description_names_the_command_and_stays_out_of_its_result(client, auth):
+  host_id, _token, ch = host(client, auth)
+  rid = 'd' * 16
+  body = connect.ExecBody(cmd='echo private-token', request_id=rid, stream=True,
+                          description='  Check free\n disk space ')
+  task = asyncio.create_task(connect.exec_on_host(host_id, body, sender=connect.CommandSender()))
+  assert 'description' not in await ch.queue.get()
+  connect._mark_command_started(host_id, rid)
+  await task
+  assert connect._active_public(host_id)[0]['label'] == 'Check free disk space'
+  # A running command keeps its name across a restart, when its text is gone.
+  record = connect._find_command(host_id, rid).record()
+  assert connect._ActiveCommand.from_record(record).label == 'Check free disk space'
+  connect._runner_result(host_id, connect.ResultBody(request_id=rid))
+  recent = connect._public_host(connect._load_host(host_id))['recent_commands']
+  assert recent[0]['label'] == 'Check free disk space'
+  assert 'description' not in connect_output.finished(host_id, rid)['result']
+  assert 'description' not in connect_output.view(host_id, rid, 0)[0]['result']
+  assert b'private-token' not in connect_output._path(host_id).read_bytes()
+
+
 def test_conflicting_seq_replay_is_rejected_without_partial_append(tmp_path, monkeypatch):
   class Settings:
     data_dir = str(tmp_path)

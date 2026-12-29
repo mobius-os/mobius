@@ -9,10 +9,14 @@ function hosts() {
       id: 'h_0000000000000001', name: 'Studio workstation', paired: true, online: true, busy: true,
       platform: 'Linux-6.8-x86_64', runner_update_available: false, update_command: null, runner_managed: null,
       last_seen: minutes(0), created_at: minutes(9000), parallel_commands: true,
-      active_commands: [{ id: 'c_build', state: 'running', created_at: minutes(2), started_at: minutes(2), timeout: 600, label: 'npm run build' }],
+      active_commands: [{ id: 'c_build', state: 'running', created_at: minutes(2), started_at: minutes(2), timeout: 600, label: 'Build the website' }],
       recent_commands: [
-        { id: 'c_test', finished_at: minutes(40), outcome: 'completed', exit_code: 0, label: 'pytest -q tests/unit' },
-        { id: 'c_df', finished_at: minutes(300), outcome: 'completed', exit_code: 0, label: 'df -h' },
+        { id: 'c_test', finished_at: minutes(40), outcome: 'completed', exit_code: 0, label: 'Run the unit tests' },
+        { id: 'c_df', finished_at: minutes(300), outcome: 'completed', exit_code: 0, label: 'Check free disk space' },
+        // Finished before agents described their commands, so it has no name.
+        { id: 'c_old1', finished_at: minutes(420), outcome: 'completed', exit_code: 1, label: null },
+        { id: 'c_old2', finished_at: minutes(600), outcome: 'completed', exit_code: 0, label: null },
+        { id: 'c_old3', finished_at: minutes(610), outcome: 'timed_out', exit_code: 124, label: null },
       ],
       disconnect_command: 'python3 ~/.mobius-connect/runner.py --uninstall',
     },
@@ -28,7 +32,7 @@ function hosts() {
       platform: 'Linux-5.14-x86_64', runner_update_available: true,
       update_command: 'curl -fsSL https://demo.example.org/api/connect/runner | python3 - --update',
       runner_managed: null, last_seen: minutes(190), created_at: minutes(20000), parallel_commands: false,
-      active_commands: [], recent_commands: [{ id: 'c_squeue', finished_at: minutes(200), outcome: 'completed', exit_code: 0, label: 'squeue -u demo' }],
+      active_commands: [], recent_commands: [{ id: 'c_squeue', finished_at: minutes(200), outcome: 'completed', exit_code: 0, label: 'List the queued jobs' }],
       disconnect_command: 'python3 ~/.mobius-connect/runner.py --uninstall',
     },
     {

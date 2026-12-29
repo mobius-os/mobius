@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import {
-  addressHost, appendTail, connectionLine, connectionStopped, deviceLine, devicesSummary, grantLine, grantReady,
+  addressHost, appendTail, connectionLine, connectionStopped, deviceLine, devicesSummary, finishedLine, grantLine, grantReady,
   offersFullAccess, offersNeedingYou, outputPage, pairingExpired, removalOf, runnerUpdateFeedback, sentOfferNotice,
   sharedSummary, shownGrants, unreadInvitations,
 } from '../devices.js'
@@ -24,6 +24,16 @@ test('a device line says what it is doing, or when it was last seen', () => {
   assert.equal(deviceLine({ paired: true, online: true, platform: 'linux' }, NOW), 'Linux · Online')
   assert.equal(deviceLine({ paired: true, online: false, last_seen: NOW - 3 * 3600 }, NOW), 'Offline · last seen 3h ago')
   assert.equal(deviceLine({ paired: true, online: false }, NOW), 'Offline')
+})
+
+test('a finished command says how it went in plain words', () => {
+  const at = NOW - 7 * 3600
+  assert.equal(finishedLine({ outcome: 'completed', exit_code: 0, finished_at: at }, NOW), 'Succeeded · 7h ago')
+  assert.equal(finishedLine({ outcome: 'completed', exit_code: 2, finished_at: at }, NOW), 'Failed (exit 2) · 7h ago')
+  assert.equal(finishedLine({ outcome: 'canceled', exit_code: 130, finished_at: at }, NOW), 'Stopped · 7h ago')
+  assert.equal(finishedLine({ outcome: 'timed_out', exit_code: 124, finished_at: at }, NOW), 'Ran out of time · 7h ago')
+  assert.equal(finishedLine({ outcome: 'lost', exit_code: 125, finished_at: at }, NOW), 'Connection lost · 7h ago')
+  assert.equal(finishedLine({ outcome: 'expired', exit_code: 124, finished_at: at }, NOW), 'Never started · 7h ago')
 })
 
 test('a pairing command is shown again only while it still works', () => {

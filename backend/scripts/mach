@@ -7,7 +7,8 @@ stdout/stderr, exiting with the remote exit code — so it reads like a local
 shell, without the curl + JSON envelope.
 
 Usage:
-  mach -m <machine> '<command>'                 run one command on <machine>
+  mach -m <machine> -d '<what it does>' '<command>'
+                                                run one command on <machine>
   mach -m <machine> -- '<command>'              end mach options explicitly
   mach -m <machine> -C <absolute-dir> '<command>'
                                                 run it from a remote directory
@@ -23,10 +24,14 @@ Usage:
   is paired — so every command in the transcript records where it ran, and a
   second machine can never silently change what runs where.
 
+  -d / --describe is what the owner reads in Settings › Devices: a few plain
+  words such as 'Check free disk space'. It is saved with the command's result,
+  while the command's own text never is, so keep secrets out of it.
+
   Keep a simple one-liner inline. For loops, JSON, templates, nested quotes, or
   several steps, send a literal script so the local shell cannot expand it:
 
-      mach -m box -C /srv/app --script --shell bash <<'MACH'
+      mach -m box -d 'List the app containers' -C /srv/app --script --shell bash <<'MACH'
       set -euo pipefail
       docker compose ps --format json
       MACH
@@ -74,6 +79,7 @@ _REQUEST_TOO_LARGE = "mach: request exceeds Möbius's 64 MiB HTTP body limit."
 # Windows runners launch commands through cmd.exe, whose 8,191-character limit
 # also includes its own wrapper text. Keep a small margin for that wrapper.
 _MAX_WINDOWS_COMMAND_CHARS = 8_000
+_MAX_DESCRIPTION_CHARS = 120
 _DEFAULT_HTTP_TIMEOUT = 30
 _MAX_HTTP_TIMEOUT = 3660
 # One output long-poll; Möbius answers sooner when output or the result arrives.
@@ -346,6 +352,7 @@ def main(argv) -> int:
     machine = None
     timeout = 60
     cwd = None
+    description = None
     script_mode = False
     shell = None
     list_commands = False
@@ -373,6 +380,10 @@ def main(argv) -> int:
             cwd = next(it, None)
             if not cwd:
                 _fail("mach: -C / --cwd needs an absolute remote directory.")
+        elif tok in ("-d", "--describe"):
+            description = " ".join((next(it, None) or "").split())
+            if not description:
+                _fail("mach: -d / --describe needs a few plain words about the command.")
         elif tok == "--script":
             script_mode = True
         elif tok == "--shell":
@@ -461,6 +472,9 @@ def main(argv) -> int:
         payload["cmd"] = command
     if cwd is not None:
         payload["cwd"] = cwd
+    if description is not None:
+        # A long description is shortened, never a reason to refuse the work.
+        payload["description"] = description[:_MAX_DESCRIPTION_CHARS]
     try:
         res = _call(
             f"/api/connect/hosts/{host['id']}/exec",
@@ -674,7 +688,7 @@ def _print_commands(host: dict) -> int:
         age = f"{int(now - finished)}s ago" if isinstance(finished, (int, float)) else ""
         lines.append(
             f"  {item.get('id')}  finished {age}  {item.get('outcome')} "
-            f"(exit {item.get('exit_code')})"
+            f"(exit {item.get('exit_code')})  {item.get('label') or ''}".rstrip()
         )
     print("\n".join(lines))
     return 0

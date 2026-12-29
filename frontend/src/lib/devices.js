@@ -24,6 +24,16 @@ export function relativeAge(timestamp, now = Date.now() / 1000) {
   return `${Math.floor(seconds / 86400)}d ago`
 }
 
+const ENDINGS = {
+  canceled: 'Stopped', timed_out: 'Ran out of time', lost: 'Connection lost', expired: 'Never started',
+}
+
+/** How a finished command went and when, in plain words. */
+export function finishedLine({ outcome, exit_code: exit, finished_at: at }, now = Date.now() / 1000) {
+  const ending = ENDINGS[outcome] || (exit ? `Failed (exit ${exit})` : 'Succeeded')
+  return [ending, relativeAge(at, now)].filter(Boolean).join(' · ')
+}
+
 export function formatLimit(seconds) {
   if (seconds % 3600 === 0) return `${seconds / 3600}h`
   if (seconds >= 600 && seconds % 60 === 0) return `${seconds / 60}m`

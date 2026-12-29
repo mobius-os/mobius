@@ -188,6 +188,28 @@ class MachTargetingTest(unittest.TestCase):
         self.assertEqual(calls[0][1]["cwd"], "/srv/app")
         self.assertEqual(calls[0][1]["cmd"], "pwd")
 
+    def test_a_description_travels_apart_from_the_command(self):
+        mach = load_mach()
+        mach._hosts = lambda: [{
+            "id": "h_test", "name": "Host", "online": True,
+            "platform": "Linux 6.8",
+        }]
+        calls = []
+        mach._call = lambda path, payload=None, method="GET", retry_until=None: (
+            calls.append(payload) or exec_result(payload)
+        )
+
+        mach.main(["-m", "Host", "-d", " Check free\n disk space ", "df -h"])
+        mach.main(["-m", "Host", "--describe", "x" * 500, "df -h"])
+        mach.main(["-m", "Host", "df -h"])
+
+        self.assertEqual(calls[0]["description"], "Check free disk space")
+        self.assertEqual(calls[0]["cmd"], "df -h")
+        self.assertEqual(len(calls[1]["description"]), 120)
+        self.assertNotIn("description", calls[2])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mach.main(["-m", "Host", "-d", " ", "df -h"])
+
     def test_cwd_rejects_a_path_relative_to_the_runner_service(self):
         mach = load_mach()
         mach._hosts = lambda: [{
@@ -638,13 +660,15 @@ class MachStreamingTest(unittest.TestCase):
                          "started_at": mach.time.time() - 5, "timeout": 3600,
                          "label": "docker build ."}],
             "recent": [{"id": "d" * 16, "finished_at": mach.time.time() - 2,
-                        "outcome": "completed", "exit_code": 0}],
+                        "outcome": "completed", "exit_code": 0,
+                        "label": "Check free disk space"}],
         }
         code, out, _err = self.run_mach(mach, ["-m", "Host", "--commands"])
         self.assertEqual(code, 0)
         self.assertIn("c" * 16 + "  running", out)
         self.assertIn("docker build .", out)
         self.assertIn("d" * 16 + "  finished", out)
+        self.assertIn("(exit 0)  Check free disk space", out)
 
 
 class MachFollowEdgeTest(unittest.TestCase):

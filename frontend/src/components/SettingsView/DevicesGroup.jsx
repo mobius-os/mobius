@@ -112,7 +112,7 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
       setUpdates(current => ({ ...current, [host.id]: null }))
       let result
       try {
-        const response = await apiFetch(`/connect/hosts/${host.id}/exec`, { method: 'POST', ...json({ cmd: host.update_command, timeout: 180 }), timeoutMs: 240_000 })
+        const response = await apiFetch(`/connect/hosts/${host.id}/exec`, { method: 'POST', ...json({ cmd: host.update_command, timeout: 180, description: 'Update the runner' }), timeoutMs: 240_000 })
         if (!response.ok) {
           const refused = await serverRefusal(response)
           result = { hostId: host.id, code: refused.code, errorMessage: refused.message || `The update didn’t complete (HTTP ${response.status}).` }

@@ -91,6 +91,20 @@ test('Stop runs only once the owner confirms it', { skip }, async () => {
   assert.deepEqual(await cancels(), ['POST /api/connect/hosts/h_0000000000000001/commands/c_build/cancel'])
 })
 
+test('a device shows its latest commands by name, and the rest on request', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  await page.getByRole('button', { name: /Studio workstation/ }).click()
+  const history = page.locator('.devices-history > li')
+  await page.getByText('Run the unit tests').waitFor()
+  assert.equal(await history.count(), 3)
+  assert.equal(await page.getByText(/^Command \d/).count(), 0)
+  await page.getByRole('button', { name: 'Show all 5' }).click()
+  assert.equal(await history.count(), 5)
+  await page.getByText('Ran out of time').waitFor()
+  await page.getByRole('button', { name: 'Show fewer' }).click()
+  assert.equal(await history.count(), 3)
+})
+
 test('Full access is given only once the owner confirms it', { skip }, async () => {
   const page = await open({ settings: 'shared-mobius' }, PHONE)
   const changes = async () => (await connectReads(page)).filter(request => request.startsWith('PATCH '))

@@ -3,7 +3,7 @@
    page at a time. */
 import { useEffect, useState } from 'react'
 import { apiFetch } from '../../api/client.js'
-import { formatLimit, outputPage, outputPath, relativeAge } from '../../lib/devices.js'
+import { finishedLine, formatLimit, outputPage, outputPath, relativeAge } from '../../lib/devices.js'
 import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
@@ -26,16 +26,6 @@ export function RunningCommand({ command, tail, stopping, locked, onStop }) {
   )
 }
 
-function finishedLine(command) {
-  const result = command.result || {}
-  const outcome = command.outcome || result.outcome
-  const exit = command.exit_code ?? result.exit_code
-  return [
-    command.finished_at ? `Finished ${relativeAge(command.finished_at)}` : 'Finished',
-    outcome && outcome !== 'completed' ? outcome.replace('_', ' ') : null,
-    Number.isInteger(exit) ? `exit ${exit}` : null,
-  ].filter(Boolean).join(' · ')
-}
 
 /** One finished command's retained output, read a page at a time. */
 function OutputPager({ host, command }) {
@@ -106,20 +96,26 @@ function OutputPager({ host, command }) {
   )
 }
 
+// Enough to see what just happened; the rest is one tap away.
+const LATEST = 3
+
 export function FinishedCommands({ host, commands }) {
   const [openId, setOpenId] = useState(null)
+  const [all, setAll] = useState(false)
   return (
     <div className="devices-block">
       <p className="devices-block__title">Recent commands</p>
       <ul className="devices-history">
-        {commands.map((command, index) => (
+        {(all ? commands : commands.slice(0, LATEST)).map(command => (
           <li key={command.id}>
             <div className="devices-block__line">
               <div>
-                <code className="devices-label" title={command.label || undefined}>{command.label || `Command ${index + 1}`}</code>
+                {/* Only a command its agent described has a name: its own text is never kept. */}
+                {command.label && <span className="devices-block__title">{command.label}</span>}
                 <p className="devices-block__text">{finishedLine(command)}</p>
               </div>
               <button type="button" className={BUTTON} aria-expanded={openId === command.id}
+                aria-label={`${openId === command.id ? 'Hide output' : 'Output'}: ${command.label || finishedLine(command)}`}
                 onClick={() => setOpenId(current => current === command.id ? null : command.id)}>
                 {openId === command.id ? 'Hide' : 'Output'}
               </button>
@@ -128,6 +124,11 @@ export function FinishedCommands({ host, commands }) {
           </li>
         ))}
       </ul>
+      {commands.length > LATEST && (
+        <button type="button" className="settings-link devices-more" aria-expanded={all} onClick={() => setAll(value => !value)}>
+          {all ? 'Show fewer' : `Show all ${commands.length}`}
+        </button>
+      )}
     </div>
   )
 }

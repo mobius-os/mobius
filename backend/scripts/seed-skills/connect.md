@@ -13,8 +13,8 @@ output and exit status. If `mach` is not found, call `"$SCRIPTS_DIR/mach"`.
 
 ```bash
 mach --list
-mach -m "My machine" 'uname -a'
-mach -m "My machine" -C /srv/app 'git status --short'
+mach -m "My machine" -d 'Check the system version' 'uname -a'
+mach -m "My machine" -d 'See what changed in the app' -C /srv/app 'git status --short'
 mach -m "My machine" -- '--command-that-looks-like-a-mach-option'
 ```
 
@@ -23,7 +23,7 @@ quotes, substitutions, or several steps, use a literal script from the first
 attempt:
 
 ```bash
-mach -m "My machine" -C /srv/app --script --shell bash <<'MACH'
+mach -m "My machine" -d 'List the app containers and settings' -C /srv/app --script --shell bash <<'MACH'
 set -euo pipefail
 docker compose ps --format json
 for file in config/*.json; do
@@ -48,6 +48,10 @@ forwarding owner authorization to another destination.
 
 ## Operating rules
 
+- Always describe the command with `-d` in a few plain words, such as
+  `-d 'Check free disk space'`. It is the only thing that names the command in
+  the partner's list in Settings › Devices, because the command's own text is
+  never saved. It is saved, so never put a secret in it.
 - Always pass `-m`; resolve it once with `--list`, state the chosen machine,
   and reuse the same name throughout the task.
 - Calls have no remembered machine, directory, or environment. Use `-C` and a
@@ -80,7 +84,7 @@ forwarding owner authorization to another destination.
 
 - When another Möbius granted this one access with **Full access**, commands
   on that machine already carry its agent sign-in:
-  `mach -m "Their Möbius" 'mapi /api/platform/status'` calls *that* instance's API as its
+  `mach -m "Their Möbius" -d 'Check its status' 'mapi /api/platform/status'` calls *that* instance's API as its
   agent. Full access is broad API authority, not a human browser login. Ordinary
   cards an authenticated agent can read may be answered through their exact
   current-card endpoint; sealed input and human-only actions keep their own rules.
