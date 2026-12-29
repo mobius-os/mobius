@@ -3588,7 +3588,6 @@ def _resolver_copy_kept_reason(repo: Path, worktree: Path) -> str | None:
     return None
   if not _is_worktree_of(repo, worktree):
     if _holds_only_bytecode_caches(worktree):
-      log.info("platform: removing %s; it holds only Python bytecode caches", worktree)
       return None
     log.warning("platform: kept %s; it is not certainly an update copy", worktree)
     return "update_copy_path_taken"
@@ -3618,6 +3617,8 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> str | None:
   if reason := _resolver_copy_kept_reason(repo, worktree):
     return reason
   if os.path.lexists(worktree):
+    if not _is_worktree_of(repo, worktree):
+      log.info("platform: removing %s; it holds only Python bytecode caches", worktree)
     try:
       os.rename(worktree, repo / ".git" / _REMOVED_CANDIDATE_DIRNAME)
     except OSError as exc:  # Another filesystem, or an undeletable leftover there: remove it in place.
@@ -6062,13 +6063,17 @@ def continue_platform_overlay_update(repo: Path = PLATFORM_REPO) -> str:
   after an update's boot merge into the live checkout directly (``updated``,
   ``conflict`` or ``rolled_back``).
 
-  This synchronous form runs in the caller's process. Agents finish through
+  This synchronous form runs in the caller's process and logs the outcome's
+  cause (a kept copy, a rollback) that agents read from
   ``finish_platform_overlay_update``, which the backend owns past a turn.
   """
   with _reconcile_flock():
     flag, parked, answer = _parked_answer(repo)
     candidate = _candidate_state(_parked_worktree(repo, parked))
-    return _continue_parked_resolution(repo, flag, parked, answer, candidate)[0]
+    outcome, cause = _continue_parked_resolution(repo, flag, parked, answer, candidate)
+  if cause:
+    log.warning("platform: update %s: %s", outcome, cause)
+  return outcome
 
 
 def _refuse_kept_resolver_copy(repo: Path, worktree: Path) -> None:
@@ -6676,7 +6681,9 @@ def update_progress_signals(repo: Path = PLATFORM_REPO) -> dict[str, float | Non
   newest of the candidate worktree's index (the resolver staged an answer)
   and the flag (the updater re-parked or rebound it). ``prepared_at``: the
   prepared update record, and ``activation_marked_at``: the activation
-  marker, for ``finish``.
+  marker, for ``finish``. Git runs in the recorded folder only once it is
+  certainly this clone's worktree (``_is_worktree_of``): in any other folder
+  it reads another repository's index, whose time would hide a stall.
   """
   flag_mtime = _mtime(CONFLICT_FLAG)
   overlay = ((_read_conflict_flag() or {}).get("overlay") or {}) if flag_mtime else {}
@@ -6687,7 +6694,7 @@ def update_progress_signals(repo: Path = PLATFORM_REPO) -> dict[str, float | Non
     pass
   changed = [flag_mtime]
   worktree = overlay.get("worktree")
-  if worktree and Path(worktree).is_dir():
+  if worktree and Path(worktree).is_dir() and _is_worktree_of(repo, Path(worktree)):
     index = _git("rev-parse", "--git-path", "index", repo=Path(worktree), check=False).stdout.strip()
     if index:
       changed.append(_mtime(Path(worktree) / index))

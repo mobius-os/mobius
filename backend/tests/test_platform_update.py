@@ -11011,6 +11011,36 @@ def _parked_update(platform: Path, *, chat_id: str | None = None, hours_ago: flo
   return worktree, index, then
 
 
+def test_a_folder_that_is_not_this_clones_copy_never_counts_as_progress(clone_env, db):
+  # Git run in a stranger folder at the recorded path reads that folder's own
+  # repository, whose freshly written index would hide a stalled update.
+  _origin, platform = clone_env
+  worktree, _index, then = _parked_update(platform)
+  worktree.rename(platform.parent / "moved")
+  worktree.mkdir()
+  _git(worktree, "init", "-q")
+  (worktree / "f.txt").write_text("x\n")
+  _git(worktree, "add", "f.txt")
+
+  assert pu.update_progress_signals(platform)["worktree_changed_at"] == pytest.approx(then)
+  pending = pu.unfinished_update(platform)
+  assert pu.detect_update_stall(db, pending, repo=platform, now=then + 7 * _HOURS) is not None
+
+
+def test_the_synchronous_finish_logs_why_its_outcome_needs_attention(monkeypatch, caplog, tmp_path):
+  # Agents read the cause from the backend-owned finish; a direct caller must
+  # still learn that the resolver's copy was kept.
+  monkeypatch.setattr(pu, "_parked_answer", lambda repo: ({}, {}, "t"))
+  monkeypatch.setattr(pu, "_parked_worktree", lambda repo, parked: tmp_path)
+  monkeypatch.setattr(pu, "_candidate_state", lambda worktree: None)
+  monkeypatch.setattr(pu, "_continue_parked_resolution",
+                      lambda *args: ("prepared", "update_copy_path_taken: the copy was kept"))
+  monkeypatch.setattr(pu, "_reconcile_flock", nullcontext)
+  with caplog.at_level(logging.WARNING, logger=pu.log.name):
+    assert pu.continue_platform_overlay_update(tmp_path) == "prepared"
+  assert "update_copy_path_taken: the copy was kept" in caplog.text
+
+
 def test_parked_at_is_written_once_and_preserved(clone_env):
   """A re-park of the same update (another conflict on continue, a restart
   under the resolver) keeps when it first waited; another target starts over."""
