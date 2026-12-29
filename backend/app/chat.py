@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from sqlalchemy import Text, and_, cast, literal_column, or_, text
+from sqlalchemy import Text, and_, cast, func, literal_column, or_, text
 from sqlalchemy.orm import Session, load_only
 from starlette.concurrency import run_in_threadpool
 
@@ -411,9 +411,123 @@ def _latest_continuation_park(
     )
   except Exception:
     return None
+  return _continuation_park(run)
+
+
+def _continuation_park(run: models.ChatRun | None) -> models.ChatRun | None:
+  """A chat's latest run, only while it owns continuation recovery."""
   if run is None or run.status not in models.CONTINUATION_RUN_STATUSES:
     return None
   return run
+
+
+def _park_reset_time(park: models.ChatRun | None) -> datetime | None:
+  """A continuation park's provider reset time, if it has one."""
+  if park is not None and isinstance(park.parked_until, datetime):
+    return park.parked_until
+  return None
+
+
+def _is_restart_manual_hold(run: models.ChatRun | None) -> bool:
+  """Whether this latest run retired to manual restart recovery."""
+  return run is not None and run.status == "interrupted" and run.park_reason == "restart"
+
+
+@dataclass(frozen=True)
+class ChatLifecycleFacts:
+  """The rows behind one chat's wake and park eligibility, read for a whole
+  page of chats at once (``read_chat_lifecycle_facts``).
+
+  Read-side projections pass these as ``facts=`` to
+  ``programmatic_start_blocker``, ``continuation_handoff_for_chat`` and the
+  delegation checks they call, which then classify exactly as their own
+  per-chat reads would. Admission never does: every wake, the park sweep and
+  the scheduler still read live under their own locks. Only two rare states
+  still read rows of their own: a helper a parent's Stop holds (its attempt
+  lineage) and a fired platform-restart Wait (that Wait).
+  """
+
+  chat: models.Chat | None
+  # Latest-run-wins, as everywhere: newest ``started_at``, then ``id``.
+  latest_run: models.ChatRun | None
+  # ``child_chat_id`` is unique: a chat is at most one helper.
+  delegation: models.Delegation | None
+  delegation_app_live: bool
+  activation_barrier: bool
+  # Held so ``goal_allows_automatic_resume`` finds the latest run's Goal in
+  # the session (``Session.get``) instead of reading it again.
+  goal: models.ChatGoal | None
+  # ``_model_capacity_retry_count`` of a latest busy-model park, else 0.
+  model_capacity_retries: int
+
+
+def read_chat_lifecycle_facts(
+  db: Session, chat_ids: Iterable[str],
+) -> dict[str, ChatLifecycleFacts]:
+  """``ChatLifecycleFacts`` for these chats, in a fixed number of reads."""
+  from app.platform_restart import activation_barrier_chat_ids
+  chat_ids = list(dict.fromkeys(chat_ids))
+  if not chat_ids:
+    return {}
+  chats = {chat.id: chat for chat in db.query(models.Chat).options(load_only(
+    models.Chat.id, models.Chat.deleted_at, models.Chat.pending_question_id,
+    models.Chat.auto_resume_on_limit, models.Chat.auto_resume_on_restart,
+    models.Chat.pending_messages, models.Chat.created_by_app_id,
+  )).filter(models.Chat.id.in_(chat_ids))}
+  ranked = db.query(
+    models.ChatRun.id.label("run_id"),
+    func.row_number().over(
+      partition_by=models.ChatRun.chat_id,
+      order_by=(models.ChatRun.started_at.desc(), models.ChatRun.id.desc()),
+    ).label("position"),
+  ).filter(models.ChatRun.chat_id.in_(chat_ids)).subquery()
+  latest = {run.chat_id: run for run in db.query(models.ChatRun).join(
+    ranked, ranked.c.run_id == models.ChatRun.id,
+  ).filter(ranked.c.position == 1)}
+  delegations = {row.child_chat_id: row for row in db.query(models.Delegation).filter(
+    models.Delegation.child_chat_id.in_(chat_ids),
+  )}
+  app_ids = {row.app_id for row in delegations.values() if row.app_id is not None}
+  live_apps = {app_id for (app_id,) in db.query(models.App.id).filter(
+    models.App.id.in_(app_ids), models.App.deleted_at.is_(None),
+  )} if app_ids else set()
+  goal_ids = {run.goal_id for run in latest.values() if run.goal_id}
+  goals = {goal.id: goal for goal in db.query(models.ChatGoal).filter(
+    models.ChatGoal.id.in_(goal_ids),
+  )} if goal_ids else {}
+  barriers = activation_barrier_chat_ids(db, chat_ids)
+  busy_parks = {
+    run.chat_id: run for run in latest.values()
+    if _continuation_park(run) is not None and run.park_reason == "model_capacity"
+  }
+  retries = dict.fromkeys(busy_parks, 0)
+  if busy_parks:
+    for earlier in db.query(
+      models.ChatRun.chat_id, models.ChatRun.id, models.ChatRun.root_run_id,
+      models.ChatRun.started_at,
+    ).filter(
+      models.ChatRun.chat_id.in_(list(busy_parks)),
+      models.ChatRun.park_reason == "model_capacity",
+    ):
+      park = busy_parks[earlier.chat_id]
+      root_id = park.root_run_id or park.id
+      if (root_id in (earlier.root_run_id, earlier.id)
+          and earlier.started_at is not None and park.started_at is not None
+          and earlier.started_at < park.started_at):
+        retries[earlier.chat_id] += 1
+  facts = {}
+  for chat_id in chat_ids:
+    run, delegation = latest.get(chat_id), delegations.get(chat_id)
+    facts[chat_id] = ChatLifecycleFacts(
+      chat=chats.get(chat_id),
+      latest_run=run,
+      delegation=delegation,
+      delegation_app_live=delegation is not None and delegation.app_id in live_apps,
+      activation_barrier=chat_id in barriers,
+      goal=goals.get(run.goal_id) if run is not None and run.goal_id else None,
+      model_capacity_retries=retries.get(chat_id, 0),
+    )
+  return facts
 
 
 def _parked_until_for_chat(
@@ -431,13 +545,7 @@ def _parked_until_for_chat(
   failures read as not-parked — recovery checks must never crash on this
   probe.
   """
-  run = _latest_continuation_park(db, chat_id)
-  if run is None:
-    return None
-  parked_until = run.parked_until
-  if isinstance(parked_until, datetime):
-    return parked_until
-  return None
+  return _park_reset_time(_latest_continuation_park(db, chat_id))
 
 
 def _future_auto_resuming_limit_park_for_chat(
@@ -474,13 +582,17 @@ def _future_auto_resuming_limit_park_for_chat(
   return run if run.parked_until > current else None
 
 
-def continuation_handoff_for_chat(db: Session, chat_id: str) -> dict:
+def continuation_handoff_for_chat(
+  db: Session, chat_id: str, *, facts: ChatLifecycleFacts | None = None,
+) -> dict:
   """Read the latest park's scheduler eligibility without admitting a turn.
 
   This is a presentation projection. The sweep and `_auto_resume_chat` still
   re-check every condition under their transition locks at claim time.
+  ``facts`` (this chat's ``read_chat_lifecycle_facts``) replaces its own reads.
   """
-  run = _latest_continuation_park(db, chat_id)
+  run = (_latest_continuation_park(db, chat_id) if facts is None
+    else _continuation_park(facts.latest_run))
   if run is None:
     return {"kind": "none", "reason": None}
   from app.goals import goal_allows_automatic_resume
@@ -490,7 +602,7 @@ def continuation_handoff_for_chat(db: Session, chat_id: str) -> dict:
     models.Chat.id, models.Chat.deleted_at, models.Chat.pending_question_id,
     models.Chat.auto_resume_on_limit, models.Chat.auto_resume_on_restart,
     models.Chat.pending_messages,
-  )).filter(models.Chat.id == chat_id).first()
+  )).filter(models.Chat.id == chat_id).first() if facts is None else facts.chat
   if chat is None or chat.deleted_at is not None:
     return {"kind": "none", "reason": None}
   if _has_unanswered_question(chat):
@@ -502,7 +614,7 @@ def continuation_handoff_for_chat(db: Session, chat_id: str) -> dict:
     return {"kind": "recovery", "reason": "app_attributed_work"}
   from app.delegations import delegation_recovery_allowed, limit_resume_delegation
   if not delegation_recovery_allowed(
-    db, child_chat_id=chat_id, initiated_by_app_id=run.initiated_by_app_id,
+    db, child_chat_id=chat_id, initiated_by_app_id=run.initiated_by_app_id, facts=facts,
   ):
     return {"kind": "recovery", "reason": "delegation_barrier"}
   reason = run.park_reason
@@ -512,9 +624,11 @@ def continuation_handoff_for_chat(db: Session, chat_id: str) -> dict:
   if not restart and not auto_retry:
     delegated = limit_resume_delegation(
       db, child_chat_id=chat_id, run_token=run.id,
-      initiated_by_app_id=run.initiated_by_app_id,
+      initiated_by_app_id=run.initiated_by_app_id, facts=facts,
     )
-  if reason == "model_capacity" and _model_capacity_retry_exhausted(db, run):
+  if reason == "model_capacity" and _model_capacity_retry_exhausted(
+    db, run, retries=None if facts is None else facts.model_capacity_retries,
+  ):
     return {"kind": "recovery", "reason": "model_retry_exhausted"}
   if run.initiated_by_app_id is not None and not restart and not auto_retry and delegated is None:
     return {"kind": "recovery", "reason": "app_attributed_work"}
@@ -565,16 +679,12 @@ def _restart_manual_hold_for_chat(db: Session, chat_id: str) -> bool:
     )
   except Exception:
     return True  # Fail closed: a DB probe failure cannot authorize replay.
-  return bool(
-    run is not None
-    and run[0] == "interrupted"
-    and run[1] == "restart"
-  )
+  return _is_restart_manual_hold(run)
 
 
 def programmatic_start_blocker(
   db: Session, chat_id: str, *, activation_wait_id: str | None = None,
-  explicit_helper_answer: bool = False,
+  explicit_helper_answer: bool = False, facts: ChatLifecycleFacts | None = None,
 ) -> str | None:
   """Why a product wake (delegation result, wait resume) must queue
   instead of starting a turn.
@@ -584,9 +694,15 @@ def programmatic_start_blocker(
   durable barrier as if the owner resumed the chat themselves. Machine wakes
   are not owner intent: they append to ``pending_messages``, which the answer,
   park resume, or owner's manual Resume promotes at the legitimate boundary.
+
+  ``facts`` (this chat's ``read_chat_lifecycle_facts``, for a read-side
+  projection only) replaces the chat's own reads; a wake never passes it.
   """
-  from app.delegations import retired_delegation_for_chat
-  if retired_delegation_for_chat(db, chat_id):
+  from app.delegations import (
+    held_at_stop_boundary, is_retired_delegation, retired_delegation_for_chat,
+  )
+  if (retired_delegation_for_chat(db, chat_id) if facts is None
+      else is_retired_delegation(facts.delegation)):
     return True
   from app.platform_restart import (
     ACTIVATION_WAIT_KIND,
@@ -604,10 +720,16 @@ def programmatic_start_blocker(
     ).first()
     if activation_wait is None:
       return "restart"
-  pending_question = db.query(models.Chat.pending_question_id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).scalar()
+  if facts is None:
+    pending_question = db.query(models.Chat.pending_question_id).filter(
+      models.Chat.id == chat_id,
+      models.Chat.deleted_at.is_(None),
+    ).scalar()
+  else:
+    chat = facts.chat
+    pending_question = (
+      chat.pending_question_id if chat is not None and chat.deleted_at is None else None
+    )
   question_blocked = bool(
     pending_question is not None
     and (
@@ -617,11 +739,16 @@ def programmatic_start_blocker(
   )
   if question_blocked:
     return "owner_input"
-  if activation_wait is None and activation_barrier_wait_id(db, chat_id) is not None:
+  if activation_wait is None and (
+    activation_barrier_wait_id(db, chat_id) is not None if facts is None
+    else facts.activation_barrier
+  ):
     return "restart"
-  if _parked_until_for_chat(db, chat_id) is not None:
+  if (_parked_until_for_chat(db, chat_id) if facts is None
+      else _park_reset_time(_continuation_park(facts.latest_run))) is not None:
     return "provider_park"
-  if _restart_manual_hold_for_chat(db, chat_id):
+  if (_restart_manual_hold_for_chat(db, chat_id) if facts is None
+      else _is_restart_manual_hold(facts.latest_run)):
     return "manual_resume"
   # A parent's Stop holds a helper until someone resumes it. The parent's
   # answer to the helper's question is that resume, and the only one that
@@ -629,7 +756,8 @@ def programmatic_start_blocker(
   # by the idle sweep); it passes this hold and no other.
   if not explicit_helper_answer:
     from app.delegations import chat_stop_hold
-    if chat_stop_hold(db, chat_id) is not None:
+    if (chat_stop_hold(db, chat_id) is not None if facts is None
+        else held_at_stop_boundary(db, facts.delegation)):
       return "helper_stopped"
   return None
 
@@ -2416,11 +2544,14 @@ def _model_capacity_retry_count(db: Session, run: models.ChatRun) -> int:
   ).count()
 
 
-def _model_capacity_retry_exhausted(db: Session, run: models.ChatRun) -> bool:
-  """Bound automatic busy-model recovery to five attempts with backoff."""
-  return _model_capacity_retry_count(db, run) >= len(
-    MODEL_CAPACITY_RETRY_DELAYS
-  )
+def _model_capacity_retry_exhausted(
+  db: Session, run: models.ChatRun, *, retries: int | None = None,
+) -> bool:
+  """Bound automatic busy-model recovery to five attempts with backoff.
+  ``retries`` is ``_model_capacity_retry_count`` when already read."""
+  if retries is None:
+    retries = _model_capacity_retry_count(db, run)
+  return retries >= len(MODEL_CAPACITY_RETRY_DELAYS)
 
 
 def _auto_resume_recovery(
@@ -3753,6 +3884,39 @@ async def stop_chat(
   return ChatStopOutcome(stopped_any)
 
 
+async def interrupt_turn_for_guest(chat_id: str, db: Session = None) -> "ChatStopOutcome":
+  """A shared chat's guest pressed Stop. It ends only a turn that is live in
+  this process and is still guests' alone (`guest_may_stop`);
+  anything else (the owner's turn, a Goal's, a wait's, an app's, a parked or
+  resume-pending run, an idle chat) is left exactly as it is. Even then the
+  owner's Goal and queue are not held and her helpers and waits are not
+  cancelled; a question the turn asked is cancelled as the owner's Stop
+  would, so the turn can end."""
+  async with chat_queue.get_transition_lock(chat_id):
+    if not guest_may_stop(chat_id):
+      return ChatStopOutcome(False)
+    return await _stop_chat_for_locked(chat_id, db=db, interrupt_only=True)
+
+
+def guest_may_stop(chat_id: str) -> bool:
+  """Whether a guest's Stop would end the chat's turn: one running in this
+  process now that is still guests' alone. The writer marks a run guests'
+  messages started and clears the mark once anyone else's message is steered
+  into it (`ChatRun.started_by_guests`); a run tied to a Goal, at its start or
+  midway, is the owner's work."""
+  from app.database import SessionLocal
+  from app.run_state import latest_run
+
+  if not registry.get_handles(chat_id):
+    return False
+  with SessionLocal() as state_db:
+    current = latest_run(state_db, chat_id)
+    return bool(
+      current is not None and current.status == "running"
+      and current.started_by_guests and current.goal_id is None
+    )
+
+
 def _global_stop_targets() -> set[str]:
   """Every chat with live work in this process, for the global Stop sweep.
 
@@ -4068,8 +4232,16 @@ async def _stop_chat_for_locked(
   chat_id: str, db: Session = None, *,
   preserve_pending: bool = False,
   actor: str | None = None, actor_id: str | None = None,
+  interrupt_only: bool = False,
 ) -> ChatStopOutcome:
-  """Stop one chat while its per-chat lifecycle transition is exclusive."""
+  """Stop one chat while its per-chat lifecycle transition is exclusive.
+
+  ``interrupt_only`` (a shared chat's guest, `interrupt_turn_for_guest`)
+  ends the running turn and nothing else: no Goal hold (no actor), no queue
+  hold, and secret requests and linked activations stay; the turn's own live
+  question is cancelled as for any Stop, so the turn can end."""
+  if interrupt_only:
+    preserve_pending, actor, actor_id = True, None, None
   stopped_gen = current_run_generation(chat_id)
   # An earlier Stop already fenced this turn and handed it its final save; the
   # turn's terminal transition matches that record against its own generation
@@ -4138,7 +4310,7 @@ async def _stop_chat_for_locked(
   prepared = None
   try:
     prepared = await _await_ack(get_writer().submit(PrepareChatStop(
-      chat_id=chat_id, actor=actor, actor_id=actor_id,
+      chat_id=chat_id, actor=actor, actor_id=actor_id, keep_activations=interrupt_only,
     )))
   except Exception:
     _get_logger().warning(
@@ -4170,9 +4342,12 @@ async def _stop_chat_for_locked(
         "stop_chat_for: queue hold failed or timed out chat_id=%s — leaving "
         "the queue as it was", chat_id, exc_info=True,
       )
+  # A question the turn waits on is cancelled either way, or the turn could
+  # not end; a guest's Stop leaves the owner's secret requests alone.
   questions.cancel(chat_id)
-  from app import secure_inputs
-  secure_inputs.cancel_chat(chat_id)
+  if not interrupt_only:
+    from app import secure_inputs
+    secure_inputs.cancel_chat(chat_id)
   all_stopped = True
   escalated = False
   for handle in handles:
@@ -7197,6 +7372,7 @@ async def _run_chat_impl_with_db(
         db, chat_id, run_token or "",
       )
     )
+    from app.chat_authors import for_agent
     turn_message = next((
       message for message in reversed(
         transcript_rows.history(chat_row) if chat_row is not None else []
@@ -7208,7 +7384,8 @@ async def _run_chat_impl_with_db(
       turn_message=(
         turn_message
         if isinstance(turn_message, dict)
-        and turn_message.get("content") == raw_user_message
+        # Like with like: the stored row as the agent received it.
+        and for_agent(turn_message) == raw_user_message
         else None
       ),
     )
@@ -7247,6 +7424,14 @@ async def _run_chat_impl_with_db(
   # descendants through their delegated assignment instead of inheriting this block.
   if turn_reads.helper_context and room_project is None:
     user_message = f"{turn_reads.helper_context}\n\n{user_message}"
+
+  # A shared chat names its people every turn (chat_authors), so the agent
+  # knows who may write here after any resume, compaction or switch.
+  if run_policy is None and chat_id:
+    from app.chat_authors import people_note
+    people = people_note(db, chat_id)
+    if people:
+      user_message = f"{people}\n\n{user_message}"
 
   # Every agent but a confined app or project agent keeps its chat's note by
   # writing chat-note blocks in its reply text (app.silent_chat_note); its sink

@@ -323,58 +323,62 @@ def test_refresh_route_requires_auth(client):
   assert r.status_code in (401, 403)
 
 
-def test_refresh_route_calls_refresh_with_override(
-  client, auth, db, skills_dir, monkeypatch,
-):
-  from app import models
+def test_refresh_route_passes_the_apps_sources_through(client, auth, monkeypatch):
   from app.routes import skills as rs
 
-  app_row = models.App(
-    source_dir="/tmp/mobius-tests/skills",
-    name="Skills", description="", jsx_source="x", compiled_path="", slug="skills",
-  )
-  db.add(app_row)
-  db.commit()
-  db.refresh(app_row)
-  storage = Path(get_settings().data_dir) / "apps" / str(app_row.id)
-  storage.mkdir(parents=True, exist_ok=True)
-  (storage / "sources.json").write_text(json.dumps([_SRC]))
-
-  seen = {}
+  seen = []
 
   async def fake_refresh(force=False, sources=None):
-    seen["force"] = force
-    seen["sources"] = sources
+    seen.append((force, sources))
     return {"refreshed": True, "skills": 0, "generated_at": "t", "path": "p"}
 
   monkeypatch.setattr(rs.catalog_index, "refresh", fake_refresh)
-  r = client.post(
-    "/api/skills/catalog-index/refresh", headers=auth, json={"force": True},
+  sent = client.post(
+    "/api/skills/catalog-index/refresh", headers=auth, json={"force": True, "sources": [_SRC]},
   )
-  assert r.status_code == 200, r.text
-  assert r.json()["refreshed"] is True
-  assert seen["force"] is True
-  assert seen["sources"] == [_SRC]
+  plain = client.post("/api/skills/catalog-index/refresh", headers=auth, json={})
+  assert sent.status_code == plain.status_code == 200, sent.text
+  assert seen == [(True, [_SRC]), (False, None)]
 
 
-def test_sources_override_absent_or_malformed_is_none(db, monkeypatch):
-  from app import models
-  from app.routes import skills as rs
+def test_a_refresh_without_sources_scans_the_list_the_index_was_built_from(
+  skills_dir, monkeypatch,
+):
+  """An agent's refresh keeps the owner's own catalogs, even one whose label
+  would end an HTML comment."""
+  scanned = []
 
-  # No skills app row at all.
-  assert rs._catalog_sources_override(db) is None
+  async def scan(client, source):
+    scanned.append(source["repo"])
+    return {"source": source, "skills": [], "error": None}
 
-  app_row = models.App(
-    source_dir="/tmp/mobius-tests/skills",
-    name="Skills", description="", jsx_source="x", compiled_path="", slug="skills",
-  )
-  db.add(app_row)
-  db.commit()
-  db.refresh(app_row)
-  storage = Path(get_settings().data_dir) / "apps" / str(app_row.id)
-  storage.mkdir(parents=True, exist_ok=True)
-  (storage / "sources.json").write_text("{not json")
-  assert rs._catalog_sources_override(db) is None
+  monkeypatch.setattr(ci, "_scan_source", scan)
+  owned = {**_SRC, "repo": "owner/catalog", "label": "Mine --> <!-- x"}
+  asyncio.run(ci.refresh(force=True, sources=[owned]))
+  asyncio.run(ci.refresh(force=True))
+  assert scanned == ["owner/catalog", "owner/catalog"]
+  assert ci.remembered_sources(skills_dir / ci.INDEX_FILENAME)[0]["label"] == owned["label"]
+
+
+def test_the_longest_list_a_refresh_keeps_is_remembered(skills_dir):
+  longest = ci.normalize_sources([
+    {"repo": f"{'-' * 39}/{'-' * 98}{n:02}", "path": "-" * 200, "ref": "-" * 100, "label": "-" * 200} for n in range(12)])
+  assert len(longest) == ci._MAX_SOURCES
+  index = skills_dir / ci.INDEX_FILENAME
+  index.write_text(ci._source_list_line(longest) + "\n", encoding="utf-8")
+  assert ci.remembered_sources(index) == longest
+
+
+def test_a_refresh_without_any_known_list_scans_the_defaults(skills_dir, monkeypatch):
+  scanned = []
+
+  async def scan(client, source):
+    scanned.append(source["repo"])
+    return {"source": source, "skills": [], "error": None}
+
+  monkeypatch.setattr(ci, "_scan_source", scan)
+  asyncio.run(ci.refresh(force=True))
+  assert scanned == [s["repo"] for s in ci.normalize_sources(ci.CATALOG_SOURCES)]
 
 
 def test_refresh_fails_truncated_source_closed_as_error(skills_dir, monkeypatch):

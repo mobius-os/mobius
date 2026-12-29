@@ -279,3 +279,16 @@ test('what a chat holds when it opens is already still; what arrives later eases
     assert.ok(result.later.includes('queued'), 'a message queued later still eases in')
   } finally { await context.close() }
 })
+
+test('a row that needs the owner is one line, no taller than the rows around it', { skip }, async () => {
+  for (const width of [1280, 390]) {
+    const { context, page } = await open({ width, height: 700, waits: 1, recovery: true })
+    try {
+      await settled(page)
+      const height = selector => page.locator(selector).first().evaluate(node => node.getBoundingClientRect().height)
+      const action = await height('.chat__wait-card:has(> .chat__wait-action)')
+      const plain = await height('.chat__wait-card:not(:has(> .chat__wait-action))')
+      assert.ok(action <= plain + 1, `${width}px: ${action} beside ${plain}`)
+    } finally { await context.close() }
+  }
+})

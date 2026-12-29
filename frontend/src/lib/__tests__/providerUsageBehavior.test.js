@@ -18,8 +18,9 @@ import { providerExtraUsage, rowUsage, signInExpiryNotice } from '../../componen
 
 // Settings and its provider page rendered with real React and a seeded cache.
 const vite = await createSsrRenderServer()
-const { default: SettingsView, modelsForProvider, normalizeBackgroundAgents } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
-const { default: ProviderPage, backgroundModelEffort } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
+const { default: SettingsView } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
+const { default: ProviderPage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
+const { backgroundModelEffort, modelsForProvider, normalizeBackgroundAgents } = await vite.ssrLoadModule('/src/components/SettingsView/useBackgroundAgents.js')
 const { default: ProviderUsage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderUsage.jsx')
 const { default: BrainUsageButton } = await vite.ssrLoadModule('/src/components/ChatView/BrainUsageButton.jsx')
 const { default: ChatSettingsPanel } = await vite.ssrLoadModule('/src/components/ChatView/ChatSettingsPanel.jsx')
@@ -39,6 +40,17 @@ test('background model picker keeps the catalogue default through Settings proje
   assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'none'), 'none')
   assert.equal(backgroundModelEffort(providerEfforts, rows[0], 'none'), 'low')
   assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'max'), 'max')
+})
+
+test('a background model nobody chose is the server default, not the first one listed', () => {
+  const registry = { defaults: { codex: 'gpt-6.1-terra' }, providers: { codex: [
+    { id: 'gpt-6.3-astra' }, { id: 'gpt-6.1-terra' },
+  ] } }
+  const model = catalog => normalizeBackgroundAgents(null, 'codex', catalog)
+    .find(row => row.provider === 'codex').model
+  assert.equal(model(registry), 'gpt-6.1-terra')
+  // Before the list arrives nothing is named, so the server decides.
+  assert.equal(model(null), '')
 })
 
 test('reloading background agents honours the model effort default, never a synthetic medium', () => {

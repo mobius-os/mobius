@@ -897,8 +897,8 @@ test.describe('Touch navigation', () => {
       await openDrawer(page)
       const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
       await expect(navigation).toBeFocused()
-      // Recents leaves an untouched blank out, so a loaded list shows as empty.
-      await expect(navigation.getByText(holdList ? 'Loading recents…' : 'Nothing recent yet'))
+      // The Chats list leaves an untouched blank out, so a loaded list shows as empty.
+      await expect(navigation.getByText(holdList ? 'Loading chats…' : 'Nothing recent yet'))
         .toBeVisible()
       await navigation.getByRole('button', { name: 'New chat', exact: true }).click()
 

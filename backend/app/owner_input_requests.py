@@ -248,13 +248,19 @@ def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
 
 # What a GitHub approval says it will send or allow, in the platform's own
 # labels (routes/contribution_owner_grants), whenever it was asked.
-_SENDS_RE = re.compile(r"^(Asking|Note, exactly as posted|Test files added): ", re.MULTILINE)
+_SENDS_RE = re.compile(
+  r"^(Asking|Note, exactly as posted|Review, exactly as posted|Test files added|Screenshots added|Commits pushed"
+  r"|(?:Comment|Reply in review thread \d+|Description), (?:exactly as posted|as posted with screenshot links)"
+  r"|Title, exactly as posted): ",
+  re.MULTILINE)
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
-  """Whether the owner must see all of a request's context before a tick: a
-  GitHub approval that sends or allows something of its own."""
-  return bool(spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or ""))
+  """Whether the owner must see all of a request's context before a tick: an
+  installed app's approval (app_approvals), or a GitHub approval that sends or
+  allows something of its own."""
+  return bool(spec.get("app_approval")
+              or (spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or "")))
 
 
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1087,6 +1093,24 @@ def _forget_changed(session: Session, transaction) -> None:
     session.info.pop(_CHANGED_CHATS, None)
 
 
+def owner_approved(row: models.OwnerInputRequest) -> bool:
+  """Whether the owner chose this approval's first option, at the wording it has now."""
+  return (row.status == "answered" and row.answered_by in OWNER_APPROVERS
+          and row.answered_revision == row.revision and (row.answer_json or {}).get("selected") == ["0"])
+
+
+def stage_approval_spent(db: Session, row: models.OwnerInputRequest) -> bool:
+  """Use an answered approval once, in the caller's transaction; False when it already was.
+
+  The conditional write decides a race. A caller commits it before the action
+  it allows, so a lost response can never start that action a second time.
+  """
+  return db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_(None)).update(
+      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False) == 1
+
+
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
   """Completing an action this chat asked its owner to approve needs the
   owner's chosen option.
@@ -1208,9 +1232,14 @@ def _naive_utc(value: Any) -> Any:
 
 
 def _last_completed_turn_start(db: Session, chat_id: str) -> Any:
-  """When the chat's most recent successfully completed turn started."""
+  """When the chat's most recent successfully completed turn started.
+
+  A turn parked before its provider started also ends "completed", but no
+  agent saw what it carried, so it does not count.
+  """
   return _naive_utc(db.query(func.max(models.ChatRun.started_at)).filter(
     models.ChatRun.chat_id == chat_id, models.ChatRun.status == "completed",
+    models.ChatRun.provider_execution_admitted.is_not(False),
   ).scalar())
 
 
@@ -1801,6 +1830,50 @@ def requests_need_owner(requests: list[dict[str, Any]]) -> bool:
   return any(not entry.get("muted") for entry in requests)
 
 
+# How a barring card of an earlier release is named among a chat's open
+# request identities: its id is the chat's ``pending_question_id``.
+LEGACY_CARD_KIND = "question_card"
+
+
+def open_request_identities(db: Session, chats: list[models.Chat]) -> dict[str, list[dict[str, Any]]]:
+  """What `owner_requests` offers each of these chats, as identities only.
+
+  One read for every chat, oldest first per chat: each entry is ``{id, kind,
+  revision}`` (plus ``muted`` when the owner muted it), never a prompt,
+  context, option, answer or secret label. A chat whose barring card of an
+  earlier release is pending offers that card alone, as ``{id, kind:
+  "question_card", revision: None}``. ``chats`` carry ``id`` and
+  ``pending_question_id``; every chat gets a list.
+  """
+  out: dict[str, list[dict[str, Any]]] = {chat.id: [] for chat in chats}
+  unbarred = []
+  for chat in chats:
+    if chat.pending_question_id is not None:
+      out[chat.id].append({"id": chat.pending_question_id, "kind": LEGACY_CARD_KIND,
+                           "revision": None})
+    else:
+      unbarred.append(chat.id)
+  if not unbarred:
+    return out
+  rows = (
+    _shown_open(db)
+    .filter(models.OwnerInputRequest.chat_id.in_(unbarred))
+    .with_entities(models.OwnerInputRequest.id, models.OwnerInputRequest.chat_id,
+                   models.OwnerInputRequest.revision,
+                   models.OwnerInputRequest.shown_revision,
+                   models.OwnerInputRequest.muted_revision,
+                   models.OwnerInputRequest.spec_json)
+    .order_by(models.OwnerInputRequest.created_at.asc(), models.OwnerInputRequest.id.asc())
+    .all()
+  )
+  for row in rows:
+    out[row.chat_id].append({
+      "id": row.id, "kind": request_kind(row.spec_json),
+      "revision": row.revision, **({"muted": True} if is_muted(row) else {}),
+    })
+  return out
+
+
 def _entry(row: models.OwnerInputRequest, receipt: str | None,
            wait: models.ChatWait | None) -> dict[str, Any]:
   from app.owner_input_cards import restart_prompt
@@ -2378,12 +2451,23 @@ class AnswerInvalid(RequestError):
   code = "answer_invalid"
 
 
+class OwnerSessionRequired(RequestError):
+  """A guarded yes from a session that does not prove the owner's hand."""
+
+  code = "owner_session_required"
+
+  def __init__(self):
+    super().__init__(
+      "An app created this conversation, so approve this in your own signed-in Möbius. Nothing was sent."
+    )
+
+
 MAX_ANSWER_CHARS = 20_000
 
 
 def stage_owner_answers(
   db: Session, chat: models.Chat, items: Any, *, owner: bool, guest: bool = False,
-  files: dict[str, list[str]] | None = None,
+  owner_session: bool = False, files: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
   """Record answers to some of the chat's requests, all or none.
 
@@ -2398,10 +2482,16 @@ def stage_owner_answers(
   text or files is refused, so a reply never rides along with a grant. A participant other
   than the owner (``owner`` False) may answer only a question, and a
   shared-browser guest (``guest``, the submission's grant lineage) never
-  answers an edit mode request: it decides an installation setting. ``files``
+  answers an edit mode request, which decides an installation setting, nor an
+  approval used as the owner's own word: an app's or a GitHub action's. ``files``
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
-  secret takes none.
+  secret takes none. ``owner_session`` says the submission is the owner's own
+  signed-in shell (``deps.is_owner_typed_principal``). An app may show a
+  conversation it created in its own frame, so there a guarded pull-request
+  card takes a yes only from that shell (`OwnerSessionRequired`). It is refused
+  here, not when applied: erasing the app clears the chat's attribution, and a
+  stored yes would then pass for the owner's.
 
   Returns, per item, what the owner is reported to have answered (labels,
   text and file names, and the picked option ids as ``chosen``), in the
@@ -2425,6 +2515,10 @@ def stage_owner_answers(
   files = files or {}
   answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [])
              for row, item in zip(rows, items)]
+  if chat.created_by_app_id is not None and not owner_session and any(
+      row.spec_json.get("platform_status") and answer.get("selected") == ["0"]
+      for row, (answer, _settles) in zip(rows, answers)):
+    raise OwnerSessionRequired()
   reports = []
   for row, (answer, settles) in zip(rows, answers):
     field = (row.spec_json.get("fields") or [{}])[0]
@@ -2477,8 +2571,8 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid("a secret is entered through its own sealed form")
   if not owner and kind != QUESTION:
     raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
-  if guest and kind == EDIT_MODE:
-    raise AnswerInvalid("only the installation owner answers an edit_mode request")
+  if guest and (kind == EDIT_MODE or row.spec_json.get("app_approval") or row.spec_json.get("platform_status")):
+    raise AnswerInvalid(f"only the installation owner answers this {kind} request")
   if kind in _CHOICE_KINDS and len(selected) > 1:
     raise AnswerInvalid(f"{row.key!r}: {article(kind)} {kind} request takes exactly one option")
   if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):
@@ -2498,10 +2592,15 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
   return answer, kind not in _CHOICE_KINDS or bool(selected)
 
 
-def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
+def answers_message(reports: list[dict[str, Any]], *, owner: bool, by: dict | None = None) -> str:
   """The continuation's provider text: what was picked and what was typed,
-  apart, so typed text can never read as a choice."""
-  answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
+  apart, so typed text can never read as a choice. ``by`` names a shared
+  chat's guest who answered (chat_authors), never as the owner."""
+  from app.chat_authors import is_guest_author, name
+  if is_guest_author(by):
+    answerer = f"{name(by)}, a guest in this shared chat (not the owner),"
+  else:
+    answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
   lines = [f"{answerer} answered open requests:"]
   for report in reports:
     lines.append(f"- {report['key']} ({report['kind']}): {report['prompt']}")

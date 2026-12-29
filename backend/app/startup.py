@@ -317,6 +317,28 @@ def _remove_legacy_app_engine_homes(context: StartupContext) -> None:
     context.logger.info("removed legacy app engine homes: %s", ", ".join(removed))
 
 
+def _import_subagents_app_choices(context: StartupContext) -> None:
+  """Move the retired Subagents app's saved helper choices into Settings."""
+  import json
+
+  from app import models
+  from app.providers import import_subagents_app_choices
+
+  with SessionLocal() as db:
+    row = db.query(models.App.id).filter(
+      models.App.slug == "subagents", models.App.deleted_at.is_(None),
+    ).first()
+  if row is None:
+    return
+  saved = Path(context.settings.data_dir) / "apps" / str(row.id) / "config.json"
+  try:
+    config = json.loads(saved.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return
+  if import_subagents_app_choices(context.settings.data_dir, config):
+    context.logger.info("helper choices moved from the Subagents app into Settings")
+
+
 def _migrate_saved_theme(context: StartupContext) -> None:
   """Bring a saved theme.css forward before the theme is served.
 
@@ -494,6 +516,7 @@ def _read_restart_authorization(context: StartupContext) -> None:
 def _freeze_legacy_app_runtimes(context: StartupContext) -> None:
   """Freeze pre-isolation live files before any editing or scheduled work resumes."""
   from app.applied_app_runtime import (
+    adopt_accepted_creations,
     bootstrap_legacy_runtimes,
     migrate_accepted_service_contracts,
     migrate_legacy_job_declarations,
@@ -507,6 +530,7 @@ def _freeze_legacy_app_runtimes(context: StartupContext) -> None:
     service_count, service_warnings = migrate_accepted_service_contracts(db)
     job_count, job_warnings = migrate_legacy_job_declarations(db)
     warnings.extend(service_warnings)
+    warnings.extend(adopt_accepted_creations(db)[1])
     warnings.extend(job_warnings)
     for app in db.query(models.App).all():
       try:
@@ -955,6 +979,7 @@ DATABASE_STARTUP_TASKS = (
   StartupTask("read restart authorization", _read_restart_authorization),
   StartupTask("freeze legacy app runtimes", _freeze_legacy_app_runtimes),
   StartupTask("remove legacy app engine homes", _remove_legacy_app_engine_homes),
+  StartupTask("import Subagents app choices", _import_subagents_app_choices),
   StartupTask(
     "interrupt legacy read helpers",
     _interrupt_legacy_read_helpers,

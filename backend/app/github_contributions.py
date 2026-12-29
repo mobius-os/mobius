@@ -3188,17 +3188,6 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
     if urls:
       body = live["body"]
       native_witness = {"repo": repo_name, "native": True, "urls": urls}
-  if (live.get("title"), live.get("body")) != (title, body):
-    # The old text means the edit has not landed; sending it again is safe.
-    if (live.get("title"), live.get("body")) == old_text:
-      return pending("GitHub still shows the old PR text. Send the update again.")
-    return changed("The public PR text differs from the signed review.")
-  if remote_base.get("ref") != base:
-    # Only a successor's signed retarget can still be on its way; any other
-    # base is a positive conflict with the reviewed target.
-    if successor and remote_base.get("ref") == journal["old_base_branch"]:
-      return pending("The public PR has the reviewed head but not yet the reviewed base.")
-    return changed("The public PR targets a different base than the signed review.")
   terminal_merge = (
       live.get("state") == "closed"
       and isinstance(live.get("merged_at"), str) and live["merged_at"]
@@ -3209,11 +3198,29 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
       and not live.get("merged_at")
       and isinstance(live.get("closed_at"), str) and live["closed_at"]
   )
-  if branch_sha is not None and branch_sha != head_sha and not (terminal_merge or terminal_closed):
+  # A merged or closed PR takes no more updates, so nothing can still be on its way: its text and
+  # the tips of its branches are history. Its number, head and base still have to match. A create
+  # is found by its head alone, so there the text still tells its PR from an earlier closed one.
+  terminal = bool(terminal_merge or terminal_closed)
+  if (
+    not (terminal and action == "pr_update")
+    and (live.get("title"), live.get("body")) != (title, body)
+  ):
+    # The old text means the edit has not landed; sending it again is safe.
+    if (live.get("title"), live.get("body")) == old_text:
+      return pending("GitHub still shows the old PR text. Send the update again.")
+    return changed("The public PR text differs from the signed review.")
+  if remote_base.get("ref") != base:
+    # Only an open successor's signed retarget can still be on its way; any
+    # other base is a positive conflict with the reviewed target.
+    if successor and not terminal and remote_base.get("ref") == journal["old_base_branch"]:
+      return pending("The public PR has the reviewed head but not yet the reviewed base.")
+    return changed("The public PR targets a different base than the signed review.")
+  if branch_sha is not None and branch_sha != head_sha and not terminal:
     return changed("The public branch does not have the signed reviewed head.")
-  if branch_sha is None and not (terminal_merge or terminal_closed):
+  if branch_sha is None and not terminal:
     return unavailable("GitHub did not confirm the published branch or terminal PR.")
-  if successor:
+  if successor and not terminal:
     base_sha = branch_tip(repo_name, base)
     if base_sha is None:
       return unavailable("GitHub did not confirm the successor target-base tip.")
@@ -3232,7 +3239,7 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
   state = live.get("state")
   if state not in {"open", "closed"} or not isinstance(live.get("draft"), bool):
     return unavailable("GitHub returned an incomplete PR lifecycle.")
-  if state == "closed" and not (terminal_merge or terminal_closed):
+  if state == "closed" and not terminal:
     return unavailable("GitHub did not confirm an exact terminal PR identity.")
   if live.get("merged_at") and (state != "closed" or not _GIT_SHA.fullmatch(str(live.get("merge_commit_sha") or ""))):
     return changed("GitHub returned an inconsistent merge identity.")

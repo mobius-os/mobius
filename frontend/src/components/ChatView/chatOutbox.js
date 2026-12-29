@@ -375,13 +375,36 @@ export async function discardRejectedIntent(cid, owner = {}) {
 // introduce a second lock: the owner should see an honest uncertain outcome.
 async function withIdleReplayLock(mutate) {
   const locks = typeof navigator !== 'undefined' ? navigator.locks : null
-  if (!locks?.request) return { status: 'uncertain', reason: 'replay_lock_unavailable' }
+  if (!locks?.request) return withoutReplayLock()
   try {
     return await locks.request(OUTBOX_REPLAY_LOCK, { ifAvailable: true }, lock => (
       lock ? mutate() : { status: 'uncertain', reason: 'replay_busy' }
     ))
   } catch {
-    return { status: 'uncertain', reason: 'replay_lock_unavailable' }
+    return withoutReplayLock()
+  }
+}
+
+// No lock to take. Where this page cannot open the outbox at all (an embedded
+// chat's sandboxed frame, such as a shared chat's guest, has neither Web
+// Locks nor IndexedDB) it never kept a local copy and nothing here replays,
+// so the message is only the server's: say so, and the edit or cancel goes
+// straight to the server. Otherwise stay conservative as above.
+async function withoutReplayLock() {
+  return await outboxStoreOpens()
+    ? { status: 'uncertain', reason: 'replay_lock_unavailable' }
+    : { status: 'not_local' }
+}
+
+// Only a page that is allowed no storage at all is one that never kept a copy.
+// Any other failure may pass, so a copy may still be there.
+async function outboxStoreOpens() {
+  if (typeof indexedDB === 'undefined') return false
+  try {
+    await get('outbox-probe', store)
+    return true
+  } catch (error) {
+    return error?.name !== 'SecurityError'
   }
 }
 
@@ -534,7 +557,11 @@ export async function retireIntent(
   try {
     transition = await transitionIntentToRetired(key, { chatId, outcome, principalKey })
   } catch {
-    return false
+    // A page with no outbox at all (see withoutReplayLock) holds nothing to
+    // retire: nothing local can replay this message.
+    if (await outboxStoreOpens()) return false
+    retirementFences.delete(key)
+    return true
   }
   if (transition.state === 'absent') {
     retirementFences.delete(key)

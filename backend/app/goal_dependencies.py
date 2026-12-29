@@ -246,12 +246,16 @@ def selected_dependency_carrier(db, row):
   return identity, carrier
 
 
-def dependency_resume_blocker(db, row):
+def dependency_resume_blocker(db, row, *, facts=None):
+  """``facts`` (the waiting chat's ``chat.ChatLifecycleFacts``, for a
+  read-side projection only) replaces that chat's own lifecycle reads."""
   from app.chat import programmatic_start_blocker
   blocker = dependency_delivery_blocker(db, row)
   if blocker:
     return blocker
-  blocker = programmatic_start_blocker(db, row.waiting_chat_id)
+  if facts is not None and (facts.chat is None or facts.chat.id != row.waiting_chat_id):
+    facts = None
+  blocker = programmatic_start_blocker(db, row.waiting_chat_id, facts=facts)
   if blocker:
     return blocker
   _, carrier = selected_dependency_carrier(db, row)
@@ -262,7 +266,8 @@ def dependency_resume_blocker(db, row):
   return None
 
 
-def goal_dependency_handoffs(db, goal, *, include_foreign_context=True):
+def goal_dependency_handoffs(db, goal, *, include_foreign_context=True, facts=None):
+  """``facts`` is as for ``dependency_resume_blocker``."""
   from app.goal_dependency_sources import dependency_source_blocker
   from app.project_agent_access import holds_background_results
   # Work still under way has no result to hold yet, but its result will be.
@@ -274,7 +279,7 @@ def goal_dependency_handoffs(db, goal, *, include_foreign_context=True):
   result = []
   for row in rows:
     context = dependency_summary(db, row, include_foreign_context=include_foreign_context)
-    blocker = (dependency_resume_blocker(db, row) if row.resolved_at is not None
+    blocker = (dependency_resume_blocker(db, row, facts=facts) if row.resolved_at is not None
       else dependency_source_blocker(db, row) or held)
     if goal.status != "open":
       blocker = held or "goal_held" if goal.status == "stopped" else "goal_closed"

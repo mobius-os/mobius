@@ -345,19 +345,22 @@ def _open_deliverable_file(
 ) -> tuple[int, os.stat_result]:
   if Path(name).name != name or name in {".", ".."}:
     raise OSError("invalid generated-file path")
-  directory_fd = _open_directory(
-    _chat_root(data_dir, chat_id) / collection, create=False,
-  )
+  return open_regular_file(_chat_root(data_dir, chat_id) / collection / name)
+
+
+def open_regular_file(path: Path) -> tuple[int, os.stat_result]:
+  """Open one regular file at an absolute path, following no symlink in it."""
+  directory_fd = _open_directory(path.parent, create=False)
   file_fd = None
   try:
     file_fd = os.open(
-      name,
+      path.name,
       os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
       dir_fd=directory_fd,
     )
     info = os.fstat(file_fd)
     if not stat.S_ISREG(info.st_mode):
-      raise OSError("generated-file path is not a regular file")
+      raise OSError("not a regular file")
     return file_fd, info
   except Exception:
     if file_fd is not None:

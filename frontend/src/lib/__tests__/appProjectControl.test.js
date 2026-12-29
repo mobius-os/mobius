@@ -38,6 +38,13 @@ function runtimeView(row) {
   }
 }
 
+// An app that declares where its items and their editable sources are.
+const CREATIONS_APP = {
+  id: 9,
+  slug: 'boards',
+  contributes: { creations: { version: 1, records: 'items', sources: 'sources', open: 'item' } },
+}
+
 function harness({ projects = [], templates = [], created } = {}) {
   const calls = []
   const opened = []
@@ -181,9 +188,9 @@ test('template discovery exposes only this installed app and no private contract
   assert.deepEqual(h.opened, [])
 })
 
-test('Pages discovers only its own linked eligible sources, without source paths or app inventory', async () => {
+test('an app discovers only its own linked eligible creations, without source paths or app inventory', async () => {
   const h = harness()
-  h.options.app = { id: 9, slug: 'pages' }
+  h.options.app = CREATIONS_APP
   h.options.client.importSources = async () => response({ management: 'linked', apps: [{ id: 'secret' }], artifacts: [
     { id: 'site', name: 'Site', kind: 'artifact', catalog_app_id: 9, private: 'omit' },
     { id: 'foreign', name: 'Foreign', kind: 'artifact', catalog_app_id: 8 },
@@ -191,41 +198,45 @@ test('Pages discovers only its own linked eligible sources, without source paths
   assert.deepEqual(await handleAppProjectsRequest(h.options, { action: 'import-sources' }), [{ id: 'site', name: 'Site' }])
 })
 
-test('other apps cannot discover or import Pages sources even with a forged source id', async () => {
-  const h = harness()
-  h.options.client.importSources = () => { throw new Error('must not fetch') }
-  for (const action of ['import-sources', 'import-source']) {
-    await assert.rejects(handleAppProjectsRequest(h.options, { action, sourceId: 'site' }), /unavailable to this app/)
+test('an app that declares no creations sources cannot discover or import any, even with a forged id', async () => {
+  const listOnly = { creations: { version: 1, records: 'items', open: 'item' } }
+  for (const app of [undefined, { id: 9, slug: 'pages' }, { id: 9, slug: 'boards', contributes: listOnly }]) {
+    const h = harness()
+    if (app) h.options.app = app
+    h.options.client.importSources = () => { throw new Error('must not fetch') }
+    for (const action of ['import-sources', 'import-source']) {
+      await assert.rejects(handleAppProjectsRequest(h.options, { action, sourceId: 'site' }), /unavailable to this app/)
+    }
   }
 })
 
 test('an old copy-import server exposes no eligible sources and cannot be invoked', async () => {
   const h = harness()
-  h.options.app = { id: 9, slug: 'pages' }
+  h.options.app = CREATIONS_APP
   h.options.client.importSources = async () => response({ artifacts: [{ id: 'site', kind: 'artifact', catalog_app_id: 9 }] })
   h.options.client.importSource = () => { throw new Error('must not import') }
   assert.deepEqual(await handleAppProjectsRequest(h.options, { action: 'import-sources' }), [])
   await assert.rejects(handleAppProjectsRequest(h.options, { action: 'import-source', sourceId: 'site' }), /server update/)
 })
 
-test('Pages imports its eligible source and opens the linked Project, exposing only the narrow result', async () => {
+test('an app imports its eligible creation and opens the linked Project, exposing only the narrow result', async () => {
   const linked = project({ id: 'linked', template: { id: 'website', imported_from: { management: 'linked', kind: 'artifact', id: 'site' } } })
   const h = harness({ projects: [linked] })
-  h.options.app = { id: 9, slug: 'pages' }
+  h.options.app = CREATIONS_APP
   h.options.client.importSources = async () => response({ management: 'linked', artifacts: [{ id: 'site', kind: 'artifact', catalog_app_id: 9 }] })
   h.options.client.importSource = async body => { h.calls.push(body); return response(linked) }
   assert.deepEqual(await handleAppProjectsRequest(h.options, { action: 'import-source', sourceId: 'site', kind: 'app' }), runtimeView(linked))
-  assert.deepEqual(h.calls, [{ kind: 'artifact', source_id: 'site' }])
+  assert.deepEqual(h.calls, [{ kind: 'artifact', source_id: 'site', catalog_app_id: 9 }])
   assert.deepEqual(h.opened, [linked])
 })
 
-test('a completed Pages import opens from its receipt without needing the Projects list', async () => {
+test('a completed creation import opens from its receipt without needing the Projects list', async () => {
   const linked = project({
     id: 'linked',
     template: { id: 'website', imported_from: { management: 'linked', kind: 'artifact', id: 'site' } },
   })
   const h = harness()
-  h.options.app = { id: 9, slug: 'pages' }
+  h.options.app = CREATIONS_APP
   h.options.client.importSources = async () => response({
     management: 'linked', artifacts: [{ id: 'site', kind: 'artifact', catalog_app_id: 9 }],
   })
@@ -241,7 +252,7 @@ test('a completed Pages import opens from its receipt without needing the Projec
 
 test('already-managed or foreign sources are hidden and stale import actions cannot mutate', async () => {
   const h = harness()
-  h.options.app = { id: 9, slug: 'pages' }
+  h.options.app = CREATIONS_APP
   h.options.client.importSources = async () => response({ management: 'linked', artifacts: [{ id: 'foreign', kind: 'artifact', catalog_app_id: 8 }] })
   h.options.client.importSource = () => { throw new Error('must not import') }
   assert.deepEqual(await handleAppProjectsRequest(h.options, { action: 'import-sources' }), [])
@@ -251,10 +262,10 @@ test('already-managed or foreign sources are hidden and stale import actions can
   assert.deepEqual(h.opened, [])
 })
 
-test('Pages never opens a copied or mismatched import result', async () => {
+test('an app never opens a copied or mismatched import result', async () => {
   for (const imported_from of [{ kind: 'artifact', id: 'site' }, { management: 'linked', kind: 'app', id: 'site' }]) {
     const h = harness()
-    h.options.app = { id: 9, slug: 'pages' }
+    h.options.app = CREATIONS_APP
     h.options.client.importSources = async () => response({ management: 'linked', artifacts: [{ id: 'site', kind: 'artifact', catalog_app_id: 9 }] })
     h.options.client.importSource = async () => response(project({ id: 'wrong', template: { id: 'website', imported_from } }))
     await assert.rejects(handleAppProjectsRequest(h.options, { action: 'import-source', sourceId: 'site' }), /did not return a linked/)

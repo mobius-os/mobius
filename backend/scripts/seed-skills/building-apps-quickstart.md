@@ -153,6 +153,16 @@ What the kit has (props are in `/data/platform/frontend/src/appkit/README.md`):
   one that renders it), `Banner`, `Alert`, `Spinner`,
   `Skeleton`, `ProgressBar`, `EmptyState`, `ErrorState`, `LoadingState`.
 
+What a tap does decides which control it is:
+
+- it changes which items the list right below shows, or their order: a filter
+  bubble (`app-component-shapes.md` §8a; the kit has no part for it);
+- it opens another page or view of the app: a text tab (`Tabs`);
+- it does something: a compact button as wide as its label (`Button`);
+- it changes a setting: a `Switch` for on or off, a `SegmentedControl` for two
+  values, a `Select` for three or more. The kit's `Select` draws its own arrow; a
+  plain `<select>` shows the browser's against the right edge.
+
 Use a kit part wherever one fits; do not rebuild a header, button, search
 field, list row, tab bar, sheet or toast by hand. Write your own markup and
 CSS only for what makes the app itself: the board, the chart, the game, the
@@ -188,9 +198,10 @@ labels readable in both modes:
 - Status text may use `--danger-text`, `--green-text` or `--warning-text`;
   each reads on `--bg`, `--surface` and `--surface-2`.
 - Purple marks a detail, never an area. A primary button uses `--btn-fill`
-  (hover `--btn-fill-hover`, edge `--btn-edge`) with a bold `--text` label; a
-  selected row, tab or chip uses `--sel-fill` plus weight or a check; a focused
-  field `--focus-edge`; a screen's one main action may be the inverted
+  (hover `--btn-fill-hover`, edge `--btn-edge`) with a semibold `--text` label; a
+  selected row or tab uses `--sel-fill` plus weight or a check, a selected
+  filter bubble is inverted (`app-component-shapes.md` §8a); a focused field
+  `--focus-edge`; a screen's one main action may be the inverted
   `--strong-fill`/`--strong-fg`. Give each a base fallback, such as
   `var(--btn-fill, var(--surface-2))` or `var(--strong-fill, var(--text))`.
 - A count badge uses `--accent-fill`; danger and success fills use

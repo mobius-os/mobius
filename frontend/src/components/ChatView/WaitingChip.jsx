@@ -58,7 +58,7 @@ export function WaitCard({
       title={`${presentation.condition} — ${presentation.summary}`}
       text={presentation.condition}
       meta={presentation.summary}
-      stateLabel={waitNeedsOwner(wait) ? 'Needs you' : 'Waiting'}
+      needsYou={waitNeedsOwner(wait)}
       // Recovery needs the owner, so it stays on the collapsed line. Stopping
       // is the row's ×, which acts only on a second tap.
       action={recoveryAction}
@@ -140,17 +140,20 @@ function HandoffSummary({ label, open, onToggle }) {
   )
 }
 
-function ResourceCard({ resourcePause, handoff, expanded, onToggle, onRevealRecovery }) {
+function ResourceCard({ resourcePause, handoff, expanded, onToggle, onRevealRecovery, onRevealQuestion }) {
   const presentation = resourcePausePresentation(resourcePause, handoff)
+  // The link leads to what the owner has to do: the open question, or the
+  // saved recovery card.
+  const [label, reveal] = presentation.answerNeeded ? ['View question', onRevealQuestion] : ['View recovery', onRevealRecovery]
   return (
     <WaitingCard
       expanded={expanded}
       onToggle={onToggle}
       ariaLabel="resource handoff details"
-      action={presentation.manual && onRevealRecovery ? { label: 'View recovery', onClick: onRevealRecovery } : null}
-      stateLabel={presentation.manual ? 'Needs you' : 'Waiting'}
-      title={`${presentation.summary} — ${presentation.next}`}
-      text={presentation.summary}
+      action={presentation.manual && reveal ? { label, onClick: reveal } : null}
+      needsYou={presentation.manual}
+      title={[presentation.cause, presentation.next].filter(Boolean).join(' — ')}
+      text={presentation.rowText}
       meta={presentation.next}
       rows={[
         { label: 'Waiting on', value: presentation.pressure },
@@ -200,6 +203,7 @@ export default memo(function WaitingChip({
   chatId,
   onCancel,
   onRevealRecovery,
+  onRevealQuestion,
 }) {
   // Rows move to a new parent when the stack folds into its summary or a row
   // changes group, and React remounts a row whose parent changed. So what the
@@ -252,6 +256,7 @@ export default memo(function WaitingChip({
             resourcePause={resourcePause}
             handoff={handoff}
             onRevealRecovery={onRevealRecovery}
+            onRevealQuestion={onRevealQuestion}
             expanded={!!opened.resource}
             onToggle={() => toggle('resource')}
           />

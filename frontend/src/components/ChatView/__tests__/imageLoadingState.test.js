@@ -9,15 +9,7 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 const location = { origin: 'http://localhost', href: 'http://localhost/shell/' }
 globalThis.window = { location, innerWidth: 900, innerHeight: 800 }
 globalThis.location = location
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [{
-    name: 'dompurify-ssr-stub', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-    load: id => id === '\0dompurify-stub'
-      ? 'export default { sanitize: value => String(value) }' : null,
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { ExpandableImage } = await vite.ssrLoadModule('/src/components/ChatView/markdown/InlineContent.jsx')
 const href = '/api/chats/image-fixture/media/preview.png'

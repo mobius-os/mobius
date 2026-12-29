@@ -42,7 +42,7 @@ export function shellRead(path) {
   if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
   if (/\/compact-progress$/.test(path)) return json({ progress: null })
   if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
-  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
+  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps', '/api/apps/schedules'].includes(path)) return json([])
   if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
   if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
   if (path === '/api/ready') return json({ ready: true, boot_id: 'boot-1' })

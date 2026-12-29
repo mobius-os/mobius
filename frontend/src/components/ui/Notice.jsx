@@ -4,12 +4,12 @@ import { CheckCircle, ExclamationMarkCircle, InfoCircle, Warning } from '@openai
 /**
  * Notice: the shell's one status card (see Notice.css for the look).
  *
- * Four tones, one shape: an icon in the tone's colour, a title in the tone's
- * text colour, the message in plain text, a whole thin outline and a light
- * wash of the tone. Never a coloured side stripe.
+ * Four tones, one shape: a neutral card like every other, its title and
+ * message in plain text, and an icon in the tone's colour. Only the icon is
+ * coloured: never the title, the outline, the fill or a side stripe.
  *
  *   error    something failed               --danger
- *   warning  needs attention, nothing lost  --warning-fill (text: --warning-text)
+ *   warning  needs attention, nothing lost  --warning-fill
  *   success  done, restored                 --green
  *   info     waiting, queued, paused        --accent
  *
