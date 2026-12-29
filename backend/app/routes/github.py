@@ -3709,6 +3709,8 @@ async def submit_contribution(
         publication_stage=(
           body.publication_stage if body is not None else "draft"
         ),
+        # A set card names no branch, so its push may only create one.
+        new_branch_only=body is not None and body.set_card is not None,
         attempt_event=attempt_owner.event,
         prior_attempt_phase=attempt_owner.replay_phase(),
         prior_attempt_receipt=attempt_owner.receipt(),

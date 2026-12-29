@@ -464,7 +464,12 @@ still needs green checks on the exact head and a passing review of that head
 (an approval by another account with write access or, while the pull request
 is in this conversation's own review run, that run's all-clear) with no
 outstanding change request; a push needs the prepared change's review all
-clear for its exact head and diff.
+clear for its exact head and diff. The tick fixes everything else about a
+prepared pull request: its repository, branch, title, description, labels and
+screenshots must stay as they were when you asked, and its branch must not
+exist on GitHub yet; it may open as a draft or ready for review. An update
+under the card sends code only: a changed title, description, label or
+screenshot, or a branch replaced after its parent merged, needs its own approval.
 
 1. Read the current PR head. POST to `/api/github/pulls/status-approval` with
    `{"action":"close","payload":{"repo":"owner/repo","number":123,"head_sha":"<full SHA>"}}`.

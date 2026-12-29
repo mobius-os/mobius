@@ -144,7 +144,7 @@ export function PullSetRecord({ entry, textId }) {
     api.github.pullSet(request.id)
       .then(response => jsonOrThrow(response, 'Could not read the set card'))
       .then(result => { if (live) setView(result) })
-      .catch(error => { if (live) setUnread(error?.status !== 403) })
+      .catch(error => { if (live) setUnread(!(error?.status < 500)) })
     return () => { live = false }
   }, [approved, request.id])
   const stop = async () => {

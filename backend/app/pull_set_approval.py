@@ -67,6 +67,10 @@ UNTICK = "Untick any you want to leave out."
 ALLOWS = ("This allows the agent to: ask for reviews; push reviewed fixes; merge each one once its review and "
           "checks pass.")
 ENDS = "Ends when all are merged or closed, or after 7 days."
+SHAPE_CHANGED = ("This pull request's repository, branch, title, description, labels or screenshots changed after the "
+                 "owner approved it on the set card. Nothing was sent. Restore them, or ask for its own approval.")
+WORDS_CHANGE = ("This update also changes the pull request's title, description, labels or screenshots, which a set card "
+                "does not allow. Nothing was sent. Send the code alone, or ask for its own approval.")
 OPTIONS = [{"label": "Approve these pull requests"}, {"label": "Not now"}]
 
 # Why a card no longer allows anything, in the owner's and the agent's words.
@@ -242,13 +246,13 @@ def _row_for_record(card, app_id: int, record_id: str) -> dict | None:
 
 
 def deciding_card(db: Session, chat_id: str, listed) -> object | None:
-  """The newest set card the owner approved in this chat that lists this pull request (``listed(card)``).
+  """The newest set card the owner answered in this chat that lists this pull request (``listed(card)``).
 
   Newest wins for each pull request it lists, ticked or not: a later card that
-  leaves it out ends it, one that ticks it covers it. A card asked later but
-  not approved (open, Not now, withdrawn) decides nothing.
+  leaves it out, or that they answered Not now, ends it; one that ticks it
+  covers it. A later card still open, or withdrawn, decides nothing.
   """
-  return next((card for card in _set_cards(db, chat_id) if _approved(card) is None and listed(card)), None)
+  return next((card for card in _set_cards(db, chat_id) if _approved(card) in (None, "declined") and listed(card)), None)
 
 
 def _require_covered(db: Session, card, row: dict | None, listed, name: str) -> dict:
@@ -352,8 +356,42 @@ def _new_pull_repo(record: dict) -> str | None:
     return None
 
 
+def _public_words(record: dict) -> dict:
+  """What a prepared pull request shows on GitHub beside its code: title, description, labels, screenshots.
+  Raises ContributionSubmitError when GitHub could not publish it exactly."""
+  from app import contribution_screenshots, github_contributions
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  title, body = github_contributions._exact_reviewed_pr_text(record)
+  return {"title": title, "body": body, "labels": github_contributions._reviewed_pr_labels(plan),
+          "screenshots": contribution_screenshots.plan_entries(plan)}
+
+
+def _approved_shape(record: dict) -> str:
+  """Digest of what the owner's tick fixes about a prepared new pull request: its repository, branch and public
+  words. The record file is the agent's to write, so the push compares this; only its reviewed code may move on."""
+  from app import owner_grants
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  return owner_grants.sha256_json({"repo": str(_new_pull_repo(record)).lower(),
+                                   "branch": plan.get("branch") or record.get("branch"), **_public_words(record)})
+
+
+def _require_code_only(record: dict, live: dict) -> None:
+  """An update under a set card pushes reviewed code to the pull request's own branch and changes nothing else."""
+  from app import github_contributions
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  if isinstance(plan.get("successor"), dict):
+    raise HTTPException(403, "This update replaces the branch after its parent merged, which a set card does not "
+                             "allow. Nothing was sent.")
+  words = _public_words(record)
+  on_it = {str(label.get("name") or "").casefold() for label in live.get("labels") or [] if isinstance(label, dict)}
+  if ((words["title"], words["body"]) != github_contributions._reviewed_existing_pr_metadata(record)
+      or words["screenshots"] or any(label.casefold() not in on_it for label in words["labels"])):
+    raise HTTPException(403, WORDS_CHANGE)
+
+
 async def _prepared_row(db: Session, record_id: str) -> dict:
   from app import fs_locks
+  from app.contribution_errors import ContributionSubmitError
   from app.routes import contribution_owner_grants as sheets
   from app.routes import github as publication
   app = sheets._contribute_install(db)
@@ -367,8 +405,12 @@ async def _prepared_row(db: Session, record_id: str) -> dict:
   if repo is None or record.get("status") != "prepared":
     raise HTTPException(409, f"Contribute record {record_id} is not a prepared new pull request. Name an open "
                              "pull request by its repo and number. Nothing was asked.")
-  return {"repo": repo, "number": None, "title": _title(record.get("title")),
-          "changes": sheets._stat_changes(plan.get("diff_stat")), "app_id": app.id, "record_id": record_id}
+  try:
+    title, shape = _public_words(record)["title"], _approved_shape(record)
+  except ContributionSubmitError as exc:
+    raise HTTPException(409, f"{exc.message} Nothing was asked.") from exc
+  return {"repo": repo, "number": None, "title": _title(title), "changes": sheets._stat_changes(plan.get("diff_stat")),
+          "app_id": app.id, "record_id": record_id, "shape": shape}
 
 
 def _identity(row: dict) -> tuple:
@@ -528,8 +570,10 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
   (its expected_record), so what is checked here is what is sent. The caller
   is this conversation's live top-level agent; the card covers the pull
   request: for a new one, the row naming this exact record, not opened yet,
-  and still going to the repository that row showed the owner;
-  for an update, the row whose pull request the record updates. The record's
+  with the repository, branch and public words it had when the owner was asked
+  (the caller also has the push create that branch, never move one); for an
+  update, the row whose pull request the record updates, changing its code
+  only. The record's
   review is all clear for its exact head and diff, and the connected account
   is the card's. Returns ``{id, row}`` for the caller's audit.
   """
@@ -547,8 +591,12 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
                                "Nothing was sent.")
     covered = _require_covered(db, card, row, lambda other: _row_for_record(other, app_id, record_id) is not None,
                                f"Contribute record {record_id}")
-    if str(_new_pull_repo(record)).lower() != row["repo"].lower():
-      raise HTTPException(403, f"The owner approved this prepared pull request for {row['repo']}. Nothing was sent.")
+    try:
+      changed = _approved_shape(record) != row["shape"]
+    except ContributionSubmitError as exc:
+      raise HTTPException(409, f"{exc.message} Nothing was sent.") from exc
+    if changed:
+      raise HTTPException(403, SHAPE_CHANGED)
   else:
     try:
       repo, number, _head_repository, _branch = publication._prepared_existing_pr_target(record)
@@ -556,6 +604,10 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
       raise HTTPException(409, exc.message) from exc
     covered = _require_covered(db, card, _row_for_pull(card, repo, number),
                                lambda other: _row_for_pull(other, repo, number) is not None, f"{repo}#{number}")
+    try:
+      _require_code_only(record, await asyncio.to_thread(_read, f"repos/{repo}/pulls/{number}"))
+    except ContributionSubmitError as exc:
+      raise HTTPException(409, exc.message) from exc
   actor = await connected_actor()
   if str(actor.get("id") or "") != card.spec_json[SPEC_FIELD].get("actor_id"):
     raise HTTPException(403, ACCOUNT_CHANGED)

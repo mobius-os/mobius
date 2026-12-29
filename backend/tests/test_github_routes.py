@@ -9820,12 +9820,8 @@ def test_direct_stack_layer_pushes_upstream_and_uses_reviewed_base(
   assert not any(call[:2] == ("repo", "fork") for call in gh_calls)
 
 
-@pytest.mark.parametrize("upstream_repo", ["octocat/app-demo", "mobius-os/app-demo"])
-def test_push_permission_uses_same_repo_branch_without_fork(
-  tmp_path, monkeypatch, upstream_repo,
-):
-  from app.routes.github import _submit_prepared_pr
-
+def _submittable_to_own_repository(tmp_path, monkeypatch, upstream_repo, public_tip=None):
+  """A new pull request ready to send where the account can push; the pushes and gh calls it makes."""
   _write_token(login="octocat")
   repo = tmp_path / "owner-repo"
   (repo / ".git").mkdir(parents=True)
@@ -9927,7 +9923,7 @@ def test_push_permission_uses_same_repo_branch_without_fork(
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
   monkeypatch.setattr(
     "app.github_contribution_git._authoritative_upstream_branch_sha",
-    lambda *_args, **_kwargs: None,
+    lambda *_args, **_kwargs: public_tip,
   )
   monkeypatch.setattr(
     "app.github_contributions._confirm_existing_pr_update",
@@ -9935,6 +9931,17 @@ def test_push_permission_uses_same_repo_branch_without_fork(
       f"https://github.com/{upstream_repo}/pull/74", "draft",
     ),
   )
+  return record, diff_path, pushes, gh_calls
+
+
+@pytest.mark.parametrize("upstream_repo", ["octocat/app-demo", "mobius-os/app-demo"])
+def test_push_permission_uses_same_repo_branch_without_fork(
+  tmp_path, monkeypatch, upstream_repo,
+):
+  from app.routes.github import _submit_prepared_pr
+
+  record, diff_path, pushes, gh_calls = _submittable_to_own_repository(tmp_path, monkeypatch, upstream_repo)
+  branch, head = record["branch"], record["plan"]["head_sha"]
 
   url, number, patch = _submit_prepared_pr(record, diff_path)
 
@@ -9949,6 +9956,24 @@ def test_push_permission_uses_same_repo_branch_without_fork(
   create = next(call for call in gh_calls if call[:2] == ("pr", "create"))
   assert create[create.index("-H") + 1] == branch
   assert create[-2:] == ("--base", "main")
+
+
+@pytest.mark.parametrize(("public_tip", "sent"), [(None, True), ("a" * 40, True), ("e" * 40, False)])
+def test_a_new_branch_only_push_never_moves_an_existing_branch(tmp_path, monkeypatch, public_tip, sent):
+  """An approval that names no branch may create one, or repeat its own exact push."""
+  from app.routes.github import _submit_prepared_pr
+
+  record, diff_path, pushes, gh_calls = _submittable_to_own_repository(
+    tmp_path, monkeypatch, "octocat/app-demo", public_tip)
+  if sent:
+    assert _submit_prepared_pr(record, diff_path, new_branch_only=True)[1] == 74
+    assert len(pushes) == 1
+    return
+  with pytest.raises(ContributionSubmitError) as refused:
+    _submit_prepared_pr(record, diff_path, new_branch_only=True)
+  assert refused.value.code == "branch_exists"
+  assert pushes == [] and not any(call[:2] == ("pr", "create") for call in gh_calls)
+
 
 def _reviewed_metadata_update() -> dict:
   repo_path = (

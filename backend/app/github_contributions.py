@@ -4465,6 +4465,7 @@ def _submit_prepared_pr(
   prior_attempt_phase: str | None = None,
   prior_attempt_receipt: dict | None = None,
   source_preflight: Callable[[dict], str] | None = None,
+  new_branch_only: bool = False,
 ) -> tuple[str, int | None, dict]:
   if not shutil.which("git") or not shutil.which("gh"):
     raise ContributionSubmitError(
@@ -4861,6 +4862,13 @@ def _submit_prepared_pr(
       actual = _git_ops._authoritative_upstream_branch_sha(
         repo, head_repository, branch,
       )
+      if new_branch_only and actual not in (None, push_source_sha):
+        # Absent, the push leases on absence, so one created meanwhile stands too.
+        # Already at this exact commit (an earlier try got that far), nothing moves.
+        raise ContributionSubmitError(
+          f"{head_repository} already has a branch named {branch}, and this approval may only create one. "
+          "Nothing was pushed.", record_patch=record_patch, code="branch_exists",
+        )
       if prior_push_request is not None:
         if prior_push_request.get("head_repository") != head_repository:
           raise ContributionSubmitError(

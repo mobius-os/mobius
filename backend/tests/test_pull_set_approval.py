@@ -431,9 +431,12 @@ def test_the_newest_approved_card_decides_for_each_pull_request_it_lists(github)
   assert detail(step(github, "request-review", 18, newer, extra={"reviewers": ["sam"]})).startswith(
     "The owner left")
   assert step(github, "request-review", 19, newer, extra={"reviewers": ["sam"]}).status_code == 200
-  # A newer card that is never approved decides nothing.
-  ask_card(github, 17)
+  # A newer card decides nothing while it is open; answered Not now, it ends the older one's cover.
+  open_card = ask_card(github, 17)
   assert step(github, "request-reviewers", 17, older, extra={"reviewers": ["sam"]}).status_code == 200
+  answer(github, open_card, choice=cards.NOT_NOW)
+  refused = step(github, "request-review", 17, older, extra={"reviewers": ["sam"]})
+  assert refused.status_code == 403 and "newer set card" in detail(refused)
   assert github.gh.steps == [("request-review", 17), ("request-review", 19), ("request-reviewers", 17)]
 
 
@@ -627,16 +630,31 @@ def test_a_push_needs_the_card_to_cover_this_record(github, prepared, monkeypatc
   assert calls == []
 
 
-def test_a_push_goes_only_to_the_repository_the_owner_saw(github, prepared, monkeypatch):
-  """The record file is the agent's to write; the card names where its pull request opens."""
-  def retarget(record):
-    record["repo"] = record["plan"]["repo"] = "someone/elsewhere"
+@pytest.mark.parametrize("changed", [
+  {"repo": "someone/elsewhere"}, {"branch": "main"}, {"title": "Something else"}, {"body_draft": "Other words."},
+  {"labels": ["bug"]}, {"screenshots": [{"name": "a.png", "sha256": "f" * 64}]}])
+def test_a_new_pull_request_opens_only_as_the_owner_approved_it(github, prepared, monkeypatch, changed):
+  """The record file is the agent's to write; the tick fixes where it opens and every public word."""
+  def rewrite(record):
+    record["plan"].update(changed)
+    record.update({key: value for key, value in changed.items() if key in ("repo", "branch", "title")})
 
-  _rewrite_record(prepared.app_id, "set-new", retarget)
+  _rewrite_record(prepared.app_id, "set-new", rewrite)
   calls = _forbid_publication_work(monkeypatch)
   response = submit(github, prepared)
-  assert response.status_code == 403 and "for mobius-os/app-demo" in detail(response)
+  assert response.status_code == 403 and detail(response) == cards.SHAPE_CHANGED
   assert calls == []
+
+
+def test_a_push_under_a_set_card_is_limited_to_a_new_branch(github, prepared, monkeypatch):
+  _allow_synthetic_source_provenance(monkeypatch)
+  monkeypatch.setattr(github_routes, "_assert_personal_publication_source", lambda *_a, **_k: None)
+  monkeypatch.setattr(github_routes, "_record_pending_equivalence_locked", lambda *_a, **_k: asyncio.sleep(0))
+  asked = []
+  monkeypatch.setattr(github_routes, "_submit_prepared_pr", lambda *_a, **k: asked.append(k["new_branch_only"]) or (
+    "https://github.com/mobius-os/app-demo/pull/77", 77, {}))
+  assert submit(github, prepared).status_code == 200
+  assert asked == [True]
 
 
 def test_a_set_card_never_switches_on_following(github, prepared, monkeypatch):
@@ -674,6 +692,24 @@ def test_an_update_pushes_only_to_a_ticked_open_pull_request(github, owner_token
   covered = asyncio.run(cards.require_push_approved(github.db, agent, ticked, app_id=app_id,
                                                     record_id="set-update", record=record))
   assert covered == {"id": ticked, "row": "p2"}
+  # The tick allows code: words, labels, screenshots or a replaced branch need their own approval.
+  for change, refusal in ((lambda r: r["plan"].update(title="Another title"), cards.WORDS_CHANGE),
+                          (lambda r: r["plan"].update(body_draft="Other words."), cards.WORDS_CHANGE),
+                          (lambda r: r["plan"].update(labels=["bug"]), cards.WORDS_CHANGE),
+                          (lambda r: r["plan"].update(screenshots=[{"name": "a.png"}]), cards.WORDS_CHANGE),
+                          (lambda r: r["plan"].update(successor={"old_head_sha": SHA}), "replaces the branch")):
+    altered = copy.deepcopy(record)
+    change(altered)
+    with pytest.raises(HTTPException) as refused:
+      asyncio.run(cards.require_push_approved(github.db, agent, ticked, app_id=app_id, record_id="set-update",
+                                              record=altered))
+    assert refused.value.status_code == 403 and refusal in refused.value.detail
+  # A label the pull request already carries is no change.
+  github.gh.pulls[("mobius-os/app-demo", 58)]["labels"] = [{"name": "Bug"}]
+  labelled = copy.deepcopy(record)
+  labelled["plan"]["labels"] = ["bug"]
+  assert asyncio.run(cards.require_push_approved(github.db, agent, ticked, app_id=app_id, record_id="set-update",
+                                                 record=labelled)) == covered
 
 
 def approved_rows(env, *pulls):
