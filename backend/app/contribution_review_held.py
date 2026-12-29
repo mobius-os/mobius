@@ -31,14 +31,20 @@ def mark(item: dict, proposes_verdict: bool) -> dict:
   return {"held_back": True} if held else {}
 
 
-def not_posted_reply(reason: str, reviewed_head: str, current_head: str | None) -> dict:
+# Where the owner sends a held-back review: Contribute's button for its own runs, the run's chat card for a core run.
+SEND_IN_CONTRIBUTE = "They can send the review from Contribute with Post it anyway."
+SEND_ON_CARD = ("They can still send it: ask once with its held-verdict card (github-workflows, \"Chat-approved "
+                "actions\"), which only saves it as a proposal for its own verdict card.")
+
+
+def not_posted_reply(reason: str, reviewed_head: str, current_head: str | None, *, core: bool = False) -> dict:
   """What the agent that submitted a refused outcome is told: plainly that nothing was proposed or posted, and why."""
   moved = bool(current_head) and current_head != reviewed_head
   why = (f"the pull request moved from {reviewed_head[:7]} to {current_head[:7]} before this review could be saved"
          if moved else reason.strip().rstrip(".") or "the pull request could not be matched")
   return {"reason": reason, "reviewed_head": reviewed_head, "current_head": current_head if moved else None,
           "message": f"Nothing was proposed or posted: {why}. The findings stay private. Tell the owner this plainly "
-                     "and end your turn; do not retry. They can send the review from Contribute with Post it anyway."}
+                     "and end your turn; do not retry. " + (SEND_ON_CARD if core and moved else SEND_IN_CONTRIBUTE)}
 
 
 async def current_head(gh, cwd, target) -> str | None:

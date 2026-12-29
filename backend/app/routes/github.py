@@ -4061,7 +4061,9 @@ async def update_existing_contribution(
   expected_nonce = _validate_submit_app(app_id, principal, db)
   from app import contribution_autopilot as autopilot
   row = autopilot.get_row(db, app_id, record_id)
-  _require_owner_press_in_ask_mode(row, principal)
+  await _require_owner_press_in_ask_mode(
+    row, principal, db=db, app_id=app_id, record_id=record_id, body=body,
+  )
   if row is not None and row.enabled and row.state == "responding":
     raise HTTPException(
       status_code=409,
@@ -6095,16 +6097,44 @@ def _autopilot_refuse_push_in_ask_mode(
     raise HTTPException(status_code=409, detail=autopilot.ASK_MODE_REFUSAL)
 
 
-def _require_owner_press_in_ask_mode(
-  row: models.ContributionAutopilot | None, principal: Principal,
+async def _require_owner_press_in_ask_mode(
+  row: models.ContributionAutopilot | None, principal: Principal, *,
+  db: Session | None = None, app_id: int | None = None,
+  record_id: str | None = None, body: "ContributionUpdateBody | None" = None,
 ) -> None:
   """Under ask-before-push the owner's own Update PR press publishes the
-  prepared update; an agent bearer, or an app token an agent minted, cannot."""
+  prepared update; an agent bearer, or an app token an agent minted, cannot.
+
+  The one exception is the owner's tick on this conversation's chat card for
+  exactly this prepared update (contribution_owner_grants.grant_chat_update):
+  its agent may then send that update once, spending the ``ask_update`` grant
+  the tick minted, bound to this chat, the exact record it confirms and the
+  GitHub account the card pinned, which is read again here.
+  """
   from app import contribution_autopilot as autopilot
   from app.routes.contribution_reviews import _require_owner_hands
 
-  if row is not None and row.push_mode == "ask":
+  if row is None or row.push_mode != "ask":
+    return
+  try:
     _require_owner_hands(principal, autopilot.ASK_MODE_OWNER_ONLY)
+    return
+  except HTTPException:
+    expected = body.expected_record if body is not None else None
+    if db is None or app_id is None or not principal.chat_id or not isinstance(expected, dict):
+      raise
+  from app.github_contributions import publication_approval_sha256
+  from app.routes.contribution_owner_grants import AskUpdate, connected_actor_id
+  if not owner_grants.any_live(db, principal.owner, app_id, "ask_update"):
+    raise HTTPException(403, autopilot.ASK_MODE_OWNER_ONLY)
+  actor = await connected_actor_id()  # a failed read refuses in its own words, before anything is spent
+  try:
+    owner_grants.consume_owner_grant(db, principal, app_id, "ask_update", AskUpdate(
+      record_id=record_id, approval_sha256=publication_approval_sha256(expected),
+      chat_id=principal.chat_id,
+    ), actor=actor)
+  except HTTPException as exc:
+    raise HTTPException(403, autopilot.ASK_MODE_OWNER_ONLY) from exc
 
 
 def _autopilot_grant_fields(record: dict) -> dict:

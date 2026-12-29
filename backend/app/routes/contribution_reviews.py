@@ -901,7 +901,9 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
       # Say so in the reply itself: the refusal is saved as a private result, and a reply that only carries the run
       # reads as success to the agent that submitted it.
       return {"run": _run_view(db, row),
-              "not_posted": held.not_posted_reply(str(exc.detail), target["head_sha"], await held.current_head(_gh, cwd, target))}
+              "not_posted": held.not_posted_reply(str(exc.detail), target["head_sha"],
+                                                  await held.current_head(_gh, cwd, target),
+                                                  core=row.app_id is None and _proposes_verdict(row))}
     outcome = {**_reported_outcome(previous, body, row, principal),
                "independent_receipt_id": body.independent_receipt_id}
     if attempted:
@@ -1713,6 +1715,14 @@ def preview_posted_findings(app_id: int, run_id: str, body: PullIdentity, db: Se
   return post_findings.preview(item, target)
 
 
+@router.post("/api/github/review-runs/{run_id}/post-preview", dependencies=[Depends(reject_cross_site)])
+def core_preview_posted_findings(run_id: str, body: PullIdentity, db: Session = Depends(get_db),
+                                 principal: Principal = Depends(get_principal)):
+  """Read-only, for a core run: the words and hash a post-findings chat card names."""
+  _item_key, target, item = _saved_item(_row(db, None, run_id, principal), body)
+  return post_findings.preview(item, target)
+
+
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/post",
              dependencies=[Depends(reject_cross_site), Depends(require_nondelegated_owner_or_app_control)])
 async def post_findings_now(app_id: int, run_id: str, body: PostFindings, db: Session = Depends(get_db),
@@ -1861,12 +1871,70 @@ class ChatRepairScope(RepairScopeAmendment):
   run_id: str = Field(min_length=1, max_length=64)
 
 
+class ChatVerdict(PullIdentity):
+  """The owner's submit of one exact verdict proposed by a review run this conversation owns."""
+  model_config = ConfigDict(extra="forbid")
+  run_id: str = Field(min_length=1, max_length=64)
+  proposal_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+  # Send the proposal's findings as a plain comment instead of its approve or request-changes.
+  event: Literal["COMMENT"] | None = None
+
+
+class ChatRespondPost(BaseModel):
+  """The Post of one prepared Respond result Contribute's helper saved in this conversation, at its digest."""
+  model_config = ConfigDict(extra="forbid")
+  repo: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", max_length=256)
+  number: int = Field(ge=1)
+  result_id: str = Field(pattern=r"^r-[0-9a-f]{12}$")
+  digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ChatFollow(BaseModel):
+  """Automatic follow-ups switched on for a pull request Contribute sent, or another push mode for its grant."""
+  model_config = ConfigDict(extra="forbid")
+  record_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+  repo: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", max_length=256)
+  number: int = Field(ge=1)
+  # The version a first grant covers, as the owner's own Follow names it; a mode change keeps its grant's target.
+  head_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+  push_mode: Literal["auto", "ask"]
+
+
+class ChatAskUpdate(BaseModel):
+  """The update Contribute prepared for a pull request followed in ask-before-push mode, at its exact version."""
+  model_config = ConfigDict(extra="forbid")
+  record_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+  repo: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", max_length=256)
+  number: int = Field(ge=1)
+  head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+class ChatPostFindings(PostFindings):
+  """Post a finished private review of a core run this conversation owns, as previewed, as a plain comment."""
+  run_id: str = Field(min_length=1, max_length=64)
+
+
+class ChatHeldVerdict(HeldVerdict):
+  """Post it anyway for a held-back review of a core run this conversation owns: save its proposal; sends nothing."""
+  run_id: str = Field(min_length=1, max_length=64)
+
+
 # The actions an owner may approve on a platform-written card in a live,
 # top-level owner conversation. Each card is written by the platform, pins the
 # exact request and the connected GitHub account, and is spent once through the
-# same guarded path as the owner's button. The two run actions also need the
-# conversation to own the review run. Verdicts, repair discards and review
-# starts deliberately have no entry here.
+# same guarded path as the owner's button. The three run actions also need the
+# conversation to own the review run. A verdict card only submits a proposal
+# exactly as worded (or as its plain comment): the agent still never decides
+# its own proposal, the owner's tick does. A respond-post card quotes a
+# prepared response Contribute's helper saved in this conversation and lets
+# that helper post it once. Discarding a verdict or a repair sends nothing and
+# stays in Contribute; review starts deliberately have no entry here. A
+# follow card writes the follow-up grant the owner's own Follow writes, and an
+# update card lets this conversation send one ask-before-push update. For a
+# core review run this conversation owns, post-findings posts its finished
+# private review as previewed, and held-verdict (Post it anyway) saves a
+# held-back review's proposal for its own verdict card; Contribute's runs keep
+# their buttons.
 CHAT_STATUS_MODELS = {
   "close": PullStatusChange,
   "draft": PullStatusChange,
@@ -1877,18 +1945,37 @@ CHAT_STATUS_MODELS = {
   "merge": DirectMerge,
   "repair-push": ChatRepairPush,
   "repair-scope": ChatRepairScope,
+  "verdict": ChatVerdict,
+  "respond-post": ChatRespondPost,
+  "follow": ChatFollow,
+  "update": ChatAskUpdate,
+  "post-findings": ChatPostFindings,
+  "held-verdict": ChatHeldVerdict,
 }
+# Words that go out in the owner's name that only the card quotes: no cited
+# message approves them.
+CARD_ONLY_ACTIONS = frozenset({"verdict", "respond-post", "follow", "update", "post-findings", "held-verdict"})
 
 
 class ChatStatusIntent(BaseModel):
   model_config = ConfigDict(extra="forbid")
   action: Literal["close", "draft", "request-review", "request-reviewers", "ask-approval",
-                  "ready", "merge", "repair-push", "repair-scope"]
+                  "ready", "merge", "repair-push", "repair-scope", "verdict", "respond-post", "follow", "update",
+                  "post-findings", "held-verdict"]
   payload: dict
   # The owner's approval given in chat: a message they typed in their own
   # session, cited instead of asking with a card. The server checks only its
   # provenance (owner_typed_messages); the agent judges what it approves.
   owner_message: OwnerMessageCitation | None = None
+
+  @model_validator(mode="after")
+  def card_only(self):
+    # A review or a response goes out in the owner's name in words only its card quotes, so only their tick on it
+    # sends one.
+    if self.action in CARD_ONLY_ACTIONS and self.owner_message is not None:
+      raise ValueError(f"a {'verdict is submitted' if self.action == 'verdict' else self.action + ' is approved'} "
+                       "only on its own card: ask without owner_message")
+    return self
 
 
 def _chat_status_actor(db, principal):
@@ -1932,9 +2019,121 @@ def _scope_request(body: ChatRepairScope) -> RepairScopeAmendment:
   return RepairScopeAmendment(**body.model_dump(exclude={"run_id"}))
 
 
+def _verdict_run(db, principal, run_id):
+  """A live core review run whose owning conversation is the caller's own."""
+  row = _row(db, None, run_id, principal)
+  _parent(db, row, principal)
+  return row
+
+
+def _verdict_submit(body: ChatVerdict) -> VerdictDecision:
+  return VerdictDecision(**body.model_dump(exclude={"run_id"}), decision="submit")
+
+
+def post_findings_identity(row, body) -> dict:
+  """What a post-findings card pins besides its request: the previewed words and the run's GitHub account."""
+  return {"run_id": row.id, "head_sha": body.head_sha, "preview_sha256": body.preview_sha256,
+          "actor_id": row.github_actor_id}
+
+
+def _run_owner_authority(db, row, principal, authorize):
+  def run_authority():
+    authorize()
+    _parent(db, row, principal)
+    _owner_decision_authority(db, row)
+  return run_authority
+
+
+async def _post_chat_findings(db, principal, body: ChatPostFindings, identity, authorize, gh, cwd) -> dict:
+  """Post the previewed findings the owner approved on the card, once, as their Post in Contribute does."""
+  row = _verdict_run(db, principal, body.run_id)
+  run_authority = _run_owner_authority(db, row, principal, authorize)
+  async with chat_queue.get_transition_lock(f"review-outcome:{row.id}"):
+    run_authority()
+    item_key, target, _item = _saved_item(row, body)
+    if post_findings_identity(row, body) != identity:
+      raise HTTPException(409, post_findings.CHANGED)
+    return await post_findings.post(db, row, item_key, target, body.preview_sha256, principal, cwd, gh=gh,
+                                    authorize=run_authority)
+
+
+async def _held_from_chat(db, principal, body: ChatHeldVerdict, identity, authorize, gh, cwd) -> dict:
+  """Save the held-back review's proposal the owner approved on the card, as their Post it anyway does."""
+  from app.routes import contribution_owner_grants as sheets
+  row = _verdict_run(db, principal, body.run_id)
+  sheet = await sheets.describe_chat_held_verdict(sheets.Ask(db, principal, None, {"run_id": row.id}, body))
+  if sheet["identity"] != identity:
+    raise HTTPException(409, "The held-back review or the pull request changed. Nothing was proposed.")
+  run_authority = _run_owner_authority(db, row, principal, authorize)
+  async with chat_queue.get_transition_lock(f"review-outcome:{row.id}"):
+    run_authority()
+    item_key, target, _item = _saved_item(row, body)
+    await held.propose(db, row, item_key, target, proposes_verdict=_proposes_verdict(row), gh=gh, cwd=cwd,
+                       authorize=run_authority,
+                       job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id,
+                                   app_id=row.app_id))
+  db.refresh(row)
+  proposal = ((row.outcomes_json or {}).get(item_key) or {}).get("verdict_proposal") or {}
+  return {"run": _run_view(db, row), "proposal_id": proposal.get("id"),
+          "next": ("The review is saved as a proposal worded for the version it covered; nothing was sent. Ask "
+                   f"once with its verdict card: action verdict, run_id {row.id}, proposal_id {proposal.get('id')}, "
+                   f"head_sha {target['head_sha']}.")}
+
+
+def verdict_identity(row, proposal) -> dict:
+  """What a verdict card pins besides its request: the exact proposed wording and the run's GitHub account."""
+  return {"run_id": row.id, "proposal_id": proposal.get("id"), "head_sha": proposal.get("head_sha"),
+          "body_sha256": proposal.get("body_sha256"), "comment_body_sha256": proposal.get("comment_body_sha256"),
+          "actor_id": row.github_actor_id}
+
+
+async def _submit_chat_verdict(db, principal, body: ChatVerdict, identity, authorize, gh, cwd) -> dict:
+  """Post the verdict the owner approved on the card, once, as their Submit in Contribute does.
+
+  The run's own conversation is the live caller, so it cannot be woken to
+  continue a review_merge as the owner's Submit does: ``next`` says that step.
+  """
+  row = _verdict_run(db, principal, body.run_id)
+  run_authority = _run_owner_authority(db, row, principal, authorize)
+  decision = _verdict_submit(body)
+  item_key = reviews.key(decision.model_dump())
+  async with chat_queue.get_transition_lock(f"review-outcome:{row.id}"):
+    run_authority()
+    original = next((t for t in row.targets_json if reviews.key(t) == item_key), None)
+    target = reviews.effective_target(row, original) if original else None
+    proposal = ((row.outcomes_json or {}).get(item_key) or {}).get("verdict_proposal") or {}
+    if (target is None or target["head_sha"] != body.head_sha or proposal.get("id") != body.proposal_id
+        or proposal.get("head_sha") != body.head_sha or verdict_identity(row, proposal) != identity):
+      raise HTTPException(409, VERDICT_CHANGED)
+    receipt = await verdicts.submit(db, row, item_key, target, body.proposal_id, gh=gh, cwd=cwd,
+                                    authorize=run_authority, event=body.event)
+  db.refresh(row)
+  result = {"run": _run_view(db, row), "verdict": receipt}
+  if (receipt.get("state") == "posted" and receipt.get("event") == "APPROVE"
+      and row.mode == "review_merge" and not _merge_attempted(row.outcomes_json[item_key])):
+    result["next"] = _merge_resume_note({**original, "head_sha": target["head_sha"]})
+  return result
+
+
 async def _chat_action_sheet(db, principal, action, body) -> dict:
   """What the card says for this exact request, with the identity it pins."""
   from app.routes import contribution_owner_grants as sheets
+  if action == "respond-post":
+    return await sheets.describe_chat_respond_post(db, principal, body)
+  if action == "follow":
+    return await sheets.describe_chat_follow(db, principal, body)
+  if action == "update":
+    return await sheets.describe_chat_update(db, principal, body)
+  if action in ("post-findings", "held-verdict"):
+    row = _verdict_run(db, principal, body.run_id)
+    ask = sheets.Ask(db, principal, None, {"run_id": row.id}, body)
+    if action == "post-findings":
+      return await sheets._describe_post_findings(ask, chat_approval=True)
+    return await sheets.describe_chat_held_verdict(ask)
+  if action == "verdict":
+    row = _verdict_run(db, principal, body.run_id)
+    ask = sheets.Ask(db, principal, None, {"run_id": row.id}, _verdict_submit(body))
+    return await sheets._describe_verdict(ask, chat_approval=True)
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
     ask = sheets.Ask(db, principal, None, {"run_id": row.id},
@@ -2072,6 +2271,21 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
   cited chat message; a repair's saved receipt names whichever it was.
   """
   cwd = Path(get_settings().data_dir) / "platform"
+  if action == "respond-post":
+    from app.routes import contribution_owner_grants as sheets
+    return await sheets.grant_chat_respond_post(db, principal, body, identity, authorize)
+  if action == "follow":
+    from app.routes import contribution_owner_grants as sheets
+    return await sheets.follow_from_chat(db, principal, body, identity, authorize)
+  if action == "update":
+    from app.routes import contribution_owner_grants as sheets
+    return await sheets.grant_chat_update(db, principal, body, identity, authorize)
+  if action == "post-findings":
+    return await _post_chat_findings(db, principal, body, identity, authorize, gh, cwd)
+  if action == "held-verdict":
+    return await _held_from_chat(db, principal, body, identity, authorize, gh, cwd)
+  if action == "verdict":
+    return await _submit_chat_verdict(db, principal, body, identity, authorize, gh, cwd)
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
 
@@ -2303,7 +2517,7 @@ APPROVAL_STANDS = ("The owner's approval is still unused, since nothing reached 
                    "pull request or account changed, ask the owner again instead.")
 
 
-def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
+def _chat_action_unsent(db, action: str, body, watch: WriteWatch, identity=None) -> bool:
   """Whether this apply certainly sent nothing to GitHub.
 
   A repair push is a Git push, so its own saved attempt answers: it is armed
@@ -2315,6 +2529,34 @@ def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
   """
   if action == "repair-scope":
     return False
+  if action == "respond-post":
+    # The apply only mints the grant the Post helper spends; once one exists the helper may have posted.
+    from app.routes import contribution_owner_grants as sheets
+    return watch.close_unsent() and isinstance(identity, dict) and sheets.respond_grant_unused(db, identity)
+  if action == "follow":
+    # The grant is the effect: once it is written as asked, rounds may push under it.
+    from app.routes import contribution_owner_grants as sheets
+    return watch.close_unsent() and sheets.follow_unwritten(db, body)
+  if action == "update":
+    # The apply only mints the grant update-existing spends; once one exists the update may have gone out.
+    from app.routes import contribution_owner_grants as sheets
+    return watch.close_unsent() and isinstance(identity, dict) and sheets.ask_update_unused(db, identity)
+  if action in ("post-findings", "held-verdict"):
+    run = db.get(models.ContributionReviewRun, body.run_id, populate_existing=True)
+    item = ((run.outcomes_json if run else None) or {}).get(reviews.key(body.model_dump())) or {}
+    if action == "held-verdict":
+      # Proposing sends nothing; once the proposal is saved its card has nothing left to apply.
+      return watch.close_unsent() and not item.get("verdict_proposal")
+    # A post still postable (refused before dispatch, or never started) certainly sent nothing.
+    return (watch.close_unsent()
+            and (item.get("public_review") or {}).get("state") not in post_findings.HELD_RECEIPTS)
+  if action == "verdict":
+    # A proposal that left `proposed` cannot be submitted again, so its card has nothing left to apply.
+    run = db.get(models.ContributionReviewRun, body.run_id, populate_existing=True)
+    item = ((run.outcomes_json if run else None) or {}).get(reviews.key(body.model_dump())) or {}
+    proposal = item.get("verdict_proposal") or {}
+    return (watch.close_unsent() and proposal.get("id") == body.proposal_id
+            and proposal.get("state") == "proposed")
   if action != "repair-push":
     return watch.close_unsent()
   run = db.get(models.ContributionReviewRun, body.run_id, populate_existing=True)
@@ -2331,7 +2573,7 @@ def _hand_back(db, row, action: str, body, watch: WriteWatch, authorize) -> bool
   over the ``gh`` this apply handed the action, so an action must reach GitHub
   only through it.
   """
-  if not _chat_action_unsent(db, action, body, watch):
+  if not _chat_action_unsent(db, action, body, watch, (row.spec_json or {}).get("github_identity")):
     return False
   try:
     authorize()
