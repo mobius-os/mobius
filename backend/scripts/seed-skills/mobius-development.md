@@ -222,14 +222,10 @@ merging. To diagnose failed checks, run
 Before any public step on a pull request (update, ready, merge, re-review),
 run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
 instead of rebuilding its state by hand. It reads, never writes, and prints
-the state, head and base, commits behind, mergeability, required checks by
-outcome, merge-queue position or last removal, the newest independent review
-recorded here and whether it covers the live head (a Contribute self-check is
-shown but never counts), merge attempts already saved for the head, the
-approvals recorded here and whether each still applies, the review runs or
-Respond chats holding the pull request, which chats may cite an owner's message
-for a merge, and a next-step line. That line grants no approval and says
-unknown when a read failed; the guarded routes still decide.
+what GitHub and this Möbius record about the pull request, ending with a
+next-step line. That line is guidance only: it grants no approval, says
+unknown when a read failed, and the guarded routes still decide. When it
+blocks or names an approval, the lines above it show why.
 
 ## Preparing a change for upstream
 
