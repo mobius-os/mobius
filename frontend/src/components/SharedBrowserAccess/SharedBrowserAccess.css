@@ -1,4 +1,4 @@
-/* Trusted shared-browser consent and status surface. */
+/* Trusted shared-browser status surface. */
 .shared-browser-access { min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); padding: 24px; }
 .shared-browser-access__card { width: min(100%, 32rem); padding: 28px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
 .shared-browser-access__card h1 { margin: 0 0 1rem; font-size: 1.5rem; }

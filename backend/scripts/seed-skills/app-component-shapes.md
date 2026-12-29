@@ -2,16 +2,23 @@
 
 Optional structural-pattern catalog for Möbius mini-apps. Read only a matching
 section alongside `building-apps-quickstart.md` and `visual-testing.md` when the
-brief needs a fixed app shell, modal sheet, tabs, chat, or split pane. Do not
-load it for an ordinary root, header, card, or form.
+brief needs a shape `@mobius/ui` does not have, such as chat. Do not load it for
+an ordinary root, header, card, or form.
+
+Start from `@mobius/ui` (see `building-apps-quickstart.md`): its `AppShell`,
+`BottomSheet`/`Modal`, `Tabs`, `SplitPane` and `ListRow` cover the common
+shells, sheets, tabs and split panes, and follow the Möbius look, with later
+kit fixes at the app's next apply. Its sheets close on Back by themselves. Use
+the blocks below only for a shape the kit does not have, or a part the app
+deliberately draws its own way.
 
 Copy the selected markup + scoped CSS block into the app's `const CSS`, apply a
 per-app prefix, keep the kebab role suffix and structure recognizable, and
 diverge wherever the app needs to. This is a starting catalog, not a closed
 component API.
 
-Copy and diverge freely: each app owns its copy, and there is no shared
-library to keep in sync.
+A copied block is the app's own and does not follow later kit fixes, which is
+why the kit comes first.
 
 ## How to use this catalog
 
@@ -124,13 +131,14 @@ Diverge on padding, a desktop `max-width` cap (the `mobius-ui:Page` block below)
 **Reading column — `mobius-ui:Page` (cap CONTENT on wide viewports).** A mobile-first
 app looks right at 412px and then, at 1280px, its rows / cards / prose stretch
 edge-to-edge into ~180-char lines. The fix is a reading column: the scroll container
-stays full-bleed (its scrollbar hugs the device edge), and an inner `.ma-page` wrapper
+stays full-bleed (so it scrolls from anywhere on the screen), and an inner `.ma-page` wrapper
 caps the CONTENT — centered above a ~760px breakpoint, full-bleed below it so phones are
 untouched. Cap the CONTENT wrapper, never the scroll container itself — a `max-width` on
-the scroller strands its scrollbar in mid-screen.
+the scroller leaves the sides dead to the wheel. Style no scrollbars: the app frame
+hides them and scrolling still works.
 
 ```jsx
-<div className="ma-scroll">          {/* full-bleed; owns the scroll + scrollbar */}
+<div className="ma-scroll">          {/* full-bleed; owns the scroll */}
   <div className="ma-page">          {/* capped, centered reading column */}
     {/* search, list, cards, empty — the scrolling content */}
   </div>
@@ -140,8 +148,8 @@ the scroller strands its scrollbar in mid-screen.
 ```css
 /* mobius-ui:Page — app-owned (no sync owed).
    Reading column: full-bleed on phones, centered + capped on wide viewports.
-   Cap the CONTENT wrapper, never the scroll container (a capped scroller floats
-   its scrollbar mid-screen). */
+   Cap the CONTENT wrapper, never the scroll container (the sides of a capped
+   scroller do not scroll). */
 .ma-page { width: 100%; }
 @media (min-width: 760px) {
   .ma-page { max-width: 680px; margin-inline: auto; }
@@ -728,13 +736,6 @@ section for the one-call helper (`persist` + `onTurnDone`).
 }
 .ma-section-label { margin: 0; font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; }
 /* /mobius-ui:SectionHead */
-
-/* mobius-ui:Scrollskin — app-owned (no sync owed). Add the ma-scroll class to a scroller. */
-.ma-scroll::-webkit-scrollbar { width: 9px; height: 9px; }
-.ma-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
-@media (hover: hover) { .ma-scroll::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: padding-box; } }
-.ma-scroll::-webkit-scrollbar-track { background: transparent; }
-/* /mobius-ui:Scrollskin */
 ```
 
 ### SyncPill — SILENT WHEN HEALTHY

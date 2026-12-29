@@ -126,6 +126,7 @@ EXCLUDE_NAMES = {
   "generated",               # transient scratch
   "run",                     # per-boot runtime markers
   "platform",                # own git repo, re-seeded from the image
+  "platform-update-candidate",  # an update's parked merge copy, a worktree of platform
   "shell",                   # retired legacy residue
   "lost+found",
   ".recovery-secret",        # retired embedded-recovery credential

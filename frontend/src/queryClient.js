@@ -7,8 +7,9 @@
  * cache for their query key changes — no manual fetch+useState in
  * consumers, no per-component loading flash on mount.
  *
- * Persistence (`createAsyncStoragePersister` + `idb-keyval`) mirrors
- * the in-memory cache to IndexedDB using IndexedDB's native structured clone.
+ * Persistence (`createAsyncStoragePersister` + `lib/queryCacheStore.js`) mirrors
+ * the in-memory cache to IndexedDB using IndexedDB's native structured clone,
+ * writing only the queries that changed.
  * After a reload, queries hydrate from disk before any network round-trip —
  * chats and messages appear instantly, then revalidate in background.
  *
@@ -18,16 +19,16 @@
  * session. The last persisted snapshot itself does not expire by age: it is
  * the shell's durable offline fallback and is explicitly erased on logout.
  * Background saves keep only the most recently used chats' history and wait
- * for the cache to settle and the main thread to idle (waitForQuietIdle).
+ * for the cache and the owner's input to settle and the main thread to idle
+ * (waitForQuietIdle).
  * Tweak per-query via the queryKey/queryFn config.
  */
 import { QueryClient, dehydrate } from '@tanstack/react-query'
 import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persister'
-import { get, set, del } from 'idb-keyval'
 import { compactPersistedChatDetailCacheValue } from './lib/chatDetailCache.js'
+import { clearSavedQueryCache, readSavedQueryCache, writeSavedQueryCache } from './lib/queryCacheStore.js'
 import { applyModelPrefsQueryDefaults, confirmedModelPrefs } from './hooks/queries.js'
 
-const QUERY_CACHE_KEY = 'mobius-query-cache'
 const QUERY_CACHE_BUSTER = 'v1'
 export const QUERY_CACHE_RELOAD_FLUSH_TIMEOUT_MS = 750
 
@@ -47,31 +48,25 @@ export const queryClient = new QueryClient({
 // prefs edit's confirmed baseline survives a save against a seeded cache.
 applyModelPrefsQueryDefaults(queryClient)
 
-const idbStorage = {
-  getItem: (key) => get(key),
-  setItem: (key, value) => set(key, value),
-  removeItem: (key) => del(key),
-}
-
 // A background save holds the snapshot taken when it started, then waits for
 // quiet. A reload hand-off flush written meanwhile is newer, so that save is
 // dropped rather than overwriting it while the old page is still navigating.
 let reloadFlushes = 0
 
 const backgroundSaveStorage = {
-  ...idbStorage,
-  setItem: async (key, value) => {
+  getItem: readSavedQueryCache,
+  removeItem: clearSavedQueryCache,
+  setItem: async (_key, value) => {
     const flushesBefore = reloadFlushes
     await waitForQuietIdle()
     if (reloadFlushes !== flushesBefore) return undefined
-    return idbStorage.setItem(key, value)
+    return writeSavedQueryCache(value)
   },
 }
 
 // Chats whose recent history the background save keeps for a cold or offline
-// start. Every save clones the persisted cache on the main thread and every
-// boot waits for it to be read back, so a day of browsing must not grow it
-// without bound. Older chats still list and load from the server.
+// start. Every boot waits for the persisted cache to be read back, so a day of
+// browsing must not grow it without bound. Older chats still list and load from the server.
 export const PERSISTED_CHAT_DETAIL_LIMIT = 24
 
 const MODEL_PREFS_PERSIST_KEY = JSON.stringify(['owner', 'model-prefs'])
@@ -156,32 +151,41 @@ export function compactPersistedChatDetails(persistedClient) {
 
 const SAVE_QUIET_MS = 400
 const SAVE_MAX_DEFER_MS = 5_000
-let lastCacheChangeAt = 0
+let lastBusyAt = 0
+const noteBusy = () => { lastBusyAt = Date.now() }
+// The idle gaps between the frames of a scroll, or of what a tap or a key
+// started, are far shorter than a save.
+for (const type of ['pointerdown', 'keydown', 'scroll']) {
+  globalThis.document?.addEventListener(type, noteBusy, { capture: true, passive: true })
+}
 
 /**
- * Resolve when the cache has been still for `quietMs` (or `maxDeferMs` has
- * passed) and the main thread is idle. A streaming reply changes the cache on
- * every token; writing then would structured-clone the whole persisted cache
- * once a second in the middle of rendering. Waiting here also spaces the
- * throttled saves out for the rest of the turn, because the persister never
+ * Resolve when the cache and the owner's input have been still for `quietMs`
+ * (or `maxDeferMs` has passed) and the main thread is idle. A streaming reply
+ * changes the cache on every token; writing then would structured-clone its
+ * transcript once a second in the middle of rendering. Waiting here also spaces
+ * the throttled saves out for the rest of the turn, because the persister never
  * starts a save while one is still waiting.
  */
 export async function waitForQuietIdle({
   quietMs = SAVE_QUIET_MS,
   maxDeferMs = SAVE_MAX_DEFER_MS,
   now = Date.now,
-  lastChangeAt = () => lastCacheChangeAt,
+  lastChangeAt = () => lastBusyAt,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   requestIdle = globalThis.requestIdleCallback,
 } = {}) {
   const deadline = now() + maxDeferMs
   for (;;) {
     const quietFor = now() - lastChangeAt()
-    if (quietFor >= quietMs || now() >= deadline) break
-    await sleep(Math.min(quietMs - quietFor, deadline - now()))
-  }
-  if (typeof requestIdle === 'function') {
+    if (quietFor < quietMs && now() < deadline) {
+      await sleep(Math.min(quietMs - quietFor, deadline - now()))
+      continue
+    }
+    if (typeof requestIdle !== 'function') return
     await new Promise(resolve => requestIdle(resolve, { timeout: 1_000 }))
+    // Something may have started while waiting for the idle period.
+    if (now() - lastChangeAt() >= quietMs || now() >= deadline) return
   }
 }
 
@@ -198,7 +202,6 @@ export function restorePersistedClient(storedClient) {
 
 const throttledPersister = createAsyncStoragePersister({
   storage: backgroundSaveStorage,
-  key: QUERY_CACHE_KEY,
   throttleTime: 1000,
   serialize: persistedClient => compactPersistedChatDetails(keepNamedImages(persistedClient)),
   deserialize: restorePersistedClient,
@@ -208,7 +211,7 @@ export const queryPersister = {
   ...throttledPersister,
   // Called for every cache change; the save itself stays throttled.
   persistClient: (persistedClient) => {
-    lastCacheChangeAt = Date.now()
+    noteBusy()
     return throttledPersister.persistClient(persistedClient)
   },
 }
@@ -290,7 +293,7 @@ export async function flushPersistedQueryCache(client = queryClient) {
     timestamp: Date.now(),
     clientState: dehydrate(client, persistOptions.dehydrateOptions),
   }), confirmedModelPrefsEntry)
-  await idbStorage.setItem(QUERY_CACHE_KEY, persistedClient)
+  await writeSavedQueryCache(persistedClient)
 }
 
 /** Wait briefly for the reload handoff, but never let a blocked IndexedDB

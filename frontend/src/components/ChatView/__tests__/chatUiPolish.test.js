@@ -17,7 +17,7 @@ function stripComments(css) {
 
 test('an empty chat keeps the Möbius brand anchor above its prompt', () => {
   assert.match(chatView, /<div className="chat__empty">\s*<ChatLandingGreeting onSuggestion=\{restoreComposerText\} draft=\{input\} \/>/)
-  assert.match(chatLandingGreeting, /src=\{MOBIUS_LOGO_URL\}/)
+  assert.match(chatLandingGreeting, /<MobiusLogo className=\"chat__empty-glyph\"/)
   assert.match(chatLandingGreeting, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
   assert.match(chatCss, /\.chat__empty-glyph\s*\{[\s\S]*?width:\s*76px/)
 })
@@ -348,15 +348,14 @@ test('queued tray hover fills never stick after a touch expand or collapse', () 
   assert.doesNotMatch(ungated, /\.queued[\w-]*(?:[.:][\w-]+|\([^)]*\))*:hover/,
     'queued tray :hover rules must live inside (hover: hover) and (pointer: fine)')
 
-  // A hovered row must neither sink to --bg (a hole in the tray) nor take the
-  // action wells' own fill, which would erase the send/edit/cancel buttons.
-  const fill = (rule) => rule.match(/background:\s*([^;]+);/)?.[1].trim()
-  const rowFill = fill(gated.match(/\.queued__row:hover\s*\{[^}]*\}/)?.[0] || '')
-  const actionFill = fill(ungated.match(/\.queued__action\s*\{[^}]*\}/)?.[0] || '')
-  assert.ok(rowFill, 'hovered queued rows have a fill')
-  assert.ok(actionFill, 'queued action wells have a resting fill')
-  assert.notEqual(rowFill, actionFill, 'hovered row fill must differ from the action wells')
-  assert.doesNotMatch(rowFill, /var\(--bg\)/)
+  // The highlight every row above the message box shares follows the same rule.
+  assert.doesNotMatch(ungated, /\.chat__(?:wait-line|wait-summary|handoff-summary|progress-step)[\w-]*:hover/)
+
+  // Header and rows share one wash over the card's own fill; a fixed colour
+  // disappeared, or read as a hole, on some themes' cards.
+  const rowHover = gated.match(/[^{}]*\.queued__row:hover[^{}]*\{[^}]*\}/)?.[0] || ''
+  assert.match(rowHover, /\.queued__bar:hover/)
+  assert.match(rowHover, /--foot-row-wash:\s*color-mix\(in srgb, var\(--text\) 5%, transparent\)/)
 
   // Press feedback stays available to touch.
   assert.match(ungated, /\.queued__cancel:not\(:disabled\):active\s*\{[^}]*var\(--danger\)/)

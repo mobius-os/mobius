@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app import fs_locks, settled, storage_io
+from app import fs_locks, models, settled, storage_io
 from app.artifact_data import (
   ArtifactDataError,
   MAX_ARTIFACT_KEYS,
@@ -91,7 +91,7 @@ def _read_publish_token_hint(token_file: Path) -> str | None:
   return token if _TOKEN_RE.fullmatch(token) else None
 
 
-def _registry_records_for_app(settings, app_id: int) -> list[PublicationRecord]:
+def _registry_records(settings) -> list[PublicationRecord]:
   root = registry_root(settings)
   if root.is_symlink() or not root.is_dir():
     return []
@@ -105,9 +105,15 @@ def _registry_records_for_app(settings, app_id: int) -> list[PublicationRecord]:
     except InvalidPublicationRegistry as exc:
       log.warning("publish registry %s is invalid: %s", token, exc)
       continue
-    if record is not None and record.app_id == app_id:
+    if record is not None:
       records.append(record)
   return records
+
+
+def _registry_records_for_app(settings, app_id: int) -> list[PublicationRecord]:
+  return [
+    record for record in _registry_records(settings) if record.app_id == app_id
+  ]
 
 
 def _legacy_project_hint(storage: Path, token_file: Path) -> str | None:
@@ -242,6 +248,127 @@ async def _revoke_app_publish_tokens(
     except Exception as exc:  # best-effort batch boundary
       log.exception("unexpected publication revoke failure for %s: %s",
                     token, exc)
+
+
+def live_publications_in_folder(
+  settings,
+  app_id: int,
+  app_gen: str,
+  folder: PurePosixPath,
+) -> list[PublicationRecord]:
+  """The live generation's project publications in ``folder``.
+
+  That is the publication of ``folder`` itself or of any project inside it.
+
+  A published page is served from a snapshot outside app storage, so removing
+  ``projects/<id>`` alone would leave its public link live with nothing behind
+  it. Storage revokes these (``revoke_publications``) before a folder leaves
+  its path, holding ``app_storage_lock(app_id)``, the lock publish takes, so
+  no publish of the same project can interleave.
+  """
+  parts = folder.parts
+  if not parts or parts[0] != "projects" or len(parts) > 2:
+    return []
+  return [
+    record for record in _registry_records_for_app(settings, app_id)
+    if record.project_id is not None
+    and record.state != "revoked"
+    and record.app_gen == app_gen
+    and (len(parts) == 1 or record.project_id == parts[1])
+  ]
+
+
+async def revoke_publications(
+  settings, app_id: int, app_gen: str, records: list[PublicationRecord],
+) -> bool:
+  """Revoke each record's link; False when any is still live."""
+  revoked = True
+  for record in records:
+    if not await _revoke_publish_token(
+      settings, app_id, app_gen, record.token, record.project_id,
+    ):
+      revoked = False
+  return revoked
+
+
+async def revoke_orphaned_project_publications(settings, db: Session) -> int:
+  """Revoke live project links whose ``projects/<id>`` folder is gone.
+
+  Storage revokes a project's link before its folder leaves its path, but a
+  folder removed before that, or outside the storage routes, left its link
+  serving a snapshot nothing points back to, and the app's publish-token hint
+  went with the folder. Safe on every start: each app is decided under the
+  lock publish takes, only the live generation's active project links count,
+  and an app whose storage root is missing is skipped rather than treated as
+  having lost every project (so is one whose ``projects`` folder is a
+  link). A link that fails to revoke stays active for the
+  next run. Returns how many links were revoked.
+  """
+  app_ids = sorted({
+    record.app_id for record in _registry_records(settings)
+    if record.project_id is not None and record.state == "active"
+  })
+  revoked = 0
+  for app_id in app_ids:
+    try:
+      revoked += await _revoke_orphaned_app_publications(settings, db, app_id)
+    except Exception:  # one app's failure must not stop the others
+      log.exception("orphaned publication sweep failed for app %s", app_id)
+  return revoked
+
+
+async def _revoke_orphaned_app_publications(
+  settings, db: Session, app_id: int,
+) -> int:
+  async with fs_locks.app_storage_lock(app_id):
+    app = (
+      db.query(models.App)
+      .populate_existing()
+      .filter(models.App.id == app_id, models.App.deleted_at.is_(None))
+      .first()
+    )
+    storage = Path(settings.data_dir) / "apps" / str(app_id)
+    # A linked projects folder may point at a disk that isn't mounted yet, and
+    # publish refuses that layout anyway: never read it as every project gone.
+    if (
+      app is None or storage.is_symlink() or not storage.is_dir()
+      or (storage / "projects").is_symlink()
+    ):
+      return 0
+    revoked = 0
+    for record in _registry_records_for_app(settings, app_id):
+      if (
+        record.project_id is None
+        or record.state != "active"
+        or record.app_gen != app.token_nonce
+        or _project_folder_exists(storage, record.project_id)
+      ):
+        continue
+      if await _revoke_publish_token(
+        settings, app_id, app.token_nonce, record.token, record.project_id,
+      ):
+        # Warning, not info: a revocation is permanent, and the default log
+        # level must keep the reason for the new 404.
+        log.warning(
+          "revoked the public link of app %s project %s: its folder is gone",
+          app_id, record.project_id,
+        )
+        revoked += 1
+      else:
+        log.warning(
+          "could not revoke the public link of app %s project %s; "
+          "retrying on the next start",
+          app_id, record.project_id,
+        )
+  return revoked
+
+
+def _project_folder_exists(storage: Path, project_id: str) -> bool:
+  try:
+    (storage / "projects" / project_id).lstat()
+  except (FileNotFoundError, NotADirectoryError):
+    return False
+  return True
 
 
 @router.api_route(

@@ -14,6 +14,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+import subprocess
 
 from app import (
   auth, deployment_control, models, platform_activation, platform_update, push,
@@ -202,7 +203,7 @@ def _start_restart(session_factory, attempt: PendingStep) -> None:
 # ── one scheduled run ─────────────────────────────────────────────────────
 
 async def _release_target() -> tuple[str | None, str | None]:
-  if platform_activation.deployment_kind() != "railway":
+  if not platform_update.account_service_names_release():
     return None, None
   release = await deployment_control.latest_official_release()
   return release["build_sha"], release["image_digest"]
@@ -373,7 +374,18 @@ async def _catch_up_finished(session_factory, state: dict) -> dict | None:
   if not unseen_done and not waiting_done:
     await _stand_down(state, status)
     return None
+  # ``needs_restart`` reports only the highest activation level, so a local
+  # proxy edit can hide a server restart that is still required.
+  restart_required = (
+    platform_activation.ActivationLevel.SERVER_RESTART.value
+    in status["activation"]["required_actions"]
+  )
   confirmed: dict = {}
+
+  def still_owed(fresh: dict, target: str | None) -> bool:
+    # A postponed restart for this release stays owed until it is done.
+    # Without one, a required restart belongs to later local work.
+    return restart_required and fresh.get("owed_restart") == target
 
   def finished(fresh: dict, target: str | None) -> None:
     if fresh.get("owed_restart") == target:
@@ -382,13 +394,15 @@ async def _catch_up_finished(session_factory, state: dict) -> dict | None:
   def mutate(fresh: dict) -> None:
     if fresh.get("pending"):
       return
-    if unseen_done and fresh.get("unconfirmed") == unseen:
+    if (unseen_done and fresh.get("unconfirmed") == unseen
+        and not still_owed(fresh, unseen["target_sha"])):
       fresh["unconfirmed"] = None
       confirmed["run"] = record_run(
         fresh, "updated", target_sha=unseen["target_sha"], chat_id=unseen["chat_id"],
       )
       finished(fresh, unseen["target_sha"])
-    elif waiting_done and fresh.get("last_run") == last:
+    elif (waiting_done and fresh.get("last_run") == last
+          and not still_owed(fresh, waiting["target_sha"])):
       finished(fresh, waiting["target_sha"])
       if not line:
         fresh["owner_step"] = None
@@ -429,7 +443,26 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
-    if now() - parse_time(pending["since"]) > PENDING_LIMIT:
+    status = None
+  # Every stage needs an absolute start time to enforce its wait or judge a
+  # restart. A damaged record must not wedge the tick or start a fresh wait:
+  # it dispatches nothing, says Updated only for a confirmed install, and
+  # otherwise hands the step back. The install check may ask Git about release
+  # ancestry, so it runs in a worker, and a Git failure counts as unconfirmed.
+  since = parse_time(pending.get("since"))
+  if since is None or since.tzinfo is None:
+    target, chat_id = pending["target_sha"], pending["chat_id"]
+    installed = False
+    if status is not None:
+      try:
+        installed = await asyncio.to_thread(_installed, status, target)
+      except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("automatic update could not confirm the install: %r", exc)
+    if installed:
+      return RunResult("updated", target, chat_id)
+    return RunResult("needs_help", target, chat_id)
+  if status is None:
+    if now() - since > PENDING_LIMIT:
       # Unseen is not failed: the step may well have finished.
       return RunResult("unconfirmed", pending["target_sha"], pending["chat_id"], unread=pending)
     return RunResult(None, pending=pending)

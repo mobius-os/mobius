@@ -45,3 +45,23 @@ test('an older envelope after a newer one is refused; a newer one or a replay is
   assert.equal(acceptedOwnerEnvelope(v3, { ...v3, requests: [{ id: 'other' }] }), null, 'equal version, different data')
   assert.equal(acceptedOwnerEnvelope(v3, null), null)
 })
+
+// The pushed projection names no card: it only says that one hides the requests.
+const pushed = (cached, version, hidden) => retainNewerOwnerEnvelope(cached, { ...cached,
+  owner_requests: [], owner_requests_hidden: hidden, owner_requests_version: version })
+const read = (version, id) => ({ owner_requests: [], owner_requests_hidden: !!id,
+  owner_requests_version: version, pending_question_id: id })
+
+test('an open question\'s id comes with the read at the version that announced it', () => {
+  const announced = pushed(read(1, null), 2, true)
+  assert.equal(announced.pending_question_id, null)
+  const known = retainNewerOwnerEnvelope(announced, read(2, 'card'))
+  assert.equal(known.pending_question_id, 'card')
+  assert.equal(retainNewerOwnerEnvelope(known, read(1, null)).pending_question_id, 'card', 'an older read does not take it away')
+})
+
+test('a projection that hides nothing has no open question', () => {
+  const answered = pushed(read(2, 'card'), 3, false)
+  assert.equal(answered.pending_question_id, null)
+  assert.equal(retainNewerOwnerEnvelope(answered, read(2, 'card')).pending_question_id, null, 'an older read does not bring it back')
+})

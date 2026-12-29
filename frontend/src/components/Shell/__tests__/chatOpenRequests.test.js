@@ -145,6 +145,94 @@ test('a drawer tap reads the chat it opens once', { skip }, async () => {
     'the chat left behind does not refresh')
 })
 
+// Every frame of a drawer scroll pays for whatever is masked, frosted or moving
+// on screen, so the open drawer leaves none of that around its list.
+test('the open drawer scrolls its list with nothing blended or moving around it', { skip }, async () => {
+  await freshVisit('/shell/?chat=target')
+  await openSettled('target')
+  // The line a working chat draws (ActivityLineHeader.jsx).
+  await evaluate(`document.querySelector('[data-chat-surface="painted"] .chat__scroll').insertAdjacentHTML('beforeend',
+    '<div class="chat__activity--running"><span class="chat__activity-label">Working<span class="chat__activity-label-sweep">Working</span></span></div>')`)
+  const costs = () => evaluate(`(() => {
+    const seen = [...document.querySelectorAll('.shell__content *')].filter(node => node.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }))
+    const list = document.querySelector('.drawer__scroll--navigation')
+    const around = []
+    for (let node = list; node; node = node.parentElement) around.push(node)
+    return {
+      sweeps: document.getAnimations().filter(animation => animation.animationName === 'chat-cadenced-mask' && animation.playState === 'running').length,
+      frosted: seen.filter(node => getComputedStyle(node).backdropFilter !== 'none').length,
+      masked: around.filter(node => { const style = getComputedStyle(node); return style.maskImage !== 'none' || style.filter !== 'none' }).length,
+    }
+  })()`)
+  const closed = await costs()
+  assert.ok(closed.sweeps > 0 && closed.frosted > 0, `a working chat on its own keeps its sweep and frost: ${JSON.stringify(closed)}`)
+
+  await button('Toggle navigation').click()
+  await button('Chat other').waitFor()
+  assert.deepEqual(await costs(), { sweeps: 0, frosted: 0, masked: 0 })
+
+  await page.keyboard.press('Escape')
+  await until(`!document.querySelector('.drawer--open')`)
+  assert.deepEqual(await costs(), closed, 'closing the drawer brings the sweep and the frost back')
+})
+
+test('a closed drawer is skipped by find once it has slid away, and reopens where its list was left', { skip }, async () => {
+  await freshVisit('/shell/?chat=target')
+  await openSettled('target')
+  await page.setViewportSize({ width: 426, height: 340 })
+  const find = () => evaluate(`(getSelection().removeAllRanges(), window.find('Chat previous', true, false, true))`)
+  await button('Toggle navigation').click()
+  await button('Chat previous').waitFor()
+  assert.equal(await find(), true)
+  const left = await evaluate(`(() => {
+    const list = document.querySelector('.drawer__scroll--navigation')
+    list.scrollTop = 40
+    const frames = window.slide = []
+    const drawer = document.querySelector('.drawer')
+    const sample = () => {
+      const right = drawer.getBoundingClientRect().right
+      if (!drawer.matches('.drawer--open')) frames.push([right > 0, getComputedStyle(drawer).contentVisibility])
+      if (right > 0 || frames.length < 5) requestAnimationFrame(sample)
+    }
+    sample()
+    return list.scrollTop
+  })()`)
+  assert.ok(left > 0)
+  await page.keyboard.press('Escape')
+  await until(`getComputedStyle(document.querySelector('.drawer')).contentVisibility === 'hidden'`)
+  assert.deepEqual((await evaluate('window.slide')).filter(([onScreen, content]) => onScreen && content !== 'visible'), [],
+    'the drawer keeps its rows while it slides away')
+  assert.equal(await find(), false)
+
+  await button('Toggle navigation').click()
+  await button('Chat previous').waitFor()
+  assert.equal(await evaluate(`document.querySelector('.drawer__scroll--navigation').scrollTop`), left)
+})
+
+// A chat's rows are drawn hidden first, while its place is found.
+test('the keyboard stays out of a chat that is not shown yet', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&asks', { init: [() => {
+    const tries = window.tries = []
+    new MutationObserver(() => {
+      const control = document.querySelector('.chat__scroll[aria-hidden="true"] .chat__msg-branch')
+      if (!control) return
+      // The late focus() call first, then the Tab key, which stays blocked.
+      if (tries.length) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }))
+      control.focus()
+      tries.push({ took: document.activeElement === control, blocked: control.closest('.chat__scroll').inert })
+    }).observe(document, { subtree: true, childList: true, attributes: true })
+  }] })
+  await openSettled('target')
+  const tries = await evaluate('window.tries')
+  assert.ok(tries.length > 1, `the chat was drawn hidden first: ${JSON.stringify(tries)}`)
+  assert.deepEqual(tries, tries.map((_, i) => ({ took: false, blocked: i > 0 })))
+  assert.equal(await evaluate(`(() => {
+    const control = document.querySelector('[data-chat-surface="painted"] .chat__msg-branch')
+    control.focus()
+    return document.activeElement === control
+  })()`), true, 'and the shown chat has it back')
+})
+
 // Leaves the painted chat for the app, then records every frame of Back: is
 // the transcript what the owner sees, and does it hold its place?
 async function goBackFromApp(chatId, whileAway = async () => {}) {
@@ -164,7 +252,8 @@ async function goBackFromApp(chatId, whileAway = async () => {}) {
       const seen = view && document.elementsFromPoint(innerWidth / 2, innerHeight / 2)[0]
       const message = view?.querySelector('.chat__msg')
       if (!view) frames.push('app')
-      else if (!message || getComputedStyle(message).visibility !== 'visible' || !view.contains(seen)) frames.push('blank')
+      else if (!message || message.closest('.chat__scroll[aria-hidden="true"]') || !message.checkVisibility({ checkVisibilityCSS: true })
+        || !view.contains(seen)) frames.push('blank')
       else if (Math.abs(view.querySelector('.chat__scroll').scrollTop - window.left.top) > 1) frames.push('moved')
       else frames.push('chat')
       window.left.raf = requestAnimationFrame(sample)
@@ -202,6 +291,24 @@ test('Back to a reply still being written keeps it in place while the server is 
     await goBackFromApp('target', () => evaluate('window.chatOpen.loseServer()')),
     { frames: ['app', 'chat'], kept: true })
   assert.equal(await evaluate(attachment), true, 'the unsaved reply is still there')
+})
+
+test('Back to a scrolled-up chat keeps the reply it was writing when the saved copy that has it cannot be shown', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&app-installed&live=target&long')
+  await openSettled('target')
+  const attachment = `document.querySelector('[data-chat-surface="painted"]').textContent.includes('target attachment 1')`
+  const scrollTop = `document.querySelector('[data-chat-surface="painted"] .chat__scroll').scrollTop`
+  const tail = await evaluate(scrollTop)
+  await page.mouse.move(200, 400)
+  await page.mouse.wheel(0, -2500)
+  await until(`${scrollTop} < ${tail} - 2400`)
+  await sleep(600)
+  // The turn ended while the app was open; the saved rows no longer reach the
+  // reader's place, so the chat keeps its own, which lack the finished reply.
+  assert.deepEqual(await goBackFromApp('target', () => evaluate(`window.chatOpen.keepLatestRows('target', 1, {
+    running: false, run_status: 'completed', runtime_revision: 4 }); window.chatOpen.loseServer()`)),
+  { frames: ['app', 'chat'], kept: true })
+  assert.equal(await evaluate(attachment), true, 'the reply is still there')
 })
 
 test('Back to an unsent New Chat, which is not kept mounted, still opens behind the cover', { skip }, async () => {
@@ -258,6 +365,23 @@ test('Back from an app shows the chat in its first frame in Builder too', { skip
   ] })
   await openSettled('target')
   assert.deepEqual(await goBackFromApp('target'), { frames: ['app', 'chat'], kept: true })
+})
+
+// A question off screen is pointed at from above the message box. A chat that
+// is itself off screen says nothing about where its question is.
+test('Back to a chat with a question in view never points at it as if it were out of view', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&app-installed&asks')
+  await openSettled('target')
+  await until(`document.querySelector('[data-chat-surface="painted"]').textContent.includes('Which color?')`)
+  assert.deepEqual(await goBackFromApp('target', () => evaluate(`(() => {
+    const cues = window.cues = []
+    const sample = () => {
+      cues.push(!!document.querySelector('[data-chat-id="target"] .chat__question-nudge'))
+      requestAnimationFrame(sample)
+    }
+    sample()
+  })()`)), { frames: ['app', 'chat'], kept: true })
+  assert.equal(await evaluate('window.cues.includes(true)'), false)
 })
 
 // A chat kept behind the app is out of sight, so nothing it had open may hold

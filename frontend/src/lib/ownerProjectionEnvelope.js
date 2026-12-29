@@ -38,16 +38,21 @@ export function cacheOwnerEnvelope(base, envelope) {
     owner_requests_version: envelope.version }
 }
 
+/** `incoming` cached over `existing`, keeping whichever owner projection is
+ * newer. The open card's id (`pending_question_id`) goes with it: every change
+ * of the id is a new version, and an open card is what hides the requests. The
+ * pushed projection names no card, so the id may follow at the same version;
+ * only an older one leaves the held id in place. A projection that hides
+ * nothing has no open card. */
 export function retainNewerOwnerEnvelope(existing, incoming) {
   const previous = ownerEnvelope(existing)
   const next = ownerEnvelope(incoming)
   const chosen = chooseOwnerEnvelope(previous, next)
   const result = cacheOwnerEnvelope(incoming, chosen)
-  // The pending-card id is the cause of `hidden`. A stale response must not
-  // replace it while the four-field projection itself is retained.
-  if (chosen === previous && previous && next && next.version <= previous.version
+  if (previous && next && next.version < previous.version
       && Object.hasOwn(existing, 'pending_question_id')) {
     result.pending_question_id = existing.pending_question_id
   }
+  if (chosen && !chosen.hidden && result.pending_question_id) result.pending_question_id = null
   return result
 }

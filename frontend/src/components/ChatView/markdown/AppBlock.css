@@ -25,6 +25,11 @@
 .md-app-block__facts dt { flex:0 1 auto; max-width:40%; min-width:0; color:var(--muted); font-size:14px; overflow-wrap:anywhere; }
 .md-app-block__facts dt::after { content:':'; }
 .md-app-block__facts dd { flex:0 1 auto; min-width:0; margin:0; font-size:14px; overflow-wrap:anywhere; }
+/* A block's own facts measure that 40% against the whole line. A percentage
+   resolves against the fact itself, sized by its own text, so a short fact
+   beside another ("Status: running") split its label mid-word. */
+.md-app-block > .md-app-block__facts { container-type:inline-size; }
+.md-app-block > .md-app-block__facts dt { max-width:40cqi; }
 .md-app-block__facts dd a { color:inherit; text-decoration:underline; text-underline-offset:2px; }
 .md-app-block__badges { display:inline-flex; flex-wrap:wrap; gap:4px; }
 .md-app-block__badge { display:inline-flex; align-items:center; padding:0 8px; border-radius:999px; font-size:12px; font-weight:600; line-height:22px; white-space:nowrap;

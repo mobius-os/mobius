@@ -1,5 +1,5 @@
 /* Exact-chat activity shares one read-only timeline and never resumes agent work. */
-import { useEffect, useMemo } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import HelperResultCard, { HelperResultGroupCard } from './HelperResultCard.jsx'
@@ -12,11 +12,18 @@ import {
   retryChatActivity,
 } from './chatActivityQueries.js'
 import { groupTimelineRows } from './timelineRowGrouping.js'
-import { activityEventsFromPages, peerRecordTool, peerTime, foldPeerActivity } from './peerTimeline.js'
-
-const EMPTY_TIMELINE_MAP = new Map()
+import { activityEventsFromPages, peerRecordTool, peerTime, foldPeerActivity, keepUnchangedTimeline } from './peerTimeline.js'
+import { combineRecoveryHistory } from './chatRuntimeState.js'
 
 export function usePeerTimeline(chatId, messages, enabled, activeTools) {
+  // Only a sent message's receipt in the live reply can claim a note. The live
+  // reply changes with every written word; its receipts almost never do, and
+  // the projection below reads the whole loaded window.
+  const receiptsRef = useRef([])
+  const receipts = (activeTools || []).filter(item => item.peer_message?.status === 'sent')
+  if (receipts.length !== receiptsRef.current.length
+      || receipts.some((item, index) => item !== receiptsRef.current[index])) receiptsRef.current = receipts
+  const activeReceipts = receiptsRef.current
   const query = useInfiniteQuery({
     queryKey: chatActivityQueryKey(chatId),
     initialPageParam: null,
@@ -33,29 +40,29 @@ export function usePeerTimeline(chatId, messages, enabled, activeTools) {
     // Include ties at the window boundary: a page may split one timestamp.
     if (enabled && hasNextPage && !isFetching && !isError && oldestLoaded >= windowStart) void fetchNextPage()
   }, [enabled, hasNextPage, isFetching, isError, oldestLoaded, windowStart, fetchNextPage])
-  return useMemo(
+  const committedRef = useRef(null)
+  const timeline = useMemo(
     () => {
-      const timeline = foldPeerActivity(
-        messages,
-        projectChatActivity(messages, events, chatId, activeTools),
-        chatId,
+      const recovery = combineRecoveryHistory(
+        { ...projectChatActivity(messages, events, chatId, activeReceipts), messages },
+        projected => foldPeerActivity(projected.messages, projected, chatId),
       )
-      return {
-        ...timeline,
-        tools: timeline.tools.size ? timeline.tools : EMPTY_TIMELINE_MAP,
-        positions: timeline.positions.size ? timeline.positions : EMPTY_TIMELINE_MAP,
+      return keepUnchangedTimeline(committedRef.current, {
+        ...recovery,
         // Source identity for the scroll handover; streaming projection alone
         // must not schedule pre-paint geometry reads on every token.
         activityEvents: events,
-      }
+      })
     },
-    [messages, events, chatId, activeTools],
+    [messages, events, chatId, activeReceipts],
   )
+  useLayoutEffect(() => { committedRef.current = timeline }, [timeline])
+  return timeline
 }
 
 /** `folded` draws them inside a finished reply's block of work, where they are
  *  part of its row rather than rows of the conversation. */
-export function PeerTimelineRows({ notes, chatId, onInternalNav, folded = false }) {
+export const PeerTimelineRows = memo(function PeerTimelineRows({ notes, chatId, onInternalNav, folded = false }) {
   return groupTimelineRows(notes).map(group => {
     const groupedHelpers = group.length > 1 && group.every(note => note.type === 'helper_result')
     const groupedPeers = group.length > 1 && group.every(note => note.type === 'peer_message')
@@ -96,4 +103,4 @@ export function PeerTimelineRows({ notes, chatId, onInternalNav, folded = false 
     </div>
   </li>
   })
-}
+})

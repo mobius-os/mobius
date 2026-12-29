@@ -4,7 +4,8 @@
 // `?live=<id>,<id>` marks chats running: each stream attachment stays open and
 // paints a snapshot naming its ordinal, and window.chatOpen.streams counts them.
 // `?app-installed` lists one app, id 7. `?long` makes every reply scroll.
-// `?pictures` puts two pictures in the last reply.
+// `?pictures` puts two pictures in the last reply. `?asks` leaves one question
+// open in the target chat.
 const json = (value, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json' },
 })
@@ -19,6 +20,7 @@ const delayedStop = new URLSearchParams(location.search).has('delayedStop')
 const withApp = new URLSearchParams(location.search).has('app-installed')
 const longReplies = new URLSearchParams(location.search).has('long')
 const pictures = new URLSearchParams(location.search).has('pictures')
+const asks = new URLSearchParams(location.search).has('asks')
 const lateStreamId = new URLSearchParams(location.search).has('lateStreamId')
 let releaseStream
 const streamRelease = lateStreamId ? new Promise(resolve => { releaseStream = resolve }) : null
@@ -43,6 +45,10 @@ const detail = chatId => {
     runtime_revision: 3, active_assistant_message_id: null,
     goal: null, handoff: null, pending_messages: [], pending_question_id: null,
     waits: [], background_helpers: [],
+    ...(asks && chatId === 'target' && {
+      owner_requests: [{ id: 'ask-1', kind: 'question', revision: 1, prompt: 'Which color?', options: [{ id: '0', label: 'Blue' }, { id: '1', label: 'Green' }] }],
+      owner_requests_version: 1, owner_requests_hidden: false, owner_block_run_id: null,
+    }),
   }
 }
 const runtimeOf = chatId => {
@@ -131,9 +137,10 @@ window.chatOpen = {
 const [{ queryClient }, { chatMessagesQueryKey }] = await Promise.all([
   import('../../../queryClient.js'), import('../../../hooks/queries.js'),
 ])
-// What another mounted copy of the chat does by reading its latest page.
-window.chatOpen.keepLatestRows = (chatId, count) => queryClient.setQueryData(chatMessagesQueryKey(chatId), cached => ({
-  ...cached, messages: cached.messages.slice(-count), offset: cached.messages.length - count,
+// What another mounted copy of the chat does by reading its latest page, and
+// the runtime it reads with it.
+window.chatOpen.keepLatestRows = (chatId, count, runtime = {}) => queryClient.setQueryData(chatMessagesQueryKey(chatId), cached => ({
+  ...cached, messages: cached.messages.slice(-count), offset: cached.messages.length - count, ...runtime,
 }))
 
 const [{ default: App }, { createRoot }] = await Promise.all([

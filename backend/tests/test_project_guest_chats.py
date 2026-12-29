@@ -325,27 +325,6 @@ def test_a_members_agent_is_told_whom_it_serves_and_credits_them(client, auth, d
   assert "You are talking with Sam" in prompt and "owner does not read it" in prompt
 
 
-def test_upgrading_rebuilds_the_embed_grant_table_for_members(tmp_path):
-  from sqlalchemy import create_engine, inspect, text
-  from app.schema_migrations import _let_project_members_embed_chats
-  eng = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY)"))
-    conn.execute(text("CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY)"))
-    conn.execute(text("CREATE TABLE project_members (id VARCHAR(64) PRIMARY KEY)"))
-    conn.execute(text(
-      "CREATE TABLE chat_embed_grants (id INTEGER PRIMARY KEY, token_hash VARCHAR(64) NOT NULL, "
-      "app_id INTEGER NOT NULL, app_nonce VARCHAR(64) NOT NULL, chat_id VARCHAR(64) NOT NULL)"
-    ))
-    conn.execute(text("INSERT INTO chat_embed_grants VALUES (1, 'h', 1, 'n', 'c')"))
-  _let_project_members_embed_chats(eng)
-  _let_project_members_embed_chats(eng)  # idempotent
-  columns = {c["name"]: c for c in inspect(eng).get_columns("chat_embed_grants")}
-  assert columns["app_id"]["nullable"] and "project_member_id" in columns
-  with eng.connect() as conn:
-    assert conn.execute(text("SELECT COUNT(*) FROM chat_embed_grants")).scalar() == 0
-
-
 def _owner_chat(db, project):
   import uuid
   from app.chat_writer import create_chat

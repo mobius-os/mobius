@@ -34,30 +34,20 @@ import { rowCanScrollInDirection } from '../Drawer/drawerInformationArchitecture
 // A mouse drag arms once the pointer travels past this from the press point;
 // below it, the press is still a plain click (tab activate / row open).
 export const POINTER_SLOP = 5
-// A touch press-and-hold resolves in two deliberate stages, shared by drawer
-// rows, launcher cards, and workspace tabs so no surface invents its own
-// timing. After the first (short) stage the item becomes draggable — movement
-// picks it up as a reorder/workspace/strip drag — while a press that stays
-// still through the second stage opens that item's actions. A short hold moves,
-// a long hold opens actions, identically everywhere. (Tabs previously diverged
-// with one longer hold whose RELEASE opened the menu; they now share this.)
-export const PRESS_DRAG_HOLD_MS = 180
-// The menu wants a deliberate long hold, clearly separated from the short drag
-// grab above, so a hold-to-MOVE gesture has room to begin moving after the grab
-// haptic before this would fire — at 400ms the ~220ms window after the grab was
-// too tight and the menu kept stealing move attempts. The native long-press is
-// held off for the whole window by active suppression (the capture-phase
-// `contextmenu` preventDefault plus callout/selection disable in the binding),
-// not by staying under the browser's own threshold, so this can sit past it.
-export const PRESS_MENU_HOLD_MS = 600
-// Touch haptics: a distinct pulse when a hold grabs the item (drag stage) and
-// when movement arms a drag, so the two cues are never confused.
-export const DRAG_HOLD_HAPTIC_MS = 8
-export const DRAG_ARM_HAPTIC_MS = 10
-// Movement past this before a hold resolves yields to the source scroller.
+// A touch press-and-hold opens the item's actions, shared by drawer rows,
+// launcher cards, and workspace tabs so no surface invents its own timing. The
+// same press can still move the item: travelling past HELD_MOVE_PX while the
+// finger stays down closes the menu and picks the item up. That is what lets
+// the hold be this short; a menu that owned the rest of the press would have to
+// wait until a move was clearly not coming.
+export const PRESS_HOLD_MS = 200
+// Travel that takes a held item out of its open menu. Wider than POINTER_SLOP
+// so a finger settling on the glass does not close what it just opened.
+export const HELD_MOVE_PX = 12
+// Movement past this before a hold resolves yields to the source scroller. One
+// limit for every item: a real finger trembles and rolls as it lands, so a
+// stricter one makes holds fail on a phone.
 export const PRE_HOLD_MOVE_PX = 8
-// Cancel a pinned hold before a slowly starting native swipe becomes a drag.
-export const DRAWER_HOLD_MOVE_PX = 3
 // After a touch lift, a release that never moved past this is not a drop; the
 // menu opens from the hold timer while still held, never from this release.
 export const RELEASE_IN_PLACE_PX = 5
@@ -125,9 +115,12 @@ export function touchTabMoveIntent(dx, dy, limit = PRE_HOLD_MOVE_PX) {
 // The drawer row's one held gesture has three outcomes. Before a touch hold,
 // vertical movement belongs to native scrolling and horizontal movement to
 // drawer swipe. Only a stationary hold may reserve the pin's drag stream.
-// Afterwards (or immediately for a mouse), vertical movement reorders a pin and
-// outward movement lifts the row into the workspace; an Apps-row icon instead
-// pans its row on a sideways mouse drag and lifts when moved up or down.
+// Afterwards (or immediately for a mouse), any movement reorders a pin, however
+// it leans: a thumb swings in an arc, so its first few pixels do not say where it
+// is going, and only leaving the drawer (crossedDrawerExit) turns that drag into
+// a workspace one. Outward movement lifts any other row into the workspace; an
+// Apps-row icon instead pans its row on a sideways mouse drag and lifts when
+// moved up or down.
 // Keeping this classification pure prevents the menu, reorder and workspace
 // branches from growing separate threshold logic.
 export function drawerRowMoveIntent(dx, dy, {
@@ -137,13 +130,12 @@ export function drawerRowMoveIntent(dx, dy, {
   strip = false,
   stripScroll = null,
 } = {}) {
-  const limit = isTouch && !held
-    ? (pinned ? DRAWER_HOLD_MOVE_PX : PRE_HOLD_MOVE_PX)
-    : POINTER_SLOP
+  const limit = isTouch ? (held ? HELD_MOVE_PX : PRE_HOLD_MOVE_PX) : POINTER_SLOP
   if (hypot(dx, dy) <= limit) return 'pending'
   if (isTouch && !held) {
     return 'yield'
   }
+  if (pinned) return 'reorder'
   // An icon in the sideways-scrolling Apps row: a sideways mouse drag pans
   // the row (the row owns that pan); moving up or down lifts the icon into
   // the workspace. A held touch on the icon follows the usual rule below.
@@ -153,7 +145,7 @@ export function drawerRowMoveIntent(dx, dy, {
     if (!stripScroll || rowCanScrollInDirection(stripScroll, -dx)) return 'yield'
     return dx > 0 ? 'workspace' : 'cancel'
   }
-  if (Math.abs(dy) > Math.abs(dx)) return pinned ? 'reorder' : 'cancel'
+  if (Math.abs(dy) > Math.abs(dx)) return 'cancel'
   return dx > 0 ? 'workspace' : 'cancel'
 }
 

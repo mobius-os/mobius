@@ -19,6 +19,9 @@ model, and one execution path.
   above the upgrade floor. Append a new migration instead of editing history.
   Entries at or below the floor may be deleted; their IDs stay in the floor's
   constant, and ledger rows are never removed.
+- A migration must not write rows to an empty database, such as a default
+  setting. The floor's IDs are recorded last, so a first start cut off after
+  that write would be refused as data from before the floor.
 - Preserve an old executable path only when a real independently deployed
   counterparty still has a documented contract with it. Version that contract
   at its owning boundary; do not disguise it as an internal fallback.
@@ -46,14 +49,12 @@ The current compatibility-deletion programme owns these checkpoints:
 
 | Cutover | Proof | Current-only behavior after proof |
 | --- | --- | --- |
-| Upgrade floor: v0.0.4 | the schema ledger holds every ID the floor release shipped (`FLOOR_MIGRATIONS` in `backend/app/data_floor.py`); later and local IDs are allowed, and a missing database or one without an owner account is a new install. Checked against the data only, never Git ancestry or version names | an older database is refused before anything writes to it. Importing `app.main` fails outside the server, so every updater's and image's check fails with the reason as its last line and keeps the version that works; the server itself stays in degraded mode `data_floor_not_met`, which the shell explains, and starts nothing else. A database it cannot check is refused the same way, under the reason `database_not_checked`, which the shell does not explain separately |
+| Upgrade floor: v0.0.4 | the schema ledger holds every ID the floor release shipped (`FLOOR_MIGRATIONS` in `backend/app/data_floor.py`); later and local IDs are allowed, and a missing database, or one in which nothing was ever saved, is a new install. Checked against the data only, never Git ancestry or version names | an older database is refused before anything writes to it. Importing `app.main` fails outside the server, so every updater's and image's check fails with the reason as its last line and keeps the version that works; the server itself stays in degraded mode `data_floor_not_met`, which the shell explains, and starts nothing else. A database it cannot check is refused the same way, under the reason `database_not_checked`, which the shell does not explain separately |
 | Scheduled app jobs | every boot scans every accepted runtime pointer, including tombstones, and repairs any legacy job declaration it finds | jobs require an absolute shebang and executable declaration; no Bash or chmod fallback |
 | `mind` → `memory`, `dreaming` → `reflection` | schema ledger `0054_retired_app_identities` proves the configured database; every image boot discards stale filesystem proof, scans files/logs/skills/crontab, then republishes `/data/.migration-receipts/app-identity-files-v1` for that boot | only current app identities are recognized |
-| activation marker v0/v1 → v2 | every boot inspects the current marker and writes `/data/.platform-activation-v2` only after the v2 parser accepts it (or proves no marker exists) | the runtime parser accepts v2 only |
 | Gauntlet shutdown | `gauntlet_target_mutex.id = -1` after exact legacy lineages are stopped and detached from generic recovery | runtime removed; migration `0057` requires the marker for nonempty history and preserves historical rows |
 | retained notification links | schema ledger `0052_compatibility_cutover_data` after DB targets/actions are structurally rewritten without changing absolute-link origins | current `/shell/` app/chat targets only; no retired route parser |
 | legacy Project copies and inferred Creations | schema ledger `0055_declarative_project_artifacts` after independent roots are detached from retired source-management metadata and retained preview/artifact choices are stored explicitly | only `management=linked` declares live source ownership; preview source, builder, type, transport and output are data rather than runtime guesses |
-| background-agent provider choices | the atomically stored `background_agents.providers` shape itself; startup rechecks it on every boot, restoring `primary`/`fallback` reopens the cutover, and filesystem read failures fail startup closed | stored provider rows are authoritative; old mirrors are removed and never merged back |
 
 ## Raising the upgrade floor
 
@@ -67,14 +68,23 @@ migration history from growing without end.
    floor release once before it can update again.
 2. Set `FLOOR_VERSION`, `FLOOR_COMMIT` and `FLOOR_MIGRATIONS`: every ID a
    database at that commit holds, which is its `_SCHEMA_MIGRATIONS` plus its own
-   `FLOOR_MIGRATIONS`, so the set only grows. Update this file's checkpoint row.
-   The messages follow, and
+   `FLOOR_MIGRATIONS`, so the set only grows. Update this file's checkpoint row,
+   and replace `backend/tests/fixtures/schema_v*.sql` with a new database made
+   by the floor release's own boot. The messages follow, and
    `test_the_frozen_ids_are_what_a_database_at_the_floor_holds` checks the IDs.
-3. In a later change, delete for migrations in `FLOOR_MIGRATIONS` only: their
-   functions and entries, their tests, and fixtures older than the floor. Keep
-   the IDs and every ledger row. A new database must still record every floor
-   ID, including after an interrupted first start, or its next start is refused
-   (`test_a_database_this_version_creates_meets_the_floor`).
+   Migrations still registered keep running for new databases.
+3. In a later change, once the raised floor is on main, delete for migrations
+   in `FLOOR_MIGRATIONS` only: their functions, entries and hashes in
+   `migration_history.json`, their tests, and fixtures older than the floor.
+   The history gate allows only that. It also passes both steps at once when
+   the target branch already holds every ID of the raised floor, as a release
+   to stable does. Keep the IDs and every ledger row. In that same change, move any
+   schema they made that the models cannot declare into `schema_baseline.py`
+   (declare indexes on the models). `run_migrations` records the deleted ones
+   once a new database lacks nothing, including after an interrupted first
+   start (`test_a_database_this_version_creates_meets_the_floor`), and
+   `test_schema_baseline.py` checks that a new database matches an upgraded
+   one apart from the leftovers it lists.
 
 ## Earned compatibility
 

@@ -18,8 +18,9 @@ import { providerExtraUsage, rowUsage, signInExpiryNotice } from '../../componen
 
 // Settings and its provider page rendered with real React and a seeded cache.
 const vite = await createSsrRenderServer()
-const { default: SettingsView, modelsForProvider, normalizeBackgroundAgents } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
-const { default: ProviderPage, backgroundModelEffort } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
+const { default: SettingsView } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
+const { default: ProviderPage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
+const { backgroundModelEffort, modelsForProvider, normalizeBackgroundAgents } = await vite.ssrLoadModule('/src/components/SettingsView/useBackgroundAgents.js')
 const { default: ProviderUsage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderUsage.jsx')
 const { default: BrainUsageButton } = await vite.ssrLoadModule('/src/components/ChatView/BrainUsageButton.jsx')
 const { default: ChatSettingsPanel } = await vite.ssrLoadModule('/src/components/ChatView/ChatSettingsPanel.jsx')

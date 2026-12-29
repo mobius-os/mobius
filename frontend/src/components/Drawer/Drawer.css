@@ -67,7 +67,10 @@
   transform: translateX(-100%);
 }
 
+/* In front of the panel while it slides away, so a quick second tap can't
+   press a row that is leaving. */
 .drawer-close-shield--active {
+  z-index: 96;
   pointer-events: auto;
   animation: drawer-close-shield 100ms cubic-bezier(0.3, 0.6, 0.6, 1) both;
 }
@@ -118,6 +121,7 @@
 /* Give longer chat and app names more room on larger screens without
    changing the compact phone drawer. */
 @media (min-width: 768px) {
+  .drawer-close-shield,
   .drawer {
     width: min(420px, 90vw);
   }
@@ -159,7 +163,7 @@
   outline: none;
 }
 
-.drawer__resize-handle > span {
+.drawer__resize-grip {
   width: 3px;
   height: 44px;
   border-radius: 2px;
@@ -168,14 +172,16 @@
 }
 
 @media (hover: hover) {
-  .drawer__resize-handle:hover > span {
+  .drawer__resize-handle:hover > .drawer__resize-grip {
     background: var(--accent);
     transform: scaleY(1.18);
   }
 }
 
-.drawer__resize-handle:focus-visible:not([data-quiet-focus]) > span,
-.drawer--resizing .drawer__resize-handle > span {
+/* Named, not `> span`: focus moving anywhere in the drawer would otherwise
+   restyle every label in it. */
+.drawer__resize-handle:focus-visible:not([data-quiet-focus]) > .drawer__resize-grip,
+.drawer--resizing .drawer__resize-grip {
   background: var(--accent);
 }
 
@@ -193,6 +199,17 @@
 
 .shell--immersive .drawer--persistent {
   display: none;
+}
+
+/* Once it has slid away the browser skips the drawer, so find does not match
+   the rows of a panel nobody can see. Unlike `inert` or `visibility`, this
+   leaves its styles and layout ready for the next opening. :where keeps the
+   rules for dragging and reduced motion stronger. */
+@supports (content-visibility: hidden) and (transition-behavior: allow-discrete) {
+  .drawer:where(:not(.drawer--open, .drawer--persistent)) {
+    content-visibility: hidden;
+    transition: transform 100ms cubic-bezier(0.3, 0.6, 0.6, 1), content-visibility 100ms allow-discrete;
+  }
 }
 
 /* Disable the transition while the user is mid-drag so the panel
@@ -547,14 +564,16 @@
    around both its controls. The fill is the row's own background, clipped to
    the padding box so the transparent row gutters stay clear. The fallback
    restates the composer's recipe from index.css so the theme contrast audit,
-   which knows only the palette, measures the title on the real pigment. */
-.drawer__item.drawer__item--active {
+   which knows only the palette, measures the title on the real pigment.
+   A row whose action menu is open ([data-menu-open]) is selected too, for as
+   long as the menu is up. */
+.drawer__item:is(.drawer__item--active, [data-menu-open]) {
   color: var(--text);
   background: var(--drawer-selected, color-mix(in srgb, var(--surface-2) 60%, transparent));
   background-clip: padding-box;
 }
-.drawer__item.drawer__item--active,
-.drawer__row--project-owned.drawer__row--active {
+.drawer__item:is(.drawer__item--active, [data-menu-open]),
+.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open])) {
   position: relative;
   isolation: isolate;
 }
@@ -562,8 +581,8 @@
 /* The one-pixel rim traces the fill's padding-box edge: the 10px corner
    less the 2px top and bottom gutters is 10px across and 8px down, so the
    rim and the pigment are one rounded shape without a second contour. */
-.drawer__item.drawer__item--active:not(.drawer__row--project-owned > .drawer__item)::before,
-.drawer__row--project-owned.drawer__row--active::before {
+.drawer__item:is(.drawer__item--active, [data-menu-open]):not(.drawer__row--project-owned > .drawer__item)::before,
+.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open]))::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -578,7 +597,7 @@
    Scaling a drawer row rasterizes its text at a transient smaller size, which
    makes chat names visibly shrink and grow during otherwise unrelated chat
    handoffs. The selected row keeps its own steady pigment. */
-.drawer__item:not(.drawer__item--active):active {
+.drawer__item:not(.drawer__item--active, [data-menu-open]):active {
   background-color: var(--surface);
 }
 
@@ -704,13 +723,13 @@
   border-radius: 10px;
 }
 
-.drawer__row--project-owned.drawer__row--active {
+.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open])) {
   color: var(--text);
   background: var(--drawer-selected);
   background-clip: padding-box;
 }
 
-.drawer__row--project-owned.drawer__row--active .drawer__item {
+.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open])) .drawer__item {
   color: inherit;
   background: transparent;
 }
@@ -720,7 +739,7 @@
    regular glyphs thickens them like a semibold face while keeping every glyph
    advance, so no letter moves when selection changes. The row's own icon
    thickens with its label; the Apps count beside its name does not. */
-.drawer__item--active .drawer__item-text,
+.drawer__item:is(.drawer__item--active, [data-menu-open]) .drawer__item-text,
 .drawer__row--active .drawer__item-text,
 .drawer__apps-card-open[aria-current="page"] {
   -webkit-text-stroke: 0.6px currentColor;
@@ -732,7 +751,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .drawer__row--project-owned:not(.drawer__row--active):hover {
+  .drawer__row--project-owned:not(.drawer__row--active, :has(> [data-menu-open])):hover {
     background-color: var(--surface);
   }
 
@@ -791,9 +810,9 @@
   background: color-mix(in srgb, var(--project-color) 20%, var(--bg));
 }
 
-/* Every quick row swipe uses native scrolling, including pins. The shared
-   hold owner reserves cancelable touch movement only after a stationary hold,
-   so reordering never requires changing touch-action during a gesture. */
+/* Every quick row swipe uses native scrolling, including pins. Only a
+   stationary hold cancels touch movement (Shell/heldTouchPan.js), so
+   reordering never requires changing touch-action during a gesture. */
 .drawer__row .drawer__item[data-drag-key] {
   touch-action: pan-y pinch-zoom;
 }
@@ -805,6 +824,11 @@
   z-index: 1000;
   background: transparent;
   pointer-events: none;
+}
+/* On touch the layer takes presses beside the menu, so none reaches an app's
+   frame, where the shell could not keep it from being a tap. */
+@media (pointer: coarse) {
+  .drawer__item-action-layer { pointer-events: auto; touch-action: none; }
 }
 
 .drawer__item-action-menu {
@@ -1282,7 +1306,7 @@
    first row stay put and new ones only add rows below. */
 .drawer__apps-card .icon-strip__grid--expanded { justify-content: start; }
 
-.drawer__apps-card .icon-strip__tile--active { background: var(--surface); }
+.drawer__apps-card .icon-strip__tile:is(.icon-strip__tile--active, [data-menu-open]) { background: var(--surface); }
 
 /* One status marker per app tile, top-right, speaking the chat rows' symbol
    vocabulary: purple disc = building, amber diamond = needs you, green ring =

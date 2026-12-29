@@ -76,6 +76,7 @@ from app.events import (
   TOOL_OUTPUT_INLINE_THRESHOLD,
   build_assistant_message,
   excerpt_tool_output,
+  blocks_have_renderable_content,
   finalize_blocks,
   question_block_key,
 )
@@ -1094,16 +1095,15 @@ class AppendSteeredUserMessage(_Command):
   continuation as a fresh assistant rather than merging it into the
   pre-steer text. The `ts` is made unique against both the transcript and
   the pending queue so it can't collide with a sibling message's React key.
-  Returns `{"stored", "stored_messages", "pending"}` — the last stored
-  message for legacy callers, every stored message with final unique ts, and
-  the remaining pending queue after any consumed queued messages are removed.
+  Returns `{"stored_messages", "pending", "pending_revision"}` — every stored
+  message with final unique ts, and the remaining pending queue after any
+  consumed queued messages are removed.
   """
 
   chat_id: str = ""
   run_token: str = ""
   # Placement only; the steer command intentionally keeps run_token empty.
   reply_segment_id: str | None = None
-  user_msg: dict = field(default_factory=dict)
   user_msgs: list[dict] = field(default_factory=list)
   consume_pending_cids: list[str] = field(default_factory=list)
   active_model: str | None = None
@@ -5041,11 +5041,11 @@ class ChatWriterActor:
       raise RestartCardActionConflict(str(exc)) from exc
     now = now_naive_utc()
     wait.action_approved_at = now
+    site = requests.validated_answer_site(db, chat, cmd.answer_site_run_id)
+    recorded_in = (requests.press_record_cid(db, chat, row.id)
+                   or requests.stage_press_record(db, chat, row, wait, site))
     if not requests.stage_answered(
-      db, row, requests.press_answer(
-        requests.press_record_cid(db, chat, row.id),
-        block_run_id=requests.validated_answer_site(db, chat, cmd.answer_site_run_id)),
-      revision=cmd.revision,
+      db, row, requests.press_answer(recorded_in, block_run_id=site), revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
       raise RestartCardStateChanged("Restart request: changed while it was pressed")
@@ -5271,8 +5271,6 @@ class ChatWriterActor:
         "AppendSteeredUserMessage: chat not found or deleted"
       )
     raw_user_msgs = list(cmd.user_msgs or [])
-    if not raw_user_msgs and cmd.user_msg:
-      raw_user_msgs = [cmd.user_msg]
     if not raw_user_msgs:
       raise _PersistFailed("AppendSteeredUserMessage had no user messages")
 
@@ -5400,7 +5398,6 @@ class ChatWriterActor:
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendSteeredUserMessage did not persist")
     return {
-      "stored": stored_messages[-1] if stored_messages else None,
       "stored_messages": stored_messages,
       "pending": list(chat.pending_messages or []),
       "pending_revision": chat.pending_revision,
@@ -6724,6 +6721,19 @@ class ChatWriterActor:
         if chat.active_assistant_message_id is not None:
           chat.active_assistant_message_id = None
           changed = True
+      # Finalize writes no reply when there is nothing to show (a Stop during a
+      # compaction that opened the turn), so nothing else retires the snapshot
+      # and it would read as an empty reply.
+      live = chat.live_assistant if chat is not None else None
+      if (
+        isinstance(live, dict)
+        and live.get("blocks")
+        and not blocks_have_renderable_content(live["blocks"])
+        and (not cmd.run_token
+             or assistant_message_run_id(live.get("id")) == cmd.run_token)
+      ):
+        chat.live_assistant = None
+        changed = True
       if (
         chat is not None
         and chat.project_id is not None

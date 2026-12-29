@@ -379,6 +379,23 @@ def test_an_app_without_an_accepted_revision_cannot_be_shared(
   assert response.json()["code"] == "no_accepted_commit"
 
 
+def test_an_app_whose_folder_cannot_be_opened_keeps_the_list_of_shares(
+  client, auth, github, snapshot, pocket_list, monkeypatch, tmp_path,
+):
+  assert _share(client, auth, pocket_list.id).status_code == 200
+
+  def refused(_repo):
+    raise PermissionError("not allowed")
+
+  (tmp_path / "pocket-list").mkdir(exist_ok=True)
+  monkeypatch.setattr(community_publish.app_git, "is_repo", refused)
+  monkeypatch.setattr(share_routes, "read_accepted_commit", community_publish.read_accepted_commit)
+  listed = client.get("/api/private-shares", headers=auth)
+  assert listed.status_code == 200, listed.text
+  [share] = listed.json()["shares"]
+  assert (share["accepted_commit"], share["has_unsent_changes"]) == (None, False)
+
+
 def test_a_public_repository_of_the_same_name_is_never_reused(
   client, auth, github, snapshot, pocket_list,
 ):
@@ -541,7 +558,7 @@ def test_mutations_refuse_cross_site_requests(client, auth, github, snapshot, po
 
 
 def test_the_store_needs_both_its_app_grants(client, db, owner_token, github):
-  from app.auth import create_access_token
+  from test_app_fixtures import mint_app_token
 
   store = models.App(
     name="Store-shaped caller", description="",
@@ -552,9 +569,7 @@ def test_the_store_needs_both_its_app_grants(client, db, owner_token, github):
   )
   db.add(store)
   db.commit()
-  headers = {"Authorization": "Bearer " + create_access_token({
-    "sub": "test", "scope": "app", "app_id": store.id,
-  })}
+  headers = {"Authorization": "Bearer " + mint_app_token(store.id)}
 
   assert client.get("/api/private-shares", headers=headers).status_code == 403
   assert client.get("/api/private-invites", headers=headers).status_code == 403

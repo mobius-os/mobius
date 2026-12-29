@@ -83,6 +83,11 @@ export function useChatRowMenu(chats) {
   return {
     menuChat,
     openMenu,
+    // For a press that scrolled on past the menu it opened: focus stays put.
+    dismissMenu() {
+      restoreFocusRef.current = null
+      closeMenu()
+    },
     menuProps: {
       open: Boolean(menuChat),
       placement: menu?.placement,
@@ -93,9 +98,10 @@ export function useChatRowMenu(chats) {
   }
 }
 
-function ChatRow({ chat, active, status, marker, onOpen, onOpenMenu }) {
+function ChatRow({ chat, active, status, marker, onOpen, onOpenMenu, onDismissMenu }) {
   const { triggerProps, consumeHeldClick } = useItemMenuGestures(
     (point, trigger, options) => onOpenMenu(chat, point, trigger, options),
+    onDismissMenu,
   )
   const rowRef = useRef(null)
   const chatRef = useRef(chat)
@@ -158,6 +164,7 @@ export function ChatRows({
   marker,
   onOpenChat,
   onOpenMenu,
+  onDismissMenu,
   onRename,
   onCancelRename,
 }) {
@@ -179,6 +186,7 @@ export function ChatRows({
           marker={marker?.(chat)}
           onOpen={onOpenChat}
           onOpenMenu={onOpenMenu}
+          onDismissMenu={onDismissMenu}
         />
       )))}
     </div>
@@ -216,12 +224,13 @@ export default function ProjectChatList({
   activeChatId = '',
   onOpenChat,
   // (chat, shared) => shares the chat with the project's members, or stops:
-  // the menu offers it in Archive's place.
+  // the menu offers it in Archive's place, but an archived chat can always
+  // be taken back out.
   onShare,
   onError,
 }) {
   const [renamingId, setRenamingId] = useState(null)
-  const { menuChat, openMenu, menuProps } = useChatRowMenu(chats)
+  const { menuChat, openMenu, dismissMenu, menuProps } = useChatRowMenu(chats)
 
   const menuChatId = menuChat?.id
   const pinned = menuChat ? pinnedChatIds.has(String(menuChatId)) : false
@@ -246,6 +255,7 @@ export default function ProjectChatList({
         )}
         onOpenChat={onOpenChat}
         onOpenMenu={(chat, ...press) => { if (!chat.creating) openMenu(chat, ...press) }}
+        onDismissMenu={dismissMenu}
         onRename={(chat, title) => {
           setRenamingId(null)
           void chatActions.onRename(chat.id, title)
@@ -259,7 +269,7 @@ export default function ProjectChatList({
         pinned={pinned}
         archived={archived}
         onPin={() => void chatActions.onPin(menuChatId, !pinned)}
-        onArchive={onShare ? undefined : () => void chatActions.onSetArchived(menuChatId, !archived)}
+        onArchive={onShare && !archived ? undefined : () => void chatActions.onSetArchived(menuChatId, !archived)}
         shareAction={onShare && menuChat ? {
           label: menuChat.shared ? 'Stop sharing' : 'Share with project',
           onClick: () => void onShare(menuChat, !menuChat.shared),

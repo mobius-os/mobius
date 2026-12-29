@@ -1,12 +1,15 @@
 /* Every chat's open approvals in one list: the line in Notifications that
    says some are waiting, and the screen that approves them together. Rows,
    ticks and answers are the chat's own (OwnerRequestsPanel, ownerRequests);
-   each chat's answers go to that chat in one request of their own. What was
-   sent stays in its place, greyed, until the owner leaves the screen. */
+   each chat's answers go to that chat in one request of their own. A press
+   that sends everything ticked closes the screen, and the line says what was
+   sent, beside how many still wait; it takes the focus, so that is heard,
+   unless a tap left the focus in a chat's draft. While it sends, and after a
+   chat refused, what was sent stays in its place, greyed. */
 
 import { useQueryClient } from '@tanstack/react-query'
-import { useId, useReducer, useRef, useState } from 'react'
-import { ArrowLeft, ArrowUpRight, ChevronRight, ShieldCheck } from '@openai/apps-sdk-ui/components/Icon'
+import { useCallback, useId, useReducer, useRef, useState } from 'react'
+import { ArrowLeft, ArrowUpRight, CheckCircle, ChevronRight, ShieldCheck } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { notificationQueries } from '../../hooks/queries.js'
 import { parseNotificationTarget } from '../../lib/notificationTarget.js'
@@ -23,19 +26,48 @@ const UNTOUCHED = initialOwnerRequestsLocal()
 
 const countApprovals = chats => chats.reduce((sum, chat) => sum + chat.requests.length, 0)
 const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`
+const sentAs = (count, approvals) => (approvals ? `Approved ${count}` : `Sent ${plural(count, 'answer')}`)
 const chatTitle = chat => chat.title || 'Untitled chat'
 
-/** The line at the top of Notifications; nothing while none is waiting. */
-export function ApprovalsLine({ onOpen, focusLine = false }) {
-  const { data: chats = NONE } = notificationQueries.approvals.useQuery()
-  const count = countApprovals(chats)
-  if (!count) return null
+/** What was just sent, where the waiting line was; from one chat, it opens that chat. */
+function SentLine({ sent: { note, chats }, onOpenTarget, focusRef }) {
+  const only = chats.length === 1 ? chats[0] : null
+  const Row = only ? 'button' : 'div'
   return (
-    <button type="button" className="notifications__row notifications__row--link approvals-line" autoFocus={focusLine} onClick={onOpen}>
+    <Row className={`notifications__row approvals-line${only ? ' notifications__row--link' : ''}`}
+      ref={focusRef}
+      {...(only ? { type: 'button', onClick: () => onOpenTarget?.({ view: 'chat', chatId: only.chat_id }) } : { role: 'status', tabIndex: -1 })}>
+      <span className="notifications__row-icon" aria-hidden="true"><CheckCircle width={17} height={17} /></span>
+      <span className="notifications__row-main">
+        <span className="notifications__row-title">{note}</span>
+        <span className="notifications__row-body">{only ? chatTitle(only) : `In ${chats.length} chats`}</span>
+      </span>
+      {only && <ArrowUpRight className="approvals-line__chevron" width={16} height={16} aria-hidden="true" />}
+    </Row>
+  )
+}
+
+/** The line at the top of Notifications: how many are waiting (with what was
+ * just sent, `sent`, under it), else what was just sent, else nothing. */
+export function ApprovalsLine({ onOpen, onOpenTarget, sent = null, focusLine = false }) {
+  const { data: chats = NONE } = notificationQueries.approvals.useQuery()
+  const focused = useRef(false)
+  // Focus comes to the line once, as it appears; not again when the line
+  // turns into the other kind, by when the owner may have put it elsewhere.
+  const takeFocus = useCallback(node => {
+    if (!node || focused.current) return
+    focused.current = true
+    node.focus()
+  }, [])
+  const focusRef = focusLine ? takeFocus : undefined
+  const count = countApprovals(chats)
+  if (!count) return sent && <SentLine sent={sent} onOpenTarget={onOpenTarget} focusRef={focusRef} />
+  return (
+    <button type="button" className="notifications__row notifications__row--link approvals-line" ref={focusRef} onClick={onOpen}>
       <span className="notifications__row-icon" aria-hidden="true"><ShieldCheck width={17} height={17} /></span>
       <span className="notifications__row-main">
         <span className="notifications__row-title">{plural(count, 'approval')} waiting</span>
-        <span className="notifications__row-body">{chats.length === 1 ? chatTitle(chats[0]) : `In ${chats.length} chats`}</span>
+        <span className="notifications__row-body">{sent ? sent.note : chats.length === 1 ? chatTitle(chats[0]) : `In ${chats.length} chats`}</span>
       </span>
       <ChevronRight className="approvals-line__chevron" width={18} height={18} aria-hidden="true" />
     </button>
@@ -102,7 +134,8 @@ function inSeenOrder(chats, seen) {
 
 const heldAs = (local, status) => new Set(Object.values(local.held).filter(held => held.status === status).map(held => held.request.id))
 
-export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = false }) {
+/** `onSent({ note, chats })` closes the screen once a press sent everything ticked. */
+export default function ApprovalsScreen({ onBack, onSent, onOpenTarget, focusBack = false }) {
   const queryClient = useQueryClient()
   const { data: chats = NONE, isLoading, isError } = notificationQueries.approvals.useQuery()
   const [locals, dispatch] = useReducer((state, { chatId, ...action }) => ({
@@ -110,6 +143,7 @@ export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = fals
   }), {})
   const [sentNote, setSentNote] = useState('')
   const seen = useRef(new Map())
+  const sent = useRef({ count: 0, approvals: true, chats: new Map() }) // everything this screen has sent
   const groups = inSeenOrder(chats, seen.current).map(chat => {
     const local = locals[chat.chat_id] || UNTOUCHED
     return { chat, local, view: ownerRequestsView(chat.requests, local, undefined, heldAs(local, SENDING)) }
@@ -140,21 +174,27 @@ export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = fals
         .map(item => (item.chat_id === chatId ? { ...item, requests: left } : item))
         .filter(item => item.requests.length > 0))
       dispatch({ chatId, type: 'submit_ok', keep: true })
-      return answers.length
+      sent.current.chats.set(chatId, chat)
+      return answers
     } catch (error) {
       dispatch({ chatId, type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
-      return 0
+      return NONE
     }
   }
 
   async function send() {
     if (!canSend) return
     setSentNote('')
-    const approving = drafted.every(isApproved)
-    const counts = await Promise.all(groups
-      .filter(({ view }) => view.entries.some(entry => entry.state === DRAFTED)).map(sendChat))
-    const done = counts.reduce((sum, count) => sum + count, 0)
-    if (done) setSentNote(approving ? `Approved ${done}` : `Sent ${plural(done, 'answer')}`)
+    const accepted = (await Promise.all(groups
+      .filter(({ view }) => view.entries.some(entry => entry.state === DRAFTED)).map(sendChat))).flat()
+    const approving = accepted.every(isApproved)
+    const all = sent.current
+    all.count += accepted.length
+    all.approvals &&= approving
+    // Everything ticked went through: back to Notifications, where unticked
+    // approvals keep waiting on the line. A refusal keeps the screen and its reason.
+    if (accepted.length === drafted.length) onSent({ note: sentAs(all.count, all.approvals), chats: [...all.chats.values()] })
+    else if (accepted.length) setSentNote(sentAs(accepted.length, approving))
     void notificationQueries.approvals.invalidate(queryClient)
   }
 
