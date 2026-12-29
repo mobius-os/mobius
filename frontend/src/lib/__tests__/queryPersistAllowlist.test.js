@@ -111,8 +111,8 @@ test('Settings opens filled: usage, GitHub and the Möbius summary persist', () 
   assert.equal(shouldPersistQueryKey(['identity-summary']), true)
 })
 
-test('the full Möbius identity, model access and deployments never persist', () => {
-  for (const key of [['identity', 'account'], ['identity', 'agent'], ['identity', 'railway'], ['identity']]) {
+test('the full Möbius identity, model access, deployments and credit balance never persist', () => {
+  for (const key of [['identity', 'account'], ['identity', 'agent'], ['identity', 'railway'], ['identity', 'wallet'], ['identity']]) {
     assert.equal(shouldPersistQueryKey(key), false, JSON.stringify(key))
   }
 })
