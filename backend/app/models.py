@@ -20,6 +20,7 @@ import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+  BigInteger,
   Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, JSON,
   Index, LargeBinary, String, Text, UniqueConstraint, event, false, or_, text,
   true,
@@ -108,13 +109,10 @@ class Owner(Base):
   # 30-day login token, the 8h app token, the run-bound agent token, the
   # 90-day service token) is stamped with the owner's token_epoch at
   # mint time; the owner-resolving dependency in deps.py rejects any
-  # token whose stamped epoch is behind this value. Incrementing it is
-  # "sign out everywhere" — it invalidates every outstanding token at
-  # once without rotating SECRET_KEY (which would also break encrypted app
-  # secrets and the CLI credential derivation). A
-  # token minted before this column existed carries no epoch claim and
-  # reads as epoch 0, which equals a freshly-migrated owner's epoch, so
-  # legacy tokens stay valid until the first bump.
+  # token whose stamped epoch differs from this value, or that has none.
+  # Incrementing it is "sign out everywhere" — it invalidates every
+  # outstanding token at once without rotating SECRET_KEY (which would also
+  # break encrypted app secrets and the CLI credential derivation).
   token_epoch = Column(Integer, nullable=False, default=0)
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
 
@@ -1225,9 +1223,8 @@ class App(Base):
   # the row: a freshly-created app gets a fresh random nonce, so a token
   # minted for a DELETED app can't authenticate against a DIFFERENT app
   # that later reused its SQLite integer id (which `INTEGER PRIMARY KEY`
-  # does, lacking AUTOINCREMENT). Nullable so the additive migration can
-  # backfill existing rows; tokens minted before the `app_nonce` claim
-  # existed fall back to row-existence only.
+  # does, lacking AUTOINCREMENT). Nullable only because the additive
+  # migration added it before backfilling existing rows; every row has one.
   token_nonce = Column(
     String(32), nullable=True, default=lambda: secrets.token_hex(16)
   )
@@ -2334,6 +2331,54 @@ class ProjectChange(Base):
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 
 
+class ProjectFact(Base):
+  """One fact an agent saved for a project's memory, waiting to be filed into
+  its linked notes (``project_facts``). Deleted once it is settled."""
+
+  __tablename__ = "project_facts"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  chat_id = Column(String(64), nullable=False)
+  text = Column(Text, nullable=False)
+  saved_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ProjectLeftOutFact(Base):
+  """A saved fact that filing left out of the project's notes, and why; kept
+  a while so its owner can check (``project_facts``)."""
+
+  __tablename__ = "project_left_out_facts"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  text = Column(Text, nullable=False)
+  why = Column(Text, nullable=False)
+  left_out_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ProjectFiling(Base):
+  """How far a project's memory is filed (``project_filing``)."""
+
+  __tablename__ = "project_filings"
+
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
+  )
+  # The latest message of its chats that was looked over for facts agents did
+  # not save, as that message's own time (ms since the epoch).
+  read_until = Column(BigInteger, nullable=False)
+  # When it was last filed, or that was last tried: once a night by itself.
+  tried_at = Column(DateTime, nullable=False)
+  failed = Column(Boolean, nullable=False, default=False)
+
+
 class AppSourceReview(Base):
   """An app source folder whose next build the owner reviews first
   (``app_source_review``): a project edit that may be a member's landed in
@@ -2646,6 +2691,10 @@ class Notification(Base):
   icon = Column(Text, nullable=True)
   target = Column(Text, nullable=True)
   actions = Column(JSON, nullable=True)
+  tag = Column(String(128), nullable=True)
+  # {"steps": [...], "current": n} while the work it reports is running; the
+  # next send with this tag then updates the row (see push.py).
+  progress = Column(JSON(none_as_null=True), nullable=True)
   sent_at = Column(DateTime, default=lambda: datetime.now(UTC))
   clicked_at = Column(DateTime, nullable=True)
   # Explicitly marked read in the notification panel (individually or in bulk).

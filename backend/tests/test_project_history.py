@@ -1,6 +1,7 @@
 """A project keeps its own history by itself (``project_history``)."""
 
 import asyncio
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -627,6 +628,42 @@ def test_losing_what_the_last_scan_saw_never_removes_a_file(client, auth, projec
   version = _record(pid, root)
   assert _undo(client, auth, pid, version).status_code == 200
   assert (root / "a.txt").read_text() == "a\n" and (root / "b.txt").exists()
+
+
+@pytest.mark.parametrize("rule, hidden", [
+  ("src/**.txt", "src/archive/note.txt"), ("src/a?**/note.txt", "src/abc/deeper/still/note.txt"),
+])
+def test_a_file_only_the_earlier_star_reading_hid_is_left_alone_by_undo(client, auth, project, monkeypatch, rule, hidden):
+  from app import project_scan
+  pid, root = project
+  note = root / hidden
+  note.parent.mkdir(parents=True)
+  note.write_text("Lea's own\n")
+  (root / ".gitignore").write_text(f"{rule}\n")
+  (root / "index.html").write_text("one\n")
+  with monkeypatch.context() as before:  # recorded before runs of stars were read as Git reads them
+    now = project_scan.IgnoreRules.for_root
+    before.setattr(project_scan.IgnoreRules, "for_root", lambda folder: now(folder, git_star_runs=False))
+    _record(pid, root)
+  saved = project_history._seen_file(pid)
+  older = json.loads(saved.read_text())
+  older.pop("git_star_runs", None)  # nor did it say how it read them
+  saved.write_text(json.dumps(older))
+
+  (root / "index.html").write_text("two\n")
+  (root / "about.html").write_text("new\n")
+  turn = _version(client, auth, pid, _record(pid, root, Actor.agent("c1", "Order form")))
+  assert (_files(turn), turn["aside"]) == ({"about.html": "added", "index.html": "modified"}, [hidden])
+  assert _undo(client, auth, pid, turn["id"]).status_code == 200
+  assert note.read_text() == "Lea's own\n" and (root / "index.html").read_text() == "one\n"
+  assert not (root / "about.html").exists()
+
+  # What is made there from now on is a new file like any other.
+  later = note.parent / "later" / "note.txt"
+  later.parent.mkdir()
+  later.write_text("made since\n")
+  made = _version(client, auth, pid, _record(pid, root, Actor.agent("c1", "Order form")))
+  assert (_files(made), made["aside"]) == ({later.relative_to(root).as_posix(): "added"}, [])
 
 
 def test_what_a_members_gitignore_took_in_is_in_her_version(client, auth, project):

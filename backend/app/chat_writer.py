@@ -76,6 +76,7 @@ from app.events import (
   TOOL_OUTPUT_INLINE_THRESHOLD,
   build_assistant_message,
   excerpt_tool_output,
+  blocks_have_renderable_content,
   finalize_blocks,
   question_block_key,
 )
@@ -5040,11 +5041,11 @@ class ChatWriterActor:
       raise RestartCardActionConflict(str(exc)) from exc
     now = now_naive_utc()
     wait.action_approved_at = now
+    site = requests.validated_answer_site(db, chat, cmd.answer_site_run_id)
+    recorded_in = (requests.press_record_cid(db, chat, row.id)
+                   or requests.stage_press_record(db, chat, row, wait, site))
     if not requests.stage_answered(
-      db, row, requests.press_answer(
-        requests.press_record_cid(db, chat, row.id),
-        block_run_id=requests.validated_answer_site(db, chat, cmd.answer_site_run_id)),
-      revision=cmd.revision,
+      db, row, requests.press_answer(recorded_in, block_run_id=site), revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
       raise RestartCardStateChanged("Restart request: changed while it was pressed")
@@ -6720,6 +6721,19 @@ class ChatWriterActor:
         if chat.active_assistant_message_id is not None:
           chat.active_assistant_message_id = None
           changed = True
+      # Finalize writes no reply when there is nothing to show (a Stop during a
+      # compaction that opened the turn), so nothing else retires the snapshot
+      # and it would read as an empty reply.
+      live = chat.live_assistant if chat is not None else None
+      if (
+        isinstance(live, dict)
+        and live.get("blocks")
+        and not blocks_have_renderable_content(live["blocks"])
+        and (not cmd.run_token
+             or assistant_message_run_id(live.get("id")) == cmd.run_token)
+      ):
+        chat.live_assistant = None
+        changed = True
       if (
         chat is not None
         and chat.project_id is not None

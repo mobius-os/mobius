@@ -187,3 +187,26 @@ test('a bell row about a project opens that project', t => {
   row.props.onClick({ currentTarget: {}, detail: 1 })
   assert.deepEqual(opened, [{ view: 'project', projectId: '0b1c-2d' }])
 })
+
+test('the buttons a push carries also work in the bell, and only to places inside Möbius', async t => {
+  const opened = []
+  const read = []
+  const view = mountNotifications(t, null, {
+    onOpenTarget: target => opened.push(target),
+    onMarkRead: async id => { read.push(id) },
+    sessionNotices: [{
+      id: 'n1', title: 'Pocket List 1.2.0 was not approved', sent_at: new Date().toISOString(),
+      target: '/shell/?app=39',
+      actions: [
+        { action: 'open_reason', title: 'See the reason', target: '/shell/?app=39&intent=yours:app_1' },
+        { action: 'elsewhere', title: 'Go elsewhere', target: 'https://example.com/' },
+        { action: 'no_place', title: 'Nowhere' },
+      ],
+    }],
+  })
+  click(view, 'See the reason')
+  assert.deepEqual(opened, [{ view: 'canvas', app: '39', intent: 'yours:app_1' }])
+  assert.deepEqual(read, ['n1'])
+  assert.throws(() => button(view, 'Go elsewhere'))
+  assert.throws(() => button(view, 'Nowhere'))
+})

@@ -77,6 +77,8 @@ import {
   DESKTOP_SIDEBAR_DEFAULT_WIDTH,
 } from '../Shell/useDesktopSidebar.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
+import { lockTextSelection } from '../../lib/textSelectionLock.js'
+import useKeyboardBarrier from '../../hooks/useKeyboardBarrier.js'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
@@ -825,9 +827,20 @@ function Drawer({
         activeElement: document.activeElement,
         body: document.body,
       })
+      // Nothing to return to: a key must not press a row that slid away.
+      const left = document.activeElement
+      if (drawerRef.current?.contains(left)) left.blur()
       previousFocusRef.current = null
     }
   }, [open, persistent])
+
+  // While the modal drawer is open the keyboard stays out of the page behind
+  // it; while it is closed, out of the drawer.
+  const behindDrawer = useCallback(() => (open
+    ? persistent ? [] : [...document.querySelectorAll('[data-behind-drawer]')]
+    : [drawerRef.current]), [open, persistent])
+  const focusDrawer = useCallback(() => drawerRef.current?.focus({ preventScroll: true }), [])
+  useKeyboardBarrier(behindDrawer, open ? focusDrawer : undefined)
 
   // Escape key closes the drawer while it is open. Apps is ordinary workspace
   // content, so it never takes ownership away from navigation layered above it.
@@ -1075,19 +1088,17 @@ function Drawer({
           />
         </>
       )}
-      {/* React 19 reflects the boolean `inert` prop to the boolean
-          attribute (present when true, absent when false), so a closed
-          drawer is genuinely inert. The old `!open ? '' : undefined` form
-          was a no-op: React 19 normalizes the known boolean attribute and
-          an empty string serializes as falsy, so the attribute never
-          applied and focus/clicks still reached the off-screen drawer. */}
+      {/* A closed drawer is off screen, hidden from screen readers, kept out of
+          the Tab order by useKeyboardBarrier, and out of the browser's find by
+          Drawer.css. The desktop sidebar does not slide, so it can afford
+          `inert`, which does all of that. */}
       <nav
         ref={drawerRef}
         id="navigation-drawer"
         className={`drawer${persistent ? ' drawer--persistent' : ''}${interactionLocked ? ' drawer--locked' : ''}${open ? ' drawer--open' : ''}`}
         aria-label="Primary navigation"
         aria-hidden={!open}
-        inert={!open}
+        inert={(persistent && !open) || undefined}
         tabIndex={-1}
         onPointerDownCapture={clearClickSuppression}
         onPointerDown={onDrawerPointerDown}
@@ -1649,7 +1660,7 @@ const DrawerRow = memo(function DrawerRow({
 
     const sourceBtn = itemButtonRef.current
     if (!sourceBtn) return false
-    const previousBodySelect = document.body.style.userSelect
+    let unlockSelection = null
     let dragging = false
     let listenersOff = false
     let cancelOrderHandoff = null
@@ -1677,7 +1688,7 @@ const DrawerRow = memo(function DrawerRow({
         s.position = ''; s.willChange = ''
       }
       src?.btn.removeAttribute('data-reordering')
-      document.body.style.userSelect = previousBodySelect
+      unlockSelection?.()
       releaseDragClaim()
       try {
         if (sourceBtn.hasPointerCapture?.(pointerId)) sourceBtn.releasePointerCapture(pointerId)
@@ -1772,7 +1783,7 @@ const DrawerRow = memo(function DrawerRow({
         r.wrap.style.transition = 'transform 170ms cubic-bezier(0.2, 0, 0, 1)'
         r.wrap.style.willChange = 'transform'
       }
-      document.body.style.userSelect = 'none'
+      unlockSelection = lockTextSelection()
       return true
     }
 

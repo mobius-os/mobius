@@ -9,6 +9,7 @@ import {
 } from './activityPosition.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { TailMessageContext } from './markdown/appBlockChat.js'
+import { MessageFilesContext } from './markdown/FileChip.jsx'
 import { markdownImageHrefs } from './markdown/markdownParser.js'
 import { safeImageHref } from './markdown/InlineContent.jsx'
 import ActivityStretch from './ActivityStretch.jsx'
@@ -21,6 +22,7 @@ import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity } 
 import QuestionCard from './QuestionCard.jsx'
 import LazyKeyQuestionCard from './LazyKeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
+import { filesNamedIn } from '../../lib/workspaceFile.js'
 import { questionCardOpen } from './questionOpen.js'
 import SecureInputCard from './SecureInputCard.jsx'
 import Attachments, { attachmentIsGalleryImage, generatedImageHref } from './Attachments.jsx'
@@ -83,8 +85,15 @@ function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnsw
  * formatting. Each rendered text block carries `data-markdown-block`. */
 function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
   // The one wrapper every message body shares also tells its app blocks
-  // whether this is the chat's last message (appBlockChat.js).
-  const body = <TailMessageContext.Provider value={tail === true}>{children}</TailMessageContext.Provider>
+  // whether this is the chat's last message (appBlockChat.js), and its file
+  // chips which other files the message names.
+  const files = useMemo(() => filesNamedIn([msg, ...(msg.blocks || []).filter(block => block.type === 'text')]
+    .map(part => part.content || '').join('\n')).join('\n'), [msg])
+  const body = (
+    <TailMessageContext.Provider value={tail === true}>
+      <MessageFilesContext.Provider value={files}>{children}</MessageFilesContext.Provider>
+    </TailMessageContext.Provider>
+  )
   if (msg.role !== 'assistant' && msg.role !== 'user') return body
 
   function markdownForBlock(element) {
@@ -156,13 +165,13 @@ function GoalHistory({ msg, onInternalNav }) {
 
 // Whatever started this answer leads it and stays visible while it streams:
 // a recovery resume (projected from its run) or a wait that woke the chat.
-function AnswerCause({ msg, onInternalNav }) {
+function AnswerCause({ msg, chatId, onInternalNav }) {
   if (msg.role !== 'assistant') return null
   const waits = (msg.wait_summaries || []).filter(waitWokeItsAnswer)
   if (!msg.continuation_reason && !waits.length) return null
   return (
     <div className="chat__answer-cause">
-      {msg.continuation_reason && <ContinuationCard msg={msg} />}
+      {msg.continuation_reason && <ContinuationCard msg={msg} chatId={chatId} />}
       {waits.map(summary => <WaitHistoryCard key={summary.id} summary={summary} onInternalNav={onInternalNav} />)}
     </div>
   )
@@ -347,7 +356,7 @@ function MsgContentInner({
   }
 
   if (isContinuationMessage(msg)) {
-    return <ContinuationCard msg={msg} />
+    return <ContinuationCard msg={msg} chatId={chatId} />
   }
 
   if (isSideQuestionMessage(msg)) {
@@ -554,13 +563,19 @@ function MsgContentInner({
         )
       }
       if (block.type === 'context_compaction') {
+        const running = block.status === 'running'
+        const live = isActiveAnswer && isStreaming && i === lastEntryIdx
+        // Its turn ended while it ran, so it never took effect. A pause note
+        // after it is that end, not work that proves it finished.
+        const lastWork = finalEntries.findLast(({ item }) => item?.type !== 'error')
+        if (running && !live && i === lastWork?.idx) return null
         return (
           <ContextCompactionMarker
             key={assistantBlockKey(block, i)}
-            running={block.status === 'running'}
-            // Anything after it, or the turn's end, means it is over even when
-            // its own end was never reported.
-            live={isActiveAnswer && isStreaming && i === lastEntryIdx}
+            running={running}
+            // Anything after it means it is over even when its own end was
+            // never reported.
+            live={live}
           />
         )
       }
@@ -876,7 +891,7 @@ function MsgContentInner({
 
     return (
       <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
-        <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+        <AnswerCause msg={msg} chatId={chatId} onInternalNav={onInternalNav} />
         {lead}
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
         {nodes.flatMap((node, nodeIdx) => [
@@ -897,7 +912,7 @@ function MsgContentInner({
 
   return (
     <MarkdownCopySurface msg={msg} tail={isLastMsg}>
-      <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+      <AnswerCause msg={msg} chatId={chatId} onInternalNav={onInternalNav} />
       {lead}
       {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
       {text ? (

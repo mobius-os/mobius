@@ -15,6 +15,15 @@ import { transform } from 'lightningcss'
 
 const dir = dirname(fileURLToPath(import.meta.url))
 const css = readFileSync(join(dir, '..', 'ChatView.css'), 'utf8')
+const src = join(dir, '..', '..', '..')
+
+function cssFiles(folder) {
+  return readdirSync(folder).flatMap((name) => {
+    const path = join(folder, name)
+    if (statSync(path).isDirectory()) return cssFiles(path)
+    return name.endsWith('.css') ? [path] : []
+  })
+}
 
 function ruleBody(selector) {
   const start = css.indexOf(`\n${selector} {`)
@@ -297,13 +306,7 @@ test('the embedded chat zeroes its bottom gap at the one source the foot, fade a
 // in production. Vite's default target still includes Safari 16, so the
 // minifier adds the prefix itself when only the standard property is written.
 test('every blurred surface keeps the standard backdrop-filter after minification', () => {
-  const src = join(dir, '..', '..', '..')
   const targets = { chrome: 107 << 16, edge: 107 << 16, firefox: 104 << 16, safari: 16 << 16 }
-  const cssFiles = (folder) => readdirSync(folder).flatMap((name) => {
-    const path = join(folder, name)
-    if (statSync(path).isDirectory()) return cssFiles(path)
-    return name.endsWith('.css') ? [path] : []
-  })
   const lost = cssFiles(src).flatMap((path) => {
     const built = transform({
       filename: path, code: readFileSync(path), minify: true, targets, errorRecovery: true,
@@ -313,6 +316,24 @@ test('every blurred surface keeps the standard backdrop-filter after minificatio
     return standard === prefixed ? [] : [`${relative(src, path)}: ${standard} standard, ${prefixed} prefixed`]
   })
   assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
+})
+
+test('inside the composer, cards, menu tiles and hovered subtitles stay distinct from the new fills', () => {
+  // An attached file or image card fills almost exactly like the see-through
+  // field, so its edge is drawn from the text colour, as the field's own rim is.
+  assert.match(css, /\n\.chat__pill \.chat__attach-card:not\(\.chat__attach-card--error\) \{ border-color: color-mix\(in srgb, var\(--text\) 13%, transparent\); \}/,
+    'a failed upload keeps its danger edge')
+  assert.match(css, /\n\.chat__attach-card--error \{\s*border-color: color-mix\(in srgb, var\(--danger\) 55%, transparent\);\s*\}/)
+  // The Brain menu's Artifacts row uses the menu's own fill, hover and tile.
+  const work = readFileSync(join(dir, '..', 'ChatWork.css'), 'utf8')
+  const strip = work.match(/\n\.composer-popover__artifact-strip \{[^}]*\}/)?.[0] || ''
+  assert.match(strip, /--icon-strip-base: var\(--composer-panel\);/)
+  assert.match(strip, /--icon-strip-hover: var\(--composer-popover-hover\);/)
+  assert.match(work, /\.icon-strip__icon\.composer-popover__document-tile \{[^}]*background: var\(--composer-popover-tile\);/)
+  // A hovered row's grey second line darkens with the darker hover fill.
+  assert.match(css, /--composer-popover-sub-hover: color-mix\(in srgb, var\(--muted\) 70%, var\(--text\)\);/)
+  assert.match(css, /\n\.composer-popover__row:hover \.composer-popover__row-sub \{ color: var\(--composer-popover-sub-hover\); \}/)
+  assert.match(css, /\.composer-popover \.model-option:not\(\.model-option--selected\):hover \.model-option__sub \{ color: var\(--composer-popover-sub-hover\); \}/)
 })
 
 test('jump to latest keeps a 44px touch target around its smaller disc', () => {
@@ -334,7 +355,7 @@ test('the open text of a Goal has a height limit and scrolls inside itself', () 
 
 test('an open wait in the foot keeps its line pinned below while the details scroll', () => {
   assert.match(ruleBody('.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise)'), /overflow:\s*clip/)
-  const line = ruleBody('.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise) > .chat__wait-line')
+  const line = ruleBody(':where(.chat__foot .chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise)) > .chat__wait-line')
   assert.match(line, /position:\s*sticky/)
   assert.match(line, /bottom:\s*0/)
   assert.match(line, /background:\s*inherit/)
@@ -345,4 +366,15 @@ test('an open wait in the foot keeps its line pinned below while the details scr
 test('only the ungrouped stack pins an open wait line', () => {
   assert.doesNotMatch(css, /\.chat__foot \.chat__wait-card:has\(> \.chat__foot-rise\) > \.chat__wait-line\s*\{/)
   assert.doesNotMatch(css, /\.chat__handoff-group[^{]*\.chat__wait-line\s*\{[^}]*position:\s*sticky/)
+})
+
+// `.card:has(> .x) > :not(.y)` can match any element, so in the built app each
+// Goal or wait row that opened restyled the whole transcript.
+test('no style reaches from a :has() parent to children named only by what they are not', () => {
+  const unnamedChild = /:has\((?:[^()]|\([^()]*\))*\)[^,{}]*[\s>+~]:not\([^{]*/g
+  const found = cssFiles(src).flatMap((path) => {
+    const rules = readFileSync(path, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').match(unnamedChild) || []
+    return rules.map(rule => `${relative(src, path)}: ${rule.trim()}`)
+  })
+  assert.deepEqual(found, [], 'name the children')
 })

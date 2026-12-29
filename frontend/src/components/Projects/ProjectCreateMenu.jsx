@@ -2,6 +2,7 @@ import { useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, use
 import { createPortal } from 'react-dom'
 import { Plus, Folder } from '@openai/apps-sdk-ui/components/Icon'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
+import Brain from 'lucide-react/dist/esm/icons/brain.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
@@ -11,7 +12,8 @@ import Layers from 'lucide-react/dist/esm/icons/layers.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
-import { api } from '../../api/client.js'
+import { api, jsonOrThrow } from '../../api/client.js'
+import { projectKnowledge } from '../../api/projectKnowledge.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -46,6 +48,8 @@ export default function ProjectCreateMenu({
   onImportGithub,
   onImportSource,
   onImportFiles,
+  // Says something after the window has closed.
+  onNotice = null,
   // Opens Settings on the Möbius account, where signing in and the @handle are.
   onOpenAccount = null,
   // Given the function that opens New project, for another button that does.
@@ -97,6 +101,9 @@ export default function ProjectCreateMenu({
   const [handles, setHandles] = useState([])
   const [handleDraft, setHandleDraft] = useState('')
   const [wantLink, setWantLink] = useState(false)
+  // General memory is the owner's own, so a project made with others starts
+  // without it, whatever is chosen here.
+  const [generalMemory, setGeneralMemory] = useState(true)
   // Once the project exists and invitations went out: who was invited (with
   // delivery), what failed, and the private link.
   const [summary, setSummary] = useState(null)
@@ -129,7 +136,7 @@ export default function ProjectCreateMenu({
 
   function openDialog() {
     setOpen(true); setView('types'); setError(''); setSummary(null); setCopied(false)
-    setTemplateKey(''); setAskingKey(''); setNewName(''); setSharing('private'); setHandles([]); setHandleDraft(''); setWantLink(false); setImportOpen(false)
+    setTemplateKey(''); setAskingKey(''); setNewName(''); setSharing('private'); setHandles([]); setHandleDraft(''); setWantLink(false); setGeneralMemory(true); setImportOpen(false)
   }
   function closeDialog() {
     if (busyKey) return
@@ -174,6 +181,18 @@ export default function ProjectCreateMenu({
     setHandleDraft('')
   }
 
+  // Runs once a project is made and before it opens, so its first chat already
+  // follows the choice. The project exists by then, so a choice that did not
+  // save is said, not thrown: trying again would make a second one.
+  const keepingMemory = wanted => async project => {
+    if (wanted) return
+    try {
+      await jsonOrThrow(await projectKnowledge.setGeneralMemory(project.id, false), 'Could not save this')
+    } catch {
+      onNotice?.(`General memory is still on for ${project.name}. Turn it off on the project’s Memory page.`, { variant: 'error' })
+    }
+  }
+
   async function createProject(event) {
     event?.preventDefault()
     if (selectedDownload) { continueDownload(selectedDownload); return }
@@ -191,7 +210,7 @@ export default function ProjectCreateMenu({
     setPhase('creating')
     setError('')
     try {
-      const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null })
+      const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null, beforeOpen: keepingMemory(generalMemory && sharing === 'private') })
       if (!inviting || !project?.id) { setOpen(false); return }
       setPhase('inviting')
       const { invited, failed, link } = await inviteToNewProject(api.projects, project.id, { handles: pending, wantLink })
@@ -225,6 +244,7 @@ export default function ProjectCreateMenu({
       await onImportGithub?.({
         repository: repository.trim(),
         name: projectName.trim() || null,
+        beforeOpen: keepingMemory(generalMemory),
       })
       setOpen(false)
       setView('types')
@@ -275,6 +295,7 @@ export default function ProjectCreateMenu({
       await onImportFiles?.({
         name: projectName.trim() || picked.rootName,
         files: picked.files,
+        beforeOpen: keepingMemory(generalMemory),
         onProgress: done => setProgress({ done, total: picked.files.length }),
       })
       setOpen(false)
@@ -301,7 +322,7 @@ export default function ProjectCreateMenu({
     setBusyKey(key)
     setError('')
     try {
-      await onImportSource?.(source)
+      await onImportSource?.(source, { beforeOpen: keepingMemory(generalMemory) })
       setOpen(false)
       setView('types')
     } catch (cause) {
@@ -352,6 +373,13 @@ export default function ProjectCreateMenu({
     onImportFiles && { id: 'computer', Icon: Upload, label: 'From your computer', choose: () => { setView('computer'); setPicked(null); setProjectName('') } },
     onImportSource && { id: 'sources', Icon: Layers, label: 'Existing work', choose: openSources },
   ].filter(Boolean)
+  const memoryRow = shared => <div className="project-new__check">
+    <Brain size={18} aria-hidden="true" />
+    <span id="project-new-memory-label">General memory <small>{shared ? 'Always off when you invite people.' : generalMemory ? 'Agents also use what Möbius knows about you.' : 'Agents use only what’s in this project.'}</small></span>
+    <Switch className="settings-switch" aria-labelledby="project-new-memory-label" checked={generalMemory && !shared} disabled={busyKey != null || shared} onCheckedChange={setGeneralMemory} />
+  </div>
+  // An imported project starts private, whoever New project was set to invite.
+  const importMemory = <div className="project-new__options">{memoryRow(false)}</div>
   // An import under way keeps its screen: its progress and its answer belong there.
   const back = view === 'types' ? null : {
     to: 'New project',
@@ -404,7 +432,7 @@ export default function ProjectCreateMenu({
       <div className="project-new__options">
         <div className="project-new__check">
           <Users size={18} aria-hidden="true" />
-          <span id="project-new-sharing-label">Invite people <small>{sharing === 'team' ? 'They can see and edit everything in it. Your own chats stay private unless you share them.' : 'Only you for now. You can share it later.'}</small></span>
+          <span id="project-new-sharing-label">Invite people <small>{sharing === 'team' ? 'They can see and edit everything in it. Your own chats stay private unless you share them, but facts agents save from them to Memory don’t.' : 'Only you for now. You can share it later.'}</small></span>
           <Switch className="settings-switch" aria-labelledby="project-new-sharing-label" checked={sharing === 'team'} disabled={busyKey != null} onCheckedChange={on => { setSharing(on ? 'team' : 'private'); setError('') }} />
         </div>
         {sharing === 'team' && (
@@ -442,6 +470,7 @@ export default function ProjectCreateMenu({
             </div>
           </div>
         )}
+        {memoryRow(sharing === 'team')}
       </div>
 
       {(error || selectedDownload?.error) && <p role="alert" className="project-new__error">{error || selectedDownload.error}</p>}
@@ -493,6 +522,7 @@ export default function ProjectCreateMenu({
             <div className="project-new__body">
               {view === 'types' ? createView : <div className="project-create-menu__popover project-new__legacy">{view === 'sources' ? <div className="project-create-menu__sources">
             <p className="project-create-menu__privacy">Apps, websites and LaTeX documents not yet in Projects. Your existing work stays in place.</p>
+            {importMemory}
             {sourcesLoading ? <p className="project-create-menu__state" role="status">Loading your work…</p> : (
               <div className="project-create-menu__source-list">
                 {artifactSources.length > 0 && <>
@@ -529,6 +559,7 @@ export default function ProjectCreateMenu({
               <input className="m-input" value={projectName} onChange={event => setProjectName(event.target.value)} placeholder={picked.rootName} maxLength={256} disabled={busyKey != null} />
             </label>}
             {progress && <div className="project-create-menu__progress" role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.done} aria-label="Import progress"><span style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }} /></div>}
+            {importMemory}
             <p className="project-create-menu__privacy">Files are copied into a new private project. Nothing on your computer changes.</p>
             <Button type="submit" size="lg" block disabled={busyKey != null || !picked || !!picked.problem}>{progress ? `Importing ${progress.done} of ${progress.total}…` : 'Import project'}</Button>
           </form> : <form className="project-create-menu__import" onSubmit={importRepository}>
@@ -538,6 +569,7 @@ export default function ProjectCreateMenu({
             <label>Project name <span>optional</span>
               <input className="m-input" value={projectName} onChange={event => setProjectName(event.target.value)} placeholder="Uses the repository name" maxLength={256} disabled={busyKey != null} />
             </label>
+            {importMemory}
             <p className="project-create-menu__privacy">Imports a private local copy. Nothing is pushed or published.</p>
             <Button type="submit" size="lg" block disabled={busyKey != null || !repository.trim()}>{busyKey ? 'Importing…' : 'Import repository'}</Button>
           </form>}</div>}

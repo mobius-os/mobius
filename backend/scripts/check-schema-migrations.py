@@ -3,8 +3,9 @@
 
 Published migrations are frozen: never edited, reordered or renumbered. Only
 those at or below the upgrade floor (``FLOOR_MIGRATIONS`` in
-``backend/app/data_floor.py``, as published) may be deleted, and the floor
-itself only grows (COMPATIBILITY.md, "Raising the upgrade floor").
+``backend/app/data_floor.py``) may be deleted, once published databases meet
+it, and the floor itself only grows (COMPATIBILITY.md, "Raising the upgrade
+floor").
 """
 
 from __future__ import annotations
@@ -210,8 +211,8 @@ def append_only_error(
 ) -> str | None:
   """Explain how candidate rewrites published history, or return ``None``.
 
-  A published entry in ``floor`` (the published upgrade floor) may be deleted;
-  every other one, and any floor entry still present, is frozen in place.
+  A published entry in ``floor`` (see ``deletable_ids``) may be deleted; every
+  other one, and any floor entry still present, is frozen in place.
   """
   published_entries = [
     (version, identity) for version, identity in published.items()
@@ -243,6 +244,21 @@ def floor_error(published: frozenset[str], candidate: frozenset[str]) -> str | N
       "the floor only grows"
     )
   return None
+
+
+def deletable_ids(
+  published: dict[str, object], published_floor: frozenset[str],
+  candidate_floor: frozenset[str],
+) -> frozenset[str]:
+  """The floor entries the candidate may delete: those published as the floor.
+
+  A release brings the stable branch a raised floor and its deletions at once.
+  All of the raised floor may go then too, but only if a database there holds
+  every ID of it, so that the candidate refuses none.
+  """
+  if candidate_floor <= published_floor | published.keys():
+    return candidate_floor
+  return published_floor
 
 
 def floor_entry_error(
@@ -347,7 +363,7 @@ def main() -> None:
       source=f"{args.against}:{SOURCE_REPO_PATH}",
       published=True,
     )
-    # Before the floor existed nothing could be deleted.
+    # Releases up to v0.0.4 have no floor of their own.
     raw_floor = _published_source(args.against, FLOOR_REPO_PATH, required=False)
     published_floor = frozenset() if raw_floor is None else floor_ids(
       raw_floor, source=f"{args.against}:{FLOOR_REPO_PATH}",
@@ -356,7 +372,9 @@ def main() -> None:
       fail(lowered)
     if dead := floor_entry_error(published, candidate, candidate_floor):
       fail(dead)
-    regression = append_only_error(published, candidate, published_floor)
+    regression = append_only_error(
+      published, candidate, deletable_ids(published, published_floor, candidate_floor),
+    )
     if regression:
       fail(regression + "; restore it and append a new migration")
     suffix = f" and {args.against}"

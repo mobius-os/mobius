@@ -5,7 +5,10 @@
 // `text(words)`, `ask(request)` (the run asks a new question, shown at its
 // end) and `end()`. `window.server` is the platform: `restart()` parks the
 // running turn (its reply saved, the block site moved to it), drops every
-// stream and answers nothing until `up()`. `?lose=1`: an answer is saved
+// stream and answers nothing until `up()`, which settles a pressed restart
+// and starts the resumed turn `up('id')` names. A Restart now press is
+// recorded as the server projects it (`project_restart_records`): in the
+// record of the answers sent just before it, or, pressed alone, in its own. `?lose=1`: an answer is saved
 // but its response is lost, as a restart's drain loses it (`&withdrawn=1`:
 // not saved, its question withdrawn meanwhile). All content is
 // invented.
@@ -33,7 +36,7 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
   { type: 'text', content: 'The notes are drafted. One thing is yours, below.' }] })
 
 const state = { open: params.get('restart') === '1' ? [tone, restartRequest] : [tone], site: 'a-ask', version: 1,
-  running: false, runId: null, reply: '', asked: [], down: false }
+  running: false, runId: null, reply: '', asked: [], down: false, pressed: null }
 const lose = params.get('lose') === '1'
 // `withdrawn=1` (with `lose`): the answers never commit; meanwhile the agent
 // withdraws the question answered (its closure record written), and the
@@ -116,8 +119,23 @@ window.server = {
     live = null
     system.drop()
   },
-  up() { state.down = false },
+  // How long a press takes to commit (ms): it is a request of its own.
+  pressDelay: 0,
+  up(resumeId = null) {
+    state.down = false
+    if (state.pressed) state.pressed.status = 'activated'
+    if (resumeId) begin(resumeId)
+  },
 }
+
+// The saved rows as the server serves them: a press shows where it was made.
+const pressItem = () => ({ key: 'restart', kind: 'restart', prompt: restartRequest.prompt, restart: state.pressed.status,
+  asked: { id: restartRequest.id, kind: 'restart', prompt: restartRequest.prompt, options: [], asking_run_id: 'a-ask' } })
+const served = () => messages.map(msg => {
+  if (!state.pressed || msg.cid !== state.pressed.recordedIn) return msg
+  const { owner_unanswered: _listed, ...record } = msg
+  return { ...record, owner_answers: [...msg.owner_answers, pressItem()] }
+})
 
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
@@ -157,8 +175,11 @@ async function serve(path, method, options) {
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
       ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: body.answer_site_run_id || state.site }
-    messages.push(row)
     state.open = state.open.filter(entry => !ids.has(entry.id))
+    if (state.open.length) {
+      row.owner_unanswered = state.open.map(({ id, kind, prompt, options, asking_run_id }) => ({ id, kind, prompt, options, asking_run_id }))
+    }
+    messages.push(row)
     state.version += 1
     begin('a-answer')
     if (lose) {
@@ -174,16 +195,21 @@ async function serve(path, method, options) {
   if (path === `/api/chats/${CHAT}/input-requests/r-restart/restart` && method === 'POST') {
     window.calls.restarts += 1
     const body = JSON.parse(options.body)
-    messages.push({ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
-      ts: Date.now(), cid: 'restart-press:r-restart', owner_answers: [{ key: 'restart', kind: 'restart', prompt: restartRequest.prompt,
-        text: 'Restart now', restart: 'restart_requested', asked: { id: restartRequest.id, kind: 'restart', prompt: restartRequest.prompt, options: [], asking_run_id: 'a-ask' } }],
-      owner_block_run_id: body.answer_site_run_id || state.site })
+    if (window.server.pressDelay) await new Promise(resolve => setTimeout(resolve, window.server.pressDelay))
+    const latest = messages.findLast(msg => msg.role === 'user')
+    const listed = latest?.owner_unanswered?.some(item => item.id === 'r-restart')
+    if (!listed) {
+      messages.push({ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'restart_press', content: '',
+        ts: Date.now(), cid: 'restart-press:r-restart', owner_answers: [], owner_block_run_id: body.answer_site_run_id || state.site,
+        owner_unanswered: [{ id: restartRequest.id, kind: 'restart', prompt: restartRequest.prompt, options: [], asking_run_id: 'a-ask' }] })
+    }
+    state.pressed = { status: 'restart_requested', recordedIn: listed ? latest.cid : 'restart-press:r-restart' }
     state.open = state.open.filter(entry => entry.id !== 'r-restart')
     state.version += 1
     return json({ status: 'restart_requested', owner_requests: state.open, owner_block_run_id: state.site, owner_requests_version: state.version }, 202)
   }
   const detail = () => ({
-    ...chat, messages, offset: 0, total: messages.length,
+    ...chat, messages: served(), offset: 0, total: messages.length,
     run_id: state.running ? state.runId : null, run_status: state.running ? 'running' : null,
     runtime_revision: 10 + state.version * 2 + (state.running ? 0 : 1),
     active_assistant_message_id: state.running ? state.runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,

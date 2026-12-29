@@ -2973,6 +2973,159 @@ def test_a_copy_from_rule_2_still_publishes_what_rule_2_shared(client, auth, db)
   assert (root / "notes.md").read_text() == "new work\n"
 
 
+# -- files an earlier reading of the .gitignore's star runs kept private -------------
+
+@pytest.mark.parametrize("rule", [2, 3])
+def test_a_draft_the_earlier_star_reading_ignored_stays_private_until_edited(client, auth, db, rule):
+  # Before sharing rule 4, src/**.txt also hid src/archive/note.txt, so the
+  # copy's own draft there was never published, and has no base.
+  project, _mo = _project(client, auth, files={".gitignore": "src/**.txt\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, f"agent-stars-{rule}")
+  (ws.folder / "src" / "archive").mkdir(parents=True)
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft\n")
+  (ws.folder / "src" / "new.md").write_text("new work\n")  # the earlier rule published this
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, "sharing_rule": rule}))
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/new.md"]
+  assert report.kept_private == ["src/archive/note.txt"]
+  assert not (root / "src" / "archive" / "note.txt").exists()
+  assert not [row for row in _rows(db, project) if row.path == "src/archive/note.txt"]
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  # A deliberate edit in the copy publishes as usual.
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/archive/note.txt"] and report.kept_private == []
+  assert (root / "src" / "archive" / "note.txt").read_text() == "private draft, edited\n"
+
+
+@pytest.mark.parametrize("rule", [2, 3])
+def test_a_draft_a_folder_rule_hid_at_the_upgrade_stays_private_once_visible(client, auth, db, rule):
+  # At the upgrade the project also ignored src/archive/, so the first sync
+  # never saw the copy's draft there. Dropping that rule later leaves
+  # src/**.txt, which the earlier reading read as hiding the draft too.
+  project, _mo = _project(client, auth, files={".gitignore": "src/archive/\nsrc/**.txt\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, f"agent-hidden-{rule}")
+  (ws.folder / "src" / "archive").mkdir(parents=True)
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft\n")
+  (ws.folder / "src" / "archive" / "readme.md").write_text("shared once visible\n")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, "sharing_rule": rule}))
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == []
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  (root / ".gitignore").write_text("src/**.txt\n")
+  report = _step(ws)
+  # The earlier rule would have published the readme now, never the draft.
+  assert [o.path for o in report.published] == ["src/archive/readme.md"]
+  assert report.kept_private == ["src/archive/note.txt"]
+  assert not (root / "src" / "archive" / "note.txt").exists()
+  assert not [row for row in _rows(db, project) if row.path == "src/archive/note.txt"]
+  assert _step(ws).published == []  # and stays private
+  # A deliberate edit in the copy publishes as usual.
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/archive/note.txt"] and report.kept_private == []
+  assert (root / "src" / "archive" / "note.txt").read_text() == "private draft, edited\n"
+  assert _step(ws).published == []
+
+
+# What was hidden at an upgrade, by the sharing rule the copy was made under:
+# the .gitignore then and later, and a folder that rule kept private to the copy.
+_HIDDEN_AT_UPGRADE = [
+  (1, "build/\n", "", "build"),
+  (1, "data/\n", "", "data"),
+  (2, "src/archive/\nsrc/**.txt\n", "src/**.txt\n", "src/archive"),
+  (3, "src/archive/\nsrc/**.txt\n", "src/**.txt\n", "src/archive"),
+]
+
+
+def _upgraded_while_hidden(client, auth, db, rule, ignored, folder, drafts=()):
+  """A copy made under ``rule``, brought up to the current one while the
+  project ignored ``folder``, where the copy holds ``drafts`` (name -> text)."""
+  project, _mo = _project(client, auth, files={".gitignore": ignored, "page.txt": "shared page\n", "app.py": "x\n"})
+  ws = _ws(db, project, f"agent-after-{rule}")
+  (ws.folder / folder).mkdir(parents=True)
+  for name, text in dict(drafts).items():
+    (ws.folder / folder / name).write_text(text)
+  made_under = {"sharing_rule": rule} if rule > 1 else {}  # rule 1 recorded none
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, **made_under}))
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == []
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  return _root(db, project), ws
+
+
+@pytest.mark.parametrize("rule, ignored, later, folder", _HIDDEN_AT_UPGRADE)
+def test_a_shared_file_moved_after_the_upgrade_moves_in_the_project_too(client, auth, db, rule, ignored, later, folder):
+  # Taking it for an old draft would publish only its removal.
+  root, ws = _upgraded_while_hidden(client, auth, db, rule, ignored, folder)
+  (root / ".gitignore").write_text(later)
+  _step(ws)
+  (ws.folder / "page.txt").rename(ws.folder / folder / "page.txt")
+  report = _step(ws)
+  assert report.kept_private == [] and not (root / "page.txt").exists()
+  assert (root / folder / "page.txt").read_text() == "shared page\n"
+  assert _step(ws).published == []
+
+
+@pytest.mark.parametrize("rule, ignored, later, folder", _HIDDEN_AT_UPGRADE)
+def test_a_file_made_after_the_upgrade_publishes_where_drafts_were_hidden(client, auth, db, rule, ignored, later, folder):
+  root, ws = _upgraded_while_hidden(client, auth, db, rule, ignored, folder, {
+    "draft.txt": "private draft\n", "rewritten.txt": "another draft\n"})
+  # Made or rewritten while the folder is still ignored, and once it no longer is.
+  (ws.folder / folder / "early.txt").write_text("new work\n")
+  (ws.folder / folder / "rewritten.txt").write_text("a draft no more\n")
+  (root / ".gitignore").write_text(later)
+  (ws.folder / folder / "late.txt").write_text("new work too\n")
+  report = _step(ws)
+  assert {o.path for o in report.published} == {f"{folder}/{name}.txt" for name in ("early", "late", "rewritten")}
+  assert report.kept_private == [f"{folder}/draft.txt"] and not (root / folder / "draft.txt").exists()
+
+
+@pytest.mark.parametrize("rule, ignored, later, folder", _HIDDEN_AT_UPGRADE)
+@pytest.mark.parametrize("draft", ["private draft\n", "shared page\n"])
+def test_a_shared_file_moved_onto_an_old_draft_is_not_lost(client, auth, db, rule, ignored, later, folder, draft):
+  # Also when the draft held the very text the project already shares.
+  root, ws = _upgraded_while_hidden(client, auth, db, rule, ignored, folder, {"page.txt": draft})
+  (ws.folder / "page.txt").replace(ws.folder / folder / "page.txt")
+  (root / ".gitignore").write_text(later)
+  report = _step(ws)
+  assert report.kept_private == [] and not (root / "page.txt").exists()
+  assert (root / folder / "page.txt").read_text() == "shared page\n"
+
+
+@pytest.mark.parametrize("missed", ["unreadable", "past the file cap"])
+def test_a_hidden_file_the_upgrade_could_not_look_at_may_still_be_a_draft(client, auth, db, monkeypatch, missed):
+  from app import project_scan
+  drafts = {"draft.txt": "private draft\n", "other.txt": "another draft\n"}
+  with monkeypatch.context() as patch:
+    if missed == "unreadable":
+      read = project_scan.workspace_files.file_revision
+
+      def unreadable(target):
+        if target.name in drafts:
+          raise PermissionError(target)
+        return read(target)
+      patch.setattr(project_scan.workspace_files, "file_revision", unreadable)
+    else:
+      patch.setattr(project_scan, "MAX_TRACKED_FILES", 3)  # the three files the project shares
+    root, ws = _upgraded_while_hidden(client, auth, db, 1, "build/\n", "build", drafts)
+  (root / ".gitignore").write_text("")
+  (ws.folder / "page.txt").rename(ws.folder / "build" / "page.txt")
+  report = _step(ws)
+  assert report.kept_private == ["build/draft.txt", "build/other.txt"]
+  assert not (root / "build" / "draft.txt").exists()
+  # A shared file moved there is still not taken for one: the project has its text.
+  assert (root / "build" / "page.txt").read_text() == "shared page\n" and not (root / "page.txt").exists()
+  (ws.folder / "build" / "draft.txt").write_text("private draft, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["build/draft.txt"] and report.kept_private == ["build/other.txt"]
+
+
 # -- what the agent is told ----------------------------------------------------------
 
 def _run_once(ws, work=lambda: None, *, starts=True) -> str | None:

@@ -8,6 +8,7 @@ import {
   crossedDrawerExit,
   rootEdgeAllowed,
 } from './dragController.js'
+import { lockTextSelection } from '../../lib/textSelectionLock.js'
 import {
   captureLayoutSpace,
   clientLengthToLayout,
@@ -313,7 +314,7 @@ export default function useWorkspaceDrag({
       let scene = null
       let drawerEdgeX = null
       let glided = false
-      let prevBodySelect = ''
+      let unlockSelection = null
       let lastPoint = { x: start.x, y: start.y }
       // Auto-scroll (§3.2) state.
       let autoRAF = null
@@ -341,9 +342,7 @@ export default function useWorkspaceDrag({
       // right-click is untouched because this listener exists only for touch.
       let ctxListener = null
       if (isTouch) {
-        prevBodySelect = document.body.style.userSelect
-        document.body.style.userSelect = 'none'
-        document.body.style.webkitUserSelect = 'none'
+        unlockSelection = lockTextSelection()
         srcEl.style.webkitTouchCallout = 'none'
         srcEl.style.userSelect = 'none'
         ctxListener = (ev) => {
@@ -365,11 +364,7 @@ export default function useWorkspaceDrag({
         // reverts both). There is no drag-deny anymore — dragging is always allowed.
         if (workspaceStateRef.current.ws.viewMode === 'single') onPreviewBuilder?.(true)
         try { srcEl.setPointerCapture?.(pointerId) } catch { /* capture optional */ }
-        if (!isTouch) {
-          prevBodySelect = document.body.style.userSelect
-          document.body.style.userSelect = 'none'
-          document.body.style.webkitUserSelect = 'none'
-        }
+        if (!isTouch) unlockSelection = lockTextSelection()
         const allowRootEdge = rootEdgeAllowed(isTouch, sceneInputsRef.current.mode)
         scene = buildSceneNow(buildSource(), allowRootEdge)
         ensureOverlays()
@@ -760,10 +755,7 @@ export default function useWorkspaceDrag({
         document.removeEventListener('visibilitychange', onVisibility)
         if (ctxListener) window.removeEventListener('contextmenu', ctxListener, true)
         // Restore selection/callout (set at pointerdown for touch, at arm for mouse).
-        if (isTouch || armed) {
-          document.body.style.userSelect = prevBodySelect
-          document.body.style.webkitUserSelect = prevBodySelect
-        }
+        unlockSelection?.()
         srcEl.style.webkitTouchCallout = ''
         srcEl.style.userSelect = ''
         try { srcEl.releasePointerCapture?.(pointerId) } catch { /* released */ }

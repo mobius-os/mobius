@@ -67,7 +67,10 @@
   transform: translateX(-100%);
 }
 
+/* In front of the panel while it slides away, so a quick second tap can't
+   press a row that is leaving. */
 .drawer-close-shield--active {
+  z-index: 96;
   pointer-events: auto;
   animation: drawer-close-shield 100ms cubic-bezier(0.3, 0.6, 0.6, 1) both;
 }
@@ -118,6 +121,7 @@
 /* Give longer chat and app names more room on larger screens without
    changing the compact phone drawer. */
 @media (min-width: 768px) {
+  .drawer-close-shield,
   .drawer {
     width: min(420px, 90vw);
   }
@@ -159,7 +163,7 @@
   outline: none;
 }
 
-.drawer__resize-handle > span {
+.drawer__resize-grip {
   width: 3px;
   height: 44px;
   border-radius: 2px;
@@ -168,14 +172,16 @@
 }
 
 @media (hover: hover) {
-  .drawer__resize-handle:hover > span {
+  .drawer__resize-handle:hover > .drawer__resize-grip {
     background: var(--accent);
     transform: scaleY(1.18);
   }
 }
 
-.drawer__resize-handle:focus-visible:not([data-quiet-focus]) > span,
-.drawer--resizing .drawer__resize-handle > span {
+/* Named, not `> span`: focus moving anywhere in the drawer would otherwise
+   restyle every label in it. */
+.drawer__resize-handle:focus-visible:not([data-quiet-focus]) > .drawer__resize-grip,
+.drawer--resizing .drawer__resize-grip {
   background: var(--accent);
 }
 
@@ -193,6 +199,17 @@
 
 .shell--immersive .drawer--persistent {
   display: none;
+}
+
+/* Once it has slid away the browser skips the drawer, so find does not match
+   the rows of a panel nobody can see. Unlike `inert` or `visibility`, this
+   leaves its styles and layout ready for the next opening. :where keeps the
+   rules for dragging and reduced motion stronger. */
+@supports (content-visibility: hidden) and (transition-behavior: allow-discrete) {
+  .drawer:where(:not(.drawer--open, .drawer--persistent)) {
+    content-visibility: hidden;
+    transition: transform 100ms cubic-bezier(0.3, 0.6, 0.6, 1), content-visibility 100ms allow-discrete;
+  }
 }
 
 /* Disable the transition while the user is mid-drag so the panel

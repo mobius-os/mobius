@@ -18,5 +18,10 @@ export function publicFileUrl(name, revisions = REVISIONS) {
   return revisions[name] ? `${url}?v=${revisions[name]}` : url
 }
 
+/** The same file under its plain name: whichever version the controlling
+ * worker saved, for when the server cannot be reached for the exact one. Only
+ * for a picture, never for code. */
+export const savedPublicFileUrl = url => url.split('?')[0]
+
 export const MOBIUS_LOGO_URL = publicFileUrl('moebius.png')
 export const MOBIUS_RUNTIME_URL = publicFileUrl('mobius-runtime.js')

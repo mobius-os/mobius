@@ -269,6 +269,25 @@ def test_frontend_tests_run_with_their_own_suites_loader(tmp_path):
   }
 
 
+def test_frontend_tests_tell_the_runner_this_comparison_reports_skips(tmp_path):
+  """A mounted browser test that would skip is counted by compare(), so the runner must not refuse it."""
+  (tmp_path / "scripts").mkdir()
+  (tmp_path / "scripts/wt-npm.sh").write_text(
+    _FAKE_NPM.replace("#!/bin/bash\n", '#!/bin/bash\necho "$MOBIUS_TEST_SKIPS_REPORTED" > "$PWD/skips-reported"\n'))
+  frontend = tmp_path / "frontend"
+  (frontend / "src/lib").mkdir(parents=True)
+  (frontend / "src/lib/a.test.js").write_text("")
+  (frontend / "package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.test.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.hooktest.js')",
+  }}))
+
+  run = lt.run(tmp_path, ["frontend/src/lib/a.test.js"])
+
+  assert run.unavailable is None
+  assert (tmp_path / "skips-reported").read_text() == "1\n"
+
+
 def _suite_checkout(tmp_path, backend_runner: str) -> Path:
   (tmp_path / "scripts").mkdir()
   (tmp_path / "scripts/wt-npm.sh").write_text(_FAKE_NPM)

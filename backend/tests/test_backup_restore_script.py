@@ -240,6 +240,9 @@ def _seed_data_dir(root):
   (root / "logs" / "chat.log").write_text("noise")
   (root / "platform").mkdir()
   (root / "platform" / "x").write_text("baked")
+  # An update's parked merge copy is a worktree of platform: a restored one would be stranded.
+  (root / "platform-update-candidate").mkdir()
+  (root / "platform-update-candidate" / "x").write_text("parked")
   return root
 
 

@@ -81,7 +81,9 @@ function shareRoom(foot, closing = []) {
     room -= entry.height - entry.resting
     above -= 1
   }
-  return { lists, top, room: Math.max(TOP_LEAST, room) }
+  // The gap under what the top row opens takes some of its room.
+  const gap = top.length ? Number.parseFloat(getComputedStyle(top[0].firstElementChild).paddingBottom) : 0
+  return { lists, top, room: Math.max(TOP_LEAST, room - gap) }
 }
 
 // Heights are measured in fractions: writing one back for less than half a pixel
