@@ -40,7 +40,8 @@
 .devices-history { display: grid; margin: 0; padding: 0; list-style: none; }
 .devices-history > li { display: grid; gap: 8px; padding: 8px 0; }
 .devices-history > li + li { border-top: 1px solid var(--border); }
-.devices-more { justify-self: start; min-height: 32px; color: var(--muted); }
+.devices-disclosure { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; padding: 0; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.devices-disclosure:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 .devices-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
 /* A row whose name is being edited, and the add and grant forms. */

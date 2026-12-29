@@ -77,6 +77,7 @@ test('the Shared Möbius row and its deep link open its page, and Back returns t
 test('Stop runs only once the owner confirms it', { skip }, async () => {
   const page = await open({ settings: 'devices' }, PHONE)
   await page.getByRole('button', { name: /Studio workstation/ }).click()
+  await page.getByRole('button', { name: 'Commands', exact: true }).click()
   const cancels = async () => (await connectReads(page)).filter(request => request.endsWith('/commands/c_build/cancel'))
 
   await page.getByRole('button', { name: 'Stop', exact: true }).click()
@@ -91,18 +92,19 @@ test('Stop runs only once the owner confirms it', { skip }, async () => {
   assert.deepEqual(await cancels(), ['POST /api/connect/hosts/h_0000000000000001/commands/c_build/cancel'])
 })
 
-test('a device shows its latest commands by name, and the rest on request', { skip }, async () => {
+test("a device's commands stay hidden until the owner opens them", { skip }, async () => {
   const page = await open({ settings: 'devices' }, PHONE)
   await page.getByRole('button', { name: /Studio workstation/ }).click()
-  const history = page.locator('.devices-history > li')
+  const commands = page.getByRole('button', { name: 'Commands', exact: true })
+  await commands.waitFor()
+  assert.equal(await page.getByText('Build the website').count(), 0)
+  assert.equal(await page.getByText('Run the unit tests').count(), 0)
+  await commands.click()
+  await page.getByText('Build the website').waitFor()
   await page.getByText('Run the unit tests').waitFor()
-  assert.equal(await history.count(), 3)
-  assert.equal(await page.getByText(/^Command \d/).count(), 0)
-  await page.getByRole('button', { name: 'Show all 5' }).click()
-  assert.equal(await history.count(), 5)
   await page.getByText('Ran out of time').waitFor()
-  await page.getByRole('button', { name: 'Show fewer' }).click()
-  assert.equal(await history.count(), 3)
+  await commands.click()
+  assert.equal(await page.getByText('Run the unit tests').count(), 0)
 })
 
 test('Full access is given only once the owner confirms it', { skip }, async () => {

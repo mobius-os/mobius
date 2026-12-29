@@ -1,12 +1,11 @@
 /* One paired device in Settings › Devices: its summary is always visible,
-   and the row expands in place (the arrow) to what it is running and ran, its
-   runner update, renaming and disconnecting, or, before it pairs, its pairing
-   command. */
+   and the row expands in place (the arrow) to its runner update, renaming and
+   disconnecting, and its commands, or, before it pairs, its pairing command. */
 import { useState } from 'react'
 import { ChevronDown, Desktop } from '@openai/apps-sdk-ui/components/Icon'
 import { deviceLine, removalOf, runnerUpdateFeedback } from '../../lib/devices.js'
 import CopyCommand from './CopyCommand.jsx'
-import { FinishedCommands, RunningCommand } from './DeviceCommands.jsx'
+import DeviceCommands from './DeviceCommands.jsx'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 const DISCONNECT_COMMAND = 'python3 ~/.mobius-connect/runner.py --uninstall'
@@ -95,20 +94,12 @@ function Rename({ host, saving, locked, onSave, onCancel }) {
 
 function Details({ host, tails, pairing, locked, pending, updateResult, onStop, onUpdate, onRemove, onRename, onReplacePairing }) {
   const [renaming, setRenaming] = useState(false)
-  const running = host.active_commands || []
-  const finished = (host.recent_commands || []).slice(0, 20)
   const removal = removalOf(host)
   const updating = pending.includes(`update:${host.id}`)
   const busyLocked = locked || host.busy
   return (
     <div className="devices-details" id={`device-${host.id}`}>
       {!host.paired && <Pairing pairing={pairing} locked={locked} onReplace={onReplacePairing} />}
-      {running.map(command => (
-        <RunningCommand key={command.id} command={command} tail={tails[command.id]} locked={locked}
-          stopping={pending.includes(`stop:${command.id}`)} onStop={() => onStop(command)} />
-      ))}
-      {finished.length > 0 && <FinishedCommands host={host} commands={finished} />}
-      {host.paired && !running.length && !finished.length && <p className="devices-block__text">No recent commands.</p>}
       {(host.runner_update_available || updateResult || updating) &&
         <RunnerUpdate host={host} updating={updating} result={updateResult} locked={locked} onUpdate={onUpdate} />}
       {renaming
@@ -131,6 +122,7 @@ function Details({ host, tails, pairing, locked, pending, updateResult, onStop, 
           <CopyCommand command={host.disconnect_command || DISCONNECT_COMMAND} label="Uninstall command" />
         </div>
       )}
+      <DeviceCommands host={host} tails={tails} locked={locked} pending={pending} onStop={onStop} />
     </div>
   )
 }

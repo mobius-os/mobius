@@ -2,13 +2,14 @@
    output and Stop, and finished ones whose retained output opens in place one
    page at a time. */
 import { useEffect, useState } from 'react'
+import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { apiFetch } from '../../api/client.js'
 import { finishedLine, formatLimit, outputPage, outputPath, relativeAge } from '../../lib/devices.js'
 import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 
-export function RunningCommand({ command, tail, stopping, locked, onStop }) {
+function RunningCommand({ command, tail, stopping, locked, onStop }) {
   const stoppingNow = command.state === 'canceling' || stopping
   const started = command.started_at ? `Started ${relativeAge(command.started_at)}` : 'Starting on the device'
   const limit = command.timeout ? ` · ${formatLimit(command.timeout)} limit` : ''
@@ -96,39 +97,49 @@ function OutputPager({ host, command }) {
   )
 }
 
-// Enough to see what just happened; the rest is one tap away.
-const LATEST = 3
-
-export function FinishedCommands({ host, commands }) {
+function FinishedCommands({ host, commands }) {
   const [openId, setOpenId] = useState(null)
-  const [all, setAll] = useState(false)
+  return (
+    <ul className="devices-history">
+      {commands.map(command => (
+        <li key={command.id}>
+          <div className="devices-block__line">
+            <div>
+              {/* Only a command its agent described has a name: its own text is never kept. */}
+              {command.label && <span className="devices-label" title={command.label}>{command.label}</span>}
+              <p className="devices-block__text">{finishedLine(command)}</p>
+            </div>
+            <button type="button" className={BUTTON} aria-expanded={openId === command.id}
+              aria-label={`${openId === command.id ? 'Hide output' : 'Output'}: ${command.label || finishedLine(command)}`}
+              onClick={() => setOpenId(current => current === command.id ? null : command.id)}>
+              {openId === command.id ? 'Hide' : 'Output'}
+            </button>
+          </div>
+          {openId === command.id && <OutputPager host={host} command={command} />}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/** A device's commands, closed until the owner opens them: they are the least
+    of what its details are for. The device's own row already says it is working. */
+export default function DeviceCommands({ host, tails, locked, pending, onStop }) {
+  const [open, setOpen] = useState(false)
+  const running = host.active_commands || []
+  const finished = (host.recent_commands || []).slice(0, 20)
+  if (!running.length && !finished.length) return null
   return (
     <div className="devices-block">
-      <p className="devices-block__title">Recent commands</p>
-      <ul className="devices-history">
-        {(all ? commands : commands.slice(0, LATEST)).map(command => (
-          <li key={command.id}>
-            <div className="devices-block__line">
-              <div>
-                {/* Only a command its agent described has a name: its own text is never kept. */}
-                {command.label && <span className="devices-label" title={command.label}>{command.label}</span>}
-                <p className="devices-block__text">{finishedLine(command)}</p>
-              </div>
-              <button type="button" className={BUTTON} aria-expanded={openId === command.id}
-                aria-label={`${openId === command.id ? 'Hide output' : 'Output'}: ${command.label || finishedLine(command)}`}
-                onClick={() => setOpenId(current => current === command.id ? null : command.id)}>
-                {openId === command.id ? 'Hide' : 'Output'}
-              </button>
-            </div>
-            {openId === command.id && <OutputPager host={host} command={command} />}
-          </li>
-        ))}
-      </ul>
-      {commands.length > LATEST && (
-        <button type="button" className="settings-link devices-more" aria-expanded={all} onClick={() => setAll(value => !value)}>
-          {all ? 'Show fewer' : `Show all ${commands.length}`}
-        </button>
-      )}
+      <button type="button" className="devices-disclosure" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+        <span className="devices-block__title">Commands</span>
+        <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
+      </button>
+      {open && running.map(command => (
+        <RunningCommand key={command.id} command={command} tail={tails[command.id]} locked={locked}
+          stopping={pending.includes(`stop:${command.id}`)} onStop={() => onStop(command)} />
+      ))}
+      {open && finished.length > 0 && <FinishedCommands host={host} commands={finished} />}
     </div>
   )
 }
