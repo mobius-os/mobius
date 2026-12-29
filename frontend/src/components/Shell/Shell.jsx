@@ -5518,7 +5518,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         onRetryChats={() => chatsQuery.refetch()}
         activeChatId={activeChatId}
         onChat={selectChat}
-        onApp={(id) => navTo('canvas', { appId: id })}
+        onApp={(id, { intent } = {}) => {
+          if (intent) void openAppWithIntent(id, intent)
+          else navTo('canvas', { appId: id })
+        }}
         onAddSourceToProjects={addSourceToProjects}
         onNewChat={startUserChat}
         onDeleteChat={deleteChat}
