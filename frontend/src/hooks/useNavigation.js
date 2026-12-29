@@ -175,6 +175,8 @@ export const coldRestoredCanvasAppId =
  *                       asking it to show the chat, or null for a chat of this
  *                       Möbius. A project's chat opens only inside its project,
  *                       whoever opens it.
+ *   homeProjectRef      (chatId) => the project that chat belongs to, asking
+ *                       nothing of it.
  *
  * Three load-bearing pieces remain: `openDrawer` pushes one mobile sentinel;
  * `navTo` retags that sentinel or pushes one ordinary destination; every modal
@@ -194,6 +196,7 @@ export default function useNavigation({
   beforeDrawerOpenRef,
   openEmptyChatHomeRef,
   showInProjectRef,
+  homeProjectRef,
   navigationStorage = localStore(),
   routePath = '/shell/',
 }) {
@@ -1352,8 +1355,12 @@ export default function useNavigation({
   const restoreRoute = useCallback((route) => {
     if (!isRestorableRoute(route)) return
     navigationEpochRef.current += 1
+    // The semantic home is the freshest active chat at Back-time, and empty when
+    // that one lives in a project: Back out of the project would return to it.
+    const itemRoute = !route.homeSeed ? route
+      : { ...route, chatId: homeProjectRef?.current?.(lastChatIdRef.current) ? null : lastChatIdRef.current }
     // Back and Forward open chats too.
-    noteChatOpening('routeChanged', route.homeSeed ? { ...route, chatId: lastChatIdRef.current } : route)
+    noteChatOpening('routeChanged', itemRoute)
     if (route.view === 'settings') {
       // Same mode-conditional destination as a fresh nav: builder restores the
       // Settings tab into the route's pane hint (dedup follows a moved tab),
@@ -1391,13 +1398,9 @@ export default function useNavigation({
       applyModeDestination(navRoute('project', null, null, paneId, { projectId: restoredProjectId }))
       return
     }
-    // Resolve the concrete destination (homeSeed → freshest active chat at
-    // Back-time; a still-null semantic home stays empty). Then route through the
-    // ONE decision point so single restores the slot and builder the pane tab —
-    // restoreRoute no longer dispatches OPEN_TAB directly (design risk 4).
-    const itemRoute = route.homeSeed
-      ? { ...route, chatId: lastChatIdRef.current }
-      : route
+    // Route through the ONE decision point so single restores the slot and
+    // builder the pane tab — restoreRoute no longer dispatches OPEN_TAB directly
+    // (design risk 4). A still-null semantic home stays empty.
     if (tabModel.tabFromContentRoute(itemRoute)) {
       beforeRestoreRouteRef?.current?.(itemRoute)
       applyModeDestination(itemRoute)
@@ -1432,6 +1435,7 @@ export default function useNavigation({
     applySettingsDestination,
     beforeRestoreRouteRef,
     dispatchWorkspace,
+    homeProjectRef,
     openEmptyChatHomeRef,
     showInProjectRef,
     workspaceStateRef,

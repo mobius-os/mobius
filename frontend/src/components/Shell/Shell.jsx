@@ -400,6 +400,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const beforeRestoreRouteRef = useRef(null)
   const openEmptyChatHomeRef = useRef(null)
   const showInProjectRef = useRef(null)
+  const homeProjectRef = useRef(null)
   const beforeDrawerOpenRef = useRef(null)
 
   const {
@@ -430,6 +431,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     dragActiveRef,
     openEmptyChatHomeRef,
     showInProjectRef,
+    homeProjectRef,
     beforeRestoreRouteRef,
     beforeDrawerOpenRef,
     navigationStorage: workspaceStorage,
@@ -1754,7 +1756,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // The project a chat is part of, or undefined for a chat of this Möbius. Its
   // own row says so first: what this page remembers may be from before the chat
   // was taken out of its project.
-  const homeProjectRef = useRef(null)
   homeProjectRef.current = chatId => {
     const row = chatById.get(String(chatId))
     const projectId = row ? row.project?.id : projectChatLookup[String(chatId)]?.projectId
@@ -1816,8 +1817,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     if (project?.id) navTo('project', { projectId: project.id })
   }
 
-  // Make a chat one of its project's own: label it for the project, and take it
-  // off this Möbius's own screen and tabs, for good (no Undo brings it back).
+  // Make a chat one of its project's own: label it for the project, list it
+  // there if its list is from before it joined, and take it off this Möbius's own screen and tabs, for good (no Undo brings it back).
   // The Projects list stands in where it was the only thing there. Returns the
   // chat id, or null for no chat.
   function adoptProjectChat(project, rawChat) {
@@ -1833,6 +1834,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       },
     }))
     knownExistingOffListChatIdsRef.current.add(chatId)
+    const listed = queryClient.getQueryData(projectQueries.keys.chats(project.id)) ?? project.chats ?? []
+    if (!listed.some(row => String(row.id) === chatId)) {
+      listProjectChat(project, typeof rawChat === 'object' ? rawChat : { id: chatId, title: projectChatLookup[chatId]?.title })
+    }
     const chatKey = tabModel.tabKey(tabModel.makeTab('chat', chatId))
     const { ws } = workspaceStateRef.current
     if (paneModel.singleScreenKey(ws) === chatKey) {
@@ -1892,19 +1897,23 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo('projects')
   }
 
-  // One created project chat joins the project's caches before it opens. The
-  // project closes the tab of a chat its list no longer has, so a list read
-  // that began before this chat existed must not land after it.
-  async function publishProjectChat(project, chat) {
-    knownExistingOffListChatIdsRef.current.add(String(chat.id))
+  // Put a chat first in its project's list, at once: the project closes the tab
+  // of a chat its list does not have. A list read that began before the chat was
+  // there must not land after this, so it is cancelled (which takes the list
+  // back to before that read, also at once) and the list read anew.
+  function listProjectChat(project, chat) {
     const chatsKey = projectQueries.keys.chats(project.id)
-    await queryClient.cancelQueries({ queryKey: chatsKey, exact: true })
+    void queryClient.cancelQueries({ queryKey: chatsKey, exact: true })
     queryClient.setQueryData(chatsKey, current => [
-      chat,
-      ...(Array.isArray(current)
-        ? current.filter(row => String(row.id) !== String(chat.id))
-        : []),
+      chat, ...(current ?? project.chats ?? []).filter(row => String(row.id) !== String(chat.id)),
     ])
+    void queryClient.invalidateQueries({ queryKey: chatsKey, exact: true })
+  }
+
+  // One created project chat joins the project's caches before it opens.
+  function publishProjectChat(project, chat) {
+    knownExistingOffListChatIdsRef.current.add(String(chat.id))
+    listProjectChat(project, chat)
     queryClient.setQueryData(projectQueries.keys.all, current => (
       Array.isArray(current)
         ? current.map(row => String(row.id) === String(project.id)
@@ -1918,7 +1927,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           : row)
         : current
     ))
-    void queryClient.invalidateQueries({ queryKey: chatsKey, exact: true })
   }
 
   // Create New chat's chat under the id its project tab already opened with
@@ -1926,7 +1934,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   async function createNamedProjectChat(project, id, { title = 'New chat' } = {}) {
     const response = await api.projects.createChat(project.id, { id, title })
     const chat = await jsonOrThrow(response, 'Project chat creation failed:')
-    await publishProjectChat(project, chat)
+    publishProjectChat(project, chat)
     adoptProjectChat(project, chat)
     return chat
   }
@@ -1972,7 +1980,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const created = await jsonOrThrow(response, 'Project chat creation failed:')
     const copy = await copyChatSettings(created.id, settings)
     const chat = withCopiedSettings(created, copy.saved)
-    await publishProjectChat(project, chat)
+    publishProjectChat(project, chat)
     return { chat, settingsCopied: copy.ok }
   }
 

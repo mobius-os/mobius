@@ -155,7 +155,7 @@ window.chatOpen = {
   releaseStream: () => releaseStream?.(),
 }
 
-const [{ queryClient }, { chatMessagesQueryKey }] = await Promise.all([
+const [{ queryClient }, { chatMessagesQueryKey, chatQueries }] = await Promise.all([
   import('../../../queryClient.js'), import('../../../hooks/queries.js'),
 ])
 // What another mounted copy of the chat does by reading its latest page, and
@@ -165,12 +165,13 @@ window.chatOpen.keepLatestRows = (chatId, count, runtime = {}) => queryClient.se
 }))
 
 // The chat joins a project while the page is open, as the server reports it.
-window.chatOpen.joinProject = (chatId, projectId) => {
+// `onlyChats`: automatic filing refreshes only the rows of the chat list.
+window.chatOpen.joinProject = (chatId, projectId, { onlyChats = false } = {}) => {
   const chat = chats.find(row => row.id === chatId)
   chat.project = { id: projectId, name: projectId }
   projectChats.push(chat)
   projects.find(row => row.id === projectId).chats = chatsOf(projectId)
-  return queryClient.invalidateQueries()
+  return queryClient.invalidateQueries(onlyChats ? { queryKey: chatQueries.keys.all } : {})
 }
 
 const [{ default: App }, { createRoot }] = await Promise.all([

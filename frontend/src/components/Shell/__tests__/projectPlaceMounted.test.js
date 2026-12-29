@@ -26,7 +26,7 @@ async function open(t, query = '', saved = null) {
   const context = await shell.browser.newContext({ viewport: { width: 1400, height: 900 } })
   t.after(() => context.close())
   if (saved) {
-    await context.addInitScript(([key, value]) => localStorage.setItem(key, value),
+    await context.addInitScript(([key, value]) => { if (!localStorage.getItem(key)) localStorage.setItem(key, value) },
       [paneModel.STORAGE_KEY, JSON.stringify(saved)])
   }
   const page = await context.newPage()
@@ -99,3 +99,51 @@ test('a chat open here that joins a project moves into it: the one on screen wit
   const { panes } = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), paneModel.STORAGE_KEY)
   assert.deepEqual(Object.values(panes).flatMap(pane => pane.tabs), [chat('other')], 'and neither stays a tab here')
 })
+
+for (const opened of [true, false]) {
+  test(`a chat on screen that joins a project stays the one shown, also when only the chat list is refreshed (its project ${opened ? 'opened before' : 'never opened'})`, { skip }, async t => {
+    const page = await open(t, '&chat=target')
+    await page.locator('.drawer [data-drawer-key="chat:target"]').waitFor({ timeout: 60000 })
+    if (opened) {
+      await search(page, 'garden', /Chat garden-a/)
+      await chatOnScreen(page, 'garden-a')
+      await page.goBack()
+      await chatOnScreen(page, 'target')
+    }
+    await page.evaluate(() => window.chatOpen.joinProject('target', 'garden', { onlyChats: true }))
+    await openProject(page).filter({ hasText: 'garden' }).waitFor()
+    await chatOnScreen(page, 'target')
+    await page.waitForTimeout(500)
+    await chatOnScreen(page, 'target')
+  })
+}
+
+test('search opens a chat that joined a project after the project was last open', { skip }, async t => {
+  const page = await open(t, '&chat=target')
+  await page.locator('.drawer [data-drawer-key="chat:target"]').waitFor({ timeout: 60000 })
+  await search(page, 'garden', /Chat garden-a/)
+  await chatOnScreen(page, 'garden-a')
+  await page.goBack()
+  await chatOnScreen(page, 'target')
+  await page.evaluate(() => window.chatOpen.joinProject('other', 'garden'))
+  await page.locator('.drawer [data-drawer-key="chat:other"]').waitFor({ state: 'detached' })
+  await search(page, 'other', /Chat other/)
+  await chatOnScreen(page, 'other')
+  await page.waitForTimeout(500)
+  await chatOnScreen(page, 'other')
+})
+
+for (const viewMode of ['single', 'panes']) {
+  test(`Back from a project that Möbius started again in reaches the owner’s own screen (${viewMode})`, { skip }, async t => {
+    const page = await open(t, '&chat=garden-a', { ...SIDE_BY_SIDE, viewMode, layout: 'pA', panes: { pA: { id: 'pA', tabs: [chat('previous')], activeTabKey: 'chat:previous' } } })
+    await chatOnScreen(page, 'garden-a')
+    const again = await page.context().newPage()
+    await again.goto(`${shell.origin}/shell/?in-projects`)
+    await openProject(again).waitFor({ timeout: 60000 })
+    await again.goBack()
+    await openProject(again).waitFor({ state: 'detached' })
+    await again.waitForTimeout(500)
+    assert.equal(await openProject(again).count(), 0)
+    if (viewMode === 'panes') await chatOnScreen(again, 'previous')
+  })
+}
