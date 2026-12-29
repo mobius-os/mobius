@@ -45,6 +45,7 @@ from app.deps import (
   spend_credits_targets,
   stable_creator_can_be_paid,
 )
+from app.providers import mobius_account_changed
 
 router = APIRouter(
   prefix="/api/identity/credits",
@@ -92,6 +93,8 @@ class _ReservedWithdrawalRequest(BaseModel):
 class _FundingRequest(BaseModel):
   amount_micro: int = Field(gt=0)
   idempotency_key: str = Field(min_length=8, max_length=200)
+  # The ``pairing`` the balance was read under; see ``_TopupRequest``.
+  pairing: str | None = Field(default=None, max_length=64)
 
 
 class _PriceRequest(BaseModel):
@@ -193,7 +196,12 @@ def fund_model_balance(
   _owner: models.Owner = Depends(get_credits_controller),
 ):
   """Spend credits on Möbius-hosted model usage."""
-  return _credits(credits_client.fund_models, body.amount_micro, body.idempotency_key)
+  try:
+    return _credits(
+      credits_client.fund_models, body.amount_micro, body.idempotency_key, body.pairing)
+  finally:
+    # Usage may have been granted even when the answer is lost.
+    mobius_account_changed()
 
 
 @router.get("/prices/{seller}")

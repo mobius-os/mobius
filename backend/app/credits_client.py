@@ -578,9 +578,21 @@ def transactions(limit: int = 50, before: str | None = None,
   return _call("GET", path, credentials)
 
 
-def fund_models(amount_micro: int, idempotency_key: str) -> dict:
-  """Move credits into this owner's Möbius-hosted model balance."""
-  return _call("POST", "model-funding", _paired(), {
+def fund_models(amount_micro: int, idempotency_key: str,
+                pairing: str | None = None) -> dict:
+  """Move credits into this owner's Möbius-hosted model balance.
+
+  ``pairing`` is the pairing the caller read the balance and rate under, as
+  for ``start_topup``: under another one nothing is moved. A repeat with the
+  same key answers for the first try instead of moving credits again.
+  """
+  credentials = _paired()
+  if pairing is not None and pairing != credentials["pairing"]:
+    raise CreditsUnavailable(
+      "This Möbius was connected to a different credits service after your "
+      "balance was shown. Check it and try again.",
+      status=409, code=CHARGE_PAIRING_CHANGED)
+  return _call("POST", "model-funding", credentials, {
     "amount_micro": int(amount_micro), "idempotency_key": idempotency_key})
 
 

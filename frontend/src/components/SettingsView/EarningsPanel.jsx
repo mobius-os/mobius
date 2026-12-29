@@ -118,7 +118,7 @@ function QuoteRow({ title, value }) {
 
 export default function EarningsPanel({
   earnings, currency, pairing = null, busy = '',
-  payoutsUrl = '', serviceHost = '',
+  payoutsUrl = '', serviceHost = '', payoutsOpen = true,
   onQuote = () => {}, onRetryQuote = () => {}, onConfirm = () => {}, onCancel = () => {}, onCheck = () => {}, onKeep = () => {},
 }) {
   const [asking, setAsking] = useState(null)
@@ -246,7 +246,7 @@ export default function EarningsPanel({
               <ChevronDown className="settings-item__chevron" width={16} height={16} aria-hidden="true" />
             </span>
           </button>
-        ) : (
+        ) : !payoutsOpen ? null : (
           <div className="settings-item">
             <span className="settings-item__body">
               <span className="settings-item__title">Payouts</span>

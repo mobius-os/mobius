@@ -1,8 +1,9 @@
 /**
- * The credits service's wallet for app purchases, distinct from model credit,
- * on the Credits page. Buying opens under the balance from Add credits, where
- * credits are sold (`canBuyCredits`); the history lives in ActivityWindow, last
- * on the page.
+ * The credits service's wallet, distinct from model credit, on the Credits
+ * page. Buying opens under the balance from Add credits, where credits are sold
+ * (`canBuyCredits`); the history lives in ActivityWindow, last on the page.
+ * Credits are used for Möbius models beside the model credit they add to, in
+ * `ModelCredit`.
  *
  * Earnings, and the bank account they are withdrawn to, follow the wallet
  * in `EarningsPanel`.
@@ -10,7 +11,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsMoney, money } from '../../lib/creditsMoney.js'
-import { activityAmount, activityLabel, canReconnect } from '../../lib/creditsWallet.js'
+import {
+  activityAmount, activityLabel, canReconnect, modelRate, showsEarnings,
+} from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import EarningsPanel from './EarningsPanel.jsx'
 import './WalletSection.css'
@@ -30,6 +33,7 @@ export default function WalletSection({
   const owed = balance?.owed_micro > 0
   const held = balance?.held_micro > 0
   const canBuy = forSale && Boolean(balance && terms?.amounts_cents?.length)
+  const paysApps = terms?.creator_market_enabled !== false
   const notices = {
     checking: 'Checking your payment…',
     paid: 'Payment received. Your credits are in.',
@@ -43,7 +47,10 @@ export default function WalletSection({
         <div className="settings-group__head">
           <div className="settings-group__heading">
             <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
-            <p className="settings-group__desc">Pays for apps that charge per use.</p>
+            <p className="settings-group__desc">
+              {!paysApps ? 'Pays for Möbius models.'
+                : modelRate(terms) ? 'Pays for Möbius models and apps that charge per use.' : 'Pays for apps that charge per use.'}
+            </p>
           </div>
         </div>
         <div className="settings-list">
@@ -81,14 +88,14 @@ export default function WalletSection({
             <WalletBlock badge="Owed" title={`You owe ${creditsMoney(balance.owed, balance.currency)}`}>
               A card payment was refunded or disputed after its credits were used. The next
               credits you buy or earnings you keep pay this first. While you owe, you can’t
-              pay creators with credits.
+              use credits.
             </WalletBlock>
           )}
           {(held || (balance?.restriction && !owed)) && (
             <WalletBlock badge="On hold"
               title={held ? `${creditsMoney(balance.held, balance.currency)} on hold` : 'A card payment is disputed'}>
               {held && 'One of your card payments is being disputed. These credits come back if the dispute goes your way. '}
-              Until it’s settled you can’t pay creators with credits or withdraw.
+              Until it’s settled you can’t use credits or withdraw.
             </WalletBlock>
           )}
           {!balance && canReconnect(summary) && (
@@ -106,14 +113,36 @@ export default function WalletSection({
         {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
         {refusal && <p className="settings-message settings-message--error" role="alert">{refusal}</p>}
       </section>
-      {summary?.earnings ? (
+      {showsEarnings(summary?.earnings, terms) ? (
         <EarningsPanel
           earnings={summary.earnings}
           currency={balance?.currency || summary.activityCurrency || terms?.currency}
+          payoutsOpen={paysApps}
           {...earnings}
         />
       ) : null}
     </>
+  )
+}
+
+/** The row of amounts a form offers, one of them chosen. */
+export function AmountChoices({ label, choices, chosen, disabled = false, onChoose }) {
+  return (
+    <div className="settings-actions credits__amounts-row" role="radiogroup" aria-label={label}>
+      {choices.map(choice => (
+        <button
+          key={choice.value}
+          type="button"
+          role="radio"
+          aria-checked={choice.value === chosen}
+          disabled={disabled}
+          className={`settings__btn settings__btn--outline settings__btn--sm credits__amount-choice${choice.value === chosen ? ' credits__amount-choice--on' : ''}`}
+          onClick={() => onChoose(choice.value)}
+        >
+          {choice.label}
+        </button>
+      ))}
+    </div>
   )
 }
 
@@ -161,7 +190,7 @@ export function WalletConnect({ busy = false, refusal = null, onConnect = () => 
       <div className="settings-group__head">
         <div className="settings-group__heading">
           <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
-          <p className="settings-group__desc">Pays for apps that charge per use.</p>
+          <p className="settings-group__desc">{forSale ? 'Buy credits to use in Möbius.' : 'Use your credits in Möbius.'}</p>
         </div>
       </div>
       <div className="settings-list">
@@ -169,8 +198,7 @@ export function WalletConnect({ busy = false, refusal = null, onConnect = () => 
           <span className="settings-item__body">
             <span className="settings-item__title">Not connected</span>
             <span className="settings-item__sub settings-item__sub--wrap">
-              Connect this Möbius to your mobius.you credits to {forSale && 'buy credits and '}use
-              apps that charge per use.
+              Connect this Möbius to your mobius.you credits to {forSale && 'buy and '}use them here.
             </span>
           </span>
           <span className="settings-item__trail">
@@ -204,20 +232,8 @@ export function WalletBuyForm({ terms, owed = '', busy, onBuy, onCancel }) {
 
   return (
     <form className="settings-item-panel" id="settings-credits-buy" onSubmit={submit}>
-      <div className="settings-actions credits__amounts-row" role="radiogroup" aria-label="Amount">
-        {amounts.map(value => (
-          <button
-            key={value}
-            type="button"
-            role="radio"
-            aria-checked={value === chosen}
-            className={`settings__btn settings__btn--outline settings__btn--sm credits__amount-choice${value === chosen ? ' credits__amount-choice--on' : ''}`}
-            onClick={() => setCents(value)}
-          >
-            {money(value, terms.currency)}
-          </button>
-        ))}
-      </div>
+      <AmountChoices label="Amount" chosen={chosen} onChoose={setCents}
+        choices={amounts.map(value => ({ value, label: money(value, terms.currency) }))} />
       <p className="settings-item-panel__text">
         1 credit = {money(100, terms.currency)}. Paid securely through Stripe
         {terms.stripe_mode === 'test' ? ' (test mode — no real money moves)' : ''}.

@@ -111,6 +111,86 @@ export function termsFor(terms, summary) {
   return pairing && terms?.pairing === pairing ? terms : null
 }
 
+/** US dollars of Möbius model usage one credit buys here, or 0 when it buys none. */
+export function modelRate(terms) {
+  const funding = terms?.model_funding
+  const rate = Number(funding?.usd_per_credit)
+  return funding?.available === true && rate > 0 ? rate : 0
+}
+
+const FUNDING_CREDITS = [1, 5, 10]
+
+/**
+ * The amounts of credits offered for Möbius models, smallest first: round ones
+ * the balance covers, then everything in it. `{ micro, label }`.
+ */
+export function fundingChoices(balance) {
+  const all = balance?.available_micro
+  if (!Number.isSafeInteger(all) || all <= 0) return []
+  const round = FUNDING_CREDITS.map(credits => credits * 1_000_000).filter(micro => micro < all)
+  return [
+    ...round.map(micro => ({ micro, label: microMoney(micro, balance.currency) })),
+    { micro: all, label: round.length ? `All ${microMoney(all, balance.currency)}` : microMoney(all, balance.currency) },
+  ]
+}
+
+/**
+ * Why credits can't be used for models now, and what the Credits page is opened
+ * for; null when they can. Buying is named only where credits are sold.
+ */
+export function fundingBlock(balance, forSale = true) {
+  if (!balance) return { text: 'Your credits could not be read just now.', action: 'See your credits' }
+  if (balance.owed_micro > 0) return { text: 'You owe credits after a card payment was refunded or disputed. Pay that first, then you can use credits here.', action: 'See your credits' }
+  if (balance.restriction) return { text: 'One of your card payments is being disputed. You can use credits here once that is settled.', action: 'See your credits' }
+  if (fundingChoices(balance).length) return null
+  return forSale
+    ? { text: 'You have no credits to use. Buy some first, then add them here.', action: 'Buy credits' }
+    : { text: 'You have no credits to use.', action: 'See your credits' }
+}
+
+/** Micro-credits in the ledger's currency: "£5", or "£2.25" and "£0.004" in full. */
+export function microMoney(micro, currency) {
+  const fraction = String(micro % 1_000_000).padStart(6, '0').replace(/0+$/, '')
+  const whole = Math.floor(micro / 1_000_000)
+  return creditsMoney(fraction ? `${whole}.${fraction.padEnd(2, '0')}` : whole, currency)
+}
+
+/**
+ * What came of moving credits to Möbius models: `{ text }`, `{ refusal }`, or
+ * `{ unsure: true, text }` when nobody confirmed it either way. Asking again
+ * with the same key then answers for the first try, and never moves more.
+ */
+export function fundingOutcome(result, currency) {
+  const amount = Number.isSafeInteger(result?.amount_micro) ? microMoney(result.amount_micro, currency) : ''
+  if (result?.status === 'funded' && amount) {
+    return { text: `Done. ${amount} of credits was added to your model credit.` }
+  }
+  if (result?.status === 'pending' && amount) {
+    return { text: `${amount} of credits is on its way to your model credit. This can take a few minutes.` }
+  }
+  if (result?.status === 'reversed') {
+    return { refusal: 'Möbius models could not take that just now, so your credits are back in your wallet.' }
+  }
+  return fundingUnsure()
+}
+
+export function fundingUnsure() {
+  return { unsure: true, text: 'We could not confirm that your credits moved. Check again to find out. They are never taken twice.' }
+}
+
+/**
+ * Whether the Credits page has earnings to show. While this service has the
+ * creator market off (or has not said yet), only for someone with earnings,
+ * payout details or withdrawals already there, so nobody new is asked to set
+ * up payouts that cannot happen.
+ */
+export function showsEarnings(earnings, terms) {
+  if (!earnings) return false
+  if (terms && terms.creator_market_enabled !== false) return true
+  return Boolean(Number(earnings.earned) > 0 || earnings.recipient || earnings.withdrawals?.length
+    || earnings.quote || earnings.withdrawal_unresolved)
+}
+
 /**
  * Which Credits section Settings shows: the wallet once paired, the one-tap
  * connect card for an unpaired Möbius launched from mobius.you, or none (an

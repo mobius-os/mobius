@@ -43,6 +43,7 @@ import CustomizationPage from './CustomizationPage.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
+import { modelRate } from '../../lib/creditsWallet.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
 import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
@@ -266,7 +267,8 @@ export default function SettingsView({
   const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
   // One wallet for the account page's Credits row and the Credits page: read
   // once per visit, and a checkout keeps being watched across the two pages.
-  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
+  // The Möbius provider page adds model credit from it.
+  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen || selectedProvider === 'mobius') })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
   useEffect(() => {
     if (active) rememberSettingsPage(detailPage)
@@ -1009,7 +1011,13 @@ export default function SettingsView({
             />
           ) : null}
           access={!ownerAccountProvider ? null : showOwnerAccounts ? (
-            <MobiusModelAccess onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
+            <MobiusModelAccess
+              onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
+              credits={modelRate(wallet.terms) ? {
+                balance: wallet.summary?.balance, terms: wallet.terms,
+                funding: wallet.funding, onUse: wallet.fundModels, onOpen: () => openDetailPage(CREDITS_PAGE),
+              } : null}
+            />
           ) : !configured ? (
             <p className="settings__notice">Möbius models use the owner’s Möbius account, which only the owner can sign in to.</p>
           ) : null}

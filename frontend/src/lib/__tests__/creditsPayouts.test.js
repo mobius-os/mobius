@@ -9,6 +9,7 @@ import AccountCredits from '../../components/SettingsView/AccountCredits.jsx'
 import { useWallet } from '../../components/SettingsView/useWallet.js'
 import { activityHistory } from '../creditsActivity.js'
 import { flush } from './componentHooksHarness.mjs'
+import { setShimQueryClient } from './react-query-shim.mjs'
 
 const debit = { id: 'debit', at: '2026-11-01T10:00:00Z', amount: '-5.00', description: 'Withdrawal debit' }
 const reversal = { ...debit, id: 'return', amount: '5.00', description: 'Returned to earnings' }
@@ -23,6 +24,7 @@ const answer = (body, status = 200) => Response.json(body, { status })
 // failures where neither the balance nor the earnings panel may be present.
 async function openCredits(t, initial = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  setShimQueryClient(client)
   const server = { pairing: 'A', history: [], reads: [], methods: [], posts: 0, summaries: 0,
     quoted: true, version: 1, bodies: [], ...initial }
   let hook, close

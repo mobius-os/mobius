@@ -1462,6 +1462,35 @@ def test_a_purchase_on_terms_from_an_earlier_pairing_buys_nothing(client, auth, 
   assert paired.calls[-1]["url"] == "https://credits.example.test/api/billing/topups"
 
 
+def test_credits_shown_under_an_earlier_pairing_fund_no_model_usage(client, auth, paired):
+  shown = client.get("/api/identity/credits", headers=auth).json()["pairing"]
+  credits_client.pair("https://credits.example.test", "mbc_new_service_key")
+  calls = len(paired.calls)
+  body = {"amount_micro": 1_000_000, "idempotency_key": "fund-0001"}
+  refused = client.post("/api/identity/credits/model-funding", headers=auth,
+                        json={**body, "pairing": shown})
+  assert refused.status_code == 409
+  assert refused.json()["detail"]["code"] == "pairing_changed"
+  assert len(paired.calls) == calls
+
+  current = client.get("/api/identity/credits", headers=auth).json()["pairing"]
+  funded = client.post("/api/identity/credits/model-funding", headers=auth,
+                       json={**body, "pairing": current})
+  assert funded.status_code == 200, funded.text
+  assert paired.calls[-1]["url"] == "https://credits.example.test/api/billing/model-funding"
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_funding_model_usage_drops_the_held_model_balance(client, auth, paired, monkeypatch, status):
+  # Even a lost answer may have granted usage, so the next read asks again.
+  dropped = []
+  monkeypatch.setattr("app.routes.credits.mobius_account_changed", lambda: dropped.append(True))
+  paired.answers["model-funding"] = (status, {})
+  client.post("/api/identity/credits/model-funding", headers=auth,
+              json={"amount_micro": 1_000_000, "idempotency_key": "fund-0001"})
+  assert dropped == [True]
+
+
 # --- Path pieces cannot turn a public price read into a private account read ----
 
 

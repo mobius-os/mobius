@@ -68,6 +68,7 @@ function stubServer() {
       if (server.holdStatus) await server.holdStatus
       return json({ status: server.topupStatus || 'pending' })
     }
+    if (path === '/identity/credits/model-funding') return server.fund(body)
     if (path === '/identity/credits/topup') {
       if (body.pairing !== server.pairing) {
         return json({ detail: { code: 'pairing_changed', message: 'Paired again.' } }, 409)
@@ -550,4 +551,56 @@ test('a_refused_quote_keeps_the_services_reason_after_the_wallet_is_read_again',
   await askQuote(result.current)
   await tick()
   assert.equal(result.current.earningsRefusal, null)
+})
+
+test('credits moved to models use one key per move, and a lost answer is checked, never repeated', async () => {
+  const server = stubServer()
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  const sent = () => server.calls.filter(call => call.path === '/identity/credits/model-funding').map(call => call.body)
+
+  server.fund = () => json({ detail: 'unavailable' }, 503)
+  await result.current.fundModels({ amountMicro: 5_000_000 })
+  assert.equal(result.current.funding.unsure, true)
+  assert.deepEqual([sent()[0].amount_micro, sent()[0].pairing], [5_000_000, 'p-old'])
+
+  // Being turned away says nothing about the move, so it is still that one.
+  server.fund = () => json({ detail: 'slow down' }, 429)
+  await result.current.fundModels()
+  assert.equal(result.current.funding.unsure, true)
+
+  // Checking asks about that same move, whatever amount is chosen meanwhile.
+  server.fund = body => json({ status: 'funded', amount_micro: body.amount_micro })
+  await result.current.fundModels({ amountMicro: 1_000_000 })
+  assert.deepEqual([sent()[1], sent()[2]], [sent()[0], sent()[0]])
+  assert.equal(result.current.funding.unsure, false)
+  assert.match(result.current.funding.text, /£5 of credits/)
+
+  // The next one is a move of its own.
+  await result.current.fundModels({ amountMicro: 1_000_000 })
+  assert.equal(sent()[3].amount_micro, 1_000_000)
+  assert.notEqual(sent()[3].idempotency_key, sent()[0].idempotency_key)
+})
+
+test('a second press while credits move sends nothing, and a refusal says why', async () => {
+  const server = stubServer()
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  server.fund = () => json({ detail: { code: 'insufficient_credits', message: 'not enough credits' } }, 402)
+  await Promise.all([result.current.fundModels({ amountMicro: 9_000_000 }), result.current.fundModels({ amountMicro: 9_000_000 })])
+  assert.equal(server.calls.filter(call => call.path === '/identity/credits/model-funding').length, 1)
+  assert.match(result.current.funding.refusal, /not enough credits/)
+  assert.ok(!result.current.funding.unsure)
+})
+
+test('an unsure move belongs to its own wallet, not to the one paired next', async () => {
+  const server = stubServer()
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  server.fund = () => json({ detail: 'unavailable' }, 503)
+  await result.current.fundModels({ amountMicro: 5_000_000 })
+  server.pairWith('p-new', USD)
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.funding, null)
 })

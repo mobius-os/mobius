@@ -114,6 +114,27 @@ test('used-up credit is called out instead of showing a zero balance', () => {
   assert.match(html, /No credit/)
 })
 
+test('used-up credit can be added to while credits can pay for models', () => {
+  const seed = [
+    [mobiusAccountQueries.identity.key, linked],
+    [mobiusAccountQueries.agent.key, { ...available, trial: { state: 'expired' }, balance: { available_units: 0 } }],
+    [['auth', 'providers', 'status'], { mobius: { available: true } }],
+  ]
+  const html = render(seed, { credits: { balance: null, terms: {}, funding: null } })
+  assert.match(html, />Add<\/button>/)
+  assert.doesNotMatch(html, /Ask your Möbius provider/)
+})
+
+test('credit bought before the trial starts is shown beside it', () => {
+  const html = render([
+    [mobiusAccountQueries.identity.key, linked],
+    [mobiusAccountQueries.agent.key, { ...available, trial: { state: 'ready' }, balance: { available_units: 6_250_000 } }],
+    [['auth', 'providers', 'status'], { mobius: { available: true } }],
+  ])
+  assert.match(html, />Activate…<\/button>/)
+  assert.match(html, /6\.25/)
+})
+
 test('the picker switch shows provider status, so a change made elsewhere shows here too', () => {
   const switchFor = available => render([
     [mobiusAccountQueries.identity.key, linked],

@@ -6,10 +6,12 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
+import ModelCredit, { AddModelCredit } from '../../components/SettingsView/ModelCredit.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
 import { creditsMoney } from '../creditsMoney.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
+  fundingChoices, fundingOutcome, modelRate,
   activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
   earningsMoney, keepQuestion, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsActivity, showsCreditsRow, termsFor,
   walletGlance,
@@ -40,9 +42,9 @@ test('the iPhone app shows the wallet without offering credits for sale', () => 
   assert.match(html, /£2\.25 in credits available/)
   assert.doesNotMatch(html, /Add credits/)
   const connect = forSale => renderToStaticMarkup(createElement(WalletConnect, { forSale }))
-  assert.match(connect(true), /buy credits and/)
+  assert.match(connect(true), /to buy and use them here/)
   assert.match(connect(false), />Connect credits</)
-  assert.doesNotMatch(connect(false), /buy credits/)
+  assert.doesNotMatch(connect(false), /buy/i)
 })
 
 test('adding credits offers the service amounts, the test-mode note and the waiver', () => {
@@ -344,7 +346,7 @@ test('the wallet says what is owed or on hold, why, and what it stops', () => {
 
   const held = wallet({ held_micro: 20_000_000, held: '20.00', owed_micro: 0, owed: '0.00', restriction: 'disputed' })
   assert.match(held, /£20\.00 on hold/)
-  assert.match(held, /you can’t pay creators with credits or withdraw/)
+  assert.match(held, /you can’t use credits or withdraw/)
   assert.match(held, /£0\.00 in credits available/)
   // Disputed, but its credits were spent already: nothing is held.
   assert.match(wallet({ held_micro: 0, held: '0.00', restriction: 'disputed' }), /A card payment is disputed/)
@@ -642,4 +644,87 @@ test('a credits figure carries the ledger currency, and no figure shows nothing'
   assert.equal(creditsMoney('7.10', null), '7.10')
   assert.equal(creditsMoney(undefined, 'gbp'), '')
   assert.equal(creditsMoney('', 'gbp'), '')
+})
+
+// ── Using credits for Möbius models ────────────────────────────────────────
+
+const FUNDS_MODELS = { ...TERMS, currency: 'gbp', creator_market_enabled: false,
+  model_funding: { available: true, usd_per_credit: '1.25' } }
+const RICH = { ...SUMMARY, balance: { ...SUMMARY.balance, available: '7.25', available_micro: 7_250_000 } }
+
+const model = (credits, units = 1_500_000) => renderToStaticMarkup(createElement(ModelCredit, {
+  units, credits: credits && { balance: RICH.balance, terms: FUNDS_MODELS, funding: null, onUse: () => {}, onOpen: () => {}, ...credits },
+}))
+const adding = (balance, props) => renderToStaticMarkup(createElement(AddModelCredit, {
+  ...props,
+  credits: { balance: balance && { ...RICH.balance, ...balance }, terms: FUNDS_MODELS },
+}))
+
+test('model credit is added to from credits, beside what is left of it', () => {
+  const html = model({})
+  assert.match(html, /\$1\.50 available/)
+  assert.match(html, /<button[^>]*aria-label="Add model credit"[^>]*aria-expanded="false"[^>]*>Add</)
+  assert.match(model({}, 0), /\$0\.00 available/)
+  // The Credits page keeps to credits: nothing is moved from there.
+  assert.doesNotMatch(render({ summary: RICH, terms: FUNDS_MODELS }), /model credit|Use credits/i)
+  assert.match(render({ summary: RICH, terms: FUNDS_MODELS }), /Pays for Möbius models\./)
+})
+
+test('a service that cannot fund models, or does not say, offers nothing', () => {
+  for (const model_funding of [undefined, null, { available: false, usd_per_credit: '1.25' }, { available: true, usd_per_credit: 'x' }]) {
+    assert.equal(modelRate({ ...FUNDS_MODELS, model_funding }), 0)
+  }
+  assert.doesNotMatch(model(null), /<button/)
+  assert.match(model(null, 0), /Ask your Möbius provider to add more[\s\S]*No credit/)
+})
+
+test('with nothing to use, adding says why and leads to the Credits page', () => {
+  assert.match(adding({ available_micro: 0, available: '0.00' }), /no credits to use[\s\S]*>Buy credits</)
+  assert.doesNotMatch(adding({ available_micro: 0 }, { forSale: false }), /buy/i)
+  assert.match(adding({ owed_micro: 1, owed: '0.01' }), /You owe credits[\s\S]*>See your credits</)
+  assert.match(adding({ restriction: 'disputed' }), /being disputed/)
+  assert.match(adding(null), /could not be read/)
+  for (const html of [adding({ available_micro: 0 }), adding({ restriction: 'disputed' }), adding(null)]) {
+    assert.doesNotMatch(html, /radio|of credits</)
+  }
+})
+
+test('the amounts are round ones the balance covers, then all of it', () => {
+  const labels = micro => fundingChoices({ available_micro: micro, currency: 'gbp' }).map(choice => choice.label)
+  assert.deepEqual(labels(7_250_000), ['£1', '£5', 'All £7.25'])
+  assert.deepEqual(labels(5_000_000), ['£1', 'All £5'])
+  assert.deepEqual(labels(420_000), ['£0.42'])
+  assert.deepEqual(labels(1_004_000), ['£1', 'All £1.004'])
+  assert.deepEqual(labels(0), [])
+  assert.deepEqual(labels(undefined), [])
+})
+
+test('the form says what is given, and that it stays there', () => {
+  const html = adding({ available_micro: 4_000_000, available: '4.00' })
+  assert.match(html, /You have £4\.00 in credits/)
+  assert.match(html, /This adds \$1\.25 of model credit\. It can’t be turned back into credits\./)
+  assert.match(html, />Use £1 of credits</)
+})
+
+test('only an answer that says so means credits moved', () => {
+  assert.match(fundingOutcome({ status: 'funded', amount_micro: 5_000_000 }, 'gbp').text, /£5 of credits was added to your model credit/)
+  assert.match(fundingOutcome({ status: 'pending', amount_micro: 5_000_000 }, 'gbp').text, /on its way/)
+  assert.match(fundingOutcome({ status: 'reversed', amount_micro: 5_000_000 }, 'gbp').refusal, /back in your wallet/)
+  for (const strange of [null, {}, { status: 'funded' }, { status: 'new', amount_micro: 1 }]) {
+    assert.equal(fundingOutcome(strange, 'gbp').unsure, true)
+  }
+  const html = model({ funding: { ...fundingOutcome(null), busy: false } })
+  assert.match(html, />Check again</)
+  assert.match(html, /never taken twice/)
+  assert.doesNotMatch(html, />Add</)
+})
+
+test('with the creator market off, only someone with earnings still sees them', () => {
+  const none = { ...EARNINGS, earned: '0.00', withdrawals: [] }
+  assert.doesNotMatch(render({ terms: FUNDS_MODELS, summary: { ...RICH, earnings: none } }), /Earnings|payout/i)
+  const some = render({ terms: FUNDS_MODELS, summary: { ...RICH, earnings: EARNINGS }, earnings: { payoutsUrl: PAYOUTS } })
+  assert.match(some, /Earned/)
+  assert.doesNotMatch(some, /Set up payouts</)
+  // Still read by an older service, which has no such switch.
+  assert.match(render({ summary: { ...RICH, earnings: none }, earnings: { payoutsUrl: PAYOUTS } }), /Set up payouts</)
 })

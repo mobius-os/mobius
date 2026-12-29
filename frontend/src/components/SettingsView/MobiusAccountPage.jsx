@@ -35,7 +35,6 @@ import {
   deploymentIsBuilding,
   deploymentNeedsTracking,
   deploymentPresentation,
-  formatCredit,
   formatMembershipMonth,
   formatTokenRate,
   mergeDeployments,
@@ -54,6 +53,7 @@ import useLauncherSide from './useLauncherSide.js'
 import Spinner from '../ui/Spinner.jsx'
 import MobiusLogo from '../ui/MobiusLogo.jsx'
 import './SettingsPage.css'
+import ModelCredit from './ModelCredit.jsx'
 import './MobiusAccountPage.css'
 
 const TONE_BADGE = {
@@ -453,7 +453,7 @@ function ModelVisibilityRow() {
 }
 
 /* `account` is 'loading', 'signed_out', 'outage' (signed in, account service unreachable) or 'ready'. */
-function ModelAccessSection({ account, onSignIn = null }) {
+function ModelAccessSection({ account, onSignIn = null, credits = null }) {
   const queryClient = useQueryClient()
   const agent = mobiusAccountQueries.agent.useQuery({ enabled: account === 'ready' })
   const [confirming, setConfirming] = useState(false)
@@ -524,26 +524,19 @@ function ModelAccessSection({ account, onSignIn = null }) {
       )
   } else {
     const trialReady = access.trial.state === 'ready'
-    const empty = !trialReady && access.balance.available_units <= 0
     accessRows = <>
-      <div className="settings-item">
-        <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
-        <span className="settings-item__body">
-          <span className="settings-item__title">{trialReady ? 'Start with $2 on us' : 'Model credit'}</span>
-          <span className="settings-item__sub settings-item__sub--wrap">
-            {trialReady
-              ? 'Activate your trial credit to start using Möbius models.'
-              : empty ? 'Your credit has run out. Ask your Möbius provider to add more.' : 'Available for Möbius models in chats and agents.'}
+      {trialReady && (
+        <div className="settings-item">
+          <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
+          <span className="settings-item__body">
+            <span className="settings-item__title">Start with $2 on us</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Activate your trial credit to start using Möbius models.</span>
           </span>
-        </span>
-        <span className="settings-item__trail">
-          {trialReady
-            ? !confirming && <button type="button" className="settings__btn settings__btn--sm" onClick={() => setConfirming(true)}>Activate…</button>
-            : empty
-              ? <span className="settings-badge settings-badge--warning">No credit</span>
-              : <span className="settings-item__value mobius-account__credit">{formatCredit(access.balance.available_units)}</span>}
-        </span>
-      </div>
+          <span className="settings-item__trail">
+            {!confirming && <button type="button" className="settings__btn settings__btn--sm" onClick={() => setConfirming(true)}>Activate…</button>}
+          </span>
+        </div>
+      )}
       {trialReady && confirming && (
         <div className="settings-item-panel">
           <p className="settings-item-panel__text">Activate your $2 trial credit now? The trial starts as soon as you activate it.</p>
@@ -552,6 +545,10 @@ function ModelAccessSection({ account, onSignIn = null }) {
             <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={activating} onClick={() => setConfirming(false)}>Cancel</button>
           </div>
         </div>
+      )}
+      {/* Before the trial starts there may already be credit bought with credits. */}
+      {(!trialReady || credits || access.balance.available_units > 0) && (
+        <ModelCredit units={access.balance.available_units} credits={credits} />
       )}
       <div className="settings-item settings-item--top">
         <span className="settings-item__icon"><Lock width={16} height={16} aria-hidden="true" /></span>
@@ -597,9 +594,10 @@ function ModelAccessSection({ account, onSignIn = null }) {
 
 /**
  * Möbius model credit, trial, picker visibility and rates, for the Möbius
- * provider page. `onSignIn` opens the account page when the owner is signed out.
+ * provider page. `onSignIn` opens the account page when the owner is signed out;
+ * `credits` is what `ModelCredit` adds from, while credits can pay for models.
  */
-export function MobiusModelAccess({ onSignIn = null }) {
+export function MobiusModelAccess({ onSignIn = null, credits = null }) {
   const identityQuery = mobiusAccountQueries.identity.useQuery()
   const identity = identityQuery.data
   const mode = identity?.account_mode
@@ -608,7 +606,7 @@ export function MobiusModelAccess({ onSignIn = null }) {
   const account = !identity
     ? identityQuery.isPending ? 'loading' : 'outage'
     : mode === 'signed_out' ? 'signed_out' : identity.account_unavailable ? 'outage' : 'ready'
-  return <ModelAccessSection account={account} onSignIn={onSignIn} />
+  return <ModelAccessSection account={account} onSignIn={onSignIn} credits={credits} />
 }
 
 /*

@@ -18,9 +18,11 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
+import { authQueries } from '../../hooks/queries.js'
+import { mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import { restartHistory } from '../../lib/creditsActivity.js'
 import {
-  checkoutPage, openStripeWindow, payoutErrorUncertain, payoutOutcome, payoutUncertain,
+  checkoutPage, fundingOutcome, fundingUnsure, openStripeWindow, payoutErrorUncertain, payoutOutcome, payoutUncertain,
   settleTopup, termsFor,
 } from '../../lib/creditsWallet.js'
 
@@ -53,6 +55,11 @@ export function useWallet({ queryClient, active }) {
   const [notice, setNotice] = useState(null)
   const [refusal, setRefusal] = useState(null)
   const [earningsResult, setEarningsResult] = useState(null)
+  // The last move of credits to Möbius models: { pairing, amountMicro, key,
+  // busy, unsure, text, refusal }. Its key outlives an unsure answer, so
+  // checking again asks about that same move.
+  const [funding, setFunding] = useState(null)
+  const fundingBusy = useRef(false)
   const generation = useRef(0)
   const pairing = useRef(null)
   const mounted = useRef(false)
@@ -231,6 +238,39 @@ export function useWallet({ queryClient, active }) {
 
   const currency = summary?.activityCurrency || terms?.currency
 
+  const moved = funding?.pairing === currentPairing ? funding : null
+  const fundModels = useCallback(async ({ amountMicro } = {}) => {
+    if (!mounted.current || !currentPairing || fundingBusy.current) return
+    fundingBusy.current = true
+    const request = {
+      pairing: currentPairing, busy: true,
+      ...(moved?.unsure
+        ? { amountMicro: moved.amountMicro, key: moved.key, unsure: true }
+        : { amountMicro, key: crypto.randomUUID() }),
+    }
+    setFunding(request)
+    let outcome
+    try {
+      outcome = fundingOutcome(await post('/identity/credits/model-funding', {
+        amount_micro: request.amountMicro, idempotency_key: request.key, pairing: request.pairing,
+      }), currency)
+    } catch (error) {
+      // Only an answer about the move says nothing moved: not a lost one, a
+      // sign-in that ended or a server that was too busy to look.
+      outcome = !error?.status || error.status >= 500 || [401, 408, 429].includes(error.status)
+        ? fundingUnsure()
+        : { refusal: error.message || 'That could not be done just now.' }
+    }
+    // Both balances first, so the outcome never sits beside the old figures.
+    await Promise.all([
+      load(),
+      queryClient.invalidateQueries({ queryKey: mobiusAccountQueries.agent.key }),
+      authQueries.provider.statuses.invalidate(queryClient),
+    ])
+    fundingBusy.current = false
+    if (mounted.current) setFunding({ ...request, unsure: false, ...outcome, busy: false })
+  }, [currentPairing, moved, currency, load, queryClient])
+
   // Don't unlock another wallet's action if its request started meanwhile.
   const refreshAfterAction = useCallback(async request => {
     await load()
@@ -301,6 +341,7 @@ export function useWallet({ queryClient, active }) {
 
   return {
     summary, terms, busy, notice, refusal, buy, pairWithAccount,
+    funding: moved, fundModels,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
     checkWithdrawal,
     quoteWithdrawal: ({ pairing: shown, amount_minor, destination_ref }) => (

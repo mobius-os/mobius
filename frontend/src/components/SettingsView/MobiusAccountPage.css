@@ -161,6 +161,8 @@
 .mobius-account__dialog-actions { justify-content: flex-end; margin-top: 18px; }
 
 /* ── Model access ────────────────────────────────────────────────────── */
+/* What came of adding model credit: the panel's only line, so no gap below it. */
+.settings-item-panel__text.mobius-account__outcome { margin: 0; }
 .mobius-account__credit { font-variant-numeric: tabular-nums; font-weight: 500; }
 .mobius-account__rates {
   display: grid;

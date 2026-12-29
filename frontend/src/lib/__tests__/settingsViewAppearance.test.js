@@ -249,7 +249,8 @@ test('credits open as their own page from a row between Profile and Möbius mode
   assert.match(view, /creditsOpen\) \{[\s\S]*?title="Credits"[\s\S]*?parent="Möbius"\s+onBack=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}[\s\S]*?detailBody = <AccountCredits wallet=\{wallet\} \/>/)
   // Settings owns the one wallet both pages share, read only while one is
   // open; the Credits page does not, so stepping back mid-checkout keeps it.
-  assert.match(view, /const wallet = useWallet\(\{ queryClient, active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen\) \}\)/)
+  // The Möbius provider page reads it too, to offer credits for its models.
+  assert.match(view, /const wallet = useWallet\(\{ queryClient, active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen \|\| selectedProvider === 'mobius'\) \}\)/)
   assert.doesNotMatch(credits, /useWallet\(/)
   assert.doesNotMatch(accountPage, /\/identity\/credits/)
   // Recent activity can run long, so it comes last on the Credits page.
