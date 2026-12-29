@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 9
+CONTRACT_REVISION = 10
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -512,7 +512,8 @@ TOOL_DEFINITIONS = {
           "description": (
             "With resolve: owner_message when the owner answered in an "
             "ordinary message; found when you established it yourself (code, "
-            "a document, a result). Only question requests can be resolved."
+            "a document, a result). An approval is resolved only by words the "
+            "owner typed on it: owner_message, with that option's exact label as answer."
           ),
         },
       },
@@ -1195,4 +1196,5 @@ REVISION_DIGESTS = {
   7: "3637f21d4bbe6cee81e2d0c1f2958c3c3d8cca28626d55cc8825b6b906782a02",
   8: "cb947020e704746afddd6c755d3eaf9e32cb08e2b894635da44f49acf0b9f801",
   9: "be612cb3631b9c64bff9d640efb73325ff32225dd77a52de5051ead0edb737aa",
+  10: "19773e23cd163085b25b60760b08c0829ce5fa1693afa58d47e9edfde8cff84b",
 }

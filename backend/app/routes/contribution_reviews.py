@@ -1983,8 +1983,9 @@ class ChatStatusIntent(BaseModel):
                   "post-findings", "held-verdict"]
   payload: dict
   # The owner's approval given in chat: a message they typed in their own
-  # session, cited instead of asking with a card. The server checks only its
-  # provenance (owner_typed_messages); the agent judges what it approves.
+  # session, or their typed reply on a request card, cited instead of asking
+  # with a card. The server checks only its provenance (owner_typed_messages);
+  # the agent judges what it approves.
   owner_message: OwnerMessageCitation | None = None
 
   @model_validator(mode="after")
@@ -2341,6 +2342,23 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
                                               expected_identity=identity, pr_job=pr_job)
 
 
+def _asks_exactly(spec: dict, action: str, body) -> bool:
+  """Whether an agent's card names exactly this guarded action in its work_key, and nothing beyond its four facts."""
+  wanted = {"action": action, "repo": str(getattr(body, "repo", "")).lower(),
+            "number": getattr(body, "number", None), "head_sha": getattr(body, "head_sha", None)}
+  return (owner_input_requests.pr_action_of(spec.get("work_key")) == wanted
+          and set(body.model_dump(exclude_none=True)) == set(PullIdentity.model_fields))
+
+
+def _settle_written_card(db, principal, cited: dict | None, action: str, body) -> None:
+  """The words approving this action were written on an agent's own card for it: that card is answered too."""
+  card = db.get(models.OwnerInputRequest, cited["request_id"]) if cited and cited.get("request_id") else None
+  if (card is not None and card.chat_id == principal.chat_id and card.status == "open"
+      and card.revision == cited["revision"] and _asks_exactly(card.spec_json or {}, action, body)):
+    owner_input_requests.stage_answered(db, card, _owner_message_answer(cited), revision=card.revision,
+                                        by=owner_input_requests.OWNER_MESSAGE_ANSWER)
+
+
 @router.post("/api/github/pulls/status-approval", dependencies=[Depends(reject_cross_site)])
 async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depends(get_db),
                                    principal: Principal = Depends(get_agent_run_principal)):
@@ -2387,6 +2405,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
         db.rollback()
         raise HTTPException(409, "The open approval changed. Ask again.")
       owner_input_requests.stage_owner_message_record(db, existing, cited)
+      _settle_written_card(db, principal, cited, intent.action, body)
       db.commit()
       return _approved_by_message(existing.id, spec, cited)
     try:
@@ -2396,6 +2415,8 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
         normalized["changes"] = sheet["changes"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
+      if intent.action in CARD_ONLY_ACTIONS:
+        normalized["tick_only"] = True
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)
       claim = claim_work(db, owner_id=principal.owner.id, chat_id=principal.chat_id,
                          run_id=principal.run_id, work_key=spec["work_key"], summary=spec["prompt"])
@@ -2416,6 +2437,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     if cited is not None:
       db.flush()
       owner_input_requests.stage_owner_message_record(db, row, cited)
+      _settle_written_card(db, principal, cited, intent.action, body)
     db.commit()
     if cited is not None:
       return _approved_by_message(row.id, spec, cited)
@@ -2433,8 +2455,8 @@ def _approved_by_message(approval_id: str, spec: dict, cited: dict) -> dict:
 
 def _recheck_owner_message(db, principal, cited) -> None:
   """The cited message still verifies and still has the words it was approved with."""
-  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(
-    chat_id=cited["chat_id"], cid=cited["cid"]))
+  ref = {"request_id": cited["request_id"]} if cited.get("request_id") else {"cid": cited["cid"]}
+  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(chat_id=cited["chat_id"], **ref))
   if again["content_sha256"] != cited["content_sha256"]:
     raise HTTPException(403, owner_typed_messages.NOT_OWNER_TYPED)
 

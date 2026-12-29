@@ -83,9 +83,11 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   (citable as their approval of a guarded GitHub action) only through the
   `_owner_typed` stamp the chat writer puts on the stored row when the send
   passed `deps.is_owner_typed_principal`: an HMAC over a canonical JSON array of the chat, the cid, the
-  owner and the exact words (`owner_typed_messages.py`). Only the writer
-  stamps; it strips any stamp a caller supplies, and a whole-transcript
-  replacement keeps only stamps already stored. Never infer it otherwise.
+  owner and the exact words (`owner_typed_messages.py`). A row of card
+  answers is stamped over each request's id, question and typed words, and
+  is cited by `request_id`. Only the writer stamps; it strips any stamp a
+  caller supplies, and a whole-transcript replacement keeps only stamps
+  already stored. Never infer it otherwise.
 - **Owner-input requests.** Agents record what they need on the chat's
   durable request list (`owner_input`, `app/owner_input_requests.py`); asking
   never ends a turn, and a turn end shows what is open as a projection of the

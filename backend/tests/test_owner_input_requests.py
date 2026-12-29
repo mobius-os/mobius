@@ -459,9 +459,9 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
   tone_id = next(item["id"] for item in first.json()["requests"])
   asked_choice = {"id": answered.id, "kind": "question", "prompt": CHOICE["prompt"],
                   "options": [{"id": "0", **CHOICE["options"][0]}, {"id": "1", **CHOICE["options"][1]}],
-                  "asking_run_id": f"input-{chat.id}"}
+                  "asking_run_id": f"input-{chat.id}", "revision": 1}
   asked_tone = {"id": tone_id, "kind": "question", "prompt": "How formal should the changelog be?",
-                "options": [], "asking_run_id": f"input-{chat.id}"}
+                "options": [], "asking_run_id": f"input-{chat.id}", "revision": 1}
   assert sorted((message["owner_answers"] for message in carried), key=str) == sorted([
     [{"key": "tone", "kind": "question", "prompt": "How formal should the changelog be?",
       "text": "Casual", "asked": asked_tone}],
@@ -473,7 +473,7 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
   assert "Wrote (their own words, not a choice):\n  > Casual" in typed["content"]
   # The first answer left the rest of its block open: kept, folded, with it.
   picked = next(m for m in carried if m["owner_answers"][0]["key"] == "release-target")
-  assert picked["owner_unanswered"] == [asked_tone]
+  assert picked["owner_unanswered"] == [{key: value for key, value in asked_tone.items() if key != "revision"}]
   assert "owner_unanswered" not in typed
 
 

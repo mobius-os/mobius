@@ -200,6 +200,7 @@ def test_update_card_quotes_the_new_text_and_lets_this_chat_send_that_update_onc
                              "Title, exactly as posted: A better change\n"
                              "Description, exactly as posted: New body")
   assert requests.shown_whole(card) and card["changes"] == {"files": 1, "added": 2, "removed": 0}
+  assert requests.typed_words_route(card) == "tick"  # words typed on it never publish
   # update-existing refuses this conversation's agent until the owner ticks.
   assert refused(press, db, principal, staged) == 403
   answer(db, approval_id)

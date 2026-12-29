@@ -227,6 +227,21 @@ def _links(links: Any) -> dict[str, Any]:
 _REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+"
 _KEY_PULL_RE = re.compile(rf"(?:^|:)github:({_REPO}):pr:(\d+)(?=:|$)")
 _PROMPT_PULL_RE = re.compile(rf"(?<![\w./-])({_REPO})#(\d+)\b")
+# A guarded pull-request action named in full by an approval's work_key:
+# `github:<owner>/<repo>:pr:<number>:<full head sha>:<action>`, top-level only
+# (an app agent's prefixed key never matches). Words the owner types on such a
+# card are cited to that action (github-workflows), which also answers the card.
+_PR_ACTION_KEY_RE = re.compile(rf"^github:({_REPO}):pr:([1-9]\d{{0,9}}):([0-9a-f]{{40}}):(merge|ready|draft|close)$")
+
+
+def pr_action_of(work_key: str | None) -> dict[str, Any] | None:
+  """The guarded pull-request action a work_key names exactly, or None."""
+  match = _PR_ACTION_KEY_RE.fullmatch(work_key or "")
+  if match is None:
+    return None
+  repo, number, head_sha, action = match.groups()
+  return {"action": action, "repo": repo, "number": int(number), "head_sha": head_sha}
+
 
 
 def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
@@ -261,6 +276,15 @@ def shown_whole(spec: dict[str, Any]) -> bool:
   allows something of its own."""
   return bool(spec.get("app_approval")
               or (spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or "")))
+
+
+def typed_words_route(spec: dict[str, Any]) -> str:
+  """What the owner's words typed on an approval can do: "settle" it, be
+  "cite"d for its guarded GitHub action, or nothing until they "tick" it (an
+  installed app's approval, or words sent in the owner's name)."""
+  if spec.get("app_approval") or spec.get("tick_only"):
+    return "tick"
+  return "cite" if spec.get("platform_status") or pr_action_of(spec.get("work_key")) else "settle"
 
 
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -769,12 +793,14 @@ OWNER_MESSAGE_EDIT_MODE = "Allowed in this chat by your message"
 _OWNER_MESSAGE_LABELS = {APPROVAL: OWNER_MESSAGE_APPROVED, EDIT_MODE: OWNER_MESSAGE_EDIT_MODE}
 
 
-def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited: dict[str, Any]) -> None:
+def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited: dict[str, Any],
+                               *, chose: str | None = None) -> None:
   """Show the owner, in their chat, that their message settled this request.
 
   One read-only line just above the reply that used it: the request's
   platform-written prompt and what the message settled ("Approved in your
-  message" for an approval), with the cited words on request. Never blocking
+  message" for a guarded action, else ``chose``, the option's own label:
+  only the agent's wording says which one means yes), with the cited words on request. Never blocking
   and never a card. Appended in the caller's transaction, as
   `_stage_unanswered_record` is, so the settlement and its record commit or
   roll back together.
@@ -785,10 +811,13 @@ def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited
   if chat is None:
     return
   kind = request_kind(row)
+  words = f"\u201c{cited['excerpt']}\u201d"
+  if cited.get("question"):
+    words += f" (your reply to \u201c{cited['question']}\u201d)"
   transcript_rows.append(db, chat, owner_record(
     block_site(db, row.chat_id), answers=[{
       "key": row.key, "kind": kind, "prompt": (row.spec_json or {}).get("prompt") or "",
-      "selected": [_OWNER_MESSAGE_LABELS[kind]], "text": f"\u201c{cited['excerpt']}\u201d",
+      "selected": [chose or _OWNER_MESSAGE_LABELS[kind]], "text": words,
     }], cid=f"owner-message-approval:{row.id}", reason="owner_message_approval",
   ))
   bump_owner_requests_version(db, row.chat_id)
@@ -1164,8 +1193,9 @@ def resolve_request(
 
   def change(row: models.OwnerInputRequest) -> dict[str, Any]:
     if request_kind(row) in SENSITIVE_KINDS:
-      # Only the owner, on the request's entry, can grant an approval, a
-      # restart or a secret. Withdraw one that no longer matters.
+      # Only the owner can grant an approval (with their tick, or their own
+      # words: settle_by_typed_words), a restart or a secret. Withdraw one
+      # that no longer matters.
       raise RequestError(
         f"{article(request_kind(row))} {request_kind(row)} request is settled only "
         "by the owner; withdraw it if it no longer matters"
@@ -1181,6 +1211,37 @@ def resolve_request(
     stage_decision_closed(db, row)
 
   return _edit_open(db, chat_id, ref, change, closed)[0]
+
+
+def _option_labels(spec: dict[str, Any] | None) -> dict[str, str]:
+  field = ((spec or {}).get("fields") or [{}])[0]
+  return {option["id"]: option["label"] for option in field.get("options") or []}
+
+
+def settle_by_typed_words(
+  db: Session, row: models.OwnerInputRequest, *, option: str, cited: dict[str, Any],
+) -> None:
+  """Settle an approval by the owner's own words typed on it (verified by the
+  caller, `owner_typed_messages.verify`): the agent names the option they
+  chose, and the owner sees that line with their words.
+
+  `verify` refuses words on another wording or on an approval that needs the
+  owner's tick; a guarded GitHub action takes the words itself.
+  """
+  if request_kind(row) != APPROVAL:
+    raise RequestError(f"{article(request_kind(row))} {request_kind(row)} request is settled only by the owner")
+  if typed_words_route(row.spec_json) == "cite":
+    raise RequestError("cite the owner's words to the GitHub action itself (github-workflows, owner_message with this "
+                       "request's id); that settles this request too")
+  chosen = next((key for key, label in _option_labels(row.spec_json).items() if label == option), None)
+  if chosen is None:
+    raise RequestError("answer must be the exact label of the option the owner's words chose")
+  answer = {"selected": [chosen], "owner_message": cited}
+  if not stage_answered(db, row, answer, revision=cited["revision"], by=OWNER_MESSAGE_ANSWER):
+    db.rollback()
+    raise RequestError(f"{row.key!r} changed while it was settled; list it and try again")
+  stage_owner_message_record(db, row, cited, chose=option)
+  db.commit()
 
 
 def article(word: str) -> str:
@@ -2185,8 +2246,8 @@ def stage_answered(
   answer. False when the row moved (the caller refuses or skips). ``answer``
   is never a secret value: option ids and typed text, Restart now, a ready
   boot's outcome, or a sealed consumer's fixed outcome. ``by`` is who
-  settled it: the owner's tap, or (only for a guarded GitHub action) the
-  owner's own cited message (OWNER_MESSAGE_ANSWER).
+  settled it: the owner's tap, or the owner's own cited words
+  (OWNER_MESSAGE_ANSWER).
   """
   now = now_naive_utc()
   query = db.query(models.OwnerInputRequest).filter(
@@ -2530,6 +2591,8 @@ def stage_owner_answers(
       **({"text": answer["text"]} if answer.get("text") else {}),
       **({"files": answer["files"]} if answer.get("files") else {}),
       **({} if settles else {"left_open": True}),
+      **({"id": row.id, "typed_words": typed_words_route(row.spec_json)}
+         if not settles and request_kind(row) == APPROVAL and answer.get("text") else {}),
       **({"chosen": answer["selected"]} if answer.get("selected") else {}),
     })
     # Every item, settling or left open, holds only at the revision read:
@@ -2592,9 +2655,22 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
   return answer, kind not in _CHOICE_KINDS or bool(selected)
 
 
-def answers_message(reports: list[dict[str, Any]], *, owner: bool, by: dict | None = None) -> str:
+def _left_open_note(report: dict[str, Any], *, typed: bool) -> str:
+  """What a reply typed on an approval lets the agent do now."""
+  route = report.get("typed_words") if typed else None
+  if route not in ("settle", "cite"):
+    return "Not approved: it stays open for the owner's own tick."
+  act = (f"repeat the action with owner_message request_id {report['id']} (github-workflows)" if route == "cite"
+         else "settle it with owner_input op resolve, source owner_message, answer that option's exact label")
+  return (f"If these words clearly choose an option, that is the owner's decision, even with a question beside it: "
+          f"{act}, act on it, and answer the rest. Never ask for it again. If they set a condition or ask for a "
+          "change first, do that before you count it as their choice. If they do not clearly choose, it stays open.")
+
+
+def answers_message(reports: list[dict[str, Any]], *, owner: bool, typed: bool = False, by: dict | None = None) -> str:
   """The continuation's provider text: what was picked and what was typed,
-  apart, so typed text can never read as a choice. ``by`` names a shared
+  apart, so typed text can never read as a choice. ``typed``: the owner typed
+  it in their own session, so it can be acted on. ``by`` names a shared
   chat's guest who answered (chat_authors), never as the owner."""
   from app.chat_authors import is_guest_author, name
   if is_guest_author(by):
@@ -2614,7 +2690,7 @@ def answers_message(reports: list[dict[str, Any]], *, owner: bool, by: dict | No
     if report.get("left_open") and report["kind"] == EDIT_MODE:
       lines.append("  Not turned on: only Turn on changes the switch; the request stays open.")
     elif report.get("left_open"):
-      lines.append("  Not approved: an approval is settled only by one of its options; it stays open.")
+      lines.append(f"  {_left_open_note(report, typed=typed)}")
   if any(report.get("text") for report in reports):
     lines.append(
       "Treat written text as their message. If it asks something or objects, "
@@ -2643,6 +2719,7 @@ def answer_for_agent(db: Session, chat_id: str, message: dict[str, Any]) -> dict
   """
   if message.get("continuation_reason") != "question_answer":
     return message
+  from app.owner_typed_messages import STAMP
   from app.project_agent_access import room_runs
   runs = room_runs(db, chat_id)
   if runs is None:
@@ -2661,7 +2738,7 @@ def answer_for_agent(db: Session, chat_id: str, message: dict[str, Any]) -> dict
   _own_text, files, listing = (message.get("content") or "").rpartition(
     "\n\n[Files in this session:")
   return {**message, "content": "\n\n".join(filter(None, (
-    answers_message(given, owner=not any(answer.get("by") for answer in given)) if given else "",
+    answers_message(given, owner=not any(answer.get("by") for answer in given), typed=STAMP in message) if given else "",
     _WITHHELD_ANSWER,
   ))) + files + (listing if files else ""), "attachments": [
     file for file in message.get("attachments") or [] if file.get("request_id") in known

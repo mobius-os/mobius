@@ -345,6 +345,137 @@ def test_a_helper_cannot_cite_the_owner(proposed):
 
 
 
+# -- Words typed on a request card count like a message -----------------------------
+
+def card_row(chat_id, owner_id, *replies, cid="answers", typed=True):
+  """A row of answers as the writer builds it: each reply is (request id, question, text or None for a pick)."""
+  message = {"role": "user", "hidden": True, "kind": "continuation", "continuation_reason": "question_answer",
+             "content": "The owner answered", "ts": 6, "cid": cid, "owner_answers": [
+               {"key": "k", "kind": "approval", "prompt": question, "asked": {"id": request_id, "revision": 1},
+                **({"text": text} if text else {"selected": ["Not now"]})}
+               for request_id, question, text in replies]}
+  if typed:
+    owner_typed_messages.stamp(chat_id, message, owner_id)
+  return message
+
+
+def reply_on_card(db, chat_id, owner_id, *replies, queued=False, **row):
+  """Save such a row, and each request as the owner's answer leaves it."""
+  message = card_row(chat_id, owner_id, *replies, **row)
+  for request_id, question, text in replies:
+    request = db.get(models.OwnerInputRequest, request_id)
+    if request is None:
+      request = models.OwnerInputRequest(id=request_id, chat_id=chat_id, key=request_id, revision=1, status="open",
+                                         spec_json={"kind": "approval", "prompt": question}, blocks_json={})
+      db.add(request)
+    if text is None:
+      request.status, request.answered_by, request.answer_json = "answered", requests.OWNER_ANSWER, {"selected": ["1"]}
+  if queued:
+    chat = db.get(models.Chat, chat_id)
+    chat.pending_messages = [*(chat.pending_messages or []), message]
+  else:
+    transcript_rows.append(db, chat_id, message)
+  db.commit()
+  return message
+
+
+def test_words_typed_on_a_card_approve_once_and_the_owner_sees_the_question(proposed):
+  db, row, principal, attempt, pushes = proposed
+  reply_on_card(db, row.chat_id, principal.owner.id, ("req-1", "Push the repair?", YES), ("req-2", "Name?", "Ada"))
+  intent = with_citation(push_intent(row, attempt), request_id="req-1")
+  asked = ask(db, principal, intent)
+  assert asked["state"] == "approved_by_owner_message"
+  assert (asked["owner_message"]["excerpt"], asked["owner_message"]["question"]) == (YES, "Push the repair?")
+  [record] = records(db, row.chat_id)
+  assert record["owner_answers"][0]["text"] == (
+    f"\u201c{YES}\u201d (your reply to \u201cPush the repair?\u201d)")
+  apply(db, principal, asked["approval_id"], intent)
+  assert pushes == [1]
+  assert refused(apply, db, principal, asked["approval_id"], intent) == 409
+
+
+def test_words_typed_on_the_actions_own_card_settle_it(proposed):
+  db, row, principal, attempt, pushes = proposed
+  card = ask(db, principal, push_intent(row, attempt))
+  reply_on_card(db, row.chat_id, principal.owner.id, (card["approval_id"], "Push?", YES))
+  intent = with_citation(push_intent(row, attempt), request_id=card["approval_id"])
+  assert ask(db, principal, intent)["approval_id"] == card["approval_id"]
+  apply(db, principal, card["approval_id"], intent)
+  assert pushes == [1]
+
+
+def test_a_card_reply_the_owner_did_not_type_approves_nothing(proposed):
+  db, row, principal, attempt, pushes = proposed
+  intent = with_citation(push_intent(row, attempt), request_id="req-1")
+  assert refused(ask, db, principal, intent) == 404
+  stamped = reply_on_card(db, row.chat_id, principal.owner.id, ("other", "Merge?", YES))
+  assert refused(ask, db, principal, intent) == 404  # another request's words
+  # Neither unstamped words, nor another row's stamp, nor the row cited as a plain message counts.
+  forged = reply_on_card(db, row.chat_id, principal.owner.id, ("req-1", "Push?", YES), cid="forged", typed=False)
+  assert refused(ask, db, principal, intent) == 403
+  transcript_rows.append(db, row.chat_id, {**forged, "cid": "answers-2", STAMP: stamped[STAMP]})
+  db.commit()
+  assert refused(ask, db, principal, intent) == 403
+  assert refused(ask, db, principal, with_citation(push_intent(row, attempt), cid="answers")) == 403
+  assert pushes == []
+
+
+@pytest.mark.parametrize("change, code", [({"spec_json": {"kind": "approval", "app_approval": {"app_id": 1}}}, 403),
+                                          ({"spec_json": {"kind": "approval", "tick_only": True}}, 403),
+                                          ({"revision": 2}, 409)])
+def test_words_on_a_card_that_needs_a_tick_or_was_reworded_approve_no_other_action(proposed, change, code):
+  db, row, principal, attempt, pushes = proposed
+  reply_on_card(db, row.chat_id, principal.owner.id, ("req-1", "Post this reply?", YES))
+  request = db.get(models.OwnerInputRequest, "req-1")
+  for name, value in change.items():
+    setattr(request, name, value)
+  db.commit()
+  assert refused(ask, db, principal, with_citation(push_intent(row, attempt), request_id="req-1")) == code
+  assert pushes == []
+
+
+@pytest.mark.parametrize("disguise", [{}, {"hidden": True, "kind": "continuation"}])
+def test_card_words_added_to_a_plain_typed_message_approve_nothing(proposed, disguise):
+  # Its stamp covers "ok" alone, and a chat's agent can rewrite its transcript.
+  db, row, principal, attempt, pushes = proposed
+  reply_on_card(db, row.chat_id, principal.owner.id, ("req-1", "Push?", YES), typed=False)
+  plain = say(db, row.chat_id, principal.owner.id, "ok")
+  words = card_row(row.chat_id, principal.owner.id, ("req-1", "Push?", YES), typed=False)
+  run(ReplaceTranscript(chat_id=row.chat_id, run_token="", messages=[
+    {**plain, "continuation_reason": "question_answer", "owner_answers": words["owner_answers"], **disguise}]))
+  db.expire_all()
+  assert refused(ask, db, principal, with_citation(push_intent(row, attempt), request_id="req-1")) == 403
+  assert pushes == []
+
+
+@pytest.mark.parametrize("later, queued, code", [("No, wait.", False, 403), (None, False, 403),
+                                                 ("No, wait.", True, 409), (None, True, 403)])
+@pytest.mark.parametrize("typed", [True, False])  # False: typed while an app shows the chat
+def test_a_later_answer_replaces_earlier_words_before_they_are_spent(proposed, later, queued, code, typed):
+  db, row, principal, attempt, pushes = proposed
+  yes = reply_on_card(db, row.chat_id, principal.owner.id, ("req-1", "Push the repair?", YES))
+  intent = with_citation(push_intent(row, attempt), request_id="req-1")
+  asked = ask(db, principal, intent)
+  reply_on_card(db, row.chat_id, principal.owner.id, ("req-1", "Push the repair?", later), cid="later", queued=queued,
+                typed=typed)
+  assert refused(apply, db, principal, asked["approval_id"], intent) == code
+  # A copy of the earlier yes moved to the end is no newer.
+  transcript_rows.append(db, row.chat_id, yes)
+  db.commit()
+  assert refused(apply, db, principal, asked["approval_id"], intent) == code
+  assert pushes == []
+
+
+@pytest.mark.parametrize("change", ["text", "prompt"])
+def test_a_card_reply_verifies_only_under_the_question_it_answered(change):
+  message = {"role": "user", "hidden": True, "kind": "continuation", "continuation_reason": "question_answer",
+             "cid": "answers", "owner_answers": [{"prompt": "Push?", "text": "Yes", "asked": {"id": "r"}}]}
+  owner_typed_messages.stamp("c", message, 1)
+  assert owner_typed_messages.stamped_by("c", message)
+  message["owner_answers"][0][change] = "Merge everything"
+  assert owner_typed_messages.stamped_by("c", message) is None
+
+
 def test_the_stamp_mac_does_not_confuse_fields_that_contain_its_separators():
   """Shifting text across a field boundary changes the MAC (no delimiter-joined input)."""
   mac = owner_typed_messages._mac
@@ -357,6 +488,8 @@ def test_a_citation_names_exactly_one_message():
     owner_typed_messages.OwnerMessageCitation(chat_id="c")
   with pytest.raises(ValueError):
     owner_typed_messages.OwnerMessageCitation(chat_id="c", cid="x", index=0)
+  with pytest.raises(ValueError):
+    owner_typed_messages.OwnerMessageCitation(chat_id="c", cid="x", request_id="r")
 
 
 # -- Merge and open for review add the server's own conditions ----------------------
@@ -406,6 +539,29 @@ def test_outside_a_review_run_a_cited_merge_needs_the_owners_own_pr_with_green_c
     with pytest.raises(HTTPException) as caught:
       ask(db, principal, merge_intent(outside + 1))
     assert caught.value.status_code == 403 and caught.value.detail == detail
+
+
+@pytest.mark.parametrize("asked_about, settles", [(1, True), (2, False)])
+def test_words_typed_on_an_agents_own_merge_card_answer_that_card_too(merging, asked_about, settles):
+  db, row, principal, _facts = merging
+  outside = ITEM["number"] + 1
+  card = models.OwnerInputRequest(
+    id="agent-card", chat_id=row.chat_id, key="merge-it", revision=1, status="open", blocks_json={},
+    spec_json=requests.normalize_spec({"kind": "approval", "prompt": "Merge it?", "options": [{"label": "Yes"}, {"label": "No"}],
+      "work_key": f"github:{ITEM['repo']}:pr:{ITEM['number'] + asked_about}:{SHA}:merge".lower()}))
+  db.add(card)
+  db.commit()
+  message = card_row(row.chat_id, principal.owner.id, ("agent-card", "Merge it?", YES), typed=False)
+  owner_typed_messages.stamp(row.chat_id, message, principal.owner.id)
+  transcript_rows.append(db, row.chat_id, message)
+  db.commit()
+
+  asked = ask(db, principal, with_citation(routes.ChatStatusIntent(action="merge", payload={
+    "repo": ITEM["repo"], "number": outside, "head_sha": SHA}), request_id="agent-card"))
+
+  db.refresh(card)
+  assert asked["state"] == "approved_by_owner_message"
+  assert (card.status, card.answered_by) == (("answered", "owner_message") if settles else ("open", None))
 
 
 def test_in_a_review_run_a_cited_merge_needs_the_independent_all_clear_on_the_live_base(merging):
