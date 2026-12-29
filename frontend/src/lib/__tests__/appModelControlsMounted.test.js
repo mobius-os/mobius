@@ -11,7 +11,7 @@ const ASLEEP_MS = 1000
 const saves = page => page.evaluate(() => window.saves)
 const pause = ms => new Promise(done => setTimeout(done, ms))
 const earlier = page => page.getByRole('button', { name: 'Use Example Lab earlier' })
-const awake = page => page.waitForFunction(() => !document.querySelector('.app-model-controls [inert]'))
+const awake = page => page.waitForFunction(() => document.querySelector('.app-model-controls section') && !document.querySelector('.app-model-controls [inert]'))
 
 async function middle(locator) {
   const box = await locator.boundingBox()
@@ -81,7 +81,7 @@ test('no control moves once awake, however late the saved picker choices load', 
 })
 
 test('saved picker choices that cannot be read leave the background controls usable', { skip }, async () => {
-  const page = await open({ failed: 1 }, { viewport, reducedMotion: 'reduce' })
+  const page = await open({ fails: 'choices' }, { viewport, reducedMotion: 'reduce' })
   await page.getByText('App button').click()
   await page.getByText('Could not load which models are shown. Try again later.').waitFor()
   await awake(page)
@@ -91,6 +91,38 @@ test('saved picker choices that cannot be read leave the background controls usa
   await pause(500)
   assert.equal(await page.evaluate(() => window.reads), reads, 'it does not keep asking')
 })
+
+for (const fails of ['models', 'choices', 'settings']) {
+  test(`no control moves once awake when the ${fails} cannot be read at first`, { skip }, async () => {
+    const page = await open({ fails, recovers: 1 }, { viewport, reducedMotion: 'reduce' })
+    const late = async () => {
+      await pause(ASLEEP_MS + 500)
+      await page.evaluate(() => window.load())
+      await pause(ASLEEP_MS + 500)
+      assert.deepEqual(await page.evaluate(() => window.jumps), [])
+    }
+    await page.getByText('App button').click()
+    await awake(page)
+    await late()
+    // The connection returns while the sheet is open.
+    await page.evaluate(() => { window.dispatchEvent(new Event('offline')); window.dispatchEvent(new Event('online')) })
+    await earlier(page).waitFor()
+    await late()
+  })
+
+  test(`no control moves once awake when the ${fails} could not be read and the sheet is opened again`, { skip }, async () => {
+    const page = await open({ fails, recovers: 1 }, { viewport, reducedMotion: 'reduce' })
+    await page.getByText('App button').click()
+    await awake(page)
+    await page.getByRole('button', { name: 'Close' }).click()
+    await page.getByText('App button').click()
+    await pause(ASLEEP_MS + 500)
+    await page.evaluate(() => window.load())
+    await earlier(page).waitFor()
+    await pause(ASLEEP_MS + 500)
+    assert.deepEqual(await page.evaluate(() => window.jumps), [])
+  })
+}
 
 test('once awake, several switches flip in a row, and a tap beside the sheet closes it', { skip }, async () => {
   const page = await open({}, { viewport, reducedMotion: 'reduce' })

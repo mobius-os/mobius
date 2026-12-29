@@ -15,6 +15,9 @@ import '../SettingsView/SettingsView.css'
 import '../SettingsView/SettingsPage.css'
 import './AppModelControls.css'
 
+// Mounting the list must not reload what the sheet just waited for.
+const LIST_QUERIES = { retryOnMount: false }
+
 // Its place among the providers that run background tasks, which are tried in order.
 function BackgroundOrder({ label, order, provider, statuses, onMove }) {
   const at = order.indexOf(provider)
@@ -90,12 +93,13 @@ export default function AppModelControls({ appId, onClose }) {
   const active = activeBackgroundOrder(rows, configuredProviders)
   const inBackground = active.includes(provider)
   // The controls appear together, with what was saved, so none turns up late
-  // or moves under a finger once they are awake. A failed read counts as
-  // answered: the list tries it again as it mounts, so waiting for that too
-  // would unmount the list and start over.
+  // or moves under a finger once they are awake. Only the sheet tries a failed
+  // read again, as it opens or the connection returns; the controls then leave
+  // and come back asleep.
   const loading = statusQuery.isPending
-    || (connected && [registryQuery, settingsQuery, prefsQuery].some(query => query.isPending && !query.isFetched))
+    || (connected && [registryQuery, settingsQuery, prefsQuery].some(query => query.isPending))
   const shown = connected && !loading
+  if (awake && !shown) setAwake(false)
 
   return (
     <div className="canvas-file-export app-model-controls" role="dialog" aria-modal="true"
@@ -123,7 +127,7 @@ export default function AppModelControls({ appId, onClose }) {
                     <p className="settings-group__desc">Switched-on models appear in the chat model picker.</p>
                   </div>
                 </div>
-                <div className="settings-list"><ChatModelsList provider={provider} backgroundModel={inBackground ? row.model : ''} /></div>
+                <div className="settings-list"><ChatModelsList provider={provider} backgroundModel={inBackground ? row.model : ''} queryOptions={LIST_QUERIES} /></div>
               </section>
               {row && (
                 <section className="settings-group" aria-labelledby={`${titleId}-background`}>
