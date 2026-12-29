@@ -59,6 +59,22 @@ contract instead of rebuilding or replacing it. Keep the same scope declared
 in `mobius.json`, then verify the returned `chat_log_access`. This is an owner
 permission action, not a substitute for applying the source revision.
 
+With `summary` or higher, the app token reads `GET /api/chat-logs` (a
+redacted, paged list) and `GET /api/chat-logs/<chat-id>` (one chat's
+redacted messages). Each chat also carries its live state as the owner's
+chat list shows it: `running`, `waiting` (durable automatic work such as a
+Wait or a helper) and `open_requests`, a list of `{id, kind, revision}` for
+the saved requests the chat has shown its owner and not yet settled
+(`muted: true` when the owner muted it), plus a saved barring card of an
+older release as `{id, kind: "question_card", revision: null}`. It is not
+every prompt the owner can see: a secure-input card a running chat raises
+live is not saved and never appears here, so an empty list does not prove
+that no owner input is pending. A deleted chat always reads `running: false`,
+`waiting: false` and `open_requests: []`. These are identities only: no
+prompt, option, context, answer or secret label is returned. To refresh
+known chats cheaply, pass up to 100 `ids` (`?ids=<a>&ids=<b>`) for one
+unpaged answer; a named chat missing from it was deleted or is not readable.
+
 Other privileged grants (`github_access`, `manage_apps`, and the rest listed in
 `building-apps-quickstart.md`) have no such route: only a reviewed Store
 install can hold them, and a local app's manifest value is ignored.
@@ -411,7 +427,11 @@ manifest, layered by how always-on they are:
   picks the whole list and its default, add `"chosen_models": "<file>.json"`
   instead and write `{"models": [rows], "default_model": "id"}` to that file
   through the storage API; a valid list replaces the declared models. Neither
-  flag asks for a new permission in an update review.
+  flag asks for a new permission in an update review. Settings does not list an
+  app's provider, so give the app a button that calls
+  `window.mobius.modelControls.open()` (check that it is a function): Möbius
+  shows the owner which models the picker offers and which one runs background
+  tasks. It resolves when the sheet closes.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then

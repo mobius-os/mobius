@@ -19,7 +19,7 @@ import {
   shouldRedirectToMobiusSignIn,
   takeSignInReturn,
 } from './lib/mobiusSignIn.js'
-import { rememberProjectCopyRequest } from './lib/projectCopies.js'
+import { rememberProjectCopyRequest } from './lib/projectCopyLink.js'
 import { readStandaloneBoot } from './lib/standaloneBoot.js'
 import { isNativeSignOutAvailable } from './lib/nativeSession.js'
 import { shellReloadNavigationTransitionIsActive } from './lib/shellReloadNavigationTransition.js'

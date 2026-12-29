@@ -17,6 +17,7 @@ import { appQueries } from '../../hooks/queries.js'
 import {
   armPay, armingWait, paymentAmount, paymentFunds, pressCounts, restartArming, startArming,
 } from '../../lib/creditsPayment.js'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import AppIcon from '../AppIcon.jsx'
 import Button from '../ui/Button.jsx'
 
@@ -96,10 +97,12 @@ function closedPaymentNotice(payment, refusal) {
 // or was answered already, so there is nothing left to pay.
 // When the owner's credits can't cover it, the sheet says so before Pay would
 // be refused, and `onAddCredits` (absent where Settings can't be opened) takes
-// them to buy some; the payment keeps waiting meanwhile. "Check again" reads
+// them to buy some; the payment keeps waiting meanwhile. Where credits aren't
+// sold (`forSale` is false), it doesn't point to buying them. "Check again" reads
 // the balance again, for what changed elsewhere while the sheet was open.
 export function AppCreditsPaymentDialog({
   appId, appName, payment, busy, error, refusal = null, onCancel, onPay, onClose, onAddCredits,
+  forSale = canBuyCredits(),
 }) {
   const dialogRef = useRef(null)
   const cancelRef = useRef(null)
@@ -114,7 +117,8 @@ export function AppCreditsPaymentDialog({
   // A failed read keeps the last answer, which may be out of date by now.
   const funds = paymentFunds(payment, isError ? undefined : data)
   const pay = useArmedPress(onPay, funds.blocked)
-  const addsCredits = funds.canAdd && Boolean(onAddCredits)
+  const offersCredits = funds.canAdd && forSale
+  const addsCredits = offersCredits && Boolean(onAddCredits)
   // A button that left with the focus gives it to the sheet itself, where a
   // key still held down presses nothing.
   useEffect(() => {
@@ -166,7 +170,7 @@ export function AppCreditsPaymentDialog({
             <p className="app-consent__meta">{payment.retrying
               ? 'An earlier payment may still go through. Cancel stops this retry, not the earlier payment.'
               : !funds.blocked ? 'Nothing is paid until you confirm.'
-              : funds.canAdd && !onAddCredits
+              : offersCredits && !onAddCredits
                 ? 'Nothing has been paid. Add credits in Möbius, in Settings under Credits, then come back.'
               : 'Nothing has been paid.'}</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}

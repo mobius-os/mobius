@@ -65,8 +65,10 @@ cron-logs/
 /contributions/
 # Memory owns this optional repository directly.
 shared/memory/repository/
-# The platform source owns its own repository and update lifecycle.
+# The platform source owns its own repository and update lifecycle, including
+# the update's merge copy beside it.
 platform/
+/platform-update-candidate/
 # Bootstrap scratch and preserved upgrade quarantines are not owner content for
 # the safety repository. Ignoring a legacy quarantine preserves it; boot never
 # deletes or moves it here.

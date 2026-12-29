@@ -31,6 +31,7 @@ def _unready_boots(monkeypatch, tmp_path):
   monkeypatch.setattr(
     platform_update, "PREPARED_UPDATE_PATH", tmp_path / "prepared-update.json",
   )
+  monkeypatch.setattr("app.main.service_readiness", lambda: {"ready": True})
   return record
 
 
@@ -320,9 +321,13 @@ def test_a_refusal_during_another_restart_is_answered_by_that_restart(monkeypatc
   assert asyncio.run(ru.restart_this_worker()) is None
 
 
-def test_an_approved_restart_retries_a_commit_set_aside_for_not_starting(
-  monkeypatch, _unready_boots,
+@pytest.mark.parametrize("ready", [True, False])
+def test_only_a_server_that_got_ready_retries_a_commit_set_aside_for_not_starting(
+  monkeypatch, _unready_boots, ready,
 ):
+  """After a failed database update Restart is the only button left. Pressing
+  it must not wipe the failed starts that let boot go back a version."""
+  monkeypatch.setattr("app.main.service_readiness", lambda: {"ready": ready})
   _unready_boots.write_text(json.dumps({"sha": "abc", "unready_boots": 2}))
   monkeypatch.setattr(ru, "validate_restart_source", lambda: None)
   monkeypatch.setattr(ru, "_claim_in_process_restart", lambda: True)
@@ -339,7 +344,7 @@ def test_an_approved_restart_retries_a_commit_set_aside_for_not_starting(
   with pytest.raises(_StopAfterAdmission):
     asyncio.run(ru.restart_this_worker())
 
-  assert not _unready_boots.exists()
+  assert _unready_boots.exists() is not ready
 
 
 def test_a_refused_restart_keeps_the_set_aside_commit_set_aside(

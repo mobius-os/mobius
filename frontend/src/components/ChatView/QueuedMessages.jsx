@@ -258,6 +258,7 @@ export default function QueuedMessages({
   return (
     <div
       className={`queued${single ? ' queued--single' : ''}`}
+      data-needs-owner={rejectedCount ? '' : undefined}
       role="list"
       aria-label="Queued messages"
     >
