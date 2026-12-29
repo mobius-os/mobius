@@ -918,7 +918,7 @@ report_readiness_failure() {
 # AFTER the deploy verification gate, so open PWAs auto-reload onto the new
 # bundle.
 #
-# Auth: /api/notify requires an owner JWT. The entrypoint mints a full
+# Auth: /api/notify requires an owner JWT. The server keeps a full
 # owner-scoped service token at /data/service-token.txt (90-day, carries
 # the owner's token_epoch) for exactly this kind of in-container call —
 # `get_current_owner` accepts it. A docker-exec curl sends no

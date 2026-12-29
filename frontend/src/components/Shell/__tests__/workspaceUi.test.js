@@ -572,7 +572,7 @@ test('the brand logo img is pointer-inert so a hold never raises the native imag
   assert.match(logoRule, /user-select:\s*none/)
   assert.match(logoRule, /-webkit-user-select:\s*none/)
   // The element itself is not draggable (kills the drag-image path).
-  assert.match(shellBrand, /<img\s+className="shell__logo"[\s\S]*?draggable=\{false\}[\s\S]*?\/>/)
+  assert.match(shellBrand, /<MobiusLogo\s+className="shell__logo"[\s\S]*?draggable=\{false\}[\s\S]*?\/>/)
   // The button suppresses the native contextmenu for a FRESH touch/pen press —
   // recent pointer provenance, not merely a live press — closing the timing race
   // that leaked the native image menu just after a completed hold, while letting
@@ -847,23 +847,27 @@ test('the pane focus action stays compact at the far edge and reachable on overf
     'the control should not compensate for padding owned by its strip')
 })
 
-test('navigation surfaces keep the brand close path while the workspace is inert', () => {
+test('navigation surfaces keep the brand close path while the workspace is out of reach', () => {
   const header = shell.match(/<header className="shell__bar"[^>]*>/)?.[0] || ''
-  assert.doesNotMatch(header, /inert=/)
+  assert.doesNotMatch(header, /inert=|data-behind-drawer|aria-hidden/)
   assert.match(shell, /const modalDrawerOpen = !persistentDrawer && drawerOpen/)
   assert.doesNotMatch(shell, /const modalDrawerOpen = .*apps/,
     'the canonical Apps tab is workspace content, not a modal navigation surface')
   assert.match(
     shell,
-    /<main\s+[\s\S]*?className=\{`shell__content\$\{shellTabStripVisible[\s\S]*?inert=\{modalDrawerOpen\}/,
+    /<main\s+[\s\S]*?className=\{`shell__content\$\{shellTabStripVisible[\s\S]*?data-behind-drawer=""\s+aria-hidden=\{modalDrawerOpen \|\| undefined\}/,
+    'the scrim takes pointers, aria-hidden screen readers, and useKeyboardBarrier the keyboard',
   )
+  assert.doesNotMatch(shell, /inert=\{modalDrawerOpen/,
+    'inert is inherited: opening the drawer must not restyle every open chat')
+  assert.match(drawer, /useKeyboardBarrier\(behindDrawer, open \? focusDrawer : undefined\)/)
   assert.match(shellBrand, /aria-expanded=\{navigationOpen\}/)
   assert.match(shell, /drawerOpen \? closeDrawer\(\) : openDrawer\(\)/)
 })
 
 test('the Apps tab never disables the mobile drawer layered above it', () => {
   assert.doesNotMatch(drawer, /drawer__body" inert=/,
-    'workspace content is inert while the drawer is open; the drawer must stay interactive')
+    'workspace content is out of reach while the drawer is open; the drawer must stay interactive')
   assert.doesNotMatch(drawer, /interactionLocked \|\| appsActive/,
     'Apps is a tab underneath navigation, not a modal owner of Escape')
   assert.match(drawer, /appsViewActive=\{activeView === 'apps'\}/,

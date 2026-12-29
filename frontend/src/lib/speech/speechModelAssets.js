@@ -1,250 +1,540 @@
-// Generated from the locally quantized Pocket TTS v2 assets.
+// Kyutai's Pocket TTS for English, Dutch, French, German, Italian, Portuguese
+// and Spanish (CC BY 4.0), packed for download by scripts/pack-speech-model.py from
+// https://huggingface.co/kyutai/pocket-tts-without-voice-cloning at revision
+// 0fc18535ef60b43603130f82832a2b6dbbe6b04b (English is its english_2026-10).
+// Each has the light audio decoder of that repository's
+// english_7m_refl_2026-10, which shares their audio code.
+//
+// Each config asks for a surer end of speech than Kyutai's (`eos_threshold` -2,
+// not -4). At -4 one word in eleven spoken alone ("No.") was cut off mid-sound;
+// full sentences are the same length either way.
+//
+// `voice-encoder` and `voice-prompts` copy a voice from a recording. The encoder
+// is Kyutai's own (https://huggingface.co/kyutai/pocket-tts), the one Möbius's
+// earlier Pocket TTS files carried.
+//
+// The voices are that repository's own files of people from the VCTK corpus
+// (CC BY 4.0). Its Cosette and Jean come from non-commercial recordings and must
+// never be listed here.
 //
 // Keep these on the public, versioned Voice release rather than an instance
 // hostname: a new deployment has no local model volume yet, and the device
 // asset relay deliberately rejects a non-public source before it can fetch a
 // range. The shell still retains verified chunks locally after the first
 // download, so this URL is only needed to populate a device's cache.
-const SPEECH_RELEASE_ROOT = 'https://github.com/mobius-os/app-voice/releases/download/models-v2'
+const SPEECH_RELEASE_ROOT = 'https://github.com/mobius-os/app-voice/releases/download/models-v3'
 
-export const POCKET_TTS_V2_ASSETS = Object.freeze({
-  "english-alba.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-alba.safetensors`,
-    bytes: 6_194_424,
+export const POCKET_TTS_ASSETS = Object.freeze({
+  "dutch-anna.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-anna.packed`,
+    bytes: 2_025_648,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_194_424, sha256: '69c32db63ca56843d994f81f343f62e0bf2d73f7e4c9bc73e44bb1110b1d8845' }),
+      Object.freeze({ bytes: 2_025_648, sha256: 'abc7db2fff52c413d7b11065cee3f7270ddc56c09b3af0ea9869a8440f29b010' }),
     ]),
   }),
-  "english-azelma.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-azelma.safetensors`,
-    bytes: 7_963_896,
+  "dutch-config.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-config.json`,
+    bytes: 1_128,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 7_963_896, sha256: '9f3e69f29075f991fd47774566865ef0e0e637cb5a35992c9919761b5b84b1de' }),
+      Object.freeze({ bytes: 1_128, sha256: '91c39418b8ff41474a452877e3ef0c0d6c9aae3c14d182321858422693e6b2ef' }),
     ]),
   }),
-  "english-cosette.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-cosette.safetensors`,
-    bytes: 6_194_424,
+  "dutch-george.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-george.packed`,
+    bytes: 1_568_688,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_194_424, sha256: 'c4fdc15f5a3a20c44dd0064a37e87d15d25562936e8dbad7e07b9832015a545d' }),
+      Object.freeze({ bytes: 1_568_688, sha256: '57ed176f37633a4b5569fe60f7892921ad2dcfcb6c9b5ee9935e81907c31991d' }),
     ]),
   }),
-  "english-eponine.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-eponine.safetensors`,
-    bytes: 6_931_704,
+  "dutch-jane.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-jane.packed`,
+    bytes: 1_947_312,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_931_704, sha256: 'bda3b76a384ff355fe0350736387765946304ae8ca16e59f60ea3296a1c99cc6' }),
+      Object.freeze({ bytes: 1_947_312, sha256: '9343e60707086d2aa51869beb7e3e5d6f5908bcaae35332396e4fe314386da8b' }),
     ]),
   }),
-  "english-fantine.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-fantine.safetensors`,
-    bytes: 6_538_488,
+  "dutch-michael.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-michael.packed`,
+    bytes: 1_895_088,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_538_488, sha256: '51a8a4355d7f912d4959e4b1918314fda85ad47eba0a33a1d78a4a505d3465f5' }),
+      Object.freeze({ bytes: 1_895_088, sha256: '15f819e63bf5a2c1e9c4b8a9af7feb60923ff66b5eb60cfb800f5f7cad43f1ec' }),
     ]),
   }),
-  "english-javert.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-javert.safetensors`,
-    bytes: 6_194_424,
+  "dutch-paul.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-paul.packed`,
+    bytes: 1_816_752,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_194_424, sha256: '0ae88e03ca4e76a0e16cbf321a807428febda9d9e9bc0358c02e7f9c9e2c263b' }),
+      Object.freeze({ bytes: 1_816_752, sha256: 'f26192aa5042f111ac6d5ab3c1d788c687effa9d46e6373cea2e8667e9ca3a5c' }),
     ]),
   }),
-  "english-jean.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-jean.safetensors`,
-    bytes: 6_194_424,
+  "dutch-q5.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-q5.packed`,
+    bytes: 69_563_876,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_194_424, sha256: '90be4b8f50bb4d2dbe27e3fb4e31417cf6a57928931f0a60426a1748821a3d12' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '3286234433dda6aca91db1fb5fa95bd22886b50d19872a0b623e4b6f543d46fc' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'e34b4ae8ab608a74025a8144dd3687b082d6ba214b1d1bca5c8dd3a0d63d2dda' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '731c4d894b9ca375a3221143653ab0bd7d9599bdbee3e1bd3f23f528298fa2a6' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '93cc83932f79b6fde720ee01d6f8a665bc83b91875d84600844abd7626954990' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'a7f0d29f3ec120f393e18b54360a4067d4199a5fc4683cd9302b15d99bd96109' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'fc0255fe9c8a82ee43d2fb13d725752e29f7e37c953dd0deb8418f9c18f29a6a' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'eb3648a14505b4faad5894ce8be3ed9d1a8ab6af0aa86cefa187be9926e306b5' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '116a699f1b9f06e21945f1bbfb9c32b7fe5c101ebba4c18c0e25475e4664d4a1' }),
+      Object.freeze({ bytes: 2_455_012, sha256: '98137c564acd13b75e86eca2e424240320fa92f5082d5f97ac1cc1f9d5526090' }),
     ]),
   }),
-  "english-marius.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-marius.safetensors`,
-    bytes: 6_194_424,
+  "dutch-tokenizer.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-tokenizer.json`,
+    bytes: 245_206,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_194_424, sha256: '04f84efcb77a0547ba582c058db496f7ff4920891d49d37b9950d128422582a8' }),
+      Object.freeze({ bytes: 245_206, sha256: 'e6f610b98c427641b4ab0e1024dca7843e3d6b620871a14b204932e42c5a1736' }),
     ]),
   }),
-  "english-q8.gguf": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-q8.gguf`,
-    bytes: 148_242_752,
+  "dutch-vera.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/dutch-vera.packed`,
+    bytes: 1_777_584,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 8388608, sha256: 'dd2940cea9ecd60e8380c660f701ea79c2c8d6c5a665ee41e3c102fb5c8c1e62' }),
-      Object.freeze({ bytes: 8388608, sha256: '35d7c9cc0a86a8b87863604bb0ed91f0dbe02a991b3aea19b1e6915799f149a7' }),
-      Object.freeze({ bytes: 8388608, sha256: '7ae259ad0775951c6a829dd9864728807b168ce8ce093a48ba22b084720f9892' }),
-      Object.freeze({ bytes: 8388608, sha256: 'f083ad79b869199139240f0c3aa69bdb106efb23828c457bb04b8411574d9ed4' }),
-      Object.freeze({ bytes: 8388608, sha256: '6d32133d28a2f2431b7b7d8aa7f66abaa26758a7093216f6a32a490165a95372' }),
-      Object.freeze({ bytes: 8388608, sha256: '943ecd53e66dd445a52fcba35e7e4c45e3e601c1077697c3afeeb93d704bf8b5' }),
-      Object.freeze({ bytes: 8388608, sha256: 'cc3fa6e2aa3f6ac9fda3861518d9274949dd6651e2abc72e4481f495f1d99adc' }),
-      Object.freeze({ bytes: 8388608, sha256: 'e670d74a49b5c1cb540e91d21926ad97c617630569f1f43dd07c4d463d7cb608' }),
-      Object.freeze({ bytes: 8388608, sha256: 'cd1fc771091b9da9c2e8e25a0df617760e5d3729c9de9cfe2ef81ab9183ca761' }),
-      Object.freeze({ bytes: 8388608, sha256: '427ca3a68f673b490a06cbbd89d55ee8ead2d7cb20c8c24c15050bb98446fcc7' }),
-      Object.freeze({ bytes: 8388608, sha256: '7273fad5cd24d229c8f2ed197d6015666e5108443f415a73086e8337709334da' }),
-      Object.freeze({ bytes: 8388608, sha256: 'eea1b14d5242c3788c98b7462bbd1da76f7fe6fadce20f2dd0729a7b0eaefe1b' }),
-      Object.freeze({ bytes: 8388608, sha256: 'fb18c6d6082088e7978bbff61ea5ad8897e0c15171114bf97728d447ddcd3e0e' }),
-      Object.freeze({ bytes: 8388608, sha256: '226314580ae9740b7517dd52a630d4f7a3c5111e8682ecda3f16be1f28f62867' }),
-      Object.freeze({ bytes: 8388608, sha256: '69c65d80ae358805a5e7617d69540ab3ceebf50d78fc1af11124dbc9faf8cd1c' }),
-      Object.freeze({ bytes: 8388608, sha256: '54107d6c52f64ce53b380a8fdc54ae76c9ff2505e15840a39244a1b5c380f0bd' }),
-      Object.freeze({ bytes: 8388608, sha256: '65534558f6fe3ef44ff16a2797aaa725d92790d28ae6ed2481c91fa8c821d3d1' }),
-      Object.freeze({ bytes: 5636416, sha256: '40d3e97b62910a16cbf81ae328d6c3608a0d79d78f52510133a0ea05e6a831e3' }),
+      Object.freeze({ bytes: 1_777_584, sha256: 'a801735762096701ee60195341063bb211554156d3e37f853831b33bb05d20c3' }),
     ]),
   }),
-  "english-tokenizer.model": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/english-tokenizer.model`,
-    bytes: 59_339,
+  "english-anna.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-anna.packed`,
+    bytes: 2_025_648,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 59_339, sha256: 'd461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6' }),
+      Object.freeze({ bytes: 2_025_648, sha256: '29ea6ff9203bd601bc8ae096e970841746deb9234fcfda948bf35f7236d184ec' }),
     ]),
   }),
-  "german-juergen.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/german-juergen.safetensors`,
-    bytes: 6_243_576,
+  "english-config.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-config.json`,
+    bytes: 1_128,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_243_576, sha256: '826efa0f02676cb34743e329ff3042f406b9aa05e6110e7ce9a342e289e5f29c' }),
+      Object.freeze({ bytes: 1_128, sha256: '8fa19e8a7767cf52511e18e142d67e8b6192d45bd15a072910d70c0ad55e4e27' }),
     ]),
   }),
-  "german-q8.gguf": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/german-q8.gguf`,
-    bytes: 148_242_752,
+  "english-george.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-george.packed`,
+    bytes: 1_568_688,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 8388608, sha256: '613e917b84d4e02a23d24cdb50e15c8f860b7d8abd1b992af42e928e49a39b4d' }),
-      Object.freeze({ bytes: 8388608, sha256: '6f14d437b86dd01577da95a69620d148a2c08b430668e23423c31ffae3a98ace' }),
-      Object.freeze({ bytes: 8388608, sha256: '6f1a574ec44cdefb3acd51941fa3b05367adfafabc9f9a20cf6d72c934f5d190' }),
-      Object.freeze({ bytes: 8388608, sha256: '0c8ef5e60dab0d22d925156ed383f611dd18fc066cbe2fa0b33f723f5b59bff8' }),
-      Object.freeze({ bytes: 8388608, sha256: '16a49542c013586436b07a843052f9c9cc8a825e41d79afa86c3550af44556e2' }),
-      Object.freeze({ bytes: 8388608, sha256: '44f76be2ef6a48887ae9c83390768c10dde7c90e1fbe922c3418d3d576f7c0e8' }),
-      Object.freeze({ bytes: 8388608, sha256: '9700de9f1b7d2213fdc9d91c99f0b8c7626b3ac30b6cca54fee611fb4504ac9d' }),
-      Object.freeze({ bytes: 8388608, sha256: '02fcccdf4a7c70dffa66d6cae0767f386bb8b1327f0ad5af0ce785aef4408da8' }),
-      Object.freeze({ bytes: 8388608, sha256: '67331d653faedd1ef20cbcceb89e16555f23723f772a50332b3ee433343b15da' }),
-      Object.freeze({ bytes: 8388608, sha256: '31c435b52ad17320f8ac44eb04d4ab326ea0086eedccaa344608be3c6f9f95bd' }),
-      Object.freeze({ bytes: 8388608, sha256: '659c29973e500ff4bda42fa597bf468b1ea58164b646fb2300409552529bc09d' }),
-      Object.freeze({ bytes: 8388608, sha256: '4a309a33f08dfdd0261700dbe84e3e11c46c1827e5682c8724ab82e18b0f055f' }),
-      Object.freeze({ bytes: 8388608, sha256: '548b3099d5815e4acbb5c0cb23f251a74fdde159ee22e8ec2c2dc028b4843cf1' }),
-      Object.freeze({ bytes: 8388608, sha256: '51d3d96fbba39e589d831a7de5e6a6cf29016d88afcf3197c86fb52967b8286e' }),
-      Object.freeze({ bytes: 8388608, sha256: '64d5577b00334893752bfa7f0b9b0b1e72799f0a0a297ce6917bbe2c0d2777e9' }),
-      Object.freeze({ bytes: 8388608, sha256: 'a804cdf079dadea09a9c090472ebbfb41d92165e005f3e7d861eedb0e26a1fff' }),
-      Object.freeze({ bytes: 8388608, sha256: 'b0fbafc954b29463d43ebeb226ec12e29edd4c9976e498348238be4233912679' }),
-      Object.freeze({ bytes: 5636416, sha256: '5f56c3395776c66b71a33c9d35d8a9ecce862ae82894be9ea8812e3d30dfa326' }),
+      Object.freeze({ bytes: 1_568_688, sha256: '45162e3ecc3917de27f2645065187bc17db057732908d2287035d93b683b9bd7' }),
     ]),
   }),
-  "german-tokenizer.model": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/german-tokenizer.model`,
-    bytes: 59_837,
+  "english-jane.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-jane.packed`,
+    bytes: 1_947_312,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 59_837, sha256: '389079b9c67cd17ff1c565d53bc695df390b4ca8abf2300947e659585edd9d2a' }),
+      Object.freeze({ bytes: 1_947_312, sha256: '06c0e575c7d96815c84179f3fc306474b40e38504df77194437c09f95926203e' }),
     ]),
   }),
-  "italian-giovanni.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/italian-giovanni.safetensors`,
-    bytes: 4_621_552,
+  "english-michael.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-michael.packed`,
+    bytes: 1_895_088,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 4_621_552, sha256: 'e2b47d9d63ad18cfb2e98591b714a0464456a739b1b4316b6427fcf9d5ea671f' }),
+      Object.freeze({ bytes: 1_895_088, sha256: '646c45a04037b6f6a9a07207d6784aa08d8716b6cb4224dc867c54802ee09a6b' }),
     ]),
   }),
-  "italian-q8.gguf": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/italian-q8.gguf`,
-    bytes: 148_242_752,
+  "english-paul.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-paul.packed`,
+    bytes: 1_816_752,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 8388608, sha256: '8a4271c9a4923e1c3ad2ad3bb1eb2043fbcb59a32e1641ecf31db83dd952a2d0' }),
-      Object.freeze({ bytes: 8388608, sha256: '84dfb6199b03b41b979b2d4291e8551ecbfe2c0d0f327594f8f57fb05cb0455b' }),
-      Object.freeze({ bytes: 8388608, sha256: '22ae5895ad50344af3617391b8e3964bd298ccd13f1c928fa5a5c2d3a0d98107' }),
-      Object.freeze({ bytes: 8388608, sha256: '92f50757c3b2c8e2ab2561dd20aa81314c405f12ddab4631ef379b98ce3c34d2' }),
-      Object.freeze({ bytes: 8388608, sha256: 'efac200b0b1329db93a9c9577bfa7cbebba335de2e4b28c7347c98c6febcd66f' }),
-      Object.freeze({ bytes: 8388608, sha256: 'fedb464fddeeb645b7fccd72c65f75253b01534ce2048d26b6b7ab6944bd6c96' }),
-      Object.freeze({ bytes: 8388608, sha256: '368cecfb44437f28e5c4d6b4c94b0c1c816a808332584b507c8dfeb6507e0eea' }),
-      Object.freeze({ bytes: 8388608, sha256: 'fac0ea384033335df5ae4b82e0978cda968a81d5e56cbba9c8606430a48c4e8b' }),
-      Object.freeze({ bytes: 8388608, sha256: '5728d1227d4ed1bcebbae881a9cef6d9707f8aa1c282aa43a8471b439582b9ee' }),
-      Object.freeze({ bytes: 8388608, sha256: '34947a71ebc8eb63224c3b17b7de2cb86f7df9a521bc71e6ed09776e9488d2ec' }),
-      Object.freeze({ bytes: 8388608, sha256: '751cef49eabc40b9c9ab33741da3d27e4342dbd9d11f2f796ee94851bc358be8' }),
-      Object.freeze({ bytes: 8388608, sha256: '6cfebbb595cb42818cb4cac50031ca0e12d242287070d1e112b45784e20b2053' }),
-      Object.freeze({ bytes: 8388608, sha256: 'af248fb7e646bb9412b28bf583abb07e8fc1c3268b23d75a431d019c52c8e175' }),
-      Object.freeze({ bytes: 8388608, sha256: 'e508c0cea77aaa3a00418c6ea145a471b9fe5f4047cf1bc3e0a10ef258d981bb' }),
-      Object.freeze({ bytes: 8388608, sha256: '845e5afab741c7faee2025c840f09161c12acb13a934d33aa34cf1a3df32fe4f' }),
-      Object.freeze({ bytes: 8388608, sha256: 'a6ba7bc4c31b0540a551305310b5f19eb48ddbdaf2e1e285b63a96c8eda5cd4d' }),
-      Object.freeze({ bytes: 8388608, sha256: '7e9d5fe75f5afdcecce9d711d928d5d6491af8b61adc8dc8aff080d57e9e18c0' }),
-      Object.freeze({ bytes: 5636416, sha256: 'b36e4bccf6214632fd5128771975dce2b9985fb1daeddc9aeaec5bdbf276f38f' }),
+      Object.freeze({ bytes: 1_816_752, sha256: '7f8fad6fb69e8ce6b210c995b6214cd56fac0e6707da6a6ef5d7b81a957cd61d' }),
     ]),
   }),
-  "italian-tokenizer.model": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/italian-tokenizer.model`,
-    bytes: 60_078,
+  "english-q5.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-q5.packed`,
+    bytes: 69_563_876,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 60_078, sha256: '6583b974a11b90e14d8a4c8e9c43f06c3861b9ede6e5023a4c27ab5a3a7d4c39' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '0ba9eeddee5de46772194173f000c3f82121a1a31ca7c71e478dd838eb798759' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '07bf15331585f0ac3ccec88d19c812e6751dda8c8fb33e24f9bbf8dc03e7a329' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'cfce3da0fd658df4d4655c9f044d2b128f696dfd96ce679b072c77f04d165103' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'f8ce4fe01abe35ac3eb24a8c48aa15c840748a112887247c7291ec57df66084b' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '4fa3ea6fdcfcbda46a1da0a6f79239b27e5e2d23267ebd8faf914c73bf04964a' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '98df36efc0b229eba0b62bab16e8a87bf76560e06f06fbcf49d9ab81a838dc2f' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'fdcb035c62c4336183e44b46d0d92f1b110e9f3bafd849aaa57b52127240be4b' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '1bb8c2060f812f9b84abb03b7ec997de100399f7c463aec60db0d473a1b3f15a' }),
+      Object.freeze({ bytes: 2_455_012, sha256: '15d5653cb516760cf9c603f4481e43ddd3a232c614ba5ddb127869bbeb6e02c4' }),
     ]),
   }),
-  "portuguese-q8.gguf": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/portuguese-q8.gguf`,
-    bytes: 148_242_752,
+  "english-tokenizer.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-tokenizer.json`,
+    bytes: 245_020,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 8388608, sha256: 'fdff3004c4f0b934ec66aaa217742a41b511cf0d95c6a1decb8648911c0f9444' }),
-      Object.freeze({ bytes: 8388608, sha256: 'cc2fcad1cef82d774ec4d665067752ea602c32e385b7e7c7540b5cfeb5fe2790' }),
-      Object.freeze({ bytes: 8388608, sha256: 'b35c6ed997b6e205165aac9e7904ef477ca8ffcfb00b74aa97bb319a27ce9da4' }),
-      Object.freeze({ bytes: 8388608, sha256: '61967cc37b00b09d640870fe9da5e896afff80c380335fc41595e7b86e4319ad' }),
-      Object.freeze({ bytes: 8388608, sha256: '483b917c01199e801735346b7d0c816dcfd8eed084526aeb280f2e476cd45c00' }),
-      Object.freeze({ bytes: 8388608, sha256: 'b1d0a5cee32f64cfdeab5a66ef2154d5c46cea58a91f8dd8a779b5127fe3cc76' }),
-      Object.freeze({ bytes: 8388608, sha256: '67e1f65d992cc968f0cb87ca5840d98dc99dd103bc715985ed417994035eb99e' }),
-      Object.freeze({ bytes: 8388608, sha256: '599da3e89fd715fdae13d47ee66e7d554eb70815032e7f1f53e2f32188059f72' }),
-      Object.freeze({ bytes: 8388608, sha256: '12cad540a9344579b8b4aed74d87a0ec964d04ebb85955be8a2fb087eea1d6d9' }),
-      Object.freeze({ bytes: 8388608, sha256: 'bc6b863fe3fb32fa9c2a1ed419a1a4447c582f609aa4f148e408c3c95e5a9811' }),
-      Object.freeze({ bytes: 8388608, sha256: 'e7be21cde04206c24dadc4988ada916f124d3df5adb99f771c3bc7b0417000c9' }),
-      Object.freeze({ bytes: 8388608, sha256: '4d5a7a171ce7c43f41b918098c980c19024b5afcec1ee1015b8c687d0b9761ed' }),
-      Object.freeze({ bytes: 8388608, sha256: 'dac96c5e47bab5114493508669f291ee84772a9438e4a6f9d3f747beb43ca9ee' }),
-      Object.freeze({ bytes: 8388608, sha256: '46c4edc2c569a73bc425bd69b684c62fd358984be0d9067078b7275533f5ebda' }),
-      Object.freeze({ bytes: 8388608, sha256: '62546a6a7c5c8905c3609b0ba226aa2dad12eef15bf728d15ce4323609c50ad9' }),
-      Object.freeze({ bytes: 8388608, sha256: 'ed4e3548dbd8f3955f2e5a78a9df86c3df5d1147c2f7b7dcc64ad7d8ec2a53a5' }),
-      Object.freeze({ bytes: 8388608, sha256: 'e9eefaa014bef4f6ed34be7ec310dc1c84659356aeb6fb860180c0b58d380fb6' }),
-      Object.freeze({ bytes: 5636416, sha256: '3d645dcf994b0139d86b6f079cd8d60faad69e9348ba1f2d4ca441843a16fdf7' }),
+      Object.freeze({ bytes: 245_020, sha256: 'f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687' }),
     ]),
   }),
-  "portuguese-rafael.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/portuguese-rafael.safetensors`,
-    bytes: 6_194_424,
+  "english-vera.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/english-vera.packed`,
+    bytes: 1_777_584,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 6_194_424, sha256: '7e7194d9ab6f1fb78db6f3a0574a605cd5ac666e6c78825f68028aa5e14592bd' }),
+      Object.freeze({ bytes: 1_777_584, sha256: 'fdf4db9759ec839c58bf3a540e7ef124b07274b4df1e03fc07d9f43b2f0d67b8' }),
     ]),
   }),
-  "portuguese-tokenizer.model": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/portuguese-tokenizer.model`,
-    bytes: 60_995,
+  "french-anna.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-anna.packed`,
+    bytes: 2_025_648,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 60_995, sha256: '3aa51309c55f114771c156aaeb86f6fc325991364aa3c38af74aecf1cbd0fade' }),
+      Object.freeze({ bytes: 2_025_648, sha256: '27b112fe6aba01f6b46e8e6d5d07e3ea85ae5d518faf58169cf0a981c57d6cd7' }),
     ]),
   }),
-  "spanish-lola.safetensors": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/spanish-lola.safetensors`,
-    bytes: 5_948_664,
+  "french-config.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-config.json`,
+    bytes: 1_128,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 5_948_664, sha256: '5ec51484cea179be24582c3d3326398c5175a6d4ed7e1f2eb3491f8933e5a243' }),
+      Object.freeze({ bytes: 1_128, sha256: '74eb7ebedef2f9d7a93169158f68d74eca39e4ee20d2df45ea6c89e0d243e2a0' }),
     ]),
   }),
-  "spanish-q8.gguf": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/spanish-q8.gguf`,
-    bytes: 148_242_752,
+  "french-george.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-george.packed`,
+    bytes: 1_568_688,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 8388608, sha256: '9ea534afaf9b5b1a5ee13aed08ea85c9f552be7269072d433fc8f3d50e2fc6e0' }),
-      Object.freeze({ bytes: 8388608, sha256: 'aa5da6b97d35d8f5ad16effc5fc9f45596d6ef8f4e8b3de7a18464eda77e9e00' }),
-      Object.freeze({ bytes: 8388608, sha256: 'bfe2ae24ddad645f3edaadb06808b2c53f031b39829a27a47b1193b7ffb426ed' }),
-      Object.freeze({ bytes: 8388608, sha256: '61fcf922cb667b08644dfc1ea21e7fb1829e91d7a2fdb4a5987cc5c9f8ce3aee' }),
-      Object.freeze({ bytes: 8388608, sha256: 'd843e9bbd91961fb9be16763373753291bbcefa68f85a008d5653367a703c960' }),
-      Object.freeze({ bytes: 8388608, sha256: 'bccb185c49cd665b3d46082639401f852138b7d94063f375f6476f8fed01f797' }),
-      Object.freeze({ bytes: 8388608, sha256: '571351528f9707315d7f1a6a518528d1c41be51c016dea9786573cbd8db5958e' }),
-      Object.freeze({ bytes: 8388608, sha256: 'a3590f949523d4872472d97038fc074b8caa2cff04b9e943b17dc902218934c3' }),
-      Object.freeze({ bytes: 8388608, sha256: '98ff24130bea35a82bbda3c53f0a767b21f53b6b536136daf5dfd6045837a410' }),
-      Object.freeze({ bytes: 8388608, sha256: 'd854dc4a6803c1bef68fe015afb80c10d8b76f34baf2deb57dd6c0ba5611c33d' }),
-      Object.freeze({ bytes: 8388608, sha256: 'c039afb53090eb89f2ff7be5c5874be80e21af8c614f1f13cd2c0b627143a5df' }),
-      Object.freeze({ bytes: 8388608, sha256: 'ad6cca3cb7622704c52964f74d95814011793a1b862536eb8cf7f6109beeb272' }),
-      Object.freeze({ bytes: 8388608, sha256: '4a517c21caf7c73590f43f5bc1d0a469bfacf1a83f103dcd810ad9b4e2292467' }),
-      Object.freeze({ bytes: 8388608, sha256: 'a0ecfaf06a90b0848b5eb950ccd1956ce5e99810df4b7d45e929c4baf3625523' }),
-      Object.freeze({ bytes: 8388608, sha256: '12d4fcc59398fa3953e34824d85a50178f615057aec751cd2c55f367a756988f' }),
-      Object.freeze({ bytes: 8388608, sha256: '97825c8aefc9b8c9aebef9cf60c4fa000febe6c31c3891c404e19dbabbea85a0' }),
-      Object.freeze({ bytes: 8388608, sha256: 'f8c3100087f5dbeaf9d70e102496a3cdf070620a92734e1cac176e521eeff841' }),
-      Object.freeze({ bytes: 5636416, sha256: '9067b5a211d7ea8091775e6ffdf7c75d47d7315a9815a30896f1f218a640e420' }),
+      Object.freeze({ bytes: 1_568_688, sha256: '821b497334bc62f8e32d4210be400ea6bb409b06434defffc8c7a30ea10e9302' }),
     ]),
   }),
-  "spanish-tokenizer.model": Object.freeze({
-    url: `${SPEECH_RELEASE_ROOT}/spanish-tokenizer.model`,
-    bytes: 60_895,
+  "french-jane.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-jane.packed`,
+    bytes: 1_947_312,
     chunks: Object.freeze([
-      Object.freeze({ bytes: 60_895, sha256: 'aac2b96478e3e3068712bd5c45dc196f84b7341ea72587c33a2094957f0c1b0c' }),
+      Object.freeze({ bytes: 1_947_312, sha256: 'b45679f70061bb89a9d2b4fdc5fb1d7f470d9b24b1acafd3bf111be77ab9c91e' }),
+    ]),
+  }),
+  "french-michael.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-michael.packed`,
+    bytes: 1_895_088,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_895_088, sha256: 'ddb8d8ccdba973872fd049bba75b3ba6715d2bfa4d9222d658a5ab341555cd40' }),
+    ]),
+  }),
+  "french-paul.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-paul.packed`,
+    bytes: 1_816_752,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_816_752, sha256: '2ea1073b1125137be18d265dd36af9840afc8191e5c2bf4b710bc50e9da9031b' }),
+    ]),
+  }),
+  "french-q5.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-q5.packed`,
+    bytes: 69_563_876,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 8_388_608, sha256: 'a0cf182713ded8bddefcad9b332d0580be90e03964214a095214348692265d65' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '3d84313e15bf70dc0f1abf896a42675eb1c2e3dd46f152ec46b462e294250aee' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'aa51b01070815831f67ad3e86ffa6cfcd84cb9e35fad1a8b975c5839b5ce07ea' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '8d9992c7b32366219052036c906bb456bede0028a0c76541db9cc3199b59e4d6' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '0c9b9490fe1bbec9783af6a61f2147002dfb352c616b934cc448abf41d711f17' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'fd5b6d43fbe5afba5f14ad64d4d4eca91357c890e2e3519b8c5594c89978df03' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '5136e465ae6a710e92b33f6c79e387be72948d50ee2591ecdf8afec40dd0d344' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '32076e7050697233387c6e1ed6c8fe9ada8690fe0be6b0cd96f666f5792b8a2c' }),
+      Object.freeze({ bytes: 2_455_012, sha256: '08a1283a70d2bf977a82cc5b90614f765f0f4776623046eaf439e6a8d1e7499b' }),
+    ]),
+  }),
+  "french-tokenizer.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-tokenizer.json`,
+    bytes: 246_403,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 246_403, sha256: '6211acffe9cb95172f71f0051f18e26ea305b2b32ea00b331ee976551c70887f' }),
+    ]),
+  }),
+  "french-vera.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/french-vera.packed`,
+    bytes: 1_777_584,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_777_584, sha256: '41d8742c8fd88fd375b650601a813293927fae5f2bad607754fe5bbb0ea7bcea' }),
+    ]),
+  }),
+  "german-anna.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-anna.packed`,
+    bytes: 2_025_648,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 2_025_648, sha256: '08c2abc483a31c1d3ccdf5d312aa743fdc71fab8504bf6f6334aca50bf7c4a82' }),
+    ]),
+  }),
+  "german-config.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-config.json`,
+    bytes: 1_128,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_128, sha256: 'b93b9a02444dfc78624776c8ce6029887e0d53cedc7aa8c312493469a59b9f5b' }),
+    ]),
+  }),
+  "german-george.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-george.packed`,
+    bytes: 1_568_688,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_568_688, sha256: '9627872fc77241e2f75887abe06e32a4aa9733ed55074374f33155232c2eb49c' }),
+    ]),
+  }),
+  "german-jane.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-jane.packed`,
+    bytes: 1_947_312,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_947_312, sha256: '1ea82944942c8d363dda77215d640beebc6cf6b89d73ce7d868cc5a0aa448a71' }),
+    ]),
+  }),
+  "german-michael.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-michael.packed`,
+    bytes: 1_895_088,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_895_088, sha256: '067440fcb92545ffa86f44ddccc304082b73fe29862ca4161e4c61d136e8bea9' }),
+    ]),
+  }),
+  "german-paul.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-paul.packed`,
+    bytes: 1_816_752,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_816_752, sha256: '441e351f8f361e575aa957b39278705e44cbe9ed8f96910a750acae4fa551448' }),
+    ]),
+  }),
+  "german-q5.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-q5.packed`,
+    bytes: 69_563_875,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 8_388_608, sha256: '2bd27471950d90269e1d66d9cf5fa4ef4d432d701f2363d27e728b61291cbc50' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'f0848361565509be504ea768c5f5d5891b80b9e279a9b997d7012c0977e032a7' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'c6e615d619a7e9ba817ea52956997d4689f0d0cf2b228ab6f0d396962b86554e' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '15024eabbae258cc85fd588f9d04dd7333ddf5d79c39415b3ae7ce776f456529' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'dd56857310064b39b7e46c93e9ff21d5dcba2a4f8d921691c3a25f763d20962d' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '5a133f4e9643f5d4ed6565b2dd7b5cc1c4017ff4ca1064a693fa5fd17734a19b' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '279d8f2175ff0b67b194f434ee958b7d97e69d048410b7dc8db1223b253486f2' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '7a4e771451530c0a3a25a9c18ce0f687ec403bec6dee9477c0cb2c65542aefd9' }),
+      Object.freeze({ bytes: 2_455_011, sha256: '2305bbce5c35de31491f65857a10c0f66351cc24bc4ba08fba789c2bfc3e7c85' }),
+    ]),
+  }),
+  "german-tokenizer.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-tokenizer.json`,
+    bytes: 245_966,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 245_966, sha256: '2d77849811e3d1b6ae80e5b11b203f57e1847901104d8a0573b34f46f8dddb53' }),
+    ]),
+  }),
+  "german-vera.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/german-vera.packed`,
+    bytes: 1_777_584,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_777_584, sha256: 'c0b6ad6e1fa7ff8b865da4d689729a7e46e08e4f6c9ab6bd5e6ecb24fe7286ed' }),
+    ]),
+  }),
+  "italian-anna.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-anna.packed`,
+    bytes: 2_025_648,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 2_025_648, sha256: 'ba809b1b08c7f277e51f8b10020be18e5321c44857f814b8d179e404332b9b04' }),
+    ]),
+  }),
+  "italian-config.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-config.json`,
+    bytes: 1_128,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_128, sha256: '776c6f40590b6bd54bee4fdd9166dfa8b6a9938ae8e22611dd0b7f2c67150983' }),
+    ]),
+  }),
+  "italian-george.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-george.packed`,
+    bytes: 1_568_688,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_568_688, sha256: '54afe8f073e00fd5ec7f0cc4aefb4d8c756d1de9443495146bff1c09d9757ea5' }),
+    ]),
+  }),
+  "italian-jane.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-jane.packed`,
+    bytes: 1_947_312,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_947_312, sha256: 'e50f3996b3750426dfa4a66ee74dacf376d7e3b86c346f7ffee43318f15e8b83' }),
+    ]),
+  }),
+  "italian-michael.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-michael.packed`,
+    bytes: 1_895_088,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_895_088, sha256: '1feeacdbe8c399bb6b131cb992012a8c948e6d450d0b18016846206e4f3e20d2' }),
+    ]),
+  }),
+  "italian-paul.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-paul.packed`,
+    bytes: 1_816_752,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_816_752, sha256: '8825c7d01ac14d06b64d279e32efaa4124473acf71b4e25b233b158b6ea1ba94' }),
+    ]),
+  }),
+  "italian-q5.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-q5.packed`,
+    bytes: 69_563_875,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 8_388_608, sha256: 'db4d8b71713c0db1461643af990c8a99762754e2b5af64c75f770d4b7917269b' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '705294ae44f7e6cb2ca9fbba4a14a49ee5a4100162a35e47d33e978ca481b41a' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '7283b83e1067f682d7b8688d492634fed94a0bb93a0a75b204f125af9e843520' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '94b42a2cda17216d6451346205253d89b7e5a3db8a97bd7106c82a3d1f42c1fc' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '28e69f60bf570c0c31bd7a58b67da7e1540fb1a89ca5492dd27bb55b17cbf1ba' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'c2c303dca56e94a8296703b84a5e0f7d926bf2992634144574106ba79138dc60' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '6e04a82451a063235b6b0738250f8a3e14e6fe6f03d882492b124ae506a2ad83' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'fe8cf997e1211023bda2677bc58302a67b4f334069ecf28b47b57acaa056c747' }),
+      Object.freeze({ bytes: 2_455_011, sha256: '2305bbce5c35de31491f65857a10c0f66351cc24bc4ba08fba789c2bfc3e7c85' }),
+    ]),
+  }),
+  "italian-tokenizer.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-tokenizer.json`,
+    bytes: 246_586,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 246_586, sha256: '4bc1c0d4d54f9480183e94c94cfabf74fd89b0912537d4ef607d1982c4a381ec' }),
+    ]),
+  }),
+  "italian-vera.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/italian-vera.packed`,
+    bytes: 1_777_584,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_777_584, sha256: '62ce71d5eb3a4a701e5009f595acf733d8ccf502f256eb33cec4a7259a940f7f' }),
+    ]),
+  }),
+  "portuguese-anna.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-anna.packed`,
+    bytes: 2_025_648,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 2_025_648, sha256: '9dfa4984c72076333afd3ceb78f992c58c32c37beebd4e25057cfa9455a1e466' }),
+    ]),
+  }),
+  "portuguese-config.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-config.json`,
+    bytes: 1_128,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_128, sha256: 'febf8884348f1f8d9cb58f1351d9ea86170ced6266af61135f41441ead04db89' }),
+    ]),
+  }),
+  "portuguese-george.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-george.packed`,
+    bytes: 1_568_688,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_568_688, sha256: '35551221ca6fe62f62009624f088d22081a60a2db42d6b69a053b0cf4596f385' }),
+    ]),
+  }),
+  "portuguese-jane.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-jane.packed`,
+    bytes: 1_947_312,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_947_312, sha256: '5e41e636577470dc03a436d4d68a0b0f55200a0674fd43b7ea9a60d842290ee8' }),
+    ]),
+  }),
+  "portuguese-michael.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-michael.packed`,
+    bytes: 1_895_088,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_895_088, sha256: '412c6397c37bd3b4c01b1813e7e79ddbaee4fb36cf87ccbb3f88b6b1de56fba3' }),
+    ]),
+  }),
+  "portuguese-paul.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-paul.packed`,
+    bytes: 1_816_752,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_816_752, sha256: 'ec02797eeb75b12a1530c1767eb0c48cfb49bfd057ae4e64766d9b559f643606' }),
+    ]),
+  }),
+  "portuguese-q5.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-q5.packed`,
+    bytes: 69_563_875,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 8_388_608, sha256: 'b0789375e4aff950e689608b2cc4dd6c354c5663391bd6315f72371b24a8f2a9' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '2a3b101e826c98332a74e82972ca1e49913bfa31bc9e47e2234dae7179e3314d' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '9184e2f2173a77b68a4fd680885639bbaa24fad400650a0ca74267a10e0d70d2' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '710c17c0da6366c16159406b0861def045b2aab2dd0745a23fdf1b23ca26ecc4' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'e1d5f00e5325efb9d5835041707f01edfc9b4bd42b406a00003ee2db06fe4522' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '8f735adfc6f4aca84423da2ff5cc67fb8648f5253f458ede1a32f886fb87ce53' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'da209658a7b20fbe29c1d392f786205cc4ce75e3d5f7196225726954ab5e0adf' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '61e4eb3805f37be9427d204d3c5f2cc47ec4b58a51d2cd5c129a8a93eba968ba' }),
+      Object.freeze({ bytes: 2_455_011, sha256: '2305bbce5c35de31491f65857a10c0f66351cc24bc4ba08fba789c2bfc3e7c85' }),
+    ]),
+  }),
+  "portuguese-tokenizer.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-tokenizer.json`,
+    bytes: 247_014,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 247_014, sha256: 'b33e269f7f042a763080d71ba087d74d2f6759674b238a723c028e436b1a25ab' }),
+    ]),
+  }),
+  "portuguese-vera.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/portuguese-vera.packed`,
+    bytes: 1_777_584,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_777_584, sha256: 'c6865f08a26a2c51df31f6cee63bd8acb52353ea9e6e0375e6e85fbb45010259' }),
+    ]),
+  }),
+  "spanish-anna.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-anna.packed`,
+    bytes: 2_025_648,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 2_025_648, sha256: '31af74fca5e7591c75a6bf3d43ecba8f7998a09d3fc02f715842defeeb27fe10' }),
+    ]),
+  }),
+  "spanish-config.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-config.json`,
+    bytes: 1_128,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_128, sha256: '659caa9e6ac2db2936c5a7a0a02ab4c594e776f6115b6e06e9e7fc1e4032f24f' }),
+    ]),
+  }),
+  "spanish-george.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-george.packed`,
+    bytes: 1_568_688,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_568_688, sha256: 'c4c1daeb6441613c13c909f75320a7ecb200d3ea9743fcbb21253786fe35190d' }),
+    ]),
+  }),
+  "spanish-jane.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-jane.packed`,
+    bytes: 1_947_312,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_947_312, sha256: 'dd2baadd908f2b1c96527cace160366d4b3f2cdc75398cff1322cf3dee51665f' }),
+    ]),
+  }),
+  "spanish-michael.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-michael.packed`,
+    bytes: 1_895_088,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_895_088, sha256: 'c1d18a537cc4eb415334356266d72c6e59e066ab8ee4a6f86b35269b4b912e37' }),
+    ]),
+  }),
+  "spanish-paul.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-paul.packed`,
+    bytes: 1_816_752,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_816_752, sha256: 'f003d00764362b6e1fd7a149359d50a3afd1a0a2f33828ca185e192584f4a0aa' }),
+    ]),
+  }),
+  "spanish-q5.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-q5.packed`,
+    bytes: 69_563_875,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 8_388_608, sha256: '48fa13dd37e288e5ae29ac4470cce7f112ea378462da5d6d864963afe4386ef6' }),
+      Object.freeze({ bytes: 8_388_608, sha256: 'b2c6e7b4742cdc40e1fadb8c2e3b589a6264f0d35336bbad94a67a616931e48a' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '18054e888d2996ba5e949813e74d3ead88927ed31efed79236eea07b584c71b2' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '69c88ea37a8ccd54418f38cd07ff3ceb3955d42a05c2b18a03193f08c59d9d5b' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '673203d3ab2c62bea7ce9c029868487f370882aeeabe9b520ea42d02657d16e4' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '3d488a54b3b2b8172ec771fb0e15b5b11314edbfbe9d613f378c6c4191c617b8' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '05a8211c164e01d71e41583dd86df58f0870744e7de62e1ff68ca60f7dfe43ad' }),
+      Object.freeze({ bytes: 8_388_608, sha256: '42bdec6b8cfca6bb2bd14b979f63e083afec45c507f7020d50e3585e5177eec3' }),
+      Object.freeze({ bytes: 2_455_011, sha256: '2305bbce5c35de31491f65857a10c0f66351cc24bc4ba08fba789c2bfc3e7c85' }),
+    ]),
+  }),
+  "spanish-tokenizer.json": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-tokenizer.json`,
+    bytes: 246_610,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 246_610, sha256: '9ade09bbdc64ab2b59952b90773fa0890b780ece4fd5aef0d36a00c6ad5f0531' }),
+    ]),
+  }),
+  "spanish-vera.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/spanish-vera.packed`,
+    bytes: 1_777_584,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 1_777_584, sha256: '0c30f45f6191bee34b5a9a2c6c75c05ab0119c14fb3577fd5bcf61e9bc18c075' }),
+    ]),
+  }),
+  "voice-encoder.packed": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/voice-encoder.packed`,
+    bytes: 10_395_486,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 8_388_608, sha256: 'd2d46e6bac7ec559d55332240e0d71c3c121e5b72f1b71a4fbb764f7a345558f' }),
+      Object.freeze({ bytes: 2_006_878, sha256: '50e2ab3c90506f7aed62bc973c35af2c9a525101679cfd00b4d50755d7c3cdbb' }),
+    ]),
+  }),
+  "voice-prompts.bin": Object.freeze({
+    url: `${SPEECH_RELEASE_ROOT}/voice-prompts.bin`,
+    bytes: 473_088,
+    chunks: Object.freeze([
+      Object.freeze({ bytes: 473_088, sha256: 'ccdfc8847e1582d3681841118c6a48ee4d829140b5712053dabcc5e66ec514d5' }),
     ]),
   }),
 })

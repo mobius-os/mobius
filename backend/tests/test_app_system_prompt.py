@@ -146,7 +146,7 @@ def test_install_persists_system_prompt_capability(
 def test_installed_app_suffix_also_applies_to_custom_chat_prompts(monkeypatch, db):
   monkeypatch.setattr(
     "app.system_prompts.compose_system_prompt",
-    lambda base, db: base + "\n\n<!-- installed app: memory -->\nRECALL\n",
+    lambda base, db, **_: base + "\n\n<!-- installed app: memory -->\nRECALL\n",
   )
   row = create_chat(id="custom", title="Custom", messages=[])
   db.add(row)

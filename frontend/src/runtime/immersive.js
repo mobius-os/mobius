@@ -7,8 +7,8 @@
 //
 // The applied state is authoritative from the SHELL, not the app: AppCanvas
 // echoes `moebius:immersive-state` on every applied change — the app's own
-// request, the shell's floating exit button, and an app switch that releases
-// the lease (immersive is deliberately sessional). The helper mirrors that echo
+// request, the shell's floating exit button, and an app switch, which ends a
+// request to take the screen but keeps a compact menu. The helper mirrors that echo
 // so `toggle()` and `.hidden` stay correct even when the shell released the bar
 // on its own. Trust is the sender check `event.source === window.parent`
 // (matching navigation.js), because the opaque frame's origin string is not

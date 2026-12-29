@@ -9,52 +9,63 @@
 // that VERIFIED event.source === its own iframe's contentWindow — never from
 // the message payload — so a frame can only toggle immersive for itself.
 //
-// The state is the app's complete request ({ appId, mode }) or null. Keeping
-// ownership and presentation together prevents a mode from leaking from a
-// previous holder. Holding a request is not the same as immersive being
+// The state maps each requesting app to the mode it asked for, so an app in
+// between cannot take another app's request and a mode cannot leak from one
+// app to the next. Holding a request is not the same as immersive being
 // APPLIED: application additionally requires that app to be the active canvas
 // (see isImmersiveActive).
 //
-// Immersive intent is deliberately SESSIONAL, not sticky navigation state.
-// Leaving an app releases its request, and returning does not resurrect a
-// previously recorded `true`: the app must make a fresh request while it is
-// visible. This makes the owner's shell-level Exit action durable across an
-// app switch and prevents an eager game from repeatedly taking the workspace
-// over merely because its cached iframe stayed mounted. A live frame promotion
-// is the one replay boundary; AppCanvas owns that distinction below.
+// Taking the screen ('full', 'bar') is deliberately SESSIONAL, not sticky
+// navigation state. Leaving an app releases its request, and returning does not
+// resurrect a previously recorded `true`: the app must make a fresh request
+// while it is visible. This makes the owner's shell-level Exit action durable
+// across an app switch and prevents an eager game from repeatedly taking the
+// workspace over merely because its cached iframe stayed mounted. A live frame
+// promotion is the one replay boundary; AppCanvas owns that distinction below.
+//
+// The compact menu ('menu') is different: it never takes the menu away, so
+// there is no Exit to respect. It describes how the app's header looks, so the
+// app may declare it before it is first shown and it stays across visits.
+// Otherwise the app appears under the Möbius bar and then jumps as it asks.
 
 // Only the opt-in menu lease uses this ceiling. It does not set the shell's
 // drawer or pane layout breakpoints.
 const COMPACT_MENU_MAX_WIDTH = 768
 
-export function immersiveReducer(request, action) {
+export function immersiveReducer(requests, action) {
+  const id = String(action.appId)
+  const held = requests[id]
   switch (action.type) {
     case 'request':
-      // value:true grants the requesting app the immersive slot (last
-      // writer wins); value:false releases it ONLY if that app holds it —
-      // a hidden sibling's cleanup must not strip another app's request.
-      // AppCanvas dispatches value:false both for an app's own
-      // cleanup-post and on iframe teardown (unmount / eviction / version
-      // remount), so "app switch or unmount always restores" holds even
-      // though tearing down an iframe never runs the app's own effects.
       if (action.value) {
-        const next = {
-          appId: action.appId,
-          mode: action.mode === 'bar' || action.mode === 'menu' ? action.mode : 'full',
-        }
-        return sameApp(request?.appId, next.appId) && request.mode === next.mode
-          ? request
-          : next
+        const mode = action.mode === 'bar' || action.mode === 'menu' ? action.mode : 'full'
+        return held === mode ? requests : { ...requests, [id]: mode }
       }
-      return sameApp(request?.appId, action.appId) ? null : request
+      // AppCanvas dispatches value:false both for an app's own cleanup-post
+      // and on iframe teardown (unmount / eviction / version remount), so
+      // "unmount always restores" holds even though tearing down an iframe
+      // never runs the app's own effects.
+      return without(requests, id)
     case 'exit':
       // The shell's floating exit button — the user always wins. The app
       // is NOT consulted; it only re-enters immersive by posting again
       // (which a mounted app won't do until it remounts).
-      return null
+      return without(requests, id)
     default:
-      return request
+      return requests
   }
+}
+
+function without(requests, id) {
+  if (!(id in requests)) return requests
+  const { [id]: _released, ...rest } = requests
+  return rest
+}
+
+/** The active app's own request as { appId, mode }, or null. */
+export function immersiveRequestFor(requests, appId) {
+  const mode = appId == null ? undefined : requests[String(appId)]
+  return mode ? { appId, mode } : null
 }
 
 // Immersive is applied only while the requesting app is what the user is
@@ -86,7 +97,8 @@ export function isImmersiveActive(request, activeView, activeAppId, {
  *
  * Real-time frame messages are forwarded directly and do not pass through
  * this helper. Lifecycle replay is narrower:
- *   - becoming inactive releases the holder;
+ *   - a compact menu is kept for as long as the live frame declares it;
+ *   - becoming inactive releases any other request;
  *   - returning to the same cached frame does not resurrect a request made
  *     on an earlier visit (no sticky re-entry);
  *   - a request the frame made on THIS return, while it was already shown but
@@ -99,8 +111,9 @@ export function isImmersiveActive(request, activeView, activeAppId, {
  *
  * `null` means no callback. A boolean is the value to send to Shell.
  */
-export function immersiveLifecycleValue(previous, current, recordedIntent, requestedOnReturn = false) {
+export function immersiveLifecycleValue(previous, current, recordedIntent, requestedOnReturn = false, mode = null) {
   if (!current?.appId) return null
+  if (mode === 'menu' && recordedIntent === true) return true
   if (!current.active) return false
 
   const sameCanvas = previous?.appId != null
@@ -133,10 +146,11 @@ export function createImmersiveLifecycle() {
   let pendingVersion = null
   return {
     // A frame's moebius:immersive post. Returns whether to forward it to
-    // Shell now (only the live frame of the active canvas drives chrome).
-    frameRequested({ version, liveVersion, active, frameVisible }) {
+    // Shell now: only the live frame of the active canvas drives chrome, but a
+    // hidden one may declare the compact menu, or withdraw what it holds.
+    frameRequested({ version, liveVersion, active, frameVisible, value, mode }) {
       if (version !== liveVersion) return false
-      if (active) return true
+      if (active || mode === 'menu' || value === false) return true
       if (frameVisible) pendingVersion = version
       return false
     },
@@ -144,18 +158,32 @@ export function createImmersiveLifecycle() {
       pendingVersion = null
     },
     // `current` is { appId, liveVersion, active }; returns immersiveLifecycleValue's result.
-    transition(current, recordedIntent) {
+    transition(current, recordedIntent, mode) {
       const value = immersiveLifecycleValue(
         previous,
         current,
         recordedIntent,
         pendingVersion != null && pendingVersion === current.liveVersion,
+        mode,
       )
       pendingVersion = null
       previous = current
       return value
     },
   }
+}
+
+/**
+ * The verdict one app's frame is told. A visible app hears what is applied. A
+ * hidden compact-menu app hears what it will get when shown, so its own header
+ * is already in place at that moment. `conditions` are isImmersiveActive's.
+ */
+export function immersiveModeForFrame(requests, appId, { applied, visible, conditions }) {
+  if (applied) return immersiveRequestFor(requests, appId)?.mode ?? null
+  if (visible) return null
+  const request = immersiveRequestFor(requests, appId)
+  return request?.mode === 'menu' && isImmersiveActive(request, 'canvas', appId, conditions)
+    ? 'menu' : null
 }
 
 // App ids are numeric from /api/apps but arrive as strings on some paths

@@ -59,8 +59,11 @@ import shutil
 import stat
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from sqlalchemy.orm import Session
 
 from app import (
   file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files,
@@ -198,6 +201,7 @@ class Outcome:
 def apply_changes(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, builds: bool = True, check_names: bool = False, agents_turn: bool = False,
+  recheck: Callable[[Session], None] | None = None,
 ) -> tuple[str, list[Outcome]]:
   """Decide and land one changeset (see the module docstring). The caller
   holds the project's source lock. Returns the transaction id and one
@@ -208,7 +212,8 @@ def apply_changes(
   its change really goes to and beside everything else the changeset adds.
   ``agents_turn``: what an agent's own copy publishes. Before anything is
   removed, the project's history keeps what it holds
-  (``project_history.before_delete``)."""
+  (``project_history.before_delete``). ``recheck``: see
+  ``project_writes.land_many``."""
   from app import edit_clashes, project_history, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
@@ -327,7 +332,7 @@ def apply_changes(
   try:
     with project_member_storage.counted(project_id, root, actor_key, landing) as count:
       landed_by_write = dict(zip(order, count.report(project_writes.land_many(
-        landing, txn_id, builds=builds, check_names=check_names,
+        landing, txn_id, builds=builds, check_names=check_names, recheck=recheck,
       ))))
   except project_writes.DestinationTaken as taken:
     # Taken directly after the check above: the same answer, and the same
@@ -659,7 +664,7 @@ def already_landed(
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,
-  check_names: bool = False, agents_turn: bool = False,
+  check_names: bool = False, agents_turn: bool = False, recheck: Callable[[Session], None] | None = None,
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock, once its author is
   confirmed to still be allowed to edit (``AuthorMayNotWrite``). A co-editing
@@ -671,5 +676,5 @@ async def apply_changeset(
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id, builds=builds,
-      check_names=check_names, agents_turn=agents_turn,
+      check_names=check_names, agents_turn=agents_turn, recheck=recheck,
     )

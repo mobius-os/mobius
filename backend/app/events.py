@@ -1586,6 +1586,27 @@ def build_assistant_message(
   }
 
 
+def _drop_cut_off_compaction(assistant_blocks: list) -> None:
+  """Remove a compaction the end of its reply cut off.
+
+  A restart or Stop can land while the provider is still compacting. That
+  compaction never took effect and the next run starts it over, so keeping its
+  marker would report one that did not happen, next to the real one. Work after
+  it proves it ended, even when its end was never reported. One that finished
+  just as its turn ended, before the report arrived, is dropped too.
+  """
+  tail = len(assistant_blocks)
+  while tail and assistant_blocks[tail - 1].get("type") == "error":
+    tail -= 1
+  if tail and _is_running_compaction(assistant_blocks[tail - 1]):
+    del assistant_blocks[tail - 1]
+
+
+def _is_running_compaction(block: dict) -> bool:
+  return (block.get("type") == "context_compaction"
+          and block.get("status") == "running")
+
+
 def blocks_have_renderable_content(assistant_blocks: list) -> bool:
   """True when the blocks carry something worth sealing as a message.
 
@@ -1594,11 +1615,12 @@ def blocks_have_renderable_content(assistant_blocks: list) -> bool:
   the internal `text_boundary` marker). Sealing that produces a stray empty
   assistant message sitting before the steered user row, which reads as an
   orphaned fragment (card 166). A single REAL token ("I ") IS renderable and
-  is kept; any non-text block (tool/question/error) is always renderable.
+  is kept; a compaction still running is dropped at the seal, so it does not
+  count; any other non-text block (tool/question/error) is always renderable.
   """
   for blk in assistant_blocks or []:
     btype = blk.get("type")
-    if btype == "text_boundary":
+    if btype == "text_boundary" or _is_running_compaction(blk):
       continue
     if btype == "text":
       if str(blk.get("content") or "").strip():
@@ -1609,12 +1631,13 @@ def blocks_have_renderable_content(assistant_blocks: list) -> bool:
 
 
 def finalize_blocks(assistant_blocks: list) -> None:
-  """Settles running tools and compactions; removes unused internal markers."""
+  """Settles running tools; removes cut-off compactions and internal markers."""
   assistant_blocks[:] = [
     _persisted_block(blk)
     for blk in assistant_blocks
     if blk.get("type") != "text_boundary"
   ]
+  _drop_cut_off_compaction(assistant_blocks)
   for blk in assistant_blocks:
     if (blk.get("type") == "tool"
         and blk.get("status") == "running"):

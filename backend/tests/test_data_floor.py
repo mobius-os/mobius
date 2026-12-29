@@ -12,7 +12,7 @@ import pytest
 
 from app import main as main_module
 from app.data_floor import (
-  FLOOR_COMMIT, FLOOR_MIGRATIONS, FLOOR_VERSION, data_floor_refusal,
+  FLOOR_COMMIT, FLOOR_MIGRATIONS, FLOOR_VERSION, data_floor_refusal, holds_saved_data,
 )
 
 FIRST_ID = min(FLOOR_MIGRATIONS)
@@ -104,6 +104,8 @@ def test_a_database_this_version_creates_meets_the_floor(tmp_path, monkeypatch):
     recorded = {version for (version,) in connection.execute(
       "SELECT version FROM schema_migrations"
     )}
+    # A first start cut off before the floor is recorded has to look unused.
+    assert not holds_saved_data(connection.execute)
   assert FLOOR_MIGRATIONS <= recorded
 
 
