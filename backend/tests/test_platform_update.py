@@ -799,6 +799,8 @@ async def test_apply_tells_the_owner_why_a_kept_update_copy_stops_it(clone_env, 
     if held == "update_copy_path_taken":
       (folder / "notes").mkdir(parents=True)
       (folder / "notes" / "mine.txt").write_text("keep me\n")
+      # Linked to another clone: not ours, even inside .git.
+      (folder / ".git").write_text("gitdir: /elsewhere/.git/worktrees/notes\n")
     else:
       _git(platform, "worktree", "add", "--detach", "-q", str(folder), "HEAD")
       _make_checkout(folder / "experiments", committed=True)
@@ -819,6 +821,33 @@ async def test_apply_tells_the_owner_why_a_kept_update_copy_stops_it(clone_env, 
   assert [_all_files(folder) for folder in folders] == kept
   assert _served_sha(platform) == local
   assert not pu.CONFLICT_FLAG.exists()
+
+
+@pytest.mark.parametrize("then", ["cancel", "park"])
+def test_a_copy_an_interrupted_removal_left_inside_git_without_its_link_is_cleared(clone_env, then):
+  # Only the updater names a folder there, and an older updater's removal
+  # killed midway leaves it without its .git link. Cancelling clears it, and
+  # so does a park that needs that location; base always removed it.
+  origin, platform = clone_env
+  legacy = platform / ".git" / "mobius-overlay-candidate"
+  if then == "cancel":
+    legacy = _move_candidate_where_older_updaters_parked_it(platform, _park_foo_conflict(origin, platform))
+    (legacy / ".git").unlink()
+    assert not pu._is_worktree_of(platform, legacy)
+    assert pu.abandon_platform_overlay_update(platform) == "abandoned"
+    assert not legacy.exists() and not pu.CONFLICT_FLAG.exists()
+    return
+  (legacy / "backend").mkdir(parents=True)
+  (legacy / "backend" / "half.py").write_text("half removed\n")
+  owners = platform.parent / "platform-update-candidate"
+  (owners / "notes").mkdir(parents=True)
+  (owners / "notes" / "mine.txt").write_text("keep me\n")
+
+  candidate = _park_foo_conflict(origin, platform)
+
+  assert candidate == legacy and pu._is_worktree_of(platform, legacy)
+  assert not (legacy / "backend" / "half.py").exists()
+  assert (owners / "notes" / "mine.txt").read_text() == "keep me\n"
 
 
 def test_a_copy_that_cannot_be_removed_sends_a_new_park_to_the_other_location(clone_env, monkeypatch):
@@ -922,8 +951,13 @@ def test_a_folder_it_cannot_read_never_lets_a_copy_be_removed(clone_env, check):
       assert not pu._holds_only_bytecode_caches(folder)
       assert pu._resolver_copy_kept_reason(platform, folder) == "update_copy_path_taken"
     else:
-      assert pu._nested_checkouts_under(folder) == ["private/ (unreadable)"]
-      assert pu._resolver_copy_kept_reason(platform, folder) == "resolver_nested_checkout"
+      assert pu._nested_checkouts_under(folder) == ([], ["private/"])
+      assert pu._resolver_copy_kept_reason(platform, folder) == "resolver_copy_unreadable"
+      # Its own message: no checkout was made, so none is named.
+      with pytest.raises(pu.PlatformUpdateError, match="^resolver_copy_unreadable$"):
+        pu.abandon_platform_overlay_update(platform)
+      from app.routes import platform as platform_routes
+      assert "cannot be read" in platform_routes._PLAN_ERROR_MESSAGES["resolver_copy_unreadable"]
   finally:
     locked.chmod(0o755)
   assert (locked / "mine.txt").read_text() == "keep me\n"
@@ -12866,6 +12900,27 @@ def test_an_image_revert_checks_the_resolver_copy_is_ours_before_running_git_in_
   assert ran == []
   assert (resolver / "mine.txt").read_text() == "keep me\n"
   assert not pu.CONFLICT_FLAG.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_an_image_revert_saves_the_work_and_keeps_a_resolver_copy_it_cannot_fully_read(clone_env):
+  # A folder boot cannot read (mode 0 here; a root-owned one left by sudo is
+  # the same to boot) may hold anything, so the copy is not removed. Git
+  # reads past it, so the work is saved, and boot goes on.
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  (resolver / "backend/requirements.lock").write_text("half resolved\n")
+  locked = resolver / "private"
+  locked.mkdir()
+  locked.chmod(0)
+  _boot_image(record["snapshot"])
+  try:
+    assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
+  finally:
+    locked.chmod(0o755)
+
+  assert locked.is_dir() and not pu.CONFLICT_FLAG.exists()
+  assert "half resolved\n" in _set_aside_files(platform, "backend/requirements.lock")
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])

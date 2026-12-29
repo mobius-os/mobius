@@ -911,11 +911,16 @@ _PLAIN_TEST = "src/lib/__tests__/accountLinkBroker.test.js"
   (["exec", "--no", "--", "node", "--test", _BROWSER_TEST], "yes"),
   (["run", "-s", "test:lib:file", "--", "src/lib/__tests__/*Preview.test.js"], "yes"),
   (["exec", "--no", "--", "node", "--test", "src/lib/__tests__/account*.test.js"], "yes"),
+  (["run", "-s", "test:lib:file", "--", "src/lib/__tests__/+(accountLinkBroker|customizationPreview).test.js"], "yes"),
+  (["exec", "--no", "--", "node", "--test", "src/lib/__tests__/@(accountLinkBroker).test.js"], "yes"),
+  # No file named: Node runs its default set; the pattern's value is no file.
+  (["exec", "--no", "--", "node", "--test", "--test-name-pattern", "broker"], "yes"),
   (["run", "-s", "test:structure"], "no"),
   (["run", "test:overlays"], "no"),
   (["run", "-s", "test:frame-tokens"], "no"),
   (["run", "-s", "test:lib:file", "--", _PLAIN_TEST], "no"),
   (["exec", "--no", "--", "node", "--test", _PLAIN_TEST], "no"),
+  (["exec", "--no", "--", "node", "--test", "--test-name-pattern", "broker", _PLAIN_TEST], "no"),
 ])
 def test_wt_npm_reads_which_runs_load_mounted_browser_tests_from_package_json(npm_args, expected):
   for path in (_BROWSER_TEST, _HARNESS_TEST, _PLAIN_TEST):

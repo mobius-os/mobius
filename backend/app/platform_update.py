@@ -3519,26 +3519,26 @@ def _nested_checkouts_in_the_way(repo: Path, target: str) -> list[str]:
   ]
 
 
-def _nested_checkouts_under(worktree: Path) -> list[str]:
+def _nested_checkouts_under(worktree: Path) -> tuple[list[str], list[str]]:
   """Every Git checkout inside ``worktree`` but its own, ignored or not, with
   a commit or without: a directory holding a ``.git``. Removing ``worktree``
   whole would delete each, its history and uncommitted files with it, and no
-  snapshot of ``worktree`` holds those (a commit is only a gitlink). A
-  folder it cannot read is listed too, as it may hold one."""
-  found = []
+  snapshot of ``worktree`` holds those (a commit is only a gitlink). Second,
+  every folder it could not read, which may hold one."""
+  found, unreadable = [], []
 
-  def unreadable(error: OSError) -> None:
+  def note_unreadable(error: OSError) -> None:
     if not isinstance(error, FileNotFoundError):  # Gone already: nothing left to keep.
-      found.append(f"{Path(error.filename).relative_to(worktree).as_posix()}/ (unreadable)")
+      unreadable.append(f"{Path(error.filename).relative_to(worktree).as_posix()}/")
 
-  for top, dirs, files in os.walk(worktree, onerror=unreadable):
+  for top, dirs, files in os.walk(worktree, onerror=note_unreadable):
     here = Path(top)
     if here != worktree and (".git" in dirs or ".git" in files):
       found.append(f"{here.relative_to(worktree).as_posix()}/")
       dirs.clear()
     else:
       dirs[:] = [name for name in dirs if name != ".git"]
-  return sorted(found)
+  return sorted(found), sorted(unreadable)
 
 
 def _holds_only_bytecode_caches(path: Path) -> bool:
@@ -3558,6 +3558,22 @@ def _holds_only_bytecode_caches(path: Path) -> bool:
     if files and (here.name != "__pycache__" or not all(name.endswith(".pyc") for name in files)):
       return False
   return not unreadable
+
+
+def _is_unlinked_copy_inside_git(repo: Path, path: Path) -> bool:
+  """Whether ``path`` is the copy location inside ``.git``, a name only the
+  updater uses, holding a real folder an interrupted removal left without its
+  ``.git`` link, with no checkout or folder it cannot read inside. Nothing
+  there is the owner's and nothing can finish from it (``_parked_answer``
+  refuses a copy without its link), so it may be removed whole, as the
+  updater always removed that location."""
+  location = repo / ".git" / _LEGACY_OVERLAY_CANDIDATE_DIRNAME
+  if os.path.abspath(path) != os.path.abspath(location):
+    return False
+  if path.is_symlink() or not path.is_dir() or os.path.lexists(path / ".git"):
+    return False
+  nested, unreadable = _nested_checkouts_under(path)
+  return not nested and not unreadable
 
 
 def _is_worktree_of(repo: Path, path: Path) -> bool:
@@ -3587,21 +3603,27 @@ def _resolver_copy_kept_reason(repo: Path, worktree: Path) -> str | None:
   """Why the resolver's copy (the update candidate worktree) at ``worktree``
   must be kept, as the code the owner's message is keyed by, or None when
   nothing is there or it may be removed whole: it is this clone's worktree
-  (``_is_worktree_of``) and no Git checkout is inside it
-  (``_nested_checkouts_under``), or it holds only Python's bytecode caches
-  (``_holds_only_bytecode_caches``), which would otherwise keep every later
-  park inside ``.git``. Only reads the folder, never runs Git in it: Git there
-  would follow a link the folder chose, so check this first."""
+  (``_is_worktree_of``) and no Git checkout or folder it cannot read is
+  inside it (``_nested_checkouts_under``); it holds only Python's bytecode
+  caches (``_holds_only_bytecode_caches``), which would otherwise keep every
+  later park inside ``.git``; or it is a copy inside ``.git`` an interrupted
+  removal left without its link (``_is_unlinked_copy_inside_git``). Only reads
+  the folder, never runs Git in it: Git there would follow a link the folder
+  chose, so check this first."""
   if not os.path.lexists(worktree):
     return None
   if not _is_worktree_of(repo, worktree):
-    if _holds_only_bytecode_caches(worktree):
+    if _holds_only_bytecode_caches(worktree) or _is_unlinked_copy_inside_git(repo, worktree):
       return None
     log.warning("platform: kept %s; it is not certainly an update copy", worktree)
     return "update_copy_path_taken"
-  if nested := _nested_checkouts_under(worktree):
+  nested, unreadable = _nested_checkouts_under(worktree)
+  if nested:
     log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
     return "resolver_nested_checkout"
+  if unreadable:
+    log.warning("platform: kept %s whole; it cannot read %s", worktree, ", ".join(unreadable))
+    return "resolver_copy_unreadable"
   return None
 
 
@@ -3626,7 +3648,7 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> str | None:
     return reason
   if os.path.lexists(worktree):
     if not _is_worktree_of(repo, worktree):
-      log.info("platform: removing %s; it holds only Python bytecode caches", worktree)
+      log.info("platform: removing %s; Git no longer links it and it holds nothing to keep", worktree)
     try:
       os.rename(worktree, repo / ".git" / _REMOVED_CANDIDATE_DIRNAME)
     except OSError as exc:  # Another filesystem, or an undeletable leftover there: remove it in place.
@@ -5635,13 +5657,14 @@ def _revert_swap(repo: Path, record: PreparedUpdate, *, reason: str) -> None:
     worktree = _parked_worktree(repo, flag.get("overlay") or {})
     # Check the folder before saving the resolver's work runs Git in it. A
     # checkout inside this clone's copy, which its snapshot cannot hold,
-    # stops boot until it is moved out. A folder that is not certainly this
-    # clone's copy (the owner's, or one an older updater's interrupted
-    # removal left without its .git link) holds no work Git can save and is
-    # never deleted: it is left where it is, so it never stops every boot.
+    # stops boot until it is moved out. A copy with a folder this process
+    # cannot read has its work saved (Git reads past that folder) and is left
+    # where it is, as is a folder that is not certainly this clone's copy
+    # (the owner's), which holds no work Git can save: neither stops boot.
     kept = _resolver_copy_kept_reason(repo, worktree)
-    if not kept:
+    if kept in (None, "resolver_copy_unreadable"):
       _set_aside_resolver_work(repo, worktree)
+    if not kept:
       kept = _remove_resolver_copy(repo, worktree)
     if kept == "resolver_nested_checkout":
       raise _kept_copy_boot_error(kept)
@@ -6165,8 +6188,10 @@ def _continue_parked_resolution(
     # (_clear_for_new_candidate), and refuses only if that place is held too.
     return "prepared", kept and (
       f"{kept}: the update is prepared, but the resolver's copy at {worktree} was kept; "
-      + ("move the Git checkout inside it out before the next update"
-         if kept == "resolver_nested_checkout" else "move it out before the next update")
+      + {
+        "resolver_nested_checkout": "move the Git checkout inside it out",
+        "resolver_copy_unreadable": "make the folder inside it that cannot be read readable, or move it out",
+      }.get(kept, "move it out") + " before the next update"
     )
   # Late edits were parked against the booted update; live edits made since
   # that boot merge with the answer from there, and are unwound again below.

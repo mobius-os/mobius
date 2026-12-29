@@ -368,15 +368,16 @@ npm_runs_tests() {
 # Whether a test run would load a mounted browser test, read from what it
 # runs: frontend/package.json's scripts (with their pre/post scripts and the
 # scripts they `npm run`), and the test files given. A `node --test` with a
-# `$(...)` listing, a glob (Node expands it) or no files may load any test;
-# with files, only those that
-# reach @playwright/test through their relative imports. A plain `node
+# `$(...)` listing, a glob or extended glob (Node expands both) or no file
+# that exists (Node then runs its default set; an option's value such as
+# --test-name-pattern's is no file) may load any test; with files, only those
+# that reach @playwright/test through their relative imports. A plain `node
 # script` counts when its source runs `--test` (the lib shard runner); a
 # check script such as test:structure does not. Prints yes or no; a script
-# or command it cannot read counts as yes, and a test file that does not
-# exist counts as no (node --test fails on it anyway).
+# or command it cannot read counts as yes, and beside a file that exists, one
+# that does not counts as no (node --test fails on it anyway).
 read -r -d '' RUN_MOUNTS_PAGES_JS <<'JS'
-const { readFileSync } = await import('node:fs')
+const { existsSync, readFileSync } = await import('node:fs')
 const { dirname, resolve } = await import('node:path')
 const read = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
 const scripts = JSON.parse(read('package.json') || '{}').scripts || {}
@@ -399,7 +400,8 @@ const nodeRun = (words, extra) => {
   if (!words.includes('--test')) return /--test\b/.test(read(operands[0] || '') || '')
   if (words.some(word => word.startsWith('$(')) || !operands.length) return true
   // Node expands a glob operand itself, so it may name any test file.
-  if (operands.some(file => /[*?[{]/.test(file))) return true
+  if (operands.some(file => /[*?[{(]/.test(file))) return true
+  if (!operands.some(file => existsSync(resolve(file)))) return true
   return operands.some(file => reachesBrowser(resolve(file)))
 }
 const scriptRuns = (name, extra, depth = 0) => {

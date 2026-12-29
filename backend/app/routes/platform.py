@@ -128,6 +128,12 @@ _PLAN_ERROR_MESSAGES = {
     "and finishing or cancelling would delete that copy. Move the folder out, "
     "then try again; nothing was changed."
   ),
+  "resolver_copy_unreadable": (
+    "A folder inside the copy where the conflict is resolved cannot be read, "
+    "so Möbius cannot tell whether finishing or cancelling would delete "
+    "something in it. Make it readable or move it out, then try again; "
+    "nothing was changed."
+  ),
   "update_copy_path_taken": (
     "A folder where an update keeps its merge copy holds something Möbius "
     "cannot safely remove: platform-update-candidate beside Möbius's own "
