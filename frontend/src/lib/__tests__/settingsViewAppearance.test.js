@@ -21,6 +21,10 @@ const subhead = readFileSync(
   new URL('../../components/SettingsView/SettingsSubhead.jsx', import.meta.url),
   'utf8',
 )
+const backgroundAgents = readFileSync(
+  new URL('../../components/SettingsView/useBackgroundAgents.js', import.meta.url),
+  'utf8',
+)
 const providerPage = readFileSync(
   new URL('../../components/SettingsView/ProviderPage.jsx', import.meta.url),
   'utf8',
@@ -270,16 +274,16 @@ test('Settings sub-pages open with a link back to the page they came from, 44px 
 })
 
 test('new provider connections use the curated unattended defaults', () => {
-  assert.match(view, /claude: 'claude-opus-4-8'/)
-  assert.match(view, /codex: 'gpt-5\.6-terra'/)
+  assert.match(backgroundAgents, /claude: 'claude-opus-4-8'/)
+  assert.match(backgroundAgents, /codex: 'gpt-5\.6-terra'/)
   assert.match(view, /authProvidersAtStartRef\.current = new Set\(configuredProvidersRef\.current\)/)
   assert.match(view, /const newlyConnected = !providersBefore\.has\(provider\)/)
   // The first-connection rule (it alone stays enabled) is rowsAfterConnect's, tested with it.
   assert.match(view, /rowsAfterConnect\(current, \{[\s\S]*\}, \{ first: providersBefore\.size === 0 \}\)/)
   assert.match(view, /const onProviderConnected = useCallback\(async \(provider\)/)
-  assert.match(view, /await persistBackgroundAgents\([\s\S]*providersBefore\.size === 0 \? \{ provider \} : \{\}/)
-  assert.match(view, /api\.settings\.save\(\{[\s\S]*\.\.\.companionSettings,[\s\S]*background_agents: payload/)
-  assert.match(view, /await settleBackgroundAgentSave\([\s\S]*if \(stale\) return true/)
+  assert.match(view, /await replaceBackgroundRows\([\s\S]*providersBefore\.size === 0 \? \{ provider \} : \{\}/)
+  assert.match(backgroundAgents, /api\.settings\.save\(\{[\s\S]*\.\.\.companionSettings,[\s\S]*background_agents: payload/)
+  assert.match(backgroundAgents, /await settleBackgroundAgentSave\([\s\S]*if \(stale\) return true/)
   assert.match(view, /if \(!saved\) return[\s\S]*setConnectionEpoch\(epoch => epoch \+ 1\)/)
   assert.doesNotMatch(view, /api\.settings\.save\(\{ provider \}\)/)
   // A connected provider's effort follows its default model's declared default,

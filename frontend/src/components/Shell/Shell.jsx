@@ -5725,8 +5725,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 covered={modalDrawerOpen || drawerOpening}
                 edgeSwipeBack={hostEdgeSwipeBack()}
                 // The owner's own shell: an app's key request waits over the app
-                // while the owner looks at it, and an app may show another
-                // chat's request for the owner to answer there.
+                // while the owner looks at it, an app may show another chat's
+                // request for the owner to answer there, and an app that
+                // provides models may open the owner's controls for them.
                 ownerShell={!isSharedBrowserAccess}
                 onChatDraftSaved={adoptSavedChatDraft}
                 version={versionForApp(id)}
