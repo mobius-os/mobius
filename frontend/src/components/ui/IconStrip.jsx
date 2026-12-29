@@ -45,7 +45,7 @@ export function IconStripToggle({ expanded, controls, itemsLabel, onToggle }) {
 export function useIconStripTooltip(sectionRef, rowRef) {
   const tipRef = useRef(null)
   const [tip, setTip] = useState(null)
-  function showTip(target, name) {
+  const showTip = useCallback((target, name) => {
     // Use layout coordinates so a scaled drawer or chat stays aligned.
     const item = target.closest('li')
     const row = rowRef.current
@@ -55,7 +55,7 @@ export function useIconStripTooltip(sectionRef, rowRef) {
       center: item.offsetLeft - row.scrollLeft + item.offsetWidth / 2,
       top: item.offsetTop - row.scrollTop - 6,
     })
-  }
+  }, [rowRef])
   const hideTip = useCallback(() => setTip(null), [])
   useLayoutEffect(() => {
     const el = tipRef.current

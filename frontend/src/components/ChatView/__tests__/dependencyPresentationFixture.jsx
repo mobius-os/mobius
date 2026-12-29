@@ -40,10 +40,13 @@ function Fixture({ held = false, receiptCondition = dependency.condition, wrappe
       <span><DrawerStatusMarker ownerRequired /> Your input</span>
     </div>
     <QuestionCard chatId="source" questionId="choice" questions={[{ question: 'Which release should we install?', options: [{ id: 'later', label: 'Not now' }] }]} neededBy={chats} onInternalNav={navigate} />
-    <section aria-label="Dependent Goal" style={{ marginTop: 12 }}><ProgressRail ariaLabel="Goal progress" items={[{
+    {/* The row's home in the chat: a tap inside it is not a tap away from it. */}
+    <div className="chat__foot-handoffs" style={{ zIndex: 'auto', marginTop: 12 }}>
+    <section aria-label="Dependent Goal"><ProgressRail ariaLabel="Goal progress" items={[{
       key: 'goal', label: 'Waiting · Finish the blocked update', icon: <Flag width={14} height={14} aria-hidden="true" />, expandable: true,
       details: <GoalPlanDetails dependencies={withdrawn ? [] : [active]} dependencyHistory={withdrawn ? [{ ...active, disposition: 'withdrawn' }] : []} onInternalNav={navigate} onStopFollowing={stopFollowing} />,
     }]} /></section>
+    </div>
     <div className="chat__msg chat__msg--assistant" data-testid="receipt">
       {wrapped ? <div className="chat__answer-cause">{receipt}</div> : receipt}
     </div>

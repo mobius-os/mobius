@@ -440,6 +440,15 @@ def _settle_launcher_sessions(context: StartupContext) -> None:
     launcher_side.settle_sessions(db, Path(context.settings.data_dir))
 
 
+def _refresh_service_token(context: StartupContext) -> None:
+  from app import auth, models
+
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    if owner and auth.refresh_service_token(owner.username, owner.token_epoch):
+      context.logger.info("service token refreshed")
+
+
 def _purge_expired_chats(context: StartupContext) -> None:
   from app.chat_retention import purge_expired_chat_tombstones
 
@@ -625,6 +634,17 @@ def _sweep_contribution_git_scratch(_context: StartupContext) -> None:
   from app.github_contribution_git import sweep_scratch_root
 
   sweep_scratch_root()
+
+
+async def _revoke_orphaned_project_publications(context: StartupContext) -> None:
+  from app.routes.app_publication import revoke_orphaned_project_publications
+
+  with SessionLocal() as db:
+    revoked = await revoke_orphaned_project_publications(context.settings, db)
+  if revoked:
+    context.logger.warning(
+      "revoked %d public link(s) whose project folder was gone", revoked,
+    )
 
 
 async def _reconcile_compiled_bundles(context: StartupContext) -> None:
@@ -909,6 +929,7 @@ DATABASE_STARTUP_TASKS = (
   # Before anything mints a token: a boot on another launcher than the
   # sessions came from signs everyone out first.
   StartupTask("settle launcher sessions", _settle_launcher_sessions),
+  StartupTask("refresh service token", _refresh_service_token),
   # Transcript migrations below are writer domain commands. Start ownership as
   # soon as the schema and required identity cutover exist; later startup
   # failures still fail open exactly as they did when the writer started near
@@ -948,6 +969,10 @@ DATABASE_STARTUP_TASKS = (
   StartupTask("reap staging bundles", _reap_staging_bundles),
   StartupTask("sweep app Git transfers", _sweep_git_transfers),
   StartupTask("sweep contribution Git scratch", _sweep_contribution_git_scratch),
+  StartupTask(
+    "revoke orphaned project publications",
+    _revoke_orphaned_project_publications,
+  ),
   StartupTask(
     "reconcile compiled bundles",
     _reconcile_compiled_bundles,

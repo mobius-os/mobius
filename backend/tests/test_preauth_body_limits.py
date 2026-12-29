@@ -46,6 +46,31 @@ def test_a_garbage_token_does_not_unlock_a_large_json_body(client, chat, big_jso
   assert big_json_parses == []
 
 
+@pytest.mark.parametrize(
+  ("method", "path"),
+  [("POST", "/api/connect/output"), ("POST", "/api/connect/result"), ("PUT", "/api/fs/write?path=a.txt")],
+)
+def test_a_made_up_token_never_gets_a_large_body_read(client, method, path, big_json_parses):
+  """These routes take a big body, so they check the caller before they read it."""
+  def body():
+    yield b"["
+    pytest.fail("the body was read before the token was checked")
+
+  res = client.request(method, path, content=body(), headers={**_JSON, "Authorization": "Bearer made-up"})
+
+  assert res.status_code == 401, res.text
+  assert big_json_parses == []
+
+
+def test_a_refused_body_is_not_sent_back(client):
+  """Encoding the refused body again was most of what a bad request cost."""
+  res = client.post("/api/auth/setup", json={"username": ["a" * 1000] * 500})
+
+  assert res.status_code == 422
+  assert len(res.content) < 2000, res.text[:300]
+  assert all(set(error) >= {"type", "loc", "msg"} for error in res.json()["detail"])
+
+
 def test_unauthenticated_large_upload_is_refused(client, chat):
   files = [("files", ("big.bin", io.BytesIO(b"x" * (5 * 1024 * 1024)), "application/octet-stream"))]
 

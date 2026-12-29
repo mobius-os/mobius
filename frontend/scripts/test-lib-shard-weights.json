@@ -509,8 +509,6 @@
   "src/lib/__tests__/platformUpdateRepair.test.js": 0.3,
   "src/lib/__tests__/platformUpdateState.test.js": 5.3,
   "src/lib/__tests__/platformVersionIdentity.test.js": 0.3,
-  "src/lib/__tests__/pocketTtsClonePrompt.test.js": 0.3,
-  "src/lib/__tests__/pocketTtsGenerationPolicy.test.js": 0.2,
   "src/lib/__tests__/precachePolicy.test.js": 0.2,
   "src/lib/__tests__/previewSwapState.test.js": 0.2,
   "src/lib/__tests__/projectArtifactRowsMounted.test.js": 13.6,

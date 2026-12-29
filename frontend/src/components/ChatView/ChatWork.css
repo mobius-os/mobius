@@ -9,8 +9,10 @@
 .composer-popover__artifact-strip {
   position: relative;
   min-width: 0;
-  --icon-strip-base: var(--surface);
-  --icon-strip-hover: var(--surface-2);
+  /* The menu's own fill and hover, so the update dot's ring blends into the
+     menu and a hovered tile still stands out from it. */
+  --icon-strip-base: var(--composer-panel);
+  --icon-strip-hover: var(--composer-popover-hover);
 }
 
 .composer-popover__artifact-title {
@@ -62,7 +64,7 @@
   place-content: center;
   justify-items: center;
   gap: 1px;
-  background: var(--surface-2);
+  background: var(--composer-popover-tile);
   color: var(--text);
   font-size: 9px;
   font-weight: 600;

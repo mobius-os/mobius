@@ -96,15 +96,10 @@ async function hasPersistedChatDetail(page, chatId) {
         db.close(); resolve(false); return
       }
       const get = db.transaction('keyval', 'readonly')
-        .objectStore('keyval').get('mobius-query-cache')
+        .objectStore('keyval').get(`mobius-query-cache/${JSON.stringify(['chat-messages', id])}`)
       get.onsuccess = () => {
         db.close()
-        const queries = get.result?.clientState?.queries || []
-        resolve(queries.some(q => (
-          q.queryKey?.[0] === 'chat-messages'
-          && String(q.queryKey[1]) === id
-          && q.state?.data?.restorationWindowComplete === true
-        )))
+        resolve(get.result?.state?.data?.restorationWindowComplete === true)
       }
       get.onerror = () => { db.close(); resolve(false) }
     }

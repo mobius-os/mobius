@@ -2719,7 +2719,7 @@ async def run_claude_sdk_turn(
     # Durable delegated children need the same provider-neutral network tools as
     # their parent.
     control_server_enabled = True
-    from app.platform_tools import expected_control_tool_names
+    from app.platform_tools import PROJECT_ENV, expected_control_tool_names
     if reused:
       client = warm_process.client
       warm_process.router.bind(callbacks)
@@ -2861,6 +2861,7 @@ async def run_claude_sdk_turn(
                 else expected_control_tool_names(
                   top_level=run_policy is None,
                   coordination_enabled=coordination_enabled,
+                  in_project=PROJECT_ENV in base_env,
                 )
               ),
             )

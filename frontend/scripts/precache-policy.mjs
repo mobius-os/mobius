@@ -13,12 +13,12 @@
 // must stay precached for offline start, so their revision carries a per-build
 // stamp instead and they revalidate on every deploy.
 
-import { SPEECH_WORKER_PATH } from '../src/lib/speech/speechWorkerAsset.js'
+import { SPEECH_WORKER_PATHS } from '../src/lib/speech/speechWorkerAsset.js'
 import { SPEECH_PITCH_WORKLET_PATH } from '../src/lib/speech/speechPitchAsset.js'
 
 export const UNPRECACHED_WORKERS = Object.freeze([
   'sw-push.js',
-  SPEECH_WORKER_PATH,
+  ...SPEECH_WORKER_PATHS,
   SPEECH_PITCH_WORKLET_PATH,
 ])
 

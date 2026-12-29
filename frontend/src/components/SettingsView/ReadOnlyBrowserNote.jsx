@@ -23,7 +23,7 @@ export default function ReadOnlyBrowserNote() {
   const noteId = useId()
   const browser = browserName()
   const close = useCallback(() => setOpen(false), [])
-  useContextMenuOutsideDismiss({ open, menuRef: rootRef, onDismiss: close })
+  useContextMenuOutsideDismiss({ open, menuRef: rootRef, onDismiss: close, modeless: true })
   useCloseOnEscape(open, close)
 
   return (

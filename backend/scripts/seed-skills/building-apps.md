@@ -279,8 +279,7 @@ not line count** — when a file is doing two unrelated jobs (you'd describe it
 with an "and": "it holds the storage layer AND the globe AND the modal"), lift
 each job into a sibling module. (~200 lines is only a smell that prompts the
 look, never the trigger itself.) A clean hierarchy keeps each file small enough
-to reason about and edit reliably, and it keeps the shared chrome quarantined
-so a future library extraction is mechanical.
+to reason about and edit reliably.
 
 Canonical layout for a complex app (a one-way dependency graph — nothing
 imports `index.jsx`):
@@ -293,21 +292,19 @@ imports `index.jsx`):
   theme.js         # export const CSS = `...`  (split the stylesheet here once it's large)
   chat.js          # the window.mobius.chat integration, if the app has one
   ui/
-    Chrome.jsx     # the shared `mobius-ui:` chrome (Header, Sheet, EmptyState, …) — all fenced
-    <Feature>.jsx  # one file per view / feature
+    <Feature>.jsx  # one file per view / feature; headers, sheets and states come from `@mobius/ui`
   static/          # installer-owned assets; import logical x as ./static/x
 ```
 
 - **Keep the literal `export default` in `index.jsx`** — the compiler entry
-  point. Siblings import relatively (`./storage.js`, `./ui/Chrome.jsx`) and the
+  point. Siblings import relatively (`./storage.js`, `./ui/Editor.jsx`) and the
   explicit apply recompiles when any accepted source sibling changes.
 - **Split the stylesheet as a `.js` exporting a CSS string** (`export const
   CSS = \`...\``), NOT a sibling `.css` import — the single-module compiler
   rejects CSS side outputs. A `.js` CSS string is just JS and serves fine.
-- **You MAY gather chrome blocks into one `ui/Chrome.jsx`** once chrome is clearly
-  its own concept in the app — until then colocate each fenced block where it's
-  used (see the next bullet). Either way, `grep -rl 'mobius-ui:'` finds every copy
-  when it's time to harvest a real library.
+- **Headers, sheets, menus, fields and states come from `@mobius/ui`** — import
+  them where they are used, don't copy them into the app. `ui/` holds the app's
+  own views.
 - Don't pre-abstract. Colocate first; split when a real second concept appears.
   An over-split trivial app is as hard to read as an over-grown one.
 
@@ -414,7 +411,11 @@ manifest, layered by how always-on they are:
   picks the whole list and its default, add `"chosen_models": "<file>.json"`
   instead and write `{"models": [rows], "default_model": "id"}` to that file
   through the storage API; a valid list replaces the declared models. Neither
-  flag asks for a new permission in an update review.
+  flag asks for a new permission in an update review. Settings does not list an
+  app's provider, so give the app a button that calls
+  `window.mobius.modelControls.open()` (check that it is a function): Möbius
+  shows the owner which models the picker offers and which one runs background
+  tasks. It resolves when the sheet closes.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then
@@ -1321,8 +1322,9 @@ Signals land as app-attributed `app_signal` records in the platform activity str
 This advanced extension is always read alongside
 `building-apps-quickstart.md`, which owns scoped stylesheets, theme tokens,
 accessibility, touch targets, reduced motion, empty states, and the ban on
-native dialogs. When the brief needs a fixed app shell, sheet, tabs, chat, or
-split pane, read only the matching structure in `app-component-shapes.md`.
+native dialogs. Shells, sheets, tabs and split panes come from `@mobius/ui`; for
+a shape the kit does not have, such as chat, read only the matching structure in
+`app-component-shapes.md`.
 
 Do not copy the component catalog into this advanced runtime guide. Packaging,
 storage, services, device access, agents, and navigation change how an app
@@ -1342,6 +1344,17 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 ```
 
 Never hardcode `/vendor/three@<version>/…`. The bare `'three'` specifier is compiled against the platform's pinned version, bundled with the app, and works from the opaque frame offline.
+
+KaTeX needs its stylesheet and fonts beside the bundled package: link
+`/vendor/katex/katex.min.css`. That unversioned path follows the platform's
+pinned version; a versioned one such as `/vendor/katex@0.17.0/…` 404s after an
+upgrade and formulas lose their layout. Unlike the bundled package, that link
+is not guaranteed offline: the shell's service worker does not serve requests
+made from inside the opaque app frame. An app that promises offline math can
+render with KaTeX's `output: 'mathml'`, which uses the browser's own MathML and
+needs no stylesheet, but Chromium browsers then ignore letter styles such as
+`\mathbb`, `\mathbf` and `\mathcal` and draw no box for `\boxed` or strike
+for `\cancel`, so check the formulas the app uses.
 
 Do not make an offline-capable app depend on an absolute CDN import. A dynamic `https://esm.sh/...` import bypasses the app bundle, fails cold offline, and can strand the entire render path. If a package is not in the supported list, it needs a deliberate platform change (see `mobius-development.md`); do not work around it with a CDN import in an offline-capable app. Keep the browser-level module under the parent broker's 8 MiB transfer cap.
 
@@ -1827,6 +1840,30 @@ and the owner reviews them. `connect` a
 peer before relaying its signals, and keep the top centre of the screen clear
 for that prompt and the shell's call indicator with End. The `media.call`
 section of the platform `CAPABILITIES.md` has the contract.
+
+To let the owner answer a question or approval that one of their chats is
+waiting on without leaving your app, declare `chat.owner-requests.answer`
+(`{"version": 1, "reason": "..."}`) and call it from the tap itself:
+
+```js
+button.onclick = async () => {
+  const { outcome } = await window.mobius.capabilities.invoke('chat.owner-requests.answer', {
+    chatId, requestId, revision, // the request's exact id and revision, as the chat shows it
+    suggested: 'Merge',          // optional: an option label to mark as your suggestion
+  })
+  // 'answered' | 'dismissed' | 'stale' | 'not_found' | 'refused'
+}
+```
+
+The shell shows that chat's own card in a sheet over your app and only the
+owner's tap there answers, with their own session; your app never answers,
+never sees the answer, and gets only the outcome. `suggested` only tags that
+option; nothing is picked for the owner. A restart or secret request resolves
+`refused` (open the chat instead), a request no longer open `not_found`, and a
+changed `revision` shows the current wording without your suggestion. Outside
+the owner's own shell it rejects with `error.code` `unavailable`, and without
+a live tap with `denied`. "Answering a chat's request from an app" in the
+platform `CAPABILITIES.md` has the contract.
 
 ## Local zoom surfaces
 

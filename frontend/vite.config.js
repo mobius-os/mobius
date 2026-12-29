@@ -234,16 +234,23 @@ export default defineConfig({
               name: 'drawer',
               test: /[\\/]src[\\/]components[\\/]Drawer[\\/](?:Drawer\.jsx|recentsByDate\.js|drawerInformationArchitecture\.js)$/,
             },
-            // How peer notes read (PeerNoteBody) and their card model are
-            // shared by several first-paint chunks and a few lazy ones. Left
-            // alone, each became its own tiny first-paint chunk; grouped, they
-            // share one chunk with the first-paint modules they depend on, so
-            // the shell's first download stays within its budget
-            // (scripts/check-bundle-budget.mjs). Nothing moves between
-            // first-paint and lazy code.
+            // Small modules that several first-paint chunks share with lazy
+            // ones: how peer notes read (PeerNoteBody and its card model),
+            // the model providers, the switch and a few icons. Left alone,
+            // each became its own tiny first-paint chunk; grouped, they share
+            // one, so the shell's first download stays within its budget
+            // (scripts/check-bundle-budget.mjs). List only modules the first
+            // paint already loads: anything else here would join it.
             {
-              name: 'peerNotes',
-              test: /[\\/]src[\\/]components[\\/]ChatView[\\/](?:PeerNoteBody\.jsx|peerMessageCard\.js)$/,
+              name: 'firstPaintShared',
+              test: new RegExp(`[\\\\/](?:${[
+                'src/components/ChatView/(?:PeerNoteBody|providerRegistry)\\.jsx',
+                'src/components/ChatView/peerMessageCard\\.js',
+                'src/components/ui/modelEfforts\\.js',
+                'src/lib/modelCatalog\\.js',
+                'apps-sdk-ui/dist/es/components/Switch/.*',
+                'apps-sdk-ui/dist/es/components/Icon/svg/(?:ArrowRotateCw|ArrowUp|ChatTemporary|CheckCircle|Download|Warning|X)\\.js',
+              ].join('|').replaceAll('/', '[\\\\/]')})$`),
             },
           ],
         },

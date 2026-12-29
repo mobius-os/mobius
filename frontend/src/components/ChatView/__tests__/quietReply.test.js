@@ -417,6 +417,18 @@ test('a reply row keeps its places when its work folds: every part has the slot 
   assert.equal(parts(render(messages)), live)
 })
 
+test('a compaction its reply ended on draws no marker, even above the pause note', () => {
+  const running = { type: 'context_compaction', status: 'running' }
+  const pause = { type: 'error', message: 'Paused for a platform update.', pause: { kind: 'restart' } }
+  const row = blocks => [{ role: 'assistant', id: 'run', ts: 1000, blocks }]
+  for (const blocks of [[running], [running, pause]]) {
+    assert.doesNotMatch(render(row(blocks)), /Context compacted/)
+  }
+  assert.doesNotMatch(render(row([running, pause]), { isStreaming: true }), /Context compacted/)
+  assert.match(render(row([running]), { isStreaming: true }), /Compacting context/)
+  assert.match(render(row([running, text(FINAL)]), { isStreaming: true }), /aria-label="Context compacted"/)
+})
+
 test('automatic compactions stay live, then fold around their step without counting as work', () => {
   const marker = compaction_id => ({ type: 'context_compaction', compaction_id })
   const messages = twoRows([marker('a'), tool('t5', 'Bash', 'npm run build'), marker('b'), text(FINAL)])

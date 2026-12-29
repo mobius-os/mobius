@@ -14,6 +14,7 @@ import pytest
 
 from app import agent_relay, models, remote_project_access
 from app.config import get_settings
+from app.database import checked_out_connections
 from app.main import app as api
 from app.routes import project_handle_invites as invites
 from app.timeutil import now_naive_utc
@@ -422,6 +423,18 @@ def test_a_live_invitation_stays_and_its_sender_is_not_asked_on_every_read(clien
   for _ in range(3):
     assert [row["status"] for row in client.get("/api/project-invites", headers=auth).json()] == ["pending"]
   assert peers["calls"] == [(HOST, "/api/project-invites/check")]
+
+
+def test_the_list_holds_no_database_connection_while_senders_are_asked(client, auth, monkeypatch):
+  held = []
+
+  async def asking():
+    held.append(checked_out_connections())
+
+  monkeypatch.setattr(invites, "_ask_senders", asking)
+  before = checked_out_connections()
+  assert client.get("/api/project-invites", headers=auth).status_code == 200
+  assert held == [before]
 
 
 def test_an_invitation_stays_while_its_sender_cannot_be_reached(client, auth, db, peers):

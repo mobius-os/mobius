@@ -778,6 +778,8 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
     # A read-only room has no copy.
     (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
     (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
+    (_pkey("edit"), "POST", "/api/agent/project-facts", True),
+    (_pkey("read"), "POST", "/api/agent/project-facts", False),
     # Install packages opens no Möbius route.
     (_pkey("edit", PACKAGES), "GET", "/api/apps/", False),
   ],
@@ -948,11 +950,14 @@ def test_without_install_packages_a_project_room_is_an_app_room(tmp_path):
   assert room.door is None
   assert room.fence_args() == [*plain.fence_args()[:-1], "--keep-env", "MOBIUS_PROJECT_COPY", "--"]
   # ...the peer tools, so it knows every agent on the project and leaves
-  # them notes, finishing its chat's Goal, and asking before the agent's copy
-  # removes many files.
-  from app.platform_tools import PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME
+  # them notes, finishing its chat's Goal, asking before the agent's copy
+  # removes many files, and saving facts for the project's memory.
+  from app.platform_tools import (
+    PEER_TOOL_NAMES, REMEMBER_FOR_PROJECT_TOOL_NAME, UPDATE_GOAL_TOOL_NAME,
+  )
   assert room.control_tools == (
     *plain.control_tools, *PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME, *DELETION_TOOL_NAMES,
+    REMEMBER_FOR_PROJECT_TOOL_NAME,
   )
   env, plain_env = room.env("k"), plain.env("k")
   assert env.pop("MOBIUS_AGENT_TOOLS") == ",".join(room.control_tools)

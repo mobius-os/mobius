@@ -12,11 +12,10 @@ afterEach(unmountAll)
 after(() => vite.close())
 
 const sha = 'a'.repeat(40)
-const main = { channel: 'main', stable_available: true, waiting: null, stable_release: null,
+const main = { channel: 'main', waiting: null, stable_release: null,
   running: { sha, committed_at: null, version: null, behind: 0 }, local: null }
 const stable = { ...main, channel: 'stable', stable_release: { sha, version: 'v0.0.2' },
   running: { ...main.running, version: 'v0.0.2' } }
-const hosted = { ...main, stable_available: false }
 
 const row = props => renderToStaticMarkup(createElement(VersionRowsView, { choose: async () => true, ...props }))
 const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
@@ -85,15 +84,6 @@ test('the pressed channel shows while it saves, and a refusal returns to the sav
   assert.equal(option('Latest').getAttribute('aria-pressed'), 'true')
   assert.match(mounted.container.querySelector('[role="alert"]').textContent, /An update is in progress/)
   assert.doesNotMatch(mounted.container.textContent, /Saved\./)
-})
-
-test('a hosted instance cannot choose Stable, and a press says why', async () => {
-  const { chosen, option, press, mounted } = pressable(hosted)
-  assert.equal(option('Stable').getAttribute('aria-disabled'), 'true')
-  assert.equal(option('Latest').getAttribute('aria-disabled'), null)
-  await press('Stable')
-  assert.deepEqual(chosen, [])
-  assert.match(mounted.container.textContent, /Stable releases are not available on hosted Möbius yet\./)
 })
 
 test('a saved switch whose details could not be read keeps the saved channel and says so', () => {

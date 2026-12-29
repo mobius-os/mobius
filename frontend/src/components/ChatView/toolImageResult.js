@@ -179,7 +179,7 @@ export function sameImageReference(a, b) {
  * the step: the same picture is inline while the turn runs and stored once it
  * is saved. */
 export function pictureKey(reference, stepId) {
-  if (reference.kind === 'url') return reference.src
+  if (reference.kind === 'url' || reference.kind === 'file') return reference.src
   if (reference.kind === 'inline' || reference.kind === 'stored') {
     return `step:${stepId || reference.filename || reference.src}`
   }
