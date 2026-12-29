@@ -48,7 +48,8 @@ import httpx
 
 from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError
-from app.github_contribution_git import _gh, _git, _git_env, _run_cmd, _server_scratch
+from app.github_contribution_git import _gh, _git
+from app.server_git import _git_env, _run_cmd, _server_scratch
 from app.manifest_identity import RAW_GITHUB_HOST
 from app.storage_io import atomic_write
 

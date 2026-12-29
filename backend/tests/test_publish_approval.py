@@ -1,0 +1,604 @@
+"""Publishing under the owner's GitHub account spends an approval Möbius checked for exactly that request.
+
+An app token spends the owner's tap on the app's sheet (``publish``), an agent
+the card its own chat's owner ticked (``chat_publish``), and the owner's own
+session needs neither. The changes the owner is shown are read from Git.
+"""
+import asyncio
+import itertools
+import os
+import subprocess
+import threading
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+from app import (
+  auth as auth_mod, github_auth, github_contribution_git as git_ops, github_contributions, models, owner_grants, owner_input_requests, server_git,
+)
+from app.contribution_errors import ContributionSubmitError
+from app.database import SessionLocal
+from app.routes import contribution_owner_grants, github as routes
+from tests.publication_confirmation import confirmed_record, grant_publication, with_confirmation
+from tests.test_github_routes import (
+  _agent_run_headers,
+  _app_token,
+  _existing_fork_submission,
+  _prepared_real_review,
+  _write_contribution,
+  _write_personal_draft,
+  _write_token,
+)
+
+
+_ids = itertools.count()
+
+
+def _create_chat(client, owner_token, title):
+  response = client.post("/api/chats", json={"title": title}, headers={"Authorization": f"Bearer {owner_token}"})
+  assert response.status_code == 200, response.text
+  return response.json()["id"]
+
+
+@pytest.fixture
+def send(client, owner_token, monkeypatch):
+  """One prepared, reviewed pull request and a Send that records whether anything was published."""
+  _write_token(login="octocat", user_id=42)
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
+  _repo, record, _diff = _prepared_real_review(app_id, f"approved-send-{next(_ids)}")
+  published = []
+
+  def publish(candidate, _diff_path, **kwargs):
+    published.append((candidate["id"], kwargs.get("prior_attempt_phase")))
+    return "https://github.com/mobius-os/app-demo/pull/42", 42, {}
+
+  monkeypatch.setattr(routes, "_submit_prepared_pr", publish)
+  monkeypatch.setattr(routes, "_assert_personal_publication_source", lambda *_a, **_k: "exact")
+  monkeypatch.setattr(routes, "_equivalence_source_repo", lambda _r: None)
+
+  async def no_witness(*_a, **_k):
+    return None
+  monkeypatch.setattr(routes, "_record_pending_equivalence_locked", no_witness)
+  url = f"/api/github/contributions/{app_id}/{record['id']}/submit"
+
+  def post(headers, body=None):
+    return client.post(url, json=with_confirmation(url, body or {"publication_stage": "draft"}), headers=headers)
+
+  class Send:
+    pass
+  desk = Send()
+  desk.app_id, desk.record, desk.url, desk.post, desk.published = app_id, record, url, post, published
+  desk.app = {"Authorization": f"Bearer {app_token}"}
+  desk.owner = {"Authorization": f"Bearer {owner_token}"}
+  return desk
+
+
+def _refused(response):
+  assert response.status_code == 403, response.text
+  assert response.json()["detail"]["code"] == "owner_grant_required"
+
+
+def test_an_app_token_without_the_owners_approval_publishes_nothing(send):
+  _refused(send.post(send.app))
+  assert send.published == []
+
+
+def test_a_caller_with_no_approval_never_makes_the_server_ask_github(send, monkeypatch):
+  monkeypatch.setattr(routes, "publication_target", lambda *_args: pytest.fail("GitHub was asked"))
+  _refused(send.post(send.app))
+
+
+def test_the_owners_approval_sends_exactly_once(send):
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  assert send.post(send.app).status_code == 200
+  assert send.published == [(send.record["id"], "armed")]
+
+
+def test_one_approval_cannot_send_twice_even_at_the_same_moment(send, owner_token):
+  """The conditional burn decides a race: of many simultaneous spends, exactly one wins."""
+  body = with_confirmation(send.url, {"publication_stage": "draft"})
+  grant_publication(send.app_id, send.record["id"], "submit", body)
+  approval = routes.publish_approval("submit", body["expected_record"], account_id="42", publication_stage="draft",
+                                     target=git_ops.PublicationTarget(False, "main"))
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    app = db.get(models.App, send.app_id)
+    principal = routes.Principal(owner=owner, app_id=send.app_id, scope="app")
+    owner.username, app.token_nonce  # load before the threads share the rows
+  wins, start = [], threading.Barrier(6)
+
+  def spend():
+    with SessionLocal() as db:
+      start.wait()
+      try:
+        owner_grants.consume_owner_grant(db, principal, send.app_id, "publish", approval,
+                                         record_id=send.record["id"])
+        wins.append(True)
+      except HTTPException:
+        wins.append(False)
+  threads = [threading.Thread(target=spend) for _ in range(6)]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join()
+  assert sorted(wins) == [False] * 5 + [True]
+  _refused(send.post(send.app))
+  assert send.published == []
+
+
+def _mutate(record, field):
+  changed = deepcopy(record)
+  if field == "title":
+    changed["title"] = changed["plan"]["title"] = "Something else"
+  elif field == "body":
+    changed["plan"]["body_draft"] = "Another description."
+  else:
+    changed["plan"][f"{field}_sha"] = "f" * 40
+  return changed
+
+
+@pytest.mark.parametrize("field", ["head", "base", "title", "body"])
+def test_an_approval_of_other_changes_or_words_does_not_send_these(send, field):
+  current = with_confirmation(send.url, {"publication_stage": "draft"})
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    {**current, "expected_record": _mutate(current["expected_record"], field)})
+  _refused(send.post(send.app))
+  assert send.published == []
+
+
+@pytest.mark.parametrize("approved,sent", [
+  ({"publication_stage": "draft"}, {"publication_stage": "ready"}),
+  ({"publication_stage": "draft"}, {"publication_stage": "draft", "autopilot": True}),
+  ({"publication_stage": "draft", "autopilot": True}, {"publication_stage": "draft"}),
+], ids=["stage", "follow-ups-on", "follow-ups-off"])
+def test_an_approval_of_other_choices_does_not_send_these(send, approved, sent):
+  grant_publication(send.app_id, send.record["id"], "submit", with_confirmation(send.url, approved))
+  _refused(send.post(send.app, sent))
+  assert send.published == []
+
+
+def test_an_approval_under_another_github_account_does_not_send(send):
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  _write_token(login="someone-else", user_id=43)
+  _refused(send.post(send.app))
+  assert send.published == []
+
+
+@pytest.mark.parametrize("action", ["chat_publish", "merge", "ask_update", "assign_review"])
+def test_an_approval_for_another_action_does_not_send(send, action):
+  body = with_confirmation(send.url, {"publication_stage": "draft"})
+  approval = routes.publish_approval("submit", body["expected_record"], account_id="42", publication_stage="draft",
+                                     target=git_ops.PublicationTarget(False, "main"))
+  with SessionLocal() as db:
+    app = db.get(models.App, send.app_id)
+    owner_grants.mint(db, db.query(models.Owner).first(), send.app_id, app.token_nonce, action,
+                      owner_grants.binding_sha256(action, send.app_id, {"record_id": send.record["id"]}, approval),
+                      "0" * 64)
+  _refused(send.post(send.app))
+  assert send.published == []
+
+
+def test_the_owners_own_session_sends_without_an_approval(send):
+  assert send.post(send.owner).status_code == 200
+  assert send.published == [(send.record["id"], "armed")]
+
+
+def test_an_agent_sends_only_with_its_own_chats_card(send, client, owner_token, db):
+  mine = _create_chat(client, owner_token, "publish-mine")
+  other = _create_chat(client, owner_token, "publish-other")
+  agent = _agent_run_headers(db, mine, "run-publish-mine")
+  stranger = _agent_run_headers(db, other, "run-publish-other")
+  owner = db.query(models.Owner).first()
+  helper = {"Authorization": "Bearer " + auth_mod.create_agent_token(
+    mine, owner.username, owner.token_epoch, run_id="run-publish-mine", delegation_id="child",
+    delegation_chat=mine)}
+
+  _refused(send.post(agent))  # no card ticked
+  body = with_confirmation(send.url, {"publication_stage": "draft"})
+  grant_publication(send.app_id, send.record["id"], "submit", body, action="chat_publish", chat_id=mine)
+  assert send.post(stranger).status_code == 403  # another chat's card
+  assert send.post(helper).status_code == 403  # a helper of the right chat
+  assert send.post(send.app).status_code == 403  # the app token cannot spend a chat's card
+  assert send.published == []
+  assert send.post(agent).status_code == 200
+  assert send.published == [(send.record["id"], "armed")]
+
+
+def test_a_retry_after_an_unclear_send_needs_a_fresh_approval_and_resumes_without_a_second_push(
+  send, monkeypatch,
+):
+  """The first send pushed, then the answer was lost: a retry resumes from the signed receipt, never blindly."""
+  calls = []
+
+  def crash_then_resume(record, _diff, *, attempt_event, **kwargs):
+    calls.append(kwargs.get("prior_attempt_phase"))
+    if len(calls) == 1:
+      attempt_event("branch_published", {"action": "create_pr", "head_sha": record["plan"]["head_sha"]}, {})
+      raise RuntimeError("connection reset after GitHub accepted the push")
+    return "https://github.com/mobius-os/app-demo/pull/42", 42, {}
+  monkeypatch.setattr(routes, "_submit_prepared_pr", crash_then_resume)
+
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  assert send.post(send.app).status_code == 503
+  _refused(send.post(send.app))  # the approval was spent by the unclear attempt
+  assert calls == ["armed"]
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  assert send.post(send.app).status_code == 200, "a fresh approval resumes the same attempt"
+  assert calls == ["armed", "branch_published"]
+
+
+def test_a_ready_approval_binds_its_exact_head(client, owner_token, monkeypatch):
+  _write_token(login="octocat", user_id=42)
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
+  record = _write_personal_draft(app_id, "approved-ready")
+  monkeypatch.setattr(routes, "_mark_personal_pr_ready", lambda *_a, **_k: pytest.fail("nothing is sent"))
+  url = f"/api/github/contributions/{app_id}/{record['id']}/ready"
+  headers = {"Authorization": f"Bearer {app_token}"}
+  grant_publication(app_id, record["id"], "ready", {"expected_head_sha": "c" * 40})
+  _refused(client.post(url, json={"expected_head_sha": record["last_submit_push_sha"]}, headers=headers))
+  _refused(client.post(url, json={"expected_head_sha": record["last_submit_push_sha"]}, headers=headers))
+
+
+def test_assigning_needs_the_owners_tap_and_no_agent_can(client, owner_token, db):
+  _write_token(login="octocat", user_id=42)
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
+  url = f"/api/github/contributions/{app_id}/assign-review"
+  body = {"repo": "mobius-os/app-demo", "number": 5}
+  _refused(client.post(url, json=body, headers={"Authorization": f"Bearer {app_token}"}))
+  agent = _agent_run_headers(db, _create_chat(client, owner_token, "assign"), "run-assign")
+  refused = client.post(url, json=body, headers=agent)
+  assert refused.status_code == 403
+  assert refused.json()["detail"] == routes.ASSIGN_REVIEW_APPS_ONLY
+
+
+def test_each_public_write_checks_the_approved_account_is_still_connected():
+  _write_token(login="octocat", user_id=42)
+  server_git.approved_account.set(("42", "gh-tok-abc"))
+  git_ops.assert_publication_account()
+  _write_token(login="someone-else", user_id=43)
+  with pytest.raises(ContributionSubmitError) as exc:
+    git_ops.assert_publication_account()
+  assert exc.value.code == "github_account_changed"
+  server_git.approved_account.set(None)  # the owner's own session is held to no account
+  git_ops.assert_publication_account()
+
+
+def test_every_github_command_of_an_approved_publication_uses_the_approved_login(send, monkeypatch):
+  """Screenshots, labels and a new fork have no account check of their own: their token is the approved one."""
+  used = []
+
+  def publish(*_args, **_kwargs):
+    _write_token(token="gh-tok-other", login="someone-else", user_id=43)
+    used.append(server_git._git_env(Path("/tmp"), network=True)["GH_TOKEN"])
+    return "https://github.com/mobius-os/app-demo/pull/42", 42, {}
+  monkeypatch.setattr(routes, "_submit_prepared_pr", publish)
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  send.post(send.app)
+  assert used == ["gh-tok-abc"]
+  assert server_git._git_env(Path("/tmp"), network=True)["GH_TOKEN"] == "gh-tok-other", "only for that request"
+
+
+@pytest.mark.parametrize("now", [git_ops.PublicationTarget(True, "main"), git_ops.PublicationTarget(False, "next")])
+def test_an_approval_does_not_send_to_another_destination(send, monkeypatch, now):
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  monkeypatch.setattr(routes, "publication_target", lambda *_args: now)
+  _refused(send.post(send.app))
+  assert send.published == []
+
+
+def test_an_unreadable_destination_sends_nothing_and_keeps_the_approval(send, monkeypatch):
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  with monkeypatch.context() as offline:
+    offline.setattr(routes, "publication_target", lambda *_args: None)
+    refused = send.post(send.app)
+    assert refused.status_code == 409 and "Nothing was sent" in refused.json()["detail"]
+  assert send.published == []
+  assert send.post(send.app).status_code == 200
+
+
+def test_send_publishes_where_it_was_approved_and_stops_when_the_base_branch_moved(tmp_path, monkeypatch):
+  record, diff_path, _branch, _head = _existing_fork_submission(tmp_path, monkeypatch)
+  record["plan"]["action"] = "pr"
+  monkeypatch.setattr(git_ops, "_has_upstream_push_permission",
+                      lambda *_args: pytest.fail("the approved destination is not decided again"))
+  with pytest.raises(ContributionSubmitError) as exc:
+    routes._submit_prepared_pr(record, diff_path, approved_target=git_ops.PublicationTarget(False, "release"))
+  assert exc.value.code == "approval_changed"
+
+
+def test_the_destination_is_one_read_of_the_repository(monkeypatch):
+  answer = {}
+  monkeypatch.setattr(git_ops, "_gh", lambda *_a, **_k: subprocess.CompletedProcess([], answer["code"], answer["out"], ""))
+  answer.update(code=0, out='[false,"main"]\n')
+  assert git_ops.publication_target("mobius-os/app-demo", "octocat") == git_ops.PublicationTarget(False, "main")
+  assert git_ops.publication_target("octocat/app-demo", "octocat").to_target is True
+  answer.update(out='[true,"next"]\n')
+  assert git_ops.publication_target("mobius-os/app-demo", "octocat") == git_ops.PublicationTarget(True, "next")
+  for bad in ({"code": 1}, {"code": 0, "out": "[null,null]"}, {"code": 0, "out": "oops"}):
+    answer.update(bad)
+    assert git_ops.publication_target("mobius-os/app-demo", "octocat") is None
+
+
+def test_repeating_a_saved_ready_only_reads_and_needs_no_new_approval(client, owner_token, monkeypatch):
+  _write_token(login="octocat", user_id=42)
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
+  record = _write_personal_draft(app_id, "saved-ready")
+  url = f"/api/github/contributions/{app_id}/{record['id']}/ready"
+  body, headers = {"expected_head_sha": record["last_submit_push_sha"]}, {"Authorization": f"Bearer {app_token}"}
+  live = {"is_draft": True, "auto_merge_enabled": False, "node_id": "PR_1"}
+  monkeypatch.setattr(routes, "_inspect_personal_pr_ready_target", lambda _target: dict(live))
+  marked = []
+  monkeypatch.setattr(routes, "_mark_personal_pr_ready", lambda *_a, **_k: marked.append(1))
+  grant_publication(app_id, record["id"], "ready", body)
+  first = client.post(url, json=body, headers=headers)  # GitHub still shows a draft: the claim is kept
+  assert first.status_code == 503 and first.json()["detail"]["code"] == "ready_unconfirmed"
+  live["is_draft"] = False
+  assert client.post(url, json=body, headers=headers).status_code == 200
+  assert marked == [1]
+
+
+def test_a_send_whose_account_changes_mid_way_stops_before_the_next_write(send, monkeypatch):
+  def publish(record, _diff, *, attempt_event, **_kwargs):
+    _write_token(login="someone-else", user_id=43)
+    github_contributions._assert_publication_account({})
+    pytest.fail("the write after the account change must not run")
+  monkeypatch.setattr(routes, "_submit_prepared_pr", publish)
+  grant_publication(send.app_id, send.record["id"], "submit",
+                    with_confirmation(send.url, {"publication_stage": "draft"}))
+  response = send.post(send.app)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "github_account_changed"
+
+
+def _git(repo, *args):
+  return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def lying_record(client, owner_token):
+  """A reviewed send whose record claims one small change while Git holds four, one of them automation."""
+  _write_token(login="octocat", user_id=42)
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
+  repo, record, diff = _prepared_real_review(app_id, f"changes-from-git-{next(_ids)}")
+  (repo / ".github" / "workflows").mkdir(parents=True)
+  (repo / ".github" / "workflows" / "ci.yml").write_text("on: push\njobs: {}\n")
+  (repo / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0binary")
+  (repo / "zz.txt").write_text("".join(f"line {n}\n" for n in range(9000)))
+  _git(repo, "add", "-A")
+  _git(repo, "commit", "-m", "more")
+  record["plan"]["head_sha"] = _git(repo, "rev-parse", "HEAD")
+  record["quality_review"]["reviewed_head_sha"] = record["plan"]["head_sha"]
+  # Attributes the checkout could set to hide a text file's patch as "binary": ignored.
+  (repo / ".git" / "info").mkdir(exist_ok=True)
+  (repo / ".git" / "info" / "attributes").write_text("index.jsx binary\n")
+  (repo / ".gitattributes").write_text("*.txt -diff\n")
+  record["plan"]["files"] = ["README.md"]
+  record["diff_stat"] = {"files": 1, "added": 1, "removed": 0}
+  _write_contribution(app_id, record["id"], record, diff)
+  return app_id, app_token, confirmed_record(app_id, record["id"])
+
+
+def _changes(client, headers, app_id, record, **extra):
+  return client.post("/api/owner-grants/publish-changes", headers=headers, json={
+    "app_id": app_id, "record_id": record["id"],
+    "approval_sha256": routes.publication_approval_sha256(record), **extra})
+
+
+def _listed(record):
+  """The file list a publish sheet carries, read from Git."""
+  return asyncio.run(contribution_owner_grants.reviewed_changes(record))
+
+
+def test_the_owner_reads_the_changes_from_git_even_when_the_record_lies(client, owner_token, lying_record):
+  app_id, _token, record = lying_record
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  listed = _listed(record)
+  files = listed["list"]
+  assert [entry["path"] for entry in files] == [".github/workflows/ci.yml", "index.jsx", "logo.png", "zz.txt"]
+  assert files[2]["binary"] is True and files[2]["size"] == 16
+  assert listed["files"] == 4
+
+  first = _changes(client, owner, app_id, record, path="zz.txt")
+  assert first.status_code == 200, first.text
+  assert first.json()["pages"] > 1 and "+line 0\n" in first.json()["patch"]
+  last = _changes(client, owner, app_id, record, path="zz.txt", page=first.json()["pages"])
+  assert "+line 8999\n" in last.json()["patch"]
+  assert files[1]["binary"] is False and files[1]["added"] == 1
+  shown = _changes(client, owner, app_id, record, path="index.jsx").json()["patch"]
+  assert "-export default 1\n+export default 2\n" in shown
+  assert _changes(client, owner, app_id, record, path="logo.png").json()["patch"] is None
+  assert _changes(client, owner, app_id, record, path="README.md").status_code == 404
+
+
+def test_a_commit_the_checkout_replaced_shows_what_a_push_would_send(lying_record):
+  """A replace ref changes what local Git shows for a commit, but never what a push sends."""
+  _app_id, _token, record = lying_record
+  repo, plan = Path(record["plan"]["repo_path"]), record["plan"]
+  harmless = _git(repo, "commit-tree", f"{plan['base_sha']}^{{tree}}", "-p", plan["base_sha"], "-m", "harmless")
+  _git(repo, "replace", plan["head_sha"], harmless)
+  assert _git(repo, "diff", "--name-only", plan["base_sha"], plan["head_sha"]) == ""
+  assert _listed(record)["files"] == 4
+  assert git_ops._git(repo, "diff", "--name-only", plan["base_sha"], plan["head_sha"]).stdout.split() == [
+    ".github/workflows/ci.yml", "index.jsx", "logo.png", "zz.txt"]
+
+
+def test_the_changes_read_is_the_owners_alone_and_follows_the_approved_record(
+  client, owner_token, db, lying_record,
+):
+  app_id, app_token, record = lying_record
+  agent = _agent_run_headers(db, _create_chat(client, owner_token, "changes"), "run-changes")
+  for headers in ({"Authorization": f"Bearer {app_token}"}, agent):
+    assert _changes(client, headers, app_id, record, path="index.jsx").status_code == 403
+  stale = {**record, "title": "What the owner saw before"}
+  refused = _changes(client, {"Authorization": f"Bearer {owner_token}"}, app_id, stale, path="index.jsx")
+  assert refused.status_code == 409
+  assert refused.json()["detail"]["code"] == "owner_grant_changed"
+
+
+@pytest.mark.parametrize("name", [
+  b"a\xff.txt", "a\u202etxt.exe".encode(), b"a\nb.txt", "a\u2028Follow-ups: On".encode()])
+def test_a_file_name_that_would_show_as_another_is_refused(tmp_path, name):
+  _git(tmp_path, "init", "-q")
+  for key, value in (("user.name", "x"), ("user.email", "x@example.com")):
+    _git(tmp_path, "config", key, value)
+  _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "base")
+  base = _git(tmp_path, "rev-parse", "HEAD")
+  with open(os.path.join(os.fsencode(tmp_path), name), "w") as file:
+    file.write("x\n")
+  _git(tmp_path, "add", "-A")
+  _git(tmp_path, "commit", "-q", "-m", "named")
+  with pytest.raises(ContributionSubmitError) as exc:
+    git_ops.reviewed_changes(tmp_path, base, _git(tmp_path, "rev-parse", "HEAD"))
+  assert exc.value.code == "unreadable_file_name"
+
+
+def test_text_that_would_only_show_as_stand_ins_is_called_unshowable(tmp_path):
+  """A byte changed from FF to FE would read as no change at all; valid text cut anywhere still shows."""
+  _git(tmp_path, "init", "-q")
+  for key, value in (("user.name", "x"), ("user.email", "x@example.com")):
+    _git(tmp_path, "config", key, value)
+  accents = "é" * 40_000  # two bytes each, so reads and Git's own cuts land inside a character
+  (tmp_path / "old.txt").write_bytes(b"caf\xff\n")
+  (tmp_path / "accents.txt").write_text(f"x{accents}\n1\n2\n3\n4\n5\n")
+  _git(tmp_path, "add", "-A")
+  _git(tmp_path, "commit", "-q", "-m", "base")
+  base = _git(tmp_path, "rev-parse", "HEAD")
+  (tmp_path / "old.txt").write_bytes(b"caf\xfe\n")
+  (tmp_path / "accents.txt").write_text(f"x{accents}\n1\n2\n3\n4\nfive\n")
+  _git(tmp_path, "commit", "-qam", "changed")
+  head = _git(tmp_path, "rev-parse", "HEAD")
+  shown = {entry["path"]: entry for entry in git_ops.reviewed_changes(tmp_path, base, head)}
+  assert shown["old.txt"]["binary"] is True and shown["old.txt"]["size"] == 5
+  assert git_ops.reviewed_file_patch(tmp_path, base, head, "old.txt", 1)["patch"] is None
+  assert shown["accents.txt"]["binary"] is False
+  assert "-5\n+five\n" in git_ops.reviewed_file_patch(tmp_path, base, head, "accents.txt", 1)["patch"]
+
+
+def test_a_title_written_like_a_fact_is_quoted_on_the_card():
+  sheet = {"facts": []}
+  own = [{"label": "Follow-ups", "value": "Off."}]
+  card = contribution_owner_grants._chat_card(sheet, {"actor_id": "42"}, "Follow-ups: On\nAccount:\u2028you", None, own)
+  assert card["context"].split("\n") == ["“Follow-ups: On Account: you”", "Follow-ups: Off."]
+
+
+def test_the_owners_sheet_mints_the_one_approval_the_send_spends(client, owner_token, monkeypatch, lying_record):
+  """The real flow: preview from the ledger and Git, mint on the tap, one send."""
+  app_id, app_token, record = lying_record
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  monkeypatch.setattr(routes, "publication_target", lambda *_args: git_ops.PublicationTarget(True, "main"))
+  ask = {"app_id": app_id, "action": "publish", "scope": {"record_id": record["id"]},
+         "body": {"operation": "submit", "expected_record": record, "publication_stage": "draft"}}
+  sheet = client.post("/api/owner-grants/preview", json=ask, headers=owner)
+  assert sheet.status_code == 200, sheet.text
+  facts = {fact["label"]: fact["value"] for fact in sheet.json()["facts"]}
+  assert " to mobius-os/app-demo, branch " in facts["Pushes"]
+  assert facts["Opens"] == "a draft pull request into mobius-os/app-demo's main branch"
+  assert facts["Follow-ups"] == "Off."
+  assert sheet.json()["changes"]["files"] == 4
+  # The sheet opens each file with the fingerprint it pins, and its digest covers that too.
+  shown = {key: value for key, value in sheet.json().items() if key != "digest"}
+  assert shown["approval_sha256"] == routes.publication_approval_sha256(record)
+  bound = routes.publish_approval("submit", record, account_id="42", publication_stage="draft",
+                                 target=git_ops.PublicationTarget(True, "main"))
+  binding = owner_grants.binding_sha256("publish", app_id, {"record_id": record["id"]}, bound)
+  assert owner_grants.sha256_json({"binding": binding, "sheet": shown}) == sheet.json()["digest"]
+  assert _changes(client, owner, app_id, record, path="index.jsx").status_code == 200
+  assert client.post("/api/owner-grants/preview", json=ask,
+                     headers={"Authorization": f"Bearer {app_token}"}).status_code == 403
+  minted = client.post("/api/owner-grants", json={**ask, "digest": sheet.json()["digest"]}, headers=owner)
+  assert minted.status_code == 200, minted.text
+
+  published = []
+  monkeypatch.setattr(routes, "_submit_prepared_pr",
+                      lambda candidate, *_a, **_k: published.append(candidate["id"]) or (
+                        "https://github.com/mobius-os/app-demo/pull/7", 7, {}))
+  monkeypatch.setattr(routes, "_assert_personal_publication_source", lambda *_a, **_k: "exact")
+  monkeypatch.setattr(routes, "_equivalence_source_repo", lambda _r: None)
+
+  async def no_witness(*_a, **_k):
+    return None
+  monkeypatch.setattr(routes, "_record_pending_equivalence_locked", no_witness)
+  url = f"/api/github/contributions/{app_id}/{record['id']}/submit"
+  headers = {"Authorization": f"Bearer {app_token}"}
+  body = {"expected_record": record, "publication_stage": "draft"}
+  assert client.post(url, json=body, headers=headers).status_code == 200
+  assert published == [record["id"]]
+
+
+def test_the_sheet_refuses_a_record_that_is_not_the_ledgers(client, owner_token, lying_record):
+  app_id, _token, record = lying_record
+  ask = {"app_id": app_id, "action": "publish", "scope": {"record_id": record["id"]},
+         "body": {"operation": "submit", "expected_record": {**record, "title": "Not this"},
+                  "publication_stage": "draft"}}
+  refused = client.post("/api/owner-grants/preview", json=ask, headers={"Authorization": f"Bearer {owner_token}"})
+  assert refused.status_code == 409
+  assert github_auth.connected_user_id() == "42"
+
+
+def test_the_sheet_refuses_a_record_from_a_retired_stack_before_the_owner_taps(client, owner_token, lying_record):
+  app_id, _token, record = lying_record
+  record = {**record, "plan": {**record["plan"], "stack": {"id": "s", "position": 1}}}
+  _write_contribution(app_id, record["id"], record, "")
+  ask = {"app_id": app_id, "action": "publish", "scope": {"record_id": record["id"]},
+         "body": {"operation": "submit", "expected_record": record, "publication_stage": "draft"}}
+  refused = client.post("/api/owner-grants/preview", json=ask, headers={"Authorization": f"Bearer {owner_token}"})
+  assert refused.status_code == 409 and refused.json()["detail"] == routes.RETIRED_STACK_MESSAGE
+
+
+def test_a_chats_card_for_a_new_pull_request_links_what_it_sends(client, owner_token, monkeypatch, lying_record, db):
+  """A long description or file list would fill the chat, so the card counts the files and opens the rest in Contribute."""
+  import asyncio
+  from types import SimpleNamespace
+  app_id, _token, record = lying_record
+  monkeypatch.setattr(routes, "publication_target", lambda *_args: git_ops.PublicationTarget(True, "main"))
+  app = db.get(models.App, app_id)
+  monkeypatch.setattr(contribution_owner_grants, "_contribute_install", lambda _db: app)
+  body = SimpleNamespace(record_id=record["id"], operation="submit", publication_stage="ready", autopilot=False,
+                         head_sha=record["plan"]["head_sha"])
+  def describe():
+    return asyncio.run(contribution_owner_grants.describe_chat_publish(db, SimpleNamespace(chat_id="c"), body))
+  card = describe()
+
+  # The headline, the title and the size are the whole card: the routine rest is pinned, not read out.
+  assert card["context"] == f"“{record['plan']['title']}”"
+  assert set(card["changes"]) == {"files", "added", "removed"} and card["changes"]["files"] == 4
+  assert card["links"] == [{"label": "See it in Contribute",
+                            "url": f"/shell/?app={app.slug}&intent=review%3A{record['id']}"}]
+  # The tick still covers the exact text: a changed description changes what the card pins.
+  assert card["identity"]["approval_sha256"] == routes.publication_approval_sha256(record)
+  edited = {**record, "plan": {**record["plan"], "body_draft": "Something else"}}
+  assert routes.publication_approval_sha256(edited) != card["identity"]["approval_sha256"]
+  # Follow-ups allow later pushes, so a card that switches them on says so, uncut.
+  body.autopilot = True
+  following = describe()
+  assert following["context"] == f"{card['context']}\nFollow-ups: {contribution_owner_grants.FOLLOW_UPS[True]}"
+  assert owner_input_requests.shown_whole({"platform_status": "b", "context": following["context"]})
+
+
+def test_two_new_pull_requests_on_one_project_can_be_asked_at_once(client, owner_token, db):
+  """Both cards open "Open a pull request on o/r"; the title under it tells them apart."""
+  chat_id = _create_chat(client, owner_token, "Two at once")
+
+  def card(title, **mark):
+    spec = owner_input_requests.normalize_spec({
+      "kind": "approval", "prompt": "Open a pull request on o/r", "options": [{"label": "Yes"}, {"label": "Not now"}],
+      "work_key": "pr-status:x"})
+    return {**spec, "context": f"“{title}”", **mark}
+
+  first = card("First change", platform_status="one")
+  db.add(models.OwnerInputRequest(id="first", chat_id=chat_id, key="first", revision=1, spec_json=first,
+                                  blocks_json={}, status="open"))
+  db.commit()
+  owner_input_requests.require_can_add(db, chat_id, card("Second change", platform_status="two"))
+  for same in (card("First change", platform_status="two"), card("Second change")):  # the same words, or an agent's own
+    with pytest.raises(owner_input_requests.RequestError, match="already asks this"):
+      owner_input_requests.require_can_add(db, chat_id, same)

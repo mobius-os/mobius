@@ -62,12 +62,14 @@ SCOPE = set(reviews.REVIEW_SCOPE)
 # the release that added it, because the app then no longer needs to ask whether this platform has the route.
 # owner_confirm: the shell can confirm an action for an app (window.mobius.ownerGrant). The older owner_grant
 # key is deliberately never advertised: released Contribute reads it as proof of the owner's tap and turns Post on.
+# publish_confirm: send, Ready, update and Assign need the owner's sheet (actions publish and assign_review);
+# an app token without one is refused owner_grant_required. Apps may also list it in their manifest's requires.
 REVIEW_CAPABILITIES = {"post_review": True, "post_review_merge": True, "propose_verdict": True,
                        "review_fix_merge": True, "draft_takeover": True, "merge_now": True,
                        "push_approval": True, "comment_verdict": True, "agent_submits_verdict": True,
                        "mark_ready_now": True, "back_to_draft_now": True, "close_now": True,
                        "request_review_now": True, "request_rereview_now": True, "ask_approval_now": True,
-                       "pr_machine": True, "owner_confirm": True, "post_findings_now": True,
+                       "pr_machine": True, "owner_confirm": True, "publish_confirm": True, "post_findings_now": True,
                        # Following (the autopilot grant) can start on a sent PR, and can ask before each push.
                        "follow_after_send": True, "follow_ask_mode": True,
                        # An autopilot hand-back can carry choices, and Resume takes the owner's picks for them.
@@ -1919,13 +1921,18 @@ class ChatFollow(BaseModel):
   push_mode: Literal["auto", "ask"]
 
 
-class ChatAskUpdate(BaseModel):
-  """The update Contribute prepared for a pull request followed in ask-before-push mode, at its exact version."""
+class ChatPublish(BaseModel):
+  """A send, Ready or update of a pull request Contribute prepared, at its exact version.
+
+  ``head_sha`` is the prepared head for a send or an update, and the pull
+  request's head for a Ready. The stage and follow-ups are a send's choices.
+  """
   model_config = ConfigDict(extra="forbid")
   record_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-  repo: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", max_length=256)
-  number: int = Field(ge=1)
+  operation: Literal["submit", "ready", "update_existing"]
   head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+  publication_stage: Literal["draft", "ready"] = "draft"
+  autopilot: bool = False
 
 
 class ChatPostFindings(PostFindings):
@@ -1948,8 +1955,9 @@ class ChatHeldVerdict(HeldVerdict):
 # prepared response Contribute's helper saved in this conversation and lets
 # that helper post it once. Discarding a verdict or a repair sends nothing and
 # stays in Contribute; review starts deliberately have no entry here. A
-# follow card writes the follow-up grant the owner's own Follow writes, and an
-# update card lets this conversation send one ask-before-push update. For a
+# follow card writes the follow-up grant the owner's own Follow writes, and a
+# publish card lets this conversation send, open for review or update one
+# pull request Contribute prepared, exactly as the card shows it. For a
 # core review run this conversation owns, post-findings posts its finished
 # private review as previewed, and held-verdict (Post it anyway) saves a
 # held-back review's proposal for its own verdict card; Contribute's runs keep
@@ -1967,19 +1975,19 @@ CHAT_STATUS_MODELS = {
   "verdict": ChatVerdict,
   "respond-post": ChatRespondPost,
   "follow": ChatFollow,
-  "update": ChatAskUpdate,
+  "publish": ChatPublish,
   "post-findings": ChatPostFindings,
   "held-verdict": ChatHeldVerdict,
 }
 # Words that go out in the owner's name that only the card quotes: no cited
-# message approves them.
-CARD_ONLY_ACTIONS = frozenset({"verdict", "respond-post", "follow", "update", "post-findings", "held-verdict"})
+# message or other card approves them.
+CARD_ONLY_ACTIONS = frozenset({"verdict", "respond-post", "follow", "publish", "post-findings", "held-verdict"})
 
 
 class ChatStatusIntent(BaseModel):
   model_config = ConfigDict(extra="forbid")
   action: Literal["close", "draft", "request-review", "request-reviewers", "ask-approval",
-                  "ready", "merge", "repair-push", "repair-scope", "verdict", "respond-post", "follow", "update",
+                  "ready", "merge", "repair-push", "repair-scope", "verdict", "respond-post", "follow", "publish",
                   "post-findings", "held-verdict"]
   payload: dict
   # The owner's approval given in chat: a message they typed in their own
@@ -2148,8 +2156,8 @@ async def _chat_action_sheet(db, principal, action, body) -> dict:
     return await sheets.describe_chat_respond_post(db, principal, body)
   if action == "follow":
     return await sheets.describe_chat_follow(db, principal, body)
-  if action == "update":
-    return await sheets.describe_chat_update(db, principal, body)
+  if action == "publish":
+    return await sheets.describe_chat_publish(db, principal, body)
   if action in ("post-findings", "held-verdict"):
     row = _verdict_run(db, principal, body.run_id)
     ask = sheets.Ask(db, principal, None, {"run_id": row.id}, body)
@@ -2303,9 +2311,9 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
   if action == "follow":
     from app.routes import contribution_owner_grants as sheets
     return await sheets.follow_from_chat(db, principal, body, identity, authorize)
-  if action == "update":
+  if action == "publish":
     from app.routes import contribution_owner_grants as sheets
-    return await sheets.grant_chat_update(db, principal, body, identity, authorize)
+    return await sheets.grant_chat_publish(db, principal, body, identity, authorize)
   if action == "post-findings":
     return await _post_chat_findings(db, principal, body, identity, authorize, gh, cwd)
   if action == "held-verdict":
@@ -2394,6 +2402,8 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
       normalized["context"] = spec["context"]
       if sheet["changes"]:
         normalized["changes"] = sheet["changes"]
+      if sheet.get("links"):
+        normalized["links"] = sheet["links"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)
@@ -2519,7 +2529,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     if unconfirmed or not _hand_back(db, row, intent.action, body, watch, authorize):
       raise
     if not isinstance(exc, HTTPException):
-      _log.exception("Chat-approved %s of %s#%s failed before anything was sent", intent.action, body.repo, body.number)
+      _log.exception("Chat-approved %s failed before anything was sent", intent.action)
       raise HTTPException(503, f"The action failed before it reached GitHub. {APPROVAL_STANDS}") from exc
     detail = ({**exc.detail, "approval": "unspent"} if isinstance(exc.detail, dict)
               else f"{exc.detail} {APPROVAL_STANDS}")
@@ -2575,10 +2585,10 @@ def _chat_action_unsent(db, action: str, body, watch: WriteWatch, identity=None)
     # The grant is the effect: once it is written as asked, rounds may push under it.
     from app.routes import contribution_owner_grants as sheets
     return watch.close_unsent() and sheets.follow_unwritten(db, body)
-  if action == "update":
-    # The apply only mints the grant update-existing spends; once one exists the update may have gone out.
+  if action == "publish":
+    # The apply only mints the grant the publish route spends; once one exists the publication may have gone out.
     from app.routes import contribution_owner_grants as sheets
-    return watch.close_unsent() and isinstance(identity, dict) and sheets.ask_update_unused(db, identity)
+    return watch.close_unsent() and isinstance(identity, dict) and sheets.publish_grant_unused(db, identity)
   if action in ("post-findings", "held-verdict"):
     run = db.get(models.ContributionReviewRun, body.run_id, populate_existing=True)
     item = ((run.outcomes_json if run else None) or {}).get(reviews.key(body.model_dump())) or {}

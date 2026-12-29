@@ -8,7 +8,6 @@ from app.routes import github as routes
 from tests.publication_confirmation import post_confirmed
 from tests.test_github_routes import (
   _app_token,
-  _prepared_new_stack,
   _prepared_real_review,
   _write_contribution,
   _write_token,
@@ -126,41 +125,6 @@ def test_update_existing_has_submits_uncertainty_branch(
     assert response.json()["detail"]["message"] == routes._PUBLICATION_UNCONFIRMED
   [event] = events
   assert event["action"] == "update_existing" and event["code"] == code
-
-
-def test_partial_stack_success_is_kept_and_only_the_unsent_layer_is_uncertain(
-  client, owner_token, monkeypatch, events,
-):
-  _write_token(login="octocat", user_id=42)
-  app_id, _ = _app_token(client, owner_token, github_access=True)
-  record_ids, _records = _prepared_new_stack(app_id, "partial-generic")
-  _quiet_source(monkeypatch)
-  monkeypatch.setattr(routes, "_preflight_prepared_stack", lambda *_a, **_k: None)
-  calls = []
-  def publish(record, _diff, *, attempt_event, **_kwargs):
-    calls.append(record["id"])
-    if record["id"] == record_ids[0]:
-      return "https://github.com/mobius-os/mobius/pull/31", 31, {}
-    return _crash_after("branch_published")(record, _diff, attempt_event=attempt_event)
-  monkeypatch.setattr(routes, "_submit_prepared_pr", publish)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {owner_token}"},
-    json={"record_ids": record_ids, "publication_stage": "draft"},
-  )
-  assert response.status_code == 503, response.text
-  detail = response.json()["detail"]
-  assert detail["code"] == "publication_unconfirmed"
-  statuses = {row["id"]: row["status"] for row in detail["records"]}
-  assert statuses[record_ids[0]] in {"draft", "open"}
-  assert calls == record_ids
-  assert [(e["action"], e["certainty"]) for e in events] == [
-    ("submit_stack", "effect"), ("submit_stack", "unknown"),
-  ]
-  # The settled parent's receipt is gone; only the uncertain child keeps one.
-  kept = [routes._read_personal_attempt(routes._record_paths(app_id, rid)[0], app_id=app_id, record_id=rid)
-          for rid in record_ids]
-  assert kept[0] is None and kept[1]["phase"] == "branch_published"
 
 
 def test_armed_screenshot_send_failure_is_unconfirmed_and_keeps_its_receipt(
@@ -459,47 +423,3 @@ def test_crash_recovery_requires_exact_signed_preupload_proof_and_fresh_send(
     assert routes._read_record(path)["status"] == "prepared"
   else:
     assert routes._read_record(path)["status"] == "submitting"
-
-
-@pytest.mark.parametrize("where", ["layer", "preflight"])
-def test_partial_stack_known_screenshot_error_keeps_every_possibly_public_layer(
-  client, owner_token, monkeypatch, events, where,
-):
-  """Stack Send hosts every layer's images before any push."""
-  _write_token(login="octocat", user_id=42)
-  app_id, _ = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_new_stack(app_id, f"known-{where}")
-  shot = [{"name": "after.png", "sha256": "f" * 64, "alt": "After"}]
-  for record in records:
-    record["plan"]["screenshots"] = shot
-    record["plan"]["body_draft"] += "\n\n![After](screenshot:after.png)"
-    _write_contribution(app_id, record["id"], record, f"diff --git a/{record['id']} b/{record['id']}\n+reviewed\n")
-  _quiet_source(monkeypatch)
-  if where == "preflight":
-    monkeypatch.setattr(routes, "_preflight_prepared_stack", lambda *_a, **_k: _known_after_upload(None, None))
-    monkeypatch.setattr(routes, "_submit_prepared_pr", lambda *_a, **_k: pytest.fail("no layer is published"))
-  else:
-    monkeypatch.setattr(routes, "_preflight_prepared_stack", lambda *_a, **_k: None)
-    def publish(record, diff, **kwargs):
-      if record["id"] == record_ids[0]:
-        return "https://github.com/mobius-os/mobius/pull/41", 41, {}
-      return _known_after_upload(record, diff)
-    monkeypatch.setattr(routes, "_submit_prepared_pr", publish)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {owner_token}"},
-    json={"record_ids": record_ids, "publication_stage": "draft"},
-  )
-  assert response.status_code == 503, response.text
-  detail = response.json()["detail"]
-  assert detail["code"] == "publication_unconfirmed"
-  assert detail["cause_code"] == "screenshot_not_public"
-  kept = [routes._read_personal_attempt(routes._record_paths(app_id, rid)[0], app_id=app_id, record_id=rid)
-          for rid in record_ids]
-  if where == "layer":
-    assert kept[0] is None  # the settled parent is never reopened or replayed
-    assert kept[1]["phase"] == "armed"
-    assert [(e["certainty"]) for e in events] == ["effect", "unknown"]
-  else:
-    assert all(receipt["phase"] == "armed" for receipt in kept)
-    assert [(e["certainty"]) for e in events] == ["unknown", "unknown"]

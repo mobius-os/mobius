@@ -3,9 +3,9 @@
 The owner approved the exact reviewed change. GitHub shows a new PR as
 merge-base..head, which equals that reviewed diff while the reviewed base is
 the sole merge base with today's upstream, so the overlap becomes the PR's
-next update instead of a send-time refusal. Stacks and existing-PR updates
-keep the clean-merge gate, and failing to learn the merge fact is never
-relabelled as a conflict.
+next update instead of a send-time refusal. Existing-PR updates and sends to
+an explicit base keep the clean-merge gate, and failing to learn the merge
+fact is never relabelled as a conflict.
 """
 import hashlib
 import json
@@ -108,7 +108,7 @@ def test_reviewed_base_absent_from_upstream_still_refuses(histories):
   assert error.value.record_patch["last_submit_upstream_sha"] == shas["rewritten"]
 
 
-def test_stack_and_update_gate_still_raises_with_a_structured_code(histories):
+def test_update_gate_still_raises_with_a_structured_code(histories):
   repo, _upstream, shas = histories
   with pytest.raises(ContributionSubmitError) as error:
     git_ops._assert_merges_with_upstream(repo, "owner/repo", "fix/topic")
@@ -313,7 +313,7 @@ def test_a_clean_merge_after_upstream_took_part_of_the_topic_still_refuses(histo
   assert "not its only merge base" in error.value.message
   assert error.value.record_patch == {
     "last_submit_upstream_branch": "main", "last_submit_upstream_sha": upstream["sha"]}
-  # A stack layer or an existing-PR update keeps its clean-merge-only gate.
+  # An existing-PR update keeps its clean-merge-only gate.
   assert git_ops._assert_merges_with_upstream(repo, "owner/repo", "fix/partly-landed") == {
     "last_submit_upstream_branch": "main", "last_submit_upstream_sha": upstream["sha"]}
 
@@ -615,14 +615,8 @@ def direct_submit(monkeypatch, tmp_path, *, plan=None, **kwargs):
   assert not any(call[:2] == ("pr", "create") for call in gh_calls)
 
 
-def test_stack_layer_keeps_the_clean_merge_gate(monkeypatch, tmp_path):
-  direct_submit(monkeypatch, tmp_path, direct_base_branch="main",
-                plan={"stack": {"id": "demo", "position": 1, "total": 2, "base_branch": "main"}})
-
-
-def test_record_carrying_a_stack_keeps_the_gate_even_without_a_base_override(monkeypatch, tmp_path):
-  direct_submit(monkeypatch, tmp_path,
-                plan={"stack": {"id": "demo", "position": 1, "total": 2, "base_branch": "main"}})
+def test_a_send_to_an_explicit_base_keeps_the_clean_merge_gate(monkeypatch, tmp_path):
+  direct_submit(monkeypatch, tmp_path, direct_base_branch="main")
 
 
 def test_existing_pr_update_keeps_the_clean_merge_gate(monkeypatch, tmp_path):
@@ -736,15 +730,13 @@ def test_a_recovery_without_a_recorded_upstream_tip_records_no_overlap(monkeypat
 
 
 @pytest.mark.parametrize("kwargs", [
-  {"direct_base_branch": "main",
-   "plan": {"stack": {"id": "demo", "position": 1, "total": 2, "base_branch": "main"}}},
-  {"plan": {"stack": {"id": "demo", "position": 1, "total": 2, "base_branch": "main"}}},
+  {"direct_base_branch": "main"},
   {"direct_base_branch": "main", "expected_existing_pr_number": 42,
    "expected_existing_head_repository": "octocat/app-demo-1", "expected_existing_head_sha": "c" * 40,
    "plan": {"action": "pr_update", "pr_metadata": {
      "old_title": "Polish demo", "old_body": "## What\n\nPolishes the demo."}}},
-], ids=["stack-layer", "stack-record", "existing-pr-update"])
-def test_a_recovered_stack_or_update_records_no_overlap(monkeypatch, tmp_path, kwargs):
+], ids=["explicit-base", "existing-pr-update"])
+def test_a_recovered_explicit_base_send_or_update_records_no_overlap(monkeypatch, tmp_path, kwargs):
   """Only a new standalone PR may open over an overlap, so only it is rechecked."""
   git_calls, patch = recovered_submit(monkeypatch, tmp_path, **kwargs)
   assert not any(call[:1] == ("merge-tree",) for call in git_calls)

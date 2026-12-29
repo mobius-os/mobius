@@ -655,7 +655,7 @@ def _sweep_git_transfers(_context: StartupContext) -> None:
 
 def _sweep_contribution_git_scratch(_context: StartupContext) -> None:
   """Discard contribution Git scratch an earlier process left behind."""
-  from app.github_contribution_git import sweep_scratch_root
+  from app.server_git import sweep_scratch_root
 
   sweep_scratch_root()
 

@@ -120,7 +120,7 @@ def test_repair_push_card_pins_the_exact_commit_and_pushes_it_once(proposed):
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   # The Contribute card's own facts; the commit is pinned, not read out.
-  assert card["context"] == "A change" and card["changes"] == {"files": 1, "added": 3, "removed": 0}
+  assert card["context"] == "“A change”" and card["changes"] == {"files": 1, "added": 3, "removed": 0}
   assert not requests.shown_whole(card)
   assert card["github_identity"] == routes.repair_identity(row, attempt)
   assert refused(apply, db, principal, approval_id, intent) == 403  # not answered yet
@@ -259,7 +259,7 @@ def test_scope_card_records_the_owners_answer(removed):
   intent = scope_intent(row, item)
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
-  assert card["context"] == (f"A change\nTest files added: {', '.join(sorted(EXTRA))}\n"
+  assert card["context"] == (f"“A change”\nTest files added: {', '.join(sorted(EXTRA))}\n"
                              "Why: The independent review needs these exact test changes.")
   assert requests.shown_whole(card)
   answer(db, approval_id)
@@ -619,7 +619,7 @@ def test_verdict_card_quotes_the_exact_review_posts_it_once_and_the_merge_contin
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert card["prompt"] == f"Approve {ITEM['repo']}#{ITEM['number']} on GitHub"
-  assert f"Review, exactly as posted: {proposal['body']}" in card["context"]
+  assert requests.fact_line("Review, exactly as posted", proposal['body']) in card["context"]
   assert f"Then: {grants.VERDICT_MERGE_FOLLOWS}" in card["context"]
   # The owner reads all of what goes out in their name before ticking.
   assert requests.shown_whole(card) and card["changes"] == {"files": 2, "added": 5, "removed": 1}
@@ -646,7 +646,7 @@ def test_a_verdict_card_can_send_the_findings_as_a_plain_comment_instead(verdict
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert card["prompt"].startswith("Post a review comment on ") and "Then: " not in card["context"]
-  assert f"Review, exactly as posted: {proposal['comment_body']}" in card["context"]
+  assert requests.fact_line("Review, exactly as posted", proposal['comment_body']) in card["context"]
   answer(db, approval_id)
   result = apply(db, principal, approval_id, intent)
   assert posts == [("COMMENT", SHA, proposal["comment_body"])] and "next" not in result
@@ -806,15 +806,17 @@ def test_respond_card_quotes_every_reply_and_lets_the_helper_post_once(respond):
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert card["prompt"] == f"Post your prepared response on {ITEM['repo']}#{ITEM['number']}"
   assert card["context"] == (
-    "Fix the form\n"
+    "“Fix the form”\n"
     f"Screenshots added: after.png (The fixed form). {grants.SCREENSHOT_LINKS}\n"
     "Commits pushed: 1 to contributor/project, branch feature: Check for a missing value\n"
     # Contribute links the screenshot only once it is uploaded, so this reply is not claimed to go out verbatim.
-    "Reply in review thread 123, as posted with screenshot links: Fixed in ccccccc.\n\n"
-    "See ![after](screenshot:after.png)\n"
+    # A later line of a quoted value is marked, so it cannot pass for another fact.
+    "Reply in review thread 123, as posted with screenshot links: Fixed in ccccccc.\n│ \n"
+    "│ See ![after](screenshot:after.png)\n"
     "Comment, exactly as posted: Thanks for the review!\n"
-    "Description, exactly as posted: New description\n"
+    "Description: Replaced with the new text\n"
     "Asking: maya")
+  assert [link["label"] for link in card["links"]] == ["Read the new description"]
   assert requests.shown_whole(card) and card["changes"] == {"files": 1, "added": 3, "removed": 1}
   assert card["github_identity"]["digest"] == RESULT_DIGEST and card["github_identity"]["actor_id"] == "42"
   # Nothing to spend before the owner's tick.
@@ -1048,7 +1050,7 @@ def test_post_findings_card_quotes_the_exact_review_and_posts_it_once(findings):
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert card["prompt"] == f"Post a review comment on {ITEM['repo']}#{ITEM['number']}"
-  assert f"Review, exactly as posted: {words['body']}" in card["context"] and requests.shown_whole(card)
+  assert requests.fact_line("Review, exactly as posted", words['body']) in card["context"] and requests.shown_whole(card)
   assert card["github_identity"] == routes.post_findings_identity(row, routes.ChatPostFindings(**intent.payload))
   assert refused(apply, db, principal, approval_id, intent) == 403  # not answered yet
   answer(db, approval_id)
@@ -1133,7 +1135,8 @@ def test_post_it_anyway_card_saves_the_proposal_for_its_own_verdict_card_and_sen
   assert refused(apply, db, principal, approval_id, intent) == 409
   # Sending it is the verdict card, which quotes the proposal's exact words.
   verdict_id = ask(db, principal, verdict_intent(row, proposal))["approval_id"]
-  assert proposal["body"] in db.get(models.OwnerInputRequest, verdict_id).spec_json["context"]
+  assert requests.fact_line("Review, exactly as posted", proposal["body"]) in db.get(
+    models.OwnerInputRequest, verdict_id).spec_json["context"]
 
 
 def test_no_post_it_anyway_card_once_proposed_or_for_an_app_run(held_back):

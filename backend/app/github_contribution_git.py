@@ -2,24 +2,24 @@
 
 from __future__ import annotations
 
+import codecs
 import errno
 import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
-from contextlib import contextmanager
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable
 from urllib.parse import quote
 
 from app import app_git, github_auth
-from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError, push_gate_refused
 from app.github_contribution_contract import (
   BRANCH_NAME as _BRANCH_NAME,
@@ -30,6 +30,9 @@ from app.github_contribution_contract import (
   PUSH_TIMEOUT_SECONDS as _PUSH_TIMEOUT,
   SUBMIT_TIMEOUT_SECONDS as _SUBMIT_TIMEOUT,
   coauthor_trailer_required,
+)
+from app.server_git import (
+  ServerRepo, _git_env, _run_cmd, _scratch_home, _server_scratch, approved_account, scratch_root,
 )
 from app.terminal_output import readable_output
 
@@ -89,110 +92,26 @@ def _validate_branch(value: object) -> str:
   return branch
 
 
-# The only inherited variables any contribution command (or the pre-push
-# gate, which runs checkout code) sees: where programs live, locale, time,
-# temp space, what https needs to reach GitHub, and the repository gate's own
-# MOBIUS_PREPUSH_* switches. Everything else, server
-# secrets and Git's own GIT_* settings and traces among it, is left out.
-_INHERITED_ENV = frozenset({
-  "PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR",
-  "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO",
-  "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
-  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY",
-  "https_proxy", "http_proxy", "no_proxy", "all_proxy",
-})
-# Command-scope config, exactly like ``-c``: it outranks the checkout's own
-# config and reaches nested repositories, so the programs local commands
-# would most often start (fsmonitor, hooks, ssh, credential helper) do not
-# run. The empty helper drops every helper configured so far.
-_INERT_CONFIG = (
-  ("core.fsmonitor", "false"), ("submodule.recurse", "false"),
-  ("core.hooksPath", "/dev/null"), ("core.sshCommand", "false"),
-  # A scratch borrows the checkout's objects; without this, its token-bearing
-  # fetch would start Git in the checkout to list the alternate's refs.
-  ("core.alternateRefsCommand", "true"),
-  ("credential.helper", ""),
-)
-# The one credential source, for commands that talk to GitHub.
-_GITHUB_CREDENTIAL_HELPER = ("credential.helper", "!gh auth git-credential")
-_NETWORK_GIT = frozenset({("fetch",), ("push",), ("ls-remote",)})
-# Contribution remotes are GitHub over https; other transports can run
-# programs, so they are refused.
-_ALLOWED_PROTOCOLS = "https"
-def _git_env(repo: Path, *, network: bool = False) -> dict:
-  """The one environment for every contribution Git and gh command.
+def assert_publication_account() -> None:
+  """Before a step of an approved publication: stop once another account is connected.
 
-  Global and system config are ignored, nothing prompts, only https transport
-  is allowed, and the commonest programs a checkout's config can name
-  (fsmonitor, hooks, credential helper, askpass, ssh, pager, editor) are
-  inert. GitHub credentials are present only for ``network`` commands, and
-  those never run in an agent-writable checkout: ``_git`` runs them in a
-  server-owned scratch repository and ``_gh`` outside any checkout. A local
-  command never carries credentials, though it can still run a program the
-  checkout names, such as a filter. ``_run_cmd`` also gives every command an
-  empty home.
+  Its writes already use the approved account's own token
+  (server_git.approved_account); this stops them early and in plain words.
+  Called before the write's own receipt phase is recorded, so a refusal here
+  sent nothing; an earlier write's receipt stays for its reconciliation.
   """
-  env = {
-    key: value for key, value in os.environ.items()
-    if key in _INHERITED_ENV or key.startswith(("LC_", "MOBIUS_PREPUSH_"))
-  }
-  config = _INERT_CONFIG + ((_GITHUB_CREDENTIAL_HELPER,) if network else ())
-  env.update(
-    GIT_CEILING_DIRECTORIES=str(repo.resolve().parent),
-    GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
-    GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never",
-    GIT_ASKPASS="/bin/false", SSH_ASKPASS="/bin/false",
-    GIT_PAGER="cat", GIT_EDITOR=":", GH_PROMPT_DISABLED="1",
-    GIT_ALLOW_PROTOCOL=_ALLOWED_PROTOCOLS, GIT_CONFIG_COUNT=str(len(config)),
-  )
-  for index, (name, value) in enumerate(config):
-    env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"] = name, value
-  if network:
-    token = github_auth.get_token()
-    if token:
-      env["GH_TOKEN"] = token
-    if github_auth.GH_AUTH_DIR.exists():
-      env["GH_CONFIG_DIR"] = str(github_auth.GH_AUTH_DIR)
-  return env
-
-
-@contextmanager
-def _scratch_home(env: dict) -> Iterator[dict]:
-  """``env`` with a fresh, empty home, removed afterwards.
-
-  The service account's home links gh's token store, so a program a command
-  starts must not find it there.
-  """
-  home = tempfile.mkdtemp(prefix="home-", dir=scratch_root())
-  try:
-    yield {**env, "HOME": home, "XDG_CONFIG_HOME": os.path.join(home, ".config")}
-  finally:
-    shutil.rmtree(home, ignore_errors=True)
-
-
-def _run_cmd(
-  argv: list[str], *,
-  cwd: Path,
-  check: bool = True,
-  timeout: int = _SUBMIT_TIMEOUT,
-  env: dict | None = None,
-  input_text: str | None = None,
-) -> subprocess.CompletedProcess:
-  with _scratch_home(env or _git_env(cwd)) as run_env:
-    proc = subprocess.run(
-      argv,
-      cwd=str(cwd),
-      capture_output=True,
-      text=True,
-      input=input_text,
-      timeout=timeout,
-      check=False,
-      env=run_env,
+  expected = approved_account.get()
+  if expected is not None and github_auth.connected_user_id() != expected[0]:
+    raise ContributionSubmitError(
+      "The connected GitHub account changed after this was approved, so nothing "
+      "more was sent. Review it again with the account you want to use.",
+      status_code=409,
+      code="github_account_changed",
     )
-  if check and proc.returncode != 0:
-    detail = (proc.stderr or proc.stdout or "command failed").strip()
-    raise ContributionSubmitError(detail[:600] or "GitHub command failed.")
-  return proc
+
+
+# The Git commands that talk to GitHub, and so get its credentials.
+_NETWORK_GIT = frozenset({("fetch",), ("push",), ("ls-remote",)})
 
 
 def _git(
@@ -211,48 +130,6 @@ def _git(
     timeout=timeout,
     env=_git_env(repo, network=args[:1] in _NETWORK_GIT),
   )
-
-
-def _scratch_parent() -> Path:
-  return Path(get_settings().data_dir) / "run" / "contribution-git"
-
-
-def sweep_scratch_root() -> None:
-  """Discard scratch directories a crashed process left behind.
-
-  Run at startup, before any contribution command can start.
-  """
-  shutil.rmtree(_scratch_parent(), ignore_errors=True)
-
-
-def scratch_root() -> Path:
-  """The one private parent of every scratch directory; cleared at startup."""
-  root = _scratch_parent()
-  root.mkdir(mode=0o700, parents=True, exist_ok=True)
-  root.chmod(0o700)
-  return root
-
-
-class ServerRepo(type(Path())):
-  """A repository the server created for one operation.
-
-  ``_git`` runs network commands in it directly; anything else is a
-  contribution checkout and gets a scratch repository. It lives under the
-  private ``scratch_root``, but code running as the same user could still
-  reach it.
-  """
-
-
-@contextmanager
-def _server_scratch(*, bare: bool = True) -> Iterator[ServerRepo]:
-  """A fresh repository the server creates, removed afterwards."""
-  root = ServerRepo(tempfile.mkdtemp(prefix="repo-", dir=scratch_root()))
-  try:
-    _run_cmd(["git", "init", "-q", *(("--bare",) if bare else ()), str(root)],
-             cwd=root, env=_git_env(root))
-    yield root
-  finally:
-    shutil.rmtree(root, ignore_errors=True)
 
 
 def _refs(repo: Path) -> dict[str, str]:
@@ -771,11 +648,11 @@ def publishes_to_target_repository(
 ) -> bool | None:
   """Whether a reviewed PR's branch is pushed to the target repository itself.
 
-  The reviewed commit is then published as-is: rewriting it would break a
-  stack's reviewed parent links or an existing PR's public history. Its author
-  and committer must already be the connected account. A fork publication
-  instead normalizes the one reviewed commit before push. ``None`` means the
-  push permission that decides it could not be read.
+  The reviewed commit is then published as-is: rewriting it would break an
+  existing PR's public history. Its author and committer must already be the
+  connected account. A fork publication instead normalizes the one reviewed
+  commit before push. ``None`` means the push permission that decides it could
+  not be read.
   """
   if existing_head_repository is not None:
     # A known PR's live head repository fixes the destination regardless of
@@ -831,6 +708,33 @@ def _upstream_default_branch(repo: Path, upstream_repo: str) -> str:
   return _validate_branch(branch)
 
 
+@dataclass(frozen=True)
+class PublicationTarget:
+  """Where a new pull request goes: its branch to the target repository itself or to the owner's fork,
+  and the branch it asks to merge into."""
+  to_target: bool
+  base_branch: str
+
+
+def publication_target(upstream_repo: str, login: str) -> PublicationTarget | None:
+  """The target of a new standalone pull request, read once for the owner's approval; ``None`` if unreadable.
+
+  Send then publishes exactly there (github_contributions._submit_prepared_pr)
+  instead of deciding again.
+  """
+  proc = _gh(Path("/"), "api", f"repos/{upstream_repo}",
+             "--jq", "[.permissions.push, .default_branch] | @json", check=False)
+  try:
+    push, base = json.loads(proc.stdout) if proc.returncode == 0 else (None, None)
+  except ValueError:
+    return None
+  if not isinstance(push, bool) or not isinstance(base, str) or not base:
+    return None
+  return PublicationTarget(bool(publishes_to_target_repository(
+    upstream_repo, login, direct_base=False, existing_head_repository=None, push_permission=lambda: push,
+  )), _validate_branch(base))
+
+
 def upstream_push_permission(repo: Path, upstream_repo: str) -> bool | None:
   """Read the connected account's push permission; ``None`` if unreadable."""
   proc = _gh(
@@ -860,13 +764,11 @@ def _has_upstream_push_permission(repo: Path, upstream_repo: str) -> bool:
 
 
 def _assert_upstream_push_permission(repo: Path, upstream_repo: str) -> None:
-  """True GitHub stacks need their base branches in the upstream repository."""
+  """A same-repository publication pushes its branch to the target itself."""
   if not _has_upstream_push_permission(repo, upstream_repo):
     raise ContributionSubmitError(
-      "GitHub only allows a PR to target a branch in its base repository. "
-      "This account cannot publish the upstream stack branches, so nothing "
-      "was sent. Submit these as independent PRs or use an account with "
-      "upstream push access."
+      f"This account cannot push branches to {upstream_repo}, so nothing was "
+      "sent. Use an account with push access there."
     )
 
 
@@ -919,181 +821,6 @@ def _authoritative_upstream_branch_sha(
       "GitHub returned an invalid branch commit. Nothing was pushed."
     )
   return actual_sha
-
-
-def _assert_upstream_branch_at(
-  repo: Path,
-  upstream_repo: str,
-  branch: str,
-  expected_sha: str,
-) -> None:
-  """Require an already-public stack parent to remain at its reviewed tip."""
-  branch = _validate_branch(branch)
-  if not _GIT_SHA.match(str(expected_sha or "")):
-    raise ContributionSubmitError(
-      "An existing PR stack parent has no valid reviewed commit. Leave "
-      "feedback so your agent can prepare the remaining layers again."
-    )
-  actual_sha = _upstream_branch_sha(repo, upstream_repo, branch)
-  if actual_sha is None:
-    raise ContributionSubmitError(
-      f"The existing stack base {branch} is no longer available upstream. "
-      "Nothing was sent; leave feedback so your agent can refresh the "
-      "remaining layers."
-    )
-  if actual_sha != expected_sha:
-    raise ContributionSubmitError(
-      f"The existing stack base {branch} changed after review. Nothing was "
-      "sent; leave feedback so your agent can refresh the remaining layers."
-    )
-
-
-def _assert_unprotected_landing_target(
-  repo: Path, upstream_repo: str, branch: str,
-) -> None:
-  """Atomic stack landing is deliberately limited to unprotected app refs.
-
-  The platform repository and any app that has opted into branch protection
-  keep GitHub's ordinary merge/queue path.  Admin bypass is not treated as
-  permission to skip those repository-owned invariants.
-  """
-  encoded = quote(_validate_branch(branch), safe="")
-  protection = _gh(
-    repo,
-    "api", f"repos/{upstream_repo}/branches/{encoded}/protection",
-    check=False,
-  )
-  protection_detail = (protection.stderr or protection.stdout or "").lower()
-  if protection.returncode == 0:
-    raise ContributionSubmitError(
-      f"{branch} is protected, so Contribute will not bypass its merge rules. "
-      "Use GitHub's normal merge or merge queue for this stack."
-    )
-  if "404" not in protection_detail and "not protected" not in protection_detail:
-    raise ContributionSubmitError(
-      f"Contribute could not verify that {branch} is safe for atomic landing. "
-      "Nothing was changed; try again after GitHub is reachable."
-    )
-
-  rules = _gh(
-    repo,
-    "api", f"repos/{upstream_repo}/rules/branches/{encoded}",
-    check=False,
-  )
-  if rules.returncode != 0:
-    raise ContributionSubmitError(
-      f"Contribute could not inspect the active rules for {branch}. Nothing "
-      "was changed; use GitHub's normal merge flow."
-    )
-  try:
-    active_rules = json.loads(rules.stdout or "[]")
-  except ValueError:
-    active_rules = None
-  if not isinstance(active_rules, list):
-    raise ContributionSubmitError(
-      f"Contribute could not understand the active rules for {branch}. "
-      "Nothing was changed; use GitHub's normal merge flow."
-    )
-  if active_rules:
-    raise ContributionSubmitError(
-      f"{branch} has repository rules, so Contribute will not bypass them. "
-      "Use GitHub's normal merge or merge queue for this stack."
-    )
-
-
-def _assert_pr_checks_green(
-  repo: Path,
-  *,
-  upstream_repo: str,
-  record: dict,
-  base_branch: str,
-  head_branch: str,
-) -> None:
-  number = record.get("number")
-  if not isinstance(number, int) or number <= 0:
-    raise ContributionSubmitError(
-      "A pull request in this stack has no verified GitHub number. Refresh "
-      "Contribute before landing it."
-    )
-  proc = _gh(
-    repo,
-    "pr", "view", str(number),
-    "-R", upstream_repo,
-    "--json",
-    "state,isDraft,baseRefName,headRefName,headRepositoryOwner,statusCheckRollup,url",
-    check=False,
-  )
-  if proc.returncode != 0:
-    raise ContributionSubmitError(
-      f"Contribute could not verify pull request #{number}. Nothing was "
-      "changed; refresh and try again."
-    )
-  try:
-    data = json.loads(proc.stdout or "{}")
-  except ValueError:
-    data = None
-  if not isinstance(data, dict):
-    raise ContributionSubmitError(
-      f"GitHub returned an invalid result for pull request #{number}."
-    )
-  owner = data.get("headRepositoryOwner")
-  owner_login = owner.get("login") if isinstance(owner, dict) else ""
-  upstream_owner = upstream_repo.split("/", 1)[0]
-  if (
-    data.get("state") != "OPEN"
-    or bool(data.get("isDraft"))
-    or data.get("baseRefName") != base_branch
-    or data.get("headRefName") != head_branch
-    or str(owner_login).lower() != upstream_owner.lower()
-  ):
-    raise ContributionSubmitError(
-      f"Pull request #{number} no longer matches the reviewed stack. Nothing "
-      "was changed; refresh Contribute before landing it."
-    )
-  expected_url = str(record.get("url") or "")
-  if expected_url and data.get("url") != expected_url:
-    raise ContributionSubmitError(
-      f"Pull request #{number} no longer matches its Contribute record."
-    )
-
-  checks = data.get("statusCheckRollup")
-  if not isinstance(checks, list) or not checks:
-    raise ContributionSubmitError(
-      f"Pull request #{number} has no completed CI checks yet. Nothing was "
-      "changed; wait for CI and try again."
-    )
-  unfinished = []
-  failed = []
-  for check in checks:
-    if not isinstance(check, dict):
-      failed.append("unknown check")
-      continue
-    name = str(check.get("name") or check.get("context") or "check")
-    if check.get("__typename") == "StatusContext":
-      state = str(check.get("state") or "").upper()
-      if state == "SUCCESS":
-        continue
-      if state in {"PENDING", "EXPECTED"}:
-        unfinished.append(name)
-      else:
-        failed.append(name)
-      continue
-    status = str(check.get("status") or "").upper()
-    conclusion = str(check.get("conclusion") or "").upper()
-    if status != "COMPLETED" or not conclusion:
-      unfinished.append(name)
-    elif conclusion not in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
-      failed.append(name)
-  if failed:
-    raise ContributionSubmitError(
-      f"Pull request #{number} has failing CI ({', '.join(failed[:3])}). "
-      "Nothing was changed."
-    )
-  if unfinished:
-    raise ContributionSubmitError(
-      f"Pull request #{number} still has CI running ({', '.join(unfinished[:3])}). "
-      "Nothing was changed; try again when it is green."
-    )
 
 
 def fetch_upstream_head(
@@ -1294,7 +1021,7 @@ def _upstream_conflict_error(merge: UpstreamMerge) -> ContributionSubmitError:
 def _assert_merges_with_upstream(
   repo: Path, upstream_repo: str, branch: str,
 ) -> dict:
-  """Refuse a branch that conflicts with today's upstream (stacks, updates)."""
+  """Refuse a branch that conflicts with today's upstream (updates)."""
   merge = inspect_upstream_merge(repo, upstream_repo, branch)
   if merge.conflicts:
     raise _upstream_conflict_error(merge)
@@ -1308,13 +1035,12 @@ def opens_new_standalone_pr(
   """Whether publishing ``plan`` opens a new PR against the default branch.
 
   Only such a PR may open over an upstream overlap, and only it is shown by
-  GitHub as ``merge-base..head``. A stack layer or an existing PR's update
-  must still merge cleanly before anything is pushed.
+  GitHub as ``merge-base..head``. An existing PR's update must still merge
+  cleanly before anything is pushed.
   """
   return (
     existing_pr_number is None
     and direct_base is None
-    and not isinstance(plan.get("stack"), dict)
     and plan.get("action") == "pr"
   )
 
@@ -1356,7 +1082,7 @@ def upstream_merge_for_new_pr(
   which Send records only once the PR is open, so Contribute and agents see
   that it needs upstream merged in (GitHub runs no PR workflows while it
   conflicts). Clean or not, a reviewed base that is not the sole merge base
-  refuses. Stacks and existing-PR updates keep ``_assert_merges_with_upstream``.
+  refuses. Existing-PR updates keep ``_assert_merges_with_upstream``.
   """
   merge = inspect_upstream_merge(repo, upstream_repo, branch)
   try:
@@ -1435,6 +1161,181 @@ def _reviewed_branch_diff(repo: Path, base_sha: str, head_sha: str) -> bytes:
       "Git could not compute the reviewed branch diff."
     )
   return diff
+
+
+# What an owner approving a publication is shown of its changes, read from the
+# reviewed base and head objects in the review checkout and never from a
+# record: a record's stats, paths and patches are written by the app.
+MAX_SHOWN_FILES = 1000
+PATCH_PAGE_CHARS = 60_000
+_RAW_STATUS = {"A": "added", "D": "deleted", "M": "modified", "T": "type_changed"}
+# Flags that keep a checkout's own diff settings (drivers, renames, prefixes) out of what is shown.
+# --text: whether a file is binary is decided by its content (_binary_blobs),
+# never by attributes the checkout or its .git folder could set to hide a patch.
+_SHOWN_DIFF = ("diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-relative",
+               "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/")
+# Git's own test: a NUL byte in a file's first 8000 bytes makes it binary.
+_BINARY_PROBE = 8000
+_NULL_OID = "0" * 40
+
+
+def _read_git(repo: Path, *args: str | bytes) -> bytes:
+  """One local, read-only Git command's raw output; a failure refuses in the route's words."""
+  try:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                          timeout=_SUBMIT_TIMEOUT, check=False, env=app_git._git_env(repo, read_only=True))
+  except (OSError, subprocess.SubprocessError) as exc:
+    raise ContributionSubmitError("Git could not read the reviewed changes.") from exc
+  if proc.returncode != 0:
+    raise ContributionSubmitError("Git could not read the reviewed changes.")
+  return proc.stdout
+
+
+def _binary_blobs(repo: Path, oids: set[str]) -> tuple[set[str], dict[str, int]]:
+  """(the blobs that cannot be shown as text, every blob's size), streaming each blob.
+
+  A blob that is not valid UTF-8 counts too: shown with stand-in characters,
+  two different contents could read the same."""
+  binary, sizes = set(), {}
+  if not oids:
+    return binary, sizes
+  proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=app_git._git_env(repo, read_only=True))
+  # A killed Git reads as cut short below, so a stuck one refuses instead of hanging the request.
+  watchdog = threading.Timer(_SUBMIT_TIMEOUT, proc.kill)
+  watchdog.start()
+  try:
+    for asked in sorted(oids):
+      # One object at a time: cat-file answers each line before reading the next.
+      proc.stdin.write(f"{asked}\n".encode())
+      proc.stdin.flush()
+      oid, kind, size = proc.stdout.readline().decode().split()
+      size = int(size)
+      sizes[oid] = size
+      left, probe, text = size + 1, b"", codecs.getincrementaldecoder("utf-8")()
+      while left:
+        chunk = proc.stdout.read(min(left, 1 << 16))
+        if not chunk:
+          raise ValueError("cut short")
+        if len(probe) < _BINARY_PROBE:
+          probe += chunk[:_BINARY_PROBE - len(probe)]
+        left -= len(chunk)
+        if text is not None:
+          try:
+            # The last byte read is the newline cat-file adds, not the blob's.
+            text.decode(chunk, final=not left)
+          except UnicodeDecodeError:
+            text = None
+      if kind != "blob" or b"\0" in probe or text is None:
+        binary.add(oid)
+  except (OSError, ValueError) as exc:
+    raise ContributionSubmitError("Git could not read the reviewed changes.") from exc
+  finally:
+    watchdog.cancel()
+    proc.kill()
+    proc.wait()
+  return binary, sizes
+
+
+def _shown_path(raw: bytes) -> str:
+  """A changed file's name as the owner reads it; refuses one that would show as another name."""
+  try:
+    path = raw.decode()
+  except UnicodeDecodeError:
+    path = ""
+  # Control and invisible formatting characters (a line or paragraph break, a direction change).
+  if not path or any(unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"} for char in path):
+    raise ContributionSubmitError(
+      f"This change has a file whose name cannot be shown as it is: {ascii(raw)[1:]}. Ask the agent to rename it.",
+      code="unreadable_file_name")
+  return path
+
+
+def _changed_entries(repo: Path, base: str, head: str, only: str | None = None) -> list[dict]:
+  """Every changed file, or just the one named ``only``, whose contents alone are then read."""
+  raw = _read_git(repo, *_SHOWN_DIFF, "--raw", "-z", "--no-abbrev", base, head).split(b"\0")
+  counts = _read_git(repo, *_SHOWN_DIFF, "--numstat", "-z", base, head).split(b"\0")
+  entries = []
+  # --raw -z: ":<old mode> <new mode> <old oid> <new oid> <status>" then the path.
+  for meta, path in zip(raw[0::2], raw[1::2]):
+    if not meta.startswith(b":") or (only is not None and path != only.encode("utf-8", "replace")):
+      continue
+    old_mode, new_mode, old_oid, new_oid, status = meta[1:].decode().split(" ")
+    entries.append({"raw_path": path, "path": _shown_path(path),
+                    "status": _RAW_STATUS.get(status[:1], "modified"),
+                    "submodule": "160000" in (old_mode, new_mode),
+                    "blobs": [oid for oid in (old_oid, new_oid) if oid != _NULL_OID],
+                    "blob": old_oid if status.startswith("D") else new_oid})
+  # --numstat -z: "<added>\t<removed>\t<path>".
+  by_path = {}
+  for line in counts:
+    added, _, rest = line.partition(b"\t")
+    removed, _, path = rest.partition(b"\t")
+    if path:
+      by_path[path] = (added, removed)
+  binary, sizes = _binary_blobs(repo, {oid for entry in entries if not entry["submodule"] for oid in entry["blobs"]})
+  for entry in entries:
+    added, removed = by_path.get(entry["raw_path"], (b"-", b"-"))
+    entry["binary"] = not entry["submodule"] and any(oid in binary for oid in entry["blobs"])
+    entry["size"] = sizes.get(entry["blob"])
+    if not entry["binary"] and not entry["submodule"] and added == b"-":
+      # --numstat honours attributes even with --text: count the text patch itself.
+      patch = _file_patch(repo, base, head, entry["raw_path"])
+      hunks = patch[patch.find("\n@@"):].split("\n") if "\n@@" in patch else []
+      added = str(sum(line.startswith("+") for line in hunks)).encode()
+      removed = str(sum(line.startswith("-") for line in hunks)).encode()
+    entry["added"] = None if entry["binary"] or added == b"-" else int(added)
+    entry["removed"] = None if entry["binary"] or removed == b"-" else int(removed)
+  return entries
+
+
+def _file_patch(repo: Path, base: str, head: str, raw_path: bytes) -> str:
+  # Both contents are valid UTF-8 (_binary_blobs); only Git's own copy of a
+  # function name after "@@", cut to a byte length, can end inside a character.
+  return _read_git(repo, *_SHOWN_DIFF, base, head, "--", b":(literal)" + raw_path).decode("utf-8", "replace")
+
+
+def reviewed_changes(repo: Path, base_sha: object, head_sha: object) -> list[dict]:
+  """Every file the reviewed commits change, by path.
+
+  Each entry has the path, its status (added, deleted, modified,
+  type_changed), the added and removed line counts (None for a binary file),
+  ``binary`` with the blob's ``size`` in bytes, and ``submodule``. A rename
+  shows as a deletion and an addition.
+  """
+  base = _resolve_reviewed_commit(repo, base_sha, "base sha")
+  head = _resolve_reviewed_commit(repo, head_sha, "head sha")
+  entries = _changed_entries(repo, base, head)
+  if len(entries) > MAX_SHOWN_FILES:
+    raise ContributionSubmitError(
+      f"This change touches more than {MAX_SHOWN_FILES} files, too many to show for approval. "
+      "Ask the agent to split it.", code="changes_too_large")
+  shown = [{"path": entry["path"], "status": entry["status"], "added": entry["added"],
+            "removed": entry["removed"], "binary": entry["binary"], "submodule": entry["submodule"],
+            **({"size": entry["size"]} if entry["binary"] else {})} for entry in entries]
+  return sorted(shown, key=lambda entry: entry["path"])
+
+
+def reviewed_file_patch(repo: Path, base_sha: object, head_sha: object, path: str, page: int) -> dict:
+  """One page of one changed file's patch, as Git shows it between the reviewed base and head.
+
+  ``path`` must name a changed file exactly as ``reviewed_changes`` lists it.
+  A binary file or a submodule has no text to show: its entry says so.
+  """
+  base = _resolve_reviewed_commit(repo, base_sha, "base sha")
+  head = _resolve_reviewed_commit(repo, head_sha, "head sha")
+  entry = next((entry for entry in _changed_entries(repo, base, head, only=path) if entry["path"] == path), None)
+  if entry is None:
+    raise ContributionSubmitError("That file is not part of the reviewed changes.", code="not_changed")
+  if entry["binary"] or entry["submodule"]:
+    return {"path": path, "page": 1, "pages": 1, "patch": None}
+  patch = _file_patch(repo, base, head, entry["raw_path"])
+  pages = max(1, -(-len(patch) // PATCH_PAGE_CHARS))
+  if not 1 <= page <= pages:
+    raise ContributionSubmitError("That page of the patch does not exist.", code="not_changed")
+  start = (page - 1) * PATCH_PAGE_CHARS
+  return {"path": path, "page": page, "pages": pages, "patch": patch[start:start + PATCH_PAGE_CHARS]}
 
 
 def _assert_fresh(

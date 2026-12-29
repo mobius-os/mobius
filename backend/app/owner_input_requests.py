@@ -249,10 +249,17 @@ def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
 # What a GitHub approval says it will send or allow, in the platform's own
 # labels (routes/contribution_owner_grants), whenever it was asked.
 _SENDS_RE = re.compile(
-  r"^(Asking|Note, exactly as posted|Review, exactly as posted|Test files added|Screenshots added|Commits pushed"
+  r"^(Asking|Follow-ups|Note, exactly as posted|Review, exactly as posted|Test files added|Screenshots added|Commits pushed"
   r"|(?:Comment|Reply in review thread \d+|Description), (?:exactly as posted|as posted with screenshot links)"
   r"|Title, exactly as posted): ",
   re.MULTILINE)
+
+
+def fact_line(label: str, value: str) -> str:
+  """One fact of an approval's context. A value may hold a whole message: its
+  later lines are marked, so text written into it cannot pass for another
+  fact (nor for one of the labels ``_SENDS_RE`` reads)."""
+  return f"{label}: " + "\n│ ".join(value.splitlines())
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
@@ -514,9 +521,14 @@ def find_open(db: Session, chat_id: str, ref: str) -> models.OwnerInputRequest:
 def _require_distinct_prompt(
   db: Session, chat_id: str, spec: dict[str, Any], *, except_id: str | None,
 ) -> None:
-  """Two open requests with one prompt would read as one question to the owner."""
+  """Two open requests with one prompt would read as one question to the owner.
+
+  A GitHub approval's prompt names the action, and its context opens with the
+  pull request's title: two new pull requests on one project share the prompt.
+  """
+  read = ("prompt", "context") if spec.get("platform_status") else ("prompt",)
   for row in open_requests(db, chat_id, for_agent=True):
-    if row.id != except_id and (row.spec_json or {}).get("prompt") == spec["prompt"]:
+    if row.id != except_id and all((row.spec_json or {}).get(part) == spec.get(part) for part in read):
       raise RequestError(
         f"the open request {row.key!r} already asks this; revise it or reword this one"
       )

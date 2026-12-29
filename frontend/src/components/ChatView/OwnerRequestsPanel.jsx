@@ -693,8 +693,8 @@ export function checklistHead({ checklist, disabled, onTick }) {
   )
 }
 
-// A bare yes says itself; any other wording is what the tick chooses, and is
-// shown, with its explanation, before the owner ticks it.
+// A bare yes says itself, and its explanation waits under Details; any other
+// wording is what the tick chooses, and is shown before the owner ticks it.
 const PLAIN_YES = /^(approve|yes)( this exact action)?$/i
 
 /**
@@ -712,7 +712,6 @@ export function checklistEntry(props) {
   const option = approvingOption(request)
   const yes = shownOptionLabel(option.label).label
   const { prompt, links } = linkedPrompt(request)
-  const means = [PLAIN_YES.test(yes) ? '' : yes, option.description].filter(Boolean).join('. ')
   return (
     <>
       <div id={textId}>
@@ -721,7 +720,7 @@ export function checklistEntry(props) {
           title: <StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} />,
           titleId: `${textId}-title`,
           tag: checklistNote(entry),
-          description: means && `Approving means: ${means}`,
+          description: PLAIN_YES.test(yes) ? undefined : yes,
           descriptionId: `${textId}-means`,
           number: '',
           role: 'checkbox',

@@ -1976,6 +1976,15 @@ export const api = {
       }),
       'Could not confirm this request',
     ),
+    // One page of one changed file's patch in a publication, read from Git
+    // for the owner alone; 409 owner_grant_changed once the record
+    // the sheet or card pins has changed.
+    publishChanges: async (payload, options = {}) => jsonOrThrow(
+      await apiFetch('/owner-grants/publish-changes', {
+        ...options, method: 'POST', body: JSON.stringify(payload),
+      }),
+      'Could not load the changes',
+    ),
   },
   sharedFolders: {
     list: () => apiFetch('/shared-folders'),

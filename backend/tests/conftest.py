@@ -285,8 +285,8 @@ def allow_local_test_remotes(monkeypatch):
   need local remotes opt in, so the rest of the suite would catch production
   code that relied on local transport.
   """
-  from app import github_contribution_git
-  monkeypatch.setattr(github_contribution_git, "_ALLOWED_PROTOCOLS", "https:file")
+  from app import server_git
+  monkeypatch.setattr(server_git, "_ALLOWED_PROTOCOLS", "https:file")
 
 
 @pytest.fixture(autouse=True)
@@ -844,3 +844,12 @@ def service_catalogue_snapshot(monkeypatch):
   provider._publish_catalogue(declaration)
   yield
   providers._model_registry_cache.pop("mobius", None)
+
+
+@pytest.fixture(autouse=True)
+def _publication_target(monkeypatch):
+  """No test asks GitHub where a new pull request goes: a fork, into ``main``, unless the test says otherwise."""
+  from app import github_contribution_git
+  from app.routes import github
+  monkeypatch.setattr(
+    github, "publication_target", lambda *_args: github_contribution_git.PublicationTarget(False, "main"))
