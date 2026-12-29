@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react'
 import { Plus } from '@openai/apps-sdk-ui/components/Icon'
 import { apiFetch } from '../../api/client.js'
-import { commandPath, removalOf } from '../../lib/devices.js'
+import { commandPath, pairingExpired, removalOf } from '../../lib/devices.js'
 import DeviceRow from './DeviceRow.jsx'
 import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
@@ -44,10 +44,10 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
     setPairings(current => ({ ...current, [id]: pairing }))
   }, replace ? 'Couldn’t make a new pairing command.' : 'Couldn’t show the pairing command.')
 
-  // An unpaired device's row opens on its command; a paired one no longer needs it.
+  // An unpaired device's row opens on a command that still works; a paired one no longer needs it.
   const expanded = hosts.items.find(host => host.id === expandedId)
   useEffect(() => {
-    if (expanded && !expanded.paired && !pairings[expanded.id]) showPairing(expanded.id)
+    if (expanded && !expanded.paired && (!pairings[expanded.id] || pairingExpired(pairings[expanded.id]))) showPairing(expanded.id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expanded?.id, expanded?.paired])
 
@@ -147,7 +147,7 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
           {hosts.items.map(host => (
             <DeviceRow key={host.id} host={host} expanded={expandedId === host.id}
               onToggle={() => setExpandedId(current => current === host.id ? null : host.id)}
-              tails={tails} pairing={pairings[host.id] || null} locked={locked} pending={pending}
+              tails={tails} pairing={pairingExpired(pairings[host.id]) ? null : pairings[host.id] || null} locked={locked} pending={pending}
               updateResult={updates[host.id] || null}
               onStop={command => stop(host, command)} onUpdate={() => update(host)} onRemove={() => remove(host)}
               onRename={name => rename(host, name)} onReplacePairing={() => showPairing(host.id, true)} />

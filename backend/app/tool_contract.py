@@ -729,7 +729,7 @@ TOOL_DEFINITIONS = {
       "foreground and instead takes the owner to Settings, focused on section "
       "id ai-providers, "
       "background-agents, customization (colors and layout, and whether the "
-      "agent may change Möbius itself), devices (paired computers and "
+      "agent may change Möbius itself), devices (paired devices and "
       "Möbius-to-Möbius access), github, google (Gmail, Calendar and "
       "Drive), keys, "
       "models, mobius-account (the Möbius "

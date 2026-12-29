@@ -636,7 +636,7 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
   await notify_owner_async(
     db, owner_id,
     title=f"@{handle} offered you access to their Möbius",
-    body=f"Accept in Settings › Devices to add it to your machines ({access}).",
+    body=f"Accept in Settings › Devices to add it to your devices ({access}).",
     source_type="system", source_id=record["id"],
     target=DEVICES_TARGET, tag=f"connect-offer:{record['id']}",
   )

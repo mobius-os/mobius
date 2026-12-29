@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react'
 import { apiFetch } from '../../api/client.js'
 import { formatLimit, outputPage, outputPath, relativeAge } from '../../lib/devices.js'
-import { serverRefusal } from './useKeyedActions.js'
+import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 
@@ -61,7 +61,7 @@ function OutputPager({ host, command }) {
         const loaded = outputPage(await response.json(), cursor)
         if (!canceled) { setPage(loaded); setState('ready') }
       } catch (cause) {
-        if (!canceled) { setError(cause.message || 'Couldn’t load this output page.'); setState('error') }
+        if (!canceled) { setError(failureMessage(cause, 'Couldn’t load this output page.')); setState('error') }
       }
     })()
     return () => { canceled = true }

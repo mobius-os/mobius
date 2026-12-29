@@ -12,7 +12,7 @@ export const SETTINGS_SECTIONS = Object.freeze([
   'background-agents',
   // Colors and layout, and "Let the agent change Möbius itself".
   'customization',
-  // Whole sub-pages: Agents and apps › Devices (paired computers, and other
+  // Whole sub-pages: Agents and apps › Devices (paired devices, and other
   // Möbius that can control this one), and Accounts › Shared Möbius.
   'devices',
   'github',

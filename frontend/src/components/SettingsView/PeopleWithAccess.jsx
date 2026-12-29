@@ -106,13 +106,17 @@ export default function PeopleWithAccess({ grants, action, confirm }) {
     putGrant(grant)
   }, 'Couldn’t confirm the invitation was added. Check the list before trying again.')
 
-  const setFullAccess = (grant, enabled) => run(`full:${grant.id}`, async () => {
-    const response = await apiFetch(`${ENDPOINT}/${encodeURIComponent(grant.id)}`, { method: 'PATCH', ...json({ full_access: enabled }) })
-    if (!response.ok) throw await serverRefusal(response)
-    const updated = (await response.json())?.grant
-    if (updated?.id !== grant.id || updated.full_access !== enabled) throw new Error('Unexpected response')
-    putGrant(updated)
-  }, 'Couldn’t confirm the Full access change. Check the list before trying again.')
+  const setFullAccess = async (grant, enabled) => {
+    const name = grant.recipient_handle || grant.label
+    if (enabled && !await confirm({ title: `Give ${name} full access?`, message: FULL_ACCESS_NOTE, confirmLabel: 'Give full access' })) return
+    run(`full:${grant.id}`, async () => {
+      const response = await apiFetch(`${ENDPOINT}/${encodeURIComponent(grant.id)}`, { method: 'PATCH', ...json({ full_access: enabled }) })
+      if (!response.ok) throw await serverRefusal(response)
+      const updated = (await response.json())?.grant
+      if (updated?.id !== grant.id || updated.full_access !== enabled) throw new Error('Unexpected response')
+      putGrant(updated)
+    }, 'Couldn’t confirm the Full access change. Check the list before trying again.')
+  }
 
   const revoke = async (grant, ask) => {
     const name = grant.recipient_handle || grant.label

@@ -7,8 +7,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import {
-  appendTail, connectionLine, connectionStopped, deviceLine, devicesSummary, grantLine, grantReady,
-  offersFullAccess, offersNeedingYou, outputPage, removalOf, runnerUpdateFeedback, sentOfferNotice,
+  addressHost, appendTail, connectionLine, connectionStopped, deviceLine, devicesSummary, grantLine, grantReady,
+  offersFullAccess, offersNeedingYou, outputPage, pairingExpired, removalOf, runnerUpdateFeedback, sentOfferNotice,
   sharedSummary, shownGrants, unreadInvitations,
 } from '../devices.js'
 import { DevicesSummary, SharedMobiusSummary } from '../../components/SettingsView/DevicesSummary.jsx'
@@ -24,6 +24,19 @@ test('a device line says what it is doing, or when it was last seen', () => {
   assert.equal(deviceLine({ paired: true, online: true, platform: 'linux' }, NOW), 'Linux · Online')
   assert.equal(deviceLine({ paired: true, online: false, last_seen: NOW - 3 * 3600 }, NOW), 'Offline · last seen 3h ago')
   assert.equal(deviceLine({ paired: true, online: false }, NOW), 'Offline')
+})
+
+test('a pairing command is shown again only while it still works', () => {
+  assert.equal(pairingExpired({ expires_at: NOW + 1 }, NOW), false)
+  assert.equal(pairingExpired({ expires_at: NOW }, NOW), true)
+  assert.equal(pairingExpired({}, NOW), false)
+  assert.equal(pairingExpired(undefined, NOW), false)
+})
+
+test('an address the directory got wrong is shown as it came', () => {
+  assert.equal(addressHost('https://robin.example.com'), 'robin.example.com')
+  assert.equal(addressHost('robin'), 'robin')
+  assert.equal(addressHost(null), '')
 })
 
 test('the overview counts devices and what needs the owner, never ordinary states', () => {

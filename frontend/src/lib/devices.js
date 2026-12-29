@@ -41,6 +41,16 @@ export function deviceLine(host, now) {
   return [platformLabel(host.platform), state].filter(Boolean).join(' · ')
 }
 
+/** Whether a pairing command shown earlier has stopped working since. */
+export function pairingExpired(pairing, now = Date.now() / 1000) {
+  return Boolean(pairing?.expires_at) && pairing.expires_at <= now
+}
+
+/** The host of a Möbius address from the directory, or the text as it came. */
+export function addressHost(origin) {
+  try { return new URL(origin).host } catch { return String(origin || '') }
+}
+
 /** The Devices row on the Settings overview. */
 export function devicesSummary(hosts) {
   if (!hosts.length) return 'Let agents work on your other devices'

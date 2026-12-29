@@ -5,6 +5,7 @@
    recipient never has to wait for its owner. */
 import { Globe } from '@openai/apps-sdk-ui/components/Icon'
 import { apiFetch } from '../../api/client.js'
+import { addressHost } from '../../lib/devices.js'
 import { serverRefusal } from './useKeyedActions.js'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
@@ -54,7 +55,7 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
               <span className="settings-item__icon" aria-hidden="true"><Globe width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title" title={instance.name}>{instance.name}</span>
-                <span className="settings-item__sub settings-item__sub--wrap">{invited ? 'Invitation from' : 'Shared by'} {instance.owner_handle} · {new URL(instance.origin).host}</span>
+                <span className="settings-item__sub settings-item__sub--wrap">{invited ? 'Invitation from' : 'Shared by'} {instance.owner_handle} · {addressHost(instance.origin)}</span>
               </span>
               <span className="settings-item__trail">
                 {invited && instance.unread && <button type="button" className={BUTTON} disabled={locked} onClick={() => respond(instance, 'later')}>Not now</button>}

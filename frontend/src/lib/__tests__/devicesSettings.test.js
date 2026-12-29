@@ -95,3 +95,21 @@ test('people who sign in are a link away, on Shared Möbius', { skip }, async ()
   await access.getByRole('button', { name: 'Shared Möbius' }).click()
   await page.getByRole('heading', { name: 'People with access' }).waitFor()
 })
+
+test('Full access is given only once the owner confirms it', { skip }, async () => {
+  const page = await open({ settings: 'shared-mobius' }, PHONE)
+  const changes = async () => (await connectReads(page)).filter(request => request.startsWith('PATCH '))
+  const full = page.getByRole('switch', { name: 'Full access for morgan-demo' })
+
+  await full.click()
+  const dialog = page.getByRole('alertdialog', { name: 'Give morgan-demo full access?' })
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await dialog.waitFor({ state: 'detached' })
+  assert.deepEqual(await changes(), [])
+  assert.equal(await full.getAttribute('aria-checked'), 'false')
+
+  await full.click()
+  await dialog.getByRole('button', { name: 'Give full access' }).click()
+  await dialog.waitFor({ state: 'detached' })
+  assert.deepEqual(await changes(), ['PATCH /api/connect/browser-access/g_morgan_000000000000000001'])
+})

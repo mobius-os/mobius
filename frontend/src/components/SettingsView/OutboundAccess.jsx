@@ -92,7 +92,7 @@ function SentOffer({ offer, disabled, withdrawing, onWithdraw }) {
   )
 }
 
-function Connection({ connection, locked, pending, agentSupported, access, onRevoke }) {
+function Connection({ connection, locked, pending, agentSupported, access, onFullAccess, onRevoke }) {
   const stopped = connectionStopped(connection)
   const revoking = pending.includes(`revoke:${connection.id}`)
   const reconnecting = pending.includes(`reconnect:${connection.id}`)
@@ -108,7 +108,7 @@ function Connection({ connection, locked, pending, agentSupported, access, onRev
           <label className="devices-switch">
             Full access
             <Switch className="settings-switch" checked={connection.agent} aria-label={`Full access for ${connection.label}`}
-              disabled={locked || pending.includes(`agent:${connection.id}`)} onCheckedChange={value => access.setFullAccess(connection, value)} />
+              disabled={locked || pending.includes(`agent:${connection.id}`)} onCheckedChange={value => onFullAccess(connection, value)} />
           </label>
         )}
         {stopped && (
@@ -132,6 +132,13 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
   const agentSupported = outbound.data?.agent_access === true
   const sent = offers.data?.sent || []
   const offersPaused = offers.status !== 'ready'
+  const setFullAccess = async (connection, enabled) => {
+    if (enabled && !await confirm({
+      title: `Give ${connection.label} full access?`, message: 'It can also use this Möbius as your agents do, with owner-level authority.',
+      confirmLabel: 'Give full access',
+    })) return
+    access.setFullAccess(connection, enabled)
+  }
   const revoke = async connection => {
     if (!await confirm({
       title: connection.online ? `Revoke ${connection.label}’s access?` : `Remove ${connection.label}?`,
@@ -164,7 +171,7 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
         ))}
         {outbound.items.map(connection => (
           <Connection key={connection.id} connection={connection} locked={locked} pending={pending}
-            agentSupported={agentSupported} access={access} onRevoke={revoke} />
+            agentSupported={agentSupported} access={access} onFullAccess={setFullAccess} onRevoke={revoke} />
         ))}
         {!giving && !sent.length && !outbound.items.length && (
           <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">{shown ? 'No one else has access to your Möbius.' : outbound.status === 'failed' ? outbound.error?.message : 'Loading…'}</span></div>
