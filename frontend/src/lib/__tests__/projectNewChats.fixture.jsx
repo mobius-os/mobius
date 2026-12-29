@@ -9,7 +9,9 @@
 // `/new` or `/clear` asked the shell for. `?old=1` is an owner's Möbius from before
 // New chat named its chats. `window.server` holds the chats, starting with
 // `window.startWith`; the member's list waits for `window.releaseList()` when
-// `window.holdList` is set. `window.leave()` and `window.enter()` close and open
+// `window.holdList` is set, and with `window.unreachable` it can't be read, as
+// while the owner's Möbius restarts: `window.refresh()` reads it again, as any
+// message sent does. `window.leave()` and `window.enter()` close and open
 // the project on the same page. All invented.
 import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -59,6 +61,7 @@ window.fetch = async (input, options = {}) => {
   if (path.endsWith('/model-prefs')) return json({ selected_agent: { provider: 'claude', model: 'claude-opus-5-6' } })
   if (/\/(guest-)?chats$/.test(path)) {
     if (post) return create(body.id, body.title)
+    if (window.unreachable) return json({ detail: 'The owner’s Möbius could not be reached.' }, 502)
     if (window.holdList) await new Promise(done => lists.push(done))
     return json([...server.chats])
   }
@@ -82,6 +85,7 @@ window.fetch = async (input, options = {}) => {
 }
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+window.refresh = () => client.invalidateQueries()
 const { api, jsonOrThrow } = await import('../../api/client.js')
 
 const noPins = new Set()
