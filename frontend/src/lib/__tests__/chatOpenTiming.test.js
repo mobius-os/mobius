@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { SLOW_CHAT_OPEN_MS, createChatOpenTimer, observeEntries } from '../chatOpenTiming.js'
+import {
+  SLOW_CHAT_OPEN_MS, createChatOpenTimer, createReplayableTimer, observeEntries,
+} from '../chatOpenTiming.js'
 
 // `restored` lists the chats the page load put on screen; null leaves the
 // shell's startup routing unfinished.
@@ -536,4 +538,41 @@ test('a chat that shows its empty or error screen at once drops what was waiting
   failed.timer.transcriptShown('broken')
   failed.paint(32_500)
   assert.deepEqual(failed.sent.map(r => [r.chat_id, r.opened_by, r.shown_ms]), [['broken', 'pane', 2500]])
+})
+
+test('calls held until the timer arrived are timed from when they happened', () => {
+  let clock = 0
+  const paints = []
+  const sent = []
+  const timer = createReplayableTimer({
+    now: () => clock,
+    isHidden: () => false,
+    afterPaint: callback => paints.push(callback),
+    navigationTiming: () => null,
+    send: report => { sent.push(report) },
+  })
+  const paint = ms => { clock = ms; paints.splice(0).forEach(callback => callback()) }
+  // The timer's chunk arrives at 3 seconds. Before that the page load restored
+  // two chats, a navigation began, and one chat even showed its transcript.
+  clock = 3000
+  timer.replay([
+    { method: 'pageRestored', args: [['boot', 'early']], at: 300 },
+    { method: 'viewStarted', args: ['boot'], at: 400 },
+    { method: 'viewStarted', args: ['early'], at: 450 },
+    { method: 'routeChanged', args: ['p2', 'next'], at: 1000 },
+    { method: 'transcriptShown', args: ['early'], at: 2600 },
+  ])
+  clock = 3100
+  timer.viewStarted('next')
+  clock = 3200
+  timer.transcriptShown('boot')
+  paint(3300)
+  clock = 4000
+  timer.transcriptShown('next')
+  paint(4016)
+  // 'early' was painted long before anyone could measure it.
+  assert.deepEqual(sent.map(r => [r.chat_id, r.opened_by, r.shown_ms, r.view_started_ms]), [
+    ['boot', 'page load', 3300, 400],
+    ['next', 'navigation', 3016, 2100],
+  ])
 })

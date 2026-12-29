@@ -179,7 +179,7 @@ import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import {
   noteChatOpeningSettled, noteChatTranscriptGone, noteChatTranscriptShown, noteChatViewStarted,
   noteChatViewStopped,
-} from '../../lib/chatOpenTiming.js'
+} from '../../lib/chatOpenNotes.js'
 import {
   focusComposerElement,
   placeCaretAtTextEnd,

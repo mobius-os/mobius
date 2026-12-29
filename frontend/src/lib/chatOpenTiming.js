@@ -333,13 +333,42 @@ export function observeEntries(type, onEntry, Observer = globalThis.PerformanceO
 // Any page without the surfaces it reads (a server render, a test's stand-in
 // window, an old browser) simply has no timer: timing must never be the reason
 // a shell module fails to load.
-function createBrowserTimer() {
-  if (typeof window === 'undefined' || typeof document === 'undefined'
-    || typeof document.addEventListener !== 'function'
-    || typeof performance?.now !== 'function'
+/**
+ * createChatOpenTimer plus `replay(calls)`, which runs calls the shell made
+ * before the timer existed ({ method, args, at }; see chatOpenNotes.js) as if
+ * each happened at `at`. A transcript shown back then was painted long ago, so
+ * that opening's end is unknown and it is not reported.
+ */
+export function createReplayableTimer({ now, afterPaint, ...surfaces }) {
+  let replayingAt = null
+  const timer = createChatOpenTimer({
+    ...surfaces,
+    now: () => replayingAt ?? now(),
+    afterPaint: callback => { if (replayingAt == null) afterPaint(callback) },
+  })
+  return {
+    ...timer,
+    replay(calls) {
+      for (const { method, args, at } of calls) {
+        replayingAt = at
+        try { timer[method](...args) } catch { /* telemetry only */ }
+      }
+      replayingAt = null
+    },
+  }
+}
+
+/**
+ * The page's timer, or null where the browser cannot time openings. The shell
+ * reaches it through chatOpenNotes.js, which loads this module after the
+ * first-paint code and replays what happened before.
+ */
+export function startChatOpenTimer() {
+  if (typeof document === 'undefined' || typeof performance === 'undefined'
+    || typeof performance.now !== 'function'
     || typeof requestAnimationFrame !== 'function') return null
   const observers = []
-  const timer = createChatOpenTimer({
+  const timer = createReplayableTimer({
     now: () => performance.now(),
     isHidden: () => document.visibilityState === 'hidden',
     afterPaint: callback => requestAnimationFrame(() => setTimeout(callback, 0)),
@@ -349,11 +378,8 @@ function createBrowserTimer() {
       for (const { observer, onEntry } of observers) observer.takeRecords().forEach(onEntry)
     },
   })
-  document.addEventListener('visibilitychange', () => {
-    timer.noteVisibility(document.visibilityState === 'hidden')
-  })
   // Chrome keeps the page's visibility history, including any hidden spell
-  // before this module ran.
+  // before the shell's entry code ran (chatOpenNotes.js hears the rest).
   for (const entry of performance.getEntriesByType?.('visibility-state') || []) {
     if (entry.name === 'hidden') timer.noteVisibility(true, entry.startTime)
   }
@@ -365,45 +391,4 @@ function createBrowserTimer() {
   watch('resource', entry => timer.noteResource(entry))
   if (watch('longtask', entry => timer.noteLongTask(entry))) timer.markLongTasksSupported()
   return timer
-}
-
-let browserTimer = null
-try { browserTimer = createBrowserTimer() } catch { browserTimer = null }
-
-function withTimer(note) {
-  if (!browserTimer) return
-  try { note(browserTimer) } catch { /* telemetry only */ }
-}
-
-export function noteChatShellRequested() {
-  withTimer(timer => timer.shellRequested())
-}
-
-// `listChatIds` is read only when there is a timer, inside its guard.
-export function noteChatPageRestored(listChatIds) {
-  withTimer(timer => timer.pageRestored(listChatIds()))
-}
-
-export function noteChatRouteChanged(paneId, chatId) {
-  withTimer(timer => timer.routeChanged(paneId, chatId))
-}
-
-export function noteChatViewStarted(chatId) {
-  withTimer(timer => timer.viewStarted(chatId))
-}
-
-export function noteChatViewStopped(chatId) {
-  withTimer(timer => timer.viewStopped(chatId))
-}
-
-export function noteChatOpeningSettled(chatId) {
-  withTimer(timer => timer.openingSettled(chatId))
-}
-
-export function noteChatTranscriptShown(chatId, details) {
-  withTimer(timer => timer.transcriptShown(chatId, details))
-}
-
-export function noteChatTranscriptGone(chatId) {
-  withTimer(timer => timer.transcriptGone(chatId))
 }

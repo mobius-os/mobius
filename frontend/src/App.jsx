@@ -28,7 +28,7 @@ import { DATA_FLOOR_COPY, refusesOldData } from './lib/dataFloor.js'
 import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
 import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
-import { noteChatShellRequested } from './lib/chatOpenTiming.js'
+import { noteChatShellRequested } from './lib/chatOpenNotes.js'
 
 // These flows are mutually exclusive. Keep setup, login, the full shell, and
 // the opaque embed out of one another's startup path; first boot should not
