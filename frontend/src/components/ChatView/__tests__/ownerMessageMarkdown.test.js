@@ -62,7 +62,9 @@ const formatted = [
 test('owner messages use the same Markdown formatting as replies apart from typed spacing', () => {
   const owner = elementAt(render({ role: 'user', id: 'u', content: formatted }), 'md-blocks')
   const reply = elementAt(render({ role: 'assistant', id: 'a', content: formatted }), 'md-blocks')
-  assert.equal(owner.replace(/<div class="md-owner-blank-lines"[^>]*><\/div>/g, ''), reply)
+  // Only a reply's quote, usually a draft to send, has a copy button.
+  assert.equal(owner.replace(/<div class="md-owner-blank-lines"[^>]*><\/div>/g, ''),
+    reply.replace(/<button[^>]*aria-label="Copy text".*?<\/button>/g, ''))
   assert.match(owner, /<strong>Kanban<\/strong>/)
   assert.match(owner, /<ol class="md-list"/)
   assert.match(owner, /class="md-inline-code">--accent</)

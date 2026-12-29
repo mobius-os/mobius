@@ -2313,6 +2313,11 @@ ignores the field and shows the count as unread, and its answer has no
 `kind`, so an app can send `kind` without checking the version. A report's
 kind applies with its count: a stale report changes neither.
 
+Tapping an updates count opens the app with the intent `updates`, delivered as
+a `moebius:app-intent` message like any other; handle it to show what is
+waiting. An app that ignores it just opens, as every app does for an unread
+count.
+
 Report from wherever the count actually changes. If items can arrive while the
 app is closed, report from the app's service or job (with its `APP_TOKEN`), not
 only from the open frame. An app token can only set its own badge.
