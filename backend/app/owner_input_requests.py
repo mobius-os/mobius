@@ -256,9 +256,11 @@ _SENDS_RE = re.compile(
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
-  """Whether the owner must see all of a request's context before a tick: a
-  GitHub approval that sends or allows something of its own."""
-  return bool(spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or ""))
+  """Whether the owner must see all of a request's context before a tick: an
+  installed app's approval (app_approvals), or a GitHub approval that sends or
+  allows something of its own."""
+  return bool(spec.get("app_approval")
+              or (spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or "")))
 
 
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1089,6 +1091,24 @@ def _forget_changed(session: Session, transaction) -> None:
   # A rolled-back unit of work changed nothing.
   if transaction.parent is None:
     session.info.pop(_CHANGED_CHATS, None)
+
+
+def owner_approved(row: models.OwnerInputRequest) -> bool:
+  """Whether the owner chose this approval's first option, at the wording it has now."""
+  return (row.status == "answered" and row.answered_by in OWNER_APPROVERS
+          and row.answered_revision == row.revision and (row.answer_json or {}).get("selected") == ["0"])
+
+
+def stage_approval_spent(db: Session, row: models.OwnerInputRequest) -> bool:
+  """Use an answered approval once, in the caller's transaction; False when it already was.
+
+  The conditional write decides a race. A caller commits it before the action
+  it allows, so a lost response can never start that action a second time.
+  """
+  return db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_(None)).update(
+      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False) == 1
 
 
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
@@ -2451,7 +2471,8 @@ def stage_owner_answers(
   text or files is refused, so a reply never rides along with a grant. A participant other
   than the owner (``owner`` False) may answer only a question, and a
   shared-browser guest (``guest``, the submission's grant lineage) never
-  answers an edit mode request: it decides an installation setting. ``files``
+  answers an edit mode request, which decides an installation setting, nor an
+  approval used as the owner's own word: an app's or a GitHub action's. ``files``
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
   secret takes none.
@@ -2530,8 +2551,8 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid("a secret is entered through its own sealed form")
   if not owner and kind != QUESTION:
     raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
-  if guest and kind == EDIT_MODE:
-    raise AnswerInvalid("only the installation owner answers an edit_mode request")
+  if guest and (kind == EDIT_MODE or row.spec_json.get("app_approval") or row.spec_json.get("platform_status")):
+    raise AnswerInvalid(f"only the installation owner answers this {kind} request")
   if kind in _CHOICE_KINDS and len(selected) > 1:
     raise AnswerInvalid(f"{row.key!r}: {article(kind)} {kind} request takes exactly one option")
   if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):
