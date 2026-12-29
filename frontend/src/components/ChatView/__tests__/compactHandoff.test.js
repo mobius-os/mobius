@@ -164,7 +164,8 @@ test('helper, condition and resource handoffs all use the established bordered W
     { resourcePause: { pause: { kind: 'model_capacity' } }, handoff: { kind: 'recovery' }, onRevealRecovery: () => {} },
   ]) {
     const html = render(h(WaitingChip, props))
-    assert.match(html, /class="chat__wait-card"/)
+    assert.match(html, /class="chat__wait-card( chat__wait-card--action)?"/)
+    assert.equal(html.includes('chat__wait-card--action'), html.includes('class="chat__wait-action"'))
     assert.match(html, /class="chat__wait-summary"/)
     assert.match(html, /aria-expanded="false"/)
     assert.doesNotMatch(html, /class="chat__handoff|Next move and details/)
