@@ -299,10 +299,24 @@ test('a tap beside the menu closes it as the finger lifts and never becomes a ta
   assert.ok(app.menu(), 'lifting the finger that opened the menu leaves it open')
   assert.equal(opener.prevented, false)
   assert.equal(outsidePress(app.tabButton('chat:c'), { pointerType: 'touch' }).stopped, true)
+  deliver(window, 'touchstart', {})
+  deliver(window, 'pointerup', {})
+  assert.ok(app.menu(), 'the lift is settled by its touchend, which can still stop the tap')
   const lift = cancelable({ type: 'touchend' })
   deliver(window, 'touchend', lift)
   assert.equal(lift.prevented, true)
   assert.ok(!app.menu(), 'the menu is closed')
+})
+
+test('a pen that sends no touch events closes the menu as it lifts, and its click goes nowhere', () => {
+  const app = shell()
+  app.rightClick('chat:a')
+  assert.equal(outsidePress(app.tabButton('chat:c'), { pointerType: 'pen' }).stopped, true)
+  deliver(window, 'pointerup', {})
+  assert.ok(!app.menu(), 'the menu is closed')
+  const click = cancelable({ detail: 1 })
+  deliver(window, 'click', click)
+  assert.ok(click.prevented && click.stopped)
 })
 
 test('a swipe beside the menu closes it once the browser takes the finger to scroll', () => {

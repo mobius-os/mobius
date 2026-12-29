@@ -11,6 +11,8 @@
 import { HOLD_HAPTIC_ENTER_MS } from './logoHoldMachine.js'
 
 const TARGET_ATTRIBUTE = 'data-hold-target'
+// Two fingers can hold two items; the page stays in its hold state for both.
+let activeHolds = 0
 
 // The hold's own long press: nobody else may cancel this `contextmenu`.
 export function isHoldLongPress(event) {
@@ -35,11 +37,13 @@ export function pulseHold(source) {
   source.append(target)
   // index.css keeps the menu opening under the finger, and icons, from being
   // hit instead of the target.
+  activeHolds += 1
   document.documentElement.setAttribute('data-touch-hold', '')
 
   return () => {
     target.remove()
     source.style.position = previousPosition
-    document.documentElement.removeAttribute('data-touch-hold')
+    activeHolds -= 1
+    if (!activeHolds) document.documentElement.removeAttribute('data-touch-hold')
   }
 }

@@ -563,7 +563,7 @@ export default function useWorkspaceDrag({
             }
             if (intent === 'workspace') arm()
             else {
-              // Not a way this item can move: the press goes back to scrolling.
+              // Not a way this item can move: the press ends here.
               cancelled = true
               cleanup({ suppressClick: leftMenu })
             }

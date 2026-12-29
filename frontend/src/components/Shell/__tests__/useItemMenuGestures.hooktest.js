@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { renderHook } from '../../ChatView/hooks/__tests__/react-hook-shim.mjs'
 import useItemMenuGestures from '../../Drawer/useItemMenuGestures.js'
 import { holdDocument, holdHost } from './holdPulseDom.mjs'
+import { pulseHold } from '../holdPulse.js'
 import { HELD_MOVE_PX, PRESS_HOLD_MS, PRE_HOLD_MOVE_PX } from '../dragController.js'
 
 function harness(t) {
@@ -222,4 +223,18 @@ test('unmounting cancels a pending hold', t => {
   h.unmount()
   h.advance(PRESS_HOLD_MS)
   assert.equal(h.opened.length, 0)
+})
+
+test('two fingers holding two items keep the page in its hold state until both lift', t => {
+  const previous = { document: globalThis.document, getComputedStyle: globalThis.getComputedStyle }
+  t.after(() => Object.assign(globalThis, previous))
+  globalThis.document = holdDocument()
+  globalThis.getComputedStyle = () => ({ position: 'relative' })
+  const item = () => ({ ...holdHost(), style: {} })
+  const root = globalThis.document.documentElement
+  const [endFirst, endSecond] = [pulseHold(item()), pulseHold(item())]
+  endFirst()
+  assert.equal(root.hasAttribute('data-touch-hold'), true)
+  endSecond()
+  assert.equal(root.hasAttribute('data-touch-hold'), false)
 })

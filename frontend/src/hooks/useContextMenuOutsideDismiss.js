@@ -35,7 +35,8 @@ export default function useContextMenuOutsideDismiss({
   useEffect(() => {
     if (!open) return undefined
     let active = true
-    let touching = false
+    let lifting = false
+    let sendsTouch = false
 
     function dismissFromOutsidePointer(event) {
       if (menuRef.current?.contains(event.target)) return
@@ -45,14 +46,30 @@ export default function useContextMenuOutsideDismiss({
       if (event.pointerType === 'mouse') {
         swallowPressClick()
         onDismiss()
-      } else touching = true
+      } else {
+        lifting = true
+        sendsTouch = false
+      }
+    }
+
+    function noteTouch() {
+      sendsTouch = true
+    }
+
+    // A pen on a computer sends no touch events: its lift is all there is, and
+    // the click it makes is a mouse's.
+    function finishPen() {
+      if (!lifting || sendsTouch) return
+      lifting = false
+      swallowPressClick()
+      onDismiss()
     }
 
     // A touch closes the menu as it lifts, while cancelling its touchend can
     // still keep the browser from turning it into a tap on whatever is there.
     function finishTouch(event) {
-      if (!touching) return
-      touching = false
+      if (!lifting) return
+      lifting = false
       if (event.type === 'touchend') event.preventDefault()
       onDismiss()
     }
@@ -69,12 +86,16 @@ export default function useContextMenuOutsideDismiss({
     // On window, so a menu's press is settled before any document listener
     // (the drag controller's, for one) can start something with it.
     window.addEventListener('pointerdown', dismissFromOutsidePointer, true)
+    window.addEventListener('touchstart', noteTouch, { capture: true, passive: true })
+    window.addEventListener('pointerup', finishPen, true)
     window.addEventListener('touchend', finishTouch, { capture: true, passive: false })
     window.addEventListener('pointercancel', finishTouch, true)
     window.addEventListener('blur', dismissFromFrameFocus, true)
     return () => {
       active = false
       window.removeEventListener('pointerdown', dismissFromOutsidePointer, true)
+      window.removeEventListener('touchstart', noteTouch, true)
+      window.removeEventListener('pointerup', finishPen, true)
       window.removeEventListener('touchend', finishTouch, true)
       window.removeEventListener('pointercancel', finishTouch, true)
       window.removeEventListener('blur', dismissFromFrameFocus, true)
