@@ -1,5 +1,5 @@
 {
-  "about": "Calls that stay on screen when a finished reply folds its work, and calls that fold. The shell (activityGrouping.staysOutsideReplyFold) and the saved-reply projection (chat_transcript._stands_alone) must agree, or other steps stay on screen with them once a reply is saved. Read by tests on both sides.",
+  "about": "Calls that stay on screen when a finished reply folds its work, and calls that fold. The shell (activityGrouping.staysOutsideReplyFold) and the saved-reply projection (chat_transcript.stands_alone) must agree, or other steps stay on screen with them once a reply is saved. Read by tests on both sides.",
   "stand_alone": [
     {"tool": "mcp__mobius_connector_4_gmail__send_message", "input": "{}", "status": "failed"},
     {"tool": "mcp__mobius_connector_4_gmail__send_message", "input": "{}", "output": "{\"isError\":true}"},

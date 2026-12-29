@@ -48,20 +48,16 @@ so a retry gets the same membership back instead of a spent invitation.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import hmac
 import logging
-import re
 import secrets
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from slowapi import Limiter
@@ -69,8 +65,10 @@ from sqlalchemy import and_, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import agent_relay, auth, models, project_guest_chats, remote_project_access, settled
-from app.config import get_settings
+from app import (
+  agent_relay, auth, handle_delivery, models, project_guest_chats, remote_project_access,
+  sealed_secrets, settled,
+)
 from app.database import SessionLocal, get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control, reject_cross_site,
@@ -93,18 +91,13 @@ router = APIRouter(prefix="/api/project-invites", tags=["project-invites"])
 FORMAT = "mobius-project-invite-v1"
 Role = Literal["viewer", "editor", "maintainer"]
 SECRET_RE = r"^[A-Za-z0-9_-]{43}$"
-HOST_RE = r"^[a-z0-9]([a-z0-9.-]{0,250})(:\d{1,5})?$"
 # Unanswered invitations one sender may have waiting here, so nobody can
 # crowd out everyone else's. Counted over the invitation lifetime by arrival,
 # never by the expiry the sender reports.
 MAX_PENDING_PER_SENDER = 10
 # An invitation with less time left than this is refused on arrival.
 MIN_INVITE_LIFETIME = timedelta(hours=1)
-# The receiver makes two bounded outbound calls (directory, then /check)
-# before answering a delivery, so one delivery may take longer than either;
-# all deliveries of one invitation share one overall budget.
-DELIVERY_TIMEOUT_S = 30.0
-DELIVERY_BUDGET_S = 45.0
+# Delivery's budgets live in handle_delivery, shared with chat invitations.
 PEER_TIMEOUT_S = 12.0
 # An open Projects list is read every minute, and again on each focus or
 # change; a sender is asked about one invitation no more often than this.
@@ -195,22 +188,15 @@ class RedeemedAccess(PeerAnswer):
 
 # -- sealing ---------------------------------------------------------------
 
-def _fernet() -> Fernet:
-  material = f"mobius-received-project-invite-v1:{get_settings().secret_key}".encode()
-  return Fernet(base64.urlsafe_b64encode(hashlib.sha256(material).digest()))
+_SEALED = "mobius-received-project-invite-v1"
 
 
 def _seal(value: str) -> str:
-  return _fernet().encrypt(value.encode()).decode()
+  return sealed_secrets.seal(_SEALED, value)
 
 
 def _unseal(value: str | None) -> str | None:
-  if not value:
-    return None
-  try:
-    return _fernet().decrypt(value.encode()).decode()
-  except (InvalidToken, ValueError):
-    return None
+  return sealed_secrets.unseal(_SEALED, value)
 
 
 # -- helpers ---------------------------------------------------------------
@@ -236,22 +222,9 @@ def _peer_detail(response: httpx.Response) -> str | None:
 
 def parse_invite_url(url: str) -> tuple[str, str]:
   """Return ``(host, secret)`` from a Project invitation link, or raise 422."""
-  try:
-    parsed = urlsplit(url)
-    host = (parsed.netloc or "").lower()
-  except ValueError as exc:
-    raise HTTPException(422, "That is not a project invitation.") from exc
-  if (
-    parsed.scheme != "https"
-    or parsed.path != "/project-invite"
-    or parsed.query
-    or parsed.username
-    or parsed.password
-    or not re.fullmatch(HOST_RE, host)
-    or not re.fullmatch(SECRET_RE, parsed.fragment or "")
-  ):
-    raise HTTPException(422, "That is not a project invitation.")
-  return host, parsed.fragment
+  return handle_delivery.parse_invite_url(
+    url, path="/project-invite", refusal="That is not a project invitation.",
+  )
 
 
 def _view(row: models.ReceivedProjectInvite, now: datetime) -> dict[str, Any]:
@@ -304,24 +277,10 @@ async def send_handle_invite(
     )
   if handle == sender:
     raise HTTPException(400, "That’s your own @handle.")
-  hosts = await resolve_handle_hosts(db, owner.id, handle)
-  if hosts is None:
-    raise HTTPException(
-      409, "Sign in to your Möbius account in Settings › Accounts › Möbius to invite people by @handle.",
-    )
-  hosts = [host.lower() for host in hosts if re.fullmatch(HOST_RE, host.lower())][:5]
-  if not hosts:
-    raise HTTPException(404, f"@{handle} doesn’t have a Möbius online right now.")
+  hosts = await handle_delivery.invitee_hosts(db, owner.id, handle, resolve_handle_hosts)
 
   invite = _issue_project_invite(db, project, f"@{handle}", kind="handle")
   envelope = {"format": FORMAT, "from_handle": sender, "invite_url": invite["join_url"]}
-  delivered_to = None
-  # A host that may hold the invitation although it never said so: one whose
-  # answer was lost, or one still being asked if this request is cancelled.
-  unconfirmed = None
-  holders = set()  # every host that has it, or may
-  in_flight = None
-  refusal = None
 
   def tie_to_place(hosts: set[str]) -> None:
     """Whoever uses the invitation does so from one of ``hosts``. When that is
@@ -337,40 +296,23 @@ async def send_handle_invite(
     ).update({models.ProjectInvite.accepted_member_id: place.id if place else None}, synchronize_session=False)
     db.commit()
 
-  deadline = time.monotonic() + DELIVERY_BUDGET_S
+  sent = handle_delivery.Delivery()
   try:
-    for host in hosts:
+    await handle_delivery.deliver_to_first(
+      hosts, lambda host, timeout: _deliver(host, envelope, timeout), sent,
       # It can be used before the delivery answers: /inbox keeps it first.
-      tie_to_place(holders | {host})
-      # /inbox stores each invitation once, so asking again after a lost
-      # answer is safe and settles whether the first delivery landed.
-      outcome = None
-      for _attempt in range(2):
-        remaining = deadline - time.monotonic()
-        if remaining <= 1:
-          break
-        in_flight = host
-        outcome, detail = await _deliver(host, envelope, min(DELIVERY_TIMEOUT_S, remaining))
-        in_flight = None
-        if outcome != "unknown":
-          break
-        unconfirmed = unconfirmed or host
-        holders.add(host)
-      if outcome == "delivered":
-        delivered_to = host
-        holders.add(host)
-        break
-      if outcome == "refused":
-        refusal = detail or refusal
+      before_each=lambda host: tie_to_place(sent.holders | {host}),
+    )
   finally:
-    if delivered_to is None and unconfirmed is None and in_flight is None:
+    if not sent.may_have_landed:
       # The secret provably never reached anyone else; retire the row now
       # rather than leaving an unusable pending invitation in the panel.
       row = db.get(models.ProjectInvite, invite["id"])
       if row is not None:
         row.revoked_at = now_naive_utc()
         db.commit()
-  tie_to_place(holders)
+  tie_to_place(sent.holders)
+  delivered_to, unconfirmed, refusal = sent.delivered_to, sent.unconfirmed, sent.refusal
   if delivered_to is not None:
     # The invitation they have now is the one that counts.
     if withdraw_handle_invites(db, project.id, invite["invitee_name"], before=invite["created_at"]):

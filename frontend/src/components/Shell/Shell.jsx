@@ -2397,6 +2397,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     closeDrawer,
     openDrawer,
   ])
+  // The list the sidebar is asked to show. A fresh object asks again.
+  const [drawerListRequest, setDrawerListRequest] = useState(null)
+  // Open the sidebar on its Shared list, for a notice about an invitation
+  // waiting there. A project in front takes the sidebar's place on a wide
+  // screen, so it steps back to Projects first.
+  const openSharedChatsRef = useRef(null)
+  openSharedChatsRef.current = () => {
+    if (projectFocus) navTo('projects')
+    setDrawerListRequest({ tab: 'shared' })
+    if (!(persistentDrawer ? desktopSidebarOpen : drawerOpen)) handleToggleNavigation()
+  }
+  useEffect(() => {
+    if (bootRouteApplied && deepLink?.drawer === 'shared') openSharedChatsRef.current()
+  }, [bootRouteApplied])
   useWorkspaceDrag({
     contentElRef,
     sceneInputsRef,
@@ -3181,6 +3195,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (target?.view === 'projects') {
       navToRef.current('projects')
+    } else if (target?.view === 'shared-chats') {
+      openSharedChatsRef.current()
     }
   }, [openAppWithIntent, openProjectTarget, openSettingsSection, requestComposer])
 
@@ -3575,6 +3591,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
     } else if (ev.type === 'project_invites_changed') {
       void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
+    } else if (ev.type === 'chat_invites_changed') {
+      // The Shared list's received part (receivedChatsQuery), if it was opened.
+      void queryClient.invalidateQueries({ queryKey: ['chat-invites'] })
     } else if (ev.type === 'project_file_changed') {
       const projectId = ev.projectId == null ? null : String(ev.projectId)
       if (projectId) {
@@ -5504,6 +5523,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
       <Drawer
         open={navigationOpen}
+        listRequest={drawerListRequest}
         onInternalNav={handleChatInternalNav}
         persistent={persistentDrawer}
         width={desktopSidebarWidth}

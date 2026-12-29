@@ -2,6 +2,7 @@ import { trayHelpers } from './goalHelpers.js'
 import NewChatLayers from '../AppExtras/NewChatLayers.jsx'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
+import { ChatGuestContext } from './chatGuestContext.js'
 import { DraftContext } from './draftContext.js'
 import { ChatReaderContext } from './chatReaderContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
@@ -26,6 +27,7 @@ import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
 import {
   lazy,
   startTransition,
+  Suspense,
   useState,
   useRef,
   useEffect,
@@ -142,6 +144,9 @@ import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
 import HelperPanelHost from './HelperPanelHost.jsx'
+import { useChatListRowFacts } from '../../hooks/chatListQuery.js'
+import { chatPeople, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
+import { embeddedSystemStreamWanted, runtimeReadMergesQueue } from './embeddedSystemStream.js'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply, { ReplyFooter } from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
@@ -332,6 +337,7 @@ import './ChatView.css'
 // Cards above the chat box that only a `/btw` question or a large upload opens.
 const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
 const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
+const SharedChatPeopleLine = lazy(() => import('./SharedChatPeopleLine.jsx'))
 
 
 const STOP_RETRY_DELAYS_MS = [0, 250, 700, 1200]
@@ -475,6 +481,9 @@ export default function ChatView({
   // follow them: a project member's own chat that they pay for carries
   // `chat:lifecycle` (condense, switch provider) and `chat:usage`.
   embedOperations = null,
+  // Who is looking, for a shared chat's author labels (chatPeople.js): the
+  // owner here, or a guest's `{ role: 'guest', handle }` in their session.
+  viewer = OWNER_VIEWER,
   // An embedded project chat greets like a new Möbius chat (ChatEmbed)
   // rather than opening on an app's bare composer.
   embedGreeting = false,
@@ -856,6 +865,18 @@ export default function ChatView({
   // stream event all replace it whole; unlike pending_question_id it never
   // bars the composer.
   const [ownerRequests, setOwnerRequests] = useState(() => ownerRequestsOf(cached))
+  // A shared chat's guest (chatPeople.js `viewer`): they answer the agent's
+  // questions, but approvals, secrets, restarts, the Goal and helpers'
+  // conversations stay the owner's, so none of their controls are offered.
+  const guestViewer = viewer?.role === 'guest'
+  // Whether other people write in this chat (the viewer is a guest, or the
+  // owner shares it): their waiting messages reach this view only through
+  // runtime reads (refreshRuntimeState). Set below once the list is known.
+  const sharedQueueRef = useRef(guestViewer)
+  const shownOwnerRequests = useMemo(
+    () => guestViewer ? ownerRequests.filter(request => request?.kind === 'question') : ownerRequests,
+    [guestViewer, ownerRequests],
+  )
   // The block's site, served with the requests: the latest reply that no
   // longer runs (finished or parked).
   const [ownerBlockRunId, setOwnerBlockRunId] = useState(() => ownerEnvelope(cached)?.block_run_id ?? null)
@@ -883,7 +904,11 @@ export default function ChatView({
   // request missing from an accepted one is closed: an older or a
   // disagreeing equal version is refused (false). Data with no envelope
   // carries no owner projection.
+  // A guest is offered Stop only for a turn guests alone started; every
+  // detail and runtime read says so (`guest_may_stop`).
+  const [guestMayStop, setGuestMayStop] = useState(() => !!cached?.guest_may_stop)
   const applyOwnerProjection = useCallback(data => {
+    if (data && typeof data.guest_may_stop === 'boolean') setGuestMayStop(data.guest_may_stop)
     const envelope = ownerEnvelope(data)
     if (!envelope) return true
     const previous = ownerProjectionRef.current
@@ -2071,8 +2096,13 @@ export default function ChatView({
       })
       // Don't let the fallback poll add/clobber the queue while a turn is live
       // (localAuthoritative, above) — the optimistic queue + confirmQueued
-      // own it during a turn; hydrate only when the stream is dead.
-      if (!localAuthoritative) {
+      // own it during a turn; hydrate only when the stream is dead, or in a
+      // shared chat (embeddedSystemStream.js runtimeReadMergesQueue).
+      if (runtimeReadMergesQueue({
+        localAuthoritative,
+        sharedChat: sharedQueueRef.current,
+        stopInFlight: handlingStopRef.current,
+      })) {
         pendingQueue.hydrate(serverPending, { revision: data.pending_revision })
       }
       // A question closes SSE replay by design: nothing can arrive before the
@@ -6174,7 +6204,9 @@ export default function ChatView({
   // visible in the tray but do not expose an inert fast-forward button.
   // A held queue reads the same to everyone viewing the chat; only the owner
   // may send it (the server refuses a shared-browser guest).
-  const sharedGuest = isSharedBrowserAuth()
+  // A shared browser's guest, or a shared chat's guest: the held queue is the
+  // owner's to send either way.
+  const sharedGuest = isSharedBrowserAuth() || guestViewer
   const queueHeld = queueAwaitsOwnerSend({
     turnActive, pendingMessages: pendingQueue.pendingMessages,
   })
@@ -6738,14 +6770,16 @@ export default function ChatView({
       advanceChatRunSignal(previous, 'chat_run_reconcile')
     ))
   }, [])
-  // Embedded chats do not have Shell's process stream. Subscribe only while
-  // an open Goal or enabled limit park is waiting (and through its observed run),
-  // rather than holding one permanent SSE connection per retained app iframe.
+  // Embedded chats do not have Shell's process stream (embeddedSystemStream.js
+  // says when one listens; a shared chat's guest always does).
   useSystemEventStream(handleEmbeddedRunEvent, {
-    enabled: !!(
-      embedded
-      && (goalAwaitsChanges(goalPresentation) || (autoResumeEnabled && pendingLimitPark && pendingLimitCheckAt) || embeddedRunActive)
-    ),
+    enabled: embeddedSystemStreamWanted({
+      embedded,
+      guestViewer,
+      goalWaiting: goalAwaitsChanges(goalPresentation),
+      limitParkArmed: !!(autoResumeEnabled && pendingLimitPark && pendingLimitCheckAt),
+      runActive: embeddedRunActive,
+    }),
     onOpen: handleEmbeddedStreamOpen,
   })
   const limitResetElapsed = resetDeadlineState(pendingLimitCheckAt).elapsed
@@ -6807,7 +6841,7 @@ export default function ChatView({
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
   const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
   // Muted questions are still open but no longer ask for the owner's attention.
-  const ownerRequestsNeedOwner = ownerRequests.some(request => !request?.muted) && !ownerRequestsHidden
+  const ownerRequestsNeedOwner = shownOwnerRequests.some(request => !request?.muted) && !ownerRequestsHidden
   const ownerRequestOffscreen = useOffscreenNudge(
     scrollRef, !hidden && ownerRequestsNeedOwner, ownerRequestEl,
   )
@@ -7056,8 +7090,8 @@ export default function ChatView({
   const questionPending = questionFollowHandoff != null
   const ownerTurnStarting = turnActive || questionPending
   // The requests the block can hold: open, or on their way from Submit.
-  const ownerLiveIds = useMemo(() => [...ownerRequests.map(request => request.id), ...ownerPin.sending],
-    [ownerRequests, ownerPin.sending])
+  const ownerLiveIds = useMemo(() => [...shownOwnerRequests.map(request => request.id), ...ownerPin.sending],
+    [shownOwnerRequests, ownerPin.sending])
   // The pin counts only while it holds one of them (ownerPinHolds).
   const ownerPinned = ownerPinHolds(ownerPin, ownerLiveIds)
   // While the owner is in the block, it holds whatever it draws since.
@@ -7075,7 +7109,7 @@ export default function ChatView({
   // The reply where the block still draws questions, beside a press it holds
   // or not: the one it is pinned at, which a press claims, or its site.
   const ownerOpenAt = !ownerAside && !ownerRequestsHidden
-    && ownerRequests.some(request => !ownerPresses.some(press => press.id === request.id))
+    && shownOwnerRequests.some(request => !ownerPresses.some(press => press.id === request.id))
     ? (ownerPinned && ownerPin.at?.runId) || ownerBlockRunId : undefined
   const savedMessages = useMemo(
     // The stream may lead its DB mirror; apply its newer parse after history.
@@ -7103,12 +7137,23 @@ export default function ChatView({
   useEffect(() => {
     setOwnerClosedAwaitingRecord(kept => withoutRecorded(kept, recordedMessages))
   }, [recordedMessages])
+  // Once more than one person has written here, each person's message names
+  // its author and only the viewer's own stay on the right.
+  const people = useMemo(
+    () => chatPeople(displayedMessages, isOwnerUserMessage),
+    [displayedMessages],
+  )
+  // Whether the owner shares this chat (a person or a live link) and its
+  // title, from the sidebar's list; an embedded session has no such list.
+  const listFacts = useChatListRowFacts(embedded ? null : chatId)
+  sharedQueueRef.current = guestViewer || !!listFacts?.shared
   const peerTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
     // Read beside the transcript, not after it shows: these rows then appear
-    // with it instead of moving it.
-    !hidden && !provisionalNewChat,
+    // with it instead of moving it. They are the agent's work: a guest is
+    // never sent them.
+    !hidden && !provisionalNewChat && !guestViewer,
     streamItems,
   )
   // Replies read only these two; the rest of the timeline must not redraw them.
@@ -7370,14 +7415,14 @@ export default function ChatView({
     <OwnerRequestsPanel
       key={OWNER_REQUESTS_ROW_KEY}
       chatId={chatId}
-      requests={ownerRequests}
+      requests={shownOwnerRequests}
       authoritative={ownerProjectionFresh}
       hidden={ownerRequestsHidden}
       offscreen={hidden}
       placementHidden={ownerPlacement.detached}
       onSubmitAnswers={submitOwnerAnswers}
-      onPressRestart={pressOwnerRestart}
-      onMute={muteOwnerRequests}
+      onPressRestart={guestViewer ? undefined : pressOwnerRestart}
+      onMute={guestViewer ? undefined : muteOwnerRequests}
       onInternalNav={internalNav}
       onEngagedChange={(engaged, how) => handleOwnerBlockEngaged('panel', engaged, ownerPinFrom, ownerLiveIds, { ...how, quiet: Boolean(how?.seen) && ownerTurnStarting })}
       onSubmitAccepted={handleOwnerBlockSubmitted}
@@ -7393,7 +7438,7 @@ export default function ChatView({
     />
   )
   const ownerTracePlaces = questionTracePlaces(
-    recordedMessages, ownerRequestsHidden ? [] : traceRequests(ownerRequests, ownerClosedAwaitingRecord, recordedMessages),
+    recordedMessages, ownerRequestsHidden ? [] : traceRequests(shownOwnerRequests, ownerClosedAwaitingRecord, recordedMessages),
     ownerBlockAt, ownerPresentation,
     { rootOf: assistantReplyRoot, places: ownerRecordPlaces, pressed: ownerPresses.map(press => press.id) },
   )
@@ -7406,7 +7451,7 @@ export default function ChatView({
   const traceAfterAnswerIds = new Set()
   if (ownerFoldedForSend && ownerPresentation.sending.length && ownerBlockAt != null) {
     const blockRoot = assistantReplyRoot(displayedMessages[ownerBlockAt])
-    for (const request of ownerRequests) {
+    for (const request of shownOwnerRequests) {
       if (request.asking_run_id === blockRoot && !ownerPresentation.sending.includes(request.id)) traceAfterAnswerIds.add(request.id)
     }
   }
@@ -7440,14 +7485,14 @@ export default function ChatView({
   // draws, as the panel reports. Its report only adds: the open list decides
   // the first render, so the opening scroll restore sees the final layout.
   const ownerBlockShows = (!hasUnloadedNewer || ownerPinned) && (ownerBlockDraws
-    || (ownerPresentation.showOpenEntries && ownerRequests.length > 0))
+    || (ownerPresentation.showOpenEntries && shownOwnerRequests.length > 0))
   // The nudge points at the block only where it draws open entries.
   const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
     && ownerBlockShows && ownerPresentation.showOpenEntries
-  const openQuestionEl = ownerRequests.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl
+  const openQuestionEl = shownOwnerRequests.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl
   const finalQuestionSubmitVisible = useVisibleQuestionSubmit(
-    scrollRef, footRef, isTouchPrimary() && (ownerRequests.length > 0 || hasPendingQuestion),
+    scrollRef, footRef, isTouchPrimary() && (shownOwnerRequests.length > 0 || hasPendingQuestion),
     openQuestionEl,
   )
   const jumpToLatestVisible = hasUnloadedNewer || (!finalQuestionSubmitVisible && jumpToLatestShown({
@@ -7530,6 +7575,7 @@ export default function ChatView({
         panels={panels}
         chatId={chatId}
         chatInfo={chatInfo}
+        chatTitle={listFacts?.title || ''}
         embedded={embedded}
         canReadUsage={canReadUsage}
         started={!neverStarted}
@@ -7620,6 +7666,17 @@ export default function ChatView({
           </div>
         </div>
       )}
+      {!helperDelegationId && (people.several || listFacts?.shared) && (
+        <Suspense fallback={null}>
+          <SharedChatPeopleLine
+            chatId={chatId}
+            shared={!!listFacts?.shared}
+            people={people}
+            viewer={viewer}
+            onOpen={embedded ? null : () => showPanel('sharing')}
+          />
+        </Suspense>
+      )}
       {!showEmpty && !showLoadError && (
       <div
         className="chat__scroll"
@@ -7687,10 +7744,15 @@ export default function ChatView({
             const userCid = ownerUserMessage ? cidOf(renderedMsg) : null
             const copyText = ownerUserMessage ? messageCopyText(renderedMsg) : ''
             const hasMessageMeta = Boolean(copyText || (ownerUserMessage && renderedMsg.ts))
+            // A guest always shares the chat with its owner, so the owner's
+            // rows sit on the left for them even before the guest writes.
+            const authorship = (people.several || viewer?.role === 'guest') && ownerUserMessage
+              ? messageAuthorship(renderedMsg, viewer, people.ownerHandle || viewer?.ownerHandle || '')
+              : null
             return [...peerRows, (
             <li
               key={userCid || msg.id || msg.ts || `${msg.role}-${i}`}
-              className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}`}
+              className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}${authorship && !authorship.own ? ' chat__msg--others' : ''}`}
               tabIndex={-1}
               ref={renderedEndIndex === lastUserIdx ? setLastUserMsgRef : null}
               data-key={dataKey}
@@ -7700,6 +7762,7 @@ export default function ChatView({
                 ? (event) => showMessageMeta(event, dataKey)
                 : undefined}
             >
+              {authorship?.label && <span className="chat__author">{authorship.label}</span>}
               <MsgContent
                 msg={renderedMsg}
                 chatId={chatId}
@@ -7968,6 +8031,7 @@ export default function ChatView({
             restarting={restartPending}
             sharedGuest={sharedGuest}
             onSendHeld={sendHeldQueue}
+            viewer={viewer}
           />
         <CompactionProgress
           progress={compactionProgress}
@@ -8028,6 +8092,8 @@ export default function ChatView({
           onSendQueue={sendHeldQueue}
           onSteer={handleSteer}
           canSteer={canSteer}
+          // A guest is offered Stop only for a turn guests alone started.
+          stopOffered={!guestViewer || guestMayStop}
           showSteer={showSteer}
           steerReady={!steerBusy && liveControls.stop}
           canRequestSteer={canRequestSteer}
@@ -8112,6 +8178,8 @@ export default function ChatView({
                 modelSelectionRequest={modelSelectionRequest}
                 onOpenInspector={embedded ? undefined : () => showPanel('inspector')}
                 onOpenSummary={embedded ? undefined : () => showPanel('summary')}
+                onOpenSharing={embedded || helperDelegationId || provisionalNewChat
+                  ? undefined : () => showPanel('sharing')}
                 onOpenUsage={canReadUsage ? () => showPanel('usage') : undefined}
                 onOpenNetwork={() => showPanel('network')}
                 onOpenChanges={handleOpenChanges}
@@ -8140,12 +8208,21 @@ export default function ChatView({
   // One helper preview per chat pane, docked beside it or a sheet over it:
   // opening another helper replaces the open one. Other previews opened inside
   // this chat (PaneHost.jsx) mount in it too.
-  return <ChatSurfaceHiddenContext.Provider value={hidden}><PaneHostProvider hostRef={chatRef}>
-    <HelperPanelHost chatId={chatId} hidden={hidden} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
-      onInternalNav={internalNav}>
-      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>
-        <ChatPictures chatId={chatId} readTranscript={readLoadedPictures}>{pane}</ChatPictures>
-      </SentAttachmentPreviews.Provider>
-    </HelperPanelHost>
-  </PaneHostProvider></ChatSurfaceHiddenContext.Provider>
+  const paneWithPictures = (
+    <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>
+      <ChatPictures chatId={chatId} readTranscript={readLoadedPictures}>{pane}</ChatPictures>
+    </SentAttachmentPreviews.Provider>
+  )
+  // Helpers are part of the agent's work, which a shared chat's guest isn't
+  // sent: no preview host.
+  return <ChatSurfaceHiddenContext.Provider value={hidden}><ChatGuestContext.Provider value={guestViewer}>
+    <PaneHostProvider hostRef={chatRef}>
+      {guestViewer ? paneWithPictures : (
+        <HelperPanelHost chatId={chatId} hidden={hidden} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+          onInternalNav={internalNav}>
+          {paneWithPictures}
+        </HelperPanelHost>
+      )}
+    </PaneHostProvider>
+  </ChatGuestContext.Provider></ChatSurfaceHiddenContext.Provider>
 }

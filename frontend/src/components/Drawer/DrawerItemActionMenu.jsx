@@ -356,7 +356,7 @@ export default function DrawerItemActionMenu({
                   className="drawer__item-action-item"
                   onClick={() => run(onShare, { restoreFocus: false })}
                 >
-                  Share app
+                  {itemKind === 'chat' ? 'Share chat' : 'Share app'}
                 </button>
               )}
               {projectActionLabel && (

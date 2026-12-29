@@ -18,14 +18,18 @@ from app.auth_helpers import TokenSource, get_auth_token_source
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
+  admits_chat_guests,
+  get_owner_chat_embed_or_guest_principal, is_chat_guest,
   Principal, get_owner_or_chat_embed_principal, reject_cross_site,
-  require_chat_embed_operation, resolve_media_or_header_owner,
+  media_token_guest, require_chat_embed_operation, resolve_media_or_header_owner,
 )
 from app.image_previews import display_image_preview
 from app.path_utils import validate_chat_id, validate_path_within_base
 from app.resource_access import get_active_chat_for_principal
 from app.storage_io import MAX_REQUEST_BODY_BYTES
-from app.upload_lifecycle import is_draft, remove_upload_files, take_expired_drafts
+from app.upload_lifecycle import (
+  UPLOADED_BY, guest_view, is_draft, remove_upload_files, take_expired_drafts,
+)
 
 router = APIRouter(prefix="/api/chats", tags=["uploads"])
 
@@ -52,7 +56,7 @@ _UPLOAD_NAME_MAX_BYTES = 200
 @router.get("/{chat_id}/upload-limits")
 def upload_limit(
   chat_id: str,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Expose the effective per-file and whole-request caps to every chat uploader."""
@@ -116,7 +120,7 @@ def _unique_name(directory: Path, filename: str) -> str:
 async def upload_files(
   chat_id: str,
   files: List[UploadFile],
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Saves uploaded files to /data/chats/{id}/uploads/ and records metadata."""
@@ -146,6 +150,9 @@ async def upload_files(
         "mime_type": mime,
         "uploaded_at": datetime.now(UTC).isoformat(),
         "claimed": False,
+        # A shared chat's guest: their files are the only ones they may list
+        # and attach (`upload_lifecycle.guest_view`, `guest_attachments`).
+        **({UPLOADED_BY: principal.chat_guest} if is_chat_guest(principal) else {}),
       })
   except BaseException:
     # A later file over the cap must not leave this request's files on disk
@@ -163,6 +170,8 @@ async def upload_files(
       )
       raise
   await run_in_threadpool(remove_upload_files, upload_dir, expired)
+  if is_chat_guest(principal):
+    return guest_view(saved, principal.chat_guest)
   return saved
 
 
@@ -224,7 +233,7 @@ def _record_uploads(db: Session, chat: models.Chat, saved: list[dict]) -> list[p
 @router.get("/{chat_id}/uploads")
 def list_uploads(
   chat_id: str,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Returns uploads for an owner or the exact authorized chat embed."""
@@ -233,6 +242,8 @@ def list_uploads(
     raise HTTPException(status_code=403, detail="App token is not valid here.")
   require_chat_embed_operation(principal, "chat:uploads")
   chat = get_active_chat_for_principal(db, chat_id, principal)
+  if is_chat_guest(principal):
+    return guest_view(chat.uploads, principal.chat_guest)
   return chat.uploads or []
 
 
@@ -280,7 +291,7 @@ def _forget_draft(db: Session, chat: models.Chat, filename: str) -> bool:
   return True
 
 
-@router.get("/{chat_id}/uploads/{filename}")
+@router.get("/{chat_id}/uploads/{filename}", dependencies=[Depends(admits_chat_guests)])
 def serve_upload(
   chat_id: str,
   filename: str = Path(...),
@@ -325,6 +336,10 @@ def serve_upload(
   if chat:
     for entry in (chat.uploads or []):
       if entry.get("name") == filename:
+        guest = media_token_guest(token_src.token, db) if is_draft(entry) else None
+        if guest is not None and entry.get(UPLOADED_BY) != guest:
+          # Not sent yet: a guest never reads it by guessing its name.
+          raise HTTPException(status_code=404, detail="File not found.")
         stored_mime = entry.get("mime_type")
         break
 
