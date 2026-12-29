@@ -37,11 +37,13 @@ ROUTE_TTL = timedelta(seconds=120)
 # An agent may start its run well after the owner taps Post.
 AGENT_TTL = timedelta(minutes=15)
 RETENTION = timedelta(days=1)
-# Actions spent by the agent run of the chat the grant names, not by an app's route.
-AGENT_SPENDS = frozenset({"respond_post"})
+# Actions spent by the agent run of the chat the grant names, not by an app's route:
+# Contribute's Post helper, and update-existing after the owner's chat card for an
+# ask-before-push update (routes/contribution_owner_grants.grant_chat_update).
+AGENT_SPENDS = frozenset({"respond_post", "ask_update"})
 # Actions an app token can never take without the owner's tap, whatever its
-# manifest declares: allowing one of the owner's connections.
-ALWAYS_CONFIRMED = frozenset({"connection"})
+# manifest declares: allowing one of the owner's connections or devices.
+ALWAYS_CONFIRMED = frozenset({"connection", "device"})
 
 OWNER_GRANT_REQUIRED = {
   "code": "owner_grant_required",
@@ -90,6 +92,17 @@ def _live(db: Session, now, owner_epoch: int, app_id: int, app_nonce: str, actio
     models.OwnerGrant.binding_sha256 == binding, models.OwnerGrant.app_nonce == app_nonce,
     models.OwnerGrant.owner_epoch == owner_epoch, models.OwnerGrant.consumed_at.is_(None),
     models.OwnerGrant.expires_at > now)
+
+
+def any_live(db: Session, owner: models.Owner, app_id: int, action: str) -> bool:
+  """Whether any grant of this action for this app install is still unspent: a spend whose binding needs a GitHub
+  read first (a chat card's account) asks this, so a caller with nothing to spend never reaches GitHub."""
+  nonce = db.query(models.App.token_nonce).filter(
+    models.App.id == app_id, models.App.deleted_at.is_(None)).scalar()
+  return nonce is not None and db.query(models.OwnerGrant.id).filter(
+    models.OwnerGrant.app_id == app_id, models.OwnerGrant.action == action, models.OwnerGrant.app_nonce == nonce,
+    models.OwnerGrant.owner_epoch == owner.token_epoch, models.OwnerGrant.consumed_at.is_(None),
+    models.OwnerGrant.expires_at > now_naive_utc()).first() is not None
 
 
 def live_grant_id(db: Session, owner: models.Owner, app_id: int,

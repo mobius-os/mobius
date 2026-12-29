@@ -57,6 +57,7 @@ agent_coordination_router = _load("agent_coordination")
 apps_router = _load("apps")
 app_services_router = _load("app_services")
 app_consent_router = _load("app_consent")
+app_devices_router = _load("app_devices")
 app_tools_router = _load("app_tools")
 agent_gateway_router = _load("agent_gateway")
 app_agent_router = _load("agent_gateway", "app_agent_router")
@@ -130,6 +131,7 @@ projects_router = _load("projects")
 project_copies_router = _load("project_copies")
 project_handle_invites_router = _load("project_handle_invites")
 project_clashes_router = _load("project_clashes")
+project_facts_router = _load("project_facts")
 project_agent_router = _load("project_agent")
 project_agent_relay_router = _load("project_agent_relay")
 project_member_access_router = _load("project_member_access")
@@ -147,6 +149,7 @@ __all__ = [
   "apps_router",
   "app_services_router",
   "app_consent_router",
+  "app_devices_router",
   "app_tools_router",
   "agent_gateway_router",
   "agent_relay_router",
@@ -217,6 +220,7 @@ __all__ = [
   "project_copies_router",
   "project_handle_invites_router",
   "project_clashes_router",
+  "project_facts_router",
   "project_agent_router",
   "project_agent_relay_router",
   "project_member_access_router",

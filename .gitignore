@@ -14,6 +14,9 @@ venv/
 
 # Node
 node_modules/
+# wt-npm.sh lends a registered worktree's install as a symlink, here and at the root.
+/node_modules
+/.node_modules.borrow.*
 frontend/.node_modules.borrow.*
 frontend/.node_modules.retired-*
 # CI's sharded frontend unit runs (frontend/scripts/test-lib-shard.mjs).

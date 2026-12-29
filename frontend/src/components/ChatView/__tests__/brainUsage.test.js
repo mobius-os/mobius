@@ -15,6 +15,7 @@ import {
 import { chatQueries } from '../../../hooks/queries.js'
 
 const chatViewSource = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
+const chatPanelsSource = readFileSync(new URL('../ChatPanels.jsx', import.meta.url), 'utf8')
 const brainIconSource = readFileSync(new URL('../BrainUsageIcon.jsx', import.meta.url), 'utf8')
 
 test('context gauge measures the latest model call against its context window', () => {
@@ -177,9 +178,9 @@ test('context usage cache identity follows the exact provider session', () => {
 })
 
 test('the brain reads the selected model through the durable chat policy', () => {
-  assert.match(chatViewSource, /model=\{selectedChatModel\(chatInfo\)\}/)
+  assert.match(chatPanelsSource, /model=\{selectedChatModel\(chatInfo\)\}/)
   assert.doesNotMatch(
-    chatViewSource,
+    chatPanelsSource + chatViewSource,
     /model=\{chatInfo\?\.effective_agent_settings\?\.model\}/,
   )
 })

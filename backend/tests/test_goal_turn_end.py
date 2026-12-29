@@ -493,7 +493,7 @@ def test_completion_withdraws_the_queued_resume_of_its_fired_wait(db, chat):
   run.admitted_wait_results_json = [wait.id]
   db.commit()
   assert _complete(db)["status"] == "completed"
-  asyncio.run(settle_after_goal_completion(chat.id))
+  asyncio.run(settle_after_goal_completion(chat.id, "goal-run"))
 
   db.expire_all()
   assert db.get(models.ChatWait, wait.id).resume_delivered_at is None

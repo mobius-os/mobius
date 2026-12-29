@@ -26,11 +26,14 @@ export const wentFromBlock = entry => WENT.has(entry.state)
 export const isEditable = state => ANSWERABLE.has(state)
 // What this tab drew until the transcript's record of it arrives: a
 // settlement, or answers whose record a read brought before their response
-// (the server publishes the commit before the 202).
-const LEAVES_WHEN_RECORDED = new Set([SENDING, RESTART_REQUESTED, SECRET_DONE])
+// (the server publishes the commit before the 202), with a press they carried.
+const LEAVES_WHEN_RECORDED = new Set([SENDING, RESTART_PRESSING, RESTART_REQUESTED, SECRET_DONE])
+// On its way: its record stands for it even on a list that has not caught up.
+const ON_ITS_WAY = new Set([SENDING, RESTART_PRESSING])
+const PRESSED = new Set([RESTART_PRESSING, RESTART_REQUESTED])
 
 export function initialOwnerRequestsLocal(drafts = {}, files = []) {
-  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null }
+  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, cidFor: {} }
 }
 
 // A restart's one option: picked, the shared Submit sends it as a press of
@@ -43,11 +46,11 @@ export const takesFiles = request => request.kind === 'question' || request.kind
 
 /**
  * Whether a picked option and the owner's own reply exclude each other: on
- * an approval, a restart and a one-choice question the answer is either one
+ * an approval, a restart, an edit mode request and a one-choice question the answer is either one
  * option or the reply (typed text and files), never both, so typed text never
  * rides along with an approval or a restart. Several choices take both.
  */
-export const pickOrReply = request => request.kind === 'approval' || request.kind === 'restart'
+export const pickOrReply = request => ['approval', 'restart', 'edit_mode'].includes(request.kind)
   || (request.kind === 'question' && !request.multiple)
 
 /**
@@ -162,14 +165,17 @@ function openState(request, local) {
  * commit that clears it draws its record where it was (AnsweredBlock). A
  * Restart now press or a secure input this tab settled stays where it was,
  * even after the projection drops it, until a record in the transcript shows
- * it (`recorded`, request ids).
+ * it (`recorded`, recordedSettlements: settled requests by id, and an answer
+ * on its way by its own Submit's cid, since an earlier answer may have left
+ * the same request open).
  */
 export function ownerRequestsView(requests, local, recorded = EMPTY, sending = EMPTY) {
   const open = (requests || []).filter(request => request?.id)
-  const holds = held => Boolean(held) && !(LEAVES_WHEN_RECORDED.has(held.status) && recorded.has(held.request.id))
-  // Its record stands for an answer on its way, even on a list that has not
-  // caught up with it.
-  const recordedSend = id => local.held[id]?.status === SENDING && recorded.has(id)
+  // A press on its way is recorded only by the Submit it went out with.
+  const isRecorded = held => recorded.has(held.status === SENDING ? held.cid : held.request.id)
+    && (held.status !== RESTART_PRESSING || Boolean(held.cid))
+  const holds = held => Boolean(held) && !(LEAVES_WHEN_RECORDED.has(held.status) && isRecorded(held))
+  const recordedSend = id => ON_ITS_WAY.has(local.held[id]?.status) && isRecorded(local.held[id])
   const shown = new Set()
   const entries = open.filter(request => !recordedSend(request.id)).map(request => {
     const held = local.held[request.id]
@@ -290,6 +296,20 @@ function edited(state, request, change) {
   return { ...state, drafts: { ...state.drafts, [request.id]: draft }, changed, error: '', cid: null }
 }
 
+// The answers a Submit of `entries` carries, as what its cid stands for:
+// request id -> revision (a changed answer drops the cid itself, `edited`).
+const cidCovers = entries => Object.fromEntries(entries.filter(entry => !isRestartPress(entry))
+  .map(({ request }) => [request.id, request.revision]))
+
+/** The cid kept from a Submit that got no verdict, when `entries` are all
+ * answers it carried; else null, and they need a cid of their own. The server
+ * takes a cid it knows for a repeat and never looks at the answers, and the
+ * record is shared: what an app's sheet sent is not what the block sends next. */
+export function retriedCid(state, entries) {
+  const covered = Object.entries(cidCovers(entries)).every(([id, revision]) => state.cidFor[id] === revision)
+  return covered ? state.cid : null
+}
+
 function withHeld(state, id, update) {
   const held = state.held[id]
   if (!held) return state
@@ -306,6 +326,14 @@ const EMPTY = new Set()
 
 const sendingIds = state => Object.values(state.held)
   .filter(held => held.status === SENDING).map(held => held.request.id)
+
+// A press picked in a Submit still on its way: refused with it.
+const pressesInSubmit = state => Object.values(state.held)
+  .filter(held => held.status === RESTART_PRESSING && held.cid && held.cid === state.cid).map(held => held.request.id)
+
+const heldPress = (entry, cid) => ({
+  request: entry.request, index: entry.index, status: RESTART_PRESSING, answer: sentPart(entry).answer, ...(cid ? { cid } : {}),
+})
 
 /** Owner actions and network outcomes. Every transition is here. */
 export function ownerRequestsReducer(state, action) {
@@ -345,6 +373,12 @@ export function ownerRequestsReducer(state, action) {
       const held = { ...state.held }
       const drafts = { ...state.drafts }
       for (const entry of action.entries) {
+        // A Restart now picked beside answers goes out with them: it reads as
+        // pressed from this Submit, though its own request follows theirs.
+        if (isRestartPress(entry)) {
+          held[entry.id] = heldPress(entry, action.cid)
+          continue
+        }
         // The saved draft says it went out (`sent`), so a panel that starts
         // from saved drafts alone (the chat opened again or reloaded before
         // the response, or the chat's copy in another workspace world) never
@@ -354,11 +388,11 @@ export function ownerRequestsReducer(state, action) {
         // Shown as sent: what was sent, never a reply set aside.
         const sent = sentPart(entry)
         held[entry.id] = {
-          request: entry.request, index: entry.index, status: SENDING, answer: sent.answer,
+          request: entry.request, index: entry.index, status: SENDING, cid: action.cid, answer: sent.answer,
           files: sent.files.filter(file => file.status === 'done'),
         }
       }
-      return { ...state, held, drafts, submitting: true, error: '', cid: action.cid }
+      return { ...state, held, drafts, submitting: true, error: '', cid: action.cid, cidFor: cidCovers(action.entries) }
     }
     case 'submit_ok': {
       // Accepted: the answers' record, in the chat's same commit, stands
@@ -394,20 +428,23 @@ export function ownerRequestsReducer(state, action) {
           if (drafts[id]?.sent) { const { sent: _sent, ...draft } = drafts[id]; drafts[id] = draft }
         }
       }
-      return { ...state, held: withoutHeld(state, ids), changed, drafts, submitting: false, error: action.code, cid: lost ? state.cid : null }
+      return { ...state, held: withoutHeld(state, [...ids, ...pressesInSubmit(state)]), changed, drafts, submitting: false, error: action.code, cid: lost ? state.cid : null }
     }
     case 'press': {
       const { [action.entry.id]: _note, ...notes } = state.notes
       return {
         ...state,
         notes,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, answer: sentPart(action.entry).answer } },
+        held: { ...state.held, [action.entry.id]: heldPress(action.entry, state.held[action.entry.id]?.cid) },
       }
     }
     case 'press_ok': {
       const { [action.id]: _sent, ...drafts } = state.drafts
       return { ...withHeld(state, action.id, { status: RESTART_REQUESTED }), drafts }
     }
+    case 'press_recorded':
+      // Its own record is drawn, so the block never takes the press back.
+      return { ...state, held: withoutHeld(state, [action.id]) }
     case 'press_failed':
       // The chat was read once after the failure: either the press was
       // recorded, or the entry is shown again with what that read said.
@@ -510,6 +547,26 @@ export const isAnswerRecord = msg => Boolean(msg?.hidden)
   && ((Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0)
     || (Array.isArray(msg.owner_unanswered) && msg.owner_unanswered.length > 0))
 
+/** The record of the answers sent as `cid` in a read of their chat: their
+ * transcript row (`record`), and whether they were saved at all (`saved`),
+ * that row or their continuation still queued behind a running turn. */
+export function answersSavedAs(chat, cid) {
+  const record = (chat?.messages || []).find(msg => msg?.cid === cid && isAnswerRecord(msg))
+  return { record, saved: Boolean(record) || (chat?.pending_messages || []).some(msg => msg?.cid === cid) }
+}
+
+/** After a Submit failed with `error`: when no verdict came back (a restart's
+ * drain, a dropped connection), the answers may have landed, so `read` looks
+ * once: true (saved), false (not), or null or a throw (not known). `error`
+ * then says which, for the block (`answersRecorded`, `answersNotRecorded`). */
+export async function noteLostAnswers(error, read) {
+  const status = Number(error?.status)
+  if (status >= 400 && status < 500) return
+  const saved = await read().catch(() => null)
+  error.answersRecorded = saved === true
+  error.answersNotRecorded = saved === false
+}
+
 /** Whether a record is an approval the owner gave in a message they typed,
  * spent by a reply while it worked (`stage_owner_message_record`). */
 export const isMessageApproval = msg => isAnswerRecord(msg) && msg.continuation_reason === 'owner_message_approval'
@@ -517,12 +574,14 @@ export const isMessageApproval = msg => isAnswerRecord(msg) && msg.continuation_
 /** The ids the records in `messages` name: with `closures`, every request
  * they settle or close (an answer of any kind, an unanswered closure);
  * otherwise only those settled in a way the block no longer draws (an
- * answer, a confirmed Restart now press, a secure input). */
+ * answer, a confirmed Restart now press, a secure input). A reply that left
+ * its request open (`left_open`: words typed to an approval) does neither. */
 function recordIds(messages, closures) {
   const ids = new Set()
   for (const msg of messages || []) {
     if (!isAnswerRecord(msg)) continue
     for (const item of msg.owner_answers || []) {
+      if (item?.left_open) continue
       const settles = closures || item?.kind !== 'restart' || typeof item.restart === 'string'
       if (settles && item?.asked?.id) ids.add(String(item.asked.id))
     }
@@ -532,11 +591,109 @@ function recordIds(messages, closures) {
 }
 
 /** The requests the answer records `records` show settled: an answer, a
- * Restart now press (the server places a press in the record of the block it
- * was made from, or on the continuation reporting its restart) or a secure
- * input (whose settlement writes its own record). */
+ * Restart now press (in the record of the answers sent with it, in its own, or,
+ * from an earlier release, on the continuation reporting its restart) or a
+ * secure input (whose settlement writes its own record). */
 export function recordedSettlementIds(records) {
   return [...recordIds(records, false)].sort()
+}
+
+/** What the block no longer draws because `records` show it: the settled
+ * requests (recordedSettlementIds) and each recorded Submit's cid. */
+export function recordedSettlements(records) {
+  const cids = (records || []).filter(msg => isAnswerRecord(msg) && msg.cid).map(msg => String(msg.cid))
+  return [...recordedSettlementIds(records), ...cids]
+}
+
+/** Answers' records the server has saved, by cid, whether or not the loaded
+ * transcript has them. An answer given while another turn runs or is about to
+ * start waits in the chat's queue (`pending_messages`), for as long as that
+ * turn takes, and joins the transcript only when its own turn starts. `data`
+ * is a newer server value: a queue or a transcript it carries adds its
+ * records, and one that carries both and has neither (the row is gone, or
+ * outside this window) drops it. A value older than one already applied is
+ * never passed, so a slow read begun before a Submit drops nothing. */
+export function savedAnswerRecords(kept, data) {
+  const queued = Array.isArray(data?.pending_messages) ? data.pending_messages : null
+  const saved = Array.isArray(data?.messages) ? data.messages : null
+  if (!queued && !saved) return kept
+  const listed = new Map([...(queued || []), ...(saved || [])]
+    .filter(row => row?.cid && isAnswerRecord(row)).map(row => [String(row.cid), row]))
+  const next = new Map([...kept].filter(([cid]) => !(queued && saved) || listed.has(cid)))
+  // Only what waited is remembered: a transcript's other records are its own.
+  for (const [cid, row] of listed) {
+    if (next.has(cid) || queued?.includes(row)) next.set(cid, next.get(cid) || row)
+  }
+  return next.size === kept.size && [...next].every(([cid, row]) => kept.get(cid) === row) ? kept : next
+}
+
+/** `messages` with the saved answer records it does not hold yet after its
+ * last row, for what draws or places answers only (`recordPlaces` draws each
+ * at the reply it was answered at; nothing else may count these rows). A
+ * window that is not the latest shows only those whose reply it holds. */
+export function withSavedAnswerRecords(messages, saved, { hasUnloadedNewer = false, rootOf } = {}) {
+  if (!saved?.size) return messages
+  const has = new Set(messages.map(msg => msg?.cid).filter(Boolean).map(String))
+  const missing = [...saved].filter(([cid, row]) => !has.has(cid)
+    && (!hasUnloadedNewer || messages.some(msg => rootOf(msg) === row.owner_block_run_id)))
+  return missing.length ? [...messages, ...missing.map(([, row]) => row)] : messages
+}
+
+/** The Restart now presses this tab made that its block still holds (`held`,
+ * the block's local record): `{ id, cid, status }`, `cid` naming the Submit a
+ * press went out with, absent for one made alone. */
+export const heldPresses = held => Object.values(held).filter(item => PRESSED.has(item.status))
+  .map(({ request, cid, status }) => ({ id: request.id, cid, status }))
+
+/** `messages` with each press this tab holds drawn in one place, whatever
+ * its saved record says yet.
+ *
+ * Sent with a Submit, it is in that Submit's record, as the server projects
+ * it once it has the press (`project_restart_records`): the answers' record
+ * arrives before the press that follows it and lists the restart as not
+ * answered, so drawn as saved the one block would split into the record and
+ * the restart, then join again. The server gives it its own record instead
+ * when something was written between the two; then that one shows it.
+ *
+ * Made alone, it stays in the block while that still draws questions at the
+ * reply it was pressed at (`openAt`, the reply the block sits at; undefined
+ * when it draws none), and its own record waits, for the same reason; the block reads
+ * what became of it from `pressOutcomes`. */
+export function withPressesInRecords(messages, presses, { openAt } = {}) {
+  if (!presses.length) return messages
+  const ownRecord = id => messages.some(msg => msg?.cid === pressRecordCid(id))
+  let changed = false
+  const next = messages.map(msg => {
+    if (!isAnswerRecord(msg)) return msg
+    if (openAt !== undefined && (msg.owner_block_run_id ?? null) === openAt && presses.some(press => !press.cid && msg.cid === pressRecordCid(press.id))) {
+      changed = true
+      const { owner_answers: _answers, owner_unanswered: _listed, ...row } = msg
+      return row
+    }
+    const mine = presses.filter(press => press.cid && press.cid === msg.cid && !ownRecord(press.id))
+    const pressed = (msg.owner_unanswered || []).filter(asked => mine.some(press => press.id === asked?.id))
+    if (!pressed.length) return msg
+    changed = true
+    const { owner_unanswered: listed, ...record } = msg
+    const rest = listed.filter(asked => !pressed.includes(asked))
+    return { ...record, ...(rest.length ? { owner_unanswered: rest } : {}), owner_answers: [...(msg.owner_answers || []),
+      ...pressed.map(asked => ({ kind: 'restart', prompt: asked.prompt, restart: mine.find(press => press.id === asked.id).status, asked }))] }
+  })
+  return changed ? next : messages
+}
+
+// The server's cid for the record of a press made alone (`stage_press_record`).
+const pressRecordCid = id => `restart-press:${id}`
+
+/** What the saved records say became of the presses made alone, by request
+ * id: `{ restartStatus, restartReason }`. */
+export function pressOutcomes(messages, presses) {
+  const outcomes = {}
+  for (const { id } of presses.filter(press => !press.cid)) {
+    const answer = messages.find(msg => msg?.cid === pressRecordCid(id))?.owner_answers?.find(item => item?.asked?.id === id)
+    if (answer) outcomes[id] = { restartStatus: answer.restart, restartReason: answer.restart_reason }
+  }
+  return outcomes
 }
 
 /** Shown requests a newer projection closed, kept (by id) until the record
@@ -773,8 +930,10 @@ export function askedItem(request) {
  * An approval given in a message answered no block: it stays where it was
  * saved, just above the reply that used it. The site it was saved with is the
  * last finished reply, which is above the message that approved it.
+ * Rows from `savedCount` on are not in the transcript yet
+ * (withSavedAnswerRecords): one whose reply is not loaded follows its last row.
  */
-export function recordPlaces(messages, { rootOf }) {
+export function recordPlaces(messages, { rootOf, savedCount = messages.length }) {
   const places = new Map()
   const firstByRoot = new Map()
   const lastByRoot = new Map()
@@ -794,6 +953,10 @@ export function recordPlaces(messages, { rootOf }) {
         return
       }
     }
+    if (i >= savedCount) {
+      places.set(i, savedCount - 1)
+      return
+    }
     // Old records only: the server no longer writes `answered_during_run`
     // (every record carries its site), but saved ones still place by it.
     const run = typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
@@ -808,10 +971,12 @@ export function recordPlaces(messages, { rootOf }) {
 
 /** One saved-origin trace per question. Open projections and answer/closure
  * records carry the original asking run; a record drawn at that same reply
- * replaces its trace. No tab memory decides historical placement. */
-export function questionTracePlaces(messages, requests, panelAfter, presentation, { rootOf, places }) {
+ * replaces its trace, and so does the block while it draws one being sent or
+ * a pressed restart (`pressed`, ids). No tab memory decides historical
+ * placement. */
+export function questionTracePlaces(messages, requests, panelAfter, presentation, { rootOf, places, pressed = [] }) {
   const panelVisible = presentation.showOpenEntries
-  const drawnSending = new Set(presentation.sending || [])
+  const drawnSending = new Set([...(presentation.sending || []), ...pressed])
   const lastByRoot = new Map()
   messages.forEach((msg, i) => { if (msg?.role === 'assistant' && rootOf(msg)) lastByRoot.set(rootOf(msg), i) })
   const answeredAtOrigin = new Set()

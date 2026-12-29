@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { renderHook } from '../../ChatView/hooks/__tests__/react-hook-shim.mjs'
 import useWorkspaceDrag from '../useWorkspaceDrag.js'
+import { watchHeldTouchPan } from '../heldTouchPan.js'
+import { holdDocument, holdHost } from './holdPulseDom.mjs'
 
 function eventSurface() {
   const listeners = new Map()
@@ -29,8 +31,8 @@ function harness(t, {
 } = {}) {
   const restorers = []
   const window = eventSurface()
-  const document = { ...eventSurface(), body: { style: {} } }
-  for (const [name, value] of Object.entries({ window, document })) {
+  const document = { ...eventSurface(), body: { style: {} }, getElementById: () => null, ...holdDocument() }
+  for (const [name, value] of Object.entries({ window, document, getComputedStyle: () => ({ position: 'static' }) })) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name)
     Object.defineProperty(globalThis, name, { configurable: true, value })
     restorers.push(() => {
@@ -68,6 +70,7 @@ function harness(t, {
     dataset: drawerKey ? { dragKey, drawerKey } : { dragKey }, style: {}, blur() {},
     hasAttribute: name => name === 'data-pinned-key' && pinned,
     releasePointerCapture() {},
+    ...holdHost(),
     closest(selector) {
       if (selector === '[data-drag-key]') return source
       if (selector === '#navigation-drawer') return {}
@@ -76,12 +79,21 @@ function harness(t, {
       return null
     },
   }
-  const actions = { reorders: [], menus: [] }
+  // As every draggable row does while it is mounted.
+  watchHeldTouchPan(source)
+  const actions = { reorders: [], menus: [], closes: 0, pulses: 0 }
+  const vibrate = Object.getOwnPropertyDescriptor(navigator, 'vibrate')
+  Object.defineProperty(navigator, 'vibrate', { configurable: true, value: () => { actions.pulses += 1 } })
+  restorers.push(() => {
+    if (vibrate) Object.defineProperty(navigator, 'vibrate', vibrate)
+    else delete navigator.vibrate
+  })
   const hook = renderHook(useWorkspaceDrag, {
     dragActiveRef: { current: false },
     drawerRowGesturesRef: { current: new Map([[drawerKey || dragKey, { current: {
       beginReorder: args => { actions.reorders.push(args); return acceptReorder },
       openMenu: point => actions.menus.push(point),
+      closeMenu: () => { actions.closes += 1 },
     } }], ...otherGestures]) },
   })
   t.after(() => {
@@ -107,7 +119,18 @@ function harness(t, {
     }
     ;(type === 'pointerdown' ? document : window).fire(type, event)
   }
-  return { scroller, source, actions, pointer, advance, frames, hook }
+  function longPress(target) {
+    let cancelled = false
+    window.fire('contextmenu', { target, preventDefault() { cancelled = true }, stopImmediatePropagation() {} })
+    return cancelled
+  }
+  // Whether the browser is kept from scrolling with this finger right now.
+  function panBlocked(fingers = 1) {
+    let prevented = false
+    source.fire('touchmove', { touches: Array(fingers).fill({}), preventDefault() { prevented = true } })
+    return prevented
+  }
+  return { scroller, source, actions, pointer, longPress, advance, frames, hook, panBlocked }
 }
 
 test('a moving pinned swipe keeps native ownership and cannot become a hold', t => {
@@ -116,21 +139,43 @@ test('a moving pinned swipe keeps native ownership and cannot become a hold', t 
   h.pointer('pointermove', 12, -9)
   h.advance(220); h.pointer('pointermove', 12, -30)
   assert.equal(h.scroller.scrollTop, 200, 'the pointer observer never writes a native scroll')
-  assert.equal(h.source.listenerCount('touchmove'), 0)
+  assert.equal(h.panBlocked(), false)
   assert.equal(h.actions.reorders.length, 0)
   assert.equal(h.actions.menus.length, 0)
   h.pointer('pointercancel')
 })
 
-test('early small vertical travel cancels the hold instead of reordering a slow swipe', t => {
+test('a thumb that rolls as it lands still holds a pin, and can move it after a pause', t => {
   const h = harness(t)
-  h.pointer('pointerdown'); h.advance(100)
-  h.pointer('pointermove', 0, -4)
-  h.advance(150); h.pointer('pointermove', 0, -8)
-  assert.equal(h.scroller.scrollTop, 200)
-  assert.equal(h.source.listenerCount('touchmove'), 0)
-  assert.equal(h.actions.reorders.length, 0)
-  h.pointer('pointercancel')
+  h.pointer('pointerdown')
+  h.advance(60); h.pointer('pointermove', 2, 4)
+  h.advance(60); h.pointer('pointermove', 3, 7)
+  h.advance(80)
+  assert.equal(h.actions.menus.length, 1)
+  h.advance(900); h.pointer('pointermove', 3, 30)
+  assert.equal(h.actions.reorders.length, 1)
+})
+
+test('a trembling finger still holds a pin and can then move it', t => {
+  const h = harness(t)
+  h.pointer('pointerdown')
+  for (let i = 1; i <= 30; i++) {
+    h.advance(10); h.pointer('pointermove', 3 * Math.sin(i), 3 * Math.cos(i * 1.7))
+  }
+  assert.equal(h.actions.menus.length, 1)
+  assert.equal(h.panBlocked(), true)
+  h.pointer('pointermove', 0, 14)
+  assert.equal(h.actions.reorders.length, 1)
+})
+
+test('a held pin that sets off sideways still reorders', t => {
+  for (const [dx, dy] of [[14, -3], [-14, -3]]) {
+    const h = harness(t)
+    h.pointer('pointerdown'); h.advance(210)
+    h.pointer('pointermove', dx, dy)
+    assert.equal(h.actions.reorders.length, 1)
+    h.actions.reorders[0].releaseHeldTouchPan()
+  }
 })
 
 test('a pinned quick flick creates neither a JavaScript pan nor a competing glide', t => {
@@ -140,31 +185,75 @@ test('a pinned quick flick creates neither a JavaScript pan nor a competing glid
   h.pointer('pointercancel') // Native panning takes over the pointer stream.
   assert.equal(h.scroller.scrollTop, 200)
   assert.equal(h.frames.size, 0)
-  assert.equal(h.source.listenerCount('touchmove'), 0)
+  assert.equal(h.panBlocked(), false)
 })
 
-test('a stationary short hold still delegates pinned movement to reorder', t => {
+test('moving on from the open menu closes it and hands a pin to reorder', t => {
   const h = harness(t)
-  h.pointer('pointerdown'); h.advance(190)
-  h.pointer('pointermove', 0, -10)
+  h.pointer('pointerdown'); h.advance(210)
+  h.pointer('pointermove', 0, -20)
+  assert.equal(h.actions.menus.length, 1)
+  assert.equal(h.actions.closes, 1)
   assert.equal(h.actions.reorders.length, 1)
   assert.equal(h.scroller.scrollTop, 200)
-  assert.equal(h.source.listenerCount('touchmove'), 1, 'reorder inherits the held reservation')
-  let prevented = false
-  h.source.fire('touchmove', { touches: [{}], preventDefault() { prevented = true } })
-  assert.equal(prevented, true, 'the held first touchmove cannot become native panning')
+  assert.equal(h.panBlocked(), true, 'reorder inherits the held reservation')
   h.actions.reorders[0].releaseHeldTouchPan()
-  assert.equal(h.source.listenerCount('touchmove'), 0)
+  assert.equal(h.panBlocked(), false)
 })
 
-test('a stationary long hold still opens actions before release', t => {
+test('a stationary hold opens actions before release and a settling finger keeps them', t => {
   const h = harness(t)
-  h.pointer('pointerdown'); h.advance(610)
+  h.pointer('pointerdown'); h.advance(210)
+  h.pointer('pointermove', 4, 10)
   assert.equal(h.actions.menus.length, 1)
-  assert.equal(h.source.listenerCount('touchmove'), 1)
+  assert.equal(h.panBlocked(), true)
   h.pointer('pointerup')
-  assert.equal(h.source.listenerCount('touchmove'), 0)
+  assert.equal(h.actions.closes, 0, 'the release leaves the menu open')
+  assert.equal(h.actions.reorders.length, 0)
+  assert.equal(h.panBlocked(), false)
   assert.equal(h.frames.size, 0)
+})
+
+test('one hold pulses once, as its menu opens, whatever the finger does next', t => {
+  const still = harness(t)
+  still.pointer('pointerdown'); still.advance(199)
+  assert.equal(still.actions.pulses, 0)
+  still.advance(1)
+  assert.equal(still.actions.menus.length, 1)
+  assert.equal(still.actions.pulses, 1)
+  still.advance(600); still.pointer('pointerup')
+  assert.equal(still.actions.pulses, 1)
+
+  const moved = harness(t)
+  moved.pointer('pointerdown'); moved.advance(210); moved.pointer('pointermove', 0, -20)
+  assert.equal(moved.actions.reorders.length, 1)
+  assert.equal(moved.actions.pulses, 1, 'picking the item up adds none')
+
+  const swiped = harness(t)
+  swiped.pointer('pointerdown'); swiped.pointer('pointermove', 0, -80); swiped.advance(600)
+  assert.equal(swiped.actions.pulses, 0)
+})
+
+// Cancelling the browser's long press is what makes Android vibrate for it.
+test('the long press that lands on the held item is left uncancelled; any other is blocked', t => {
+  const h = harness(t)
+  h.pointer('pointerdown'); h.advance(210)
+  assert.equal(h.source.held.length, 1, 'the hold put its target in the item')
+  assert.equal(h.longPress(h.source.held[0]), false)
+  assert.equal(h.longPress(h.source), true)
+  h.pointer('pointerup')
+  assert.equal(h.source.held.length, 0, 'the target leaves with the finger')
+})
+
+test('an ordinary row that travels vertically gives its menu up to scrolling', t => {
+  const moved = harness(t, { pinned: false })
+  moved.pointer('pointerdown'); moved.advance(210); moved.pointer('pointermove', 0, -20)
+  assert.equal(moved.actions.closes, 1)
+
+  const taken = harness(t, { pinned: false })
+  taken.pointer('pointerdown'); taken.advance(210); taken.pointer('pointermove', 0, -10)
+  taken.pointer('pointercancel')
+  assert.equal(taken.actions.closes, 1, 'the browser scrolled before enough travel was reported')
 })
 
 test('a left close-swipe yields without reclaiming subsequent vertical movement', t => {
@@ -195,40 +284,38 @@ test('native takeover clears the pinned observer without a competing momentum ow
 for (const end of ['pointercancel', 'unmount']) {
   test(`a held touch reservation is released on ${end}`, t => {
     const h = harness(t)
-    h.pointer('pointerdown'); h.advance(190)
-    assert.equal(h.source.listenerCount('touchmove'), 1)
+    h.pointer('pointerdown'); h.advance(210)
+    assert.equal(h.panBlocked(), true)
     if (end === 'unmount') h.hook.unmount()
     else h.pointer(end)
-    assert.equal(h.source.listenerCount('touchmove'), 0)
+    assert.equal(h.panBlocked(), false)
   })
 }
 
 test('a rejected reorder handoff releases the held reservation', t => {
   const h = harness(t, { acceptReorder: false })
-  h.pointer('pointerdown'); h.advance(190); h.pointer('pointermove', 0, -10)
+  h.pointer('pointerdown'); h.advance(210); h.pointer('pointermove', 0, -20)
   assert.equal(h.actions.reorders.length, 1)
-  assert.equal(h.source.listenerCount('touchmove'), 0)
+  assert.equal(h.panBlocked(), false)
 })
 
 test('the held one-finger reservation does not block a two-finger pinch', t => {
   const h = harness(t)
-  h.pointer('pointerdown'); h.advance(190)
-  let prevented = false
-  h.source.fire('touchmove', { touches: [{}, {}], preventDefault() { prevented = true } })
-  assert.equal(prevented, false)
+  h.pointer('pointerdown'); h.advance(210)
+  assert.equal(h.panBlocked(2), false)
   h.pointer('pointercancel')
-  assert.equal(h.source.listenerCount('touchmove'), 0)
+  assert.equal(h.panBlocked(), false)
 })
 
 test('a quick pin press stays nonblocking before the shared hold threshold', t => {
   const h = harness(t)
   h.pointer('pointerdown')
-  assert.equal(h.source.listenerCount('touchmove'), 0)
-  h.advance(179)
-  assert.equal(h.source.listenerCount('touchmove'), 0)
-  h.pointer('pointermove', 0, -4)
+  assert.equal(h.panBlocked(), false)
+  h.advance(199)
+  assert.equal(h.panBlocked(), false)
+  h.pointer('pointermove', 0, -9)
   h.advance(100)
-  assert.equal(h.source.listenerCount('touchmove'), 0, 'intentional motion retires the stationary hold')
+  assert.equal(h.panBlocked(), false, 'intentional motion retires the stationary hold')
   assert.equal(h.actions.reorders.length, 0)
   h.pointer('pointercancel')
 })
@@ -256,14 +343,14 @@ test('a long hold opens the menu of the element pressed, not another with its dr
 test('an Apps-row icon reserves the finger only after a stationary hold', t => {
   const quick = harness(t, { pinned: false, dragKey: 'app:7', drawerKey: 'apps-strip:7', inSidewaysRow: true })
   quick.pointer('pointerdown'); quick.advance(100)
-  assert.equal(quick.source.listenerCount('touchmove'), 0, 'a quick swipe stays native')
+  assert.equal(quick.panBlocked(), false, 'a quick swipe stays native')
   quick.pointer('pointercancel')
 })
 
 test('a held Apps-row icon blocks native panning until the gesture ends', t => {
   const h = harness(t, { pinned: false, dragKey: 'app:7', drawerKey: 'apps-strip:7', inSidewaysRow: true })
-  h.pointer('pointerdown'); h.advance(190)
-  assert.equal(h.source.listenerCount('touchmove'), 1, 'the hold reserves one-finger movement')
+  h.pointer('pointerdown'); h.advance(210)
+  assert.equal(h.panBlocked(), true, 'the hold reserves one-finger movement')
   h.pointer('pointerup')
-  assert.equal(h.source.listenerCount('touchmove'), 0, 'release hands panning back')
+  assert.equal(h.panBlocked(), false, 'release hands panning back')
 })

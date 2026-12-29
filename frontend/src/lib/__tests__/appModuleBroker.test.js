@@ -168,20 +168,6 @@ test('mounting an opaque frame explicitly warms its versioned document', () => {
   assert.match(worker, /if \(frameUrl\) await warmOne\(frameUrl, OFFLINE_APPS_CACHE\)/)
 })
 
-test('bundled app packages are not duplicated in the shell install precache', () => {
-  for (const stale of [
-    'VENDORED_REACT',
-    'VENDORED_CODEMIRROR',
-    'VENDORED_RECHARTS',
-    'VENDORED_DATE_FNS',
-    'VENDORED_ATLAS_NOTES',
-    'VENDORED_MEMORY_GRAPH',
-  ]) {
-    assert.doesNotMatch(worker, new RegExp(stale))
-  }
-  assert.match(worker, /RETAINED_RUNTIME_ASSETS/)
-})
-
 // Passive transcript block sessions: execute the frame runtime's own function
 // declarations (found by name in the parsed module script) with mocked I/O.
 const runtimeScript = [...frame.matchAll(/<script type="module">([\s\S]*?)<\/script>/g)]

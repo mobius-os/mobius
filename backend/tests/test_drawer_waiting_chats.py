@@ -128,8 +128,8 @@ def test_surfacing_a_waiting_chat_never_changes_its_stored_place(
 
   rows = {row["id"]: row for row in client.get("/api/chats", headers=auth).json()}
 
-  # The archived chat stays archived on the row; the drawer files it in
-  # Recents from owner_input_kind (drawerInformationArchitecture.js).
+  # The archived chat stays archived on the row; the drawer keeps it under
+  # Archived and marks that tab from owner_input_kind (Drawer.jsx).
   assert rows[archived_id]["archived_at"] is not None
   assert rows[archived_id]["owner_input_kind"] == "question"
   db.expire_all()

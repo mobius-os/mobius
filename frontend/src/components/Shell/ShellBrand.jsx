@@ -6,6 +6,7 @@ import {
   SHELL_SHORTCUTS,
   shortcutMatches,
 } from '../../lib/keyboardShortcuts.js'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 
 /**
  * The brand owns its transient press/hold animation state. Keeping that state in
@@ -164,9 +165,8 @@ const ShellBrand = memo(function ShellBrand({
             )}
             {/* Decorative and pointer-inert: the button owns long presses, so mobile
                 browsers cannot raise a native image preview over the gesture. */}
-            <img
+            <MobiusLogo
               className="shell__logo"
-              src="/moebius.png"
               alt=""
               width="28"
               height="28"

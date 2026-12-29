@@ -92,6 +92,7 @@ from app.manifest_contract import (
   SYSTEM_PROMPT_MAX_BYTES as _CONTRACT_SYSTEM_PROMPT_MAX_BYTES,
   REQUIRED_STRING_FIELDS,
   ManifestContractError,
+  MobiusMismatchError,
   package_input_paths,
   package_bytes,
   package_limit_message,
@@ -259,12 +260,22 @@ def _validate_manifest(m: dict) -> None:
   """Raises HTTPException(400) with a precise message on any issue."""
   try:
     validate_manifest_contract(m)
+  except MobiusMismatchError as exc:
+    raise HTTPException(
+      400, {"code": exc.code, "message": str(exc)},
+    ) from exc
   except ManifestContractError as exc:
     raise HTTPException(400, str(exc)) from exc
   # The dependency-free shared contract above is the complete shape/path
   # contract used by both installation and pre-publication validation. Keep the
   # adapter here limited to translating its exception into the HTTP boundary.
   return
+
+
+def _refusal_text(exc: HTTPException) -> str:
+  """The words of a refusal whose detail may also carry a code."""
+  detail = exc.detail
+  return str(detail.get("message", detail) if isinstance(detail, dict) else detail)
 
 
 def _validate_discovery_manifest(manifest: dict) -> None:
@@ -1347,6 +1358,68 @@ def _update_package_paths(
   return paths
 
 
+def _local_package_accepted(
+  app: models.App, source_dir: Path, merge_base: str | None,
+) -> bool:
+  """Whether the owner made the local mobius.json this app's live package.
+
+  The applied runtime keeps the manifest the live row was built from: install
+  writes the reviewed upstream one, ordinary apply keeps the previous one, and
+  only ``apply --accept-local-package`` takes it from local source. So a
+  runtime manifest that equals the local one yet differs from the last
+  installed upstream one records that acceptance, and also proves the local
+  manifest has not changed since, which an update must not adopt unreviewed.
+  The last installed release is where local source and upstream meet: a parked
+  conflict has already moved ``app.upstream_commit`` past it.
+  """
+  def canonical(raw: bytes | None) -> str | None:
+    if raw is None:
+      return None
+    try:
+      return json.dumps(json.loads(raw), sort_keys=True)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+      return None
+
+  try:
+    installed = merge_base or app_git._run(
+      source_dir, "merge-base", app_git.LOCAL_BRANCH, app_git.UPSTREAM_BRANCH,
+      check=False,
+    ).stdout.strip()
+    if not installed:
+      return False
+    runtime = (applied_app_runtime.runtime_root(app) / "mobius.json").read_bytes()
+    local = app_git.read_blob(source_dir, app_git.LOCAL_BRANCH, "mobius.json")
+    upstream = app_git.read_blob(source_dir, installed, "mobius.json")
+  except (OSError, subprocess.SubprocessError, applied_app_runtime.AppliedRuntimeUnavailable):
+    return False
+  local_package = canonical(local)
+  return (
+    None not in (local_package, upstream)
+    and local_package == canonical(runtime)
+    and local_package != canonical(upstream)
+  )
+
+
+def _merged_package(tree: Mapping[str, bytes]) -> _GitPackageInputs:
+  """The merged files as one package, refused when they do not form one."""
+  try:
+    package = _read_git_candidate_inputs(tree, strict=True)
+    prompt = package.manifest.get("system_prompt")
+    if prompt and len(tree.get(prompt, b"")) > _SYSTEM_PROMPT_MAX_BYTES:
+      raise ValueError(f"system_prompt exceeds {_SYSTEM_PROMPT_MAX_BYTES} bytes")
+  except (ValueError, HTTPException, RecursionError) as exc:
+    reason = _refusal_text(exc) if isinstance(exc, HTTPException) else exc
+    raise HTTPException(409, detail={
+      "code": "merged_package_invalid",
+      "message": (
+        "The update and the app's local mobius.json do not fit together, so "
+        f"the installed version was left unchanged: {reason}. Correct "
+        "mobius.json, accept the app's local version again, then update."
+      ),
+    }) from exc
+  return package
+
+
 async def _kept_local_bundle_unchanged(
   tree: Mapping[str, bytes], manifest: dict, static_assets: Mapping[str, bytes],
   upstream: Mapping[str, bytes], kept_local: Sequence[str],
@@ -1551,7 +1624,7 @@ def package_content_digest_from_tree(
       tree, _read_git_package_manifest(tree, strict=True),
     )
   except HTTPException as exc:
-    raise PackageContentError(str(exc.detail)) from exc
+    raise PackageContentError(_refusal_text(exc)) from exc
   except ValueError as exc:
     raise PackageContentError(str(exc)) from exc
   return inputs.manifest["id"], inputs.content_digest()
@@ -1631,7 +1704,7 @@ def _require_git_candidate(
     elif actual.source_review_digest != candidate.source_review_digest:
       reason = "package files changed"
   except HTTPException as exc:  # An invalid Git manifest.
-    reason = f"invalid mobius.json: {exc.detail}"
+    reason = f"invalid mobius.json: {_refusal_text(exc)}"
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
     reason = str(exc)
   if reason is None:
@@ -3808,6 +3881,9 @@ def _commit_prepared_app(
   journal.mark_durable()
   if not revive_after_commit:
     return
+  # As in recover_app: a restored app must be allowed on a device again.
+  from app.routes import connect
+  connect.forget_app(app.install_id)
   with drawer_pins.serialized_write():
     app.deleted_at = None
     db.commit()
@@ -3967,6 +4043,63 @@ def _apply_manifest_metadata(
   app.project_templates_json = manifest.get("project_templates") or None
 
 
+def _write_app_files(
+  source_dir: Path,
+  manifest: dict,
+  plan: ActivationPlan,
+  journal: InstallJournal,
+  *,
+  app_name: str,
+) -> None:
+  """Write the accepted source tree and its static files, all undoable."""
+  if not plan.cloned_install:
+    for rel, content in plan.source_tree.items():
+      target = source_dir / rel
+      backup = (
+        target.with_suffix(".jsx.bak")
+        if rel == "index.jsx"
+        else target.with_name(target.name + ".bak")
+      )
+      target.parent.mkdir(parents=True, exist_ok=True)
+      _assert_within(source_dir, target, f"source_files {rel}")
+      _write_source_file(
+        target,
+        content,
+        backup,
+        journal.created_paths,
+        journal.rollback_actions,
+        journal.commit_actions,
+      )
+      if rel in plan.exec_paths or rel in plan.git_exec_paths:
+        target.chmod(0o755)
+    _prune_dropped_source_files(
+      source_dir,
+      plan.dropped_source_paths,
+      journal.rollback_actions,
+      journal.commit_actions,
+    )
+    if not plan.cloned_update:
+      _check_source_completeness(
+        app_name=app_name,
+        manifest=manifest,
+        # Validate the published package against its own manifest, not the
+        # reconciled tree.  A clean update merge may legitimately retain
+        # locally applied sibling modules which the upstream manifest cannot
+        # declare; checking that merged tree makes every later synthetic
+        # fallback misdiagnose those preserved edits as a broken release.
+        source_tree=plan.published_source_tree,
+        static_assets=plan.static_assets,
+      )
+
+  _write_static_assets(
+    source_dir,
+    plan.static_assets,
+    journal.created_paths,
+    journal.rollback_actions,
+    journal.commit_actions,
+  )
+
+
 async def _activate_install_source(
   db: Session,
   *,
@@ -4005,52 +4138,10 @@ async def _activate_install_source(
   _reject_if_source_dir_taken(db, str(source_dir), exclude_id=app.id)
   source_dir.mkdir(parents=True, exist_ok=True)
   python_declared = python_lock(manifest) is not None
-  jsx_file = source_dir / "index.jsx"
-  if not plan.cloned_install:
-    for rel, content in plan.source_tree.items():
-      target = source_dir / rel
-      backup = (
-        jsx_file.with_suffix(".jsx.bak")
-        if rel == "index.jsx"
-        else target.with_name(target.name + ".bak")
-      )
-      target.parent.mkdir(parents=True, exist_ok=True)
-      _assert_within(source_dir, target, f"source_files {rel}")
-      _write_source_file(
-        target,
-        content,
-        backup,
-        journal.created_paths,
-        journal.rollback_actions,
-        journal.commit_actions,
-      )
-      if rel in plan.exec_paths or rel in plan.git_exec_paths:
-        target.chmod(0o755)
-    _prune_dropped_source_files(
-      source_dir,
-      plan.dropped_source_paths,
-      journal.rollback_actions,
-      journal.commit_actions,
-    )
-    if not plan.cloned_update:
-      _check_source_completeness(
-        app_name=str(manifest.get("name") or app.slug),
-        manifest=manifest,
-        # Validate the published package against its own manifest, not the
-        # reconciled tree.  A clean update merge may legitimately retain
-        # locally applied sibling modules which the upstream manifest cannot
-        # declare; checking that merged tree makes every later synthetic
-        # fallback misdiagnose those preserved edits as a broken release.
-        source_tree=plan.published_source_tree,
-        static_assets=plan.static_assets,
-      )
-
-  _write_static_assets(
-    source_dir,
-    plan.static_assets,
-    journal.created_paths,
-    journal.rollback_actions,
-    journal.commit_actions,
+  # Off the loop: every file is synced to disk before the next one is written.
+  await settled.run_settled(
+    _write_app_files, source_dir, manifest, plan, journal,
+    app_name=str(manifest.get("name") or app.slug),
   )
   # The source dir now holds exactly what the commit below records.
   runtime_manifest = json.dumps(manifest, sort_keys=True).encode()
@@ -5021,8 +5112,8 @@ async def _install_candidate(
             # writer reconciles the worktree to. A clean verdict that yields
             # no entry (e.g. an unreadable tree) is treated as a conflict
             # rather than half-applying a merge we can't materialise.
-            merged_tree = app_git.read_merged_tree(
-              git_source_dir, merge.merged_tree_oid,
+            merged_tree = await asyncio.to_thread(
+              app_git.read_merged_tree, git_source_dir, merge.merged_tree_oid,
             )
             merged_source = {
               rel: data for rel, data in merged_tree.items()
@@ -5047,6 +5138,37 @@ async def _install_candidate(
                 app_git.read_tree_exec_paths,
                 git_source_dir, merge.merged_tree_oid,
               )
+        if (
+          mode != "conflict"
+          and divergence == "clean_merge"
+          and cloned_update
+          and await asyncio.to_thread(
+            _local_package_accepted, app, git_source_dir, git_merge_base_override,
+          )
+        ):
+          # The owner made the local package the live one, so the merged files
+          # are the package this update installs, not the Store's alone. An app
+          # without its own repository has no Store manifest in Git to merge.
+          package = await asyncio.to_thread(_merged_package, source_tree)
+          manifest = package.manifest
+          app.name = manifest["name"]
+          app.description = manifest.get("description", "")
+          icon_processed = package.icon_processed
+          icon_warning = package.icon_warning
+          static_assets_fetched = package.static_assets
+          job_name = (manifest.get("schedule") or {}).get("job")
+          exec_paths = frozenset({job_name}) if job_name else frozenset()
+          capability_contract, merged_digest = contract_and_digest(manifest)
+          candidate = dataclasses.replace(
+            candidate,
+            manifest=manifest,
+            icon_processed=icon_processed,
+            icon_warning=icon_warning,
+            bundled_job=package.bundled_job,
+            static_assets=static_assets_fetched,
+            capability_contract=capability_contract,
+            capability_digest=merged_digest,
+          )
       else:
         # Known Git origins must keep their real history. A failed clone is
         # an install failure, not permission to invent a disconnected lineage.

@@ -3,7 +3,7 @@
 // Dockerfile copies. Stable aliases carry an explicit revision so a pin bump
 // replaces their precached bytes; versioned URLs are immutable cache keys.
 
-export const PDFJS_ASSET_VERSION = '6.4.299'
+export const PDFJS_ASSET_VERSION = '6.5.438'
 export const KATEX_ASSET_VERSION = '0.19.1'
 
 export const KATEX_WOFF2_FILES = [
@@ -63,4 +63,18 @@ export function retainedAssetPrecacheUrl(pathname) {
   return pathname.startsWith(KATEX_ALIAS_PREFIX)
     ? `/vendor/katex@${KATEX_ASSET_VERSION}/${pathname.slice(KATEX_ALIAS_PREFIX.length)}`
     : null
+}
+
+/**
+ * Find the precached file behind a request that names a content revision
+ * (`/moebius.png?v=<revision>`, src/lib/publicFile.js). Answers only when this
+ * worker holds exactly that revision; a page built after it gets null and its
+ * request goes to the network instead of receiving an older file.
+ */
+export function revisionedPrecacheLookup(manifest) {
+  const revisions = new Map(manifest.map(({ url, revision }) => [`/${url}`, revision]))
+  return url => {
+    const wanted = url.searchParams.get('v')
+    return wanted && revisions.get(url.pathname) === wanted ? url.pathname : null
+  }
 }

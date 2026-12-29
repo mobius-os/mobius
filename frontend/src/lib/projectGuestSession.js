@@ -88,6 +88,11 @@ function passClaims(token) {
   }
 }
 
+// The id of the member a pass is for, or ''.
+export function passMember(token) {
+  return passClaims(token || '')?.member.split('/').pop() || ''
+}
+
 // Whether two passes are of one membership, as far as their claims tell.
 function sameMembership(one, other) {
   const a = one && passClaims(one)

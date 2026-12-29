@@ -1473,13 +1473,21 @@ def _ensure_core_vars(css: str) -> str:
           + block + owner[prelude_end:])
 
 
+_CUSTOM_BG_RE = re.compile(r"/\* Möbius customization \(Settings\) \*/\n[^{}]*\{[^{}]*?--bg: (#[0-9a-f]{6});")
+
+
 def _theme_bg(effective_css: str) -> str:
   """A pre-paint HINT for the theme's background: the owner's hex --bg
   (`_owner_hex_bg`, as `_infer_theme_mode` reads it), else the generated
   default.  It may not be the background a condition or layer
   resolves to; that is why the appliers only use this value for chrome
   painted before the theme stylesheet applies (theme-color, the first
-  frame) and read the real background from the cascade afterwards."""
+  frame) and read the real background from the cascade afterwards.
+  A background picked in Customization (the rule `theme_custom.css_for`
+  lays over the theme) wins, as it does in the cascade."""
+  custom = _CUSTOM_BG_RE.search(effective_css or "")
+  if custom:
+    return custom.group(1)
   bg = _owner_hex_bg(effective_css)
   if bg:
     return bg

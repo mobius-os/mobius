@@ -395,21 +395,3 @@ async def revoke_browser_access(
   if grant.kind == "account":
     body["directory_cleanup_pending"] = ended.directory_cleanup_pending
   return JSONResponse(body, status_code=202, headers=_NO_STORE)
-
-
-# ── Link invitations (retired; redemption of already-issued links only) ──
-
-
-class RedeemRequest(BaseModel):
-  model_config = ConfigDict(extra="forbid")
-  invite: str = Field(min_length=20, max_length=256)
-
-
-@router.post("/session/redeem")
-@_limiter.limit("10/minute")
-def redeem_browser_invitation(body: RedeemRequest, request: Request, db: Session = Depends(get_db)):
-  _cookie_request(request)
-  secret, session, grant, owner = access.redeem_invitation(
-    db, body.invite, previous_session_secret=request.cookies.get(_COOKIE),
-  )
-  return _session_response(db, grant, session, owner, secret)

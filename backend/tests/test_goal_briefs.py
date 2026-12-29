@@ -486,13 +486,13 @@ def test_new_helper_policy_points_to_read_goal_for_compaction():
 # Compaction refresh -----------------------------------------------------------
 
 
-def test_compaction_pointer_names_each_levels_own_read(monkeypatch):
+def test_compaction_pointer_names_each_levels_own_read(db, monkeypatch):
   from app import compaction_context, goals, owner_input_requests
   monkeypatch.setattr(goals, "turn_goal_brief", lambda *a, **k: "BRIEF")
   monkeypatch.setattr(owner_input_requests, "build_open_requests_context", lambda *a, **k: "")
   for delegated, pointer in ((True, "read_goal re-reads it"),
                              (False, "update_goal with no arguments shows the plan")):
-    assert compaction_context.compaction_context(None, "chat", "run", delegated=delegated) == (
+    assert compaction_context.compaction_context(db, "chat", "run", delegated=delegated) == (
       f"Context was compacted; current Goal brief follows ({pointer}).\nBRIEF")
 
 

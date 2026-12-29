@@ -14,6 +14,7 @@ import { placeContextMenu } from '../../lib/contextMenuGeometry.js'
 import useContextMenuOutsideDismiss from '../../hooks/useContextMenuOutsideDismiss.js'
 import { captureLayoutSpace, clientPointToLayout } from '../../lib/layoutSpace.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
+import { ExtraRows } from '../AppExtras/ReplyExtras.jsx'
 
 function focusableMenuItems(menu) {
   return [...(menu?.querySelectorAll('[role="menuitem"]:not([disabled])') || [])]
@@ -46,6 +47,9 @@ export default function DrawerItemActionMenu({
   // Project chats: `{ label, onClick }` in Archive's place (Share with
   // project, Stop sharing). An action without its handler is left out.
   shareAction,
+  // Apps' buttons for this item (lib/appExtras.js), after Möbius's own.
+  extras = [],
+  onOpenExtra,
   // Replaces the recovery note where a deletion is final (a member's chat).
   deleteNote,
 }) {
@@ -103,6 +107,14 @@ export default function DrawerItemActionMenu({
     document.addEventListener('keydown', closeFromKeyboard, true)
     return () => document.removeEventListener('keydown', closeFromKeyboard, true)
   }, [open, onClose])
+
+  // The item reads as selected for as long as its menu is up.
+  const trigger = open ? placement?.trigger : null
+  useLayoutEffect(() => {
+    if (!trigger) return undefined
+    trigger.setAttribute('data-menu-open', '')
+    return () => trigger.removeAttribute('data-menu-open')
+  }, [trigger])
 
   useLayoutEffect(() => {
     if (!open || !menuRef.current) return
@@ -357,6 +369,9 @@ export default function DrawerItemActionMenu({
                   {projectActionLabel}
                 </button>
               )}
+              {extras.length > 0 && <div className="drawer__item-action-separator" role="separator" />}
+              <ExtraRows extras={extras} className="drawer__item-action-item drawer__item-action-item--icon"
+                onChoose={extra => run(() => onOpenExtra(extra), { restoreFocus: false })} />
               {(shareAction || onArchive || onDelete) && <div className="drawer__item-action-separator" role="separator" />}
               {shareAction && (
                 <button

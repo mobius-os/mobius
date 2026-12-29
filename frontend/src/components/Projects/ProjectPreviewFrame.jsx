@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import useProjectTheme from '../../hooks/useProjectTheme.js'
 import { projectPreviewSandbox } from '../../lib/projectPreview.js'
+import Button from '../ui/Button.jsx'
 import {
   applyProjectPreviewStorageRequest,
   PROJECT_PREVIEW_STORAGE_EVENT,
@@ -89,7 +90,7 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
   }, [storageKey, readOnlyStorage])
 
   return <>
-    {inheritsTheme && theme.isError && <p role="alert">The inherited theme could not load. <button type="button" onClick={() => theme.refetch()}>Retry theme</button></p>}
+    {inheritsTheme && theme.isError && <p role="alert">The inherited theme could not load. <Button size="sm" variant="outline" onClick={() => theme.refetch()}>Retry theme</Button></p>}
     <iframe
     ref={frameRef}
     title={title}

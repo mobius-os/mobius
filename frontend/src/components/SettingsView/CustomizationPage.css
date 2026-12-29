@@ -1,5 +1,5 @@
 /* Settings → Customization. Built from Settings' own groups, cards and rows:
-   Appearance, Conversation, and Sidebar and density, one card each. A choice
+   Appearance, Conversation and Sidebar, one card each. A choice
    row stacks its title, its control and, where it helps, a small preview.
    The segmented choices read the same --m-seg-* and corner tokens as the rest
    of the kit, so Corner style shows on this page too. */
@@ -14,6 +14,12 @@
   display: grid;
   gap: 12px;
   padding-block: 16px;
+}
+/* A switch row (Group recents by date) keeps the ordinary row: text left,
+   switch right, with the same 16px padding as the choices above it. */
+.settings-item.customize__row--toggle {
+  display: flex;
+  align-items: center;
 }
 
 /* Accent: one round swatch per colour, a check on the chosen one. Each is a
@@ -69,6 +75,14 @@
 }
 /* The theme's accent is written in a form Settings cannot show. */
 .customize__swatch--unread { color: var(--bg); }
+/* A background shows its page and one of its panels, split on the diagonal. */
+.customize__swatch--bg .customize__dot {
+  background: linear-gradient(135deg, var(--swatch-page) 50%, var(--swatch-panel) 50%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 22%, transparent);
+}
+/* "Theme": no background of its own, the theme's stays. */
+.customize__swatch--theme { color: var(--bg); }
+.customize__swatch--theme .customize__dot { background: var(--muted); box-shadow: none; }
 
 .customize__swatch[aria-checked="true"] .customize__dot {
   box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text);

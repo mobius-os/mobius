@@ -396,9 +396,8 @@ def check_served_packages_survive(
     An input declared in the target's history is an older or equal release,
     so the newer image supersedes its versions, but history orders releases
     and does not prove the target still installs each distribution: one the
-    target's lock (what its image installs) dropped may be unused by then, or
-    provided another way (the image's ``legacy_runtime/jose`` shim covers
-    python-jose), which this script cannot tell from the lock. If the source
+    target's lock (what its image installs) dropped may be unused by then,
+    which this script cannot tell from the lock. If the source
     still imports one, it fails the new image's startup import check and that
     container serves its own baked platform instead, so
     ``--allow-package-loss`` may accept the risk. An input declared

@@ -59,9 +59,14 @@ import math
 import sqlite3
 import json
 import secrets
+import threading
 import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import TypeVar
 
 from fastapi import (
   APIRouter,
@@ -69,22 +74,28 @@ from fastapi import (
   HTTPException,
   Request,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from slowapi import Limiter
+from sqlalchemy.orm import Session
 
-from app import browser_access, connect_outbound, connect_runner, connect_output, models
+from app import (
+  app_consent, browser_access, connect_outbound, connect_runner, connect_output, models,
+)
 from app.config import get_settings
-from app.database import SessionLocal
+from app.database import SessionLocal, get_db
 from app.deps import (
   Principal,
+  get_connect_manager_before_a_wait,
   get_principal,
   get_owner_or_app_with_connect_manage,
   reject_cross_site,
   require_nondelegated_owner_or_app_control,
 )
 from app.net_utils import rate_limit_client
-from app.storage_io import atomic_write
+from app.settled import run_settled
+from app.storage_io import MAX_REQUEST_BODY_BYTES, atomic_write, read_capped_body
 
 log = logging.getLogger(__name__)
 
@@ -157,6 +168,25 @@ def _load_host(host_id: str) -> dict | None:
 def _save_host(host: dict) -> None:
   p = _host_path(host["id"])
   atomic_write(p, json.dumps(host, indent=2), mode=0o600)
+
+
+# Held from a record's read to its write, so a save made off the event loop and
+# one made on it cannot undo each other.
+_host_record_lock = threading.Lock()
+# Held while one machine's runner is checked, saved and given its channel: the
+# save is awaited, and another runner must not slip in during it.
+_stream_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def _update_host(host_id: str, change: Callable[[dict], None]) -> dict | None:
+  """Apply ``change`` to one saved host; None when it is no longer paired here."""
+  with _host_record_lock:
+    host = _load_host(host_id)
+    if host is None:
+      return None
+    change(host)
+    _save_host(host)
+    return host
 
 
 def _list_hosts() -> list[dict]:
@@ -295,6 +325,7 @@ class _ActiveCommand:
     not_after: float | None = None,
     fingerprint: str | None = None,
     browser_grant_id: str | None = None,
+    app: str | None = None,
   ) -> None:
     self.request_id = request_id
     self.timeout = timeout
@@ -312,6 +343,8 @@ class _ActiveCommand:
     # A guest-started command carries its grant so revocation can find and
     # stop it, also after a restart.
     self.browser_grant_id = browser_grant_id
+    # The installation id of the app whose service started it (host_allows_app).
+    self.app = app
     # The public final result, set once when the command finishes.
     self.result: dict | None = None
     self._changed = asyncio.Event()
@@ -357,6 +390,7 @@ class _ActiveCommand:
       # Records written before the grant epoch retired also hold
       # browser_grant_epoch/browser_owner_id/browser_owner_token_epoch; unused.
       browser_grant_id=record.get("browser_grant_id"),
+      app=record.get("app"),
     )
 
   def record(self) -> dict:
@@ -371,6 +405,8 @@ class _ActiveCommand:
     }
     if self.browser_grant_id is not None:
       record["browser_grant_id"] = self.browser_grant_id
+    if self.app is not None:
+      record["app"] = self.app
     # Replay needs the command only during the short pre-start dispatch window.
     # Do not retain command text (which may contain sensitive arguments) for the
     # remainder of a long-running command.
@@ -444,13 +480,8 @@ def _find_command(host_id: str, request_id: str) -> _ActiveCommand | None:
 
 
 def _persist_commands(host_id: str) -> None:
-  host = _load_host(host_id)
-  if host is None:
-    return
-  host["active_commands"] = [
-    command.record() for command in _host_commands(host_id).values()
-  ]
-  _save_host(host)
+  records = [command.record() for command in _host_commands(host_id).values()]
+  _update_host(host_id, lambda host: host.update(active_commands=records))
 
 
 def _mark_command_started(host_id: str, request_id: str) -> bool:
@@ -471,11 +502,13 @@ def _finish_command(host_id: str, request_id: str, result: dict) -> bool:
   if command is None:
     return False
   public_result = _format_result(request_id, result)
+  # The ledger also keeps whose command it was; readers take that back out.
+  kept = public_result if command.app is None else {**public_result, "app": command.app}
   finished_at = _now()
   output_seq = result.get("output_seq")
   # The terminal record commits before the registry changes or waiters resolve.
   connect_output.finish(host_id, request_id, command.fingerprint,
-                        finished_at, output_seq, public_result)
+                        finished_at, output_seq, kept)
   _host_commands(host_id).pop(request_id, None)
   _persist_commands(host_id)
   command.finish(public_result)
@@ -493,6 +526,96 @@ def _finish_command_as_lost(
     "exit_code": 125,
     "outcome": "lost",
   })
+
+
+def _app_has_commands(host: dict, install_id: str) -> bool:
+  """Whether an app may have unfinished commands on a machine, told without
+  the ledger, so one unreadable ledger does not touch unrelated apps."""
+  live = _commands.get(host["id"])
+  if live is not None:
+    return any(command.app == install_id for command in live.values())
+  return any(isinstance(record, dict) and record.get("app") == install_id
+             for record in host.get("active_commands") or [])
+
+
+def _cancel_without_ledger(host_id: str, install_id: str) -> list[str]:
+  """Save the stop of an app's commands on the machine's record alone, for when
+  the ledger that restores them cannot be read. ``_reconcile_runner`` sends it
+  again once it can. Returns the commands' ids."""
+  canceled: list[str] = []
+
+  def mark(host: dict) -> None:
+    for record in host.get("active_commands") or []:
+      if isinstance(record, dict) and record.get("id") and record.get("app") == install_id:
+        record["state"] = "canceling"
+        for text in ("cmd", "script", "shell", "cwd"):  # kept only while dispatching
+          record.pop(text, None)
+        canceled.append(str(record["id"]))
+
+  try:
+    _update_host(host_id, mark)
+  except OSError:
+    log.exception("Connect could not record the stop of an app's commands on host %s", host_id)
+  return canceled
+
+
+def stop_app_commands(install_id: str | None, host_id: str | None = None) -> None:
+  """Ask the owner's machines, or one of them, to stop what an app's service
+  still runs there. The owner's answers stay. The access is ending either way,
+  so no failure here raises or spares another command. Call it on the event
+  loop, which owns live commands."""
+  if not install_id:  # the owner's own commands carry no app
+    return
+  for host in _list_hosts():
+    target = host["id"]
+    if (host_id is not None and target != host_id) or not _app_has_commands(host, install_id):
+      continue
+    try:
+      commands = [c for c in _host_commands(target).values() if c.app == install_id]
+    except Exception:
+      log.exception("Connect could not read the commands on host %s", target)
+      for request_id in _cancel_without_ledger(target, install_id):
+        _send_to_runner(target, {"type": "cancel", "request_id": request_id})
+      continue
+    for command in commands:
+      try:
+        _cancel_command(target, command)
+      except Exception:
+        log.exception(
+          "Connect could not record the stop of command %s on host %s",
+          command.request_id, target,
+        )
+        # An unstarted command could not be finished: never send it again.
+        command.state = "canceling"
+        _cancel_without_ledger(target, install_id)
+        _send_to_runner(target, {"type": "cancel", "request_id": command.request_id})
+
+
+def _disallow_app(host_id: str, install_id: str) -> None:
+  def forget(host: dict) -> None:
+    host["allowed_apps"] = [entry for entry in host.get("allowed_apps") or []
+                            if entry != install_id]
+
+  _update_host(host_id, forget)
+
+
+def end_app_access(host_id: str, install_id: str) -> None:
+  """Stop allowing one app on one machine, and stop what it runs there."""
+  # The stop comes first, so a failed save of the answer cannot skip it. Nothing
+  # waits in between, so no new command is registered there.
+  stop_app_commands(install_id, host_id)
+  _disallow_app(host_id, install_id)
+
+
+def forget_app(install_id: str | None) -> None:
+  """End one app's access to every machine: it was deleted or restored, or the
+  owner took its access back."""
+  # Every machine, not only those that still allow it, so a repeated call
+  # finishes a stop that an earlier one could not. First, as in end_app_access.
+  stop_app_commands(install_id)
+  for host in _list_hosts():
+    if install_id in (host.get("allowed_apps") or []):
+      _disallow_app(host["id"], install_id)
 
 
 def _send_to_runner(host_id: str, event: dict) -> None:
@@ -607,10 +730,7 @@ def _runs_in_parallel(host: dict | None) -> bool:
 
 
 def _touch(host_id: str) -> None:
-  host = _load_host(host_id)
-  if host is not None:
-    host["last_seen"] = _now()
-    _save_host(host)
+  _update_host(host_id, lambda host: host.update(last_seen=_now()))
 
 
 # --------------------------------------------------------------------------- #
@@ -637,6 +757,22 @@ def _auth_host(request: Request) -> dict:
       _host_id_by_token_hash[wanted] = host["id"]
       return host
   raise HTTPException(status_code=401, detail="Unknown or revoked host token.")
+
+
+_HostBody = TypeVar("_HostBody", bound=BaseModel)
+
+
+async def _host_body(request: Request, model: type[_HostBody]) -> _HostBody:
+  """A paired computer's report, read only once ``_auth_host`` accepted it.
+
+  Declared as a route parameter, FastAPI would read and parse up to 64 MiB
+  for anyone before the route could check the token.
+  """
+  raw = await read_capped_body(request, MAX_REQUEST_BODY_BYTES)
+  try:
+    return model.model_validate_json(raw)
+  except ValidationError as exc:
+    raise RequestValidationError(exc.errors(include_url=False)) from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -755,7 +891,7 @@ async def list_outbound_access(
 )
 async def create_outbound_access(
   body: CreateOutboundBody,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   try:
     return await connect_outbound.create_profile(
@@ -808,7 +944,7 @@ async def reconnect_outbound_access(
 )
 async def revoke_outbound_access(
   profile_id: str,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   # Access ends here whether or not the other Möbius can be told.
   try:
@@ -934,7 +1070,8 @@ def _forget_host(host_id: str) -> None:
       "exit_code": 125,
       "outcome": "lost",
     }))
-  _host_path(host_id).unlink(missing_ok=True)
+  with _host_record_lock:
+    _host_path(host_id).unlink(missing_ok=True)
   connect_output.delete_host(host_id)
 
 
@@ -1007,11 +1144,15 @@ def _issue_pairing(host: dict, *, replace: bool = False) -> dict:
   breaks a link the owner already sent; `replace` mints a new code and the old
   link stops working. A lapsed code is replaced the same way.
   """
-  code = None if replace else _pairing_code(host)
-  if code is None:
-    code = host["pairing_code"] = _new_code()
-    host["pairing_expires_at"] = _now() + _PAIRING_TTL_SECONDS
-    _save_host(host)
+  with _host_record_lock:
+    # The caller's copy may predate a save made in a worker thread. A new
+    # machine has no saved record yet.
+    host = _load_host(host["id"]) or host
+    code = None if replace else _pairing_code(host)
+    if code is None:
+      code = host["pairing_code"] = _new_code()
+      host["pairing_expires_at"] = _now() + _PAIRING_TTL_SECONDS
+      _save_host(host)
   return {
     "id": host["id"],
     "name": host["name"],
@@ -1063,14 +1204,16 @@ async def rename_host(
   _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
 ) -> dict:
   """Rename a paired machine without requiring it to be online."""
-  host = _load_host(host_id)
-  if host is None:
+  if _load_host(host_id) is None:
     raise HTTPException(status_code=404, detail="No such host.")
   name = body.name.strip()
   if not name:
     raise HTTPException(status_code=400, detail="A machine name can’t be empty.")
-  host["name"] = name
-  _save_host(host)
+  host = await run_settled(
+    _update_host, host_id, lambda saved: saved.update(name=name),
+  )
+  if host is None:
+    raise HTTPException(status_code=404, detail="No such host.")
   return _public_host(host)
 
 
@@ -1115,7 +1258,7 @@ def _unpaired_host(host_id: str) -> dict:
 async def delete_host(
   host_id: str,
   force: bool = False,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   host = _load_host(host_id)
   if host is None:
@@ -1144,6 +1287,66 @@ def _connect_error(status: int, detail: str, code: str) -> JSONResponse:
   return JSONResponse(status_code=status, content={"detail": detail, "code": code})
 
 
+def app_declares_devices(app: models.App) -> bool:
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data")
+  return isinstance(data, dict) and data.get("use_devices") is True
+
+
+def host_allows_app(host: dict, install_id: str | None) -> bool:
+  """Whether the owner allowed this installation of an app on this machine."""
+  return bool(install_id) and install_id in (host.get("allowed_apps") or [])
+
+
+@dataclass(frozen=True)
+class CommandSender:
+  """Who sends a command: ``app`` is the installation id of an app using a
+  machine the owner allowed it, or None for whoever manages every machine."""
+  app: str | None = None
+  browser_grant_id: str | None = None
+
+  def owns(self, app: str | None) -> bool:
+    """An app reaches only the commands it started itself."""
+    return self.app is None or self.app == app
+
+
+def get_command_sender(
+  host_id: str,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> CommandSender:
+  """The owner, an app that manages paired machines, or an app's own service on
+  a machine the owner allowed for that app (``routes/app_devices``).
+
+  The last is the reviewed service only, never the app's frame, and never when
+  a shared-browser guest or a delegated helper invoked it: the owner allowed
+  the app for their own use. The owner's agents and the app's own agent may
+  invoke it, and get only what the service's routes offer. The app row and the
+  machine's record are read on every request, so an update that drops the
+  permission, or a withdrawal, takes effect at once. The session is closed
+  first: the routes wait on
+  another machine and hold no database connection meanwhile."""
+  app = db.get(models.App, principal.app_id) if principal.app_id is not None else None
+  if app is None or app.connect_manage or not app_declares_devices(app):
+    get_owner_or_app_with_connect_manage(principal, db)
+    db.close()
+    return CommandSender(browser_grant_id=principal.browser_grant_id)
+  if not principal.app_is_service or principal.browser is not None or principal.delegation_id:
+    raise HTTPException(
+      status_code=403,
+      detail="Only the app's own service, used by the installation owner, can use a device.",
+    )
+  host = _load_host(host_id)
+  if host is None or not host_allows_app(host, app.install_id):
+    raise HTTPException(status_code=403, detail={
+      "code": "device_not_allowed",
+      "message": f"Allow {app.name} to use this device first.",
+    })
+  sender = CommandSender(app=app.install_id)
+  db.close()
+  return sender
+
+
 def _started_response(command: _ActiveCommand) -> dict:
   return {"request_id": command.request_id, "state": command.state}
 
@@ -1159,20 +1362,34 @@ def _command_grant_active(command: _ActiveCommand) -> bool:
     )
 
 
+def _app_may_command(host: dict, install_id: str) -> bool:
+  """Reread, as a command is registered, all that lets an app's service send it."""
+  if not host_allows_app(host, install_id):
+    return False
+  with SessionLocal() as db:
+    app = db.query(models.App).filter(
+      models.App.install_id == install_id, models.App.deleted_at.is_(None),
+    ).first()
+    return app is not None and app_declares_devices(app) and not app_consent.dormant(app)
+
+
 @router.post("/hosts/{host_id}/exec")
 async def exec_on_host(
   host_id: str,
   body: ExecBody,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
-  _principal: Principal = Depends(get_principal),
+  sender: CommandSender = Depends(get_command_sender),
 ) -> dict:
-  # get_principal already proved the guest's grant and session are live.
-  browser_grant_id = (
-    _principal.browser_grant_id if isinstance(_principal, Principal) else None
-  )
   host = _load_host(host_id)
   if host is None:
     raise HTTPException(status_code=404, detail="No such host.")
+  # Ending an app's access saves the change and stops its commands with no wait
+  # in between or, if it waits, saves first. That runs on this event loop too, and
+  # nothing below waits before the command is registered.
+  # So the change either refuses the command here or stops it.
+  if sender.app is not None and not _app_may_command(host, sender.app):
+    raise HTTPException(status_code=403, detail={
+      "code": "device_not_allowed", "message": "This device is no longer allowed.",
+    })
   ch = _channels.get(host_id)
   request_id = body.request_id or secrets.token_hex(8)
   fingerprint = _command_fingerprint(
@@ -1184,7 +1401,7 @@ async def exec_on_host(
   )
   finished = _ledger_read(connect_output.finished, host_id, request_id)
   if finished is not None:
-    if finished["fingerprint"] != fingerprint:
+    if finished["fingerprint"] != fingerprint or not sender.owns(finished["result"].pop("app", None)):
       raise HTTPException(
         status_code=409,
         detail="That request id already belongs to a different command.",
@@ -1196,7 +1413,7 @@ async def exec_on_host(
   commands = _host_commands(host_id)
   command = commands.get(request_id)
   if command is not None:
-    if command.fingerprint != fingerprint:
+    if command.fingerprint != fingerprint or not sender.owns(command.app):
       raise HTTPException(
         status_code=409,
         detail="That request id already belongs to a different command.",
@@ -1246,7 +1463,8 @@ async def exec_on_host(
     cwd=body.cwd,
     not_after=not_after,
     fingerprint=fingerprint,
-    browser_grant_id=browser_grant_id,
+    browser_grant_id=sender.browser_grant_id,
+    app=sender.app,
   )
   commands[request_id] = command
   _persist_commands(host_id)
@@ -1293,7 +1511,7 @@ async def read_command_output(
   request_id: str,
   after: int = 0,
   wait: float = 0,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  sender: CommandSender = Depends(get_command_sender),
 ) -> dict:
   """Return output chunks from sequence `after`, waiting up to `wait` seconds.
 
@@ -1310,7 +1528,10 @@ async def read_command_output(
     entry, page, complete = _ledger_read(
       connect_output.view, host_id, request_id, after,
     )
-    if command is None and entry is None:
+    owner_app = entry["result"].pop("app", None) if entry is not None else None
+    if command is not None:
+      owner_app = command.app
+    if (command is None and entry is None) or not sender.owns(owner_app):
       raise HTTPException(status_code=404, detail="Connect has no command with that id.")
     if command is None or page["chunks"] or _now() >= deadline:
       result = entry["result"] if entry else None
@@ -1329,13 +1550,13 @@ async def read_command_output(
 async def cancel_host_command(
   host_id: str,
   request_id: str,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  sender: CommandSender = Depends(get_command_sender),
 ) -> dict:
   host = _load_host(host_id)
   if host is None:
     raise HTTPException(status_code=404, detail="No such host.")
   command = _find_command(host_id, request_id)
-  if command is None:
+  if command is None or not sender.owns(command.app):
     raise HTTPException(status_code=404, detail="That command is no longer running.")
   _cancel_command(host_id, command)
   state = "finished" if command.result is not None else command.state
@@ -1445,24 +1666,31 @@ def _reconcile_runner(host_id: str, hello: dict) -> None:
 # --------------------------------------------------------------------------- #
 # Runner surface (host-token authenticated)
 # --------------------------------------------------------------------------- #
+def _host_awaiting_code(code: str) -> dict | None:
+  for host in _list_hosts():
+    stored = _pairing_code(host)
+    if stored and secrets.compare_digest(stored, code):
+      return host
+  return None
+
+
 @router.post("/pair")
 @_pair_limiter.limit("10/minute")
 async def pair(request: Request, body: PairBody) -> dict:
   code = _normalize_code(body.code)
   if code is None:
     raise HTTPException(status_code=400, detail="Invalid pairing code.")
-  for host in _list_hosts():
-    stored = _pairing_code(host)
-    if not stored or not secrets.compare_digest(stored, code):
-      continue
+  with _host_record_lock:
+    host = _host_awaiting_code(code)
+    if host is None:
+      raise HTTPException(status_code=400, detail="Invalid pairing code.")
     token = secrets.token_urlsafe(32)
     host["token_sha256"] = _hash(token)
     host["pairing_code"] = None
     host.pop("pairing_expires_at", None)
     host["paired_at"] = _now()
     _save_host(host)
-    return {"host_id": host["id"], "token": token, "name": host["name"]}
-  raise HTTPException(status_code=400, detail="Invalid pairing code.")
+  return {"host_id": host["id"], "token": token, "name": host["name"]}
 
 
 class StreamInventory(BaseModel):
@@ -1485,6 +1713,37 @@ def _unsupported_runner() -> HTTPException:
   )
 
 
+async def _connect_runner(host_id: str, runner: dict, *, incompatible: bool) -> _Channel:
+  """Save what a runner reports and give it the machine's channel, or refuse it."""
+  async with _stream_locks[host_id]:
+    if incompatible and host_id in _channels:
+      # A stray old runner sharing the token while a current one is connected
+      # must neither describe this machine nor end the current runner's work.
+      raise _unsupported_runner()
+    await run_settled(_update_host, host_id, lambda saved: saved.update(runner))
+    if _load_host(host_id) is None:
+      # Removed before or during the save.
+      raise HTTPException(status_code=401, detail="Unknown or revoked host token.")
+    if incompatible:
+      _end_replaced_commands(host_id)
+      raise _unsupported_runner()
+    ch = _Channel()
+    # A reconnecting runner replaces any stale channel.
+    _replace_channel(host_id, ch)
+  return ch
+
+
+def _end_replaced_commands(host_id: str) -> None:
+  """With no current runner connected, an incompatible one replaced the runner
+  of any active command and cannot report or stop it. Finish them now so no
+  caller waits on them."""
+  for command in list(_host_commands(host_id).values()):
+    _finish_command_as_lost(
+      host_id, command.request_id,
+      "an incompatible Connect runner replaced the one running this command",
+    )
+
+
 @router.get("/stream")
 @router.post("/stream")
 async def stream(request: Request, inventory: StreamInventory | None = None) -> StreamingResponse:
@@ -1498,41 +1757,26 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
     request.query_params.get("release"),
   )
   incompatible = protocol_version != _RUNNER_PROTOCOL_VERSION
-  if incompatible and host_id in _channels:
-    # A stray old runner sharing the token while a current one is connected
-    # must neither describe this machine nor end the current runner's work.
-    raise _unsupported_runner()
   # Persist transport compatibility and implementation release independently.
   # A protocol-compatible legacy runner may stay connected while Connect still
   # offers the owner the current implementation.
-  host["runner_protocol"] = protocol_version or None
-  host["runner_release"] = runner_release
-  host["runner_capabilities"] = sorted(
-    set(request.query_params.getlist("capability")) & _RUNNER_CAPABILITIES
-  )
-  # A runner supervised by another Möbius is updated by that Möbius when it
-  # relaunches the runner, never by the service install command.
-  host["runner_managed"] = (
-    "mobius" if request.query_params.get("managed") == "mobius" else None
-  )
+  runner = {
+    "runner_protocol": protocol_version or None,
+    "runner_release": runner_release,
+    "runner_capabilities": sorted(
+      set(request.query_params.getlist("capability")) & _RUNNER_CAPABILITIES
+    ),
+    # A runner supervised by another Möbius is updated by that Möbius when it
+    # relaunches the runner, never by the service install command.
+    "runner_managed": (
+      "mobius" if request.query_params.get("managed") == "mobius" else None
+    ),
+    "last_seen": _now(),
+  }
   plat = request.query_params.get("platform")
   if plat:
-    host["platform"] = plat[:80]
-  host["last_seen"] = _now()
-  _save_host(host)
-  if incompatible:
-    # No current runner is connected, so this runner replaced the one that ran
-    # any active command, and it cannot report or stop them. Finish them now
-    # so no caller waits on them.
-    for command in list(_host_commands(host_id).values()):
-      _finish_command_as_lost(
-        host_id, command.request_id,
-        "an incompatible Connect runner replaced the one running this command",
-      )
-    raise _unsupported_runner()
-  ch = _Channel()
-  # A reconnecting runner replaces any stale channel.
-  _replace_channel(host_id, ch)
+    runner["platform"] = plat[:80]
+  ch = await _connect_runner(host_id, runner, incompatible=incompatible)
   # Runners that stream output wait for this before sending any; older runners
   # ignore event types they do not know.
   ch.queue.put_nowait({"type": "hello", "live_output": True})
@@ -1572,7 +1816,8 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
       if _channels.get(host_id) is ch:
         del _channels[host_id]
       ch.close()
-      _touch(host_id)
+      # Not awaited: this also runs while the response is being cancelled.
+      loop.run_in_executor(None, _touch, host_id)
 
   return StreamingResponse(
     gen(),
@@ -1582,8 +1827,9 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
 
 
 @router.post("/output")
-async def command_output(body: OutputBody, request: Request) -> dict:
+async def command_output(request: Request) -> dict:
   host = _auth_host(request)
+  body = await _host_body(request, OutputBody)
   command = _find_command(host["id"], body.request_id)
   if command is None and _ledger_read(connect_output.finished, host["id"], body.request_id) is None:
     raise HTTPException(status_code=409, detail="That command is unknown or no longer active.")
@@ -1601,13 +1847,14 @@ async def command_output(body: OutputBody, request: Request) -> dict:
 
 
 @router.post("/result")
-async def result(body: ResultBody, request: Request) -> dict:
+async def result(request: Request) -> dict:
   host = _auth_host(request)
+  body = await _host_body(request, ResultBody)
   try:
     _runner_result(host["id"], body)
   except (OSError, sqlite3.Error) as exc:
     raise HTTPException(status_code=503, detail="Connect result could not be saved.") from exc
-  _touch(host["id"])
+  await run_settled(_touch, host["id"])
   return {"ok": True}
 
 
@@ -1618,7 +1865,7 @@ async def command_state(body: CommandStateBody, request: Request) -> dict:
     raise HTTPException(status_code=400, detail="Unknown command state.")
   if not _mark_command_started(host["id"], body.request_id):
     raise HTTPException(status_code=409, detail="That command is no longer active.")
-  _touch(host["id"])
+  await run_settled(_touch, host["id"])
   return {"ok": True}
 
 

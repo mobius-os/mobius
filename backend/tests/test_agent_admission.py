@@ -374,6 +374,26 @@ async def test_start_hold_ends_when_its_turn_ends_or_has_had_time_to_start():
   await admit()
 
 
+def test_a_slow_copy_stays_counted_until_it_is_made():
+  """A copy can outlast the time an agent takes to start, and its agent only
+  starts after it."""
+  now = [0.0]
+  holds = TurnStartHolds(clock=lambda: now[0])
+  slow = holds.hold(copy_bytes=500)
+  now[0] = START_HOLD_SECONDS * 4
+  assert [hold.copy_bytes for hold in holds.starting()] == [500]
+  slow.copied()
+  now[0] += START_HOLD_SECONDS - 1
+  assert [hold.copy_bytes for hold in holds.starting()] == [0]
+  now[0] += 1
+  assert holds.starting() == []
+
+  stopped = holds.hold(copy_bytes=500)
+  stopped.release()
+  stopped.copied()
+  assert holds.starting() == []
+
+
 @pytest.mark.asyncio
 async def test_resume_check_counts_starting_turns_without_taking_a_hold():
   """The continuation sweep asks before resuming; asking must not reserve."""
@@ -457,3 +477,127 @@ async def test_process_override_does_not_override_critical_memory():
       holds=TurnStartHolds(),
     )
   assert waiting.value.resource == "memory"
+
+
+def test_a_members_turn_waits_where_its_room_would_refuse_it():
+  """Guest rooms start nothing once the container is half full, so a member's
+  turn waits before that instead of failing at its first thread."""
+  from tests.test_fence_guest_tasks import _fence
+  assert agent_admission.GUEST_ROOMS_TASK_RATIO == 1 / _fence().GUEST_ALL_ROOMS_TASK_SHARE
+
+  async def waits(current, limit=1000, **options):
+    return await agent_turn_deferral(
+      "/data", status_reader=lambda _path: _tasks_status(current, limit),
+      scratch_sweeper=_sweep_frees_no_threads, holds=TurnStartHolds(), **options,
+    )
+  assert asyncio.run(waits(450, guest_room=True)) is None
+  held = asyncio.run(waits(460, guest_room=True))  # its own start would reach half
+  assert held.resource == "busy_host"
+  # Numbers and "stop other work" are for the owner, who can act on them.
+  assert str(held) == agent_admission.GUEST_ROOM_WAIT_MESSAGE
+  assert asyncio.run(waits(600)) is None
+  assert asyncio.run(waits(600, limit=None, guest_room=True)) is None
+
+
+def test_a_members_wait_for_memory_asks_nothing_of_them():
+  """They have no list of what is using the owner's memory to stop."""
+  full = {"pressure": {"memory": {"working_set_ratio": 0.95, "critical_at_ratio": 0.9}}}
+  held = asyncio.run(agent_turn_deferral(
+    "/data", status_reader=lambda _path: full,
+    scratch_sweeper=_sweep_frees_no_threads, holds=TurnStartHolds(),
+    owner_turn=True, guest_room=True,
+  ))
+  assert (held.resource, str(held)) == ("busy_host", agent_admission.GUEST_ROOM_WAIT_MESSAGE)
+
+
+MIB = 1024 * 1024
+# A small, commonly hosted volume: a tenth of it (~896 MiB) counts as constrained, half
+# that (~448 MiB) as critical, and 64 MiB as exhausted.
+_SMALL_VOLUME = 8960 * MIB
+
+
+def _measured(free_mib: int) -> dict:
+  facts = {"disk": {
+    "available": True, "total_bytes": _SMALL_VOLUME, "free_bytes": free_mib * MIB,
+  }}
+  return {"facts": facts, "pressure": assess_resource_pressure(facts)}
+
+
+async def _sweep_is_not_for_copies():
+  raise AssertionError("one chat's copy is no reason to delete other chats' scratch")
+
+
+@pytest.mark.asyncio
+async def test_a_small_project_copy_starts_wherever_an_ordinary_turn_does():
+  """Copies once needed a tenth of the volume free, twice the ordinary line, so
+  a 1 MB project was refused with 742 MiB free while other chats ran."""
+  status = _measured(742)
+  assert status["pressure"]["disk"]["state"] == "constrained"
+  await require_agent_turn_admission(
+    "/data", copy_bytes=1 * MIB, status_reader=lambda _path: status,
+    scratch_sweeper=_sweep_is_not_for_copies,
+  )
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_would_cross_the_storage_floor_waits_and_says_why():
+  with pytest.raises(AgentTurnDeferred, match=(
+    "742 MiB of storage free, of which 448 MiB must stay free, "
+    "and this chat's own copy of the shared project needs about 300 MiB"
+  )) as waiting:
+    await require_agent_turn_admission(
+      "/data", copy_bytes=300 * MIB, status_reader=lambda _path: _measured(742),
+      scratch_sweeper=_sweep_is_not_for_copies,
+    )
+  assert waiting.value.resource == "storage"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_mib, copy_mib, starts", [
+  (742, 300, True),   # the copy crosses the ordinary floor
+  (400, 1, True),     # the volume is already below it
+  (400, 350, False),  # saving chats would start to fail
+])
+async def test_continue_anyway_admits_a_copy_that_still_leaves_room_to_save(free_mib, copy_mib, starts):
+  admission = require_agent_turn_admission(
+    "/data", copy_bytes=copy_mib * MIB, owner_overrides=frozenset({"storage"}),
+    status_reader=lambda _path: _measured(free_mib), scratch_sweeper=_no_sweep,
+  )
+  if starts:
+    await admission
+  else:
+    with pytest.raises(AgentTurnDeferred, match="64 MiB must stay free"):
+      await admission
+
+
+@pytest.mark.asyncio
+async def test_a_copy_is_admitted_when_storage_cannot_be_measured():
+  facts = {"disk": {"available": False}}
+  status = {"facts": facts, "pressure": assess_resource_pressure(facts)}
+  await require_agent_turn_admission(
+    "/data", copy_bytes=300 * MIB, status_reader=lambda _path: status,
+    scratch_sweeper=_sweep_is_not_for_copies,
+  )
+
+
+@pytest.mark.asyncio
+async def test_copies_that_start_together_are_measured_together():
+  """The free space measured shows a copy only once it is made."""
+  holds, admitted = TurnStartHolds(), []
+
+  async def start():
+    admitted.append(await require_agent_turn_admission(
+      "/data", copy_bytes=100 * MIB, status_reader=lambda _path: _measured(742),
+      scratch_sweeper=_sweep_is_not_for_copies, holds=holds,
+    ))
+
+  await start()
+  await start()
+  with pytest.raises(AgentTurnDeferred, match="other chats' copies being made now need about 200 MiB"):
+    await start()
+  # An ordinary turn copies nothing, so it never waits for others' copies.
+  await require_agent_turn_admission(
+    "/data", status_reader=lambda _path: _measured(742), scratch_sweeper=_no_sweep, holds=holds,
+  )
+  admitted[0].copied()
+  await start()

@@ -3640,7 +3640,8 @@ async def submit_contribution(
       "autopilot": bool(body.autopilot) if body is not None else False,
     }
     existing_record_path, _ = _record_paths(app_id, record_id)
-    allow_resume = _personal_resume_allowed(
+    allow_resume = await settled.run_settled(
+      _personal_resume_allowed,
       app_id=app_id, record_id=record_id, record_path=existing_record_path,
       action_input=action_input,
     )
@@ -4060,7 +4061,9 @@ async def update_existing_contribution(
   expected_nonce = _validate_submit_app(app_id, principal, db)
   from app import contribution_autopilot as autopilot
   row = autopilot.get_row(db, app_id, record_id)
-  _require_owner_press_in_ask_mode(row, principal)
+  await _require_owner_press_in_ask_mode(
+    row, principal, db=db, app_id=app_id, record_id=record_id, body=body,
+  )
   if row is not None and row.enabled and row.state == "responding":
     raise HTTPException(
       status_code=409,
@@ -4091,7 +4094,8 @@ async def update_existing_contribution(
     _assert_confirmed_publication(db, **approval)
     action_input = {"action": "update_existing"}
     existing_record_path, _ = _record_paths(app_id, record_id)
-    allow_resume = _personal_resume_allowed(
+    allow_resume = await settled.run_settled(
+      _personal_resume_allowed,
       app_id=app_id, record_id=record_id, record_path=existing_record_path,
       action_input=action_input,
     )
@@ -4240,7 +4244,8 @@ async def update_existing_contribution(
         attempt_owner.event("complete", successor_request, record_patch)
 
       else:
-        _assert_reviewed_update_contains_live_head(
+        await settled.run_settled(
+          _assert_reviewed_update_contains_live_head,
           repo_path,
           str(live_target.get("head_sha") or ""),
           str(plan.get("head_sha") or ""),
@@ -4634,7 +4639,8 @@ async def update_contribution_stack(
       _cleanup_durable_complete_attempt(
         cleanup_path, app_id=app_id, record_id=cleanup_id,
       )
-      _personal_resume_allowed(
+      await settled.run_settled(
+        _personal_resume_allowed,
         app_id=app_id, record_id=cleanup_id, record_path=cleanup_path,
         action_input=action_input,
       )
@@ -4705,9 +4711,9 @@ async def update_contribution_stack(
           live_base_sha = ""
           if int(row["stack"].get("position") or 0) > 1:
             try:
-              live_base_sha = str(
-                _upstream_branch_sha(repo_path, repo, live_base_branch) or ""
-              )
+              live_base_sha = str(await settled.run_settled(
+                _upstream_branch_sha, repo_path, repo, live_base_branch,
+              ) or "")
             except (ContributionSubmitError, subprocess.TimeoutExpired, OSError):
               live_base_sha = ""
             if not live_base_sha:
@@ -4717,7 +4723,8 @@ async def update_contribution_stack(
                 code="review_refresh_needed",
                 detail="The current base branch tip could not be verified.",
               )
-          branch_lease_sha = _reviewed_stack_update_lease(
+          branch_lease_sha = await settled.run_settled(
+            _reviewed_stack_update_lease,
             record,
             row["stack"],
             live_base_branch,
@@ -4975,7 +4982,8 @@ async def submit_contribution_stack(
       _cleanup_durable_complete_attempt(
         cleanup_path, app_id=app_id, record_id=cleanup_id,
       )
-      _personal_resume_allowed(
+      await settled.run_settled(
+        _personal_resume_allowed,
         app_id=app_id, record_id=cleanup_id, record_path=cleanup_path,
         action_input=action_input,
       )
@@ -5697,7 +5705,9 @@ async def connect_published_app(
       if relay_record else record
     )
     try:
-      spec = publication_handoff_spec(reviewed_record, db)
+      spec = await settled.run_settled(
+        publication_handoff_spec, reviewed_record, db,
+      )
       spec_error = None
     except ContributionSubmitError as exc:
       spec = None
@@ -5753,7 +5763,8 @@ async def connect_published_app(
     )
     if already_connected:
       async with fs_locks.app_storage_lock(app_id):
-        current_record = _reread_unchanged_record(
+        current_record = await settled.run_settled(
+          _reread_unchanged_record,
           db, app_id, record_id, record_path, expected_nonce,
           relay_record=relay_record,
           relay_merge_sha=relay_merge_sha,
@@ -5895,7 +5906,8 @@ async def connect_published_app(
     # Otherwise a second installer could advance this app after the proof
     # above but before the connection record becomes durable.
     async with fs_locks.app_storage_lock(app_id):
-      current_record = _reread_unchanged_record(
+      current_record = await settled.run_settled(
+        _reread_unchanged_record,
         db, app_id, record_id, record_path, expected_nonce,
         relay_record=relay_record,
         relay_merge_sha=relay_merge_sha,
@@ -6085,16 +6097,44 @@ def _autopilot_refuse_push_in_ask_mode(
     raise HTTPException(status_code=409, detail=autopilot.ASK_MODE_REFUSAL)
 
 
-def _require_owner_press_in_ask_mode(
-  row: models.ContributionAutopilot | None, principal: Principal,
+async def _require_owner_press_in_ask_mode(
+  row: models.ContributionAutopilot | None, principal: Principal, *,
+  db: Session | None = None, app_id: int | None = None,
+  record_id: str | None = None, body: "ContributionUpdateBody | None" = None,
 ) -> None:
   """Under ask-before-push the owner's own Update PR press publishes the
-  prepared update; an agent bearer, or an app token an agent minted, cannot."""
+  prepared update; an agent bearer, or an app token an agent minted, cannot.
+
+  The one exception is the owner's tick on this conversation's chat card for
+  exactly this prepared update (contribution_owner_grants.grant_chat_update):
+  its agent may then send that update once, spending the ``ask_update`` grant
+  the tick minted, bound to this chat, the exact record it confirms and the
+  GitHub account the card pinned, which is read again here.
+  """
   from app import contribution_autopilot as autopilot
   from app.routes.contribution_reviews import _require_owner_hands
 
-  if row is not None and row.push_mode == "ask":
+  if row is None or row.push_mode != "ask":
+    return
+  try:
     _require_owner_hands(principal, autopilot.ASK_MODE_OWNER_ONLY)
+    return
+  except HTTPException:
+    expected = body.expected_record if body is not None else None
+    if db is None or app_id is None or not principal.chat_id or not isinstance(expected, dict):
+      raise
+  from app.github_contributions import publication_approval_sha256
+  from app.routes.contribution_owner_grants import AskUpdate, connected_actor_id
+  if not owner_grants.any_live(db, principal.owner, app_id, "ask_update"):
+    raise HTTPException(403, autopilot.ASK_MODE_OWNER_ONLY)
+  actor = await connected_actor_id()  # a failed read refuses in its own words, before anything is spent
+  try:
+    owner_grants.consume_owner_grant(db, principal, app_id, "ask_update", AskUpdate(
+      record_id=record_id, approval_sha256=publication_approval_sha256(expected),
+      chat_id=principal.chat_id,
+    ), actor=actor)
+  except HTTPException as exc:
+    raise HTTPException(403, autopilot.ASK_MODE_OWNER_ONLY) from exc
 
 
 def _autopilot_grant_fields(record: dict) -> dict:
@@ -7274,13 +7314,15 @@ async def autopilot_update(
     )
   try:
     repo_path = _safe_repo_path(plan.get("repo_path"))
-    base_sha = _resolve_reviewed_commit(
-      repo_path, plan.get("base_sha"), "base sha",
+    base_sha = await settled.run_settled(
+      _resolve_reviewed_commit, repo_path, plan.get("base_sha"), "base sha",
     )
-    head_sha = _resolve_reviewed_commit(
-      repo_path, plan.get("head_sha"), "head sha",
+    head_sha = await settled.run_settled(
+      _resolve_reviewed_commit, repo_path, plan.get("head_sha"), "head sha",
     )
-    changed_paths = _autopilot_changed_paths(repo_path, base_sha, head_sha)
+    changed_paths = await settled.run_settled(
+      _autopilot_changed_paths, repo_path, base_sha, head_sha,
+    )
   except (ContributionSubmitError, UnicodeError) as exc:
     message = (
       exc.message if isinstance(exc, ContributionSubmitError)
@@ -7412,7 +7454,8 @@ async def autopilot_update(
           await source_locks.enter_async_context(
             fs_locks.source_dir_lock(lock_path)
           )
-        _assert_reviewed_update_contains_live_head(
+        await settled.run_settled(
+          _assert_reviewed_update_contains_live_head,
           repo_path,
           str(live_target.get("head_sha") or ""),
           str(plan.get("head_sha") or ""),

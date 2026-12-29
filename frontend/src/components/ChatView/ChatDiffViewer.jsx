@@ -38,6 +38,7 @@ export default function ChatDiffViewer({
     open: true,
     menuRef: dialogRef,
     onDismiss: dismissFromOutside,
+    modeless: true,
   })
 
   useDialogFocus({

@@ -229,7 +229,7 @@ export function progressRailViewModel(
       ...(goalPlan ? {
         title: `Goal: ${goalObjective}`,
         ariaLabel: `Goal: ${goalObjective}. ${statusLabel || 'Working'}; ${completed} of ${total} complete`,
-      } : {}),
+      } : { text: goalObjective }),
     })
   }
   const phases = Array.isArray(buildPhases) ? buildPhases : []

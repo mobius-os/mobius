@@ -190,6 +190,7 @@ def test_programmatic_start_callers_share_one_model_guard():
     StartCallerVisitor(path).visit(tree)
   assert callers == {
     "app/agent_coordination.py:_wake_idle_recipient",
+    "app/app_part_checks.py:ask_agent",
     "app/contribution_autopilot.py:spawn_round_turn",
     "app/platform_update.py:resume_platform_conflict_resolver",
     "app/platform_update.py:spawn_platform_conflict_chat",

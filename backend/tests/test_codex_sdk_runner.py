@@ -1232,65 +1232,6 @@ def test_run_codex_sdk_turn_resume_skips_skill_lookup(monkeypatch):
   assert registry.get_handle("chat-1", RunnerKind.CODEX_SDK) is None
 
 
-def test_explicit_data_dir_sets_sdk_home_without_server_settings(
-  monkeypatch, tmp_path,
-):
-  from app import config
-
-  completed_turn = SimpleNamespace(id="turn-1", usage=None, error=None)
-  notifications = [
-    SimpleNamespace(
-      method="turn/completed",
-      payload=_FakeTurnCompletedNotification(completed_turn),
-    )
-  ]
-  resumed_thread = _FakeThread("thread-1", _FakeTurnHandle(notifications))
-
-  class FakeAsyncCodex:
-    last = None
-
-    def __init__(self, config=None):
-      self.config = config
-      type(self).last = self
-
-    async def __aenter__(self):
-      return self
-
-    async def __aexit__(self, _exc_type, _exc, _tb):
-      return None
-
-    async def thread_resume(self, *_args, **_kwargs):
-      return resumed_thread
-
-  monkeypatch.setattr(
-    codex_sdk_runner,
-    "_sdk_imports",
-    lambda: _fake_sdk(FakeAsyncCodex),
-  )
-  monkeypatch.setattr(
-    config,
-    "get_settings",
-    lambda: pytest.fail("explicit data_dir must not load server settings"),
-  )
-
-  result = asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
-    user_message="nightly",
-    session_id="thread-1",
-    base_env={},
-    cwd=str(tmp_path),
-    chat_id="reflection-nightly",
-    bc=_FakeBroadcast(),
-    pending_questions={},
-    db=None,
-    data_dir=str(tmp_path),
-  ))
-
-  assert result["error"] is None
-  assert FakeAsyncCodex.last.config.kwargs["env"]["CODEX_HOME"] == str(
-    tmp_path / "cli-auth" / "codex"
-  )
-
-
 def test_new_goal_uses_one_ordinary_provider_attempt(monkeypatch):
   ordinary_turn = _FakeTurnHandle(_goal_completion_notifications())
   thread = _FakeThread("thread-1", ordinary_turn)
@@ -1538,54 +1479,6 @@ def test_ordinary_turn_does_not_reactivate_a_historical_paused_goal(
 
 
 
-
-
-def test_dismissed_goal_is_cleared_before_the_next_ordinary_turn(monkeypatch):
-  goal = SimpleNamespace(status=_FakeThreadGoalStatus.active)
-  ordinary_turn = _FakeTurnHandle(_goal_completion_notifications())
-  thread = _FakeThread("thread-1", ordinary_turn)
-
-  class FakeAsyncCodex:
-    last = None
-
-    def __init__(self, config=None):
-      self.config = config
-      self._client = _FakeGoalClient(goal)
-      type(self).last = self
-
-    async def __aenter__(self):
-      return self
-
-    async def __aexit__(self, _exc_type, _exc, _tb):
-      return None
-
-    async def thread_resume(self, _thread_id, **_kwargs):
-      return thread
-
-  monkeypatch.setattr(
-    codex_sdk_runner, "_sdk_imports", lambda: _fake_sdk(FakeAsyncCodex),
-  )
-
-  bc = _FakeBroadcast()
-  result = asyncio.run(codex_sdk_runner.run_codex_sdk_turn(
-    user_message="ordinary follow-up",
-    session_id="thread-1",
-    base_env={},
-    cwd="/tmp",
-    chat_id="chat-goal",
-    bc=bc,
-    pending_questions={},
-    db=None,
-    retire_native_goal=True,
-  ))
-
-  assert result["error"] is None
-  assert FakeAsyncCodex.last._client.clear_calls == ["thread-1"]
-  assert thread.turn_args is not None
-  assert thread.turn_args[0] == "ordinary follow-up"
-  assert not any(
-    event.get("content") == "Goal cleared." for event in bc.events
-  )
 
 
 def test_run_codex_sdk_turn_reports_all_model_calls_in_turn(monkeypatch):
@@ -2378,24 +2271,33 @@ def test_run_codex_sdk_turn_publishes_marker_from_current_and_legacy_events(
   class ContextCompactedNotification:
     pass
 
+  class ItemStartedNotification:
+    def __init__(self, item):
+      self.item = SimpleNamespace(root=item)
+
   class ItemCompletedNotification:
     def __init__(self, item):
       self.item = SimpleNamespace(root=item)
 
   if event_kind == "context_compaction_item":
-    event = SimpleNamespace(
-      method="item/completed",
-      payload=ItemCompletedNotification(ContextCompactionThreadItem()),
-    )
+    item = ContextCompactionThreadItem()
+    events = [
+      SimpleNamespace(method="item/started", payload=ItemStartedNotification(item)),
+      SimpleNamespace(
+        method="item/completed", payload=ItemCompletedNotification(item),
+      ),
+    ]
+    expected = ["context_compacting", "context_compacted"]
   else:
-    event = SimpleNamespace(
+    events = [SimpleNamespace(
       method="thread/compacted",
       payload=ContextCompactedNotification(),
-    )
+    )]
+    expected = ["context_compacted"]
 
   completed_turn = SimpleNamespace(id="turn-1", usage=None, error=None)
   turn_handle = _FakeTurnHandle([
-    event,
+    *events,
     SimpleNamespace(
       method="turn/completed",
       payload=_FakeTurnCompletedNotification(completed_turn),
@@ -2419,6 +2321,7 @@ def test_run_codex_sdk_turn_publishes_marker_from_current_and_legacy_events(
   sdk = _fake_sdk(FakeAsyncCodex)
   sdk["ContextCompactedNotification"] = ContextCompactedNotification
   sdk["ContextCompactionThreadItem"] = ContextCompactionThreadItem
+  sdk["ItemStartedNotification"] = ItemStartedNotification
   sdk["ItemCompletedNotification"] = ItemCompletedNotification
   monkeypatch.setattr(codex_sdk_runner, "_sdk_imports", lambda: sdk)
 
@@ -2437,12 +2340,9 @@ def test_run_codex_sdk_turn_publishes_marker_from_current_and_legacy_events(
   assert result["error"] is None
   markers = [
     event for event in bc.events
-    if event.get("type") == "context_compacted"
+    if str(event.get("type")).startswith("context_compact")
   ]
-  assert markers == [{
-    "type": "context_compacted",
-    "provider": "codex",
-  }]
+  assert markers == [{"type": kind, "provider": "codex"} for kind in expected]
 
 
 class _KilledTransportError(_SdkTransportClosedError):

@@ -865,6 +865,22 @@ def test_context_compaction_is_a_persistent_thinking_boundary():
   assert build_assistant_message(blocks)["blocks"][1] == blocks[1]
 
 
+def test_a_compaction_runs_until_its_end_settles_the_same_block():
+  blocks = []
+  started = {"type": "context_compacting", "provider": "claude", "trigger": "auto"}
+  assert process_event(started, blocks)
+  assert blocks == [{
+    "type": "context_compaction", "status": "running",
+    "provider": "claude", "trigger": "auto",
+  }]
+  assert process_event({"type": "context_compacted", "provider": "claude"}, blocks)
+  settled = {"type": "context_compaction", "provider": "claude", "trigger": "auto"}
+  assert blocks == [settled]
+  # A later compaction is its own marker; the first stays settled.
+  process_event(started, blocks)
+  assert blocks == [settled, {**settled, "status": "running"}]
+
+
 def test_context_compaction_discards_untrusted_display_metadata():
   blocks = []
   process_event({
@@ -929,6 +945,35 @@ def test_finalize_blocks_completes_running_tools():
   ]
   finalize_blocks(blocks)
   assert blocks[0]["status"] == "done"
+
+
+def test_finalize_blocks_drops_a_compaction_the_end_of_the_turn_cut_off():
+  started = {"type": "context_compacting", "provider": "claude"}
+  finished = {"type": "context_compacted", "provider": "claude"}
+  pause = {"type": "error", "message": "Paused for a platform update."}
+  settled = {"type": "context_compaction", "provider": "claude"}
+
+  cut_off = []
+  process_event(started, cut_off)
+  assert not blocks_have_renderable_content(cut_off)
+  process_event(pause, cut_off)
+  finalize_blocks(cut_off)
+  assert [block["type"] for block in cut_off] == ["error"]
+
+  completed = []
+  process_event(started, completed)
+  process_event(finished, completed)
+  process_event(pause, completed)
+  finalize_blocks(completed)
+  assert completed[0] == settled
+
+
+def test_finalize_blocks_settles_a_compaction_later_work_proves_ended():
+  blocks = []
+  process_event({"type": "context_compacting", "provider": "claude"}, blocks)
+  process_event({"type": "text", "content": "Carrying on."}, blocks)
+  finalize_blocks(blocks)
+  assert blocks[0] == {"type": "context_compaction", "provider": "claude"}
 
 
 def test_question_event_creates_block():
