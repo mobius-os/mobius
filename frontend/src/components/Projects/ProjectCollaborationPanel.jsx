@@ -166,7 +166,7 @@ function PeopleSection({ project, collaboration }) {
     setMadeLinks(made => ({ ...made, [link.id]: link.join_url }))
   })
   const trustAgain = async () => {
-    if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access to your Möbius. They follow the instructions, skills and Memory here as they are now, including what others wrote while it was shared, and Möbius runs Git with the settings in its .git folder. To see what others changed, cancel and open Files, then Changes.', confirmLabel: 'Trust again' }))) return
+    if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access to your Möbius, and Möbius runs Git with the settings in its .git folder. Agents also follow the instructions, skills and Memory here as they are now, including what others wrote while it was shared. To check those three first, cancel and read Instructions, Memory and Skills in this project’s Settings.', confirmLabel: 'Trust again' }))) return
     void act('trust', 'Could not trust this project again.', async () => okOrThrow(await api.projects.trust(project.id), 'Trust failed:'))
   }
   const revokeInvite = inviteId => act(inviteId, 'Could not revoke that invitation.', async () => okOrThrow(await api.projects.revokeInvite(project.id, inviteId), 'Invitation removal failed:'))
