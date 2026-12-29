@@ -27,6 +27,7 @@ import hmac
 import re
 import secrets
 from pathlib import Path
+from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
 
@@ -89,7 +90,7 @@ def _with_public_images(chat_id: str, text: str, token: str) -> str:
   other ``/api/`` address stays as written and needs the owner's sign-in."""
   def public(match: re.Match) -> str:
     name = match.group(1)
-    if Path(name).suffix.lower() not in reply_view.IMAGE_TYPES:
+    if Path(unquote(name)).suffix.lower() not in reply_view.IMAGE_TYPES:
       return match.group(0)
     return f"/api/public-chats/{token}/media/{name}"
 

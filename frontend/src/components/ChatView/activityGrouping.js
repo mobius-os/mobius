@@ -137,7 +137,7 @@ export function staysOutsideReplyFold(item) {
 export function foldsIntoReplyLine(item) {
   if (item?.type === 'context_compaction') return true
   if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item)) return false
-  // The server ends a compact run at such a call (chat_transcript._stands_alone).
+  // The server ends a compact run at such a call (chat_transcript.stands_alone).
   // A run cached before it did stays as it is.
   return item.type !== 'activity' || !(item.entries || []).some(entry => staysOutsideReplyFold(entry?.item))
 }

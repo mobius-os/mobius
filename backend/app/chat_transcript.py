@@ -424,7 +424,7 @@ def _quiet_routine_call(block: dict) -> bool:
   )
 
 
-def _stands_alone(block: dict) -> bool:
+def stands_alone(block: dict) -> bool:
   """Whether the shell draws this call beside a reply's folded work, not in it.
 
   Mirrors the tool half of ``staysOutsideReplyFold`` in the shell: a failed
@@ -477,7 +477,7 @@ def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
   # omitted from a compact chat read.
   if bounded_peer_message(block.get("peer_message")) is not None:
     return True
-  if _stands_alone(block):
+  if stands_alone(block):
     return True
   # A generation anchors its picture. A native view owns its snapshot, path
   # and digest, just as an image Read below owns its path. Keep each intact

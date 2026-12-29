@@ -976,7 +976,10 @@ export function applyCompactionEvent(prev, event) {
 /** One marker for a run of steps only the chat's owner is sent. It arrives
  *  again for the same run once that is more than `minor`. */
 export function applyWorkEvent(prev, event) {
-  const before = prev.at(-1)?.type === 'work' ? prev.slice(0, -1) : prev
+  const last = prev.at(-1)
+  // A minor step never makes the run it belongs to minor again.
+  if (last?.type === 'work' && (event.minor || !last.minor)) return prev
+  const before = last?.type === 'work' ? prev.slice(0, -1) : prev
   return [...before, { type: 'work', ...(event.minor ? { minor: true } : {}) }]
 }
 

@@ -1425,6 +1425,7 @@ test('a run of someone else’s steps is one marker, also once it is more than m
   assert.deepEqual(thinking, [words, { type: 'work', minor: true }])
   const working = applyWorkEvent(thinking, { type: 'work' })
   assert.deepEqual(working, [words, { type: 'work' }])
+  assert.equal(applyWorkEvent(working, { type: 'work', minor: true }), working)
   assert.deepEqual(applyWorkEvent([...working, words], { type: 'work' }), [...working, words, { type: 'work' }])
   // A reconnect's copy says it by leaving the field out.
   assert.deepEqual(reconcileStreamItems(thinking, working), working)

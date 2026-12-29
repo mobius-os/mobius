@@ -1,6 +1,7 @@
 """What of an agent's message someone other than its owner is shown."""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -14,11 +15,16 @@ READ = {"type": "tool", "tool": "Read", "input": "/data/private/diary.md", "outp
 THOUGHT = {"type": "thinking", "content": "secret"}
 SAVED = {"type": "tool", "tool": "mcp__mobius_control__memory_remember", "input": "secret"}
 
+CLOSED = {"type": "tool", "tool": "mcp__mobius_control__update_goal", "input": "secret"}
+
 
 @pytest.mark.parametrize("items,shown", [
   ([THOUGHT, READ, TEXT, READ, READ, TEXT], [{"type": "work"}, TEXT, {"type": "work"}, TEXT]),
   # Only thought or kept its records: what was said before may be the answer.
   ([TEXT, THOUGHT, SAVED, TEXT], [TEXT, {"type": "work", "minor": True}, TEXT]),
+  # Closing its Goal, with the mark the chat keeps of that.
+  ([TEXT, CLOSED, {"type": "goal_history", "summary": {"objective": "secret"}}, TEXT],
+   [TEXT, {"type": "work", "minor": True}, TEXT]),
   ([SAVED, READ], [{"type": "work"}]),
   ([READ, SAVED], [{"type": "work"}]),
   # A saved run of steps, a kind nobody listed, and what isn't a block at all.
@@ -37,9 +43,16 @@ def test_a_shown_cards_own_call_is_no_step():
   assert reply_view.blocks([TEXT, call, card]) == [TEXT, card]
 
 
+def test_a_call_the_owner_sees_beside_the_folded_work_is_minor():
+  """It says no more about the words before it to one reader than the other."""
+  moments = json.loads((Path(__file__).parent / "fixtures" / "reply_moments.json").read_text())
+  for call in moments["stand_alone"]:
+    assert reply_view.blocks([TEXT, {"type": "tool", **call}, TEXT])[1] == {"type": "work", "minor": True}, call
+
+
 def test_the_shell_and_the_server_name_the_same_bookkeeping():
-  """The owner's screen judges steps by kind, someone else's by ``minor``; the
-  same reply has to fold the same way for both."""
+  """The owner's screen judges a step by its kind, someone else's by ``minor``,
+  so both have to know the same kinds."""
   kinds = set(re.findall(r"'(\w+)'", re.search(
     r"const BOOKKEEPING = new Set\(\[(.*?)\]\)", (SHELL / "activityGrouping.js").read_text(), re.S)[1]))
   tools = re.search(r"const CONTROL_TOOLS = new Map\(\[(.*?)\n\]\)", (SHELL / "toolActivityLabel.js").read_text(), re.S)[1]

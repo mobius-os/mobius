@@ -262,7 +262,8 @@ def test_a_guest_opens_only_pictures_a_reply_shows(client, auth, chat, db, guest
   png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
   media = Path(get_settings().data_dir) / "chats" / chat.id / "media"
   scratch = agent_scratch_root() / chat.id
-  for folder, name in ((media, "map.png"), (media, "looked-at.png"), (scratch, "draft.png")):
+  shown = ("map.png", "Old town.png", "_route.png", "above-card.png")
+  for folder, name in (*((media, name) for name in shown), (media, "looked-at.png"), (scratch, "draft.png")):
     folder.mkdir(parents=True, exist_ok=True)
     (folder / name).write_bytes(png)
   url = f"/api/chats/{chat.id}"
@@ -271,6 +272,9 @@ def test_a_guest_opens_only_pictures_a_reply_shows(client, auth, chat, db, guest
     {"role": "assistant", "id": "a1", "ts": 2, "content": "", "blocks": [
       {"type": "tool", "tool": "Read", "input": f"{url}/media/looked-at.png", "tool_use_id": "t1", "status": "done"},
       {"type": "text", "content": f"Here: ![map]({url}/media/map.png)"},
+      {"type": "text", "content": f"![old]({url}/media/Old%20town.png) ![route]({url}/media/_route.png)"},
+      {"type": "question", "question_id": "q1", "questions": [{"question": "Which way?"}],
+       "message": f"Two ways: ![ways]({url}/media/above-card.png)"},
     ]},
   ])
   db.commit()
@@ -279,9 +283,23 @@ def test_a_guest_opens_only_pictures_a_reply_shows(client, auth, chat, db, guest
     token = client.post(f"{url}/media-token", headers=headers).json()["token"]
     return client.get(f"{url}/{path}", params={"token": token}).status_code
 
-  every = ("media/map.png", "media/looked-at.png", "scratch-images/draft.png")
-  assert [opened(auth, path) for path in every] == [200, 200, 200]
-  assert [opened(guest["headers"], path) for path in every] == [200, 404, 404]
+  for name in shown:
+    assert opened(auth, f"media/{name}") == opened(guest["headers"], f"media/{name}") == 200, name
+  for path in ("media/looked-at.png", "scratch-images/draft.png"):
+    assert (opened(auth, path), opened(guest["headers"], path)) == (200, 404), path
+  # Nor does typing its name tell them its size.
+  asked, _reply = client.get(url, headers=guest["headers"]).json()["messages"]
+  assert asked["content"] and not asked["media_dimensions"]
+
+
+def test_a_picture_named_in_a_row_the_guest_cannot_read_stays_unnamed():
+  sizes = {"/api/chats/c/media/looked-at.png": {"width": 4, "height": 3},
+           "/api/chats/c/uploads/mine.png": {"width": 2, "height": 1}}
+  typed = {"role": "user", "content": "x", "cid": "m1", "media_dimensions": sizes}
+  assert guest_responses.row(typed)["media_dimensions"] == {"/api/chats/c/uploads/mine.png": {"width": 2, "height": 1}}
+  assert "media_dimensions" not in guest_responses.row({**typed, "kind": "agent_note"})
+  reply = {**typed, "role": "assistant"}
+  assert guest_responses.row(reply)["media_dimensions"] == sizes
 
 
 def test_a_guests_system_events_are_only_the_ones_their_screen_uses(chat):

@@ -222,7 +222,7 @@ test('the sharing sheet says what sharing gives before the first invitation', { 
     await dialog.getByRole('button', { name: 'Invite' }).click()
     await dialog.getByRole('textbox', { name: 'Join link' }).waitFor()
     assert.equal(await dialog.getByRole('textbox', { name: 'Join link' }).inputValue(), 'https://mobius.example/join-chat#join-secret-1')
-    assert.ok(!(await dialog.innerText()).includes('read what is said in this chat', 'not the steps behind them'), 'the explanation steps aside once someone is invited')
+    assert.doesNotMatch(await dialog.innerText(), /read what is said in this chat|not the steps behind them/, 'the explanation steps aside once someone is invited')
 
     await dialog.getByRole('switch').click()
     await dialog.getByRole('textbox', { name: 'Public link' }).waitFor()

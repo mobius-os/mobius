@@ -22,8 +22,8 @@ import path from 'node:path'
 // latest message (ChatView's newer-history pages and detached-window state;
 // about 1.5 KiB measured over main's 581.38 KiB, 582.86 KiB in all), and
 // by 6 KiB for shared chats (who wrote each message, the sidebar's Shared
-// list and the guest's view of a chat; 5.8 KiB measured over main's
-// 582.92 KiB, 588.73 KiB in all).
+// list and the guest's view of a chat; 5.9 KiB measured over main's
+// 582.92 KiB, 588.78 KiB in all).
 export const FIRST_PAINT_JS_GZIP_BUDGET = 589 * 1024
 // Chunks that must never be part of that closure.
 export const DEFERRED_CHUNK_NAMES = Object.freeze([

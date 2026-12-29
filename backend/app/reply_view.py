@@ -19,12 +19,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
 
 from app import models
 from app.agent_activity import control_tool_name
-from app.chat_transcript import materialized_messages, redundant_interaction_tool_indexes
+from app.chat_media_dimensions import MEDIA_FILENAME
+from app.chat_transcript import materialized_messages, redundant_interaction_tool_indexes, stands_alone
+from app.events import card_message
 
 REPLY_BLOCKS = frozenset({
   "text", "question", "secure_input", "error", "generated_files",
@@ -32,7 +35,10 @@ REPLY_BLOCKS = frozenset({
   "text_boundary",
 })
 WORK = "work"
-_MINOR_ITEMS = frozenset({"thinking", "context_compaction", "context_compacting", "helper_result"})
+# Besides thinking: marks in the transcript that are no step of the agent's.
+_MINOR_ITEMS = frozenset({
+  "thinking", "context_compaction", "context_compacting", "helper_result", "goal_history",
+})
 # The shell's BOOKKEEPING (activityGrouping.js), by the tools' own names.
 _MINOR_TOOLS = frozenset({
   "promote_goal", "update_goal", "update_goal_tasks", "read_goal",
@@ -46,12 +52,12 @@ _MINOR_TOOLS = frozenset({
 
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif"}
-_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}"
 
 
 def minor(step: Any) -> bool:
-  """Whether a saved step, or the live event that begins one, is only thinking
-  or bookkeeping."""
+  """Whether a saved step, or the live event that begins one, says nothing
+  about the words before it: thinking, bookkeeping, or a failed call to a
+  connected service, which the owner sees beside her folded work."""
   if not isinstance(step, dict):
     return False
   if step.get("type") == "activity":
@@ -63,7 +69,7 @@ def minor(step: Any) -> bool:
   tool = step.get("tool")
   return (
     step.get("type") in _MINOR_ITEMS or step.get("routine") is True
-    or tool == "TodoWrite" or control_tool_name(tool) in _MINOR_TOOLS
+    or tool == "TodoWrite" or control_tool_name(tool) in _MINOR_TOOLS or stands_alone(step)
   )
 
 
@@ -114,34 +120,47 @@ def prose(row: Any) -> str:
 
 
 def media_ref(chat_id: str) -> re.Pattern[str]:
-  """A markdown image or link to one of this chat's own media files."""
-  return re.compile(rf"/api/chats/{re.escape(chat_id)}/media/({_NAME})")
+  """A markdown image or link to one of this chat's own media files. The name
+  is as written there: percent-encoded where it has to be."""
+  return re.compile(rf"/api/chats/{re.escape(chat_id)}/media/({MEDIA_FILENAME})")
 
 
-def _passages(chat: models.Chat) -> Iterator[str]:
-  """Every reply's words, the one being written now first."""
+def _replies(chat: models.Chat) -> Iterator[dict]:
+  """Every reply, the one being written now first."""
   from app.chat_event_sink import get_active_sink
   sink = get_active_sink(chat.id)
   if sink is not None:
-    yield prose({"role": "assistant", "blocks": list(sink.assistant_blocks)})
-  for row in reversed(materialized_messages(chat)):
-    yield prose(row)
+    yield {"role": "assistant", "blocks": list(sink.assistant_blocks)}
+  yield from (row for row in reversed(materialized_messages(chat)) if is_reply(row))
 
 
-def shows_media(db: Session, chat_id: str, name: str) -> bool:
+def _card_messages(row: dict) -> Iterator[str]:
+  """What the reply says above its cards."""
+  return (
+    card_message(block) for block in row.get("blocks") or []
+    if isinstance(block, dict) and block.get("type") == "question"
+  )
+
+
+def shows_media(db: Session, chat_id: str, name: str, *, cards: bool = True) -> bool:
   """Whether a reply displays or links this file of the chat's media. The rest
   of that folder is what the agent looked at while it worked. A person's own
-  words never count: typed text could name any file there."""
+  words never count: typed text could name any file there. ``cards`` is off
+  for a reader who isn't shown them."""
   chat = db.get(models.Chat, chat_id)
-  if chat is None or not re.fullmatch(_NAME, name):
+  if chat is None:
     return False
   linked = media_ref(chat_id)
-  return any(match[1] == name for text in _passages(chat) for match in linked.finditer(text))
+  return any(
+    unquote(match[1]) == name
+    for row in _replies(chat) for text in (prose(row), *(_card_messages(row) if cards else ()))
+    for match in linked.finditer(text)
+  )
 
 
 def shown_image(db: Session, chat_id: str, name: str) -> Path | None:
-  """The file of an image a reply displays, else None."""
-  if Path(name).suffix.lower() not in IMAGE_TYPES or not shows_media(db, chat_id, name):
+  """The file of an image the public page displays, else None."""
+  if Path(name).suffix.lower() not in IMAGE_TYPES or not shows_media(db, chat_id, name, cards=False):
     return None
   from app.config import get_settings
   base = (Path(get_settings().data_dir) / "chats" / chat_id / "media").resolve()

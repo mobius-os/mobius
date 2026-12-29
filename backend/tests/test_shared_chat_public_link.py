@@ -112,6 +112,23 @@ def test_a_public_page_serves_only_images_a_shown_message_displays(client, auth,
     assert client.get(f"/api/public-chats/{token}/media/{name}").status_code == 404, name
 
 
+def test_a_public_page_shows_an_image_with_an_encoded_name_and_none_from_a_card(client, auth, chat, db):
+  """The page leaves cards out, with what the reply says above them."""
+  media = f"/api/chats/{chat.id}/media"
+  transcript_rows.replace_all(db, chat, [{"role": "assistant", "content": "x", "ts": 1, "blocks": [
+    {"type": "text", "content": f"![plan]({media}/Garden%20plan.png)"},
+    {"type": "question", "question_id": "q1", "message": f"CARD-SECRET ![draft]({media}/draft.png)"},
+  ]}])
+  db.commit()
+  for name in ("Garden plan.png", "draft.png"):
+    _media(chat.id, name)
+  token = _link_on(client, auth, chat.id)
+  page = f"/api/public-chats/{token}"
+  assert [m["text"] for m in client.get(page).json()["messages"]] == [f"![plan]({page}/media/Garden%20plan.png)"]
+  assert client.get(f"{page}/media/Garden%20plan.png").status_code == 200
+  assert client.get(f"{page}/media/draft.png").status_code == 404
+
+
 def test_turning_the_link_off_and_on_makes_a_new_link_and_kills_the_old(client, auth, chat, db):
   first = _link_on(client, auth, chat.id)
   listed = client.get("/api/chats", headers=auth).json()

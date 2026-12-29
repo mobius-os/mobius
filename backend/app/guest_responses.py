@@ -134,8 +134,15 @@ def row(message: Any) -> Any:
   if reply_view.is_reply(message):
     if isinstance(shown.get("blocks"), list):
       shown["blocks"] = reply_view.blocks(shown["blocks"])
-  elif not _person_wrote(message):
+  elif _person_wrote(message):
+    # Typed text could name a picture only the agent looked at.
+    if isinstance(shown.get("media_dimensions"), dict):
+      shown["media_dimensions"] = {
+        path: size for path, size in shown["media_dimensions"].items() if "/media/" not in path
+      }
+  else:
     shown.pop("blocks", None)
+    shown.pop("media_dimensions", None)
     shown["content"] = ""
     if message.get("kind") not in _CONTINUATIONS:
       shown["hidden"] = True
