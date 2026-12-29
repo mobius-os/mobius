@@ -586,7 +586,7 @@
   height: auto;
   min-height: 28px;
 }
-.chat__msg-meta--start:has(> .chat__sources) > .chat__ts {
+.chat__msg-meta--start > .chat__ts:has(~ .chat__sources) {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -637,7 +637,8 @@
    transparent so a keyboard can reach it. Its line stays reserved, so
    revealing it moves nothing. */
 .chat__reply > .chat__msg-meta--start { visibility: inherit; }
-.chat__reply:has(:focus-visible) > .chat__msg-meta--start {
+.chat__reply-rows:has(:focus-visible) ~ .chat__msg-meta--start,
+.chat__msg-meta--start:has(:focus-visible, ~ .app-extras-reply :focus-visible) {
   opacity: 1;
   pointer-events: auto;
   transition-delay: 0s;
@@ -1267,10 +1268,10 @@
 .chat__text--assistant + .chat__text--assistant { margin-top: 0.75rem; }
 
 /* Lifecycle cards and the prose that follows are separate reading blocks. */
-/* An emptied fold part may sit between the two; it draws nothing, so the gap
-   holds across it unless something visible follows the card first. */
+/* An emptied fold part between the two draws nothing, so the gap holds across
+   it (MsgContent marks the ones with nothing visible since the card). */
 .chat__goal-history + .chat__text--assistant,
-.chat__goal-history ~ .chat__reply-fold-part:empty + .chat__text--assistant:not(.chat__goal-history ~ :not(.chat__reply-fold-part:empty) ~ .chat__text--assistant) {
+.chat__goal-history ~ .chat__reply-fold-part.chat__reply-fold-part--after-goal:empty + .chat__text.chat__text--assistant {
   margin-top: 16px;
 }
 
@@ -1341,8 +1342,8 @@
   list-style: none;
 }
 
-.chat__memory-list li + li,
-.chat__app-activity-list li + li {
+.chat__memory-list > li:not(:first-child),
+.chat__app-activity-list > li:not(:first-child) {
   border-block-start: 1px solid var(--border-light);
 }
 
@@ -2511,12 +2512,13 @@
 /* Alone in its row, the next row's own space separates it from the answer. */
 .chat__reply-rows > :not(:last-child) .chat__reply-lead:not(:has(~ :not(:empty))) { margin-bottom: 0; }
 .chat__reply-fold-part { align-self: stretch; min-width: 0; }
-.chat__text ~ .chat__reply-fold-part:not(:empty),
-.chat__reply-fold-part:not(:empty) + .chat__text--assistant {
+.chat__text ~ .chat__reply-fold-part--kept,
+.chat__reply-fold-part--kept + .chat__text--assistant {
   margin-top: var(--activity-block-gap, 8px);
 }
-:is(.chat__text, .chat__reply-fold-part:not(:empty)) ~ .chat__reply-fold-part:empty + .chat__text--assistant { margin-top: 0.75rem; }
-.chat__reply-fold-part:not(:empty) ~ .chat__reply-fold-part:not(:empty) { margin-top: var(--activity-row-gap, 4px); }
+.chat__text ~ .chat__reply-fold-part:empty + .chat__text--assistant,
+.chat__reply-fold-part--kept ~ .chat__reply-fold-part:empty + .chat__text--assistant { margin-top: 0.75rem; }
+.chat__reply-fold-part--kept ~ .chat__reply-fold-part--kept { margin-top: var(--activity-row-gap, 4px); }
 .chat__reply-fold-body {
   list-style: none;
   margin: 0;
@@ -2525,7 +2527,7 @@
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 .chat__reply-fold-body[hidden] { display: none; }
-.chat__reply-fold-body > li + li { margin-top: var(--activity-row-gap, 4px); }
+.chat__reply-fold-body > li:not(:first-child) { margin-top: var(--activity-row-gap, 4px); }
 .chat__reply-fold-body .chat__tools { padding-left: 0; }
 /* What the agent said on the way reads as a quiet note, not as the answer:
    the size of the step rows around it. */
@@ -2750,7 +2752,7 @@
    as Goal history. Markers opening an answer, standalone rows and compaction
    cards (nested in .chat__tools) keep their existing spacing; the answer cause
    already owns the gap below it. */
-.chat__markdown-copy-surface > :not(.chat__answer-cause, .chat__reply-lead:empty) + .chat__marker { margin-top: 10px; }
+.chat__markdown-copy-surface > .chat__marker:not(:first-child, .chat__answer-cause + .chat__marker, .chat__reply-lead:empty + .chat__marker) { margin-top: 10px; }
 .chat__recovery-events { list-style: none; margin: 0; padding: 0; }
 .chat__recovery-events li {
   display: flex;
@@ -3654,7 +3656,7 @@
 .chat__question-nudge:active,
 .chat__resume-nudge:active { transform: scale(0.96); }
 
-.chat__offscreen-nudges > button + button { margin-top: 8px; }
+.chat__offscreen-nudges > button:not(:first-child) { margin-top: 8px; }
 
 /* Jump-to-latest: a round control floating in the same slot above the
    composer, shown once the reader has scrolled away from the physical tail

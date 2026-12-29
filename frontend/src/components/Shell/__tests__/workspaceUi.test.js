@@ -1032,7 +1032,7 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   )
   assert.match(
     drawerCss,
-    /\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\) \.drawer__item\s*\{[\s\S]*?background:\s*transparent/,
+    /\.drawer__row--project-owned\.drawer__row--active \.drawer__item,\n\.drawer__row--project-owned \.drawer__item\[data-menu-open\] \{[^}]*background:\s*transparent/,
   )
 })
 

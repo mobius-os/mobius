@@ -447,10 +447,10 @@
   pointer-events: none;
   touch-action: none;
 }
-/* Behind the open drawer, a working chat's label sweep redrew the page on every
-   frame, and the composer's frost was blended again on every frame the drawer's
-   list scrolled. Both rest until the drawer closes: the label stays readable
-   and the composer keeps its tint. */
+/* Behind the open drawer or a dialog, the composer's frost was blended again on
+   every frame the list in front scrolled, and a working chat's label sweep
+   drew behind it. Both rest until it closes: the label stays readable and the
+   composer keeps its tint. */
 .shell__content[aria-hidden="true"] :is(.chat__activity-label-sweep, .chat__subagent-name-sweep) {
   animation: none;
 }

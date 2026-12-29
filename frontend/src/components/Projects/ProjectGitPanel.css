@@ -4,7 +4,7 @@
 .project-git { display: flex; flex-direction: column; color: var(--text); }
 .project-git__body { display: grid; gap: 0; padding: 0; }
 .project-git__body > section { padding: 0; }
-.project-git__body > section + section { margin-top: 30px; }
+.project-git__body > section:not(:first-child) { margin-top: 30px; }
 
 /* Status card at the top. */
 .project-git__summary {

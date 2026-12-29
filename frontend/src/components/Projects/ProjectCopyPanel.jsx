@@ -61,7 +61,7 @@ export default function ProjectCopyPanel({ project }) {
     finally { setBusy('') }
   }
   return <div className="project-copy">
-    <section>
+    <section className="project-copy__part">
       {preview.isPending && <p role="status">Loading project files…</p>}
       {preview.isError && <div role="alert"><p>{preview.error.message}</p><Button variant="outline" onClick={() => preview.refetch()}>Try again</Button></div>}
       {preview.data && <>
@@ -78,10 +78,10 @@ export default function ProjectCopyPanel({ project }) {
         <small>Files only—no chats or app data. Link expires in 7 days.</small>
       </>}
     </section>
-    {created && <section className="project-copy__result"><h3>Your copy link</h3><p>Expires: {formatDateTime(created.expires_at)}.</p><label htmlFor="project-copy-link">Share this link</label><input id="project-copy-link" className="m-input" readOnly value={created.copy_url} onFocus={event => event.target.select()} /><Button variant="outline" onClick={copy}><Copy width={16} height={16} /> Copy link</Button></section>}
+    {created && <section className="project-copy__part project-copy__result"><h3>Your copy link</h3><p>Expires: {formatDateTime(created.expires_at)}.</p><label htmlFor="project-copy-link">Share this link</label><input id="project-copy-link" className="m-input" readOnly value={created.copy_url} onFocus={event => event.target.select()} /><Button variant="outline" onClick={copy}><Copy width={16} height={16} /> Copy link</Button></section>}
     {error && <p className="project-copy__error" role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    {(shares.isPending || shares.isError || shares.data?.length > 0) && <section><h3>Copy links</h3>
+    {(shares.isPending || shares.isError || shares.data?.length > 0) && <section className="project-copy__part"><h3>Copy links</h3>
       {shares.isPending && <p role="status">Loading links…</p>}
       {shares.isError && <div role="alert"><p>{shares.error.message}</p><Button variant="outline" onClick={() => shares.refetch()}>Try again</Button></div>}
       {(shares.data || []).map(share => {

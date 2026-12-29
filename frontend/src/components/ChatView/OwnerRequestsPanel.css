@@ -770,9 +770,10 @@
   .chat__list > :is(.chat__reply--split, .owner-requests-row, .owner-requests-record):hover
     + .chat__reply--foot > .chat__msg-meta--start,
   .chat__list > :is(.chat__reply--split, .owner-requests-row, .owner-requests-record):hover
-    + :not(.chat__reply) + .chat__reply--foot > .chat__msg-meta--start,
+    + :is(.owner-requests-row, .owner-requests-record) + .chat__reply--foot > .chat__msg-meta--start,
   .chat__list > .chat__reply--split:hover
-    + :not(.chat__reply) + :not(.chat__reply) + .chat__reply--foot > .chat__msg-meta--start {
+    + :is(.owner-requests-row, .owner-requests-record) + :is(.owner-requests-row, .owner-requests-record)
+    + .chat__reply--foot > .chat__msg-meta--start {
     opacity: 1;
     pointer-events: auto;
     transition-delay: 0s;
