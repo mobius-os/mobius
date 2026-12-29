@@ -15,8 +15,9 @@ import WalkthroughInstall from './WalkthroughInstall.jsx'
 import { Reveal, Typewriter, WordReveal } from './WalkthroughMotion.jsx'
 import WalkthroughProfile, { useAccountProfile } from './WalkthroughProfile.jsx'
 import WalkthroughStore, { STORE_WINDOW_APPS, useStoreCatalog } from './WalkthroughStore.jsx'
-import { useAppInstall } from './useAppInstall.js'
+import { useAppInstall } from '../../hooks/useAppInstall.js'
 import { APP_GROUPS } from './walkthroughGroups.js'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 import './WalkthroughOverlay.css'
 import './WalkthroughScreens.css'
 
@@ -116,7 +117,7 @@ export default function WalkthroughOverlay({ apps }) {
     <div className="wt__backdrop" aria-hidden="true" />
     <div className="wt__card" ref={cardRef} data-screen={screen.id} role="dialog" aria-modal="true" aria-labelledby="wt-title">
       <div className="wt__topline">
-        <div className="wt__brand"><img src="/moebius.png" alt="" width="28" height="28" /><strong>Möbius</strong><span>Getting started</span></div>
+        <div className="wt__brand"><MobiusLogo alt="" width="28" height="28" /><strong>Möbius</strong><span>Getting started</span></div>
         <span className="wt__count"><span aria-hidden="true">{stepIndex + 1} of {SCREENS.length}</span><span className="sr-only">Step {stepIndex + 1} of {SCREENS.length}</span></span>
         <button type="button" className="wt__close" onClick={finish} aria-label="Dismiss welcome" title="Dismiss guide">×</button>
       </div>

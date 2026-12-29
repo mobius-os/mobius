@@ -281,3 +281,33 @@ def test_resident_bytes_is_zero_for_an_empty_file_and_unknown_for_anything_else(
   assert file_cache.resident_bytes(tmp_path / "missing.bin") is None
   assert file_cache.resident_bytes(link) is None
   assert file_cache.resident_bytes(tmp_path) is None
+
+
+def test_frontend_tool_cleanup_lists_the_large_files_once_per_install(
+  tmp_path, monkeypatch,
+):
+  large = b"x" * file_cache.WORTH_ADVISING_BYTES
+  frontend, baked, node = tmp_path / "frontend", tmp_path / "baked", tmp_path / "node"
+  frontend.mkdir()
+  baked.mkdir()
+  (frontend / "node_modules").symlink_to(baked, target_is_directory=True)
+  (baked / "small.js").write_bytes(b"x")
+  (baked / "bundle.js").write_bytes(large)
+  node.write_bytes(large)
+  monkeypatch.setattr(file_cache.shutil, "which", lambda _name: str(node))
+  advised, walks = [], []
+  monkeypatch.setattr(file_cache, "reclaim_file_cache", lambda paths: advised.append(set(paths)))
+  walk = file_cache.files_at_least
+  monkeypatch.setattr(
+    file_cache, "files_at_least", lambda *args: walks.append(args) or walk(*args),
+  )
+
+  file_cache.reclaim_frontend_tool_cache(frontend)
+  file_cache.reclaim_frontend_tool_cache(frontend)
+  assert advised == [{baked / "bundle.js", node}] * 2
+  assert len(walks) == 1
+
+  (baked / "added.js").write_bytes(large)
+  (baked / ".package-lock.json").write_text("{}")
+  file_cache.reclaim_frontend_tool_cache(frontend)
+  assert advised[-1] == {baked / "bundle.js", baked / "added.js", node}

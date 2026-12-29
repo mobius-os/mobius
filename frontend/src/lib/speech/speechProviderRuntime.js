@@ -1,9 +1,9 @@
-import { browserSpeechEngine, releaseBrowserSpeechEngine } from './pocketTtsEngine.js'
+import { browserSpeechEngine, releaseBrowserSpeechEngine } from './speechWorkerEngine.js'
 import {
   speechModelCatalog, speechPlaybackCatalog, streamSpeechModel,
 } from './speechModelStore.js'
 import {
-  DEFAULT_SPEECH_MODEL_ID, speechEngineLoadSnapshot, speechModelLoadSnapshot,
+  DEFAULT_SPEECH_MODEL_ID, recordingUnsupported, speechModelLoadSnapshot,
 } from './speechModels.js'
 import { normalizeSpeechInput, speechBoundaryAfter } from './speechDocument.js'
 
@@ -153,10 +153,9 @@ export function openSpeechCapability({
     return {}
   }
   // Supply model bytes to a consumer that runs the engine in its own frame
-  // (the default, via the frame runtime). `engineId` streams the bare language
-  // engine so the caller can bring its own recording (a server-stored clone);
-  // `modelId` streams a built-in voice. This needs no extra permission because
-  // it rides the same `media.speech` grant the consumer already holds.
+  // (the default, via the frame runtime). `modelId` streams that voice; naming
+  // none means the voice chosen in the Voice app. This needs no extra permission because it rides the same
+  // `media.speech` grant the consumer already holds.
   if (operation === 'model-stream') {
     const controller = new AbortController()
     let allowStart = () => {}
@@ -171,9 +170,11 @@ export function openSpeechCapability({
       acknowledge?.()
     }
     Promise.resolve().then(async () => {
-      const snapshot = input?.engineId
-        ? speechEngineLoadSnapshot(input.engineId)
-        : speechModelLoadSnapshot(input?.modelId, storage)
+      if (input?.engineId) throw recordingUnsupported()
+      const snapshot = speechModelLoadSnapshot(
+        input?.modelId || (await speechPlaybackCatalog({ storage, dependencies })).activeModel?.id,
+        storage,
+      )
       if (!snapshot) {
         throw speechError(
           'not_installed',
@@ -182,15 +183,19 @@ export function openSpeechCapability({
         )
       }
       channel.event('manifest', {
+        modelId: snapshot.modelId,
+        // Which engine reads these bytes: its worker and binary, all served
+        // by Möbius. A consumer starts that worker before any byte arrives.
+        runtime: { ...snapshot.runtime },
         assetBytes: snapshot.assetBytes,
         temperature: snapshot.temperature,
-        clonedVoiceSamples: snapshot.clonedVoiceSamples || null,
       })
       // The consumer sizes its buffer from the manifest, so bytes must not flow
       // until it says the buffer exists — otherwise the model is held twice.
       await started
       await streamSpeechModel(snapshot, {
         signal: controller.signal,
+        dependencies,
         onProgress: (percent) => channel.event('progress', { percent }),
         onChunk: async (value) => {
           channel.event('chunk', value, [value.bytes])

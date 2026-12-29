@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   needsModelSelection,
+  newChatInfo,
   resolvedChatSettings,
   selectedChatModel,
 } from '../modelSelectionPolicy.js'
@@ -47,4 +48,18 @@ test('app embeds that intentionally hide the picker retain their configured send
     showPicker: false,
     chatInfo: { effective: { model: null } },
   }), false)
+})
+
+test('a New Chat shows the agent it will start with, then the one picked in it', () => {
+  const owners = { provider: 'claude', model: 'opus', effort: 'high', effort_by_provider: { claude: 'high', codex: 'low' } }
+  assert.equal(newChatInfo(null, null), null)
+  assert.deepEqual(newChatInfo(owners, null), { provider: 'claude', effective: owners })
+  const picked = newChatInfo(owners, {
+    provider: 'app-7', expected_model_installation: 'install-1',
+    agent_settings_json: { model: 'flash', effort: 'low' },
+  })
+  assert.equal(picked.provider, 'app-7')
+  assert.equal(selectedChatModel(picked), 'flash')
+  assert.equal(picked.effective.model_installation, 'install-1')
+  assert.equal(picked.effective.effort, 'low')
 })

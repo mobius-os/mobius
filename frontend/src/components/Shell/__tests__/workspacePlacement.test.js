@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-import { makeTab, tabKey } from '../tabModel.js'
+import { fileTab, makeTab, tabKey } from '../tabModel.js'
 import * as paneModel from '../paneModel.js'
 import { effectiveViewMode, initialModeState, modeReducer } from '../modeMachine.js'
 import {
@@ -16,6 +16,7 @@ import {
   attentionForRequest,
   builtAppWorkspaceRequest,
   openItemWorkspaceRequest,
+  openLinkedFile,
   resolveWorkspaceRequest,
   resolveWorkspaceRequests,
   workspaceRequestFromSystemEvent,
@@ -879,13 +880,14 @@ test('a project chat tab gets the same chat services as a shell pane, /new inclu
   )
   const paneChat = shellSource.slice(shellSource.indexOf('const chatSurfaceInteractive = surfaceVisible'))
   const projectProps = paneChatViewPropNames(projectChat)
-  // Draft-first New chat lives only in the Möbius workspace: a project
-  // creates its chats through the project before opening them.
-  const paneOnly = new Set(['newChatSession', 'onNewChatSubmit', 'onNewChatRetry'])
+  // A project holds model picks until its new chat exists (picksHeld).
+  const paneOnly = new Set(['onNewChatChoice'])
   const missing = [...paneChatViewPropNames(paneChat)]
     .filter(name => !paneOnly.has(name) && !projectProps.has(name))
   assert.deepEqual(missing, [], 'project chat tabs miss pane chat props')
   assert.match(projectChat, /onNewChatCommand=\{handleNewChatCommand\}/)
+  // The project is known before its new chat exists, so /new stays in it.
+  assert.match(projectChat, /projectId=\{projectId\}/)
   // A settings overlay or modal drawer keeps the composer request pending,
   // exactly as for a pane.
   assert.match(projectChat, /const interactive = active && !settingsOverlay && !modalDrawerOpen/)
@@ -911,7 +913,7 @@ test("a project's chat in front counts as on screen for the shell's visible-chat
   assert.match(shellSource, /onChatOnScreenChange=\{chatId => reportProjectChatOnScreen\(project\.id, chatId\)\}/)
   // The project reports its front chat under the same condition the shell
   // uses for that chat's `active`: the project visible and the tab in front.
-  assert.match(shellSource, /renderChat=\{\(chatId, \{ active \}\) => renderProjectChat\(chatId, \{\s*active: active && visible,/)
+  assert.match(shellSource, /renderChat=\{\(chatId, \{ active, newChat \}\) => renderProjectChat\(chatId, \{\s*projectId: project\.id,\s*active: active && visible,/)
   assert.match(workspaceSource, /const chatOnScreen = visible && activeTab\.startsWith\('chat:'\) \? activeTab\.slice\(5\) : null/)
   assert.match(workspaceSource, /onChatOnScreenChange\?\.\(chatOnScreen\)\s*return \(\) => onChatOnScreenChange\?\.\(null\)/)
 })
@@ -930,4 +932,30 @@ test('only the focused project opens on a chat, and it does so without taking fo
   assert.match(starting, /startingChatReusesBlank\(blank\.verdict\)/)
   assert.match(starting, /adoptProjectChat\(project, chat\)/)
   assert.doesNotMatch(starting, /openProject|openProjectChat|navTo|setProjectTabRequest|dispatchWorkspace/)
+})
+
+test('opening a file on desktop tiles it next to the Standard chat, without duplicating files', () => {
+  const rect = { w: 1320, h: 850 }
+  const ws = paneModel.setSingleScreen(paneModel.setViewMode(builderSeed([CHAT('older')]), 'single'), CHAT('current'))
+  const file = fileTab('/data/notes.md')
+  const opened = openLinkedFile(ws, file, rect)
+  assert.equal(opened.viewMode, 'panes')
+  assert.deepEqual([...visibleActiveKeys(opened, 'wide', rect)].sort(), ['chat:current', 'file:/data/notes.md'])
+  assert.equal(paneModel.activeContentRoute(opened).filePath, file.id)
+  assert.equal(openLinkedFile(opened, file, rect), opened)
+  const secondFile = fileTab('/data/second.md')
+  const second = openLinkedFile(opened, secondFile, rect)
+  assert.equal(paneModel.paneOf(second, tabKey(file)).id, paneModel.paneOf(second, tabKey(secondFile)).id)
+  assert.equal(paneModel.paneIdsInOrder(second).length, 2)
+  assert.equal(paneModel.activeContentRoute(paneModel.parseWorkspace(paneModel.serializeWorkspace(second))).filePath, secondFile.id)
+})
+
+test('opening a file on a phone in Standard preserves the existing Builder tree', () => {
+  const ws = paneModel.setSingleScreen(paneModel.setViewMode(builderSeed([CHAT('current')]), 'single'), CHAT('current'))
+  const file = fileTab('/data/notes.md')
+  const opened = openLinkedFile(ws, file, { w: 384, h: 777 })
+  assert.equal(opened.viewMode, 'single')
+  assert.equal(opened.panes, ws.panes)
+  assert.deepEqual(opened.singleScreen, file)
+  assert.equal(paneModel.activeContentRoute(opened).filePath, file.id)
 })

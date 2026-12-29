@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { renderHook } from '../hooks/__tests__/react-hook-shim.mjs'
 import {
+  appendComposerDraft,
   persistComposerDraft,
   readComposerDraft,
   readComposerHandoff,
@@ -341,6 +342,41 @@ test('a pane shown again while browsing keeps the browsed message and returns th
     assert.equal(box.draft.input, 'first idea, edited in another pane')
     box.unmount()
   })
+})
+
+test('a retained composer adopts a draft saved elsewhere whole: the added reply, its files, and a draft set aside for history', async () => {
+  // An app's answer sheet adds a reply it could not send, with its upload, to
+  // the chat's saved draft; the shell then asks the open composer to adopt it
+  // (ChatView's adoptSavedDraft request), which is restoreDurableDraft.
+  const previousStorage = globalThis.sessionStorage
+  globalThis.sessionStorage = storageStub()
+  const notes = { id: 'f1', name: 'notes.txt', size: 4, mime_type: 'text/plain', status: 'done' }
+  const plan = { id: 'f2', name: 'plan.png', size: 9, mime_type: 'image/png', status: 'done', group: 'req-1' }
+  try {
+    persistComposerDraft('adopt-open', 'Owner text', [notes])
+    const box = mountChatBox('adopt-open')
+    await appendComposerDraft('adopt-open', { text: 'Use the staging bucket', files: [plan] })
+    box.draft.restoreDurableDraft()
+    assert.equal(box.draft.input, 'Owner text\nUse the staging bucket')
+    assert.deepEqual(box.draft.pendingFiles.map(file => file.name), ['notes.txt', 'plan.png'])
+    assert.deepEqual(readComposerDraft('adopt-open').attachments.map(file => file.name), ['notes.txt', 'plan.png'],
+      'the adopted files stay in the saved draft')
+    box.unmount()
+
+    persistComposerDraft('adopt-browsing', 'Half a thought')
+    const browsing = mountChatBox('adopt-browsing')
+    browsing.history.move('older')
+    await appendComposerDraft('adopt-browsing', { text: 'Use the staging bucket' })
+    browsing.draft.restoreDurableDraft()
+    assert.equal(browsing.draft.input, 'Fix the colour picker on mobile', 'the box keeps what is browsed')
+    assert.equal(readComposerDraft('adopt-browsing').input, 'Half a thought\nUse the staging bucket')
+    browsing.history.move('newer')
+    assert.equal(browsing.draft.input, 'Half a thought\nUse the staging bucket')
+    browsing.unmount()
+  } finally {
+    if (previousStorage === undefined) delete globalThis.sessionStorage
+    else globalThis.sessionStorage = previousStorage
+  }
 })
 
 test('resending an earlier message keeps the draft stored, then brings it back', () => {

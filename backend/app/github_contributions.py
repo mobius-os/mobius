@@ -1575,6 +1575,21 @@ def _claim_record(
       status_code=409,
       detail="This older contribution needs agent review before it can submit.",
     )
+  if (
+    expected_action == "pr"
+    and plan.get("action") == "pr_update"
+    and record.get("type") == "pr"
+    and record.get("status") == "prepared"
+    and not isinstance(plan.get("stack"), dict)
+  ):
+    raise HTTPException(
+      status_code=400,
+      detail=(
+        "This record updates an existing pull request: use Update PR "
+        "(POST /api/github/contributions/<id>/<record-id>/update-existing), "
+        "not submit."
+      ),
+    )
   if plan.get("action") != expected_action or record.get("type") != "pr":
     raise HTTPException(
       status_code=400,

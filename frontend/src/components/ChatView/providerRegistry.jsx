@@ -5,6 +5,7 @@
  *  be exercised in isolation. */
 import { appQueries } from '../../hooks/queries.js'
 import AppIcon from '../AppIcon.jsx'
+import { MOBIUS_LOGO_URL } from '../../lib/publicFile.js'
 import './providerRegistry.css'
 
 
@@ -61,10 +62,16 @@ function GeminiLogo() {
 }
 
 
-/** Möbius provider mark — its colour logo (CSS paints /moebius.png), as the
+/** Möbius provider mark — its colour logo, as the
  *  Claude mark keeps its brand orange; only the OpenAI and Gemini marks are monochrome. */
 function MobiusLogo() {
-  return <span className="csp__mobius-logo" aria-hidden="true" />
+  return (
+    <span
+      className="csp__mobius-logo"
+      style={{ backgroundImage: `url(${MOBIUS_LOGO_URL})` }}
+      aria-hidden="true"
+    />
+  )
 }
 
 

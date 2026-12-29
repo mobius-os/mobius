@@ -12,12 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
-from app import activity, app_consent, app_git, models, theme
+from app import activity, app_consent, app_git, app_page_code, models, theme
 from app.app_capabilities import (
+  block_module_digest,
   device_asset_origins,
   named_asset_origins,
   normalize_runtime_capabilities,
-  passive_block_module_digest,
 )
 from app.config import get_settings
 from app.database import get_db
@@ -33,45 +33,35 @@ router = APIRouter()
 _DEVICE_ASSET_CAPABILITY = "device.asset-cache"
 _SPEECH_MODEL_CAPABILITY = "device.speech-models"
 _DEVICE_ASSET_USER_AGENT = "Mobius/1.0 (device asset relay)"
-# The shell, not the app, picks the speech-model URLs: the public Voice release
-# on GitHub, which answers with a redirect to GitHub's release-asset CDN. These
-# hosts are the redirect policy for those catalog URLs only; they are never
-# merged into an app's own reviewed asset origins.
-_SPEECH_MODEL_ORIGINS = (
+# The shell, not the app, picks the speech-model URLs (`speechModelAssets.js`).
+# Each catalog root carries the hosts its files and their redirects may use:
+# the public Voice release on GitHub redirects to GitHub's release-asset CDN.
+# These hosts are the redirect policy for those exact catalog URLs only; they
+# are never merged into an app's own reviewed asset origins. Every chunk is
+# still checked against its pinned SHA-256 before the shell keeps it.
+_GITHUB_RELEASE_ORIGINS = (
   "https://github.com",
   "https://release-assets.githubusercontent.com",
   "https://objects.githubusercontent.com",
 )
-# The files of the shell's speech catalog (`speechModelAssets.js`), the only
-# URLs the speech redirect policy covers. A release attachment that is not
-# listed here gets no special treatment however its path looks; a test pins
-# this list to the shell's catalog.
-_SPEECH_RELEASE_ROOT = "https://github.com/mobius-os/app-voice/releases/download/models-v2"
-_SPEECH_MODEL_FILES = (
-  "english-alba.safetensors",
-  "english-azelma.safetensors",
-  "english-cosette.safetensors",
-  "english-eponine.safetensors",
-  "english-fantine.safetensors",
-  "english-javert.safetensors",
-  "english-jean.safetensors",
-  "english-marius.safetensors",
-  "english-q8.gguf",
-  "english-tokenizer.model",
-  "german-juergen.safetensors",
-  "german-q8.gguf",
-  "german-tokenizer.model",
-  "italian-giovanni.safetensors",
-  "italian-q8.gguf",
-  "italian-tokenizer.model",
-  "portuguese-q8.gguf",
-  "portuguese-rafael.safetensors",
-  "portuguese-tokenizer.model",
-  "spanish-lola.safetensors",
-  "spanish-q8.gguf",
-  "spanish-tokenizer.model",
-)
-_SPEECH_MODEL_URLS = frozenset(f"{_SPEECH_RELEASE_ROOT}/{name}" for name in _SPEECH_MODEL_FILES)
+_SPEECH_RELEASE_ROOT = "https://github.com/mobius-os/app-voice/releases/download/models-v3"
+# Catalog root -> (redirect origins, files under it). A test pins this to the
+# shell's catalog.
+_SPEECH_CATALOG = {
+  _SPEECH_RELEASE_ROOT: (_GITHUB_RELEASE_ORIGINS, tuple(
+    f"{language}-{name}"
+    for language in ("english", "dutch", "french", "german", "italian", "portuguese", "spanish")
+    for name in (
+      "config.json", "tokenizer.json", "q5.packed",
+      "anna.packed", "george.packed", "jane.packed", "michael.packed", "paul.packed", "vera.packed",
+    )
+  ) + ("voice-encoder.packed", "voice-prompts.bin")),
+}
+_SPEECH_MODEL_URLS = {
+  f"{root}/{name}": origins
+  for root, (origins, names) in _SPEECH_CATALOG.items()
+  for name in names
+}
 
 
 def _declared_v1(value: object) -> dict | None:
@@ -122,12 +112,12 @@ def _device_asset_grant(app: models.App) -> tuple[dict, list[str], bool]:
 def _origins_for_download(url: str, app_origins: list[str], speech_models: bool) -> list[str]:
   """The origins ``url`` and its redirects may use.
 
-  A speech-model manager gets the release-CDN policy only for the exact
+  A speech-model manager gets a catalog root's CDN policy only for the exact
   catalog files the shell downloads; every other request, including one from
   an app that also holds speech access, stays on the app's reviewed origins.
   """
   if speech_models and url in _SPEECH_MODEL_URLS:
-    return list(_SPEECH_MODEL_ORIGINS)
+    return list(_SPEECH_MODEL_URLS[url])
   return app_origins
 
 
@@ -413,9 +403,9 @@ def _frame_etag(
     parts.append(str(int(app.updated_at.timestamp() * 1_000_000)))
   # The frame embeds its passive-session admission, so a revoked or changed
   # admission must not revalidate as the cached frame.
-  passive = passive_block_module_digest(app)
-  if passive:
-    parts.append(f"p{passive[:16]}")
+  blocks = block_module_digest(app)
+  if blocks:
+    parts.append(f"p{blocks[:16]}")
   # The frame's policy names the app's direct origins, so a granted, widened
   # or withdrawn grant must not revalidate as the cached frame.
   if direct_origins:
@@ -524,7 +514,7 @@ def get_frame(
   # Per-app server-side substitution of the app/chat ids the runtime needs.
   html = html.replace(
     "var _FRAME_PASSIVE_BLOCK_DIGEST = null",
-    f"var _FRAME_PASSIVE_BLOCK_DIGEST = {json.dumps(passive_block_module_digest(app))}",
+    f"var _FRAME_PASSIVE_BLOCK_DIGEST = {json.dumps(block_module_digest(app))}",
   )
   html = html.replace(
     "var _FRAME_APP_ID = 'unknown'",
@@ -648,6 +638,22 @@ def get_module(
     media_type="application/javascript",
     headers=headers,
   )
+
+
+@router.get("/{app_id}/page-code")
+async def get_page_code(
+  app_id: int,
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(get_current_owner),
+):
+  """The script of the parts of Möbius this app draws. It runs in the shell's
+  page with the owner's full access: only the owner's own session may fetch it,
+  and only apps made on this Möbius have one (``app_contributions``)."""
+  app = live_app(db, app_id)
+  path = await app_page_code.ensure_bundle(app) if app else None
+  if path is None:
+    raise HTTPException(status_code=404, detail="This app draws no part of Möbius.")
+  return FileResponse(path, media_type="text/plain", headers={"Cache-Control": "no-cache"})
 
 
 @router.get("/{app_id}/validate")

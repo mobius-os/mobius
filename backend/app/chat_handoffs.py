@@ -364,3 +364,41 @@ def project_handoff(*, owner_input: bool, running: bool, waits: list[dict],
       return {"kind": "on_hold", "reason": "owner", "goal_id": goal["id"]}
     return handoff
   return {"kind": "none", "reason": None}
+
+
+def chat_handoff(db: Session, chat: models.Chat | None, *, running: bool | None = None) -> dict:
+  """The chat list's handoff projection for one chat: kind "none" when nothing will move it again.
+
+  ``running`` defaults to a live turn; a caller that also counts a durable
+  running row passes its own answer. A muted request still reads as the
+  owner's move here: muting changes attention, never the chat's situation.
+  """
+  from app import secure_inputs
+  from app.chat import continuation_handoff_for_chat, is_chat_running
+  from app.chat_waits import outstanding_waits_for_chat, serialize_wait
+  from app.delegations import background_helper_chat_ids
+  from app.goal_plans import presented_deferred_goals, presented_dependency_goals
+  from app.owner_input_requests import owner_waiting as shown_requests_wait
+  from app.questions import owner_waiting
+  if chat is None:
+    return {"kind": "none", "reason": None}
+  chat_ids = [chat.id]
+  if running is None:
+    running = is_chat_running(chat.id)
+  live = project_handoff(
+    owner_input=owner_waiting(
+      chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
+    ) or chat.id in secure_inputs.pending_chat_ids(),
+    running=running,
+    waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
+    helper_count=bool(background_helper_chat_ids(db, chat_ids)),
+    park=continuation_handoff_for_chat(db, chat.id),
+  )
+  if live["kind"] != "none":
+    return live
+  # The drawer and review list both need the status of a handoff, not an
+  # entire Goal plan and all its helper transcripts just to see if one exists.
+  goal = (presented_deferred_goals(db, chat_ids).get(chat.id)
+          or presented_dependency_goals(db, chat_ids).get(chat.id))
+  return project_handoff(owner_input=False, running=False, waits=[],
+    helper_count=0, park=live, goal=goal)

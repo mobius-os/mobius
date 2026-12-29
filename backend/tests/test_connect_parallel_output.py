@@ -54,7 +54,7 @@ async def _start_streaming(host_id, channel, request_id, cmd, **extra):
   caller = asyncio.create_task(connect_routes.exec_on_host(
     host_id,
     connect_routes.ExecBody(cmd=cmd, request_id=request_id, stream=True, **extra),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
   assert event["request_id"] == request_id
@@ -102,7 +102,7 @@ async def test_current_runner_starts_a_second_command_while_the_first_runs(
   assert all("cmd" not in record for record in persisted)
 
   # Stopping one exact command leaves the other untouched.
-  await connect_routes.cancel_host_command(host_id, "1" * 16, _owner=object())
+  await connect_routes.cancel_host_command(host_id, "1" * 16, sender=connect_routes.CommandSender())
   assert await channel.queue.get() == {"type": "cancel", "request_id": "1" * 16}
   assert connect_routes._find_command(host_id, "2" * 16).state == "running"
 
@@ -119,7 +119,7 @@ async def test_single_flight_runner_still_refuses_parallel_work_as_busy(
   refused = await connect_routes.exec_on_host(
     host_id,
     connect_routes.ExecBody(cmd="second", request_id="2" * 16, stream=True),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   )
   assert refused.status_code == 409
   assert refused.body and b"one command at a time" in refused.body
@@ -143,12 +143,12 @@ async def test_output_long_poll_delivers_chunks_then_the_final_result(
   await _start_streaming(host_id, channel, request_id, "make")
 
   empty = await connect_routes.read_command_output(
-    host_id, request_id, after=0, wait=0, _owner=object(),
+    host_id, request_id, after=0, wait=0, sender=connect_routes.CommandSender(),
   )
   assert empty["chunks"] == [] and empty["state"] == "running"
 
   waiting = asyncio.create_task(connect_routes.read_command_output(
-    host_id, request_id, after=0, wait=5, _owner=object(),
+    host_id, request_id, after=0, wait=5, sender=connect_routes.CommandSender(),
   ))
   await asyncio.sleep(0.02)
   assert not waiting.done()
@@ -162,7 +162,7 @@ async def test_output_long_poll_delivers_chunks_then_the_final_result(
     (0, "stdout", "compiling\n"), (1, "stderr", "warning: slow\n"),
   ))
   later = await connect_routes.read_command_output(
-    host_id, request_id, after=1, wait=0, _owner=object(),
+    host_id, request_id, after=1, wait=0, sender=connect_routes.CommandSender(),
   )
   assert [(c["stream"], c["text"]) for c in later["chunks"]] == [
     ("stderr", "warning: slow\n"),
@@ -173,7 +173,7 @@ async def test_output_long_poll_delivers_chunks_then_the_final_result(
     exit_code=0, outcome="completed", output_seq=2,
   ))
   finished = await connect_routes.read_command_output(
-    host_id, request_id, after=2, wait=5, _owner=object(),
+    host_id, request_id, after=2, wait=5, sender=connect_routes.CommandSender(),
   )
   assert finished["state"] == "finished"
   assert finished["chunks"] == []
@@ -182,7 +182,7 @@ async def test_output_long_poll_delivers_chunks_then_the_final_result(
 
   # A late reader attaching from the start still sees everything.
   replay = await connect_routes.read_command_output(
-    host_id, request_id, after=0, wait=0, _owner=object(),
+    host_id, request_id, after=0, wait=0, sender=connect_routes.CommandSender(),
   )
   assert "".join(c["text"] for c in replay["chunks"]) == (
     "compiling\nwarning: slow\n"
@@ -201,7 +201,7 @@ async def test_missing_output_stays_visible_as_a_sequence_jump(client, auth):
   # The runner dropped chunks 0-4 while Möbius was unreachable.
   _post_output(host_id, request_id, _chunks((5, "stdout", "resumed\n")))
   view = await connect_routes.read_command_output(
-    host_id, request_id, after=0, wait=0, _owner=object(),
+    host_id, request_id, after=0, wait=0, sender=connect_routes.CommandSender(),
   )
   # The reader asked for 0 and received 5: it can tell output was lost.
   assert [chunk["seq"] for chunk in view["chunks"]] == [5]
@@ -229,7 +229,7 @@ async def test_streaming_retry_after_completion_points_at_the_result(
   retry = await connect_routes.exec_on_host(
     host_id,
     connect_routes.ExecBody(cmd="true", request_id=request_id, stream=True),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   )
   assert retry == {"request_id": request_id, "state": "finished"}
   assert channel.queue.empty()

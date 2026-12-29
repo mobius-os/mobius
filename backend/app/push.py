@@ -15,6 +15,7 @@ from pathlib import Path
 from py_vapid import Vapid
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app import models, notification_channels, presence
 from app.config import get_settings
@@ -165,6 +166,10 @@ def send_push(subscription_info: dict, payload: dict) -> bool:
     raise
 
 
+class NotificationNotSaved(Exception):
+  """The notification's history row was not saved, so nothing was pushed."""
+
+
 @dataclass(frozen=True)
 class _PreparedPush:
   notification_id: str
@@ -206,6 +211,19 @@ def tap_url(target: str | None) -> str:
   return origin + target
 
 
+def _running_notification(
+  db: Session, owner_id: int, source_type: str, source_id: str | None, tag: str,
+) -> models.Notification | None:
+  """The source's row under this tag whose work has not ended yet."""
+  return db.query(models.Notification).filter(
+    models.Notification.owner_id == owner_id,
+    models.Notification.source_type == source_type,
+    models.Notification.source_id == source_id,
+    models.Notification.tag == tag,
+    models.Notification.progress.is_not(None),
+  ).order_by(models.Notification.sent_at.desc()).first()
+
+
 def _prepare_owner_notification(
   db: Session,
   owner_id: int,
@@ -218,7 +236,9 @@ def _prepare_owner_notification(
   target: str | None = None,
   actions: list[dict] | None = None,
   tag: str | None = None,
+  progress: dict | None = None,
   notification_id: str | None = None,
+  raise_unsaved: bool = False,
 ) -> tuple[str, _PreparedPush | None]:
   """Persist and announce one notification, returning optional push work.
 
@@ -241,49 +261,73 @@ def _prepare_owner_notification(
     - target: in-scope deep-link only — '/shell/?app=<id>',
       '/shell/?chat=<id>' or '/shell/?settings=<section>'.
       Clients treat it as UNTRUSTED and fail closed on anything else.
-    - tag: optional grouping key for the OS notification only (history rows
-      are unaffected). It is namespaced as '<source_type>:<source_id>:<tag>'
-      so a producer can replace only its own earlier pushes.
+    - tag: optional grouping key for the OS notification. It is namespaced as
+      '<source_type>:<source_id>:<tag>' so a producer can replace only its own
+      earlier pushes. History keeps one row per call, except below.
+    - progress: {"steps": [...], "current": n} for work that is still running,
+      with a tag. The next call with that tag, from the same source, updates
+      the row in place; one without progress is the result and ends it.
   """
-  notification_id = notification_id or str(uuid.uuid4())
-  if db.query(models.Notification.id).filter(
-    models.Notification.id == notification_id,
+  requested_id = notification_id
+  if requested_id and db.query(models.Notification.id).filter(
+    models.Notification.id == requested_id,
   ).first() is not None:
-    return notification_id, None
-  notif = models.Notification(
-    id=notification_id,
-    owner_id=owner_id,
-    source_type=source_type,
-    source_id=source_id,
-    title=title,
-    body=body,
-    icon=icon,
-    target=target,
-    actions=actions,
-    sent_at=datetime.now(UTC),
+    return requested_id, None
+  running = _running_notification(
+    db, owner_id, source_type, source_id, tag,
+  ) if tag else None
+  if running and running.id == requested_id:
+    # The first try of this send was saved since the check above.
+    return requested_id, None
+  # A send that names its id gives it to the running row too, so its retry
+  # finds that id above whether it started the row or updated it.
+  notification_id = requested_id or (running.id if running else str(uuid.uuid4()))
+  notif = running or models.Notification(
+    owner_id=owner_id, source_type=source_type, source_id=source_id,
   )
+  notif.id = notification_id
+  notif.title, notif.body, notif.icon = title, body, icon
+  notif.target, notif.actions = target, actions
+  notif.tag, notif.progress = tag, progress
+  notif.sent_at = datetime.now(UTC)
+  # News again, however the owner left the previous step.
+  notif.read_at = notif.seen_at = notif.clicked_at = None
   db.add(notif)
-  # App background jobs already attribute their success/failure notification
-  # to the app. Make that canonical completion edge own the drawer dot too,
-  # rather than requiring every cron script to remember a parallel signal.
   from app.app_activity import mark_from_notification
-  activity = mark_from_notification(
-    db, source_type=source_type, source_id=source_id,
-  )
   try:
+    # Sessions do not autoflush: flush the insert here so a concurrent
+    # duplicate surfaces as the IntegrityError below.
+    db.flush()
+    # App background jobs already attribute their success/failure notification
+    # to the app. Make that canonical completion edge own the drawer dot too,
+    # rather than requiring every cron script to remember a parallel signal.
+    activity = mark_from_notification(
+      db, source_type=source_type, source_id=source_id,
+    )
     db.commit()
+  except StaleDataError:
+    # The running row went after it was read: the owner dismissed it, or a
+    # retry of this send gave it this id first. Look again and decide anew.
+    db.rollback()
+    return _prepare_owner_notification(
+      db, owner_id, title=title, body=body, source_type=source_type,
+      source_id=source_id, icon=icon, target=target, actions=actions,
+      tag=tag, progress=progress, notification_id=requested_id,
+      raise_unsaved=raise_unsaved,
+    )
   except IntegrityError:
     # A deterministic producer may be repaired concurrently (for example by
-    # startup and a status read). The primary key is the authority: losing
-    # that insert race is ordinary idempotent attach, not a failed push. The
-    # winning transaction owns the live bus nudge and remote delivery.
+    # startup and a status read), or a sender may retry with its idempotency
+    # key. The primary key is the authority: losing that insert race is
+    # ordinary idempotent attach, not a failed push. The winning transaction
+    # owns the live bus nudge and remote delivery.
     db.rollback()
     if db.query(models.Notification.id).filter(
       models.Notification.id == notification_id,
     ).first() is not None:
       return notification_id, None
     raise
-  except Exception:
+  except Exception as exc:
     # Persist failure → SKIP push delivery. Sending a push for a
     # notification that has no history row creates a state-mismatch
     # the user can't reason about (the push exists in their OS but
@@ -292,7 +336,8 @@ def _prepare_owner_notification(
     # Log loudly so the agent can find it in chat.log and react
     # (e.g. re-emit a question via the chat surface, or surface a
     # banner). The caller's path (chat-turn loop) is not broken —
-    # the function still returns an id and the runner continues.
+    # the function still returns an id and the runner continues, unless
+    # the caller asked with ``raise_unsaved`` to tell its sender to retry.
     logger.error(
       "notify_owner: persist FAILED — push SKIPPED for consistency "
       "(owner=%s source_type=%s source_id=%s title=%r). "
@@ -303,6 +348,8 @@ def _prepare_owner_notification(
       db.rollback()
     except Exception:
       pass
+    if raise_unsaved:
+      raise NotificationNotSaved() from exc
     return notification_id, None
 
   if activity is not None:
@@ -514,12 +561,16 @@ def notify_owner(
   target: str | None = None,
   actions: list[dict] | None = None,
   tag: str | None = None,
+  progress: dict | None = None,
   notification_id: str | None = None,
   later: bool = False,
+  raise_unsaved: bool = False,
 ) -> str:
   """Save a notification and synchronously deliver its optional Web Push.
   With ``later`` the delivery goes to a worker: for a request whose answer
-  matters to someone else, such as a guest joining the owner's project."""
+  matters to someone else, such as a guest joining the owner's project.
+  With ``raise_unsaved`` a failed save raises ``NotificationNotSaved`` after
+  its rollback instead of returning an id that has no row."""
   notification_id, prepared = _prepare_owner_notification(
     db,
     owner_id,
@@ -531,7 +582,9 @@ def notify_owner(
     target=target,
     actions=actions,
     tag=tag,
+    progress=progress,
     notification_id=notification_id,
+    raise_unsaved=raise_unsaved,
   )
   if prepared is not None:
     if later:
@@ -553,6 +606,7 @@ async def notify_owner_async(
   target: str | None = None,
   actions: list[dict] | None = None,
   tag: str | None = None,
+  progress: dict | None = None,
   notification_id: str | None = None,
 ) -> str:
   """Save a notification, then deliver Web Push without blocking the loop."""
@@ -567,6 +621,7 @@ async def notify_owner_async(
     target=target,
     actions=actions,
     tag=tag,
+    progress=progress,
     notification_id=notification_id,
   )
   if prepared is not None:

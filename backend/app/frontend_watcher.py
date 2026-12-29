@@ -43,7 +43,7 @@ from app.process_groups import (
   isolated_process_group_id,
   lower_process_group_priority,
 )
-from app.file_cache import frontend_tool_paths, reclaim_file_cache
+from app.file_cache import reclaim_file_cache, reclaim_frontend_tool_cache
 
 log = logging.getLogger(__name__)
 
@@ -565,8 +565,7 @@ def _attic_generation(gen_dir: Path) -> None:
   Invariant: after a swap ``dist`` holds only the NEW generation's content-
   hashed chunks, but an unreloaded tab can still request OLD chunks. Retaining
   the outgoing generation lets request-time ``/assets`` resolution answer those
-  on a ``dist`` miss. Best-effort: publication has already happened, so attic
-  failure must not fail the swap.
+  on a ``dist`` miss. Best-effort: attic failure must not fail the swap.
   """
   assets_src = gen_dir / "assets"
   if not assets_src.is_dir():
@@ -594,6 +593,13 @@ def _replace_dist() -> None:
     shutil.rmtree(_OLD_DIST_DIR)
   old_moved = False
   if _DIST_DIR.exists():
+    # Retain the outgoing files BEFORE they leave ``dist``: a page that read the
+    # old index just before the swap is still requesting them, and a 404 for
+    # one of its modules fails that whole launch.
+    try:
+      _attic_generation(_DIST_DIR)
+    except Exception:
+      log.exception("attic hardlink of outgoing generation failed")
     _DIST_DIR.rename(_OLD_DIST_DIR)
     old_moved = True
   try:
@@ -602,11 +608,6 @@ def _replace_dist() -> None:
     if old_moved and not _DIST_DIR.exists() and _OLD_DIST_DIR.exists():
       _OLD_DIST_DIR.rename(_DIST_DIR)
     raise
-  if old_moved and _OLD_DIST_DIR.is_dir():
-    try:
-      _attic_generation(_OLD_DIST_DIR)
-    except Exception:
-      log.exception("attic hardlink of outgoing generation failed")
   if _OLD_DIST_DIR.exists():
     try:
       shutil.rmtree(_OLD_DIST_DIR)
@@ -894,7 +895,7 @@ def _run_vite_build_once(out_dir: Path) -> str:
         timeout=180,
       )
   finally:
-    reclaim_file_cache(frontend_tool_paths(_FRONTEND_DIR))
+    reclaim_frontend_tool_cache(_FRONTEND_DIR)
   if result.returncode != 0:
     if out_dir.exists():
       shutil.rmtree(out_dir)
@@ -1239,7 +1240,7 @@ class _FrontendHandler(FileSystemEventHandler):
           with self._proc_lock:
             if self._watch_proc is proc:
               self._watch_proc = None
-          reclaim_file_cache(frontend_tool_paths(_FRONTEND_DIR))
+          reclaim_frontend_tool_cache(_FRONTEND_DIR)
         if self._closed.is_set():
           return
         if rc != 0:

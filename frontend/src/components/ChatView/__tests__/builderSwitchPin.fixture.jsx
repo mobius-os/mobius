@@ -1,12 +1,20 @@
 // The real App over an in-page fake backend with two idle chats, for a send in
-// Builder followed by a switch back to Standard (builderSwitchPin.test.js), and a
+// Builder followed by a switch back to Standard (builderSwitchPin.test.js), what
+// a copy returning from hidden shows first (builderSwitchFrames.test.js), and a
 // New chat after an outage (newChatAfterOutage.test.js). `pin` is long enough to
 // scroll;
 // `other` only makes Builder hold two tabs. A send is saved as the server saves
 // it and starts a turn whose reply streams on until `window.turn.end()`, in the
-// server's recorded order (ownerFakeServer.js).
+// server's recorded order (ownerFakeServer.js); `window.turn.say(text)` adds to
+// that reply and `window.turn.event(event)` sends one of the turn's events. A
+// send during a turn is queued, and `window.turn.acted` lists the stops and
+// steers asked for. `window.turn.ask()` has the reply ask a question and
+// `window.turn.answered()` answers it as from another device, each publishing
+// what the server does.
 // `window.outage(true)` makes the backend unreachable; `window.creates` lists
-// the ids New chat asked to create since the page loaded. All content is invented.
+// the ids New chat asked to create since the page loaded. A test may set, before
+// the page loads, `pin`'s `window.pinGoal` and `window.pinWaits`, and at any time
+// `window.readLatency`. All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd } from './ownerFakeServer.js'
 
 const now = Date.now()
@@ -28,16 +36,23 @@ transcripts.other.push({ role: 'assistant', id: 'o-a0', ts: (now - 190000), run_
 let running = null
 let turns = 0
 let reply = ''
+let pending = []
+let queueRevision = 1
 let offline = false
+// The question the running reply asked, and its answers once it has them.
+let asked = null
+let ownerVersion = 0
 window.creates = []
+const replyRow = row => ({ role: 'assistant', ...row, blocks: [{ type: 'text', content: reply }, ...(asked ? [asked.block] : [])] })
 const detail = id => {
-  const messages = transcripts[id]
   const busy = running?.chatId === id
+  // A reply that asks is saved so far, with its card.
+  const messages = busy && asked ? [...transcripts[id], replyRow({ id: running.runId, ts: asked.ts })] : transcripts[id]
   return {
     ...chats.find(entry => entry.id === id), running: busy, messages, offset: 0, total: messages.length,
     run_id: busy ? running.runId : null, run_status: busy ? 'running' : null, runtime_revision: 3 + turns * 2 + (busy ? 0 : 1),
-    active_assistant_message_id: busy ? running.runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-    waits: [], background_helpers: [], owner_requests: [], owner_block_run_id: null, owner_requests_version: 0,
+    active_assistant_message_id: busy ? running.runId : null, goal: (id === 'pin' && window.pinGoal) || null, handoff: null, pending_messages: busy ? pending : [], pending_revision: queueRevision, pending_question_id: busy && asked && !asked.block.answers ? asked.block.question_id : null,
+    waits: (id === 'pin' && window.pinWaits) || [], background_helpers: [], owner_requests: [], owner_block_run_id: null, owner_requests_version: ownerVersion,
   }
 }
 const runtime = id => {
@@ -50,12 +65,38 @@ const system = systemStream()
 let live = null
 const runningStream = () => eventStream(controller => {
   live = controller
-  controller.enqueue(encode({ type: 'stream_snapshot', items: [{ type: 'text', content: reply, text_item_id: 't1' }], assistant_message_id: running.runId }))
+  controller.enqueue(encode({ type: 'stream_snapshot', items: [{ type: 'text', content: reply, text_item_id: 't1' }, ...(asked ? [asked.block] : [])], assistant_message_id: running.runId }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
 })
 
+// What changing the open card publishes, after its commit.
+const ownerChanged = () => {
+  ownerVersion += 1
+  const { chatId, runId } = running
+  system.send({ type: 'chat_wait_changed', chatId, chat_id: chatId, source: 'owner_requests' })
+  live.enqueue(encode({ type: 'owner_requests_changed', requests: [], hidden: !asked.block.answers, block_run_id: null, requests_version: ownerVersion, assistant_message_id: runId }))
+}
+
 window.turn = {
   get running() { return !!running },
+  acted: [],
+  get attached() { return !!live },
+  get queued() { return pending.map(row => row.content) },
+  say(text) {
+    reply += text
+    live.enqueue(encode({ type: 'text', content: text, text_item_id: 't1', assistant_message_id: running.runId }))
+  },
+  event(event) { live.enqueue(encode({ assistant_message_id: running.runId, ...event })) },
+  ask() {
+    asked = { ts: Date.now(), block: { type: 'question', question_id: 'q1', questions: [{ question: 'Sun or shade for the new bed?', options: [{ label: 'Sun' }, { label: 'Shade' }] }] } }
+    ownerChanged()
+    window.turn.event(asked.block)
+  },
+  answered() {
+    asked.block = { ...asked.block, answers: { 'Sun or shade for the new bed?': 'Sun' } }
+    ownerChanged()
+    window.turn.event({ type: 'answers_applied', question_id: 'q1', answers: asked.block.answers })
+  },
   end() {
     const { chatId, runId } = running
     const endedAt = Date.now()
@@ -65,11 +106,13 @@ window.turn = {
     return replayTurnEnd({
       chatId, runId, endedAt, shows: false, show() {},
       finish() {
-        transcripts[chatId].push({ role: 'assistant', id: runId, ts: endedAt, run_ended_ts: endedAt, blocks: [{ type: 'text', content: reply }] })
+        transcripts[chatId].push(replyRow({ id: runId, ts: endedAt, run_ended_ts: endedAt }))
+        ownerVersion += 1
+        asked = null
         chats.find(entry => entry.id === chatId).updated_at = new Date().toISOString()
         running = null
       },
-      projection: () => ({ requests: [], hidden: false, block_run_id: runId, requests_version: turns }),
+      projection: () => ({ requests: [], hidden: false, block_run_id: runId, requests_version: ownerVersion }),
       chat: event => stream?.enqueue(encode({ assistant_message_id: runId, ...event })),
       system: system.send,
       closeStream: () => stream?.close(),
@@ -87,7 +130,7 @@ window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
   if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
   if (offline) throw new TypeError('Failed to fetch')
-  return respond(() => serve(parsed.pathname, options))
+  return respond(() => serve(parsed.pathname, options), window.readLatency)
 }
 
 async function serve(path, options) {
@@ -95,6 +138,13 @@ async function serve(path, options) {
   let match = path.match(/^\/api\/chats\/([^/]+)\/messages$/)
   if (match && method === 'POST' && transcripts[match[1]]) {
     const body = JSON.parse(options.body)
+    if (running) {
+      if (body.force_steer) window.turn.acted.push('steer')
+      const row = { role: 'user', cid: body.cid, ts: Date.now(), content: body.content, queued: true }
+      pending = [...pending, row]
+      queueRevision += 1
+      return json({ status: 'queued', position: pending.length, ts: row.ts, pending_message: row, pending_revision: queueRevision }, 202)
+    }
     turns += 1
     running = { chatId: match[1], runId: `run-${turns}` }
     reply = `Reply ${turns}: the new bed goes by the gate. `
@@ -102,6 +152,7 @@ async function serve(path, options) {
     transcripts[match[1]].push({ role: 'user', id: `sent-${turns}`, cid: body.cid, ts: Date.now(), content: body.content })
     return json({ status: 'started' }, 202)
   }
+  if (path === '/api/chat/stop') window.turn.acted.push('stop')
   if (path === '/api/events/system') return system.open()
   if (path === '/api/chats' && method === 'POST') {
     const asked = JSON.parse(options.body).id ?? null

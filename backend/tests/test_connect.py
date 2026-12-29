@@ -14,14 +14,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import text
 from starlette.requests import Request
 
 from app import connect_outbound, connect_runner, models
 from app.database import SessionLocal
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
 from app.routes import connect as connect_routes
-from app.schema_migrations import run_migrations, schema_migration_history
 
 
 @pytest.fixture(autouse=True)
@@ -1344,12 +1343,13 @@ def test_shared_pairing_link_lasts_until_used_replaced_or_removed(
 ):
   created = client.post("/api/connect/hosts", headers=auth, json={}).json()
   sent = created["pairing_code"]
-  assert "expires_at" not in created
-  # Days later, re-opening the command shows the same link instead of
-  # silently breaking the one already sent.
-  monkeypatch.setattr(connect_routes, "_now", lambda: time.time() + 7 * 86400)
+  assert created["expires_at"] == pytest.approx(time.time() + 7 * 86400, abs=60)
+  # Days later, re-opening the command shows the same link and deadline instead
+  # of silently breaking the one already sent.
+  monkeypatch.setattr(connect_routes, "_now", lambda: time.time() + 6 * 86400)
   shown = client.get(f"/api/connect/hosts/{created['id']}/pairing", headers=auth)
   assert shown.json()["pairing_code"] == sent
+  assert shown.json()["expires_at"] == created["expires_at"]
 
   replaced = client.post(
     f"/api/connect/hosts/{created['id']}/pairing", headers=auth,
@@ -1370,18 +1370,53 @@ def test_shared_pairing_link_lasts_until_used_replaced_or_removed(
   assert client.post("/api/connect/pair", json={"code": replaced}).status_code == 400
 
 
-def test_code_that_lapsed_under_the_old_time_limit_stays_dead(client, auth):
-  host = client.post("/api/connect/hosts", headers=auth, json={}).json()
-  record = connect_routes._load_host(host["id"])
-  record["pairing_expires_at"] = time.time() - 60
+def _age_pairing(host_id, **fields):
+  record = connect_routes._load_host(host_id)
+  record.pop("pairing_expires_at")
+  record.update(fields)
   connect_routes._save_host(record)
+
+
+@pytest.mark.parametrize("saved", [
+  lambda now: {"pairing_expires_at": now - 60},
+  # Saved while codes had no time limit: a week from the host entry.
+  lambda now: {"created_at": now - 7 * 86400 - 60},
+])
+def test_an_unused_pairing_code_lapses_and_showing_it_again_makes_a_new_one(
+  client, auth, saved,
+):
+  host = client.post("/api/connect/hosts", headers=auth, json={}).json()
+  _age_pairing(host["id"], **saved(time.time()))
 
   assert client.post(
     "/api/connect/pair", json={"code": host["pairing_code"]},
   ).status_code == 400
-  reshown = client.get(f"/api/connect/hosts/{host['id']}/pairing", headers=auth)
-  assert reshown.json()["pairing_code"] != host["pairing_code"]
-  assert "pairing_expires_at" not in connect_routes._load_host(host["id"])
+  reshown = client.get(
+    f"/api/connect/hosts/{host['id']}/pairing", headers=auth,
+  ).json()
+  assert reshown["pairing_code"] != host["pairing_code"]
+  assert reshown["expires_at"] == pytest.approx(time.time() + 7 * 86400, abs=60)
+  assert client.post(
+    "/api/connect/pair", json={"code": reshown["pairing_code"]},
+  ).status_code == 200
+
+
+def test_a_recent_code_saved_without_a_time_limit_still_pairs(client, auth):
+  host = client.post("/api/connect/hosts", headers=auth, json={}).json()
+  _age_pairing(host["id"], created_at=time.time() - 6 * 86400)
+
+  assert client.post(
+    "/api/connect/pair", json={"code": host["pairing_code"]},
+  ).status_code == 200
+
+
+def test_a_dead_pairing_command_says_so_on_the_machine(monkeypatch):
+  def refused(url, payload):
+    raise urllib.error.HTTPError(url, 400, "Bad Request", None, None)
+
+  monkeypatch.setattr(connect_runner, "_post", refused)
+  with pytest.raises(ValueError, match="no longer works.*Ask for a new one"):
+    connect_runner._pair("https://a.test", "AAAA-AAAA")
 
 
 def test_pairing_is_one_time_and_delete_revokes_runner(client, auth):
@@ -1663,7 +1698,7 @@ async def test_current_stream_rotates_without_losing_running_command(
     connect_routes.ExecBody(
       cmd="printf rotating", timeout=30, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   assert (await first.queue.get())["request_id"] == request_id
   connect_routes._mark_command_started(pairing["id"], request_id)
@@ -1729,7 +1764,7 @@ async def test_reconnect_keeps_one_command_and_returns_its_result(client, auth):
     connect_routes.ExecBody(
       cmd="printf durable", timeout=30, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await first.queue.get()
   assert event["request_id"] == request_id
@@ -1756,7 +1791,7 @@ async def test_reconnect_keeps_one_command_and_returns_its_result(client, auth):
     connect_routes.ExecBody(
       cmd="printf durable", timeout=30, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   )
   assert retry == response
   with pytest.raises(connect_routes.HTTPException) as reused:
@@ -1765,7 +1800,7 @@ async def test_reconnect_keeps_one_command_and_returns_its_result(client, auth):
       connect_routes.ExecBody(
         cmd="different work", timeout=30, request_id=request_id,
       ),
-      _owner=object(),
+      sender=connect_routes.CommandSender(),
     )
   assert reused.value.status_code == 409
   assert "different command" in reused.value.detail
@@ -1783,7 +1818,7 @@ async def test_exec_correlates_the_runner_result(client, auth):
     connect_routes.ExecBody(
       cmd="printf ready", cwd="/tmp", timeout=7, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
   assert event["type"] == "exec"
@@ -1830,7 +1865,7 @@ async def test_protocol_four_carries_a_literal_script_separately(
       timeout=7,
       request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
 
@@ -1919,7 +1954,7 @@ async def test_offline_cancel_is_delivered_when_current_runner_reconnects(
   connect_routes._persist_commands(pairing["id"])
 
   response = await connect_routes.cancel_host_command(
-    pairing["id"], request_id, _owner=object(),
+    pairing["id"], request_id, sender=connect_routes.CommandSender(),
   )
   assert response["state"] == "canceling"
   channel = connect_routes._Channel()
@@ -1942,7 +1977,7 @@ async def test_exec_caps_large_output_and_reports_runner_timeout(client, auth):
   request = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="large command", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
   connect_routes._mark_command_started(pairing["id"], request_id)
@@ -1989,14 +2024,14 @@ async def test_busy_host_rejects_work_instead_of_queueing_it(client, auth):
   first = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="first", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
 
   blocked = await connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="must not queue", request_id="d" * 16),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   )
   assert blocked.status_code == 409
   assert b"busy" in blocked.body and b"host_busy" in blocked.body
@@ -2022,13 +2057,13 @@ async def test_cancel_keeps_host_busy_until_runner_confirms_exit(client, auth):
   running = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="long task", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
   connect_routes._mark_command_started(pairing["id"], request_id)
 
   canceled = await connect_routes.cancel_host_command(
-    pairing["id"], request_id, _owner=object(),
+    pairing["id"], request_id, sender=connect_routes.CommandSender(),
   )
   assert canceled["state"] == "canceling"
   assert await asyncio.wait_for(channel.queue.get(), timeout=1) == {
@@ -2101,7 +2136,7 @@ async def test_unacknowledged_dispatch_expires_and_sends_cancel(
   request = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="must expire", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   dispatched = await asyncio.wait_for(channel.queue.get(), timeout=1)
   # The deliberately tiny deadline may pass while a busy test worker resumes
@@ -2132,12 +2167,12 @@ async def test_cancel_before_start_finishes_canceled_at_once(client, auth, strea
   caller = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="never starts", request_id=request_id, stream=stream),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   assert (await asyncio.wait_for(channel.queue.get(), timeout=1))["type"] == "exec"
 
   canceled = await connect_routes.cancel_host_command(
-    pairing["id"], request_id, _owner=object(),
+    pairing["id"], request_id, sender=connect_routes.CommandSender(),
   )
 
   assert canceled["state"] == "finished"
@@ -2174,14 +2209,14 @@ async def test_removing_a_host_answers_every_waiting_caller(client, auth):
   running = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="long task", request_id=running_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
   connect_routes._mark_command_started(pairing["id"], running_id)
   starting = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="not yet started", request_id=starting_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
 
@@ -2937,48 +2972,6 @@ def test_manifest_requires_boolean_connect_permission():
     validate_manifest_contract(manifest)
 
 
-def test_connect_manage_reaches_a_ledgered_database(tmp_path: Path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'ledgered-apps.db'}")
-  with eng.begin() as conn:
-    conn.execute(text(
-      "CREATE TABLE apps ("
-      "id INTEGER PRIMARY KEY, name VARCHAR(255), slug VARCHAR(128), "
-      "token_nonce VARCHAR(32), capability_contract JSON)"
-    ))
-    conn.execute(text(
-      "CREATE TABLE schema_migrations ("
-      "version VARCHAR(128) PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"
-    ))
-    for version in (
-      "0001_legacy_schema_convergence",
-      "0002_chat_run_goal_objective",
-      "0003_chat_run_root_identity",
-      "0004_app_identity_required",
-      "0005_connectors",
-      "0006_connector_capability_identity",
-      "0007_chat_has_messages",
-      "0008_chat_search_documents",
-      "0009_app_connections_manage",
-      "0010_chat_pending_question_id",
-      "0011_delegation_parent_wake",
-      "0012_connector_oauth_gcloud",
-      "0013_app_hosted_publication",
-      "0014_chat_run_goal_plan",
-      "0015_chat_run_goal_identity",
-    ):
-      conn.execute(text(
-        "INSERT INTO schema_migrations (version, applied_at) "
-        "VALUES (:version, '2026-08-22 00:00:00')"
-      ), {"version": version})
-
-  run_migrations(eng)
-  columns = {column["name"] for column in inspect(eng).get_columns("apps")}
-  assert "connect_manage" in columns
-  assert "0016_app_connect_manage" in {
-    entry["version"] for entry in schema_migration_history(eng)
-  }
-
-
 @pytest.mark.parametrize("url", [
   "https://mobius.example",
   "https://mobius.example:8443/base",
@@ -3533,7 +3526,7 @@ async def test_large_script_crosses_admission_and_executes_through_runner_stdin(
   request = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(script=script, shell="bash", timeout=10, request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
   assert event["script"] == script

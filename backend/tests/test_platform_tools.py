@@ -238,6 +238,10 @@ def test_control_server_configs_share_one_script_and_no_secret_arguments():
     # Non-secret calling-turn selection and delegation identity.
     "MOBIUS_AGENT_PROVIDER", "MOBIUS_AGENT_MODEL", "MOBIUS_AGENT_EFFORT",
     "MOBIUS_DELEGATION_ID",
+    # Non-secret list of the providers spawn_agent offers.
+    "MOBIUS_HELPER_PROVIDERS",
+    # Non-secret id of the chat's project: whether its memory tool is offered.
+    "PROJECT_ID",
     # Non-secret menu of a confined app agent's declared tools.
     "MOBIUS_AGENT_TOOLS", "MOBIUS_AGENT_APP_TOOLS",
     # Non-secret capture context for the screenshot tool.
@@ -532,6 +536,45 @@ def test_defer_tool_records_a_quiet_hold_not_ready_work_or_a_terminal_outcome(mo
   assert "defer" in control._TOOL_DEFINITIONS[control.UPDATE_GOAL_TOOL]["inputSchema"]["properties"]
 
 
+def test_spawn_agent_offers_the_live_providers_including_app_ones(monkeypatch):
+  """Apps register providers at runtime, so the enum is the run's live list."""
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  monkeypatch.setenv("MOBIUS_HELPER_PROVIDERS", "claude,codex,acme")
+  control = _control_module()
+  listed = {tool["name"]: tool for tool in control._tools_list_result()["tools"]}
+  provider = listed[control.SPAWN_AGENT_TOOL]["inputSchema"]["properties"]["provider"]
+  assert provider["enum"] == ["claude", "codex", "acme"]
+  args = {"name": "review", "task": "Check it."}
+  assert control._check_arguments(control.SPAWN_AGENT_TOOL, {**args, "provider": "acme"})
+  with pytest.raises(control.ToolRefusal):
+    control._check_arguments(control.SPAWN_AGENT_TOOL, {**args, "provider": "mobius"})
+  # The shared contract definition stays free of any one run's list.
+  assert "enum" not in control._TOOL_DEFINITIONS[control.SPAWN_AGENT_TOOL][
+    "inputSchema"]["properties"]["provider"]
+
+
+def test_selectable_provider_ids_follow_the_owner_switch(tmp_path):
+  from app import providers
+  assert providers.selectable_provider_ids(str(tmp_path)) == list(providers.PROVIDERS)
+  (tmp_path / "shared").mkdir()
+  (tmp_path / "shared" / "agent-settings.json").write_text(
+    json.dumps({"model_providers_enabled": {"codex": False}}), encoding="utf-8",
+  )
+  assert providers.selectable_provider_ids(str(tmp_path)) == [
+    pid for pid in providers.PROVIDERS if pid != "codex"
+  ]
+
+
+def test_a_confined_app_agent_is_offered_only_the_room_providers(monkeypatch, tmp_path):
+  """routes/delegations.py refuses an app agent's helper on any other provider."""
+  from app import chat, providers
+  from app.agent_roles import ROOM_PROVIDERS
+  monkeypatch.setitem(providers.PROVIDERS, "app-7", object())
+  assert "app-7" in chat.helper_providers_env(str(tmp_path), confined=False).split(",")
+  confined = chat.helper_providers_env(str(tmp_path), confined=True).split(",")
+  assert confined == [pid for pid in providers.PROVIDERS if pid in ROOM_PROVIDERS]
+
+
 def test_platform_control_tools_are_marked_always_loaded(monkeypatch):
   """Claude Code defers MCP tools behind a search round trip by default, so the
   control tools every owner turn is told to use carry the always-load meta."""
@@ -599,7 +642,7 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   } & set(tools)
   owner_input = tools[platform_tools.OWNER_INPUT_TOOL_NAME]
   assert owner_input["inputSchema"]["properties"]["kind"]["enum"] == [
-    "question", "approval", "restart", "secret",
+    "question", "approval", "restart", "secret", "edit_mode",
   ]
   properties = owner_input["inputSchema"]["properties"]
   assert "platform derives the exact restart" in properties["kind"]["description"]
@@ -1438,6 +1481,65 @@ def test_list_apps_narrows_by_one_exact_filter(monkeypatch):
     control._call_list_apps({"slug": "a", "name": "b"})
 
 
+def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installed(monkeypatch):
+  control = _control_module()
+  raw = "https://raw.githubusercontent.com/mobius-os"
+  apps = [
+    {"id": 7, "slug": "store", "manifest_url": f"{raw}/app-store/main#manifest-id=store"},
+    {"id": 8, "slug": "workout", "manifest_url": f"{raw}/App-Workout/main#manifest-id=workout"},
+    # Built here: it shares its name with the official app, not its source.
+    {"id": 9, "slug": "habits", "manifest_url": None},
+    # Installed before the app moved to its present repository.
+    {"id": 10, "slug": "social", "manifest_url": "https://raw.githubusercontent.com/hamzamerzic/app-social/main"},
+    # The Store's and Habits' paths on another host are neither of them.
+    {"id": 11, "slug": "store-2", "manifest_url": "https://apps.example/mobius-os/app-store/main"},
+    {"id": 12, "slug": "habits-2", "manifest_url": "https://apps.example/mobius-os/app-habits/main"},
+    # Its listing names the repository it was installed from.
+    {"id": 13, "slug": "pages", "manifest_url": f"{raw}/app-artifacts/main#manifest-id=artifacts"},
+  ]
+  def listing(repository, app_id, name, description, **more):
+    return {"repository": repository, "manifest": {"id": app_id, "name": name, "description": description, **more}}
+
+  listed = [
+    # What the Store shows says more than the manifest's own line.
+    listing("mobius-os/app-workout", "workout", "Workout", "A gym app.", store={"description": "Log every set."}),
+    listing("mobius-os/app-habits", "habits", "Habits", "Track habits."),
+    # Found by the same search, but not ours.
+    listing("someone/mobius-os-notes", "os-notes", "OS Notes", "Notes for mobius-os fans."),
+    listing("mobius-os/app-social", "social", "Social", "Your people."),
+  ]
+  second_page = [
+    listing("mobius-os/app-pages", "pages", "Pages", "Mockups and reports.", store={"category": "creativity"},
+            previous_manifest_url=f"{raw}/app-artifacts/main/mobius.json"),
+  ]
+  search = "/api/community/apps?q=mobius-os&limit=100&offset="
+  replies = {
+    "/api/apps/": apps,
+    f"{search}0": {"items": listed, "next_offset": 100}, f"{search}100": {"items": second_page, "next_offset": None},
+  }
+  monkeypatch.setattr(control, "_agent_api_json", lambda method, path, **_: replies[path])
+
+  assert control._call_list_apps({"official": True}) == [
+    {"name": "Workout", "description": "Log every set.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:gym"},
+    {"name": "Habits", "description": "Track habits.", "installed": False,
+     "store_page": "/shell/?app=7&intent=app:habits"},
+    {"name": "Social", "description": "Your people.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:social"},
+    {"name": "Pages", "description": "Mockups and reports.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:pages"},
+  ]
+  with pytest.raises(ValueError, match="takes no filter"):
+    control._call_list_apps({"official": True, "slug": "habits"})
+  listed.clear()
+  second_page.clear()
+  with pytest.raises(RuntimeError, match="no official apps"):
+    control._call_list_apps({"official": True})
+  del apps[0]
+  with pytest.raises(RuntimeError, match="App Store is not installed"):
+    control._call_list_apps({"official": True})
+
+
 def test_apply_app_publishes_the_directory_and_returns_where_to_open_it(
   monkeypatch, tmp_path,
 ):
@@ -1736,7 +1838,7 @@ def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
   assert len(tool.split()) <= 160
   assert "adding an open key revises it, so a retry never duplicates" in tool
   assert "A refused call records nothing" in tool
-  assert "Only the owner settles approval, restart and secret requests" in tool
+  assert "Only the owner settles approval, restart, edit_mode and secret requests" in tool
   assert "withdrawing it releases the claim" in tool
   for policy in ("never ask again", "writes instead", "do not act on", "next_action"):
     assert policy not in tool, policy

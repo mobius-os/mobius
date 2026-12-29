@@ -1,14 +1,14 @@
 /* Passive block session: a hidden, inert instance of an admitted app reports
    current state while the block is near the viewport; the host draws every
    control. See building-apps.md "Passive block sessions". */
-import { Suspense, useCallback, useEffect, useId, useState } from 'react'
+import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useState } from 'react'
 import { Chat, Check } from '@openai/apps-sdk-ui/components/Icon'
 import { appFrameVersion } from '../../../lib/appVersion.js'
 import useAppBlockSession from '../hooks/useAppBlockSession.js'
 import { ASK_LABEL, askMessage, passiveAskAllowed, sessionSnapshot } from './appBlockSession.js'
 import { AppBlockLayout, AppCanvas, AppLink, ExternalLinks, StaticAppBlock, StatusPill } from './AppBlockParts.jsx'
 import { usePassiveSlot } from './passiveSlots.js'
-import { useNearViewport } from './blockViewport.js'
+import { useNearViewport, useViewReports } from './blockViewport.js'
 import { useKeptFocus } from './blockFocus.js'
 import { passiveBlockMode } from './blockOwnership.js'
 import { appBlockChatKey, blockFingerprint, useAppBlockChat } from './appBlockChat.js'
@@ -26,13 +26,9 @@ export function useOnScreen(showing) {
   const [seen, setSeen] = useState({ showing: null, intersecting: false })
   const [documentVisible, setDocumentVisible] = useState(() =>
     typeof document === 'undefined' || document.visibilityState === 'visible')
-  useEffect(() => {
-    setSeen({ showing, intersecting: false })
-    if (!node || !showing || typeof IntersectionObserver === 'undefined') return undefined
-    const observer = new IntersectionObserver(entries => setSeen({ showing, intersecting: entries.at(-1).isIntersecting }))
-    observer.observe(node)
-    return () => observer.disconnect()
-  }, [node, showing])
+  useLayoutEffect(() => { setSeen({ showing, intersecting: false }) }, [node, showing])
+  const report = useCallback(intersecting => setSeen({ showing, intersecting }), [showing])
+  useViewReports(showing ? node : null, report)
   useEffect(() => {
     const update = () => setDocumentVisible(document.visibilityState === 'visible')
     document.addEventListener('visibilitychange', update)

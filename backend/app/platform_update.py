@@ -101,12 +101,9 @@ PLATFORM_BACKEND = PLATFORM_REPO / "backend"
 # Runtime marker files. Each is a transient signal, never user data (they are
 # gitignored out of the outer ``/data`` repo in entrypoint.sh).
 UPGRADE_FLAG = Path("/data/.platform-upgrade-available")
-# Durable activation remainder.  The historical filename is retained so old
-# images keep ignoring it and a rolling upgrade never invents another marker.
-# Legacy content was a bare restart SHA; current content is a JSON target+paths
-# record that can survive a server restart when host/image work is still due.
+# Durable activation remainder: a JSON (v2) target+paths record that can
+# survive a server restart when host/image work is still due.
 RESTART_NEEDED_FLAG = Path("/data/.platform-restart-needed")
-ACTIVATION_V2_CUTOVER_RECEIPT = Path("/data/.platform-activation-v2")
 # Written by entrypoint.sh before uvicorn starts. These identify the backend
 # tree the current Python process actually imported, which can differ from the
 # on-disk clone after an agent edits /data/platform.
@@ -885,7 +882,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
-  require_update_branch(repo)
+  wait_for_swappable_source(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -992,10 +989,75 @@ MAIN_HELD_ELSEWHERE_MESSAGE = (
   "changes, then review the update again. Leave Möbius's own source as it "
   "is: the update moves it back to main and keeps its work."
 )
+SOURCE_LOCKED_MESSAGE = (
+  "Git has Möbius's own source locked, so this update can't install yet. "
+  "Nothing was changed. Try again in a minute. If you see this again, a Git "
+  "command was probably cut off and left its lock behind: ask an agent in "
+  "chat to check that no Git command is still using Möbius's source and move "
+  "the leftover index.lock aside, then review the update again."
+)
 SOURCE_REFUSAL_MESSAGES = {
   "platform_source_off_main": SOURCE_OFF_MAIN_MESSAGE,
   "platform_main_held_elsewhere": MAIN_HELD_ELSEWHERE_MESSAGE,
+  "platform_source_locked": SOURCE_LOCKED_MESSAGE,
 }
+
+# Every Git command that writes the index, ``git status`` included, holds its
+# lock for a moment. One still there after this long belongs to a command that
+# is stuck or was cut off.
+_INDEX_LOCK_GRACE_SECONDS = 5.0
+_INDEX_LOCK_POLL_SECONDS = 0.1
+
+
+def _index_lock_path(repo: Path) -> Path:
+  """Where Git holds the live index's lock, whether or not it is held."""
+  return repo / _git("rev-parse", "--git-path", "index.lock", repo=repo).stdout.strip()
+
+
+def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse now, without waiting, a swap that could not run on the live checkout.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``) and Git's index
+  lock, which it takes to carry working edits. For an image update it runs in
+  the new container's boot, so a lock left by a Git command that was cut off
+  fails every boot of that image until the host rolls the container back.
+  Nothing here can prove such a lock dead, so it is reported, never removed.
+
+  A Git command in progress refuses too: ``wait_for_swappable_source`` first
+  gives it time to finish, wherever sleeping is allowed.
+  """
+  require_update_branch(repo)
+  if _index_lock_path(repo).exists():
+    raise PlatformUpdateError("platform_source_locked")
+
+
+def wait_for_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """``require_swappable_source``, once a Git command in progress had time to
+  finish. The branch is read after the wait, because that command may be the
+  one switching it. Sleeps (``wait_for_git_to_finish``)."""
+  wait_for_git_to_finish(repo)
+  require_swappable_source(repo)
+
+
+def wait_for_git_to_finish(repo: Path = PLATFORM_REPO) -> None:
+  """Give a Git command holding the live index a few seconds to finish.
+
+  Decides nothing: the caller checks the source afterwards. It sleeps, so it
+  must not run on the event loop or in the chat writer. A branch switch frees
+  the index just before it moves HEAD, so the lock has to be gone on two
+  looks, one poll apart, before the branch can be trusted.
+  """
+  try:
+    lock = _index_lock_path(repo)
+  except subprocess.CalledProcessError:
+    return  # Git can't read this checkout; the caller's check refuses it.
+  if not lock.exists():
+    return
+  deadline = time.monotonic() + _INDEX_LOCK_GRACE_SECONDS
+  free_looks = 0
+  while free_looks < 2 and (free_looks or time.monotonic() < deadline):
+    time.sleep(_INDEX_LOCK_POLL_SECONDS)
+    free_looks = 0 if lock.exists() else free_looks + 1
 
 
 def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
@@ -1767,8 +1829,6 @@ def _read_conflict_flag() -> dict | None:
       continue
     if stripped.startswith("chat:"):
       chat_id = stripped[len("chat:"):] or None
-    elif stripped.startswith("base:"):
-      continue  # written by older updaters; never a path
     elif stripped.startswith("overlay:"):
       try:
         parsed = json.loads(stripped[len("overlay:"):])
@@ -2179,73 +2239,22 @@ def _official_source_within(repo: Path, known: str | None) -> str | None:
   return base or upstream
 
 
-def _parse_legacy_activation_marker(raw: str) -> _ActivationMarker | None:
-  """Translate a pre-v2 activation marker during the one-way boot cutover."""
-  try:
-    parsed = json.loads(raw)
-  except json.JSONDecodeError:
-    if re.fullmatch(r"[0-9a-fA-F]{40}", raw) is None:
-      return None
-    return {
-      "version": 2,
-      "target_sha": raw.lower(),
-      "upstream_sha": None,
-      "paths": ["backend/app"],
-      "image_paths": [],
-    }
-  if not isinstance(parsed, dict):
-    return None
-  if parsed.get("version") not in (None, 1):
-    return None
-  target = str(parsed.get("target_sha") or "").strip()
-  paths = parsed.get("paths")
-  if re.fullmatch(r"[0-9a-fA-F]{40}", target) is None or not isinstance(paths, list):
-    return None
-  clean_paths = sorted({str(path).strip() for path in paths if str(path).strip()})
-  return {
-    "version": 2,
-    "target_sha": target.lower(),
-    "upstream_sha": None,
-    "paths": clean_paths,
-    "image_paths": [],
-  }
-
-
-def _normalize_activation_marker() -> None:
-  """Replace the old bare-SHA/v1 shapes before current runtime reads them."""
-  # A selectively restored marker is newer evidence than this derived proof.
-  # Rebuild the receipt only after the marker present on this boot passes the
-  # current parser; never let a stale receipt bypass normalization.
-  ACTIVATION_V2_CUTOVER_RECEIPT.unlink(missing_ok=True)
-  try:
-    raw = RESTART_NEEDED_FLAG.read_text(encoding="utf-8").strip()
-  except FileNotFoundError:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  if not raw:
-    RESTART_NEEDED_FLAG.unlink(missing_ok=True)
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  if _read_activation_marker() is not None:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-    return
-  migrated = _parse_legacy_activation_marker(raw)
-  if migrated is None:
-    return
-  _write_activation_marker(
-    migrated["target_sha"], migrated["paths"],
-    upstream_sha=migrated["upstream_sha"],
-    image_paths=migrated["image_paths"],
-  )
-  if _read_activation_marker() is not None:
-    _atomic_write_text(ACTIVATION_V2_CUTOVER_RECEIPT, "v2")
-
-
 def _read_activation_marker() -> _ActivationMarker | None:
-  """Read the current v2 activation marker; boot owns older normalization."""
+  """The activation marker, or none when the file cannot be read."""
+  try:
+    return _load_activation_marker()
+  except OSError:
+    return None
+
+
+def _load_activation_marker() -> _ActivationMarker | None:
+  """Read the v2 activation marker; any other content is no marker.
+
+  A file that exists but cannot be read raises: it may hold work still due.
+  """
   try:
     parsed = json.loads(RESTART_NEEDED_FLAG.read_text(encoding="utf-8"))
-  except (FileNotFoundError, OSError, json.JSONDecodeError):
+  except (FileNotFoundError, ValueError):
     return None
   if not isinstance(parsed, dict) or parsed.get("version") != 2:
     return None
@@ -3058,7 +3067,7 @@ def _complete_boot_activation(repo: Path) -> None:
   helper requirement; only status and reviews discount it against the host's
   certified helper (``_without_certified_host_helper``), never this boot step.
   """
-  marker = _read_activation_marker()
+  marker = _load_activation_marker()
   if not marker:
     RESTART_NEEDED_FLAG.unlink(missing_ok=True)
     return
@@ -4589,7 +4598,7 @@ def _retire_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
-  """Archive only after the exact update is confirmed; retain on DB failure.
+  """Mark for filing only once the exact update is confirmed; retain on DB failure.
 
   The caller holds the reconcile lock, which every binding writer also holds.
   """
@@ -4607,12 +4616,13 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: could not verify resolver activation", exc_info=True)
     return
   try:
-    from app import chat_archive, models
+    from app import chat_archive, drawer_pins, models
     from app.database import SessionLocal
-    with SessionLocal() as db:
+    with drawer_pins.serialized_write(), SessionLocal() as db:
       chat = db.get(models.Chat, binding.get("chat_id"))
-      if chat is not None and chat.deleted_at is None and chat.created_by_app_id is None:
-        chat_archive.archive_chat(db, chat)
+      if chat is not None and chat.created_by_app_id is None:
+        chat_archive.stage_file_when_finished(chat)
+        db.commit()
   except Exception:
     log.warning("platform: confirmed update resolver could not be archived", exc_info=True)
     return
@@ -4703,9 +4713,9 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
-    # The swap this replacement leads to needs main; a work branch checked
-    # out since the update was prepared would refuse it on every boot.
-    require_update_branch(repo)
+    # A work branch checked out, or a Git lock left behind, since the update
+    # was prepared would refuse this replacement's swap on every boot.
+    wait_for_swappable_source(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -4847,7 +4857,6 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
     if recovery == "boot_guard[reverted]" and outcome == "waiting":
       outcome = "reverted"
     _refuse_source_newer_than_image_packages(repo, image)
-    _normalize_activation_marker()
     _complete_boot_activation(repo)
     hooks = _refresh_trusted_hooks(repo)
   log.info("platform boot: %s%s", recovery, f" hooks={hooks}" if hooks else "")
@@ -6370,7 +6379,6 @@ def reconcile_clone_sync() -> str:
   try:
     with _reconcile_flock():
       recovery = boot_guard_clean_served_tree(PLATFORM_REPO)
-      _normalize_activation_marker()
       _complete_boot_activation(PLATFORM_REPO)
       hooks = _refresh_trusted_hooks(PLATFORM_REPO)
     summary = f"startup[installed] head={_short(_rev(PLATFORM_REPO, 'HEAD'))} {recovery}"
@@ -7168,8 +7176,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
-  # Finish leads to the swap, which needs main: say so before the owner confirms.
-  require_update_branch(repo)
+  # Finish leads to the swap: say what would stop it before the owner confirms.
+  wait_for_swappable_source(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -7396,7 +7404,7 @@ def platform_update_preview(
     # Say so at review rather than letting Apply refuse a plan the owner
     # already approved. Nothing to do leaves a work branch alone.
     if preview["actionable"]:
-      require_update_branch(repo)
+      wait_for_swappable_source(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(
@@ -7596,7 +7604,7 @@ async def _apply_platform_update_guarded(
   """
   async with _APPLY_LOCK:
     started.set()
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
       _apply_platform_update_sync,
       plan_id=plan_id,
       current_sha=current_sha,
@@ -7605,6 +7613,12 @@ async def _apply_platform_update_guarded(
       repo=repo,
       allow_image_activation=allow_image_activation,
     )
+  if result["state"] == PlatformUpdateState.UP_TO_DATE.value:
+    # Live without the restart whose startup checks this.
+    from app import app_part_checks
+
+    await app_part_checks.check()
+  return result
 
 
 def _apply_platform_update_sync(
@@ -7955,6 +7969,15 @@ async def finish_platform_overlay_update(
       )
       raise
     settle_admission(progress)
+    if operation_started and progress["result"] == "updated":
+      try:
+        impact = await asyncio.to_thread(_platform_activation_impact, repo, read_host=True)
+        if _state_for_activation(impact) is PlatformUpdateState.UP_TO_DATE:
+          from app import app_part_checks
+
+          await app_part_checks.check()
+      except Exception:
+        log.exception("could not tell whether apps' parts need a check")
     if operation_started and progress["result"] == "conflict":
       try:
         await _notify_reconflicted_resolver(progress["plan_id"])
@@ -8163,7 +8186,10 @@ async def create_platform_conflict_resolver_chat(
   """
   async with _resolver_creation_lock:
     flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
+    if not (
+      CONFLICT_FLAG.exists()
+      or await asyncio.to_thread(_reconcile_in_progress, repo)  # unsettled: read-only (merge or rebase state)
+    ):
       raise PlatformUpdateError("No unresolved platform update conflict.")
 
     existing = _bound_resolver_chat(db, flag)
@@ -8172,8 +8198,12 @@ async def create_platform_conflict_resolver_chat(
         chat_id=existing.id, created=False, started=False,
       )
 
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _followed_release(repo).sha
+    conflict_paths = flag.get("paths") or await asyncio.to_thread(  # unsettled: read-only (unmerged index entries)
+      _unmerged_paths, repo,
+    )
+    target_sha = flag.get("upstream") or (
+      await asyncio.to_thread(_followed_release, repo)  # unsettled: read-only (known release refs)
+    ).sha
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
@@ -8222,7 +8252,9 @@ async def resume_platform_conflict_resolver(
   try:
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
+      content=await asyncio.to_thread(
+        _platform_conflict_resolver_resume_message, flag,
+      ),
     )
   except ProgrammaticChatModelRequired:
     return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)

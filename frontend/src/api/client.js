@@ -3,8 +3,8 @@
  * BASE strips the trailing slash from Vite's BASE_URL so paths like
  * /api/chats work regardless of deployment prefix (e.g. /proxy/8001/).
  */
-import { del as idbDel } from 'idb-keyval'
 import * as setupSession from '../lib/setupSession.js'
+import { endSavedQueryCache } from '../lib/queryCacheStore.js'
 import { clearLatchedTokens } from '../lib/appToken.js'
 import { clearAppNavLocations } from '../lib/appNavLocationStore.js'
 import { clearProjectOpenTabs } from '../lib/projectOpenTabs.js'
@@ -14,6 +14,7 @@ import { clearDurableComposerDrafts } from '../components/ChatView/composerDraft
 import { clearChatOutbox } from '../components/ChatView/chatOutbox.js'
 import { setActiveSharedBrowserGrantId, sharedBrowserCacheBuster } from '../lib/sharedBrowserWorkspace.js'
 import { notifyAppSignedOut } from '../lib/nativeSession.js'
+import { MOBIUS_RUNTIME_URL } from '../lib/publicFile.js'
 import {
   reportNetworkReachable,
   verifyConnectivity,
@@ -42,10 +43,9 @@ let ephemeralInstanceId = null
 let ephemeralSessionGeneration = 0
 // A shared-browser session is not an owner or an opaque chat embed. Its bearer
 // lives only in this document. The HttpOnly cookie behind renewal changes only
-// when this browser redeems an invitation or finalizes an account sign-in, and
-// renewal never rewrites it. Tabs therefore need no shared coordination: the
-// last sign-in wins and every other tab sees SHARED_ACCESS_GRANT_CHANGED on its
-// next renewal.
+// when this browser finalizes an account sign-in, and renewal never rewrites
+// it. Tabs therefore need no shared coordination: the last sign-in wins and
+// every other tab sees SHARED_ACCESS_GRANT_CHANGED on its next renewal.
 let sharedBrowserEnabled = false
 let sharedBrowserToken = null
 let sharedBrowserGrantId = null
@@ -116,11 +116,6 @@ async function sharedBrowserSessionRequest(path, body) {
 function signInSharedBrowser(path, body) {
   endSharedBrowserAuthority()
   return sharedBrowserSessionRequest(path, body)
-}
-
-export function redeemSharedBrowserInvite(invite) {
-  if (!sharedBrowserEnabled || !invite) throw new Error('SHARED_ACCESS_INVALID_INVITE')
-  return signInSharedBrowser('session/redeem', { invite })
 }
 
 export function finalizeSharedBrowserAccount(pendingId) {
@@ -306,7 +301,7 @@ function clearOwnerClientState({ preserveChatOutbox }) {
   } catch {}
   return Promise.all([
     clearDurableComposerDrafts().catch(() => {}),
-    idbDel('mobius-query-cache').catch(() => {}),
+    endSavedQueryCache().catch(() => {}),
     delOutboxDb().catch(() => {}),
     ...(preserveChatOutbox
       ? []
@@ -388,8 +383,7 @@ export async function endExpiredOwnerSession({ credential } = {}) {
 export async function clearAppRuntimeData(appId) {
   const cleanups = []
   try {
-    const runtimeUrl = `${BASE}/mobius-runtime.js`
-    const runtime = await import(/* @vite-ignore */ runtimeUrl)
+    const runtime = await import(/* @vite-ignore */ MOBIUS_RUNTIME_URL)
     cleanups.push(runtime.purgeAppRuntimeData?.(appId))
   } catch {
     // The server-side wipe already succeeded. Local cleanup is best-effort and
@@ -412,7 +406,7 @@ export async function clearAppRuntimeData(appId) {
 
 // The offline outbox and signal queue (mobius-runtime.js) are their OWN
 // IndexedDB databases, not idb-keyval keys — so both must be dropped with
-// deleteDatabase, not idbDel. The outbox holds queued writes and the read-through cache
+// deleteDatabase, not a key delete. The outbox holds queued writes and the read-through cache
 // mirror (the `cache` store in the same DB), both owner-scoped — clearing it
 // on logout keeps the next owner on a shared device from inheriting either.
 // `onblocked` does NOT mean done: an open runtime connection is holding the DB.
@@ -1481,6 +1475,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // What a link opens, without spending it: { member_name } when it is a
+    // new link for someone already in the project. The page shows nothing
+    // until it hears, so an unanswered one gives up, as a renewal does below.
+    checkInvite: (invite) => apiFetch('/projects/invites/check', {
+      method: 'POST', body: JSON.stringify({ invite }), signal: AbortSignal.timeout(10_000),
+    }),
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
     }),
@@ -1502,9 +1502,9 @@ export const api = {
     memberChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/member-chats`),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
-    startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+    startGuestChat: (projectId, body) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
       method: 'POST',
-      ...(choice ? { body: JSON.stringify(choice) } : {}),
+      ...(body ? { body: JSON.stringify(body) } : {}),
     }),
     updateGuestChat: (projectId, chatId, patch) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
@@ -1524,6 +1524,11 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/invites`, {
         method: 'POST', body: JSON.stringify(payload),
       },
+    ),
+    // A new one-use link for someone who joined by link (routes/projects create_member_link).
+    createMemberLink: (projectId, memberId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}/link`,
+      { method: 'POST' },
     ),
     revokeInvite: (projectId, inviteId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(inviteId)}`,
@@ -1598,14 +1603,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-    // The project's knowledge (project_knowledge): instructions, memory and skills.
-    knowledge: (projectId, { signal } = {}) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge`, { signal },
-    ),
-    // The owner turns on an imported repository's instructions and skills.
-    reviewKnowledge: projectId => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/knowledge/review`, { method: 'POST' },
-    ),
     // Files one of the owner's existing chats under the project (moving it from another).
     linkChat: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/link`,
@@ -1628,8 +1625,21 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/git/diff?path=${encodeURIComponent(path)}`,
       { signal },
     ),
-    initGit: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/init`, { method: 'POST' },
+    // The versions Möbius saves of a project by itself, newest first.
+    history: (projectId, before = null, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history${before ? `?before=${encodeURIComponent(before)}` : ''}`,
+      { signal },
+    ),
+    version: (projectId, versionId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}`,
+      { signal },
+    ),
+    versionDiff: (projectId, versionId, path, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/diff?path=${encodeURIComponent(path)}`,
+      { signal },
+    ),
+    undoVersion: (projectId, versionId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/undo`, { method: 'POST' },
     ),
     commitGit: (projectId, payload) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/commit`, {
@@ -1644,30 +1654,6 @@ export const api = {
     ),
     remoteStatus: (projectId, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/remote`, { signal },
-    ),
-    connectRemote: (projectId, repository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/remote`, {
-        method: 'POST', body: JSON.stringify({ repository }),
-      },
-    ),
-    fetchRemote: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/fetch`, { method: 'POST' },
-    ),
-    pullRemote: (projectId, expectedHead) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/pull`, {
-        method: 'POST', body: JSON.stringify({ expected_head: expectedHead || null }),
-      },
-    ),
-    pushRemote: (projectId, expectedHead, expectedPushBranch, expectedRepository) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/push`, {
-        method: 'POST',
-        body: JSON.stringify({
-          expected_head: expectedHead || null,
-          expected_push_branch: expectedPushBranch || null,
-          expected_repository: expectedRepository || null,
-          confirmed: true,
-        }),
-      },
     ),
     // One page of names and lines matching `query` across the project's files;
     // the page's `next` cursor asks for the rest.
@@ -2117,6 +2103,12 @@ export const api = {
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',
       body: JSON.stringify({ channel }),
+    }),
+    // Whether the agent may change Möbius itself; only the owner saves it.
+    editMode: () => apiFetch('/platform/edit-mode'),
+    saveEditMode: (allowed) => apiFetch('/platform/edit-mode', {
+      method: 'PUT',
+      body: JSON.stringify({ agent_may_change_mobius: allowed }),
     }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {

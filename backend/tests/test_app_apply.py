@@ -9,7 +9,7 @@ from unittest.mock import call, patch
 
 import pytest
 
-from app import app_apply, app_consent, app_git, applied_app_runtime, icon_assets, models
+from app import app_apply, app_compile_contract, app_consent, app_git, applied_app_runtime, icon_assets, models
 from app.config import get_settings
 from app.database import SessionLocal
 
@@ -1196,6 +1196,34 @@ def test_reapply_unchanged_source_has_no_commit_or_timestamp_change(
   assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == head
 
 
+def test_reapply_unchanged_source_takes_a_newer_ui_kit(
+  client, auth, tmp_path, monkeypatch,
+):
+  """The kit is bundled in, so the same source on a new kit is a new app."""
+  source = _source()
+  (source / "index.jsx").write_text(
+    "import { Label } from '@mobius/ui'\n"
+    "export default function App() { return <Label /> }\n"
+  )
+  kit = tmp_path / "mobius-ui.js"
+  monkeypatch.setattr(app_compile_contract, "mobius_ui_path", lambda: kit)
+  kit.write_text("export const Label = () => 'kit-one'\n")
+  created = _apply(client, auth, source)
+  assert created.status_code == 200, created.text
+  app_id = created.json()["app"]["id"]
+  head = app_git.head_sha(source, app_git.LOCAL_BRANCH)
+
+  kit.write_text("export const Label = () => 'kit-two'\n")
+  repeated = _apply(client, auth, source)
+
+  assert repeated.status_code == 200, repeated.text
+  assert repeated.json()["mode"] != "unchanged"
+  assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == head
+  with SessionLocal() as db:
+    compiled = Path(db.get(models.App, app_id).compiled_path)
+  assert "kit-two" in compiled.read_text()
+
+
 @pytest.mark.parametrize("module, step, served_while_blocked", [
   (app_git, "materialize_tree", b"screen-v1"),
   (applied_app_runtime, "prepare_runtime", b"screen-v2"),
@@ -1386,6 +1414,47 @@ def test_local_manifest_names_each_privileged_grant_it_cannot_hold(client, auth)
   repeated = _apply(client, auth, source)
   assert repeated.json()["mode"] == "unchanged"
   assert repeated.json()["warnings"] == expected
+
+
+def test_a_local_app_can_review_for_the_store_and_nothing_more(client, auth, monkeypatch):
+  from app.routes import community
+
+  asked = []
+
+  async def answer(method, path, **_kwargs):
+    asked.append((method, path))
+    return {}, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "request", answer)
+  source = _source()
+  manifest = json.loads((source / "mobius.json").read_text())
+  revision = "rev_" + "a" * 64
+  calls = (
+    ("submissions/next", None),
+    (f"submissions/{revision}/decision", {"commit_sha": "b" * 40, "decision": "approved"}),
+    ("official-apps", {"repository": "mobius-os/app-notes"}),
+  )
+
+  def statuses(permissions):
+    (source / "mobius.json").write_text(json.dumps({**manifest, "permissions": permissions}))
+    applied = _apply(client, auth, source)
+    assert applied.status_code == 200, applied.text
+    app_id = applied.json()["app"]["id"]
+    minted = client.post("/api/auth/app-token", json={"app_id": app_id}, headers=auth).json()
+    as_app = {"Authorization": f"Bearer {minted['token']}"}
+    reviews = [
+      client.post(
+        f"/api/community/{path}", json=body,
+        headers={**as_app, "Idempotency-Key": f"store-reviewer-{n:04d}"},
+      ).status_code for n, (path, body) in enumerate(calls)
+    ]
+    return reviews, client.delete(f"/api/apps/{app_id}", headers=as_app).status_code
+
+  assert statuses({}) == ([403] * 3, 403)
+  assert asked == []
+  assert statuses({"store_review": True}) == ([200] * 3, 403)
+  assert asked == [("POST", f"/v1/community/{path}") for path, _ in calls]
+  assert statuses({}) == ([403] * 3, 403)
 
 
 def test_local_package_flag_requires_an_installed_store_app(client, auth, db):
@@ -1580,7 +1649,8 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
   assert updated.json()["app"]["name"] == "Local package name"
   assert updated.json()["warnings"] == [
     "Local package declarations are active, including permissions, schedules, "
-    "and skills; a future reviewed Store update may replace them."
+    "and skills; a Store update merges its changes into them until mobius.json "
+    "is edited again."
   ]
   row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
   assert row.manifest_url == store_manifest_url
@@ -1616,7 +1686,8 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
   assert repeated.json()["mode"] == "unchanged"
   assert repeated.json()["warnings"] == [
     "Local package declarations are active, including permissions, schedules, "
-    "and skills; a future reviewed Store update may replace them."
+    "and skills; a Store update merges its changes into them until mobius.json "
+    "is edited again."
   ]
 
   # Ordinary Store apply must recover the approved skill list from the durable

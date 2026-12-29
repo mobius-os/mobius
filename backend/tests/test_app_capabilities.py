@@ -62,7 +62,9 @@ def test_legacy_closed_defaults_do_not_manufacture_capability_changes():
     "identity_manage",
     "credits_manage",
     "railway_manage",
+    "store_review",
     "helper_activity_read",
+    "use_devices",
   ):
     legacy["data"].pop(field)
 
@@ -110,7 +112,9 @@ def test_legacy_public_storage_closed_shapes_equal_current_default(legacy_public
     (("data", "identity_manage"), True),
     (("data", "credits_manage"), True),
     (("data", "railway_manage"), True),
+    (("data", "store_review"), True),
     (("data", "helper_activity_read"), True),
+    (("data", "use_devices"), True),
     (("data", "spend_credits"), ["ana/prompts"]),
     (("data", "check_credits_charges"), ["prompts"]),
     (("public", "storage", "read"), True),
@@ -123,7 +127,7 @@ def test_legacy_receipt_still_reports_real_new_grants(path, value):
   installed.pop("public")
   for field in (
     "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-    "helper_activity_read",
+    "store_review", "helper_activity_read", "use_devices",
   ):
     installed["data"].pop(field)
   candidate = json.loads(json.dumps(installed))
@@ -486,6 +490,20 @@ def test_media_call_refuses_anything_but_a_few_exact_public_call_servers(origins
     normalize_runtime_capabilities(_manifest(capabilities=_media_call(origins=origins)))
 
 
+def test_new_setup_needs_review_and_other_apps_keep_their_digest():
+  def contract(**setup):
+    return contract_and_digest(_manifest(**({"setup": setup} if setup else {})))
+  plain, plain_digest = contract()
+  scripted, _digest = contract(steps=["restore.sh"])
+  both, _digest = contract(steps=["restore.sh"], apt=["ffmpeg"])
+  assert "setup" not in plain
+  assert contract(steps=[], apt=[]) == (plain, plain_digest)
+  assert diff_contracts(plain, scripted)["widens"] is True
+  assert diff_contracts(scripted, both)["widens"] is True
+  assert diff_contracts(both, scripted)["widens"] is False
+  assert diff_contracts(scripted, plain)["widens"] is False
+
+
 def test_a_new_call_server_asks_again_and_dropping_one_does_not():
   def contract(*origins):
     return contract_and_digest(_manifest(capabilities=_media_call(origins=list(origins))))
@@ -703,6 +721,25 @@ def test_device_storage_is_a_small_reviewed_invoke_capability():
   assert storage["risk"] == "storage"
   assert storage["lifecycle"] == "active_frame"
   assert storage["limits"] == {"max_bytes": 32 * 1024}
+
+
+def test_answering_chat_requests_is_a_reviewed_invoke_with_no_ceilings_to_raise():
+  from app.app_consent import rows_from_contract
+
+  runtime = normalize_runtime_capabilities({"capabilities": {
+    "chat.owner-requests.answer": {"version": 1, "reason": "Answer waiting decisions here."},
+  }})
+  answer = runtime["chat.owner-requests.answer"]
+  assert (answer["kind"], answer["lifecycle"], answer["limits"]) == ("invoke", "active_frame", {})
+  # The owner reads, before accepting, that only their own tap answers.
+  (row,) = rows_from_contract({"runtime": runtime})
+  assert row["id"] == "chat.owner-requests.answer"
+  assert "Only your own tap answers" in row["text"]
+  assert row["text"].endswith("Why: Answer waiting decisions here.")
+  with pytest.raises(ValueError, match="unknown limits"):
+    normalize_runtime_capabilities({"capabilities": {
+      "chat.owner-requests.answer": {"version": 1, "limits": {"max_bytes": 1024}},
+    }})
 
 
 def test_speech_capabilities_separate_model_management_from_generation():
@@ -1019,7 +1056,7 @@ def test_matching_digest_is_persisted_with_explicit_system_identity(
   assert response.json()["capability_contract"] == contract
   # A Store app is dormant until accepted, so its first run waits for that.
   launch.assert_not_called()
-  with patch("app.routes.app_consent.launch_app_job") as first_run:
+  with patch("app.app_jobs.launch_app_job") as first_run:
     accept_app_consent(client, auth, app.id)
   first_run.assert_called_once_with(
     app.id, Path(app.source_dir) / "memory-job.sh", Path(app.source_dir),
@@ -1770,7 +1807,9 @@ def test_complete_service_revocation_never_widens_from_transfer_limits_the_runti
 @pytest.mark.parametrize(
   ("grant", "value"),
   [
+    ("store_review", True),
     ("helper_activity_read", True),
+    ("use_devices", True),
     ("location_history_read", True),
     ("identity_manage", True),
     ("credits_manage", True),

@@ -61,6 +61,7 @@ def test_listing_art_is_direct_versioned_source_not_a_runtime_asset():
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "hero": "static/store/hero.png",
       "screenshots": [{
         "src": "static/store/screen.png",
@@ -96,6 +97,7 @@ def test_preview_asset_reads_the_accepted_tree_not_the_editable_worktree(tmp_pat
   manifest["store"] = {
     "tagline": "Small and exact.",
     "description": "A calm list for the things that matter.",
+    "category": "productivity",
     "screenshots": [{
       "src": "static/store/screen.png",
       "alt": "Pocket List showing three items.",
@@ -147,6 +149,7 @@ def test_incomplete_listing_cannot_make_other_source_public(tmp_path):
   manifest = json.loads((repo / "mobius.json").read_text())
   manifest["store"] = {
     "tagline": "Draft", "description": "Incomplete draft",
+    "category": "productivity",
     "hero": "private-notes.txt",
     "screenshots": [{"src": "static/store/screen.png", "alt": "Screen"}],
   }
@@ -205,6 +208,7 @@ def test_app_git_accepts_store_art_but_excludes_runtime_static_assets(tmp_path):
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "screenshots": [{
         "src": "static/store/screen.png",
         "alt": "Pocket List showing three items.",
@@ -255,6 +259,7 @@ def test_listing_art_must_use_the_existing_local_static_route():
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "screenshots": [{"src": "listing/screen.png", "alt": "Pocket List"}],
     },
   }
@@ -305,6 +310,22 @@ def test_snapshot_reads_only_accepted_commit_not_editable_draft(tmp_path):
   }
   assert set(decoded) == {"index.jsx", "mobius.json"}
   assert b"not accepted" not in decoded["index.jsx"]
+
+
+def test_snapshot_leaves_out_the_projects_memory(tmp_path):
+  repo, app, _ = _app_repo(tmp_path)
+  for path in (".mobius/memory.md", ".mobius/memory/prices.md", ".mobius/skills/x/SKILL.md", "AGENTS.md"):
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("Text.\n", encoding="utf-8")
+  _git(repo, "add", "-A")
+  _git(repo, "commit", "-m", "memory")
+  app.source_commit = _git(repo, "rev-parse", "HEAD")
+
+  _commit, files = build_public_snapshot(app)
+
+  paths = {item["path"] for item in files}
+  assert not {path for path in paths if path.startswith(".mobius/memory")}
+  assert {".mobius/skills/x/SKILL.md", "AGENTS.md", "index.jsx"} <= paths
 
 
 def test_snapshot_rejects_tracked_secret_before_broker_upload(tmp_path):

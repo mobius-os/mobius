@@ -19,7 +19,9 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    before anything moves), and only removed when what was taken is
    the regular file of the version decided on; anything else (an edit
    since, a folder or a link put there) goes back untouched and nothing
-   lands (``ChangedMeanwhile``). Before anything changes, the attempt makes
+   lands (``ChangedMeanwhile``). A move's new file never takes a name a file
+   was saved to directly meanwhile (``DestinationTaken``). Before anything
+   changes, the attempt makes
    sure it could take back whatever it writes or removes
    (``Attempt.prepare``); where it could not, nothing lands. If a write or
    the commit fails, every
@@ -69,6 +71,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
 from app import models, project_names, project_versions, storage_io, workspace_files
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
@@ -107,8 +112,8 @@ class Write:
   # Move the file from this path to ``path`` (and write ``content`` there),
   # in the same transaction as the rest.
   moves_from: str | None = None
-  # Also holds a member's edits credited to ``actor_key`` (``Change``).
-  with_member_edits: bool = False
+  # Everyone whose edits it holds, beside ``actor_key`` (``Change``).
+  author_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -216,6 +221,15 @@ class ChangedMeanwhile(RuntimeError):
   and its edit is never written over unchecked."""
 
 
+class DestinationTaken(ChangedMeanwhile):
+  """A move's new path was taken directly after the caller checked it was
+  free: nothing of the changeset landed, and the file saved there stays."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} was created while a file was being moved there")
+    self.path = path
+
+
 class RollbackIncomplete(RuntimeError):
   """A changeset failed and could not be wholly undone: a file it had to put
   back did not go back. ``paths`` names every such file; ``taken_over`` those
@@ -257,6 +271,7 @@ def consistent(project_id: str, read: Callable[[], T]) -> T:
 
 def land_many(
   landing: Landing, txn_id: str | None = None, *, builds: bool = True, check_names: bool = False,
+  recheck: Callable[[Session], None] | None = None,
 ) -> list[Landed | None]:
   """One planned changeset of writes (and removals and moves) to one
   project's files (see the module docstring). All writes share one project
@@ -268,7 +283,9 @@ def land_many(
   screens but leaves rebuilding results to the turn's end
   (``append_project_change``). ``check_names``: the new names must be ones a
   project may be given (``project_names``), judged by the writes that go
-  ahead: a removal left out frees no name."""
+  ahead: a removal left out frees no name. ``recheck`` raises when the writes
+  may no longer land. It is asked just before the first, and no other database
+  write comes between it and the changeset's commit."""
   writes, replaced = list(landing.writes), list(landing.replaced)
   txn_id = txn_id or str(uuid.uuid4())
   slots: list[int] = []  # the writes that go ahead, by their place in ``writes``
@@ -302,7 +319,7 @@ def land_many(
   except BaseException:
     _discard_originals([writes[index] for index in slots], kept)
     raise
-  landed = _land_kept([writes[index] for index in slots], kept, txn_id, builds)
+  landed = _land_kept([writes[index] for index in slots], kept, txn_id, builds, recheck)
   result: list[Landed | None] = [None] * len(writes)
   for index, done in zip(slots, landed):
     result[index] = done
@@ -318,7 +335,7 @@ def _require_new_names(writes: list[Write]) -> None:
 
 
 def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], txn_id: str,
-               builds: bool) -> list[Landed]:
+               builds: bool, recheck: Callable[[Session], None] | None) -> list[Landed]:
   """Steps 2 and 3 for writes whose originals are kept (``kept``, in order)."""
   if not writes:
     return []
@@ -332,7 +349,7 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
   attempt = project_versions.Attempt(project_id, writes[0].root)
   landed: list[_Mutation] = []
   at = now_naive_utc()
-  with _lock(project_id):
+  with _lock(project_id), SessionLocal() as db:
     # Every path this changeset writes or takes from can be taken back
     # (``Attempt.prepare``), or it changes nothing.
     try:
@@ -346,6 +363,9 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
       _discard_originals(writes, kept)  # still linked to files nothing changed
       raise
     try:
+      if recheck is not None:
+        db.execute(text("BEGIN IMMEDIATE"))
+        recheck(db)
       for index, (write, target, source) in enumerate(zip(writes, targets, sources)):
         if _takes_away(write):
           # A direct write takes no lock: what is removed is exactly what
@@ -357,11 +377,14 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
               taken is not None and workspace_files.file_revision(taken) != write.replaces):
             raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
         if not write.deletes:
-          written = storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
+          mode = 0o755 if write.executable else 0o644
+          if write.moves_from:
+            written = _publish_new(write, target, mode, attempt)
+          else:
+            written = storage_io.atomic_write(target, write.content, mode=mode)
           landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
-      with SessionLocal() as db:
-        recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
-        db.commit()
+      recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
+      db.commit()
     except BaseException as failure:
       stranded = _undo(landed, writes, targets, sources, modes, originals, attempt)
       # A large original of a file that is as it was would stay linked to
@@ -397,6 +420,18 @@ class _Mutation:
   index: int
   taken: Path | None = None
   published: tuple[int, int] | None = None
+
+
+def _publish_new(write: Write, target: Path, mode: int, attempt: project_versions.Attempt) -> os.stat_result:
+  """Put a move's new file at ``target`` in one step that never replaces
+  anything (``DestinationTaken``). It waits in the attempt's folder until
+  then, so the project never shows it under another name."""
+  storage_io.make_parent_folders(target)
+  made = attempt.write(write.content, mode, target)
+  written = os.lstat(made)
+  if not attempt.put_back(made, target):
+    raise DestinationTaken(write.path)
+  return written
 
 
 def _takes_away(write: Write) -> bool:
@@ -501,18 +536,18 @@ def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, bui
     change = move_change = append_project_change(
       db, project_id=write.project_id, kind="path_moved", path=write.path, prior_path=write.moves_from,
       revision=before, txn_id=txn_id, actor_key=write.actor_key, display_name=write.display_name,
-      builds=builds, with_member_edits=write.with_member_edits,
+      builds=builds, author_keys=write.author_keys,
     )
   if not write.moves_from or new_revision != before:
     change = append_project_change(
       db, project_id=write.project_id, kind="path_deleted" if write.deletes else "file_saved", path=write.path,
       revision=new_revision, base_revision=before, opened_revision=write.opened_revision, txn_id=txn_id,
       actor_key=write.actor_key, display_name=write.display_name, builds=builds,
-      with_member_edits=write.with_member_edits,
+      author_keys=write.author_keys,
     )
   clash_id = None
   if write.clash is not None:
-    edits = _clash_edits(write, before, at)
+    edits = _clash_edits(db, write, before, at)
     if edits is not None and edits[0].actor != edits[1].actor:
       row = edit_clashes.clash_row(
         project_id=write.project_id, path=write.path, base_revision=write.clash.base_revision,
@@ -550,7 +585,7 @@ def _settle(write: Write, before: str | None, at: datetime, landed: Landed) -> L
   return landed
 
 
-def _clash_edits(write: Write, before: str | None, at: datetime):
+def _clash_edits(db, write: Write, before: str | None, at: datetime):
   """(older, newer) ``edit_clashes.Edit`` for a write's clash, from the kept
   versions; None when the replaced version is not held."""
   from app import edit_clashes
@@ -561,5 +596,8 @@ def _clash_edits(write: Write, before: str | None, at: datetime):
   actor, by, older_at = write.clash.older
   return (
     edit_clashes.Edit(actor, by, older_at, older_content),
-    edit_clashes.Edit(edit_clashes.person_actor(write.actor_key), write.display_name, at, newer_content),
+    edit_clashes.Edit(
+      edit_clashes.person_actor(write.actor_key),
+      edit_clashes.shown_name(db, write.actor_key, write.display_name), at, newer_content,
+    ),
   )

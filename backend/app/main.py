@@ -14,6 +14,8 @@ import mimetypes
 import os
 import re
 import shlex
+import sqlite3
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import timezone
@@ -27,6 +29,17 @@ from urllib.parse import urlparse
 from app.allocator import limit_glibc_arenas
 
 limit_glibc_arenas()
+
+# Data older than this version reads (app.data_floor): only the server starts
+# on it, to explain (lifespan). Every other import fails, before any module
+# touches the database, because importing this module is how every updater and
+# image judges new code: their checks fail and keep the version that works.
+if "uvicorn" not in sys.modules:
+  from app.config import get_settings as _settings
+  from app.data_floor import data_floor_refusal
+
+  if _refusal := data_floor_refusal(_settings().database_url):
+    raise RuntimeError(_refusal.message)
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,9 +64,8 @@ from app.database import (
   reset_database_request_label,
   set_database_request_label,
 )
-from app.schema_migrations import (
-  ensure_transcript_triggers, mapped_schema_gaps, run_migrations,
-)
+from app.schema_baseline import ensure_transcript_triggers
+from app.schema_migrations import mapped_schema_gaps, run_migrations
 from app.http_caching import strip_range
 from app.frontend_assets import (
   baked_frontend_dir,
@@ -89,7 +101,7 @@ from app.storage_io import (
 )
 from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
-from app import activity, launcher_side, models, stall_recorder, tracing
+from app import activity, launcher_side, models, request_body_limits, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
 # lifespan with try/except so a SyntaxError in either doesn't prevent
 # uvicorn boot. See the
@@ -97,6 +109,7 @@ from app import activity, launcher_side, models, stall_recorder, tracing
 from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
   app_consent_router,
+  app_devices_router,
   agent_gateway_router,
   agent_relay_router,
   app_agent_router,
@@ -143,6 +156,7 @@ from app.routes import (
   project_copies_router,
   project_handle_invites_router,
   project_clashes_router,
+  project_facts_router,
   project_agent_router,
   project_agent_relay_router,
   project_member_access_router,
@@ -181,6 +195,8 @@ def _database_degraded_payload() -> dict | None:
   if result is None or result.serviceable:
     return None
   if result.failure_reason:
+    if result.detail:
+      return {"reason": result.failure_reason, "detail": result.detail}
     return {"reason": result.failure_reason}
   if result.schema_gaps:
     return {
@@ -287,10 +303,18 @@ def _init_db():
   mutates existing tables, so column upgrades remain owned by
   ``run_migrations``.
   """
+  from app.database import main_database_file
+  from app.database_compaction import prepare_new_database
   from app.startup import DatabaseBootResult
 
   for attempt in range(10):
     try:
+      if (path := main_database_file()) is not None:
+        try:
+          prepare_new_database(path)
+        except sqlite3.Error as exc:
+          # It only decides how free space is returned later.
+          print(f"WARNING: could not prepare a new database: {exc}")
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
@@ -335,6 +359,17 @@ def _assert_provider_defaults(provider_names) -> None:
 async def lifespan(app):
   stopwatch = BootStopwatch.started_in_this_process()
   _log = logging.getLogger(__name__)
+  # First, before any startup work: a database older than this version reads is
+  # left exactly as it is, and the server only explains.
+  from app.data_floor import data_floor_refusal
+  from app.startup import DatabaseBootResult
+  if refusal := data_floor_refusal(settings.database_url):
+    _log.critical("%s", refusal.message)
+    _set_database_boot_state(DatabaseBootResult(
+      failure_reason=refusal.reason, detail=refusal.message,
+    ))
+    yield
+    return
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
   # Project changes committed from worker threads are delivered on this loop.
@@ -426,9 +461,13 @@ async def lifespan(app):
   setup_task = app_setup.start() if (
     database_boot.serviceable and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
   ) else None
+  from app import restart_util
+  if database_boot.serviceable:
+    restart_util.pause_chats_on_host_stop()
   try:
     yield
   finally:
+    await restart_util.finish_host_stop_pause()
     if setup_task is not None:
       setup_task.cancel()
       await asyncio.gather(setup_task, return_exceptions=True)
@@ -581,59 +620,104 @@ async def _source_changed_handler(_request: Request, exc: SourceChanged):
   )
 
 
+# Request-body limits. FastAPI buffers the WHOLE body of a Pydantic or
+# multipart route and parses it before that route's login dependency runs, so
+# the limit must be decided from the path and headers alone. Endpoints that
+# read raw bodies stream-cap themselves too (storage PUT 50 MB, icon 12 MB via
+# storage_io.read_capped_body). Every path gets 1 MiB unless
+# request_body_limits.BODY_RULES lists it; the 64 MiB ceiling stays only for
+# the routes that really take big bodies (chat uploads, storage writes, app
+# services, model relays...). Codex review round-9 #4, round-10 #5.
 class _BodySizeLimitMiddleware:
   """ASGI middleware that bounds the request body — including chunked bodies
-  with no Content-Length.
+  with no Content-Length — by path (see request_body_limits).
 
-  A declared Content-Length over the cap is rejected with 413 before the app
-  runs. Otherwise the body stream is wrapped with a running byte counter; once
-  it crosses the cap we stop feeding the app and signal `http.disconnect`, so
-  the app aborts (a Pydantic endpoint sees a truncated body and 422s) rather
-  than buffering an unbounded body into memory. Pure ASGI (not
-  BaseHTTPMiddleware) so it never itself buffers the body.
+  A declared Content-Length over the path's limit is rejected before the app
+  runs: 413, or 401 when a bigger limit exists for the route but the request
+  carries no usable login. Otherwise the body stream is wrapped with a running
+  byte counter; once it crosses the limit we stop feeding the app and signal
+  `http.disconnect`, so the app aborts rather than buffering an unbounded body
+  into memory, and the client gets the same 413 (or 401) as a declared length,
+  not the app's "error parsing the body". Pure ASGI (not BaseHTTPMiddleware)
+  so it never itself buffers the body.
   """
 
-  def __init__(self, app, max_bytes: int):
+  def __init__(self, app):
     self.app = app
-    self.max_bytes = max_bytes
 
   async def __call__(self, scope, receive, send):
     if scope["type"] != "http":
       return await self.app(scope, receive, send)
-    for name, value in scope.get("headers") or []:
-      if name == b"content-length":
-        try:
-          if int(value) > self.max_bytes:
-            return await self._reject(send)
-        except ValueError:
-          pass
-        break
+    declared, authorization = self._request_headers(scope)
+    limit = request_body_limits.body_limit(
+      scope["method"], scope["path"], authorization, declared,
+    )
+    if declared is not None and declared > limit.max_bytes:
+      return await self._reject(send, limit)
     received = 0
-    disconnected = False
+    exceeded = False
+    response_started = False
 
     async def limited_receive():
-      nonlocal received, disconnected
-      if disconnected:
+      nonlocal received, exceeded
+      if exceeded:
         return {"type": "http.disconnect"}
       message = await receive()
       if message["type"] == "http.request":
         received += len(message.get("body", b""))
-        if received > self.max_bytes:
-          disconnected = True
+        if received > limit.max_bytes:
+          exceeded = True
           return {"type": "http.disconnect"}
       return message
 
-    return await self.app(scope, limited_receive, send)
+    async def limited_send(message):
+      # The app saw a disconnect and answers it with its own error (FastAPI:
+      # 400 "error parsing the body"). Hide that: the real reason is the size.
+      nonlocal response_started
+      if exceeded and not response_started:
+        return
+      response_started = response_started or message["type"] == "http.response.start"
+      await send(message)
 
-  async def _reject(self, send):
+    try:
+      await self.app(scope, limited_receive, limited_send)
+    except Exception:
+      # A route that reads the raw stream may raise on our disconnect instead
+      # of answering; the size is still the reason to report.
+      if not (exceeded and not response_started):
+        raise
+    if exceeded and not response_started:
+      await self._reject(send, limit)
+
+  @staticmethod
+  def _request_headers(scope) -> tuple[int | None, str | None]:
+    """The declared Content-Length (None when absent or unreadable) and the
+    Authorization header."""
+    declared = None
+    authorization = None
+    for name, value in scope.get("headers") or []:
+      if name == b"content-length" and declared is None:
+        try:
+          declared = int(value)
+        except ValueError:
+          pass
+      elif name == b"authorization":
+        authorization = value.decode("latin-1")
+    return declared, authorization
+
+  async def _reject(self, send, limit):
+    status, detail, extra = (
+      (401, "Not authenticated", [(b"www-authenticate", b"Bearer")])
+      if limit.signed_out else (413, "Request body too large.", [])
+    )
     await send({
       "type": "http.response.start",
-      "status": 413,
-      "headers": [(b"content-type", b"application/json")],
+      "status": status,
+      "headers": [(b"content-type", b"application/json"), *extra],
     })
     await send({
       "type": "http.response.body",
-      "body": b'{"detail":"Request body too large."}',
+      "body": json.dumps({"detail": detail}, separators=(",", ":")).encode(),
     })
 
 
@@ -1077,7 +1161,7 @@ class _DatabaseServiceabilityMiddleware:
     return await self.app(scope, receive, send)
 
 
-app.add_middleware(_BodySizeLimitMiddleware, max_bytes=_MAX_REQUEST_BODY_BYTES)
+app.add_middleware(_BodySizeLimitMiddleware)
 
 app.add_middleware(
   CORSMiddleware,
@@ -1261,12 +1345,14 @@ app.include_router(auth_router)
 app.include_router(apps_router)
 app.include_router(app_services_router)
 app.include_router(app_consent_router)
+app.include_router(app_devices_router)
 app.include_router(storage_router)
 app.include_router(fs_router)
 app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
+app.include_router(project_facts_router)
 app.include_router(project_agent_router)
 app.include_router(project_agent_relay_router)
 app.include_router(project_member_access_router)
@@ -1643,6 +1729,8 @@ def version():
     ``backend/runtime`` tree and the root-started ``/app/runtime`` image copy.
     This closes the gap where Git and image identities were individually valid
     while the protected broker still ran older bytes.
+  - ``degraded_reason``: why this boot is degraded, by name, or None. A
+    signed-in shell reads this route before it opens and words it itself.
 
   A full GitHub-release check + one-click update is a follow-up; this exposes
   the local build identity cleanly so the image-pull path is self-verifying.
@@ -1654,7 +1742,9 @@ def version():
   # route-epoch state separately: a served broker behind the image is hidden by
   # a "current" parity result but returns 404 for the routes the app now needs.
   served_runtime = served_runtime_status(runtime_root)
+  degraded = _database_degraded_payload() or _router_degraded_payload()
   return {"sha": settings.build_sha,
+          "degraded_reason": degraded["reason"] if degraded else None,
           "build_date": settings.build_date,
           # Browser setup verifies this dedicated test-container marker before
           # any write. Localhost is not sufficient evidence because a preview
@@ -1800,10 +1890,10 @@ _SERVICE_WORKER_SCRIPTS = frozenset({"sw.js", "sw-push.js"})
 # stable URLs, so each load must revalidate instead of retaining old executable
 # bytes under HTTP heuristic freshness. Dedicated workers also run under the
 # Content-Security-Policy of their OWN response: a stale response is how
-# on-device Pocket TTS stayed WebAssembly-blocked after shell_csp restored the
+# on-device speech stayed WebAssembly-blocked after shell_csp restored the
 # 'wasm-unsafe-eval' source.
 _UNPRECACHED_WORKER_SCRIPTS = frozenset({
-  "speech/pocket-tts-worker.js",
+  "speech/phonon-tts-worker.js",
   "speech/soundtouch-processor.js",
 })
 

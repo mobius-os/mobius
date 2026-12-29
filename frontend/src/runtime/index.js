@@ -230,6 +230,7 @@ export const runtimeFeatures = Object.freeze({
   modelControls: true,
   navLocation: true,
   projects: true,
+  settingsUpdates: true,
 })
 
 export function init({

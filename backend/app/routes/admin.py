@@ -8,7 +8,7 @@ out everywhere, and restarting the worker. Read/telemetry surfaces stay behind
 delegated execution bearers so a child cannot stop or replace the host.
 
 The service-token at /data/service-token.txt is a 90-day owner JWT
-minted at setup time, so authenticating with it passes the same
+minted at setup and renewed at startup, so authenticating with it passes the same
 check the live shell uses. There is no separate "service-token
 principal" — keeping one auth model reduces surface area.
 """
@@ -38,6 +38,7 @@ from app.restart_util import (
   prepare_container_cutover,
   restart_this_worker,
   validate_restart_source,
+  wait_for_restart_source,
 )
 
 # Event names the admin emit endpoint will accept. This is intentionally not
@@ -221,8 +222,8 @@ def sign_out_everywhere(
   compromised mini-app can't sign the owner out. After this returns,
   the next request on any old token 401s and the frontend clears it
   back to login; the owner signs back in to mint a fresh-epoch token.
-  The on-disk service token stays stale until re-minted (entrypoint
-  refresh on the next container restart, or a reviewed container rebuild).
+  The on-disk service token stays stale until the next server start re-mints
+  it (auth.refresh_service_token) or a container update does.
   """
   owner.token_epoch += 1
   db.add(owner)
@@ -243,6 +244,7 @@ def restart_server(
   This owner-auth route is the everyday path for applying backend code/config
   changes. A broken main app is repaired from outside this process.
   """
+  wait_for_restart_source()
   try:
     validate_restart_source()
   except RestartSourceInvalid as exc:

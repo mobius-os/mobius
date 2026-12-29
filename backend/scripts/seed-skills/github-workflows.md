@@ -118,11 +118,31 @@ python3 "$SCRIPTS_DIR/github_review.py" start \
 The context attests the owning chat's instruction; it is not proof of
 consent. A delegated helper cannot approve or borrow another chat's preview. A
 saved run is never restarted under changed defaults; repeating the same saved
-request returns its existing run. Starting re-reads each PR and asks the PR
-machine: a review of the owner's own PR is a private check, and `review_merge`
-is refused on it. One agent works on a PR at a time: a start is refused ("An
-agent is already working on this PR.") while another run's agent works on it or
-waits on the owner's answer; a stopped or interrupted run holds nothing.
+request returns its existing run, unless its chat released that run: the same
+selection then starts a fresh one, except after a takeover comment GitHub never
+confirmed, which keeps the old run so the comment is not sent twice. Starting
+re-reads each PR and asks the PR machine: a review of the owner's own PR is a
+private check, and `review_merge` is refused on it. One agent works on a PR at
+a time: a start is refused ("An agent is already working on this PR.", naming
+the review run and its chat, or the Respond chat, that holds it; an app's agent
+is told only of holders in that app) while another run's agent works on it or
+waits on the owner's answer; a stopped, interrupted or released run holds
+nothing.
+
+A run is frozen to the model choice it started with. After its chat switches
+provider, model or effort, the run refuses further outcomes ("model choice
+changed"), and Stop is refused from the chat itself, since it would end your
+own turn. From the owning chat, `POST /api/github/review-runs/<run>/release` (an app's run:
+`/api/github/contributions/<app id>/review-runs/<run>/release`) lets go of it: the run admits no
+new evidence, verdict or public action and holds none of its PRs, and the
+chat, its Goal and its cards stay as they are. Releasing records no outcome and
+approves nothing; an attempt already sent keeps its fence until `/observe`
+settles it. Like Stop, it ends the owner's pending decisions on that run
+(submitting a proposed verdict, posting findings). Unlike Stop, it cancels none
+of the run's reviewer or repair helpers: they finish on their own and their
+late reports are refused. Then start a fresh run under the new choice.
+Releasing a run the owner stopped frees its selection the same way: start that
+selection again only when the owner asks.
 
 ## Execute the returned run
 
@@ -386,7 +406,13 @@ are reminders only: cite the owner's message in this chat.
 3. After the owner approves, POST the identical body to
    `/api/github/pulls/status-approval/{approval_id}/apply` from the same chat.
    On decline release its work claim; send nothing. A changed head or payload
-   requires new approval. A confirmed answer includes the head observed after the
+   requires new approval. A failure that certainly sent nothing to GitHub says
+   the approval is unused (`approval: "unspent"` or the same in words). Keep
+   its work claim, and once the cause clears, for example a stale run releases
+   the PR, apply the identical body again instead of asking again. If the head
+   or account changed, or the cause cannot clear (a merge already attempted, a
+   stopped run), ask again rather than retrying. A request GitHub received is spent, even
+   when it refused it. A confirmed answer includes the head observed after the
    write; mention if it differs. Finish the claim with the actual outcome. If
    confirmation is lost, check GitHub read-only; never replay an uncertain write.
    This path grants no review verdict, repair discard, review start or branch

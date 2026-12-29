@@ -245,7 +245,7 @@ STATES = {
   "to_confirm": _state("you", "Draft to send", "A draft is ready. Read it, then send it or throw it away", "send_draft"),
   "working": _state("agent", "Agent working", "An agent is working on it"),
   "needs_answer": _state("you", "Agent asks you", "The agent has a question for you", "open_job"),
-  "stalled": _state("you", "Agent stopped", "The agent stopped before it finished. Run it again", "rerun_job"),
+  "stalled": _state("you", "Agent did not finish", "The agent stopped before it finished. Run it again", "rerun_job"),
 
   "author.draft": _state("you", "Draft", "Your PR · a draft. Check it first", "check_my_pr"),
   "author.draft_ready": _state("you", "Ready to open", "Your PR · checked and clean. Open it for review", "open_for_review"),
@@ -387,6 +387,18 @@ def _open_threads(facts: dict) -> int:
   return facts.get("openThreads") or 0
 
 
+def job_busy(job) -> str:
+  """JOB_BUSY, followed by who holds the PR when the job fact was read for an agent.
+
+  Only a lookup made for an agent sets ``held_by`` (the review run, its chat
+  and how that chat releases it, or the Respond chat), so an agent can find
+  the holder. The owner's own taps read the job without it and keep the
+  plain words, as ``decide`` always does.
+  """
+  held_by = (_record(job) or {}).get("held_by")
+  return f"{JOB_BUSY} {held_by}" if held_by else JOB_BUSY
+
+
 def _job_idle(facts: dict) -> str:
   # A stalled job holds nothing: starting again (or another job) is the way out of it.
   job = _record(facts.get("job"))
@@ -413,7 +425,7 @@ def _approval_reason(d: dict) -> str:
     return ""
   if d["approved_older"]:
     return "The approval is for an older version."
-  return "Nobody but the author has approved it yet."
+  return "Nobody has approved it yet."
 
 
 def not_ready_to_merge(facts: dict, d: dict | None = None) -> str:
@@ -649,4 +661,4 @@ def action_blocker(facts: dict, action_id: str) -> str:
   if action is None:
     role = "author" if facts.get("role") == "author" else "reviewer"
     return f"You can’t do that as the {role} of this PR."
-  return action["reason"]
+  return job_busy(facts.get("job")) if action["reason"] == JOB_BUSY else action["reason"]

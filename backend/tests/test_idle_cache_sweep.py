@@ -12,7 +12,6 @@ from app.idle_cache_sweep import (
   CANDIDATE_REFRESH_SECONDS,
   DATABASE_IDLE_SECONDS,
   DATABASE_RESIDENT_BUDGET_BYTES,
-  SWEEP_MIN_FILE_BYTES,
   IdleCacheSweeper,
   pass_summary,
   sweep_roots,
@@ -24,7 +23,7 @@ def _split(file_bytes: int) -> dict:
 
 def _big_file(directory, name, extra=0):
   directory.mkdir(parents=True, exist_ok=True)
-  (directory / name).write_bytes(b"x" * (SWEEP_MIN_FILE_BYTES + extra))
+  (directory / name).write_bytes(b"x" * (file_cache.WORTH_ADVISING_BYTES + extra))
 
 
 @pytest.fixture
@@ -369,7 +368,7 @@ def test_the_child_process_lists_each_group_like_the_walk_itself(tmp_path):
   _big_file(tmp_path / "working", "tool")
   groups = {name: (tmp_path / name,) for name in ("cold", "working", "missing")}
 
-  assert file_cache.files_at_least_in_child(groups, SWEEP_MIN_FILE_BYTES) == {
+  assert file_cache.files_at_least_in_child(groups, file_cache.WORTH_ADVISING_BYTES) == {
     "cold": [tmp_path / "cold" / "nested" / "transcript é\nwith a newline"],
     "working": [tmp_path / "working" / "tool"],
     "missing": [],

@@ -51,6 +51,10 @@ APP_TOOLS_ON_DEMAND_ENV = "MOBIUS_APP_TOOLS_ON_DEMAND"
 # The same engines reach owner connections with this broker query: each tool
 # is listed as a summary and read in full on demand (connectors.summarize_tool).
 CONNECTOR_TOOLS_ON_DEMAND_PARAM = ("tools", "on_demand")
+# Offered only to a chat in a project: saves one fact for its shared memory
+# (project_facts). The run names its project in PROJECT_ID (chat_context).
+REMEMBER_FOR_PROJECT_TOOL_NAME = "remember_for_project"
+PROJECT_ENV = "PROJECT_ID"
 SPAWN_AGENT_TOOL_NAME = "spawn_agent"
 MESSAGE_AGENT_TOOL_NAME = "message_agent"
 STOP_AGENT_TOOL_NAME = "stop_agent"
@@ -118,7 +122,10 @@ CONTROL_ENV_VARS = (
   "MOBIUS_AGENT_PROVIDER",
   "MOBIUS_AGENT_MODEL",
   "MOBIUS_AGENT_EFFORT",
+  # The providers spawn_agent offers (its live provider enum).
+  "MOBIUS_HELPER_PROVIDERS",
   "MOBIUS_DELEGATION_ID",
+  PROJECT_ENV,
   APP_AGENT_TOOLS_ENV,
   APP_AGENT_APP_TOOLS_ENV,
   # The screenshot tool captures at the owner's viewport in this chat's
@@ -144,7 +151,7 @@ def _control_script() -> str:
 
 
 def expected_control_tool_names(
-  *, top_level: bool, coordination_enabled: bool = True,
+  *, top_level: bool, coordination_enabled: bool = True, in_project: bool = False,
   app_agent_tools: tuple[str, ...] | None = None,
   app_tools_on_demand: bool = False,
 ) -> tuple[str, ...]:
@@ -158,6 +165,8 @@ def expected_control_tool_names(
     names = CONTROL_TOOL_NAMES
   else:
     names = OWNER_CONTROL_TOOL_NAMES
+  if top_level and in_project:
+    names = (*names, REMEMBER_FOR_PROJECT_TOOL_NAME)
   return (*names, APP_TOOL_NAME) if app_tools_on_demand else names
 
 
@@ -182,6 +191,7 @@ def codex_turn_mcp_config(
   control_enabled: bool,
   top_level: bool = True,
   coordination_enabled: bool = True,
+  in_project: bool = False,
   app_tool_names: tuple[str, ...] = (),
   app_agent_tools: tuple[str, ...] | None = None,
   app_tools_on_demand: bool = False,
@@ -211,6 +221,7 @@ def codex_turn_mcp_config(
     tool_names = expected_control_tool_names(
       top_level=top_level,
       coordination_enabled=coordination_enabled,
+      in_project=in_project,
       app_agent_tools=app_agent_tools,
       app_tools_on_demand=app_tools_on_demand,
     )

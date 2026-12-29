@@ -21,13 +21,7 @@ from app import agent_work_claims, models
 from app.contribution_errors import ContributionSubmitError
 from app.contribution_review_effects import NotDispatched, graphql_mutation_result
 from app.github_contribution_contract import can_push_pull_head
-from app.terminal_output import readable_output
 
-
-_MERGE_DIAGNOSTIC_SECRET = re.compile(
-  r"(?i)\b(?:authorization|token|password|secret)\b\s*(?:[:=]\s*)?\S+"
-  r"|\bgh[pous]_[A-Za-z0-9_]+\b"
-)
 
 READY_UNKNOWN_RECOVERY = ("If you choose to mark it ready in GitHub yourself, run /observe afterward; "
   "or push a different head and run /observe once an hour has passed since this attempt began, "
@@ -44,23 +38,6 @@ RUN_BEARER_NOTE = (
 
 def key(item: dict) -> str:
   return f"{item['repo'].lower()}#{item['number']}"
-
-
-def merge_failure_summary(exc: Exception) -> str:
-  """Keep a bounded safe GitHub failure beside an unrepeatable merge receipt."""
-  detail = ""
-  if isinstance(exc, ContributionSubmitError):
-    detail = exc.detail or exc.message
-  elif isinstance(exc, HTTPException):
-    detail = str(exc.detail or "")
-  if detail:
-    detail = _MERGE_DIAGNOSTIC_SECRET.sub("[redacted]", readable_output(detail, limit=600))
-  if detail:
-    return (
-      "GitHub did not confirm the merge or queue request. Reconcile it before "
-      f"any new action. Diagnostic: {detail}"
-    )
-  return "GitHub did not confirm the merge or queue request. Reconcile it before any new action."
 
 
 def read(gh, cwd: Path, endpoint: str):
@@ -1477,6 +1454,9 @@ quota is in /sys/fs/cgroup/cpu.max and memory.max). Run only the focused tests
 for the changed files, one process at a time, and never `pytest -n` above 2:
 every xdist worker loads the whole app, so many workers exhaust memory and
 restart the instance for every chat.
+Remove any worktree or clone you make for this review (`git worktree remove`
+or delete the clone) before you report, so finished reviews do not fill the
+shared data volume.
 {report_instructions}
 {_re_review_section(row, target)}""".strip()
 

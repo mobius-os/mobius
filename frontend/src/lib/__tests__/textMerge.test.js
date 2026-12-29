@@ -1,7 +1,7 @@
 /* Shared Projects files combine everyone's edits; nothing waits as a draft. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { diffLines, lineEdits, mergeText, splitLines } from '../textMerge.js'
+import { caretIn, diffLines, lineEdits, mergeText, splitLines } from '../textMerge.js'
 
 const base = 'a\nb\nc\nd\ne\n'
 
@@ -30,6 +30,21 @@ test('the same line changed by both keeps my newer typing and reports theirs', (
   const merged = mergeText(base, 'a\nb\nmine\nd\ne\n', 'a\nb\ntheirs\nd\ne\n')
   assert.equal(merged.text, 'a\nb\nmine\nd\ne\n')
   assert.deepEqual(merged.clashes, [{ line: 2, mine: 'mine\n', theirs: 'theirs\n' }])
+})
+
+test('for prose, lines both sides added at one place are both kept, theirs first', () => {
+  const both = (from, mine, theirs) => mergeText(from, mine, theirs, { keepBothAdditions: true })
+  assert.deepEqual(both(base, `${base}mine\n`, `${base}theirs\n`), { text: `${base}theirs\nmine\n`, clashes: [] })
+  // Also when the last line had no line break yet, which mine still has not.
+  assert.deepEqual(both('a', 'a\nmine', 'a\ntheirs'), { text: 'a\ntheirs\nmine', clashes: [] })
+  assert.deepEqual(both('', 'mine', 'theirs'), { text: 'theirs\nmine', clashes: [] })
+  assert.equal(both('a\r\nb', 'a\r\nb\r\nmine', 'a\r\nb\r\ntheirs').text, 'a\r\nb\r\ntheirs\r\nmine')
+  // My own addition, already there with theirs after it, is not added again.
+  assert.equal(both(base, `${base}mine\n`, `${base}mine\ntheirs\n`).text, `${base}mine\ntheirs\n`)
+  assert.equal(both(base, `${base}in\n`, `${base}begin\n`).text, `${base}begin\nin\n`)
+  // Changing the same line is still a clash, and so are additions elsewhere.
+  assert.equal(both('a\n', 'mine\n', 'theirs\n').clashes.length, 1)
+  assert.equal(mergeText(base, `${base}mine\n`, `${base}theirs\n`).clashes.length, 1)
 })
 
 test('identical changes on both sides are not a clash', () => {
@@ -73,5 +88,28 @@ test('random edits always merge back to a text containing both sides when apart'
     const merged = mergeText(lines.join(''), mine, theirs)
     assert.ok(merged.text.includes(`mine ${round}\n`) && merged.text.includes(`theirs ${round}\n`))
     assert.equal(merged.clashes.length, 0)
+  }
+})
+
+test('a caret stays beside the same words when the text around it changes', () => {
+  const at = marked => [marked.replace('|', ''), marked.indexOf('|')]
+  for (const [why, before, after] of [
+    ['a line added above its line', 'a\n|b\n', 'a\nnew\n|b\n'],
+    ['a line added above, far from it', 'a\nb\nc|c\n', 'new\na\nb\nc|c\n'],
+    ['a line changed below', 'a|\nb\n', 'a|\nB, longer\n'],
+    ['a line added at the end, after a last line without a break', 'a\nb|', 'a\nb|\nnew'],
+    ['the line above changed and one was added after it, its own line without a break', 'a\nb|', 'A\nb|\nnew'],
+    ['the same at the end of a longer text', 'x\na\nb b|', 'x\nA, longer\nb b|\nnew\nmore'],
+    ['the line above changed and its own last line got a break', 'a\nb|', 'A\nb|\n'],
+    ['the line above changed and the break after it went', 'a\nb\n|', 'A\nb|'],
+    ['its own line changed before it', 'Rule 1: keep| it', 'Rule one: keep| it'],
+    ['its own line changed after it', 'Rule 1|: keep it', 'Rule 1|: keep it short'],
+    ['the line above went', 'a\nb\n|c', 'a\n|c'],
+    ['its own line went', 'a\nb|b\nc', 'a\n|c'],
+    ['nothing changed', 'a|', 'a|'],
+  ]) {
+    const [text, position] = at(before)
+    const [next, expected] = at(after)
+    assert.equal(caretIn(text, next, position), expected, why)
   }
 })

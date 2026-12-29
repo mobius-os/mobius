@@ -15,9 +15,13 @@ export function stageVerifiedNewChatHandoff(chatId, input, {
   return readHandoff(chatId)?.autoSendDraft === text
 }
 
+// 'queue' has no request to repeat. After 'refused' only the owner goes on: a
+// reconnect must not send their message on a model they did not choose.
+const OWNER_ONLY_FAILURES = new Set(['queue', 'refused'])
+
 /** A failed allocation retries only after the shared owner proves recovery. */
 export function shouldRetryNewChatAllocation(presentation, recoveryGeneration) {
-  if (!presentation?.failure || presentation.failure === 'queue') return false
+  if (!presentation?.failure || OWNER_ONLY_FAILURES.has(presentation.failure)) return false
   if (presentation.materialized) return false
   return recoveryGeneration > (presentation.failedAtRecoveryGeneration ?? 0)
 }
@@ -26,7 +30,7 @@ export function shouldRetryNewChatAllocation(presentation, recoveryGeneration) {
 export function failedNewChatPresentation(current, verdict, recoveryGeneration) {
   return {
     ...current,
-    failure: verdict === 'offline' ? 'offline' : 'error',
+    failure: verdict === 'offline' || verdict === 'refused' ? verdict : 'error',
     failedAtRecoveryGeneration: recoveryGeneration,
   }
 }
@@ -336,6 +340,40 @@ export function createdChatDetailCache(created) {
   }
 }
 
+// The statuses with which the server turns a pick down. Any other failure
+// (sign-in, timeout, rate limit, outage) leaves the pick worth saving again.
+const REFUSED_CHOICE_STATUSES = new Set([409, 422])
+
+/**
+ * Save the agent picked while the chat was still being created, and return the
+ * create response as it now stands. `choiceNow()` is read again after each
+ * save, so a pick made meanwhile is saved too, even when the one before it
+ * failed. Throws when the current pick cannot be saved; `refused` on the error
+ * says the server turned that pick down.
+ */
+export async function withNewChatChoice(created, choiceNow, save) {
+  let chat = created
+  let saved = null
+  for (let choice = choiceNow(); choice && choice !== saved; choice = choiceNow()) {
+    const response = await save(choice)
+    if (!response.ok) {
+      const newer = choiceNow()
+      if (newer && newer !== choice) continue
+      throw Object.assign(new Error('New chat choice was not saved'), {
+        refused: REFUSED_CHOICE_STATUSES.has(response.status),
+      })
+    }
+    const { provider, agent_settings_json, effective } = await response.json()
+    chat = {
+      ...chat,
+      provider,
+      detail: { ...chat.detail, provider, agent_settings_json, effective_agent_settings: effective },
+    }
+    saved = choice
+  }
+  return chat
+}
+
 /** Publish the narrow POST /chats response into the list cache immediately.
  * The authoritative list still revalidates in the background; this row exists
  * so navigation and cross-tab guards do not wait for a second request. */
@@ -532,7 +570,12 @@ export function readNewChatIntent(storage) {
     const parsed = JSON.parse(target.getItem(NEW_CHAT_INTENT_KEY) || 'null')
     if (!validNewChatIntentId(parsed?.chatId)) return null
     if (!['allocating', 'failed', 'materialized'].includes(parsed?.status)) return null
-    return { chatId: String(parsed.chatId).toLowerCase(), status: parsed.status }
+    const choice = typeof parsed.choice?.agent_settings_json === 'object' ? parsed.choice : null
+    return {
+      chatId: String(parsed.chatId).toLowerCase(),
+      status: parsed.status,
+      ...(choice && { choice }),
+    }
   } catch {
     return null
   }
@@ -548,11 +591,23 @@ export function writeNewChatIntent(intent, storage) {
     target.setItem(NEW_CHAT_INTENT_KEY, JSON.stringify({
       chatId: String(intent.chatId).toLowerCase(),
       status,
+      ...(intent.choice && { choice: intent.choice }),
     }))
     return true
   } catch {
     return false
   }
+}
+
+/**
+ * The pointer after a change. A model picked before the chat row exists stays
+ * with that creation through status changes and, when `replaces` names the id
+ * it rotated from, under the new id. A created chat holds its pick itself.
+ */
+export function nextNewChatIntent(previous, { chatId, status, choice, replaces = chatId }) {
+  const carried = normalizedId(previous?.chatId) === normalizedId(replaces) ? previous.choice : null
+  const kept = status === 'materialized' ? null : (choice === undefined ? carried : choice)
+  return { chatId: String(chatId), status, ...(kept && { choice: kept }) }
 }
 
 /** Clear only the pointer still owned by this chat; a newer intent always wins. */

@@ -51,6 +51,7 @@ import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
 import LauncherSideSection from './LauncherSideSection.jsx'
 import useLauncherSide from './useLauncherSide.js'
 import Spinner from '../ui/Spinner.jsx'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 import './SettingsPage.css'
 import './MobiusAccountPage.css'
 
@@ -843,7 +844,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
   return (
     <div className="mobius-account__deployment">
       <div className={`settings-item${environment ? ' mobius-account__row--tagged' : ''}`}>
-        <span className="settings-item__icon mobius-account__deploy-mark"><img src="/moebius.png" alt="" /></span>
+        <span className="settings-item__icon mobius-account__deploy-mark"><MobiusLogo alt="" /></span>
         <span className="settings-item__body">
           <span className="settings-item__title">{name}</span>
           <span className="settings-item__sub">

@@ -67,15 +67,40 @@ function allowListAfter(source, marker) {
   const at = source.indexOf(marker)
   assert.ok(at >= 0, `missing frame marker ${marker}`)
   // Whitespace-led so a quoted `allow="feature"` in a comment is skipped.
-  const allow = source.slice(at).match(/\sallow="([^"]*)"/)
+  const allow = source.slice(at).match(/\sallow=(?:"([^"]*)"|\{`([^`$]*)[^`]*`\})/)
   assert.ok(allow, `no allow list after ${marker}`)
-  return allow[1].split(';').map(entry => entry.trim()).filter(Boolean)
+  return (allow[1] ?? allow[2]).split(';').map(entry => entry.trim()).filter(Boolean)
 }
+
+test('a credits payment waits while the owner answers a chat’s request, the sheet still loading included', () => {
+  // Both are modal sheets over the app frame: only one may hold focus and
+  // paint. The answer is pending from the moment the app asks, before the
+  // lazy sheet has loaded, so the payment's predicate keys on that state.
+  const payment = canvas.match(/\{(shownPayment && visible[^(]*)\(\s*<AppCreditsPaymentDialog/)
+  assert.ok(payment, 'the payment sheet is drawn behind one predicate')
+  assert.match(payment[1], /!pendingOwnerAnswer\b/)
+  assert.match(canvas, /\{pendingOwnerAnswer && visible[^(]*\(\s*<Suspense fallback=\{null\}>\s*<OwnerRequestAnswerSheet/)
+})
+
+test('a credits payment in any pane waits while another pane holds the shell’s one answer sheet', () => {
+  // Both sheets are modal to the whole document, and each pane is its own
+  // canvas: the payment also keys on the document's answer slot, which the
+  // provider holds from the app's ask until the sheet settles.
+  const payment = canvas.match(/\{(shownPayment && visible[^(]*)\(\s*<AppCreditsPaymentDialog/)
+  assert.match(payment[1], /!ownerAnswerHeld\b/)
+  assert.match(canvas, /const ownerAnswerHeld = useSyncExternalStore\(documentAnswerSlot\.subscribe, documentAnswerSlot\.held\)/)
+  assert.match(canvas, /import \{ documentAnswerSlot \} from '\.\.\/\.\.\/lib\/ownerRequestAnswer\.js'/)
+})
 
 const appFrameAllow = allowListAfter(canvas, 'data-frame-version={v}')
 
 test('ordinary app frames may open the device share sheet from a tap', () => {
   assert.ok(appFrameAllow.includes('web-share *'), appFrameAllow.join('; '))
+})
+
+test('only a component the owner opened may start sound without a tap inside it', () => {
+  assert.match(canvas, /\$\{ownerOpened \? '; autoplay \*' : ''\}`\}/)
+  assert.ok(!appFrameAllow.some(entry => entry.startsWith('autoplay')))
 })
 
 test('web-service app frames may open the device share sheet from a tap', () => {

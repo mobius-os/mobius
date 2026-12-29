@@ -3,6 +3,8 @@
 // distinction at the URL boundary so galleries, lightboxes, and downloads all
 // continue to receive the original without rebuilding query strings.
 
+import { workspaceFilePath } from '../../../lib/workspaceFile.js'
+
 const CHAT_MEDIA_PATH_RE = /^(?:.*)?\/api\/chats\/([^/]+)\/(uploads|media|generated-files)\//
 
 export function getMediaChatId(src) {
@@ -42,5 +44,36 @@ export function previewSrcForChatMedia(src) {
       : `${url.pathname}${url.search}${url.hash}`
   } catch {
     return src
+  }
+}
+
+// Markdown percent-encodes what it reads, so a path arrives as an address.
+function dataFilePath(src) {
+  try {
+    return workspaceFilePath(decodeURIComponent(src))
+  } catch {
+    return null
+  }
+}
+
+/** The picture reference (toolImageResult.js) an embedded image's checked
+ * address names: this instance's chat media by file, a picture the agent named
+ * by its path under /data, anything else by URL. */
+export function pictureReferenceForSrc(src) {
+  if (!src) return null
+  const path = dataFilePath(src)
+  if (path) return { kind: 'file', src: path }
+  const { pathname } = new URL(src, 'https://mobius.local')
+  const match = pathname.match(CHAT_MEDIA_PATH_RE)
+  if (!match) return { kind: 'url', src }
+  try {
+    return {
+      kind: match[2] === 'generated-files' ? 'generated' : 'chat',
+      chatId: match[1],
+      collection: match[2],
+      filename: decodeURIComponent(pathname.slice(match[0].length)),
+    }
+  } catch {
+    return { kind: 'url', src }
   }
 }

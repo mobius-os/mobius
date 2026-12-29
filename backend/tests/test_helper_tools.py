@@ -172,6 +172,32 @@ def test_every_agent_level_offers_the_helper_tools(monkeypatch):
   assert set(platform_tools.HELPER_TOOL_NAMES) <= set(control._available_tool_names())
 
 
+def test_a_shared_host_lists_no_provider_enum_but_checks_each_turns_list(monkeypatch, tmp_path):
+  """The host lists its tools once, without any turn's values; each call is
+  still checked against the calling helper's own provider list."""
+  monkeypatch.delenv("MOBIUS_HELPER_PROVIDERS", raising=False)
+  env_file = tmp_path / "turn.env"
+  env_file.write_text("export CHAT_ID=helper-chat\nexport MOBIUS_HELPER_PROVIDERS=claude,codex\n")
+  control = _control(monkeypatch, CHAT_ID="host-chat", MOBIUS_HELPER_HOST="host-digest")
+  listed = {tool["name"]: tool for tool in control._tools_list_result()["tools"]}
+  assert "enum" not in listed[control.SPAWN_AGENT_TOOL]["inputSchema"]["properties"]["provider"]
+  ran = []
+  monkeypatch.setitem(control._TOOL_HANDLERS, control.SPAWN_AGENT_TOOL,
+                      lambda args: ran.append(args) or {})
+
+  def spawn(provider):
+    return control._call_tool({"name": control.SPAWN_AGENT_TOOL, "arguments": {
+      "name": "review", "task": "Check it.", "provider": provider,
+      control.CALLER_ENV_ARGUMENT: str(env_file),
+    }})
+
+  refused = spawn("acme")
+  assert refused["isError"] and "invalid_args" in refused["content"][0]["text"]
+  assert ran == []
+  spawn("codex")
+  assert [args["provider"] for args in ran] == ["codex"]
+
+
 def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_path):
   env_file = tmp_path / "turn.env"
   env_file.write_text("export CHAT_ID=helper-chat\nexport AGENT_TOKEN=helper-token\n")
@@ -238,6 +264,47 @@ def test_follow_up_restarts_a_settled_helper_and_owes_its_next_result(
   row = db.get(models.Delegation, delegation_id)
   assert row.notify_parent_on_complete is True
   assert row.delivered_run_id == "child-run-follow-up"
+
+
+@pytest.mark.parametrize(("session_id", "refused"), [
+  ("claude-host:saved-host::", True),  # lost with its host: no agent left
+  ("claude-host:saved-host:agent-1:tool-1", False),
+])
+def test_a_follow_up_to_a_helper_lost_with_its_host_is_refused_before_starting(
+  client, owner_token, db, monkeypatch, session_id, refused,
+):
+  """Its turn could only fail once started, after the parent was told a
+  result was coming."""
+  parent_id, child_id, delegation_id = _seed_delegation(
+    db, suffix=f"host-{refused}",
+    result_blocks=[{"type": "text", "content": "First answer."}],
+  )
+  row = db.get(models.Delegation, delegation_id)
+  db.add(models.ChatRun(
+    id=row.parent_root_run_id, root_run_id=row.parent_root_run_id,
+    chat_id=parent_id, status="completed", provider="claude",
+  ))
+  db.get(models.Chat, child_id).session_id = session_id
+  db.commit()
+  started = []
+
+  async def fake_start(**kwargs):
+    started.append(kwargs)
+    return True
+
+  monkeypatch.setattr(chat_start_mod, "start_programmatic_chat_turn", fake_start)
+  response = client.post(
+    f"/api/delegations/{delegation_id}/messages",
+    json={"message": "Now check the tests too."},
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+  if refused:
+    assert response.status_code == 409, response.text
+    assert "cannot resume" in response.text
+    assert started == []
+  else:
+    assert response.status_code == 202, response.text
+    assert started[0]["chat_id"] == child_id
 
 
 def test_a_working_or_stopped_helper_cannot_be_messaged(client, owner_token, db):

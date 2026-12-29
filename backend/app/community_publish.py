@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from PIL import Image, ImageOps, JpegImagePlugin, UnidentifiedImageError
 
-from app import app_git, icon_assets, models, store_licenses
+from app import app_git, icon_assets, models, project_knowledge, store_licenses
 from app.config import get_settings
 from app.credential_files import is_credential_file
 from app.manifest_contract import (
@@ -414,6 +414,7 @@ LISTING_ITEMS = (
   ("icon", "App icon"),
   ("tagline", "Tagline"),
   ("description", "Description"),
+  ("category", "Category"),
   ("screenshots", "Screenshots"),
   ("license", "License"),
   ("hero", "Banner image"),
@@ -742,6 +743,13 @@ def _listing_text(store: dict, field: str, label: str, maximum: int) -> str:
   return value
 
 
+def _listing_category(store: dict) -> str:
+  value = store.get("category")
+  if not isinstance(value, str) or not STORE_CATEGORY.fullmatch(value):
+    raise _incomplete("Choose a category so people can find your app.")
+  return value
+
+
 # Art the editor writes is named by its content; only those files are the
 # listing's own. Other static/store/ files may also be app media.
 EDITOR_ART = re.compile(r"static/store/[0-9a-f]{16}\.(?:png|jpg|webp)")
@@ -996,6 +1004,7 @@ def store_listing_review(
   check("description", lambda: _listing_text(
     store, "description", "a description", DESCRIPTION_MAX_BYTES,
   ))
+  check("category", lambda: _listing_category(store))
   check("screenshots", lambda: _listing_screenshots(store, by_path))
   check("license", lambda: _listing_license(manifest, by_path, listed))
   check("hero", lambda: (
@@ -1030,6 +1039,7 @@ def store_listing_review(
     listing = {
       "tagline": results["tagline"],
       "description": results["description"],
+      "category": results["category"],
       "icon": results["icon"],
       "hero": {"path": hero} if hero else None,
       "screenshots": results["screenshots"],
@@ -1103,7 +1113,8 @@ def listing_draft_assets(manifest: dict, by_path: dict) -> set[str]:
 def _public_tree_entries(
   repo: Path, commit: str,
 ) -> tuple[list[_PublicTreeEntry], list[CommunityPublicationError]]:
-  """Every regular file of ``commit``, and each problem publishing it would hit.
+  """Every regular file of ``commit`` that may be published, and each problem
+  publishing it would hit. The memory of the app's project stays home.
 
   Problems are collected rather than raised so a listing preview can still
   read the manifest and artwork of a tree that is not yet publishable.
@@ -1134,6 +1145,8 @@ def _public_tree_entries(
         "and cannot be published.",
         "invalid_path",
       ))
+      continue
+    if project_knowledge.is_memory(path):
       continue
     try:
       _validate_path(path)
@@ -1369,7 +1382,7 @@ def check_source_snapshot(
 
 
 def build_public_snapshot(app: models.App) -> tuple[str, list[dict[str, str]]]:
-  """Return the exact accepted commit and every regular tracked file.
+  """Return the exact accepted commit and every file it may publish.
 
   Raises the first problem publication would hit: the same ones the listing
   review reports, so a ready listing always passes here.
@@ -1380,12 +1393,28 @@ def build_public_snapshot(app: models.App) -> tuple[str, list[dict[str, str]]]:
   return commit, files
 
 
+def _read_accepted(app: models.App, *, tree: bool) -> str | None:
+  repo = Path(app.source_dir)
+  try:
+    if not repo.is_dir() or not app_git.is_repo(repo):
+      return None
+    commit = _accepted_commit(app, repo)
+    return str(_git(repo, "rev-parse", f"{commit}^{{tree}}")) if tree else commit
+  # OSError: a folder the server may not open, or Git failing to start.
+  except (CommunityPublicationError, subprocess.TimeoutExpired, OSError):
+    return None
+
+
 def read_accepted_commit(app: models.App) -> str | None:
   """The app's accepted source revision, or None when it has none readable."""
-  repo = Path(app.source_dir)
-  if not repo.is_dir() or not app_git.is_repo(repo):
-    return None
-  try:
-    return _accepted_commit(app, repo)
-  except CommunityPublicationError:
-    return None
+  return _read_accepted(app, tree=False)
+
+
+def read_accepted_tree(app: models.App) -> str | None:
+  """The Git tree of the app's accepted revision, or None when unreadable.
+
+  Publishing sends this whole tree or refuses, so a published release with
+  the same tree already holds exactly this source. Versions cannot say that:
+  source may change without a version bump.
+  """
+  return _read_accepted(app, tree=True)

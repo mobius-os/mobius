@@ -14040,7 +14040,7 @@ def test_existing_pr_update_is_distinct_from_new_pr_send(
   )
 
   assert response.status_code == 400
-  assert "supports pull requests" in response.json()["detail"]
+  assert "/update-existing" in response.json()["detail"]
 
 
 def test_prepared_pr_update_cannot_start_a_new_autopilot_round(
@@ -16829,6 +16829,39 @@ def test_single_claim_rechecks_the_confirmed_proposal_before_writing(
   assert raised.value.detail["not_attempted"] is True
   assert armed == []
   assert _record_bytes(app_id, [record_id]) == before
+
+
+@pytest.mark.parametrize("state,named", [
+  ("prepared", True), ("open", False), ("stacked", False),
+])
+def test_direct_submit_of_a_pr_update_names_the_route_only_when_it_works(
+  client, owner_token, state, named,
+):
+  """Update PR takes a prepared, unstacked update; other states get no hint."""
+  app_id, _ = _app_token(client, owner_token, github_access=True)
+  record_id = f"submit-pr-update-{state}"
+  _prepared_standalone_pr(app_id, record_id)
+
+  def as_update(record):
+    record["plan"]["action"] = "pr_update"
+    if state == "stacked":
+      record["plan"]["stack"] = {"id": "chain", "position": 1}
+    elif state == "open":
+      record["status"] = "open"
+
+  _rewrite_record(app_id, record_id, as_update)
+  from app.database import SessionLocal
+  db = SessionLocal()
+  try:
+    with pytest.raises(HTTPException) as raised:
+      github_contributions._claim_record(
+        app_id=app_id, record_id=record_id, db=db,
+        expected_nonce=db.get(models.App, app_id).token_nonce, confirmed={},
+      )
+  finally:
+    db.close()
+  assert raised.value.status_code == 400
+  assert ("/update-existing" in raised.value.detail) is named
 
 
 @pytest.mark.parametrize("failure", ["read", "diff", "ancestry"])

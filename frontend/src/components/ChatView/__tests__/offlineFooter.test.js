@@ -46,7 +46,7 @@ test('only transient nudges float above the measured rail → connection → que
   )
   assert.match(
     chatCss,
-    /\.chat__floating-actions\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?bottom:\s*calc\(100% \+ var\(--chat-foot-card-gap\)\);[\s\S]*?pointer-events:\s*none;/,
+    /\.chat__floating-actions\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?bottom:\s*calc\(100% - var\(--chat-foot-pad-block\) \+ var\(--chat-foot-card-gap\)\);[\s\S]*?pointer-events:\s*none;/,
     'transient-only actions must stay clear of the composer and outside measured footer flow',
   )
   assert.doesNotMatch(chatCss, /\.chat__floating-actions:has\(> \.contrib-card-stack\)/)

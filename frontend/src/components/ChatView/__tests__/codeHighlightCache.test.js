@@ -35,7 +35,7 @@ function resetCalls() {
 }
 
 const pythonLines = Array.from({ length: 300 }, (_, i) => (
-  `def step_${i}(value):\n    return value * ${i} + len("item")`
+  `class Step${i}:\n    def run(self, items):\n        return [item for item in items if item is not None]`
 )).join('\n')
 
 test('an unchanged finished block is highlighted once, then served from the cache', () => {

@@ -175,6 +175,26 @@ test('a restart refused for a work branch shows the refusal beside Ask Möbius',
   assert.doesNotMatch(html, /The update needs attention before you try again/)
 })
 
+test('an update refused for a Git lock keeps its own action and says why', () => {
+  const refusal = 'Git has Möbius\'s own source locked, so this update can\'t install yet. Nothing was changed. Try again in a minute.'
+  const prepared = { stage: 'finish', cancellable: true, target_sha: target }
+  for (const [label, platform] of [
+    ['Review', { available: true }],
+    ['Finish update', { unfinished_update: { ...prepared, action: 'replace' } }],
+    ['Restart to finish', { unfinished_update: { ...prepared, action: 'restart' } }],
+  ]) {
+    const update = {
+      platform: { state: 'ready', contained_upstream_sha: target, ...platform },
+      cachedPlatform: null, rebuild: null, version: null, phase: 'idle', busy: false,
+      reconnecting: false, error: refusal, errorCode: 'platform_source_locked', checkResult: '',
+    }
+    const html = renderToStaticMarkup(createElement(PlatformUpdatesView, { update, onOpenChat: () => {} }))
+    assert.match(html, new RegExp(`<button class="settings__btn settings__btn--sm[^"]*"[^>]*>${label}</button>`))
+    assert.match(html, /Nothing was changed\. Try again in a minute\./)
+    assert.doesNotMatch(html, /Ask Möbius/)
+  }
+})
+
 test('the update row always names the code and container versions, matching or not', () => {
   const view = version => renderToStaticMarkup(createElement(PlatformUpdatesView, {
     update: {

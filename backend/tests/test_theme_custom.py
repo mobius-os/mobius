@@ -303,3 +303,183 @@ def test_every_status_button_falls_back_to_the_status_label():
   assert uses
   for name, fallback in uses:
     assert fallback.startswith("var(--status-fg"), (name, fallback)
+
+
+def _hex_rgb(value):
+  value = value.lstrip("#")
+  return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _contrast(a, b):
+  from app import theme
+  return theme._rgb_contrast(_hex_rgb(a), _hex_rgb(b))
+
+
+def _rule_value(css, name):
+  rule = css[css.index("Möbius customization"):]
+  return rule.split(f"{name}:")[1].split(";")[0].strip()
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+@pytest.mark.parametrize("key", list(theme_custom.BACKGROUNDS))
+def test_every_background_keeps_letters_and_links_readable(key, mode):
+  surfaces = theme_custom.background_vars(key, mode)
+  css = theme_custom.css_for({"background": key}, "", mode)
+  for name in ("--bg", "--surface", "--surface-2"):
+    assert _contrast(surfaces["--text"], surfaces[name]) >= 4.5, (key, mode, name)
+    assert _contrast(surfaces["--muted"], surfaces[name]) >= 4.5, (key, mode, name)
+  for role in ("--accent-text", "--danger-text", "--green-text", "--warning-text"):
+    value = _rule_value(css, role)
+    assert value.startswith("#"), (key, mode, role, value)
+    for name in ("--bg", "--surface", "--surface-2"):
+      assert _contrast(value, surfaces[name]) >= 4.5, (key, mode, role, name)
+
+
+def test_background_follows_the_mode_and_the_served_page_colour(client, auth, shared):
+  res = client.put("/api/theme/customization", headers=auth, json={"background": "warm"})
+  assert res.status_code == 200, res.text
+  body = res.json()
+  assert body["customization"] == {"background": "warm"}
+  assert "--bg: #12100e" in body["css"] and body["bg"] == "#12100e"
+  # The light/dark switch preview takes the same background's light page.
+  assert "--bg: #fdfbf8" in body["toggle"]["css"]
+  assert client.put("/api/theme/customization", headers=auth,
+                    json={"background": "lime"}).status_code == 422
+  client.put("/api/theme/customization", headers=auth, json={"background": "theme"})
+  assert not (shared / "customization.json").exists()
+
+
+def test_background_with_an_accent_reads_the_accent_on_the_new_page():
+  css = theme_custom.css_for({"background": "forest", "accent": "#8b6cf7"}, "", "dark")
+  page = theme_custom.background_vars("forest", "dark")
+  assert _contrast(_rule_value(css, "--accent-text"), page["--surface-2"]) >= 4.5
+  assert css.count("--accent-text:") == 1
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+def test_high_contrast_is_written_after_the_background(mode):
+  css = theme_custom.css_for({"background": "pastel", "contrast": "high"}, "", mode)
+  rule = css[css.index("Möbius customization"):]
+  assert rule.index("--text: #") < rule.rindex("--text: ")  # the palette's, then the strong one
+  assert f"--text: {'#000000' if mode == 'light' else '#ffffff'}" in rule
+  page = theme_custom.background_vars("pastel", mode)
+  assert _contrast(_last_value(css, "--muted"), page["--bg"]) > _contrast(page["--muted"], page["--bg"])
+  assert theme_custom.clean({"contrast": "default"}) == {}
+  with pytest.raises(theme_custom.InvalidCustomization):
+    theme_custom.clean({"contrast": "max"})
+
+
+def test_offered_backgrounds_carry_their_swatch_colours():
+  offered = theme_custom.choices()["backgrounds"]
+  assert [b["value"] for b in offered] == list(theme_custom.BACKGROUNDS)
+  assert all(b["dark"].startswith("#") and b["light_panel"].startswith("#") for b in offered)
+  assert theme_custom.choices()["contrast"] == ["default", "high"]
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+@pytest.mark.parametrize("accent", list(theme_custom.ACCENTS))
+def test_a_picked_accent_gives_switches_a_white_knob_that_reads(accent, mode):
+  css = theme_custom.css_for({"accent": accent}, "", mode)
+  track = _rule_value(css, "--m-switch-on")
+  assert _rule_value(css, "--m-switch-thumb") == "#ffffff"
+  page = "#ffffff" if mode == "light" else "#000000"
+  assert _contrast(track, "#ffffff") >= 3 and _contrast(track, page) >= 3
+
+
+SURFACES = ("--bg", "--surface", "--surface-2")
+
+
+def _last_value(css, name):
+  """What the rule leaves `name` at: its last declaration, or None."""
+  import re
+  rule = css[css.index("Möbius customization"):] if css else ""
+  found = re.findall(rf"(?<![\w-]){name}: ([^;]+);", rule)
+  return found[-1] if found else None
+
+
+def _page(background, mode):
+  from app import theme
+  return {**theme._shipped_palette(mode), **theme_custom.background_vars(background, mode)}
+
+
+@pytest.mark.parametrize("own,label", [
+  (":root { --bg: #ffffff; --surface: #ffffff; --text: #1c1b1a; --muted: #56524e; }", "dark"),
+  (":root { --bg: #ffffff; }", "dark"),
+  (":root { --bg: #0d0f14; --surface: #161922; --text: #e8e8ea; --muted: #a0a3ab; }", "light"),
+  (":root { --page: #ffffff; --bg: var(--page); --surface: var(--page); --surface-2: #f2f2f2; --text: #1c1b1a; }", "dark"),
+])
+def test_high_contrast_reads_the_painted_page_not_the_saved_mode(client, auth, shared, own, label):
+  from app import theme
+  (shared / "theme.css").write_text(own + "\n")
+  if label == "light":
+    (shared / "theme-mode").write_text('"light"')
+  res = client.post("/api/theme/customization/preview", headers=auth, json={"contrast": "high"})
+  assert res.status_code == 200 and res.json()["mode"] == label
+  painted, _ = theme_custom._painted(own, label, {})
+  for name, least in (("--text", 7), ("--muted", 4.5), ("--border", 3)):
+    value = _last_value(res.json()["css"], name)
+    for surface in SURFACES:
+      rgb = theme._parse_css_rgb(painted[surface])
+      assert theme._rgb_contrast(theme._parse_css_rgb(value), rgb) >= least, (name, surface, value)
+
+
+@pytest.mark.parametrize("own", [
+  ":root { --bg: color-mix(in srgb, red, blue); --text: #fafafa; }",
+  ":root { --bg: #101010; } @media (min-width: 600px) { :root { --bg: #ffffff; } }",
+  ":root { --bg: var(--nowhere); }",
+])
+def test_high_contrast_keeps_the_theme_where_the_page_cannot_be_told(own):
+  css = theme_custom.css_for({"contrast": "high"}, own, "dark")
+  assert all(_last_value(css, name) is None for name in ("--text", "--muted", "--border", "--border-light"))
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+@pytest.mark.parametrize("key", [None, *theme_custom.BACKGROUNDS])
+def test_high_contrast_never_weakens_a_colour(key, mode):
+  page = _page(key, mode)
+  css = theme_custom.css_for({"contrast": "high", **({"background": key} if key else {})}, "", mode)
+  for name in ("--text", "--muted", "--border", "--border-light"):
+    value = _last_value(css, name) or page[name]
+    for surface in SURFACES:
+      new, old = _contrast(value, page[surface]), _contrast(page[name], page[surface])
+      assert new >= old, (key, mode, name, surface, old, new)
+      if name == "--border":  # also the "off" track of a switch
+        assert new >= 3, (key, mode, surface, new)
+
+
+def test_high_contrast_keeps_an_edge_that_is_already_stronger():
+  own = ":root { --bg: #000000; --surface: #111111; --surface-2: #1c1c1c; --text: #ffffff; --border: #f0f0f0; }"
+  css = theme_custom.css_for({"contrast": "high"}, own, "dark")
+  value = _last_value(css, "--border") or "#f0f0f0"
+  assert _contrast(value, "#111111") >= _contrast("#f0f0f0", "#111111")
+
+
+@pytest.mark.parametrize("base,role,value", [
+  ("--warning", "--warning-text", "#ffd890"),
+  ("--accent", "--accent-text", "#c9bcff"),
+  ("--danger", "--danger-text", "#ffb4b4"),
+  ("--green", "--green-text", "#9be7c4"),
+])
+def test_a_background_never_swaps_a_readable_role_for_an_unread_base(base, role, value):
+  page = theme_custom.background_vars("forest", "dark")
+  for source in ("var(--own)", "color-mix(in srgb, #555555, #555555)"):
+    own = f":root {{ --own: #555555; {base}: {source}; {role}: {value}; }}"
+    css = theme_custom.css_for({"background": "forest"}, own, "dark")
+    painted = _last_value(css, role) or value
+    assert painted.startswith("#")
+    assert all(_contrast(painted, page[s]) >= 4.5 for s in SURFACES), (role, source, painted)
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+@pytest.mark.parametrize("key", [None, *theme_custom.BACKGROUNDS])
+def test_a_switch_that_is_on_reads_on_the_page_the_card_and_under_its_knob(key, mode):
+  page = _page(key, mode)
+  picked = {"background": key} if key else {}
+  for accent in theme_custom.ACCENTS:
+    css = theme_custom.css_for({**picked, "accent": accent}, "", mode)
+    track = _last_value(css, "--m-switch-on")
+    for other in (page["--bg"], page["--surface"], _last_value(css, "--m-switch-thumb")):
+      assert _contrast(track, other) >= 3, (key, mode, accent, track, other)
+  if key:  # the theme's own accent on a new page
+    track = _last_value(theme_custom.css_for(picked, "", mode), "--m-switch-on") or page["--accent-fill"]
+    assert all(_contrast(track, page[s]) >= 3 for s in SURFACES[:2]), (key, mode, track)

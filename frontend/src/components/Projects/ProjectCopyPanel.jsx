@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Copy } from '@openai/apps-sdk-ui/components/Icon'
 import { formatDateTime, parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { copyByteLabel, projectCopyRequest, selectedCopyPaths } from '../../lib/projectCopies.js'
+import Button from '../ui/Button.jsx'
 import './ProjectCopy.css'
 
 // Copy links for one project; the Sharing page also reads it for the row's status.
@@ -62,7 +63,7 @@ export default function ProjectCopyPanel({ project }) {
   return <div className="project-copy">
     <section>
       {preview.isPending && <p role="status">Loading project files…</p>}
-      {preview.isError && <div role="alert"><p>{preview.error.message}</p><button onClick={() => preview.refetch()}>Try again</button></div>}
+      {preview.isError && <div role="alert"><p>{preview.error.message}</p><Button variant="outline" onClick={() => preview.refetch()}>Try again</Button></div>}
       {preview.data && <>
         <p className="project-copy__boundary">Anyone with the link can keep a copy. Check files for private information.</p>
         {files.length ? <details><summary>Files · {selected.length} selected · {copyByteLabel(selectedBytes)}</summary>
@@ -73,20 +74,20 @@ export default function ProjectCopyPanel({ project }) {
           <p>These are skipped. Every file you select is copied as it is, so check what’s inside for passwords and keys.</p>
           <ul>{preview.data.left_out.map(path => <li key={path}>{path}</li>)}{preview.data.left_out_more && <li>and more</li>}</ul>
         </details>}
-        <button className="project-copy__primary" disabled={!!busy || !selected.length} onClick={create}>{busy === 'create' ? 'Creating link…' : 'Create copy link'}</button>
+        <Button disabled={!!busy || !selected.length} onClick={create}>{busy === 'create' ? 'Creating link…' : 'Create copy link'}</Button>
         <small>Files only—no chats or app data. Link expires in 7 days.</small>
       </>}
     </section>
-    {created && <section className="project-copy__result"><h3>Your copy link</h3><p>Expires: {formatDateTime(created.expires_at)}.</p><label htmlFor="project-copy-link">Share this link</label><input id="project-copy-link" readOnly value={created.copy_url} onFocus={event => event.target.select()} /><button onClick={copy}><Copy width={16} height={16} /> Copy link</button></section>}
+    {created && <section className="project-copy__result"><h3>Your copy link</h3><p>Expires: {formatDateTime(created.expires_at)}.</p><label htmlFor="project-copy-link">Share this link</label><input id="project-copy-link" className="m-input" readOnly value={created.copy_url} onFocus={event => event.target.select()} /><Button variant="outline" onClick={copy}><Copy width={16} height={16} /> Copy link</Button></section>}
     {error && <p className="project-copy__error" role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {(shares.isPending || shares.isError || shares.data?.length > 0) && <section><h3>Copy links</h3>
       {shares.isPending && <p role="status">Loading links…</p>}
-      {shares.isError && <div role="alert"><p>{shares.error.message}</p><button onClick={() => shares.refetch()}>Try again</button></div>}
+      {shares.isError && <div role="alert"><p>{shares.error.message}</p><Button variant="outline" onClick={() => shares.refetch()}>Try again</Button></div>}
       {(shares.data || []).map(share => {
         const ended = share.revoked_at || parseApiTimestamp(share.expires_at) <= Date.now()
         return <div key={share.id} className="project-copy__share"><div><strong>Created {formatDateTime(share.created_at)}</strong><small>{share.revoked_at ? 'Stopped' : ended ? 'Expired' : `Expires: ${formatDateTime(share.expires_at)}`}</small></div>
-          {!ended && (confirmStop === share.id ? <div><p>Stop new copies from this link? Existing copies won’t change.</p><button disabled={!!busy} onClick={() => stop(share.id)}>Stop link</button><button disabled={!!busy} onClick={() => setConfirmStop('')}>Keep link</button></div> : <button disabled={!!busy} onClick={() => setConfirmStop(share.id)}>Stop sharing</button>)}
+          {!ended && (confirmStop === share.id ? <div><p>Stop new copies from this link? Existing copies won’t change.</p><Button size="sm" variant="outline" color="danger" disabled={!!busy} onClick={() => stop(share.id)}>Stop link</Button><Button size="sm" variant="outline" disabled={!!busy} onClick={() => setConfirmStop('')}>Keep link</Button></div> : <Button size="sm" variant="outline" disabled={!!busy} onClick={() => setConfirmStop(share.id)}>Stop sharing</Button>)}
         </div>
       })}
     </section>}

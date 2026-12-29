@@ -4,7 +4,9 @@ import {
   clearSignInMarks,
   markExplicitSignOut,
   recordSignInRedirect,
+  rememberSignInReturn,
   shouldRedirectToMobiusSignIn,
+  takeSignInReturn,
 } from '../mobiusSignIn.js'
 import { handOffExplicitSignOut, resetNativeSessionForTests } from '../nativeSession.js'
 
@@ -162,4 +164,30 @@ test('a browser sign-out is not handed anywhere', async () => {
   const stores = memoryStores()
   assert.equal(await handOffExplicitSignOut({ win: {}, stores }), false)
   assert.equal(stores.local.getItem('mobius_signed_out'), null)
+})
+
+const at = (href) => new URL(href, 'https://mine.example')
+
+test('a link opened while signed out is still there after signing in, once', () => {
+  const stores = memoryStores()
+  rememberSignInReturn(at('/shell/?app=store&intent=app%3Acommunity%3Aapp_1'), stores)
+  clearSignInMarks(stores)
+  assert.equal(takeSignInReturn(stores), '/shell/?app=store&intent=app%3Acommunity%3Aapp_1')
+  assert.equal(takeSignInReturn(stores), null)
+})
+
+test('a retry after a failed sign-in keeps the link and never returns to the error', () => {
+  const stores = memoryStores()
+  rememberSignInReturn(at('/shell/?chat=abc'), stores)
+  rememberSignInReturn(at('/shell/?mobius_login_error=1'), stores)
+  rememberSignInReturn(at('/shell/'), stores)
+  assert.equal(takeSignInReturn(stores), '/shell/?chat=abc')
+})
+
+test('an ordinary visit has no link to return to', () => {
+  const stores = memoryStores()
+  rememberSignInReturn(at('/shell/'), stores)
+  rememberSignInReturn(at('/apps/notes/?install=1'), stores)
+  assert.equal(takeSignInReturn(stores), null)
+  assert.equal(takeSignInReturn({ local: null, session: null }), null)
 })

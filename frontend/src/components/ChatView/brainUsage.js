@@ -23,21 +23,34 @@ export function contextTokenCounts(snapshot) {
   }
 }
 
-export function modelContextTokenCounts(registry, provider, model) {
+function registryEntry(registry, provider, model) {
   const models = registry?.[provider]
   if (!Array.isArray(models) || typeof model !== 'string') return null
-  const entry = models.find(candidate => candidate?.id === model)
-  const maximum = entry?.context_window
-  if (typeof maximum !== 'number' || !Number.isFinite(maximum) || maximum <= 0) {
-    return null
-  }
-  return { used: 0, maximum: Math.round(maximum) }
+  return models.find(candidate => candidate?.id === model) ?? null
+}
+
+export function modelContextTokenCounts(registry, provider, model) {
+  const entry = registryEntry(registry, provider, model)
+  const maximum = positiveCount(entry?.compact_window) ?? positiveCount(entry?.context_window)
+  return maximum === null ? null : { used: 0, maximum }
 }
 
 function positiveCount(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
     ? Math.round(value)
     : null
+}
+
+/** The last finished turn's reading, counted up to the smaller of the model's
+ * compaction size and the window the turn recorded. The recorded window ignores
+ * the limit, but Claude Code can use less than the model list's window. */
+function settledSnapshot(snapshot, registry, provider, model) {
+  if (snapshot?.provider !== provider) return null
+  const compactWindow = positiveCount(registryEntry(registry, provider, model)?.compact_window)
+  const recorded = positiveCount(snapshot.context_window)
+  return compactWindow === null || recorded === null
+    ? snapshot
+    : { ...snapshot, context_window: Math.min(compactWindow, recorded) }
 }
 
 export function resolvedContextTokenCounts(
@@ -48,7 +61,7 @@ export function resolvedContextTokenCounts(
   { noSession = false, live = null } = {},
 ) {
   const ceiling = modelContextTokenCounts(registry, provider, model)
-  const settled = snapshot?.provider === provider ? snapshot : null
+  const settled = settledSnapshot(snapshot, registry, provider, model)
   // The running turn's latest model call is the freshest reading. Providers
   // that do not report their window mid-turn keep the settled or catalog one.
   if (

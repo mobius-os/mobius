@@ -7,7 +7,7 @@ import subprocess
 import logging
 import time
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import datetime
 from functools import cache, partial
 from pathlib import Path
@@ -15,7 +15,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import Text, and_, cast, or_
+from sqlalchemy import Text, and_, cast, null, or_
 from sqlalchemy.orm import Session, load_only, object_session
 
 from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, owner_input_requests, providers, transcript_rows, settled
@@ -40,11 +40,12 @@ from app import contribution_pr_machine as pr_machine
 from app import contribution_pull_status as pull_status
 from app import contribution_review_merge_actions as merge_actions
 from app import contribution_review_verdicts as verdicts
+from app.chat_handoffs import chat_handoff as _chat_handoff
 from app.chat_start import start_programmatic_chat_turn
 from app.chat_visibility import coerce_agent_settings
 from app.config import get_settings
 from app.contribution_autopilot import resolve_round_choice
-from app.contribution_review_effects import DispatchResult
+from app.contribution_review_effects import DispatchResult, WriteWatch
 from app.database import get_db
 from app.deps import (Principal, get_agent_run_principal, get_principal, is_owner_input_principal,
                       reject_cross_site, require_account_owner, require_account_owner_control,
@@ -233,7 +234,7 @@ def _assert_execution_live(db, row, principal):
   # revocation must still win before this exact public attempt is armed.
   db.refresh(row)
   if _review_stop_requested(row):
-    raise HTTPException(409, "This review was stopped. No new action was started.")
+    raise HTTPException(409, f"{_stopped_words(row)}. No new action was started.")
   active = db.query(models.ChatRun.id).filter_by(
     id=principal.run_id, chat_id=row.chat_id, status="running",
   ).first()
@@ -443,10 +444,13 @@ def _admission_action(body, facts) -> str:
   return action
 
 
-def _require_no_other_agent(db, owner_id, app_id, admitted):
-  """One agent job per PR: the caller holds the owner's admission lock through the run's insert."""
+def _require_no_other_agent(db, owner_id, app_id, admitted, *, name_holder=False):
+  """One agent job per PR: the caller holds the owner's admission lock through the run's insert.
+
+  An agent's start (``name_holder``) is told which run or chat holds the PR; the owner's keeps the plain words.
+  """
   for target, facts, action in admitted:
-    job = _pr_job(db, owner_id, target["repo"], target["number"], app_id=app_id)
+    job = _pr_job(db, owner_id, target["repo"], target["number"], app_id=app_id, name_holder=name_holder)
     pr_facts.require_allowed({**facts, "job": job}, action)
 
 
@@ -462,7 +466,7 @@ async def _admit_run(db, body, principal, app_id, app_nonce, snapshot, actor, ta
   """Insert the run under the owner's admission lock, after its last one-job-per-PR check."""
   async with chat_queue.get_transition_lock(f"review-pr-admission:{principal.owner.id}"):
     db.rollback()
-    _require_no_other_agent(db, principal.owner.id, app_id, admitted)
+    _require_no_other_agent(db, principal.owner.id, app_id, admitted, name_holder=_is_agent(principal))
     # Consent in chat stays in that chat. An app selection without a source
     # conversation still receives its own durable review conversation.
     approval = _chat_approval(db, body, principal)
@@ -507,6 +511,12 @@ def _require_takeover_announced(row) -> None:
       raise HTTPException(409, f"The takeover comment was not posted, so nothing was started. {notice.get('summary', '')}".strip())
     if notice.get("state") != "posted":
       raise HTTPException(502, TAKEOVER_NOTICE_UNCONFIRMED)
+
+
+def _takeover_unconfirmed(row) -> bool:
+  """A takeover comment is still on its way or GitHub's answer to it was lost: it may be posted."""
+  return any(notice.get("state") in {"posting", "unknown"}
+             for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values())
 
 
 def _takeover_refusal(db, row, actor) -> str | None:
@@ -1185,7 +1195,7 @@ def _run_view(db, row, *, context_app_id=None, settle=False, handoff_for=None):
   _conversation_overlay(value, chat, last, has_next_move)
   if value["state"] != "complete" and _review_stop_requested(row):
     value.update(state="needs_you", execution_state="stopped",
-                 summary="This review was stopped. No new evidence or public action is admitted.")
+                 summary=f"{_stopped_words(row)}. No new evidence or public action is admitted.")
   if context_app_id is not None and row.app_id is None:
     # Read-through is navigation only. Another app's GitHub capability does
     # not grant access to core prompts, approval words or private findings.
@@ -1252,28 +1262,57 @@ def _never_started(db, row) -> bool:
   return (now_naive_utc() - row.created_at).total_seconds() > FIRST_TURN_GRACE_SECONDS
 
 
-def _run_job(db, row, repo, number) -> dict | None:
+def _run_held_by(row) -> str:
+  """Where an agent finds the review run holding a PR, and how that run is let go (pr_machine.job_busy)."""
+  return (f"Review run {row.id} in chat {row.chat_id} holds it. If that run can no longer continue, "
+          f"ask its chat to release it (POST {reviews.run_endpoint(row)}/release).")
+
+
+def _stopped_words(row) -> str:
+  """How the owner is told the run ended: released by its own chat, or stopped."""
+  stop = (row.outcomes_json or {}).get(REVIEW_STOP_KEY) or {}
+  return "This review was released by its own chat" if stop.get("released_by_owning_chat") else "This review was stopped"
+
+
+def _named_respond(job: dict) -> dict:
+  """A Respond chat's job, saying which chat holds the PR (for an agent caller)."""
+  return {**job, "held_by": f"Chat {job['chat_id']} holds it."}
+
+
+def _run_job(db, row, repo, number, *, app_id=None, name_holder=False) -> dict | None:
   job = _job_on_pull(_run_view(db, row), repo, number)
-  if job and job["state"] == "running" and _never_started(db, row):
-    return {**job, "state": "stalled"}
-  return job
+  # A stopped or released run holds nothing, even one whose items already read complete
+  # (a pending private reviewer would otherwise keep it holding the PR).
+  if job and (_review_stop_requested(row) or (job["state"] == "running" and _never_started(db, row))):
+    job = {**job, "state": "stalled"}
+  # Only an agent is told where the holder is: the owner's taps keep the machine's plain words.
+  # An app asking about its own work is never told which conversation outside it holds the PR.
+  nameable = name_holder and (app_id is None or row.app_id == app_id)
+  return {**job, **({"held_by": _run_held_by(row)} if nameable else {})} if job else None
 
 
-def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None) -> dict | None:
+def _pr_job(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None, name_holder=False) -> dict | None:
   """The agent job another review run or a Respond chat holds on this PR, a live one before a stalled one.
 
   One agent job per PR: the machine refuses new jobs, merges and status
   changes while a live one holds the PR. A stalled job holds nothing.
+  ``name_holder`` is for an agent caller: the job then says who holds the PR
+  (``held_by``), which the refusal repeats (pr_machine.job_busy).
   """
-  jobs = [_run_job(db, row, repo, number)
+  jobs = [_run_job(db, row, repo, number, app_id=app_id, name_holder=name_holder)
           for row in reviews.runs_naming_pull(db, owner_id, repo, number) if row.id != exclude_run_id]
   jobs = [job for job in jobs if job]
   live = next((job for job in jobs if job["state"] != "stalled"), None)
-  return live or _respond_job(db, app_id, repo, number) or (jobs[0] if jobs else None)
+  if live:
+    return live
+  respond = _respond_job(db, app_id, repo, number)
+  if respond:
+    return _named_respond(respond) if name_holder else respond
+  return jobs[0] if jobs else None
 
 
 @asynccontextmanager
-async def _pr_job_held(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None):
+async def _pr_job_held(db, owner_id, repo, number, *, exclude_run_id=None, app_id=None, name_holder=False):
   """Hold the owner's PR-job admission and hand over a lookup of the PR's job as it is now.
 
   A status change or merge asks the PR machine after waiting for the GitHub connection, so a job fact
@@ -1284,7 +1323,8 @@ async def _pr_job_held(db, owner_id, repo, number, *, exclude_run_id=None, app_i
   """
   async with chat_queue.get_transition_lock(f"review-pr-admission:{owner_id}"):
     db.rollback()  # as admission does: read the job as it is now, not as this request's snapshot saw it
-    yield lambda: _pr_job(db, owner_id, repo, number, exclude_run_id=exclude_run_id, app_id=app_id)
+    yield lambda: _pr_job(db, owner_id, repo, number, exclude_run_id=exclude_run_id, app_id=app_id,
+                          name_holder=name_holder)
 
 
 # Contribute starts "Respond to feedback" as an ordinary app chat under this scope. No run row
@@ -1382,39 +1422,6 @@ def _listed_chat_handoffs(db, chat_ids):
   return handoff_for
 
 
-def _chat_handoff(db, chat) -> dict:
-  """The chat list's handoff projection for one chat: kind "none" when nothing will move it again."""
-  from app import secure_inputs
-  from app.chat import continuation_handoff_for_chat, is_chat_running
-  from app.chat_handoffs import project_handoff
-  from app.chat_waits import outstanding_waits_for_chat, serialize_wait
-  from app.delegations import background_helper_chat_ids
-  from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import owner_waiting as shown_requests_wait
-  from app.questions import owner_waiting
-  if chat is None:
-    return {"kind": "none", "reason": None}
-  chat_ids = [chat.id]
-  running = is_chat_running(chat.id)
-  live = project_handoff(
-    owner_input=owner_waiting(
-      chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
-    ) or chat.id in secure_inputs.pending_chat_ids(),
-    running=running,
-    waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
-    helper_count=bool(background_helper_chat_ids(db, chat_ids)),
-    park=continuation_handoff_for_chat(db, chat.id),
-  )
-  if live["kind"] != "none":
-    return live
-  # The drawer and review list both need the status of a handoff, not an
-  # entire Goal plan and all its helper transcripts just to see if one exists.
-  goal = (presented_deferred_goals(db, chat_ids).get(chat.id)
-          or presented_dependency_goals(db, chat_ids).get(chat.id))
-  return project_handoff(owner_input=False, running=False, waits=[],
-    helper_count=0, park=live, goal=goal)
-
-
 def _parent(db, row, principal):
   if principal.delegation_id is not None or principal.chat_id != row.chat_id:
     raise HTTPException(403, "Only this review's owning conversation may report an outcome or merge.")
@@ -1425,7 +1432,10 @@ def _parent(db, row, principal):
   frozen = row.options_json or {}
   chat = db.query(models.Chat).populate_existing().filter_by(id=row.chat_id).first()
   if not _frozen_model_matches(frozen, chat):
-    raise HTTPException(409, "The owning conversation's model choice changed. This frozen workflow cannot continue under a different choice.")
+    raise HTTPException(409, "The owning conversation's model choice changed. This frozen workflow cannot "
+                             f"continue under a different choice. Release it (POST {reviews.run_endpoint(row)}/release) "
+                             "and start a fresh run under the new choice. Releasing also ends every decision still "
+                             "waiting for the owner on this run, such as a proposed verdict.")
 
 
 @router.post("/api/github/review-runs", dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)])
@@ -1478,7 +1488,9 @@ async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get
   if principal.chat_id is not None and principal.chat_id == row.chat_id:
     raise HTTPException(409, "This review run belongs to your own chat, so stopping it would stop "
                              "your current turn. A superseded run is bound to its exact head and "
-                             "needs no stop; start a fresh run for the new head instead.")
+                             "needs no stop; start a fresh run for the new head instead. To let go "
+                             "of a run this chat can no longer continue, release it "
+                             f"(POST {reviews.run_endpoint(row)}/release).")
   # Goal holds accept only these actors; anything else reads as an unexplained interruption.
   actor = ("owner" if is_owner_input_principal(principal)
            else "agent" if principal.run_id is not None else "unknown")
@@ -1517,6 +1529,66 @@ async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get
   return {"stopped": parent_stopped and children_stopped, "run": _run_view(db, row)}
 
 
+async def release_review(app_id: int | None, run_id: str, db: Session, principal: Principal):
+  """The owning chat lets go of its own run: its PRs are free for a fresh run.
+
+  The way out when the run can no longer continue (its frozen model choice
+  no longer matches the chat, after a provider or model switch) and Stop
+  would end the caller's own turn. It saves the same revocation Stop saves,
+  so the run admits no new evidence, verdict or public action and holds no
+  PR, whatever model it was frozen with; it records no outcome, authorizes
+  nothing, and leaves the chat, its Goal and its cards as they are. A
+  public attempt already on its way keeps its receipt and fence until
+  /observe settles it. Like Stop, it ends the owner's pending decisions on
+  this run (submitting a proposed verdict, posting findings): they are
+  refused afterwards. Unlike Stop it cancels none of the run's reviewer or
+  repair helpers: they finish on their own, and their late reports are
+  refused. Its repair checkouts are left to the supervisor's periodic sweep.
+  The run also gives up its request id, so starting the same selection again
+  (the review script derives the id from it) makes a fresh run rather than
+  returning this one; while its takeover comment is unconfirmed it keeps the
+  id, so the same start returns this run and never sends that comment twice.
+  """
+  row = _row(db, app_id, run_id, principal)
+  if principal.delegation_id is not None or principal.chat_id != row.chat_id:
+    raise HTTPException(403, "Only this review's owning conversation may release it; ask that "
+                             "conversation (a helper: its parent) to release it.")
+  require_account_owner(principal)
+  async with chat_queue.get_transition_lock(f"review-admission:{run_id}"):
+    db.rollback()  # the turn may have ended while this waited for the lock
+    db.refresh(row)
+    if not db.query(models.ChatRun.id).filter_by(id=principal.run_id, chat_id=row.chat_id,
+                                                 status="running").first():
+      raise HTTPException(409, "This conversation's turn is no longer live. Nothing was released.")
+    # Committed with the stop record (alone when the run was already stopped):
+    # start_reviews returns the run holding a request id, and the same selection
+    # must start fresh rather than revive this one. A refused write rolls back both.
+    # A takeover comment GitHub has not confirmed keeps the id: it is what stops the
+    # same start from sending that comment a second time.
+    if not _takeover_unconfirmed(row):
+      row.request_id = f"released-{row.id}"
+      db.flush()
+    if not _review_stop_requested(row):
+      reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": "agent",
+                                                      "released_by_owning_chat": True})
+    else:
+      db.commit()
+  db.refresh(row)
+  return {"released": True, "run": _run_view(db, row)}
+
+
+@router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/release", dependencies=[Depends(reject_cross_site)])
+async def app_release_review(app_id: int, run_id: str, db: Session = Depends(get_db),
+                             principal: Principal = Depends(get_agent_run_principal)):
+  return await release_review(app_id, run_id, db, principal)
+
+
+@router.post("/api/github/review-runs/{run_id}/release", dependencies=[Depends(reject_cross_site)])
+async def core_release_review(run_id: str, db: Session = Depends(get_db),
+                              principal: Principal = Depends(get_agent_run_principal)):
+  return await release_review(None, run_id, db, principal)
+
+
 class VerdictDecision(PullIdentity):
   proposal_id: str = Field(pattern=r"^[0-9a-f]{32}$")
   decision: Literal["submit", "discard", "dismiss", "continue_merge"]
@@ -1544,7 +1616,7 @@ def _owner_decision_authority(db, row):
   """Re-prove the run is live for an owner decision; the agent is not involved."""
   db.refresh(row)
   if _review_stop_requested(row):
-    raise HTTPException(409, "This review was stopped. Nothing was sent to GitHub.")
+    raise HTTPException(409, f"{_stopped_words(row)}. Nothing was sent to GitHub.")
   _assert_app_current(db, row.app_id, row.app_nonce)
 
 
@@ -1992,7 +2064,7 @@ def _cited_merge_guard(evidence: dict, head_sha: str, actor_id):
   return guard
 
 
-async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize,
+async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize, gh,
                              owner_message=None, merge_guard=None) -> dict:
   """Spend an approval through the guarded path the owner's own button uses.
 
@@ -2023,9 +2095,9 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
       return await _repair_decided(db, row, original, target, attempt, blocked)
   pr_job = partial(_chat_status_job, db, principal.owner.id, body.repo, body.number)
   if action == "merge":
-    return await direct_merge.merge_exact_pull(_gh, cwd, body, authorize, db, principal.owner.id,
+    return await direct_merge.merge_exact_pull(gh, cwd, body, authorize, db, principal.owner.id,
                                                pr_job=pr_job, expected_identity=identity, guard=merge_guard)
-  return await pull_status.change_pull_status(_gh, cwd, action, body, authorize,
+  return await pull_status.change_pull_status(gh, cwd, action, body, authorize,
                                               expected_identity=identity, pr_job=pr_job)
 
 
@@ -2131,13 +2203,14 @@ def _recheck_owner_message(db, principal, cited) -> None:
 async def _chat_status_job(db, owner_id, repo, number):
   # A standalone chat acts outside any single app. Include Respond jobs
   # regardless of which Contribute installation owns their chat.
-  async with _pr_job_held(db, owner_id, repo, number) as review_job:
+  # Only an agent asks for a chat status approval, so the refusal names the holder.
+  async with _pr_job_held(db, owner_id, repo, number, name_holder=True) as review_job:
     def job():
       review = review_job()
       if review and review["state"] != "stalled":
         return review
       respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
-      return {"kind": "respond", **respond} if respond else review
+      return _named_respond({"kind": "respond", **respond}) if respond else review
     yield job
 
 
@@ -2146,7 +2219,13 @@ async def _chat_status_job(db, owner_id, repo, number):
 async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
                                      db: Session = Depends(get_db),
                                      principal: Principal = Depends(get_agent_run_principal)):
-  """Burn an owner's exact yes before any GitHub write; unknown effects are never replayed."""
+  """Spend an owner's exact yes before any GitHub write; unknown effects are never replayed.
+
+  When the action fails and it is certain that nothing was sent to GitHub, the
+  spend is handed back (``approval: "unspent"``), so the owner need not approve
+  the same action twice. A request GitHub received stays spent, even one it
+  refused.
+  """
   _chat_status_actor(db, principal)
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
@@ -2184,6 +2263,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
         released_at=None, completed_at=None).first():
       raise HTTPException(409, "This status approval's work is no longer held by this chat.")
   authorize()
+  # Spent before the action, so a concurrent or lost-response apply can never
+  # start a second write; only this call may hand it back, below.
   burned = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
     models.OwnerInputRequest.outcome_json.is_(None)).update(
@@ -2193,10 +2274,78 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
   merge_guard = (_cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
-  result = await _apply_chat_action(db, principal, approval_id, intent.action, body,
-                                    row.spec_json["github_identity"], authorize, owner_message=cited,
-                                    merge_guard=merge_guard)
+  watch = WriteWatch(_gh)
+  try:
+    result = await _apply_chat_action(db, principal, approval_id, intent.action, body,
+                                      row.spec_json["github_identity"], authorize, watch, owner_message=cited,
+                                      merge_guard=merge_guard)
+  except Exception as exc:  # never a cancellation: its work may still be running
+    db.rollback()
+    # 502 is the action's own word that its write may have landed: always believed.
+    unconfirmed = isinstance(exc, HTTPException) and exc.status_code == 502
+    if unconfirmed or not _hand_back(db, row, intent.action, body, watch, authorize):
+      raise
+    if not isinstance(exc, HTTPException):
+      _log.exception("Chat-approved %s of %s#%s failed before anything was sent", intent.action, body.repo, body.number)
+      raise HTTPException(503, f"The action failed before it reached GitHub. {APPROVAL_STANDS}") from exc
+    detail = ({**exc.detail, "approval": "unspent"} if isinstance(exc.detail, dict)
+              else f"{exc.detail} {APPROVAL_STANDS}")
+    raise HTTPException(exc.status_code, detail, headers=exc.headers) from exc
+  if intent.action == "repair-push" and _hand_back(db, row, intent.action, body, watch, authorize):
+    result = {**result, "approval": "unspent"}
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
+
+
+# True for every hand-back: a cause that clears lets the same approval through, while a pull
+# request or account that changed is refused again, because the approval names the old one.
+APPROVAL_STANDS = ("The owner's approval is still unused, since nothing reached GitHub: apply it again once the "
+                   "cause has cleared, such as a busy pull request or a failed read. If it cannot clear, or the "
+                   "pull request or account changed, ask the owner again instead.")
+
+
+def _chat_action_unsent(db, action: str, body, watch: WriteWatch) -> bool:
+  """Whether this apply certainly sent nothing to GitHub.
+
+  A repair push is a Git push, so its own saved attempt answers: it is armed
+  before the push, and only one still waiting for the owner's decision was
+  never sent and can be pushed again. A refusal after arming drops the attempt,
+  so there is nothing left to apply and the approval stays spent. A scope
+  amendment sends nothing by design, and its approval is never handed back:
+  the apply spends it whether or not the amendment was recorded.
+  """
+  if action == "repair-scope":
+    return False
+  if action != "repair-push":
+    return watch.close_unsent()
+  run = db.get(models.ContributionReviewRun, body.run_id, populate_existing=True)
+  states = [attempt.get("state") for item in ((run.outcomes_json if run else None) or {}).values()
+            for attempt in item.get("repair_attempts", []) if attempt.get("id") == body.attempt_id]
+  return states == [reviews.REPAIR_PROPOSED]
+
+
+def _hand_back(db, row, action: str, body, watch: WriteWatch, authorize) -> bool:
+  """Undo this apply's spend when nothing was sent and the approval itself still holds.
+
+  A withdrawn, replaced or released approval stays spent. The next apply
+  re-proves every binding. Whether anything was sent is read from the watch
+  over the ``gh`` this apply handed the action, so an action must reach GitHub
+  only through it.
+  """
+  if not _chat_action_unsent(db, action, body, watch):
+    return False
+  try:
+    authorize()
+  except HTTPException:
+    return False
+  updated = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_not(None)).update(
+      # SQL NULL, which the spend's `is_(None)` matches; a bare None would store JSON null.
+      {models.OwnerInputRequest.outcome_json: null()}, synchronize_session=False)
+  db.commit()
+  if updated == 1:
+    _log.info("Handed back the owner's approval %s for %s: nothing was sent to GitHub", row.id, action)
+  return updated == 1
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",
@@ -2492,7 +2641,7 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
   async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
     db.refresh(row)
     if _review_stop_requested(row):
-      raise HTTPException(409, "This review was stopped. No new evidence admitted.")
+      raise HTTPException(409, f"{_stopped_words(row)}. No new evidence admitted.")
     target = _private_review_target(row, body)
     _assert_independent_reviewer(row, child, target)
     unknown = independent_unknown_keys(body, target)
@@ -2528,7 +2677,7 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
         raise HTTPException(409, "The independent reviewer conversation changed during preflight.")
       db.refresh(row)
       if _review_stop_requested(row):
-        raise HTTPException(409, "This review was stopped during preflight. No new evidence admitted.")
+        raise HTTPException(409, f"{_stopped_words(row)} during preflight. No new evidence admitted.")
       step = _assert_independent_reviewer(row, child, _private_review_target(row, body))
       active = db.query(models.ChatRun.id).filter_by(id=principal.run_id,
         chat_id=principal.chat_id, status="running").first()
@@ -2939,6 +3088,30 @@ def _discard_repair(db, row, original, attempt):
     expected=previous)
 
 
+REPAIR_CHECKS_FAILED = ("The checks before the push could not finish, so nothing was pushed. It can be "
+                        "tried again; if it fails the same way, the pull request or its branch may have changed.")
+
+
+@contextmanager
+def _nothing_pushed_yet():
+  """Name a failure of the read-only checks before a repair's one push, never a bare 500.
+
+  Everything inside only reads GitHub or the server checkout, so a failure
+  here proves nothing was sent: a refusal keeps its own words and status, and
+  any other GitHub or command failure is a 503.
+  """
+  try:
+    yield
+  except ContributionSubmitError as exc:
+    if exc.code:
+      raise HTTPException(exc.status_code, exc.message) from exc
+    _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
+    raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
+  except (OSError, subprocess.SubprocessError, ValueError) as exc:  # ValueError covers bad JSON
+    _log.warning("The checks before a repair push failed; nothing was pushed", exc_info=True)
+    raise HTTPException(503, REPAIR_CHECKS_FAILED) from exc
+
+
 async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, approval=None) -> str | None:
   """The owner's push of one exact proposal: re-proved now, then the one guarded push.
 
@@ -2958,14 +3131,16 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
 
   owner = _RunAuthority(authorize, decider.run_id, decider.chat_id)
   async with _github_connection_transaction():
-    repo, pull = await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
-    facts = await asyncio.to_thread(pr_facts.read_facts, _gh, cwd, target, repo, pull,  # unsettled: read-only (GitHub reviews and checks)
-      actor_id=row.github_actor_id,
-      job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id))
-    pr_facts.require_allowed(facts, "finish_it" if facts["role"] == "author" else "take_over")
-    # Proved again on the proposal's own base: a target branch that only advanced since
-    # does not stale it. The pushed head still needs its own fresh review and checks.
-    validation = await _validated_repair(db, row, owner, target, previous, cwd, proved_base=attempt["base_sha"])
+    with _nothing_pushed_yet():
+      repo, pull = await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
+      facts = await asyncio.to_thread(pr_facts.read_facts, _gh, cwd, target, repo, pull,  # unsettled: read-only (GitHub reviews and checks)
+        actor_id=row.github_actor_id,
+        job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id,
+                    name_holder=approval is not None))  # an agent applies a card; the owner's tap keeps plain words
+      pr_facts.require_allowed(facts, "finish_it" if facts["role"] == "author" else "take_over")
+      # Proved again on the proposal's own base: a target branch that only advanced since
+      # does not stale it. The pushed head still needs its own fresh review and checks.
+      validation = await _validated_repair(db, row, owner, target, previous, cwd, proved_base=attempt["base_sha"])
     if (validation["head_sha"], validation["diff_sha256"], validation["base_sha"],
         validation.get("scope_extension", [])) != (attempt["head_sha"], attempt["diff_sha256"],
                                                    attempt["base_sha"], attempt.get("scope_extension", [])):
@@ -2978,9 +3153,13 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       gh=_gh, cwd=cwd, authorize=owner.authorize)
 
 
-def _repair_resume_note(target, attempt) -> str:
+def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> str:
+  """What the run's agent is told: beside the answer for a card, or alone when the owner's tap wakes it."""
   pr = f"{target['repo']}#{target['number']}"
-  return {
+  again = ("Once that clears, the owner pushes it again." if owner_tap else
+           "Once that clears, apply the same approval again if this answer says it is unspent; "
+           "otherwise the owner pushes it again.")
+  notes = {
     "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
                f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
                "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap "
@@ -2989,8 +3168,24 @@ def _repair_resume_note(target, attempt) -> str:
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "
                   "it. Ask them what they want instead, or end here."),
-  }.get(attempt.get("state"), f"The owner's push of your repair of {pr} was refused before anything reached "
-                              "GitHub. Read the item's summary, then propose again only if it still applies.")
+    # Refused before anything was sent, with the proposal kept: pushing it again is the way on.
+    reviews.REPAIR_PROPOSED: (f"The push of your repair of {pr} was refused before anything reached GitHub. "
+                              f"{blocked or 'The item summary says why.'} The proposal still stands: do not "
+                              f"propose it again. {again}"),
+    # GitHub received the push and refused to update the branch; the proposal is dropped.
+    "rejected": (f"GitHub refused the push of your repair of {pr}, so the branch did not change and the "
+                 f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
+                 "still applies."),
+    # Released: refused before anything was sent, and the proposal was dropped with it.
+    "released": (f"The push of your repair of {pr} was refused before anything reached GitHub, and the "
+                 f"proposal was dropped. {blocked or 'The item summary says why.'} Propose again only if it "
+                 "still applies."),
+  }
+  # A state this note does not know claims nothing about GitHub: reconcile before acting on it.
+  return notes.get(attempt.get("state"), (
+    f"The push of your repair of {pr} ended in a state this note does not describe "
+    f"({attempt.get('state')}). Do not push or propose it again yet: POST /observe to reconcile it "
+    "read-only, then act on the item as it reads."))
 
 
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/repairs/decision",
@@ -3000,10 +3195,12 @@ async def decide_repair(app_id: int | None, run_id: str, body: RepairDecision,
   """The owner's own push or discard of one exact repair the run proposed.
 
   200 {run, repair, resumed, blocked?}: `repair` is the attempt as saved now
-  (pushed, push_unknown, discarded, or absent when a pre-dispatch refusal
-  released it), `resumed` whether the run's conversation was woken with the
-  decision. 403 for any agent bearer; 409 when the proposal was already
-  decided, no longer matches the PR's version, or the PR machine refuses.
+  (pushed, push_unknown, discarded, rejected when GitHub refused the push, or
+  absent when a pre-dispatch refusal released it), `resumed` whether the run's
+  conversation was woken with the decision. 403 for any agent bearer; 409 when
+  the proposal was already decided, no longer matches the PR's version, or the
+  PR machine refuses; 503 when the read-only checks before the push could not
+  finish, so nothing was pushed and the proposal still stands.
   """
   _require_owner_hands(principal, "Only you can push or discard a repair. An agent cannot approve its own push.")
   owner_grants.consume_owner_grant(db, principal, app_id, "repair", body, run_id=run_id)
@@ -3025,10 +3222,11 @@ async def _repair_decided(db, row, original, target, attempt, blocked, *, resume
   db.refresh(row)
   item = row.outcomes_json[reviews.key(original)]
   saved = next((a for a in item.get("repair_attempts", []) if a.get("id") == attempt["id"]), None)
-  if saved is None:
-    # A refusal proved before the push released the attempt; its reason is the item's summary.
+  if saved is None or saved.get("state") == "rejected":
+    # A refusal released or rejected the attempt; its reason is the item's summary.
     blocked = blocked or item.get("summary")
-  note = _repair_resume_note(target, saved or attempt)
+  # An attempt missing from the item was released, whatever state it had before the push.
+  note = _repair_resume_note(target, saved or {**attempt, "state": "released"}, blocked, owner_tap=resume)
   outcome = {"resumed": await _resume_run(db, row, note)} if resume else {"next": note}
   db.refresh(row)
   return {"run": _run_view(db, row), "repair": saved, **outcome, **({"blocked": blocked} if blocked else {})}
@@ -3159,9 +3357,10 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
         # boundary directly before this run starts another job on the PR. Like the
         # repair push, this reads without the owner's admission lock; a run admitted
         # in the same instant is the accepted, narrow race.
-        job = _pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id)
+        job = _pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id,
+                      app_id=row.app_id, name_holder=True)
         if job and job["state"] != "stalled":
-          raise HTTPException(409, pr_machine.JOB_BUSY)
+          raise HTTPException(409, pr_machine.job_busy(job))
       root_id = parent_root_run_id(db, row.chat_id, require_active=True)
       if not root_id:
         raise HTTPException(409, "The owning review stopped before reviewer admission.")

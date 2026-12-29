@@ -23,7 +23,7 @@ import app.chat as chat_mod
 import app.claude_sdk_runner as claude_sdk_runner
 from app import auth, chat_queue, delegations, goals, models, providers, questions, schemas, transcript_rows
 from app.broadcast import create_broadcast, remove_broadcast
-from app.browser_access import BrowserLineage, redeem_invitation
+from app.browser_access import BrowserLineage, renew_session
 from app.chat_writer import create_chat
 from app.routes import chats_stream
 from app.timeutil import now_naive_utc
@@ -164,8 +164,8 @@ def _live_run(db, chat_id, run_id):
 
 def _guest_token(db):
   owner = db.query(models.Owner).first()
-  grant, invitation = link_grant(db, owner, "Guest")
-  _secret, session, _grant, _owner = redeem_invitation(db, invitation)
+  grant, secret = link_grant(db, owner, "Guest")
+  _grant, session, _owner = renew_session(db, secret)
   return auth.create_access_token(
     {"sub": owner.username}, token_epoch=owner.token_epoch,
     browser=BrowserLineage(grant.id, session.id),
@@ -340,6 +340,13 @@ def test_a_helper_below_a_stopped_helper_refuses_the_owner(client, owner_token, 
   assert _parent_notes(db, inner) == []
 
 
+def test_every_refusal_names_the_parent_chat():
+  # The composer links these words, and shows its own text for a refusal
+  # without them (sendFailure.js, HELPER_CHAT_SEND_LINK_TEXT).
+  assert [reason for reason, text in chats_stream._OWNER_HELPER_REFUSALS.items()
+          if "parent chat" not in text] == []
+
+
 def test_a_helper_below_a_held_helper_says_to_resume_that_helper_first(
   client, owner_token, db, child_turns,
 ):
@@ -495,6 +502,7 @@ def test_only_the_owners_own_input_may_message_a_helper(client, db, child_turns,
 @pytest.mark.parametrize("state,reason", [
   ("cancelled", "helper_stopped"),
   ("read_only", "helper_cannot_resume"),
+  ("host_lost", "helper_cannot_resume"),
   ("awaiting_parent", "helper_awaiting_parent"),
   ("ended_work", "followup_owner_unavailable"),
 ])
@@ -507,6 +515,9 @@ def test_a_helper_that_cannot_take_the_message_keeps_the_parent_link_refusal(
     stored.cancelled_at = now_naive_utc()
   elif state == "read_only":
     stored.scope = "read"
+  elif state == "host_lost":
+    # Its helper host died with it: the session names no agent to message.
+    db.get(models.Chat, row.child_chat_id).session_id = "claude-host:saved-host::"
   elif state == "awaiting_parent":
     # Its parent owes it an answer (ask_parent); the answer is the parent's.
     monkeypatch.setattr(
@@ -578,7 +589,7 @@ def test_only_the_owners_words_sit_inside_the_owner_block(db, monkeypatch, turn)
   real_reads = chat_mod._read_turn_context
   monkeypatch.setattr(chat_mod, "_read_turn_context", lambda *args: replace(
     real_reads(*args),
-    coordination=SimpleNamespace(text="PEER-NOTE", delivered_through=None),
+    coordination=SimpleNamespace(text="PEER-NOTE", delivered_through=None, room_project_id=None),
   ))
   monkeypatch.setattr(
     delegations, "build_delegation_result_context",

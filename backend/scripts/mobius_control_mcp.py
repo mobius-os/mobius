@@ -73,6 +73,7 @@ SEND_AGENT_MESSAGE_TOOL = _CONTRACT.SEND_AGENT_MESSAGE_TOOL
 CLAIM_AGENT_WORK_TOOL = _CONTRACT.CLAIM_AGENT_WORK_TOOL
 FINISH_AGENT_WORK_TOOL = _CONTRACT.FINISH_AGENT_WORK_TOOL
 NOTIFY_OWNER_TOOL = _CONTRACT.NOTIFY_OWNER_TOOL
+REMEMBER_FOR_PROJECT_TOOL = _CONTRACT.REMEMBER_FOR_PROJECT_TOOL
 OPEN_ITEM_TOOL = _CONTRACT.OPEN_ITEM_TOOL
 OWNER_INPUT_TOOL = _CONTRACT.OWNER_INPUT_TOOL
 LIST_APPS_TOOL = _CONTRACT.LIST_APPS_TOOL
@@ -96,6 +97,7 @@ _WAITS = _helper_module("chat_wait.py", "mobius_chat_wait")
 # approval and readiness checks; platform_tools.py is stdlib-only.
 _PLATFORM_TOOLS = _helper_module("../app/platform_tools.py", "mobius_platform_tools")
 _CONTEXT_BUDGET = _helper_module("../app/context_budget.py", "mobius_context_budget")
+_MANIFEST_IDENTITY = _helper_module("../app/manifest_identity.py", "mobius_manifest_identity")
 
 
 def _promote_goal(objective: str, tasks: list[dict] | None = None) -> dict:
@@ -455,6 +457,7 @@ def _available_tool_names() -> tuple[str, ...]:
   return _PLATFORM_TOOLS.expected_control_tool_names(
     top_level=_offered_as_owner(),
     coordination_enabled=_run_environ().get("MOBIUS_COORDINATION_ENABLED") != "0",
+    in_project=bool(_run_environ().get(_PLATFORM_TOOLS.PROJECT_ENV)),
     app_agent_tools=_app_agent_tools(),
     app_tools_on_demand=_run_environ().get(_PLATFORM_TOOLS.APP_TOOLS_ON_DEMAND_ENV) == "1",
   )
@@ -509,24 +512,38 @@ def _app_tool_listings() -> list[dict[str, Any]]:
   return _validated_app_tool_listings(catalogue)
 
 
-def _tool_definition(name: str) -> dict[str, Any]:
-  """A contract definition, or the run's role's own view of it when it has one."""
-  role = "helper" if _app_agent_tools() is None and not _offered_as_owner() else None
-  return _CONTRACT.ROLE_DEFINITIONS.get(role, {}).get(name) or _TOOL_DEFINITIONS[name]
+# The providers spawn_agent may name, comma-separated, from the backend's live
+# registry (providers.selectable_provider_ids).
+HELPER_PROVIDERS_ENV = "MOBIUS_HELPER_PROVIDERS"
 
 
-def _app_tool_definition(names: list[str]) -> dict[str, Any]:
-  """``app_tool`` with the live names it reaches."""
-  definition = _TOOL_DEFINITIONS[APP_TOOL]
+def _with_live_enum(definition: dict[str, Any], argument: str, values: list[str]) -> dict[str, Any]:
+  """A definition whose ``argument`` accepts exactly this run's live values."""
   schema = definition["inputSchema"]
   properties = schema["properties"]
   return {
     **definition,
     "inputSchema": {
       **schema,
-      "properties": {**properties, "tool": {**properties["tool"], "enum": names}},
+      "properties": {**properties, argument: {**properties[argument], "enum": values}},
     },
   }
+
+
+def _tool_definition(name: str) -> dict[str, Any]:
+  """A contract definition, or the run's role's own view of it when it has one,
+  with spawn_agent's providers filled in."""
+  role = "helper" if _app_agent_tools() is None and not _offered_as_owner() else None
+  definition = _CONTRACT.ROLE_DEFINITIONS.get(role, {}).get(name) or _TOOL_DEFINITIONS[name]
+  if name != SPAWN_AGENT_TOOL:
+    return definition
+  providers = [p for p in (_run_environ().get(HELPER_PROVIDERS_ENV) or "").split(",") if p]
+  return _with_live_enum(definition, "provider", providers) if providers else definition
+
+
+def _app_tool_definition(names: list[str]) -> dict[str, Any]:
+  """``app_tool`` with the live names it reaches."""
+  return _with_live_enum(_TOOL_DEFINITIONS[APP_TOOL], "tool", names)
 
 
 def _tools_list_result() -> dict[str, Any]:
@@ -1493,6 +1510,21 @@ def _call_notify_owner(arguments: dict[str, Any]) -> str:
   return f"Sent. Tapping it opens {payload['target']}."
 
 
+def _call_remember_for_project(arguments: dict[str, Any]) -> str:
+  saved = _agent_api_call("POST", "/api/agent/project-facts", {"fact": arguments["fact"]})
+  answer = (
+    "Saved for this project. Its other chats see it from their next message, "
+    "and it is filed into the project's notes overnight."
+  )
+  if saved["changed"]:
+    answer += (
+      f" What looked like a key was taken out: {saved['saved']!r}. If it was no secret "
+      "but a link, an id or a long path, write it in a project file and save a fact "
+      "that names the file."
+    )
+  return answer
+
+
 class _PageText(HTMLParser):
   """Readable text of an HTML page, with each link's address kept beside it."""
 
@@ -1605,15 +1637,63 @@ def _open_settings(arguments: dict[str, Any]) -> str:
   )
 
 
+def _app_repository(app: dict[str, Any]) -> str:
+  """The GitHub ``owner/repo`` an app was installed from; its slug can differ from its Store id."""
+  root = _MANIFEST_IDENTITY.parse_root_manifest(app.get("manifest_url"))
+  return "/".join(root.repository) if root else ""
+
+
+# Social was installed from here before it moved; its manifest does not say so.
+_MOVED_APPS = {"mobius-os/app-social": "hamzamerzic/app-social"}
+# Every version of the App Store opens Workout by its old id; older ones know no other.
+_STORE_PAGE_IDS = {"mobius-os/app-workout": "gym"}
+
+
+def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Möbius's own apps, as the Store's server lists them.
+
+  A search for the publisher finds them all; the verified repository says which are ours.
+  """
+  installed = {repo: app["id"] for app in apps if (repo := _app_repository(app))}
+  store = installed.get("mobius-os/app-store")
+  if store is None:
+    raise RuntimeError("the App Store is not installed")
+  official = []
+  offset = 0
+  while offset is not None:
+    page = _agent_api_json(
+      "GET", f"/api/community/apps?q=mobius-os&limit=100&offset={offset}", timeout=60,
+    )
+    for app in page["items"]:
+      repo, manifest = app["repository"].lower(), app["manifest"]
+      if not repo.startswith("mobius-os/"):
+        continue
+      previous = _MOVED_APPS.get(repo) or _app_repository({"manifest_url": manifest.get("previous_manifest_url")})
+      official.append({
+        "name": manifest["name"],
+        "description": (manifest.get("store") or {}).get("description") or manifest["description"],
+        "installed": repo in installed or previous in installed,
+        "store_page": f"/shell/?app={store}&intent=app:{_STORE_PAGE_IDS.get(repo, manifest['id'])}",
+      })
+    offset = page.get("next_offset")
+  if not official:
+    raise RuntimeError("the App Store lists no official apps right now")
+  return official
+
+
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
   filters = {"id", "slug", "name", "source_dir", "chat_id"}
-  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir"})
+  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir", "official"})
   given = {key: arguments[key] for key in filters if key in arguments}
   if len(given) > 1:
     raise ValueError("list_apps takes at most one exact filter")
+  if given and arguments.get("official"):
+    raise ValueError("official lists every App Store app; it takes no filter")
   apps = _agent_api_json("GET", "/api/apps/", timeout=30)
   if not isinstance(apps, list):
     raise RuntimeError("the app list was not a list")
+  if arguments.get("official"):
+    return _official_apps(apps)
   compact = []
   for app in apps:
     if not isinstance(app, dict) or any(app.get(k) != v for k, v in given.items()):
@@ -1930,6 +2010,7 @@ _TOOL_HANDLERS = {
   CLAIM_AGENT_WORK_TOOL: _call_claim_agent_work,
   FINISH_AGENT_WORK_TOOL: _call_finish_agent_work,
   NOTIFY_OWNER_TOOL: _call_notify_owner,
+  REMEMBER_FOR_PROJECT_TOOL: _call_remember_for_project,
   OPEN_PAGE_TOOL: _call_open_page,
   APP_SCREENSHOT_TOOL: _call_app_screenshot,
   REQUEST_DELETION_CONFIRMATION_TOOL: _call_request_deletion_confirmation,

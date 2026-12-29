@@ -325,9 +325,12 @@
 
 /* In a compact app, the toolbar gives back its row but keeps the very same
    drawer toggle (including its focus target and history-backed behavior).
-   The opting-in app owns the rest of the 52px row and leaves this slot clear. */
+   The row is as tall as the ordinary bar and the logo keeps its exact place, so
+   nothing moves when such an app opens or closes. The opting-in app owns the
+   rest of the row and leaves this slot clear.
+   The logo has no backing of its own, so the app's header shows around it. */
 .shell--compact-menu {
-  --drawer-top-offset: 52px;
+  --drawer-top-offset: var(--shell-bar-height);
 }
 
 .shell--compact-menu .shell__bar {
@@ -338,13 +341,13 @@
   display: grid;
   place-items: center;
   position: absolute;
-  top: calc(100% + 4px);
+  /* Centred above the ordinary bar's 1px divider, like the ordinary logo. */
+  top: calc(100% + (var(--shell-bar-height) - 1px - 44px) / 2);
   left: max(8px, env(safe-area-inset-left, 0px));
   width: 44px;
   height: 44px;
   padding: 0;
   border-radius: 8px;
-  background: var(--bg);
 }
 
 .shell--compact-menu .shell__bar > .shell__sr-only {
@@ -370,7 +373,6 @@
   display: flex;
   width: auto;
   padding: 0 8px;
-  background: transparent;
 }
 
 /* Floating exit affordance, provided by the SHELL (never the app) so
@@ -432,16 +434,28 @@
   margin-left: 0;
 }
 
-/* `inert` is the semantic/modal contract, but mobile engines have historically
-   differed on whether an inert ancestor fully removes a cross-origin iframe
-   from native touch hit-testing. Make the physical contract explicit too: an
-   open drawer cannot scroll or activate the app canvas behind it. The drawer
-   and scrim are siblings above this content, so their own gestures are
-   unaffected. */
-.shell__content[inert] {
+/* The drawer's scrim takes every touch in front of the page, but mobile engines
+   have historically differed on whether a covered cross-origin iframe still
+   takes part in native touch hit-testing. Make the physical contract explicit
+   too: an open drawer cannot scroll or activate an app behind it. On the frames
+   alone, because pointer-events and touch-action reach every element below:
+   set on the page they restyled every open chat as the drawer opened. */
+.shell__content[aria-hidden="true"] {
+  overscroll-behavior: none;
+}
+.shell__content[aria-hidden="true"] iframe {
   pointer-events: none;
   touch-action: none;
-  overscroll-behavior: none;
+}
+/* Behind the open drawer, a working chat's label sweep redrew the page on every
+   frame, and the composer's frost was blended again on every frame the drawer's
+   list scrolled. Both rest until the drawer closes: the label stays readable
+   and the composer keeps its tint. */
+.shell__content[aria-hidden="true"] :is(.chat__activity-label-sweep, .chat__subagent-name-sweep) {
+  animation: none;
+}
+.shell__content[aria-hidden="true"] :is(.chat__pill, .chat__plus) {
+  backdrop-filter: none;
 }
 
 /* `.shell__view` wraps each persisted view (ChatView, AppCanvas).
@@ -483,6 +497,21 @@
 .shell__view--active {
   visibility: visible;
   pointer-events: auto;
+}
+
+/* A chat that is not on screen keeps its layout, scroll position and state but
+   costs nothing: the browser leaves its contents alone, and they can't be
+   tapped, focused or read out. visibility and pointer-events are inherited, so
+   coming back to a chat with them restyled every element of it before the first
+   frame. These two are not, and showing a chat again finds its styles and
+   layout ready. The empty clip lets taps reach what is in front. */
+@supports (content-visibility: hidden) {
+  .shell__chat-view:not(.shell__view--active, .shell__view--paned) {
+    visibility: visible;
+    pointer-events: auto;
+    content-visibility: hidden;
+    clip-path: inset(100%);
+  }
 }
 
 /* An app frame can't read the device's bottom inset (env() reads 0 inside it),
@@ -549,6 +578,15 @@
   font-size: 12px;
   letter-spacing: 0.01em;
 }
+
+/* A file being left for a chat; see nextFileCover. */
+.shell__view.shell__file-view--held,
+.shell__view.shell__file-view--leaving {
+  z-index: 3;
+  pointer-events: none;
+}
+.shell__file-view--leaving { animation: shell-file-leave .2s ease-out forwards; }
+@keyframes shell-file-leave { to { opacity: 0; } }
 
 @keyframes shell-opening-label {
   to { color: var(--muted); }
@@ -1389,7 +1427,8 @@
     right: auto;
     left: 8px;
     width: calc(var(--desktop-sidebar-width) - 16px);
-    max-height: calc(100dvh - 78px);
+    --notifications-room: calc(100dvh - 78px);
+    max-height: var(--notifications-room);
   }
 
   .shell > .shell__tabstrip,
@@ -1503,7 +1542,7 @@
     transition: background-color 120ms ease, height 120ms ease;
   }
   .shell__sidebar-handle:hover::after,
-  .shell__sidebar-handle:focus-visible::after {
+  .shell__sidebar-handle:focus-visible:not([data-quiet-focus])::after {
     background: var(--muted);
   }
   .shell__sidebar-handle:focus-visible {

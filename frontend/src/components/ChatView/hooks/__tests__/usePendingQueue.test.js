@@ -553,6 +553,17 @@ test('confirming one cid leaves a concurrently-queued row alone', () => {
   )
 })
 
+test('confirmedQueue hands over confirmed rows, and never over a newer cached queue', () => {
+  const { result } = renderHook(usePendingQueue)
+  result.current.hydrate([{ role: 'user', content: 'saved', ts: 42, cid: 'saved' }], { revision: 4 })
+  result.current.add(fixtureMsg({ cid: 'unsent', ts: 500 }), { inFlight: true })
+  const handed = result.current.confirmedQueue(4)
+  assert.deepEqual(handed.pending_messages.map(row => row.cid), ['saved'])
+  assert.equal(handed.pending_revision, 4)
+  assert.ok(result.current.confirmedQueue(undefined), 'a cache without a queue takes this one')
+  assert.equal(result.current.confirmedQueue(5), null)
+})
+
 // Exercise the real IndexedDB owner, not a second in-memory approximation of
 // the local queue. The render shim only supplies React's hook lifecycle.
 import { IDBFactory } from 'fake-indexeddb'

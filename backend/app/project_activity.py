@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from sqlalchemy.orm import Session
 
 from app import models, project_feed
@@ -24,15 +26,15 @@ def append_project_change(
   actor_key: str,
   display_name: str,
   builds: bool = True,
-  with_member_edits: bool = False,
+  author_keys: Sequence[str] = (),
 ) -> models.ProjectChange:
   """Append one path-only event and deterministically retain the latest tail.
 
   ``builds=False`` records a change that only refreshes screens: an agent's
   edits mid-turn (its workspace steps, ``project_watch``). Its results rebuild
   once the turn settles (its last publish, ``agent_run_completed``), never on
-  a half-done step. ``with_member_edits``: the change also holds a member's
-  edits while credited to someone else (``project_mutations.Change``)."""
+  a half-done step. ``author_keys``: everyone whose edits it holds, when
+  ``actor_key`` is only one of them (``project_mutations.Change``)."""
   row = models.ProjectChange(
     project_id=project_id,
     kind=kind,
@@ -43,6 +45,7 @@ def append_project_change(
     opened_revision=opened_revision,
     txn_id=txn_id,
     actor_key=actor_key,
+    author_keys=list(author_keys) or None,
     display_name=display_name,
   )
   db.add(row)
@@ -63,7 +66,7 @@ def append_project_change(
   # A change that may be a member's makes the next build of the app source
   # it is in wait for the owner's review, from this same commit.
   from app import app_source_review
-  app_source_review.note_change(db, project_id, actor_key, with_member_edits=with_member_edits)
+  app_source_review.note_change(db, project_id, (actor_key, *author_keys))
   return row
 
 

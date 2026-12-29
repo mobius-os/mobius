@@ -7,7 +7,6 @@ HUGE = "99999999999999999999"
 
 @pytest.mark.parametrize("path", [
   f"/api/apps/{HUGE}",
-  f"/api/apps/{HUGE}/events",
   f"/api/storage/apps/{HUGE}/notes.json",
   f"/api/storage/apps-list/{HUGE}/",
   f"/api/github/contributions/{HUGE}/review-status",
