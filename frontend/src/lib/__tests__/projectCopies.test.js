@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { selectedCopyPaths, projectCopyDestination, readProjectCopyRequest, clearProjectCopyRequest, copyByteLabel, projectCopyRequest, readPublicProjectCopy, rememberProjectCopyRequest, consumeProjectCopyRequest } from '../projectCopies.js'
+import { selectedCopyPaths, projectCopyDestination, copyByteLabel, projectCopyRequest, readPublicProjectCopy } from '../projectCopies.js'
+import { readProjectCopyRequest, clearProjectCopyRequest, rememberProjectCopyRequest, consumeProjectCopyRequest } from '../projectCopyLink.js'
 
 test('copy destination keeps source capability out of query strings and preserves deployment prefix', () => {
   const source = 'https://sender.example/project-copy#secret-token'
