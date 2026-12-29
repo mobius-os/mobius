@@ -411,6 +411,7 @@ def _shared_project(chat_id: str) -> tuple[str, Path, str, str | None, datetime 
   are theirs (``project_guest_chats``)."""
   from app import models, project_agent_access, project_guest_chats
   from app.database import SessionLocal
+  from app.project_activity import PROJECT_AGENT
   from app.routes.projects import _project_root
   with SessionLocal() as db:
     chat = db.get(models.Chat, chat_id) if chat_id else None
@@ -423,7 +424,7 @@ def _shared_project(chat_id: str) -> tuple[str, Path, str, str | None, datetime 
     member = project_guest_chats.member_of(db, chat.id)
     if member is not None:
       return str(project.id), _project_root(project), str(member.display_name), f"member:{member.id}", member.joined_at
-    return str(project.id), _project_root(project), chat.title or "Project agent", None, None
+    return str(project.id), _project_root(project), PROJECT_AGENT, None, None
 
 
 # The server's own half-written files in a workspace (``write_file``); one a

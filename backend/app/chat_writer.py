@@ -6660,7 +6660,7 @@ class ChatWriterActor:
     should_retire_surface = not cmd.run_token or (run_changed and touches_chat)
     if should_retire_surface:
       from app.models import Chat, ProjectWorkClaim
-      from app.project_activity import append_project_change
+      from app.project_activity import PROJECT_AGENT, append_project_change
 
       chat = db.query(Chat).filter(Chat.id == cmd.chat_id).first()
       if cmd.terminal_status == "stopped":
@@ -6757,7 +6757,7 @@ class ChatWriterActor:
           prior_path=None,
           revision=None,
           actor_key=f"agent:{chat.id}",
-          display_name=chat.title or "Project agent",
+          display_name=PROJECT_AGENT,
         )
         changed = True
     if (
