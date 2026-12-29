@@ -257,6 +257,48 @@ def test_identical_publish_is_skipped_without_event_or_attic(
   assert events == []
 
 
+@pytest.mark.parametrize("served", ["old", "new"])
+def test_published_build_output_is_not_left_on_disk(fw_dirs, served):
+  """Whether it was swapped in or matched what is served already."""
+  _write_build(fw_dirs["dist"], served)
+  _write_build(fw_dirs["staging"], "new")
+
+  fw._publish_built_dir(fw_dirs["staging"], "test")
+
+  assert (fw_dirs["dist"] / "assets" / "index-new.js").is_file()
+  assert not fw_dirs["staging"].exists()
+
+
+def test_output_of_a_newer_build_survives_the_publish_before_it(
+  fw_dirs, monkeypatch,
+):
+  _write_build(fw_dirs["dist"], "old")
+  _write_build(fw_dirs["staging"], "first")
+  swap = fw._replace_dist
+
+  def newer_build_starts_during_swap():
+    swap()
+    _write_build(fw_dirs["staging"], "second")
+
+  monkeypatch.setattr(fw, "_replace_dist", newer_build_starts_during_swap)
+  fw._publish_built_dir(fw_dirs["staging"], "test")
+
+  assert (fw_dirs["staging"] / "assets" / "index-second.js").is_file()
+
+
+def test_rejected_build_output_stays_for_the_retry(fw_dirs, monkeypatch):
+  _write_build(fw_dirs["staging"], "new")
+
+  def reject(_built):
+    raise fw._BuiltGlobalValidationError("simulated")
+
+  monkeypatch.setattr(fw, "_validate_built_globals", reject)
+  with pytest.raises(fw._BuiltGlobalValidationError):
+    fw._publish_built_dir(fw_dirs["staging"], "test")
+
+  assert (fw_dirs["staging"] / "assets" / "index-new.js").is_file()
+
+
 def test_identical_publish_skips_the_expensive_global_scan(fw_dirs, monkeypatch):
   _write_build(fw_dirs["dist"], "same")
   _write_build(fw_dirs["staging"], "same")
