@@ -6,7 +6,7 @@ import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
 import { catalogDefault, selectedCatalogModel } from '../../lib/modelCatalog.js'
-import { connectedProvidersFirst, rowsAfterConnect } from '../../lib/backgroundProviderOrder.js'
+import { activeBackgroundOrder, connectedProvidersFirst, rowsAfterConnect } from '../../lib/backgroundProviderOrder.js'
 import { clearExplicitOwnerSession } from '../../lib/explicitLogout.js'
 import { forgetNativePush } from '../../lib/nativePush.js'
 import { stopLocationForSignOut } from '../../lib/nativeLocation.js'
@@ -82,6 +82,7 @@ function BackgroundProviderRow({
   status,
   providerInfo,
   index,
+  priority,
   models,
   usage,
   usagePending = false,
@@ -121,7 +122,7 @@ function BackgroundProviderRow({
         + (dropTarget ? ' settings-bg-row--drop-target' : '')
       }
       style={dragStyle}
-      aria-label={configured ? `${label} background priority ${index + 1}` : `${label}, ${offLabel.toLowerCase()}`}
+      aria-label={configured ? `${label} background priority ${priority}` : `${label}, ${offLabel.toLowerCase()}`}
     >
       {configured && (
         <button
@@ -439,9 +440,17 @@ export default function SettingsView({
   // Display order only: connected providers lead, disconnected ones sit below
   // outside the reorderable priority. Row indexes below are display positions.
   // An app's provider is managed in its app (AppModelControls.jsx), so it is
-  // not listed; its saved row and place in the priority stay untouched.
+  // not listed; its saved row and place in the priority stay untouched, and a
+  // note under the list says when it is tried.
   const effectiveBackgroundDraft = connectedProvidersFirst(backgroundRows, configuredProviders)
     .filter(row => !isAppProvider(row.provider))
+  const backgroundOrder = activeBackgroundOrder(backgroundRows, configuredProviders)
+  const providerLabel = provider => providerInfoFor(provider, providerStatusQuery.data).label
+  // The app providers that run background tasks before `provider`'s row.
+  const appsTriedBefore = (provider) => {
+    const at = backgroundRows.findIndex(row => row.provider === provider)
+    return backgroundRows.slice(0, at).filter(row => isAppProvider(row.provider) && backgroundOrder.includes(row.provider)).length
+  }
 
   // Every request that sends the owner to one connected account (an app's
   // "Connect Google", an agent's open) lands on it open, ready to set up, even
@@ -1096,6 +1105,7 @@ export default function SettingsView({
                   defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
                   providerInfo={modelProviderInfo[row.provider]}
                   index={index}
+                  priority={index + 1 + appsTriedBefore(row.provider)}
                   models={providerModels(row.provider)}
                   usage={rowUsage(usageQueries[row.provider]?.data)}
                   usagePending={!!usageQueries[row.provider]?.isPending}
@@ -1131,6 +1141,11 @@ export default function SettingsView({
               connected={providerAvailability.phase === PROVIDER_AVAILABILITY_PHASE.READY ? configuredProviders : null}
             />
           )}
+          {providerReady && backgroundOrder.map((provider, at) => isAppProvider(provider) && (
+            <p key={provider} className="settings-group__desc settings-bg-note">
+              {providerLabel(provider)} also runs background tasks and is tried {at ? `after ${providerLabel(backgroundOrder[at - 1])}` : 'first'}. Change this in the app.
+            </p>
+          ))}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
 

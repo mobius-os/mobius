@@ -1,14 +1,16 @@
 /* The owner's controls for the models one app provides, drawn over that app: which of them the chat model picker shows, and whether one runs background tasks. */
-import { useId, useRef } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
-import { authQueries, modelQueries } from '../../hooks/queries.js'
+import { authQueries, modelQueries, settingsQueries } from '../../hooks/queries.js'
+import { activeBackgroundOrder } from '../../lib/backgroundProviderOrder.js'
 import { selectedCatalogModel } from '../../lib/modelCatalog.js'
 import { resolveProviderAvailability } from '../../lib/providerAvailability.js'
 import { providerInfoFor } from '../ChatView/providerRegistry.jsx'
 import ChatModelsList from '../SettingsView/ChatModelsList.jsx'
 import { BackgroundModel } from '../SettingsView/ProviderPage.jsx'
 import { modelsForProvider, useBackgroundAgents } from '../SettingsView/useBackgroundAgents.js'
+import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import '../SettingsView/SettingsView.css'
 import '../SettingsView/SettingsPage.css'
 import './AppModelControls.css'
@@ -38,17 +40,41 @@ function BackgroundOrder({ label, order, provider, statuses, onMove }) {
 }
 
 /**
+ * Controls that sleep until they have been seen, still and untouched for a
+ * moment (useKeyAnswerGuard). The app chooses when the sheet opens and what
+ * sat under the pointer until then, and each control saves on one tap, so a
+ * double tap or steady tapping there must not reach one. Asleep they are
+ * `inert`, so a press lands on the wrapper, which hears it and waits again.
+ * Once awake they stay awake, so the owner can flip several in a row.
+ */
+function WakesOnce({ awake, onAwake, children }) {
+  const guard = useKeyAnswerGuard({ enabled: !awake })
+  useEffect(() => { if (guard.active) onAwake() }, [guard.active, onAwake])
+  return (
+    <div {...guard.cardProps} onClickCapture={awake ? undefined : guard.counts}>
+      <div inert={!awake}>{children}</div>
+      {!awake && guard.early !== null && <p className="app-model-controls__early" role="status">{earlyAnswerHint()}</p>}
+    </div>
+  )
+}
+
+/**
  * Opened by the app through `window.mobius.modelControls.open()`; AppCanvas
- * draws it only in the owner's own shell. Settings lists no app provider, so
- * this is where they are managed. The rows are the ones a built-in provider's
- * Settings page uses (ProviderPage), saved the same way.
+ * draws it only in the owner's own shell. Settings only says which app
+ * providers run background tasks and when each is tried, so this is where they
+ * are managed. The rows are the ones a built-in provider's Settings page uses
+ * (ProviderPage), saved the same way.
  */
 export default function AppModelControls({ appId, onClose }) {
   const provider = `app-${appId}`
   const dialogRef = useRef(null)
   const titleId = useId()
   const statusQuery = authQueries.provider.statuses.useQuery()
-  const registry = modelQueries.registry.useQuery().data
+  const registryQuery = modelQueries.registry.useQuery()
+  const settingsQuery = settingsQueries.owner.useQuery()
+  const registry = registryQuery.data
+  const [awake, setAwake] = useState(false)
+  const wake = useCallback(() => setAwake(true), [])
   const { configuredProviders } = resolveProviderAvailability(statusQuery)
   const { rows, error, setChoice, move } = useBackgroundAgents(configuredProviders)
   useDialogFocus({
@@ -60,14 +86,17 @@ export default function AppModelControls({ appId, onClose }) {
   const models = modelsForProvider(registry, provider)
   const connected = configuredProviders.has(provider)
   const row = rows.find(candidate => candidate.provider === provider)
-  const active = rows.filter(candidate => configuredProviders.has(candidate.provider) && candidate.enabled !== false)
-    .map(candidate => candidate.provider)
+  const active = activeBackgroundOrder(rows, configuredProviders)
   const inBackground = active.includes(provider)
+  // The controls appear together, with what was saved, so none turns up late
+  // under a finger once they are awake.
+  const loading = statusQuery.isPending || (connected && (registryQuery.isPending || settingsQuery.isPending))
+  const shown = connected && !loading
 
   return (
     <div className="canvas-file-export app-model-controls" role="dialog" aria-modal="true"
       aria-labelledby={titleId} tabIndex={-1} ref={dialogRef}
-      onPointerDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+      onPointerDown={(event) => { if (event.target === event.currentTarget && (awake || !shown)) onClose() }}>
       <div className="app-model-controls__card m-dialog">
         <header className="app-model-controls__head">
           <h2 id={titleId}>{info.label} models</h2>
@@ -76,13 +105,13 @@ export default function AppModelControls({ appId, onClose }) {
           </button>
         </header>
         <div className="app-model-controls__body">
-          {!connected ? (
+          {!shown ? (
             <p className="settings-group__desc" role="status">
-              {statusQuery.isPending ? 'Loading…' : statusQuery.isError ? 'Could not check the connection. Try again later.'
+              {loading ? 'Loading…' : statusQuery.isError ? 'Could not check the connection. Try again later.'
                 : `Connect ${info.label} in this app first. Its models then appear in the chat model picker.`}
             </p>
           ) : (
-            <>
+            <WakesOnce awake={awake} onAwake={wake}>
               <section className="settings-group" aria-labelledby={`${titleId}-chat`}>
                 <div className="settings-group__head">
                   <div className="settings-group__heading">
@@ -121,7 +150,7 @@ export default function AppModelControls({ appId, onClose }) {
                   {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
                 </section>
               )}
-            </>
+            </WakesOnce>
           )}
         </div>
       </div>

@@ -1,4 +1,4 @@
-/* An app's models are managed in the app: it opens the shell's sheet, and Settings does not list its provider. */
+/* An app's models are managed in the app: it opens the shell's sheet, and Settings only says when its provider runs background tasks. */
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
 import { createElement } from 'react'
@@ -97,7 +97,24 @@ const saved = [row('claude', true, 'claude-x'), row('app-52', true, 'glm'), row(
 test('Settings lists the built-in providers and not an app\'s', () => {
   const html = render(createElement(SettingsView, { active: true }), { background: saved })
   assert.match(html, /aria-label="Claude Code provider settings"/)
-  assert.doesNotMatch(html, /Fireworks/)
+  assert.doesNotMatch(html, /Fireworks provider settings|Move Fireworks/)
+})
+
+test('Settings says when an app runs background tasks, and numbers its own rows around it', () => {
+  const settings = background => render(createElement(SettingsView, { active: true }), { background })
+  const between = settings(saved)
+  assert.match(between, /Fireworks also runs background tasks and is tried after Claude Code\. Change this in the app\./)
+  assert.match(between, /aria-label="Claude Code background priority 1"/)
+  assert.match(between, /aria-label="OpenAI Codex background priority 3"/)
+  const first = settings([saved[1], saved[0], saved[2]])
+  assert.match(first, /Fireworks also runs background tasks and is tried first\./)
+  assert.match(first, /aria-label="Claude Code background priority 2"/)
+  // With every listed provider set to None it is still named.
+  assert.match(settings([row('claude', false), saved[1], row('codex', false)]), /Fireworks also runs background tasks and is tried first\./)
+  // One that runs none is not in the order.
+  const idle = settings([row('app-52', false), saved[0], saved[2]])
+  assert.doesNotMatch(idle, /Fireworks/)
+  assert.match(idle, /aria-label="Claude Code background priority 1"/)
 })
 
 test('reordering the listed providers leaves an app\'s place in the priority alone', () => {

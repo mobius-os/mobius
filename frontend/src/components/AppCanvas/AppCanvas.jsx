@@ -2407,7 +2407,10 @@ const AppCanvas = forwardRef(function AppCanvas({
             offer={pendingOwnerAnswer} onFinish={pendingOwnerAnswer.finish} onChatDraftSaved={onChatDraftSaved} />
         </Suspense>
       )}
-      {pendingModelControls && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && !ownerAnswerHeld && (
+      {/* The app's model controls wait for every other sheet, a payment
+          included: the app may ask for them at any moment, and a sheet opened
+          later would take focus from the one the owner is answering. */}
+      {pendingModelControls && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && !ownerAnswerHeld && !shownPayment && (
         <Suspense fallback={null}>
           <AppModelControls appId={appId} onClose={() => closeModelControls()} />
         </Suspense>

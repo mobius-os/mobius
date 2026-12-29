@@ -3,6 +3,7 @@
 .app-model-controls:focus { outline: none; }
 
 .app-model-controls__card {
+  position: relative;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -47,6 +48,17 @@
 }
 .app-model-controls__close:focus-visible,
 .app-model-controls__move:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* Over the foot of the sheet, so coming and going it moves no control. */
+.app-model-controls__early {
+  position: absolute;
+  inset: auto 0 0;
+  margin: 0;
+  padding: 12px 20px calc(12px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 14px;
+}
 
 @media (max-width: 600px) {
   .app-model-controls { place-items: end center; padding: 18px 0 0; }

@@ -92,6 +92,16 @@ test('a credits payment in any pane waits while another pane holds the shell’s
   assert.match(canvas, /import \{ documentAnswerSlot \} from '\.\.\/\.\.\/lib\/ownerRequestAnswer\.js'/)
 })
 
+test('an app’s model controls wait for every other sheet over the app, a payment included', () => {
+  // The app opens them whenever it likes. Drawn later than a payment they
+  // would lie under it yet hold focus, freezing it and taking its presses.
+  const controls = canvas.match(/\{(pendingModelControls && visible[^(]*)\(\s*<Suspense fallback=\{null\}>\s*<AppModelControls/)
+  assert.ok(controls, 'the model controls are drawn behind one predicate')
+  for (const sheet of ['pendingFileExport', 'pendingOwnerGrant', 'pendingOwnerAnswer', 'ownerAnswerHeld', 'shownPayment']) {
+    assert.match(controls[1], new RegExp(`!${sheet}\\b`))
+  }
+})
+
 const appFrameAllow = allowListAfter(canvas, 'data-frame-version={v}')
 
 test('ordinary app frames may open the device share sheet from a tap', () => {
