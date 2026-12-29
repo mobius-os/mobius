@@ -68,6 +68,7 @@ import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { highlightCode } from '../ChatView/markdown/highlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 import './ProjectSourceEditor.css'
@@ -1971,7 +1972,9 @@ function countedLines(stats, clean = false) {
 function FilesAddMenu({ busy, folder, onCreate, onUpload }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
-  usePopoverDismiss(open, rootRef, useCallback(() => setOpen(false), []))
+  const close = useCallback(() => setOpen(false), [])
+  usePopoverDismiss(open, rootRef, close)
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
   const where = folder ? ` in ${folder}` : ''
   const items = [
     { id: 'file', label: `New file${where}`, Icon: FileText, onClick: () => onCreate('file') },
@@ -1984,7 +1987,7 @@ function FilesAddMenu({ busy, folder, onCreate, onUpload }) {
         <Plus size={16} aria-hidden="true" />
       </button>
       {open && (
-        <div className="project-finder__add-menu" role="menu" aria-label="Add to Files">
+        <div ref={menuRef} className="project-finder__add-menu" role="menu" aria-label="Add to Files" onKeyDown={onKeyDown}>
           {items.map(({ id, label, Icon, onClick }) => (
             <button key={id} type="button" role="menuitem" onClick={() => { setOpen(false); onClick() }}>
               <Icon size={16} aria-hidden="true" /><span>{label}</span>
