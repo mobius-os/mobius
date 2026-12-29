@@ -2633,7 +2633,7 @@ def get_chat_activity(
   require_chat_embed_operation(principal, "chat:read")
   get_active_chat_for_principal(db, chat_id, principal)
   try:
-    return chat_activity_page(db, chat_id, before=before, limit=limit)
+    return chat_activity_page(db, chat_id, before=before, limit=limit, reader=principal.embed_reader)
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
 

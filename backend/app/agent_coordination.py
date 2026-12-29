@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 import uuid
 
-from sqlalchemy import LargeBinary, String, and_, cast, exists, func, literal, or_, select, true
+from sqlalchemy import LargeBinary, String, and_, cast, exists, false, func, literal, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1185,10 +1185,10 @@ def context_message(message: dict[str, Any]) -> dict[str, Any]:
 
 
 def peer_message_for_chat(
-  db: Session, chat_id: str, message_id: str,
+  db: Session, chat_id: str, message_id: str, *, reader: str | None = None,
 ) -> dict[str, Any] | None:
   """One whole note this chat may read, by the chat's history visibility."""
-  row = with_note_text(chat_message_history_query(db, chat_id).filter(
+  row = with_note_text(chat_message_history_query(db, chat_id, reader).filter(
     models.AgentCoordinationMessage.id == message_id,
   )).first()
   if row is None:
@@ -1263,13 +1263,43 @@ def _readable_by_agent(db: Session, chat_id: str):
   return _written_in_room(room) if room else true()
 
 
-def _shown_with_chat(db: Session, chat_id: str):
+def _shown_with_chat(db: Session, chat_id: str, reader: str | None = None):
   """The notes people may read with the chat: in a project member's own chat
-  only those its agent may, else any."""
+  only those its agent may, else any. ``reader`` is whoever opened it
+  (``Principal.embed_reader``): sharing a chat shares nothing of the author's
+  other chats, so another person reads less (``_shown_to_another``)."""
   from app import project_guest_chats
+  if reader is not None and reader != person_of(db, chat_id):
+    return _shown_to_another(db, chat_id, reader)
   if project_guest_chats.member_of(db, chat_id) is None:
     return true()
   return _readable_by_agent(db, chat_id)
+
+
+def _shown_to_another(db: Session, chat_id: str, reader: str):
+  """Of a shared chat's notes, those the project's agent screen would show
+  ``reader`` (``project_activity_snapshot``): sent within the project, with no
+  end in a chat that does not exist to them."""
+  message = models.AgentCoordinationMessage
+  project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
+  if project_id is None:
+    return false()
+  within_project = or_(
+    message.audience_project_id == project_id,
+    and_(message.room_kind == "project", message.room_id == project_id, message.to_chat_id.is_(None)),
+  )
+  ends = {
+    str(end) for pair in db.query(message.from_chat_id, message.to_chat_id).filter(
+      within_project, or_(message.from_chat_id == chat_id, message.to_chat_id == chat_id, message.to_chat_id.is_(None)),
+    ).distinct() for end in pair if end
+  }
+  # Named, not excluded: a chat whose first note lands after this read is
+  # unchecked, and waits for the next one.
+  shown = ends - _hidden_from(db, reader, list(ends), _delegations_above(db, ends))
+  return and_(
+    within_project, message.from_chat_id.in_(shown),
+    or_(message.to_chat_id.is_(None), message.to_chat_id.in_(shown)),
+  )
 
 
 def _room_run_ids(db: Session, chat_id: str) -> set[str]:
@@ -1682,8 +1712,9 @@ def agent_network_snapshot(
   }
 
 
-def chat_message_history_query(db: Session, chat_id: str):
-  """Build the exact-chat mail visibility query shared by read surfaces."""
+def chat_message_history_query(db: Session, chat_id: str, reader: str | None = None):
+  """Build the exact-chat mail visibility query shared by read surfaces, for
+  ``reader`` when another person opened the chat (``_shown_with_chat``)."""
   message = models.AgentCoordinationMessage
   scopes = []
   current_scope = scope_for_chat(db, chat_id)
@@ -1700,11 +1731,12 @@ def chat_message_history_query(db: Session, chat_id: str):
     message.from_chat_id == chat_id,
     message.to_chat_id == chat_id,
     and_(message.to_chat_id.is_(None), or_(*scopes)) if scopes else False,
-  ), _shown_with_chat(db, chat_id))
+  ), _shown_with_chat(db, chat_id, reader))
 
 
 def chat_message_history(
   db: Session, chat_id: str, *, before: str | None = None, limit: int = 50,
+  reader: str | None = None,
 ) -> dict[str, Any]:
   """Page retained sent/received mail, never sibling agents' direct exchanges.
 
@@ -1714,7 +1746,7 @@ def chat_message_history(
   Note ends are named as this chat's activity names them (``private_names``).
   """
   message = models.AgentCoordinationMessage
-  query = chat_message_history_query(db, chat_id)
+  query = chat_message_history_query(db, chat_id, reader)
   total = query.count()
   sent = query.filter(message.from_chat_id == chat_id).count()
   broadcasts = query.filter(message.to_chat_id.is_(None)).count()
@@ -1914,6 +1946,7 @@ def embedded_chat_snapshot(
   chat_id: str,
   *,
   message_limit: int = 50,
+  reader: str | None = None,
 ) -> dict[str, Any] | None:
   """Exact-chat embed projection with no unrelated roster or topology."""
   scope = scope_for_chat(db, chat_id, None)
@@ -1933,7 +1966,7 @@ def embedded_chat_snapshot(
     next_peer_cursor=None,
     messages=visible_peer_messages(
       db, scope, chat_id=chat_id, limit=message_limit,
-      only=_shown_with_chat(db, chat_id),
+      only=_shown_with_chat(db, chat_id, reader),
     ),
   )
 
