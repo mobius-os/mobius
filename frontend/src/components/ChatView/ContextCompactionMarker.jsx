@@ -1,5 +1,6 @@
 /* A quiet timeline marker for provider-native context compaction. */
 
+import LabelSweep from './LabelSweep.jsx'
 import './ContextCompactionMarker.css'
 
 export default function ContextCompactionMarker({ running = false, live = false }) {
@@ -22,7 +23,7 @@ export default function ContextCompactionMarker({ running = false, live = false 
     >
       <span className="chat__context-compaction-label">
         <span>{label}</span>
-        {live && <span className="chat__activity-label-sweep" aria-hidden="true">{label}</span>}
+        {live && <LabelSweep text={label} />}
       </span>
     </div>
   )

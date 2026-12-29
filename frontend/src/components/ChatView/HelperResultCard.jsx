@@ -79,10 +79,7 @@ export function HelperRowLine({ event, chatId, foot = false }) {
   const body = <>
     <span className={`chat__subagent-dot chat__subagent-dot--${dot}`} aria-hidden="true" />
     <span className="chat__subagent-body">
-      <span className="chat__subagent-name">
-        <span className="chat__subagent-name-text">{name}</span>
-        {running && <span className="chat__subagent-name-sweep" aria-hidden="true">{name}</span>}
-      </span>
+      <span className="chat__subagent-name">{name}</span>
       <span className="chat__subagent-sub">{sub}</span>
     </span>
     {elapsed && <span className="chat__subagent-elapsed">{elapsed}</span>}
