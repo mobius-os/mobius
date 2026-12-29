@@ -3541,12 +3541,14 @@ async def observe_contribution_publication(
         # pushed head in the grant, and the receipt is its only witness.
         return response("not_eligible", record, "Autopilot recovers its own update; checking never settles or retires it.")
       if attempt.get("observation_settlement") is not None:
+        journal = _observation_journal(attempt)
+        if journal is not None and (attempt.get("action_input") or {}).get("action") == "submit":
+          # The server-signed settlement resumed: bind as its first pass would have.
+          opened = journal[1]
+          pull_set_approval.bind_opened(db, app_id, record_id, opened.get("url"), opened.get("number"))
         settled = _finish_observation_settlement(app_id, record_id, attempt)
         if settled is not None:
           log_settled(attempt)
-          if (attempt.get("action_input") or {}).get("action") == "submit":
-            # The server-signed settlement resumed: bind as its first pass would have.
-            pull_set_approval.bind_opened(db, app_id, record_id, settled.get("url"), settled.get("number"))
           return response("settled", settled, "The observed outcome is saved.")
         if not _observation_unapplied(record, attempt):
           return response("changed", record, "The saved settlement no longer matches the ledger.", attempt)
@@ -3584,13 +3586,14 @@ async def observe_contribution_publication(
         contribution_runtime.personal_attempt_path(app_id, record_id),
         json.dumps(settled_attempt, ensure_ascii=False, separators=(",", ":")),
       )
+      if (attempt.get("action_input") or {}).get("action") == "submit":
+        # A lost submit response settled: bind its set card row to the pull request GitHub shows, while the
+        # signed receipt still stands, so a failed binding is retried by the next observation.
+        pull_set_approval.bind_opened(db, app_id, record_id, proof["result"]["url"], proof["result"]["number"])
       saved = _finish_observation_settlement(app_id, record_id, settled_attempt)
       if saved is None:
         return response("changed", current, "The settlement changed before its ledger write.", attempt)
       log_settled(attempt)
-      if (attempt.get("action_input") or {}).get("action") == "submit":
-        # A lost submit response settled: bind its set card row to the pull request GitHub shows.
-        pull_set_approval.bind_opened(db, app_id, record_id, proof["result"]["url"], proof["result"]["number"])
       return response("settled", saved, "The exact publication outcome is saved.")
 
 

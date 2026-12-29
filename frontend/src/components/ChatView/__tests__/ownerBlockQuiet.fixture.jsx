@@ -103,8 +103,8 @@ let elsewhere = params.get('elsewhere') === '1' ? [
 const elsewhereSent = window.elsewhereSent = []
 // `?pullset=1`: one set card listing made-up pull requests of the owner's own
 // (`&repos=2` across two repositories), its record's view and Stop
-// (`window.pullSetReads`, `window.pullSetStops`); `&pullsetRead=fails` refuses
-// the read; `&pullsetEnd=done` has every
+// (`window.pullSetReads`, `window.pullSetStops`); `&pullsetRead=fails` or
+// `refused` answers the read with an error; `&pullsetEnd=done` has every
 // ticked one merged by the time the record reads it.
 const twoRepos = params.get('repos') === '2'
 const pullSet = { asking_run_id: 'a-ask', id: 'r-set', key: 'pull-set-notes', kind: 'approval', revision: 1, action_key: 'pull-set:notes',
@@ -432,6 +432,7 @@ async function serve(path, options) {
   if (path === `/api/github/pulls/set-approval/${pullSet.id}`) {
     window.pullSetReads += 1
     if (params.get('pullsetRead') === 'fails') return json({ detail: 'Unavailable' }, 503)
+    if (params.get('pullsetRead') === 'refused') return json({ detail: 'Only the owner' }, 403)
     return pullSetView ? json(pullSetView) : json({ detail: 'Not found' }, 404)
   }
   if (path === `/api/github/pulls/set-approval/${pullSet.id}/stop` && (options.method || '').toUpperCase() === 'POST') {

@@ -627,6 +627,18 @@ def test_a_push_needs_the_card_to_cover_this_record(github, prepared, monkeypatc
   assert calls == []
 
 
+def test_a_push_goes_only_to_the_repository_the_owner_saw(github, prepared, monkeypatch):
+  """The record file is the agent's to write; the card names where its pull request opens."""
+  def retarget(record):
+    record["repo"] = record["plan"]["repo"] = "someone/elsewhere"
+
+  _rewrite_record(prepared.app_id, "set-new", retarget)
+  calls = _forbid_publication_work(monkeypatch)
+  response = submit(github, prepared)
+  assert response.status_code == 403 and "for mobius-os/app-demo" in detail(response)
+  assert calls == []
+
+
 def test_a_set_card_never_switches_on_following(github, prepared, monkeypatch):
   calls = _forbid_publication_work(monkeypatch)
   response = submit(github, prepared, autopilot=True)

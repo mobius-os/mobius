@@ -144,7 +144,7 @@ export function PullSetRecord({ entry, textId }) {
     api.github.pullSet(request.id)
       .then(response => jsonOrThrow(response, 'Could not read the set card'))
       .then(result => { if (live) setView(result) })
-      .catch(() => { if (live) setUnread(true) })
+      .catch(error => { if (live) setUnread(error?.status !== 403) })
     return () => { live = false }
   }, [approved, request.id])
   const stop = async () => {
@@ -161,7 +161,8 @@ export function PullSetRecord({ entry, textId }) {
   const sent = Array.isArray(entry.answer?.rows) ? entry.answer.rows : []
   const rows = view?.rows || rowsOf(request).map(row => ({ ...row, ticked: approved && sent.includes(row.id) }))
   const many = manyRepos(rows)
-  // Its state unread, the approval may still stand: Stop stays offered.
+  // Its state unread, the approval may still stand: Stop stays offered,
+  // except to someone the server says may not read it.
   const mayBeLive = view ? view.live : unread
   return (
     <div className="pull-set pull-set--record">

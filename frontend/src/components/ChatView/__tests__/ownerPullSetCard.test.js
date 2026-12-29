@@ -154,6 +154,15 @@ test('Stop works even when the state of the card cannot be read', { skip }, asyn
   })
 })
 
+test('someone who may not read the card is offered no Stop', { skip }, async () => {
+  await withPage({ viewport: { width: 390, height: 844 }, mobile: true, query: '&pullsetRead=refused' }, async page => {
+    await press(true, approve(page))
+    await page.waitForFunction(() => window.pullSetReads === 1, null, { timeout: 10000 })
+    await settled(page)
+    assert.equal(await record(page).getByRole('button', { name: 'Stop' }).count(), 0)
+  })
+})
+
 test('a card whose pull requests all merged shows that it ended', { skip }, async () => {
   await withPage({ viewport: { width: 390, height: 844 }, mobile: true, query: '&pullsetEnd=done' }, async page => {
     await press(true, card(page).getByRole('checkbox', { name: /Link every entry to its guide/ }))

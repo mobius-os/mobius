@@ -338,10 +338,22 @@ async def _open_row(repo: str, number: int, actor_id: str) -> dict:
           "changes": sheets._pull_changes(pull)}
 
 
-async def _prepared_row(db: Session, record_id: str) -> dict:
-  from app import fs_locks
+def _new_pull_repo(record: dict) -> str | None:
+  """The repository a prepared new pull request opens in, or None when the record is not one the card can list.
+  One rule for the row the owner is shown and for the record later sent."""
   from app.github_contribution_git import _validate_repo_slug
   from app.contribution_errors import ContributionSubmitError
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  if record.get("type") != "pr" or plan.get("action") != "pr" or isinstance(plan.get("stack"), dict):
+    return None
+  try:
+    return _validate_repo_slug(plan.get("repo") or record.get("repo"))
+  except ContributionSubmitError:
+    return None
+
+
+async def _prepared_row(db: Session, record_id: str) -> dict:
+  from app import fs_locks
   from app.routes import contribution_owner_grants as sheets
   from app.routes import github as publication
   app = sheets._contribute_install(db)
@@ -351,14 +363,10 @@ async def _prepared_row(db: Session, record_id: str) -> dict:
     except HTTPException as exc:
       raise HTTPException(404, f"No prepared pull request {record_id} in Contribute. Nothing was asked.") from exc
   plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
-  if (record.get("type") != "pr" or record.get("status") != "prepared" or plan.get("action") != "pr"
-      or isinstance(plan.get("stack"), dict)):
+  repo = _new_pull_repo(record)
+  if repo is None or record.get("status") != "prepared":
     raise HTTPException(409, f"Contribute record {record_id} is not a prepared new pull request. Name an open "
                              "pull request by its repo and number. Nothing was asked.")
-  try:
-    repo = _validate_repo_slug(plan.get("repo") or record.get("repo"))
-  except ContributionSubmitError as exc:
-    raise HTTPException(409, f"Contribute record {record_id} names no repository. Nothing was asked.") from exc
   return {"repo": repo, "number": None, "title": _title(record.get("title")),
           "changes": sheets._stat_changes(plan.get("diff_stat")), "app_id": app.id, "record_id": record_id}
 
@@ -519,7 +527,8 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
   ``record`` is the frozen record the publication route binds its claim to
   (its expected_record), so what is checked here is what is sent. The caller
   is this conversation's live top-level agent; the card covers the pull
-  request: for a new one, the row naming this exact record, not opened yet;
+  request: for a new one, the row naming this exact record, not opened yet,
+  and still going to the repository that row showed the owner;
   for an update, the row whose pull request the record updates. The record's
   review is all clear for its exact head and diff, and the connected account
   is the card's. Returns ``{id, row}`` for the caller's audit.
@@ -538,6 +547,8 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
                                "Nothing was sent.")
     covered = _require_covered(db, card, row, lambda other: _row_for_record(other, app_id, record_id) is not None,
                                f"Contribute record {record_id}")
+    if str(_new_pull_repo(record)).lower() != row["repo"].lower():
+      raise HTTPException(403, f"The owner approved this prepared pull request for {row['repo']}. Nothing was sent.")
   else:
     try:
       repo, number, _head_repository, _branch = publication._prepared_existing_pr_target(record)
