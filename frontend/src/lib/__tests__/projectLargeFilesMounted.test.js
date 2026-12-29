@@ -34,6 +34,20 @@ test('typing past the size of a long file keeps its table open', { skip }, async
   assert.equal(await page.getByLabel('Column 2 heading').inputValue(), 'loaves baked today')
 })
 
+test('unsaved typing in a long table comes back as text, not as one input per cell, after another file was edited', { skip }, async () => {
+  const page = await open({ show: 'editor', width: 1000, text: 'plan.csv', chars: WINDOW_CHARS + 5, beside: 'short.txt' })
+  await edit(page).click()
+  await page.locator('.cm-line').first().click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' baked today')
+  await page.evaluate(() => window.showFile('notes/short.txt'))
+  await edit(page).click()
+  await page.locator('.cm-line', { hasText: 'Plant beans.' }).waitFor()
+  await page.evaluate(() => window.showFile('notes/plan.csv'))
+  await page.locator('.cm-line', { hasText: 'day,loaves baked today' }).waitFor()
+  assert.equal(await page.locator('.project-sheet').count(), 0)
+})
+
 test('a long file can be edited, and one too long to edit says so', { skip }, async () => {
   const page = await show('plan.md', WINDOW_CHARS + 5)
   await press(page, 'Code')
@@ -44,4 +58,6 @@ test('a long file can be edited, and one too long to edit says so', { skip }, as
   const huge = await show('plan.md', 2 * 1024 * 1024 + 1)
   await huge.getByText('This file is too large to edit here.', { exact: false }).waitFor()
   assert.equal(await edit(huge).count(), 0)
+  await press(huge, 'Code')
+  await huge.getByText(/It is too large to edit here\. Download to see all of it\.$/).waitFor()
 })

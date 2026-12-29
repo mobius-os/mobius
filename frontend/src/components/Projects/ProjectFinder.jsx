@@ -771,11 +771,12 @@ export default function ProjectFinder({
   const viewCount = Number(previewable) + Number(fileKind === 'text') + Number(!!gitStatus?.available)
   // The table and the live preview are for smaller files. A view being edited in
   // keeps what it opened with, though: swapped mid-word, it would close under
-  // the person typing.
-  const editorView = editing ? `${selected} ${fileView}` : ''
+  // the person typing. Until a newly shown file has loaded, the text here is
+  // the last one's, so it says nothing about this one.
+  const editorView = editing && loaded ? `${selected} ${fileView}` : ''
   const [openedView, setOpenedView] = useState({ view: '', windowed: false })
   if (openedView.view !== editorView) setOpenedView({ view: editorView, windowed })
-  const plainView = editing && openedView.view === editorView ? openedView.windowed : windowed
+  const plainView = editorView && openedView.view === editorView ? openedView.windowed : windowed
   const csvRows = useMemo(
     () => (fileKind === 'text' && csvLike && !plainView ? parseProjectCsv(content) : []),
     [content, csvLike, fileKind, plainView],
@@ -1929,7 +1930,7 @@ export default function ProjectFinder({
                       <p className="project-source-editor__scroll-hint">Scroll sideways to see long lines</p>
                       {windowed && (
                         <p className="project-finder__notice" role="status">
-                          Large file — showing lines 1–{codeWindow.shownLines.toLocaleString()} of {codeWindow.totalLines.toLocaleString()}. {readOnly || tooLargeToEdit ? 'Download' : 'Edit or download'} to see all of it.
+                          Large file — showing lines 1–{codeWindow.shownLines.toLocaleString()} of {codeWindow.totalLines.toLocaleString()}. {tooLargeToEdit ? 'It is too large to edit here. ' : ''}{readOnly || tooLargeToEdit ? 'Download' : 'Edit or download'} to see all of it.
                         </p>
                       )}
                       <div className={`project-finder__code-body${windowed || codeLike ? ' project-finder__code-body--numbered' : ''}`}>
