@@ -578,7 +578,6 @@
   "tests/test_restart_util.py": 17.1,
   "tests/test_retired_chat_contribution_routes.py": 4.9,
   "tests/test_retired_provider_sessions.py": 1.8,
-  "tests/test_reviewer_automation.py": 2.9,
   "tests/test_rolldown_limits.py": 2.1,
   "tests/test_route_commits_off_loop.py": 3.6,
   "tests/test_route_crash_logging.py": 0.5,

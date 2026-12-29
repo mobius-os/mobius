@@ -94,7 +94,6 @@ generated_files_router = _load("generated_files")
 media_router = _load("media")
 github_router = _load("github")
 github_access_router = _load("github_access")
-reviewer_router = _load("reviewer")
 contribution_reviews_router = _load("contribution_reviews")
 owner_grants_router = _load("contribution_owner_grants")
 pull_snapshot_router = _load("contribution_pull_snapshot")
@@ -185,7 +184,6 @@ __all__ = [
   "media_router",
   "github_router",
   "github_access_router",
-  "reviewer_router",
   "contribution_reviews_router",
   "owner_grants_router",
   "pull_snapshot_router",

@@ -1241,12 +1241,11 @@ if __name__ == "__main__":
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delegated", [False, True])
 @pytest.mark.parametrize("browser_guest", [False, True])
-async def test_reviewer_comment_policy_service_inherits_only_the_callers_lineage(
+async def test_policy_service_inherits_only_the_callers_lineage(
   db, auth, monkeypatch, delegated, browser_guest,
 ):
   from app.browser_access import BrowserLineage
   from app.deps import get_principal
-  from app.routes.reviewer import _reviewer_validate_comment
   from tests.browser_access_fixtures import link_grant
 
   browser = None
@@ -1270,10 +1269,15 @@ print(json.dumps({"body": request["body"]}))
     return environment
 
   monkeypatch.setattr(app_services, "service_environment", capture_environment)
-  result = await _reviewer_validate_comment(
-    db, target.id, "test comment", "a" * 40, principal=get_principal(token, db),
+  principal = get_principal(token, db)
+  owner = db.query(models.Owner).one()
+  actor = app_services.request_actor(
+    db, principal, target if principal.app_id is not None else None,
   )
-  assert result == "test comment"
+  result = await app_services.invoke_policy(
+    target, owner, "policy/check", {"body": "test comment"}, actor=actor,
+  )
+  assert result == {"body": "test comment"}
   assert len(tokens) == 1
   _assert_service_lineage(db, tokens[0], delegated=delegated)
   assert auth_tokens.decode_access_token(tokens[0]).get("browser_grant") == (
