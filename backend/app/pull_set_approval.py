@@ -415,12 +415,14 @@ async def ask(db: Session, principal, body: PullSetAsk) -> dict:
 # ---- Merging -------------------------------------------------------------------
 
 _OPINIONS = ('query($id:ID!,$after:String){node(id:$id){... on PullRequest {latestOpinionatedReviews(first:100, '
-             'after:$after){pageInfo{hasNextPage endCursor} nodes{state author{login} commit{oid}}}}}}')
+             'after:$after){pageInfo{hasNextPage endCursor} nodes{state author{login} '
+             'authorCanPushToRepository commit{oid}}}}}}')
 OPINION_PAGES = 10
 
 
 def review_opinions(gh, cwd, pr_id: str) -> list[dict]:
-  """Each reviewer's latest approval or change request (comments never replace one), read to the last page.
+  """Each reviewer's latest approval or change request (comments never replace one), read to the last page, and
+  whether they may write to the repository: anyone on GitHub can approve a public pull request.
 
   Raises HTTPException when GitHub cannot answer in full: a review not read
   could be the change request that must stop a merge.
@@ -439,6 +441,7 @@ def review_opinions(gh, cwd, pr_id: str) -> list[dict]:
     if not isinstance(result, dict) or result.get("errors") or not isinstance(nodes, list) or not isinstance(paging, dict):
       raise HTTPException(409, REVIEWS_UNREADABLE)
     found += [{"by": str((node.get("author") or {}).get("login") or "").lower(), "state": node.get("state"),
+               "writer": node.get("authorCanPushToRepository") is True,
                "commit": (node.get("commit") or {}).get("oid")} for node in nodes if isinstance(node, dict)]
     cursor = paging.get("endCursor")
     if paging.get("hasNextPage") is not True:
@@ -449,8 +452,8 @@ def review_opinions(gh, cwd, pr_id: str) -> list[dict]:
 
 
 def _require_reviewed_head(repo: str, number: int, head_sha: str, *, approval_needed: bool) -> None:
-  """No reviewer's latest review asks for changes and, without this chat's all-clear, another account approved
-  exactly ``head_sha``."""
+  """No reviewer's latest review asks for changes and, without this chat's all-clear, another account
+  that may write to the repository approved exactly ``head_sha``."""
   from app.routes import contribution_reviews as routes
   pull = _read(f"repos/{repo}/pulls/{number}")
   actor = _read("user")
@@ -461,7 +464,7 @@ def _require_reviewed_head(repo: str, number: int, head_sha: str, *, approval_ne
     raise HTTPException(403, CHANGES_REQUESTED)
   me = str(actor.get("login") or "").lower()
   if approval_needed and not any(opinion["state"] == "APPROVED" and opinion["commit"] == head_sha
-                                 and opinion["by"] and opinion["by"] != me for opinion in opinions):
+                                 and opinion["writer"] and opinion["by"] and opinion["by"] != me for opinion in opinions):
     raise HTTPException(403, NOT_REVIEWED)
 
 
@@ -469,7 +472,7 @@ async def merge_conditions(db: Session, principal, body) -> tuple[dict, object]:
   """What a merge under a set card needs, read from GitHub on the exact head: the cited-message conditions (own
   pull request, every check passed, and for a pull request in this conversation's review run its independent
   all-clear on this head and the live base), no outstanding change request, and outside such a run an approval
-  of this exact head by another account. Returns the run evidence ({} outside a run) and the account id."""
+  of this exact head by another account with write access. Returns the run evidence ({} outside a run) and the account id."""
   from app.routes import contribution_reviews as routes
   evidence, actor_id = await routes._cited_conditions(db, principal, "merge", body)
   await asyncio.to_thread(_require_reviewed_head, body.repo, body.number, body.head_sha,

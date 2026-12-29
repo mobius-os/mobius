@@ -461,7 +461,7 @@ add `"set_card": "<id>"` beside `action` and `payload` in step 1 for
 replace the other cards or a cited message: closing, draft or ready, reviews,
 replies, verdicts, repairs and following keep their own approvals. A merge
 still needs green checks on the exact head and a passing review of that head
-(an approval by another account, or this conversation's all-clear) with no
+(an approval by another account with write access, or this conversation's all-clear) with no
 outstanding change request; a push needs the prepared change's review all
 clear for its exact head and diff.
 

@@ -77,8 +77,8 @@ class FakeGitHub:
     return {"actor_id": self.user["id"], "author_id": pull["user"]["id"], "base_sha": BASE,
             "checks": self.checks if action == "merge" else None}
 
-  def approve(self, by="reviewer", commit=SHA, state="APPROVED"):
-    self.opinions.append({"by": by, "state": state, "commit": commit})
+  def approve(self, by="reviewer", commit=SHA, state="APPROVED", writer=True):
+    self.opinions.append({"by": by, "state": state, "commit": commit, "writer": writer})
 
 
 @pytest.fixture
@@ -472,6 +472,8 @@ def test_a_merge_needs_an_approval_of_the_exact_head_by_another_account(github):
   assert response.status_code == 403 and detail(response) == cards.NOT_REVIEWED
   github.gh.approve(by="reviewer", commit="d" * 40)  # a review of another version
   assert detail(step(github, "merge", 17, card_id)) == cards.NOT_REVIEWED
+  github.gh.approve(by="passer-by", writer=False)  # anyone on GitHub can approve a public pull request
+  assert detail(step(github, "merge", 17, card_id)) == cards.NOT_REVIEWED
   assert github.gh.merges == []
 
 
@@ -545,6 +547,21 @@ def test_in_this_conversations_review_run_its_all_clear_is_needed(github, monkey
   assert detail(step(github, "merge", 17, card_id)) == cards.CHANGES_REQUESTED
   github.gh.opinions.clear()
   assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_a_reviewers_write_access_is_read_from_github():
+  asked = []
+
+  def gh(_cwd, *args):
+    asked.append(" ".join(args))
+    nodes = [{"state": "APPROVED", "author": {"login": name}, "commit": {"oid": SHA}, **access} for name, access in (
+      ("maintainer", {"authorCanPushToRepository": True}), ("passer-by", {"authorCanPushToRepository": False}),
+      ("unsaid", {}))]
+    return SimpleNamespace(stdout=__import__("json").dumps({"data": {"node": {"latestOpinionatedReviews": {
+      "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}))
+
+  assert [o["writer"] for o in cards.review_opinions(gh, None, "PR_1")] == [True, False, False]
+  assert "authorCanPushToRepository" in asked[0]
 
 
 def test_unreadable_reviews_fail_closed():

@@ -57,13 +57,13 @@ export function tickedRows(entry) {
   return Array.isArray(drafted) ? ids.filter(id => drafted.includes(id)) : ids
 }
 
-function CardHead({ request, textId }) {
+function CardHead({ request, textId, answered = false }) {
   const copy = pullSetCopy(request)
   return (
     <>
       <div className="qcard__header">{APPROVAL_LABEL}</div>
       <div className="qcard__text" id={textId}>{request.prompt}</div>
-      {copy.untick && <div className="owner-requests__context">{copy.untick}</div>}
+      {!answered && copy.untick && <div className="owner-requests__context">{copy.untick}</div>}
     </>
   )
 }
@@ -135,6 +135,7 @@ export function PullSetRecord({ entry, textId }) {
   const { request } = entry
   const approved = (entry.answer?.selected || []).includes(approvingOption(request)?.id)
   const [view, setView] = useState(null)
+  const [unread, setUnread] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [stopError, setStopError] = useState('')
   useEffect(() => {
@@ -143,7 +144,7 @@ export function PullSetRecord({ entry, textId }) {
     api.github.pullSet(request.id)
       .then(response => jsonOrThrow(response, 'Could not read the set card'))
       .then(result => { if (live) setView(result) })
-      .catch(() => {})
+      .catch(() => { if (live) setUnread(true) })
     return () => { live = false }
   }, [approved, request.id])
   const stop = async () => {
@@ -160,9 +161,11 @@ export function PullSetRecord({ entry, textId }) {
   const sent = Array.isArray(entry.answer?.rows) ? entry.answer.rows : []
   const rows = view?.rows || rowsOf(request).map(row => ({ ...row, ticked: approved && sent.includes(row.id) }))
   const many = manyRepos(rows)
+  // Its state unread, the approval may still stand: Stop stays offered.
+  const mayBeLive = view ? view.live : unread
   return (
     <div className="pull-set pull-set--record">
-      <CardHead request={request} textId={textId} />
+      <CardHead request={request} textId={textId} answered />
       <ul className="pull-set__rows" aria-labelledby={textId}>
         {rows.map(row => (
           <li key={row.id} className={`pull-set__row${row.ticked ? '' : ' pull-set__row--out'}`}>
@@ -176,13 +179,14 @@ export function PullSetRecord({ entry, textId }) {
           </li>
         ))}
       </ul>
-      {approved ? <CardTerms request={request} /> : <div className="owner-requests__context">You chose Not now.</div>}
+      {!approved && <div className="owner-requests__context">You chose Not now.</div>}
+      {approved && view?.live !== false && <CardTerms request={request} />}
       {view && !view.live && (ENDED_NOTES[view.ended] || view.ended_text) && (
         <div className="owner-requests__context pull-set__ended" role="status">{ENDED_NOTES[view.ended] || view.ended_text}</div>
       )}
-      {view?.live && (
+      {mayBeLive && (
         <div className="owner-requests__foot">
-          <span className="owner-requests__context pull-set__live">Approved. Ends after 7 days at most.</span>
+          <span className="owner-requests__context pull-set__live">Approved.</span>
           <button type="button" className="qcard__submit pull-set__stop" disabled={stopping} onClick={stop}>
             {stopping ? 'Stopping…' : 'Stop'}
           </button>

@@ -94,11 +94,14 @@ for (const [device, viewport, mobile] of DEVICES) {
         const rows = await record(page).locator('.pull-set__row').evaluateAll(list => list.map(row => row.querySelector('.pull-set__state').innerText))
         assert.deepEqual(rows, ['Open', 'Left out', 'Not open yet'])
         assert.equal(await page.evaluate(() => window.pullSetReads), 1)
+        assert.match(await record(page).innerText(), /Ends when all are merged or closed, or after 7 days\./)
+        assert.doesNotMatch(await record(page).innerText(), /Untick/, 'an answered card has nothing left to untick')
         await shot(page, `set-card-${device}-${look}-approved.png`)
         await press(mobile, record(page).getByRole('button', { name: 'Stop' }))
         await page.waitForSelector('.owner-requests--record .pull-set__ended', { timeout: 10000 })
         await settled(page)
         assert.match(await record(page).innerText(), /Stopped\. Nothing more happens under this approval\./)
+        assert.doesNotMatch(await record(page).innerText(), /This allows|Ends when/, 'an ended card allows nothing')
         assert.equal(await record(page).getByRole('button', { name: 'Stop' }).count(), 0)
         assert.equal(await page.evaluate(() => [window.pullSetStops, window.pullSetReads]).then(String), '1,1')
         await shot(page, `set-card-${device}-${look}-ended.png`)
@@ -137,6 +140,17 @@ test('the keyboard ticks a row and Not now sends no rows', { skip }, async () =>
     assert.deepEqual(sent[0].answers, [{ request_id: 'r-set', revision: 1, selected: ['1'] }])
     assert.match(await record(page).innerText(), /You chose Not now\./)
     assert.equal(await page.evaluate(() => window.pullSetReads), 0, 'a declined card reads nothing')
+  })
+})
+
+test('Stop works even when the state of the card cannot be read', { skip }, async () => {
+  await withPage({ viewport: { width: 390, height: 844 }, mobile: true, query: '&pullsetRead=fails' }, async page => {
+    await press(true, approve(page))
+    const stop = record(page).getByRole('button', { name: 'Stop' })
+    await stop.waitFor({ timeout: 10000 })
+    await press(true, stop)
+    await page.waitForSelector('.owner-requests--record .pull-set__ended', { timeout: 10000 })
+    assert.match(await record(page).innerText(), /Stopped\. Nothing more happens under this approval\./)
   })
 })
 
