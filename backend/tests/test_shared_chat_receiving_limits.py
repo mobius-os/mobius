@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+import time
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -53,6 +55,13 @@ def cheap_inbox(monkeypatch):
   monkeypatch.setattr(identity, "resolve_handle_hosts", nobody)
 
 
+@pytest.fixture
+def same_minute(monkeypatch):
+  """Every request counts, however long a busy machine takes to send them."""
+  now = time.time()
+  monkeypatch.setattr("limits.storage.memory.time", SimpleNamespace(time=lambda: now))
+
+
 _INVITE = {"format": "mobius-chat-invite-v1", "from_handle": "@ana",
            "invite_url": "https://ana.example/join-chat#" + "S" * 43}
 LIMITED = [
@@ -77,7 +86,7 @@ def _cases():
 
 
 @pytest.mark.parametrize("limiter,endpoint,method,path,body,limit", list(_cases()))
-def test_every_declared_limit_answers_429(cheap_inbox, limiter, endpoint, method, path, body, limit):
+def test_every_declared_limit_answers_429(cheap_inbox, same_minute, limiter, endpoint, method, path, body, limit):
   """Spread requests so only the limit under test can fill: a new visitor
   before their own share fills, and (for the overall limit) a new link before
   the link's fills. Then the next request, from a fresh visitor, is 429."""
@@ -117,7 +126,9 @@ def test_every_declared_limit_answers_429(cheap_inbox, limiter, endpoint, method
 
 
 @pytest.mark.parametrize("name,limiter,endpoint,method,path,body", LIMITED, ids=[case[0] for case in LIMITED])
-def test_one_flooding_visitor_locks_nobody_else_out(cheap_inbox, name, limiter, endpoint, method, path, body):
+def test_one_flooding_visitor_locks_nobody_else_out(
+  cheap_inbox, same_minute, name, limiter, endpoint, method, path, body,
+):
   """Requests refused by a visitor's own limit take nothing from the link's
   or everybody's allowance, however many are sent."""
   flood = max(item.limit.amount for item in _limits(limiter, endpoint))
