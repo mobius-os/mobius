@@ -313,7 +313,7 @@ def test_a_guest_row_is_not_owner_typed_and_its_release_is_not_owner_input():
 def test_a_paused_turn_resumes_with_a_guests_message(db, chat):
   from app.continuations import continuation_protocol_source, undelivered_input
   run = models.ChatRun(id="parked-run", chat_id=chat.id, status="interrupted", provider_execution_admitted=False)
-  db.add(run)
+  db.add_all([run, models.ChatShare(chat_id=chat.id), models.ChatShareMember(id="m", chat_id=chat.id, handle="@alice")])
   transcript_rows.replace_all(db, chat, [
     {"role": "user", "content": "Owner asks for the report", "cid": "o1", "ts": 1},
     {"role": "user", "content": "Alice adds: include March", "cid": "g1", "ts": 2,

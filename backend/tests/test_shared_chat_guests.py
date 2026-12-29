@@ -395,18 +395,39 @@ def _remove(member_id):
     chat_shares.remove(other, other.get(models.ChatShareMember, member_id))
 
 
+def _sign_out_everywhere(_member_id):
+  with SessionLocal() as other:
+    other.query(models.Owner).first().token_epoch += 1
+    other.commit()
+
+
 @pytest.mark.parametrize("busy", [True, False])
-def test_a_message_on_its_way_when_its_sender_is_removed_is_refused(client, chat, db, guest, monkeypatch, busy):
+@pytest.mark.parametrize("end_access", [_remove, _sign_out_everywhere])
+@pytest.mark.parametrize("moment", ["before it is saved", "while it is being saved"])
+def test_a_message_on_its_way_when_its_senders_access_ends_is_refused(
+  client, chat, db, guest, monkeypatch, busy, end_access, moment,
+):
   """The route let it in; only the commit that would save it can be sure."""
   if busy:
     monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
-  settings = chats_stream._selected_settings_for_send
+  ended = []
 
-  async def removed_meanwhile(*args):
-    _remove(guest["member"])
-    return await settings(*args)
+  def end_once():
+    if not ended:
+      ended.append(True)
+      end_access(guest["member"])
 
-  monkeypatch.setattr(chats_stream, "_selected_settings_for_send", removed_meanwhile)
+  if moment == "before it is saved":
+    settings = chats_stream._selected_settings_for_send
+
+    async def meanwhile(*args):
+      end_once()
+      return await settings(*args)
+
+    monkeypatch.setattr(chats_stream, "_selected_settings_for_send", meanwhile)
+  else:
+    stamp = chat_writer._stamp_sender  # the writer has read the chat, and written nothing yet
+    monkeypatch.setattr(chat_writer, "_stamp_sender", lambda *args: (end_once(), stamp(*args)))
   sent = client.post(f"/api/chats/{chat.id}/messages", headers=guest["headers"],
                      json={"content": "too late", "cid": str(uuid.uuid4())})
   assert sent.status_code == 401 and sent.json()["detail"] == chat_shares.ACCESS_ENDED
@@ -414,6 +435,10 @@ def test_a_message_on_its_way_when_its_sender_is_removed_is_refused(client, chat
   stored = db.get(models.Chat, chat.id)
   assert not stored.pending_messages and transcript_rows.read_all(db, stored) == []
   assert db.query(models.ChatRun).filter_by(chat_id=chat.id).count() == 0
+  # The refusal left nothing locked: the owner's next message is saved.
+  get_writer().submit(AppendPending(
+    chat_id=chat.id, run_token="", owner_input=True, user_msg={"role": "user", "content": "next", "ts": 1, "cid": "next"},
+  )).result(timeout=5)
 
 
 def test_a_queued_message_never_starts_a_turn_once_its_sender_is_removed(chat, db, guest):
@@ -431,6 +456,52 @@ def test_a_queued_message_never_starts_a_turn_once_its_sender_is_removed(chat, d
   assert [row["cid"] for row in promoted["promoted"]["_messages"]] == ["owners"]
   db.expire_all()
   assert not db.get(models.Chat, chat.id).pending_messages
+
+
+def test_a_removed_persons_paused_turn_does_not_bring_their_message_back(chat, db, guest):
+  """A turn put off for low memory never reached the agent; going on with it
+  carries the message it was for, but not that of someone removed since."""
+  from app.continuations import undelivered_input
+  member = db.get(models.ChatShareMember, guest["member"])
+  get_writer().submit(StartTurn(
+    chat_id=chat.id, run_token="put-off", author={"role": "guest", "handle": member.handle, "member": member.id},
+    user_msg={"role": "user", "content": "do this", "ts": 1, "cid": "hers"},
+  )).result(timeout=5)
+  db.expire_all()
+  run = db.get(models.ChatRun, "put-off")
+  run.status, run.provider_execution_admitted = "resume_pending", False
+  db.commit()
+  assert [row["content"] for row in undelivered_input(db, chat, run)] == ["do this"]
+  _remove(guest["member"])
+  db.expire_all()
+  assert undelivered_input(db, chat, run) == []
+
+
+def test_someone_invited_back_keeps_the_message_they_had_waiting(client, chat, db, guest):
+  member = db.get(models.ChatShareMember, guest["member"])
+  get_writer().submit(AppendPending(
+    chat_id=chat.id, run_token="", author={"role": "guest", "handle": member.handle, "member": member.id},
+    user_msg={"role": "user", "content": "still waiting", "ts": 1, "cid": "hers"},
+  )).result(timeout=5)
+  _sign_out_everywhere(member.id)
+  db.expire_all()
+  chat_shares.issue_join_link(db, member)
+  db.commit()
+  promoted = get_writer().submit(PromotePending(chat_id=chat.id, run_token="next")).result(timeout=5)
+  assert [row["content"] for row in promoted["promoted"]["_messages"]] == ["still waiting"]
+
+
+def test_a_used_invitation_never_renews_access_that_ended(client, auth, chat, db, guest):
+  member = db.get(models.ChatShareMember, guest["member"])
+  key = "k" * 32
+  assert _join(client, guest["secret"], key=key).status_code == 200  # a lost answer, asked again
+  member.pass_expires_at = now_naive_utc() - timedelta(seconds=1)
+  db.commit()
+  assert _join(client, guest["secret"], key=key).status_code == 410
+  again = client.post(f"/api/chat-shares/{chat.id}/people/{member.id}/join-link", headers=auth).json()
+  assert _join(client, _secret(again), key="n" * 32).status_code == 200
+  assert _join(client, guest["secret"], key=key).status_code == 410
+  assert _join(client, _secret(again), key="n" * 32).status_code == 200
 
 
 def test_a_guest_answers_nothing_only_the_owner_settles(client, chat, db, guest, monkeypatch):

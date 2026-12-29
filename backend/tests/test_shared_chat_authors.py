@@ -44,6 +44,7 @@ def share(db, chat_id, *, guest="alice", joined=True):
   db.add(models.ChatShare(chat_id=chat_id, owner_handle="olivia"))
   member = models.ChatShareMember(
     id=f"m-{guest}", chat_id=chat_id, handle=f"@{guest}", joined_at=now_naive_utc() if joined else None,
+    pass_owner_epoch=db.query(models.Owner.token_epoch).scalar(),
   )
   db.add(member)
   db.commit()

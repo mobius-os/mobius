@@ -204,9 +204,7 @@ def join(request: Request, body: JoinBody, db: Session = Depends(get_db)):
   owner = db.query(models.Owner).first()
   if owner is None:
     raise HTTPException(410, chat_shares.GONE)
-  member = chat_shares.redeem(db, owner, body.secret, body.key)
-  guest_pass = chat_shares.issue_pass(owner, member)
-  db.commit()
+  member, guest_pass = chat_shares.redeem(db, owner, body.secret, body.key)
   return {"pass": guest_pass, "chat_id": member.chat_id, "handle": member.handle}
 
 

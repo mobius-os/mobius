@@ -129,8 +129,6 @@ def row(message: Any) -> Any:
   if not isinstance(message, dict):
     return message
   shown = {key: value for key, value in message.items() if key in ROW_FIELDS}
-  if isinstance(shown.get("_messages"), list):
-    shown["_messages"] = rows(shown["_messages"])
   for key in ("owner_answers", "owner_unanswered"):
     if isinstance(shown.get(key), list):
       shown[key] = _questions(shown[key])
@@ -149,6 +147,16 @@ def row(message: Any) -> Any:
     shown["content"] = ""
     if message.get("kind") not in _CONTINUATIONS:
       shown["hidden"] = True
+      shown.pop("attachments", None)
+  if isinstance(shown.get("_messages"), list):
+    # A turn's combined row repeats what its rows say, so it is rebuilt from
+    # them as a guest reads them.
+    shown["_messages"] = rows(shown["_messages"])
+    said = [part for part in shown["_messages"] if not part.get("hidden")]
+    shown["content"] = "\n".join(part["content"] for part in said if part.get("content"))
+    shown.pop("attachments", None)
+    if files := [file for part in said for file in part.get("attachments") or []]:
+      shown["attachments"] = files
   return shown
 
 

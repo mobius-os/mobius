@@ -3880,7 +3880,6 @@ class ChatWriterActor:
     if chat is None:
       raise _PersistFailed("StartTurn: chat not found or deleted")
     from app.chat_waits import wait_result_message_blocker
-    _require_guest_access(db, chat, cmd.author)
     from app.goal_dependencies import dependency_result_message_blocker
     if dependency_result_message_blocker(db, cmd.chat_id, cmd.user_msg):
       raise _PersistFailed("StartTurn: dependency result is no longer receivable")
@@ -4155,6 +4154,7 @@ class ChatWriterActor:
       self._remember_admitted_owner_model_use(
         db, (coerce_agent_settings(chat.agent_settings_json) or {}).get("model"),
       )
+    _require_guest_access(db, chat, cmd.author)
     if not _commit_or_rollback(db):
       raise _PersistFailed("StartTurn did not persist")
     if goal_id is not None:
@@ -5218,7 +5218,6 @@ class ChatWriterActor:
     chat = _active_chat(db, cmd.chat_id)
     if chat is None:
       raise _PersistFailed("AppendPending: chat not found or deleted")
-    _require_guest_access(db, chat, cmd.author)
     pending = list(chat.pending_messages or [])
     from app.goal_dependencies import dependency_result_message_blocker
     if dependency_result_message_blocker(db, cmd.chat_id, cmd.user_msg) in {
@@ -5320,6 +5319,7 @@ class ChatWriterActor:
     chat_archive.restore_on_accepted_input(
       chat, cmd.restore_archived, typed=not applied and is_owner_typed(new_msg),
     )
+    _require_guest_access(db, chat, cmd.author)
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendPending did not persist")
     if edit_mode_turned_on:
@@ -8121,10 +8121,12 @@ def _require_browser_grant(db, grant_id: str | None) -> None:
 
 def _require_guest_access(db, chat: models.Chat, author: dict | None) -> None:
   """Refuse a shared chat's guest whose access ended after the route let their
-  request in: only the commit that accepts a message can be sure."""
+  request in. Called last before the commit that accepts their message."""
   if not _from_chat_guest(author):
     return
   from app.chat_shares import AccessEnded, guest_may_enter
+  db.flush()  # Takes the write lock, so no removal lands before the commit.
+  db.expire_all()
   if not guest_may_enter(db, chat, author["member"]):
     raise AccessEnded()
 

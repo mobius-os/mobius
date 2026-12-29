@@ -305,6 +305,7 @@ def undelivered_input(db, chat, superseded_run) -> list[dict]:
   Empty when the superseded run had started.
   """
   from app import models, transcript_rows
+  from app.chat_shares import may_still_run
 
   if superseded_run is None or superseded_run.provider_execution_admitted is not False:
     return []
@@ -313,8 +314,10 @@ def undelivered_input(db, chat, superseded_run) -> list[dict]:
   for _seq, row in transcript_rows.reverse_iter(db, chat):
     if row.get("role") == "user":
       # A person's row: the owner's, or a shared chat's guest's (a person
-      # too, so their words resume as well).
-      if row.get("content") and (not_owner_speech_label(row) is None or _is_guest_row(row)):
+      # too, so their words resume as well, unless they were removed).
+      if row.get("content") and (
+        not_owner_speech_label(row) is None or (_is_guest_row(row) and may_still_run(db, chat, row))
+      ):
         carried.append(row)
       continue
     run_id = assistant_message_run_id(row.get("id"))

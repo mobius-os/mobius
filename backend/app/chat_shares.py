@@ -115,24 +115,34 @@ def live_shared_ids(db: Session) -> set[str]:
   return {row[0] for row in linked} | {row[0] for row in peopled}
 
 
-def guest_may_enter(db: Session, chat: models.Chat, member_id: str | None) -> bool:
-  """Whether this guest may still use this chat: still in it, it still live
-  and still shareable. Every guest request and open stream asks this, and the
-  chat writer again as it accepts their message or starts a queued one."""
+def _in_chat(db: Session, chat: models.Chat, member_id: str | None) -> models.ChatShareMember | None:
+  """This member, joined or invited, while they, the chat and its sharing stand."""
   member = db.get(models.ChatShareMember, member_id) if member_id else None
-  return (
-    member is not None and member.chat_id == chat.id and member.removed_at is None
-    and member.joined_at is not None
-    and db.get(models.ChatShare, chat.id) is not None
-    and refusal(db, chat) is None
-  )
+  if (
+    member is None or member.chat_id != chat.id or member.removed_at is not None
+    or db.get(models.ChatShare, chat.id) is None or refusal(db, chat) is not None
+  ):
+    return None
+  return member
+
+
+def _owner_epoch(db: Session) -> int:
+  return db.query(models.Owner.token_epoch).scalar()
+
+
+def guest_may_enter(db: Session, chat: models.Chat, member_id: str | None) -> bool:
+  """Whether this guest may still use this chat: joined, still in it, and not
+  signed out by the owner since. Every guest request and open stream asks
+  this, and the chat writer again as it accepts their message."""
+  member = _in_chat(db, chat, member_id)
+  return member is not None and member.joined_at is not None and member.pass_owner_epoch == _owner_epoch(db)
 
 
 def may_still_run(db: Session, chat: models.Chat, row: dict) -> bool:
-  """Whether a queued row may start a turn: anyone's but that of a guest who
-  may no longer enter."""
+  """Whether a saved row may still reach the agent: anyone's but a removed
+  guest's. Someone invited again keeps what they had waiting."""
   mark = chat_authors.of(row)
-  return mark is None or mark["role"] != "guest" or guest_may_enter(db, chat, mark["member"])
+  return mark is None or mark["role"] != "guest" or _in_chat(db, chat, mark["member"]) is not None
 
 
 def issue_pass(owner: models.Owner, member: models.ChatShareMember) -> str:
@@ -151,7 +161,7 @@ def has_pass(db: Session, member: models.ChatShareMember) -> bool:
   not run out, and the owner has not signed out everywhere since."""
   return (
     member.pass_expires_at is not None and member.pass_expires_at > now_naive_utc()
-    and member.pass_owner_epoch == db.query(models.Owner.token_epoch).scalar()
+    and member.pass_owner_epoch == _owner_epoch(db)
   )
 
 
@@ -196,7 +206,8 @@ def invite(db: Session, chat: models.Chat, handle: str, *,
 
 
 def issue_invitation(db: Session, member: models.ChatShareMember) -> str:
-  """A fresh one-use secret for a member. Earlier unused ones are revoked.
+  """A fresh one-use secret for a member. Earlier unused ones are revoked, and
+  a used one no longer answers its key again (``redeem``).
   Someone who joined by link holds their pass in one browser tab, so a new
   link is their only way back; a person whose own Möbius joined still has
   theirs there and is refused, until it ends. The caller commits."""
@@ -211,6 +222,9 @@ def issue_invitation(db: Session, member: models.ChatShareMember) -> str:
     models.ChatShareInvite.consumed_at.is_(None),
     models.ChatShareInvite.revoked_at.is_(None),
   ).update({models.ChatShareInvite.revoked_at: now}, synchronize_session=False)
+  db.query(models.ChatShareInvite).filter(
+    models.ChatShareInvite.member_id == member.id, models.ChatShareInvite.redeem_key_hash.isnot(None),
+  ).update({models.ChatShareInvite.redeem_key_hash: None}, synchronize_session=False)
   secret = secrets.token_urlsafe(32)
   db.add(models.ChatShareInvite(
     id=str(uuid.uuid4()), chat_id=member.chat_id, member_id=member.id,
@@ -246,12 +260,14 @@ def live_invitation(db: Session, secret: str) -> models.ChatShareInvite | None:
   return row
 
 
-def redeem(db: Session, owner: models.Owner, secret: str, key: str | None) -> models.ChatShareMember:
-  """Spend an invitation and mark its member joined; commits.
+def redeem(
+  db: Session, owner: models.Owner, secret: str, key: str | None,
+) -> tuple[models.ChatShareMember, str]:
+  """Spend an invitation, mark its member joined and give their pass; commits.
 
   ``key`` is saved by the invitee before the first try: presenting the same
-  key again for a spent invitation returns the same member (a lost answer),
-  under the same owner sign-in epoch. Anything else is ``GONE``.
+  key again for a spent invitation answers the same member again (a lost
+  answer) while their access lasts. Anything else is ``GONE``.
   """
   digest = _digest(secret)
   row = db.query(models.ChatShareInvite).filter(models.ChatShareInvite.token_hash == digest).first()
@@ -264,9 +280,11 @@ def redeem(db: Session, owner: models.Owner, secret: str, key: str | None) -> mo
       and secrets.compare_digest(row.redeem_key_hash, key_hash)
       and row.owner_epoch == owner.token_epoch
       and member is not None and member.removed_at is None and member.joined_at is not None
-      and chat is not None and refusal(db, chat) is None
+      and has_pass(db, member) and chat is not None and refusal(db, chat) is None
     ):
-      return member
+      guest_pass = issue_pass(owner, member)
+      db.commit()
+      return member, guest_pass
     raise HTTPException(410, GONE)
   live = live_invitation(db, secret)
   if live is None:
@@ -286,8 +304,9 @@ def redeem(db: Session, owner: models.Owner, secret: str, key: str | None) -> mo
     raise HTTPException(410, GONE)
   member = db.get(models.ChatShareMember, live.member_id)
   member.joined_at = member.joined_at or now
+  guest_pass = issue_pass(owner, member)
   db.commit()
-  return member
+  return member, guest_pass
 
 
 def end_guest_sessions(db: Session, chat_id: str, member_ids: list[str] | None = None) -> int:

@@ -17,7 +17,7 @@ import pytest
 
 from app import guest_responses, models, transcript_rows
 from app.broadcast import create_broadcast
-from app.chat_writer import create_chat
+from app.chat_writer import AppendPending, PromotePending, create_chat, get_writer
 from app.deps import guest_routes
 from app.main import app
 from app.routes import chats_stream
@@ -157,6 +157,21 @@ def test_rows_the_platform_wrote_for_the_agent_keep_no_words():
   assert guest_responses.row(person) == {"role": "user", "ts": 1, "cid": "c", "content": "Hello"}
 
 
+def test_a_turn_starting_from_the_queue_brings_a_guest_no_agents_words(chat, db, guest):
+  member = db.get(models.ChatShareMember, guest["member"])
+  alice = {"role": "guest", "handle": member.handle, "member": member.id}
+  for cid, author in (("AGENT-WORDS", None), ("hello", alice)):
+    get_writer().submit(AppendPending(chat_id=chat.id, run_token="", author=author, user_msg={
+      "role": "user", "content": cid, "ts": 1, "cid": cid, "attachments": [{"name": f"{cid}.pdf"}],
+    })).result(timeout=5)
+  message = get_writer().submit(PromotePending(chat_id=chat.id, run_token="next")).result(timeout=5)["promoted"]
+  assert "AGENT-WORDS" in message["content"]
+  shown = guest_responses.Stream().event({"type": "queued_turn_starting", "ts": 1, "message": message})["message"]
+  assert shown["content"] == "hello" and shown["attachments"] == [{"name": "hello.pdf"}]
+  assert [(row["content"], bool(row.get("hidden"))) for row in shown["_messages"]] == [("", True), ("hello", False)]
+  assert "AGENT-WORDS.pdf" not in json.dumps(shown)
+
+
 def test_every_field_of_a_chat_read_is_decided_for_guests(client, auth, chat, guest):
   decided = guest_responses.CHAT_FIELDS | guest_responses.CHAT_WITHHELD
   assert not guest_responses.CHAT_FIELDS & guest_responses.CHAT_WITHHELD
@@ -200,8 +215,9 @@ def test_a_guests_stream_carries_the_reply_but_not_what_it_cost(client, auth, pr
     {"type": "open_item", "itemKind": "chat", "itemId": "other-peer"},
     {"type": "owner_requests_changed", **requests.owner_projection(db, private)},
     {"type": "queued_turn_starting", "ts": 9, "message": {
-      "role": "user", "content": "Next", "cid": "n", "_run_token": "token-1", "_messages": [
-        {"role": "user", "content": "Carrier for the agent only", "hidden": True, "_command_text": "secret words"}]}},
+      "role": "user", "content": "Carrier for the agent only\nNext", "cid": "n", "_run_token": "token-1", "_messages": [
+        {"role": "user", "content": "Carrier for the agent only", "hidden": True, "_command_text": "secret words"},
+        {"role": "user", "content": "Next", "cid": "n"}]}},
     {"type": "done", "cost_usd": 0.4321, "run_ended_ts": 5},
   ):
     live.publish(event)
@@ -217,7 +233,8 @@ def test_a_guests_stream_carries_the_reply_but_not_what_it_cost(client, auth, pr
   assert by_type["text"]["content"] == "Here is the draft."
   assert [request["key"] for request in by_type["owner_requests_changed"]["requests"]] == ["tone"]
   assert by_type["queued_turn_starting"]["message"] == {
-    "role": "user", "content": "Next", "cid": "n", "_messages": [{"role": "user", "content": "", "hidden": True}],
+    "role": "user", "content": "Next", "cid": "n", "_messages": [
+      {"role": "user", "content": "", "hidden": True}, {"role": "user", "content": "Next", "cid": "n"}],
   }
   assert by_type["done"] == {"type": "done", "run_ended_ts": 5}
 
