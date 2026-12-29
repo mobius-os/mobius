@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { ColorTheme, Desktop, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
@@ -42,6 +42,7 @@ import useHelperAgents from './useHelperAgents.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import CustomizationPage from './CustomizationPage.jsx'
 import ScheduledTasksSummary, { ScheduledTasksPage } from './ScheduledTasks.jsx'
+import { DevicesStatus, DevicesSummary, SharedMobiusSummary } from './DevicesSummary.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -56,15 +57,22 @@ import './SettingsView.css'
 import './SettingsPage.css'
 
 const MobiusLogo = PROVIDER_INFO.mobius?.Logo
+// Visited rarely, so loaded only when opened.
+const DevicesPage = lazy(() => import('./DevicesPage.jsx'))
+const SharedMobiusPage = lazy(() => import('./SharedMobiusPage.jsx'))
 // The detail pages that are not providers; every other detailPage value is a provider id.
 const SHARED_FOLDERS_PAGE = 'shared-folders'
 const CUSTOMIZATION_PAGE = 'customization'
 const SCHEDULED_PAGE = 'scheduled'
+// The owner's own: a shared-browser guest neither sees nor opens them.
+const DEVICES_PAGE = 'devices'
+const SHARED_MOBIUS_PAGE = 'shared-mobius'
 // The key list; each key's page (`key:<name>`, '' for a new key) returns here.
 const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
 // Opened from the account page; its back arrow returns there.
 const CREDITS_PAGE = 'credits'
+const OWNER_PAGES = new Set([MOBIUS_ACCOUNT_PAGE, CREDITS_PAGE, DEVICES_PAGE, SHARED_MOBIUS_PAGE])
 
 // The connected providers the AI providers list shows, and so may reorder.
 function listedConnectedProviders(configuredProviders) {
@@ -265,10 +273,12 @@ export default function SettingsView({
   const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
   const customizationOpen = detailPage === CUSTOMIZATION_PAGE
   const scheduledOpen = detailPage === SCHEDULED_PAGE
+  const devicesOpen = detailPage === DEVICES_PAGE
+  const sharedMobiusOpen = detailPage === SHARED_MOBIUS_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
   const creditsOpen = detailPage === CREDITS_PAGE
   const keysOpen = detailPage === KEYS_PAGE
-  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || scheduledOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
+  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || scheduledOpen || devicesOpen || sharedMobiusOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
   // One wallet for the account page's Credits row and the Credits page: read
   // once per visit, and a checkout keeps being watched across the two pages.
   const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
@@ -426,7 +436,7 @@ export default function SettingsView({
   }, [])
 
   const openDetailPage = useCallback((page) => {
-    if ((page === MOBIUS_ACCOUNT_PAGE || page === CREDITS_PAGE) && !showOwnerAccounts) return
+    if (OWNER_PAGES.has(page) && !showOwnerAccounts) return
     // An app's models are managed in the app, so Settings has no page for them.
     if (isAppProvider(page)) return
     // Remember who was connected when the page opened, so a provider that
@@ -934,6 +944,16 @@ export default function SettingsView({
   } else if (scheduledOpen) {
     subhead = <SettingsSubhead title="Scheduled tasks" onBack={closeDetailPage} />
     detailBody = <ScheduledTasksPage />
+  } else if (devicesOpen) {
+    subhead = <SettingsSubhead title="Devices" status={<DevicesStatus />} onBack={closeDetailPage} />
+    detailBody = <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}><DevicesPage active={active} /></Suspense>
+  } else if (sharedMobiusOpen) {
+    subhead = <SettingsSubhead title="Shared Möbius" onBack={closeDetailPage} />
+    detailBody = (
+      <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}>
+        <SharedMobiusPage active={active} onLinkAccount={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
+      </Suspense>
+    )
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
@@ -1085,6 +1105,7 @@ export default function SettingsView({
               focusRef={(node) => setSetupFocusRef('google', node)}
               attention={attentionSection === 'google'}
             />
+            <SharedMobiusSummary onOpen={() => openDetailPage(SHARED_MOBIUS_PAGE)} />
           </div>
         </section>}
 
@@ -1171,6 +1192,7 @@ export default function SettingsView({
           <div className="settings-list">
             <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
             <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
+            {showOwnerAccounts && <DevicesSummary onOpen={() => openDetailPage(DEVICES_PAGE)} />}
             {showOwnerAccounts && <ScheduledTasksSummary onOpen={() => openDetailPage(SCHEDULED_PAGE)} />}
           </div>
         </section>

@@ -1,0 +1,76 @@
+/* Settings › Devices and Shared Möbius. The pages are built from the shared
+   Settings blocks (SettingsPage.css); this file adds only what they lack: a
+   copyable command, live output, and the details under an expanded row. */
+
+.devices-command { display: grid; gap: 6px; min-width: 0; }
+.devices-command__row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.devices-command__text,
+.devices-output {
+  box-sizing: border-box;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px/1.5 var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+[data-theme="light"] .devices-command__text,
+[data-theme="light"] .devices-output { background: var(--bg); }
+.devices-command__text { flex: 1; max-height: 96px; overflow: auto; cursor: text; user-select: all; -webkit-user-select: all; }
+.devices-command__row > .settings__btn { flex: none; align-self: center; }
+.devices-output { max-height: 220px; overflow: auto; color: color-mix(in srgb, var(--text) 86%, var(--muted)); }
+
+/* An expanded row's details: blocks one under another, each with a quiet
+   title, separated by space rather than more lines. */
+.devices-details { display: grid; gap: 18px; padding: 2px 16px 16px 62px; }
+.devices-block { display: grid; gap: 8px; min-width: 0; }
+.devices-block__title { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.35; }
+.devices-block__text { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
+.devices-block__text--warning { color: var(--warning-text, var(--warning)); }
+.devices-block__text--error { color: var(--danger-text, var(--danger)); }
+.devices-block__line { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.devices-block__line > :first-child { min-width: 0; }
+.devices-label { display: block; overflow: hidden; color: var(--text); font: 600 12px/1.4 var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); text-overflow: ellipsis; white-space: nowrap; }
+
+/* Finished commands: one line each; Output opens its page under it. */
+.devices-history { display: grid; margin: 0; padding: 0; list-style: none; }
+.devices-history > li { display: grid; gap: 8px; padding: 8px 0; }
+.devices-history > li + li { border-top: 1px solid var(--border); }
+.devices-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+/* A row whose name is being edited, and the add and grant forms. */
+.devices-form { display: grid; gap: 12px; }
+.devices-form__line { display: flex; align-items: flex-end; gap: 8px; }
+.devices-form__line > .settings-field { flex: 1; }
+.devices-form__check { display: flex; align-items: flex-start; gap: 9px; color: var(--text); font-size: 13px; line-height: 1.4; cursor: pointer; }
+.devices-form__check input { width: 16px; height: 16px; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
+.devices-form__check small { display: block; color: var(--muted); font-size: 12.5px; }
+.devices-form textarea.settings-input { min-height: 72px; resize: vertical; font: 12px/1.5 var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); }
+
+/* The two-way choice (Mac or Linux / Windows; By @handle / Paste command). */
+.devices-choice { display: inline-flex; gap: 2px; width: fit-content; padding: 3px; border: 1px solid var(--border); border-radius: 9px; }
+.devices-choice button { min-height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: 500 13px var(--font); cursor: pointer; }
+.devices-choice button[aria-pressed="true"] { background: var(--surface-2); color: var(--text); }
+.devices-choice button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* A row's trailing Full access switch reads as one control with its label. */
+.devices-switch { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; }
+
+/* A device's name and status stay whole beside a badge: they wrap, never clip. */
+.devices-row > .settings-item .settings-item__title { white-space: normal; overflow-wrap: anywhere; }
+
+@container settings (max-width: 400px) {
+  .devices-details { padding: 2px 14px 14px; }
+  .devices-command__row,
+  .devices-form__line { flex-direction: column; align-items: stretch; }
+  .devices-command__row > .settings__btn,
+  .devices-form__line > .settings__btn { min-height: 44px; width: 100%; }
+}
+
+@supports (-webkit-touch-callout: none) {
+  .devices-form .settings-input { font-size: 16px; }
+}

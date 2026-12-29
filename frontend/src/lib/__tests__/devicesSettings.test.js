@@ -1,0 +1,90 @@
+// Settings › Devices and Shared Möbius in Chromium, over made-up data
+// (devicesSettings.fixture.jsx): the owner's overview rows and their badges,
+// a shared-browser guest who never sees or reads them, the deep links, the
+// lists polled only while their page is open, and a confirmed Stop.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mountedFixture } from './mountedFixture.mjs'
+
+const { skip, open: openFixture } = await mountedFixture('devicesSettings.fixture.jsx')
+const PHONE = { viewport: { width: 390, height: 844 } }
+
+// The whole Settings screen is a lot for Vite to prepare the first time, so
+// the first page may open a second time once its modules are ready.
+let prepared = false
+function open(query, context) {
+  if (prepared) return openFixture(query, context)
+  prepared = true
+  return openFixture(query, context).catch(() => openFixture(query, context))
+}
+
+const connectReads = page => page.evaluate(() => window.__requests.filter(request => request.includes('/api/connect/')))
+const row = (page, title) => page.locator('.settings-item', { has: page.locator('.settings-item__title', { hasText: new RegExp(`^${title}$`) }) })
+
+test("the owner's overview counts devices and people, and badges what needs them", { skip }, async () => {
+  const page = await open({}, PHONE)
+  const devices = row(page, 'Devices')
+  const shared = row(page, 'Shared Möbius')
+  await devices.getByText('4 computers · 2 online').waitFor()
+  await shared.getByText('2 people have access · 2 shared with you').waitFor()
+  assert.equal(await devices.locator('.settings-badge').textContent(), '1 needs you')
+  assert.equal(await shared.locator('.settings-badge').textContent(), '1 needs you')
+  // Each opens a page, so neither carries an arrow.
+  assert.equal(await devices.locator('.settings-item__chevron').count(), 0)
+  assert.equal(await shared.locator('.settings-item__chevron').count(), 0)
+})
+
+test('a shared-browser guest sees neither row and reads none of their lists', { skip }, async () => {
+  const page = await open({ guest: 1 }, PHONE)
+  await page.getByText('Colors and layout').waitFor()
+  assert.equal(await row(page, 'Devices').count(), 0)
+  assert.equal(await row(page, 'Shared Möbius').count(), 0)
+  // Only the guest's own sign-in reaches the Connect routes.
+  assert.deepEqual(await connectReads(page), ['POST /api/connect/browser-access/session'])
+})
+
+test('a deep link opens Devices, and leaving it stops its polling', { skip }, async () => {
+  const page = await open({ settings: 'devices' })
+  await page.getByRole('heading', { name: 'Devices' }).waitFor()
+  await page.getByRole('heading', { name: 'Your computers' }).waitFor()
+  await page.getByRole('heading', { name: 'Can control this Möbius' }).waitFor()
+  await page.waitForTimeout(2000)
+  const hostReads = async () => (await connectReads(page)).filter(request => request === 'GET /api/connect/hosts').length
+  assert.ok(await hostReads() >= 2, 'a running command is polled while the page is open')
+
+  await page.getByRole('button', { name: 'Settings' }).first().click()
+  await row(page, 'Devices').waitFor()
+  await page.waitForTimeout(500)
+  const left = await hostReads()
+  await page.waitForTimeout(4000)
+  assert.equal(await hostReads(), left)
+})
+
+test('the Shared Möbius row opens its page, and so does its deep link', { skip }, async () => {
+  const page = await open({}, PHONE)
+  await row(page, 'Shared Möbius').click()
+  await page.getByRole('heading', { name: 'Shared Möbius' }).waitFor()
+  await page.getByRole('heading', { name: 'People with access' }).waitFor()
+  await page.getByRole('heading', { name: 'Shared with me' }).waitFor()
+
+  const linked = await open({ settings: 'shared-mobius' }, PHONE)
+  await linked.getByRole('heading', { name: 'Shared Möbius' }).waitFor()
+  await linked.getByText('morgan-demo').waitFor()
+})
+
+test('Stop runs only once the owner confirms it', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  await page.getByRole('button', { name: /Studio workstation/ }).click()
+  const cancels = async () => (await connectReads(page)).filter(request => request.endsWith('/commands/c_build/cancel'))
+
+  await page.getByRole('button', { name: 'Stop', exact: true }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Stop this command?' })
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await dialog.waitFor({ state: 'detached' })
+  assert.deepEqual(await cancels(), [])
+
+  await page.getByRole('button', { name: 'Stop', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Stop', exact: true }).click()
+  await dialog.waitFor({ state: 'detached' })
+  assert.deepEqual(await cancels(), ['POST /api/connect/hosts/h_0000000000000001/commands/c_build/cancel'])
+})

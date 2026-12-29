@@ -1639,7 +1639,7 @@ def test_old_transport_is_rejected_but_keeps_the_update_path(client, auth):
   )
 
   assert response.status_code == 426
-  assert "Update it in Connect" in response.json()["detail"]
+  assert "Update it in Settings › Devices" in response.json()["detail"]
   public = client.get("/api/connect/hosts", headers=auth).json()["hosts"][0]
   assert public["online"] is False
   assert public["runner_protocol"] == 3

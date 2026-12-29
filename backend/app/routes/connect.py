@@ -1430,7 +1430,7 @@ async def exec_on_host(
       409,
       f"{host.get('name') or 'That machine'} is busy with another command, "
       "and its Connect runner runs one command at a time. Wait for it to "
-      "finish, stop it in Connect, or update the runner to run commands "
+      "finish, stop it in Settings › Devices, or update the runner to run commands "
       "in parallel.",
       "host_busy",
     )
@@ -1709,7 +1709,7 @@ class StreamInventory(BaseModel):
 def _unsupported_runner() -> HTTPException:
   return HTTPException(
     status_code=426,
-    detail="This Connect runner is no longer supported. Update it in Connect.",
+    detail="This Connect runner is no longer supported. Update it in Settings › Devices.",
   )
 
 

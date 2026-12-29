@@ -277,14 +277,8 @@ def _live_sent(secret: str) -> dict | None:
   return None
 
 
-def _machine_manager(db: Session) -> tuple[str, str | None]:
-  """Where offers are handled: the installed app the owner allowed to manage
-  paired computers (the oldest if several may), as `" in <name>"` for a
-  sentence and its address, or nothing when no app may."""
-  app = db.query(models.App).filter(
-    models.App.connect_manage.is_(True), models.App.deleted_at.is_(None),
-  ).order_by(models.App.id.asc()).first()
-  return (f" in {app.name}", f"/shell/?app={app.id}") if app is not None else ("", None)
+# Settings › Devices is where the owner answers and revokes offers.
+DEVICES_TARGET = "/shell/?settings=devices"
 
 
 # -- granter ---------------------------------------------------------------
@@ -296,14 +290,14 @@ async def send_offer(
   owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
   db: Session = Depends(get_db),
 ):
-  """Offer @handle control of this Möbius; they accept in their Connect."""
+  """Offer @handle control of this Möbius; they accept in their Settings › Devices."""
   handle = clean_handle(body.handle)
   if not handle:
     raise HTTPException(400, "Enter a Möbius @handle, like @alex.")
   sender = await owner_handle(db, owner)
   if not sender:
     raise HTTPException(
-      409, "Choose your @handle in Möbius · You before offering access by handle.",
+      409, "Choose your @handle in Settings › Accounts › Möbius before offering access by handle.",
     )
   if handle == sender:
     raise HTTPException(400, "That’s your own @handle.")
@@ -365,7 +359,7 @@ async def send_offer(
         _save("sent", current)
     return _sent_view(current or {**record, "status": "withdrawn"}, now)
   if unconfirmed is not None:
-    # It may be waiting in their Connect; it stays listed so it can be withdrawn.
+    # It may be waiting in their Settings › Devices; it stays listed so it can be withdrawn.
     response.status_code = 202
     return _sent_view(record, now)
   message = f"Couldn’t deliver the offer to @{handle}’s Möbius."
@@ -550,12 +544,12 @@ async def redeem_offer(request: Request, body: OfferRedeem, db: Session = Depend
       raise HTTPException(410, GONE)
   finally:
     _redeeming.discard(offer_id)
-  where, target = _machine_manager(db)
   await notify_owner_async(
     db, owner_id,
     title=f"@{record['handle']} can now control this Möbius",
-    body=f"They accepted your offer of access. Revoke it any time{where}.",
-    source_type="system", source_id=offer_id, target=target, tag=f"connect-offer:{offer_id}",
+    body="They accepted your access offer. Revoke it any time in Settings › Devices.",
+    source_type="system", source_id=offer_id,
+    target=DEVICES_TARGET, tag=f"connect-offer:{offer_id}",
   )
   return {"status": "connected"}
 
@@ -639,13 +633,12 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
     _admit_sender(handle, now)
     _save("received", record)
   access = "full access" if details.agent else "command access"
-  where, target = _machine_manager(db)
   await notify_owner_async(
     db, owner_id,
     title=f"@{handle} offered you access to their Möbius",
-    body=f"Accept it{where} to add it to your machines ({access}).",
+    body=f"Accept in Settings › Devices to add it to your machines ({access}).",
     source_type="system", source_id=record["id"],
-    target=target, tag=f"connect-offer:{record['id']}",
+    target=DEVICES_TARGET, tag=f"connect-offer:{record['id']}",
   )
   return {"status": "received"}
 

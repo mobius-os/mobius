@@ -59,8 +59,9 @@ _OPEN_ITEM_KINDS = frozenset({"app", "chat"})
 # The ids mirror frontend/src/lib/settingsSections.js (pinned by
 # tests/test_notify_open_item.py).
 _SETTINGS_SECTIONS = frozenset({
-  "ai-providers", "background-agents", "customization", "github", "google", "keys",
-  "models", "mobius-account", "mobius-models", "updates",
+  "ai-providers", "background-agents", "customization", "devices", "github",
+  "google", "keys", "models", "mobius-account", "mobius-models",
+  "shared-mobius", "updates",
 })
 _OPEN_ITEM_PLACEMENTS = frozenset({"beside-source", "with-source", "with-focus"})
 _OPEN_ITEM_ACTIVATIONS = frozenset({"background", "foreground"})
