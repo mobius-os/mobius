@@ -6,8 +6,9 @@ browser: the server builds every field the page receives from this
 allow-list, and anything not named here never leaves the server.
 
 Shown: each visible user message's words (without the server's upload
-manifest) and its author's @handle, each reply's prose (its ``text`` blocks
-only), and the images a shown message displays from the chat's own media.
+manifest) and its author's @handle, each reply's prose (``reply_view``, the
+rule a guest's view follows too), and the images that prose displays from the
+chat's own media.
 
 Never shown, by construction: thinking, tool calls and output, errors,
 files and paths, queued messages, owner requests and their answers, hidden
@@ -29,18 +30,9 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app import chat_authors, models, transcript_rows
+from app import chat_authors, models, reply_view, transcript_rows
 from app.chat_message_content import strip_upload_augmentation
 from app.timeutil import now_naive_utc
-
-IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-               ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif"}
-_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}"
-
-
-def _media_ref(chat_id: str) -> re.Pattern[str]:
-  """A markdown image or link to one of this chat's own media files."""
-  return re.compile(rf"/api/chats/{re.escape(chat_id)}/media/({_NAME})")
 
 
 def link_token(link_id: str) -> str:
@@ -97,33 +89,11 @@ def _with_public_images(chat_id: str, text: str, token: str) -> str:
   other ``/api/`` address stays as written and needs the owner's sign-in."""
   def public(match: re.Match) -> str:
     name = match.group(1)
-    if Path(name).suffix.lower() not in IMAGE_TYPES:
+    if Path(name).suffix.lower() not in reply_view.IMAGE_TYPES:
       return match.group(0)
     return f"/api/public-chats/{token}/media/{name}"
 
-  return _media_ref(chat_id).sub(public, text)
-
-
-def _reply_text(row: dict) -> str:
-  """The reply's prose. What it wrote before and after a tool call are
-  paragraphs of their own, as the chat shows them."""
-  blocks = row.get("blocks")
-  if isinstance(blocks, list):
-    parts = (
-      block["content"].strip() for block in blocks
-      if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("content"), str)
-    )
-    return "\n\n".join(part for part in parts if part)
-  content = row.get("content")
-  return content.strip() if isinstance(content, str) else ""
-
-
-def _agent_prose(row: dict) -> str:
-  """A shown reply's text, the only text public images are taken from; empty
-  for any other row."""
-  if row.get("role") != "assistant" or row.get("kind") is not None or row.get("hidden"):
-    return ""
-  return _reply_text(row)
+  return reply_view.media_ref(chat_id).sub(public, text)
 
 
 def project(db: Session, share: models.ChatShare, token: str) -> dict:
@@ -152,7 +122,7 @@ def project(db: Session, share: models.ChatShare, token: str) -> dict:
       else:
         author = owner
     elif row.get("role") == "assistant":
-      text, author = _agent_prose(row), None
+      text, author = reply_view.prose(row), None
     else:
       continue
     if not text:
@@ -168,22 +138,3 @@ def project(db: Session, share: models.ChatShare, token: str) -> dict:
       "author": author, "text": text,
     })
   return {"title": chat.title or "Chat", "messages": messages}
-
-
-def shown_image(db: Session, share: models.ChatShare, name: str) -> Path | None:
-  """The file of an image a shown message displays, else None."""
-  if not re.fullmatch(_NAME, name) or Path(name).suffix.lower() not in IMAGE_TYPES:
-    return None
-  # The images the page shows are the ones the agent's prose links (project).
-  chat = db.get(models.Chat, share.chat_id)
-  linked = _media_ref(share.chat_id)
-  if not any(match.group(1) == name
-             for row in transcript_rows.iterate(db, chat) if isinstance(row, dict)
-             for match in linked.finditer(_agent_prose(row))):
-    return None
-  from app.config import get_settings
-  base = (Path(get_settings().data_dir) / "chats" / share.chat_id / "media").resolve()
-  path = (base / name).resolve()
-  if path.parent != base or not path.is_file():
-    return None
-  return path

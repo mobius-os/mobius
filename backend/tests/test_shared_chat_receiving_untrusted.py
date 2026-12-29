@@ -27,14 +27,12 @@ CHAT = "host-chat-1"
   ("POST", "/chat/stop"),
   ("GET", f"/chats/{CHAT}"),
   ("GET", f"/chats/{CHAT}/stream"),
-  ("GET", f"/chats/{CHAT}/tool-output/t1"),
   ("GET", f"/chats/{CHAT}/media/a/b.png"),
   ("GET", f"/chats/{CHAT}/uploads/a.txt"),
   ("POST", f"/chats/{CHAT}/messages"),
   ("POST", f"/chats/{CHAT}/input-requests/answers"),
   ("PATCH", f"/chats/{CHAT}/pending/c1"),
   ("DELETE", f"/chats/{CHAT}/pending/c1"),
-  ("GET", f"/agent-coordination/chats/{CHAT}/history"),
 ])
 def test_the_relay_passes_on_the_chat_only_routes_of_the_accepted_chat(method, suffix):
   assert chat_invites.relay_allowed(method, suffix, CHAT)
@@ -49,6 +47,9 @@ def test_the_relay_passes_on_the_chat_only_routes_of_the_accepted_chat(method, s
   ("DELETE", f"/chats/{CHAT}/uploads/a.txt"),
   ("POST", f"/chats/{CHAT}/input-requests/mute"),
   ("GET", f"/chats/{CHAT}/helpers/h1"),
+  ("GET", f"/chats/{CHAT}/tool-output/t1"),            # the agent's work
+  ("GET", f"/chats/{CHAT}/activity"),
+  ("GET", f"/agent-coordination/chats/{CHAT}/history"),
   ("POST", f"/secure-inputs/{CHAT}/x/submit"),
   ("GET", "/settings/models"),
   ("GET", "/chats"),

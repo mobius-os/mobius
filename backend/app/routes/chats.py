@@ -2617,7 +2617,7 @@ def get_chat_runtime(
 def get_chat_message_sources(
   chat_id: str,
   message_index: int = Query(ge=0),
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """Return one answer's references only after its disclosure is opened."""
@@ -2645,7 +2645,7 @@ def get_chat_activity(
   chat_id: str,
   before: str | None = Query(default=None, max_length=512),
   limit: int = Query(default=50, ge=1, le=100),
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """Page durable peer notes and helper results visible to this exact chat."""
@@ -2654,12 +2654,9 @@ def get_chat_activity(
   require_chat_embed_operation(principal, "chat:read")
   get_active_chat_for_principal(db, chat_id, principal)
   try:
-    page = chat_activity_page(db, chat_id, before=before, limit=limit)
+    return chat_activity_page(db, chat_id, before=before, limit=limit)
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
-  if is_chat_guest(principal):
-    page["events"] = guest_responses.notes(db, chat_id, page["events"])
-  return page
 
 
 @router.get("/{chat_id}/helpers/{task_id}")
@@ -2688,7 +2685,7 @@ def get_chat_activity_detail(
   message_index: int = Query(ge=0),
   start: int = Query(ge=0),
   end: int = Query(gt=0),
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """Return one deliberately expanded historical activity range.
@@ -2770,7 +2767,7 @@ def get_tool_output_by_id(
   chat_id: str,
   tool_use_id: str,
   preview: bool = False,
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ) -> PlainTextResponse:
   """Return a large tool block's bounded preview or exact full text.
@@ -2922,7 +2919,7 @@ def get_thinking_trace_by_id(
   thinking_id: str,
   revision: int = 0,
   preview: bool = False,
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ) -> Response:
   """Return a deferred reasoning preview or explicitly requested full trace."""

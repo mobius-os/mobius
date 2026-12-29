@@ -18,7 +18,7 @@ test('a typed handle becomes one @handle, and blank typing is nothing to send', 
 test('the plain words about what sharing gives stay until the first invitation', () => {
   assert.equal(sheetView({ people: [], link: { on: false, url: null } }).showIntro, true)
   assert.equal(sheetView({ people: [{ id: 'm1', handle: '@alice', kind: 'handle', state: 'invited' }] }).showIntro, false)
-  for (const words of ['read the whole chat', 'write to your agent', 'your subscription', 'files and connected accounts', 'Approvals, keys and restarts stay yours']) {
+  for (const words of ['read what is said in this chat', 'not the steps behind them', 'write to your agent', 'your subscription', 'files and connected accounts', 'Approvals, keys and restarts stay yours']) {
     assert.ok(PEOPLE_INTRO.includes(words), words)
   }
 })

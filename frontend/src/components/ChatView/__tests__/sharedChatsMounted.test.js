@@ -208,7 +208,7 @@ test('the sharing sheet says what sharing gives before the first invitation', { 
     await openSheetFromChatMenu(page)
     const dialog = page.getByRole('dialog', { name: 'Share chat' })
     const text = await dialog.innerText()
-    for (const words of ['read the whole chat', 'write to your agent', 'your subscription', 'connected accounts', 'Approvals, keys and restarts stay yours', 'Everything already in this chat becomes readable by anyone with the link']) {
+    for (const words of ['read what is said in this chat', 'not the steps behind them', 'write to your agent', 'your subscription', 'connected accounts', 'Approvals, keys and restarts stay yours', 'Everything already in this chat becomes readable by anyone with the link']) {
       assert.ok(text.includes(words), `the sheet says: ${words}`)
     }
     assert.equal(await page.locator('.chat .chat-share-sheet').count(), 1, 'opened from the chat, the sheet covers the chat pane')
@@ -222,7 +222,7 @@ test('the sharing sheet says what sharing gives before the first invitation', { 
     await dialog.getByRole('button', { name: 'Invite' }).click()
     await dialog.getByRole('textbox', { name: 'Join link' }).waitFor()
     assert.equal(await dialog.getByRole('textbox', { name: 'Join link' }).inputValue(), 'https://mobius.example/join-chat#join-secret-1')
-    assert.ok(!(await dialog.innerText()).includes('read the whole chat'), 'the explanation steps aside once someone is invited')
+    assert.ok(!(await dialog.innerText()).includes('read what is said in this chat', 'not the steps behind them'), 'the explanation steps aside once someone is invited')
 
     await dialog.getByRole('switch').click()
     await dialog.getByRole('textbox', { name: 'Public link' }).waitFor()
@@ -339,6 +339,62 @@ test('a guest sees the owner’s messages as someone else’s and their own on t
       { author: '@sam', edit: false, cancel: false }, { author: '', edit: true, cancel: true },
     ])
     await shot(page, 'chat-426-guest')
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('a guest is told that the agent worked, never on what', { skip }, async () => {
+  const note = 'I’ll look up the trains first.'
+  const foldOf = page => page.locator('.chat__reply-fold').first()
+  const guest = await open('as=guest&work=1')
+  try {
+    await foldOf(guest.page).waitFor({ timeout: 60000 })
+    await settled(guest.page)
+    assert.equal((await foldOf(guest.page).innerText()).trim(), 'Worked for 2 min')
+    await shot(guest.page, 'work-426-guest')
+    await foldOf(guest.page).getByRole('button').click()
+    await guest.page.getByText(note).waitFor()
+    assert.equal(await guest.page.locator('.chat__reply-fold-body .chat__activity').count(), 0)
+    await shot(guest.page, 'work-426-guest-open')
+    // What this screen can't have, it never asks for.
+    assert.deepEqual(await guest.page.evaluate(() => window.refusedReads || []), [])
+    assert.deepEqual(guest.errors, [])
+  } finally { await guest.context.close() }
+  const owner = await open('chat=trip&work=1')
+  try {
+    await foldOf(owner.page).waitFor({ timeout: 60000 })
+    await settled(owner.page)
+    assert.equal((await foldOf(owner.page).innerText()).trim(), 'Worked for 2 min · 4 steps')
+    await foldOf(owner.page).getByRole('button').click()
+    await owner.page.locator('.chat__reply-fold-body .chat__activity').first().waitFor()
+    await shot(owner.page, 'work-426-owner-open')
+  } finally { await owner.context.close() }
+})
+
+test('a guest watches a reply arrive with one plain line while the agent works', { skip }, async () => {
+  const { context, page, errors } = await open('as=guest&live=1')
+  const lines = () => page.locator('.chat__msg--assistant .chat__activity').evaluateAll(rows => rows.map(row => [
+    row.querySelector('.chat__activity-label-text').textContent, row.classList.contains('chat__activity--running')]))
+  const send = event => page.evaluate(sent => window.chatEvent(sent), event)
+  const answer = 'The 18:41 from Sintra gets you back for dinner.'
+  try {
+    await page.getByText('Which train back on Sunday?').waitFor({ timeout: 60000 })
+    await page.waitForFunction(() => { try { window.chatEvent({ type: 'catch_up_done' }); return true } catch { return false } })
+    await send({ type: 'work', minor: true })
+    await page.getByText('Working', { exact: true }).first().waitFor()
+    await send({ type: 'work' })
+    await send({ type: 'text', content: 'Looking at Sunday’s trains.' })
+    await page.getByText('Looking at Sunday’s trains.').waitFor()
+    await send({ type: 'work' })
+    await page.waitForFunction(() => document.querySelectorAll('.chat__msg--assistant .chat__activity').length === 2)
+    assert.deepEqual(await lines(), [['Worked', false], ['Working', true]])
+    await page.locator('.chat__msg--assistant .chat__activity').last().scrollIntoViewIfNeeded()
+    await page.getByRole('button', { name: /latest/i }).click().catch(() => {})
+    await settled(page)
+    await shot(page, 'work-426-guest-live')
+    await send({ type: 'text', content: answer })
+    await page.getByText(answer).waitFor()
+    await page.waitForFunction(() => !document.querySelector('.chat__msg--assistant .chat__activity--running'))
     assert.deepEqual(errors, [])
   } finally { await context.close() }
 })

@@ -18,7 +18,7 @@ import {
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity } from './activityGrouping.js'
+import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity, listsInReplyLine } from './activityGrouping.js'
 import QuestionCard from './QuestionCard.jsx'
 import LazyKeyQuestionCard from './LazyKeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
@@ -426,7 +426,7 @@ function MsgContentInner({
     )
     const folds = item => item.reply_folded || foldsIntoReplyLine(item)
     const finalEntries = mergeAdjacentCompactActivityEntries(
-      foldPart === 'work' ? operationEntries.filter(({ item }) => folds(item)) : operationEntries,
+      foldPart === 'work' ? operationEntries.filter(({ item }) => listsInReplyLine(item)) : operationEntries,
       { folding: !!foldPart },
     )
     // The rendered tail's entry idx — the anchor for "is this block the tail"

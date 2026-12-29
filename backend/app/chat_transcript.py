@@ -21,7 +21,7 @@ from app.screenshot_steps import SAVED_IMAGE_FIELD, saved_screenshot_file
 from app.tool_sources import normalize_tool_sources
 
 
-_QUESTION_TOOLS = {"AskUserQuestion", "request_user_input"}
+QUESTION_TOOLS = {"AskUserQuestion", "request_user_input"}
 # The removed restart tool, kept so history recorded before restarts were
 # asked through `owner_input` still folds its transport into the card.
 _RESTART_REQUEST_TOOLS = {
@@ -78,7 +78,7 @@ def redundant_interaction_tool_indexes(blocks: list[dict]) -> set[int]:
           owned.add(index)
       tool = block.get("tool")
       family = (
-        "question" if tool in _QUESTION_TOOLS
+        "question" if tool in QUESTION_TOOLS
         else "restart" if tool in _RESTART_REQUEST_TOOLS
         else None
       )

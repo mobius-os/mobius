@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from slowapi import Limiter
 
-from app import chat_public_view, models
+from app import chat_public_view, models, reply_view
 from app.database import SessionLocal
 from app.net_utils import rate_limit_client
 from app.streaming import ClosingStreamingResponse
@@ -109,7 +109,7 @@ async def read_public_chat(request: Request, token: str):
 def _image(token: str, name: str):
   with SessionLocal() as db:
     share = chat_public_view.share_for_token(db, token)
-    return chat_public_view.shown_image(db, share, name) if share is not None else None
+    return reply_view.shown_image(db, share.chat_id, name) if share is not None else None
 
 
 @router.get("/{token}/media/{name}")
@@ -120,7 +120,7 @@ async def read_public_image(request: Request, token: str, name: str):
   path = await asyncio.to_thread(_image, token, name)
   if path is None:
     raise HTTPException(404, GONE, headers=PRIVATE_HEADERS)
-  return FileResponse(str(path), media_type=chat_public_view.IMAGE_TYPES[path.suffix.lower()],
+  return FileResponse(str(path), media_type=reply_view.IMAGE_TYPES[path.suffix.lower()],
                       headers=PRIVATE_HEADERS)
 
 

@@ -2,18 +2,16 @@
 
 The counterpart of ``guest_requests``: a guest's answer is rebuilt from an
 allow-list, never passed on as the owner's would be. One rule decides it: a
-guest reads the conversation (what people and the agent wrote, thinking,
-tool calls and their output, the Goal's plan) and what their screen needs to
-draw it. The owner's own side stays the owner's: what a reply cost, model
-settings, approvals and secret requests, provider threads, and which other
-chats exist. Something another chat told this one is part of the
-conversation; which chat said it is not.
+guest reads what people and the agent say to each other, and what their
+screen needs to draw it. The agent's work (``reply_view``), its Goals, waits,
+helpers and notes, what a reply cost, model settings, approvals and secret
+requests, provider threads and other chats stay the owner's.
 
 - ``CHAT_FIELDS`` / ``CHAT_WITHHELD``: the chat's detail and runtime reads;
-- ``CONVERSATION_EVENTS`` / ``CONTROL_EVENTS`` / ``WITHHELD_EVENTS``: the
-  chat's live stream;
-- ``SYSTEM_EVENTS``: the shell's stream, for this chat;
-- ``ROW_INTERNAL``: a message row's server-side (``_``) fields.
+- ``ROW_FIELDS``: one message;
+- ``CONVERSATION_EVENTS`` / ``CONTROL_EVENTS`` / ``WORK_EVENTS`` /
+  ``WITHHELD_EVENTS``: the chat's live stream;
+- ``SYSTEM_EVENTS``: the shell's stream, for this chat.
 
 A field or event listed nowhere is not sent. The ``WITHHELD`` lists are never
 read here: they make leaving something out a decision, which
@@ -25,7 +23,9 @@ import json
 from typing import Any, Iterable
 
 from fastapi.responses import JSONResponse
-from sqlalchemy.orm import Session
+
+from app import reply_view
+from app.chat_transcript import QUESTION_TOOLS
 
 CHAT_FIELDS = frozenset({
   "id", "title", "updated_at",
@@ -34,38 +34,44 @@ CHAT_FIELDS = frozenset({
   "running", "compacting", "run_id", "run_status", "runtime_revision",
   "active_assistant_message_id", "recovery_run_id", "continuation_wait",
   "has_assistant_turns", "agent_unseen_count", "handoff",
-  "goal", "active_goal_objective",
-  # Already narrowed for a guest where they are built (``questions_only``,
-  # ``expose_session=False``).
+  # Already narrowed for a guest where they are built (``questions_only``).
   "owner_requests", "owner_block_run_id", "owner_requests_version",
-  "waits", "background_helpers",
   "guest_may_stop",
   # How a paused turn's card reads: which provider paused, and whether it
   # continues by itself.
   "provider", "auto_resume_on_limit",
 })
 CHAT_WITHHELD = frozenset({
+  "goal", "active_goal_objective", "waits", "background_helpers",
   "agent_settings_json", "effective_agent_settings", "provider_switch_locked",
   "session_id", "title_locked", "pinned_at", "created_by_app_id", "project", "branch_origin",
   "helper_delegation_id", "helper_parent_chat_id", "helper_status",
 })
 
-# The conversation as it is written: sent whole.
+ROW_FIELDS = frozenset({
+  "role", "id", "cid", "ts", "run_ended_ts", "kind", "hidden", "content", "blocks",
+  "attachments", "media_dimensions", "continuation_reason", "source_work_id",
+  "steered", "provider_batch", "owner_answers", "owner_unanswered", "owner_block_run_id",
+  "answered_during_run",
+  # Server-side fields the chat screen reads: a row's author, the rows a
+  # combined turn was made of, and what tells whether it releases held ones.
+  "_author", "_messages", "_consumed_cids", "_pending_revision",
+  "_owner_input_at", "_initiated_by_app_id", "_browser_grant_id",
+})
+# Why a paused or interrupted reply went on: a line of its own on screen.
+_CONTINUATIONS = frozenset({"continuation", "auto_continuation"})
+
+# What is said, as it is written: sent whole.
 CONVERSATION_EVENTS = frozenset({
-  "stream_snapshot", "catch_up_done", "assistant_identity",
-  "text", "text_final", "text_boundary", "thinking", "thinking_final",
-  "tool_start", "tool_input", "tool_output", "tool_sources", "tool_end",
-  "viewed_image", "generated_file", "skill_loaded",
-  "context_compacting", "context_compacted",
+  "catch_up_done", "assistant_identity",
+  "text", "text_final", "text_boundary", "generated_file",
   "question", "answers_applied", "error",
   "secure_input_request", "secure_input_filled", "secure_input_consuming", "secure_input_settled",
 })
 # What moves the screen along: only these fields.
 CONTROL_EVENTS = {
+  "stream_snapshot": frozenset({"items", "assistant_message_id"}),
   "done": frozenset({"run_ended_ts"}),
-  "task_start": frozenset({"task_id", "tool_use_id", "description", "task_type"}),
-  "task_progress": frozenset({"task_id", "tool_use_id", "last_tool_name"}),
-  "task_done": frozenset({"task_id", "tool_use_id", "status", "summary", "recall", "app_activity"}),
   "queued_turn_starting": frozenset({"ts", "message"}),
   "steered_into_turn": frozenset({
     "messages", "pending_revision", "assistant_message_id", "sealed_items",
@@ -75,9 +81,14 @@ CONTROL_EVENTS = {
   "owner_requests_changed": frozenset({"requests", "hidden", "block_run_id", "requests_version"}),
   "chat_run_started": frozenset({"chatId"}),
   "chat_run_finished": frozenset({"chatId"}),
-  "build_phase": frozenset({"label", "ts"}),
 }
+# A step begins: the guest is told that, not which one (``Stream``).
+WORK_EVENTS = frozenset({"thinking", "tool_start", "context_compacting"})
 WITHHELD_EVENTS = frozenset({
+  # The rest of a step.
+  "thinking_final", "tool_input", "tool_output", "tool_sources", "tool_end",
+  "viewed_image", "skill_loaded", "context_compacted", "build_phase",
+  "task_start", "task_progress", "task_done",
   "context_usage", "session_init",
   # The owner's workspace, not this chat.
   "app_updated", "theme_updated",
@@ -87,19 +98,6 @@ SYSTEM_EVENTS = {
   "chat_run_finished": frozenset({"chatId"}),
   "chat_wait_changed": frozenset({"chatId"}),
 }
-
-# Fields the chat screen reads on a row: its author, the rows a combined turn
-# was made of, and what tells whether it releases held messages.
-ROW_INTERNAL = frozenset({
-  "_author", "_messages", "_consumed_cids", "_pending_revision",
-  "_owner_input_at", "_initiated_by_app_id", "_browser_grant_id",
-})
-
-OTHER_CHAT = "Another chat"
-# The names under which a projection of this chat's own Goal, waits or notes
-# points at a different chat.
-_OTHER_CHAT_IDS = frozenset({"source_chat_id", "source_question_id", "child_chat_id"})
-_OTHER_CHAT_TITLES = frozenset({"source_chat_title"})
 
 
 def questions_only(projection: dict[str, Any]) -> dict[str, Any]:
@@ -117,40 +115,30 @@ def _questions(entries: Iterable[Any]) -> list[dict]:
   ]
 
 
-def _without_other_chats(value: Any) -> Any:
-  """``value`` with every pointer to a different chat unnamed, at any depth."""
-  if isinstance(value, list):
-    return [_without_other_chats(item) for item in value]
-  if not isinstance(value, dict):
-    return value
-  return {
-    key: None if key in _OTHER_CHAT_IDS else OTHER_CHAT if key in _OTHER_CHAT_TITLES
-    else _without_other_chats(item)
-    for key, item in value.items()
-  }
+def _person_wrote(message: dict) -> bool:
+  return message.get("role") == "user" and message.get("kind") is None and not message.get("hidden")
 
 
 def row(message: Any) -> Any:
-  """One message row. A hidden row carries what the platform told the agent
-  and is never drawn, so its text is left out; what is drawn from it stays."""
+  """One message row. Only what a person wrote and what the agent replied keep
+  their words. A row the platform wrote for the agent keeps its place, for
+  what is drawn from it, without them."""
   if not isinstance(message, dict):
     return message
-  shown = {key: value for key, value in message.items() if not key.startswith("_") or key in ROW_INTERNAL}
-  if shown.get("hidden") and "content" in shown:
-    shown["content"] = ""
+  shown = {key: value for key, value in message.items() if key in ROW_FIELDS}
   if isinstance(shown.get("_messages"), list):
     shown["_messages"] = rows(shown["_messages"])
   for key in ("owner_answers", "owner_unanswered"):
     if isinstance(shown.get(key), list):
       shown[key] = _questions(shown[key])
-  for key in ("goal_summaries", "wait_summaries"):
-    if key in shown:
-      shown[key] = _without_other_chats(shown[key])
-  if isinstance(shown.get("blocks"), list):
-    shown["blocks"] = [
-      _without_other_chats(block) if isinstance(block, dict) and block.get("type") == "goal_history" else block
-      for block in shown["blocks"]
-    ]
+  if reply_view.is_reply(message):
+    if isinstance(shown.get("blocks"), list):
+      shown["blocks"] = reply_view.blocks(shown["blocks"])
+  elif not _person_wrote(message):
+    shown.pop("blocks", None)
+    shown["content"] = ""
+    if message.get("kind") not in _CONTINUATIONS:
+      shown["hidden"] = True
   return shown
 
 
@@ -164,26 +152,51 @@ def chat(response: dict[str, Any]) -> dict[str, Any]:
   for key in ("messages", "pending_messages"):
     if key in shown:
       shown[key] = rows(shown[key])
-  if "goal" in shown:
-    shown["goal"] = _without_other_chats(shown["goal"])
+  if isinstance(shown.get("handoff"), dict):
+    # Whether it goes on by itself, not which Goal or hold it waits on.
+    shown["handoff"] = {key: shown["handoff"].get(key) for key in ("kind", "reason")}
   return shown
 
 
-def event(payload: dict[str, Any]) -> dict[str, Any] | None:
-  """One event of the chat's live stream, or None when it isn't a guest's."""
-  kind = payload.get("type")
-  if kind in CONVERSATION_EVENTS:
-    return payload
-  shown = _listed(payload, CONTROL_EVENTS)
-  if shown is None:
-    return None
-  if kind == "owner_requests_changed":
-    return questions_only(shown)
-  if "message" in shown:
-    shown["message"] = row(shown["message"])
-  if "messages" in shown:
-    shown["messages"] = rows(shown["messages"])
-  return shown
+class Stream:
+  """The chat's live stream as one guest is sent it, event by event."""
+
+  def __init__(self) -> None:
+    # The marker of the run of steps going on, once the guest was told of it.
+    self._work: dict | None = None
+
+  def event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The event as a guest is sent it, or None when it isn't theirs."""
+    kind = payload.get("type")
+    if kind in WORK_EVENTS:
+      # A question's own call is its card.
+      if payload.get("tool") in QUESTION_TOOLS:
+        return None
+      # Told once for the run, and again if it turns out to be more than minor.
+      minor = reply_view.minor(payload)
+      if self._work and (minor or not self._work.get("minor")):
+        return None
+      self._work = reply_view.marker(minor)
+      return self._work
+    if kind in CONVERSATION_EVENTS:
+      self._work = None
+      return payload
+    shown = _listed(payload, CONTROL_EVENTS)
+    if shown is None:
+      return None
+    if kind == "owner_requests_changed":
+      return questions_only(shown)
+    for key in ("items", "sealed_items"):
+      if isinstance(shown.get(key), list):
+        shown[key] = reply_view.blocks(shown[key])
+    if kind in ("stream_snapshot", "steered_into_turn"):
+      last = (shown.get("items") or [{}])[-1]
+      self._work = last if last.get("type") == reply_view.WORK else None
+    if "message" in shown:
+      shown["message"] = row(shown["message"])
+    if "messages" in shown:
+      shown["messages"] = rows(shown["messages"])
+    return shown
 
 
 def system_event(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -213,29 +226,3 @@ def receipt(payload: dict[str, Any]) -> dict[str, Any]:
 def sent(response: JSONResponse) -> JSONResponse:
   """``receipt`` for a response already built."""
   return JSONResponse(status_code=response.status_code, content=receipt(json.loads(response.body)))
-
-
-def notes(db: Session, chat_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-  """Agents' notes and helper rows of this chat. A helper it started keeps its
-  name, which the conversation says too; any other chat is ``OTHER_CHAT``, and
-  no chat but this one keeps its id."""
-  from app.agent_coordination import chats_outside
-
-  ends = {
-    str(item[f"{end}_chat_id"]) for item in items for end in ("sender", "recipient")
-    if item.get(f"{end}_chat_id")
-  }
-  outside = chats_outside(db, chat_id, ends)
-  shown = []
-  for item in items:
-    item = _without_other_chats(item)
-    for end in ("sender", "recipient"):
-      other = item.get(f"{end}_chat_id")
-      if other and other != chat_id:
-        item[f"{end}_chat_id"] = None
-        if other in outside:
-          item[f"{end}_name"] = OTHER_CHAT
-        if end == "sender":
-          item["sender_run_id"] = None
-    shown.append(item)
-  return shown

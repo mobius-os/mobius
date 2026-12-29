@@ -6,7 +6,8 @@
 export { chatShareKey } from './chatShareKey.js'
 
 // Said once, before the first invitation: what sharing with a person gives.
-export const PEOPLE_INTRO = 'They can read the whole chat and write to your agent in it. '
+export const PEOPLE_INTRO = 'They can read what is said in this chat and write to your agent in it. '
+  + 'They see its replies, not the steps behind them. '
   + 'It works for them as it does for you, on this Möbius and your subscription, '
   + 'and can reach what your agent can reach, like files and connected accounts. '
   + 'Approvals, keys and restarts stay yours.'

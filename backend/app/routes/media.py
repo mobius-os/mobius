@@ -7,10 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app import reply_view
 from app.auth_helpers import TokenSource, get_auth_token_source
 from app.config import agent_scratch_root, get_settings
 from app.database import get_db
-from app.deps import admits_chat_guests, resolve_media_or_header_owner
+from app.deps import admits_chat_guests, media_token_guest, resolve_media_or_header_owner
 from app.image_previews import display_image_preview
 from app.path_utils import validate_chat_id, validate_path_within_base
 
@@ -55,7 +56,9 @@ def _serve_chat_image(chat_id, filename, token_src, db, *, preview=False):
   base = Path(settings.data_dir) / "chats" / chat_id / "media"
   file_path = validate_path_within_base(filename, base)
 
-  if not file_path.is_file():
+  if not file_path.is_file() or (
+    media_token_guest(token_src.token, db) and not reply_view.shows_media(db, chat_id, filename)
+  ):
     raise HTTPException(status_code=404, detail="Image not found.")
 
   media_type = _raster_media_type(file_path) or "application/octet-stream"
@@ -84,7 +87,7 @@ def serve_chat_media(
   )
 
 
-@router.get("/{chat_id}/scratch-images/{filename:path}", dependencies=[Depends(admits_chat_guests)])
+@router.get("/{chat_id}/scratch-images/{filename:path}")
 def serve_agent_scratch_image(
   chat_id: str,
   filename: str,
@@ -100,7 +103,7 @@ def serve_agent_scratch_image(
 def _serve_temporary_raster(chat_id, filename, base, token_src, db):
   _authorize_chat_media(chat_id, token_src, db)
   file_path = validate_path_within_base(filename, base)
-  if not file_path.is_file():
+  if not file_path.is_file() or media_token_guest(token_src.token, db):
     raise HTTPException(status_code=404, detail="Image not found.")
 
   media_type = _raster_media_type(file_path)

@@ -55,7 +55,7 @@ function terminalTextBlockContent(message) {
   // is neutral activity, just as it is before the continuation's first text.
   for (let index = message.blocks.length - 1; index >= 0; index -= 1) {
     const block = message.blocks[index]
-    if (block?.type === 'thinking') continue
+    if (block?.type === 'thinking' || block?.minor) continue
     return block?.type === 'text' && typeof block.content === 'string'
       ? block.content
       : ''
@@ -71,7 +71,7 @@ function firstContinuationTextBlock(blocks) {
     if (block?.type === 'text') return index
     // Thinking before the answer is provider-neutral activity. Any other
     // visible block means prose did not actually begin the continuation.
-    if (block?.type !== 'thinking') return -1
+    if (block?.type !== 'thinking' && !block?.minor) return -1
   }
   return -1
 }
@@ -172,7 +172,7 @@ export function projectSteerPrefixMessage(sealed, continuation) {
   const range = continuation?.steer_replay?.prefixRange
   if (!range || !sealed) return sealed
   const index = sealed.blocks?.length
-    ? sealed.blocks.findLastIndex(block => block.type !== 'thinking') : 0
+    ? sealed.blocks.findLastIndex(block => block.type !== 'thinking' && !block.minor) : 0
   const block = sealed.blocks?.length ? sealed.blocks[index] : { type: 'text', content: sealed.content }
   if (block?.type !== 'text') return sealed
   const replay = sealed.steer_replay?.textIndex === index ? sealed.steer_replay : null

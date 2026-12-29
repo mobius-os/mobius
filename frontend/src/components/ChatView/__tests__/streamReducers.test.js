@@ -17,6 +17,7 @@ import assert from 'node:assert/strict'
 import {
   upsertQuestionItem,
   applyCompactionEvent,
+  applyWorkEvent,
   attachViewedImage,
   attachToolOutput,
   closeToolLifecycle,
@@ -1416,6 +1417,17 @@ test('accumulated command output keeps the same bounded tail as the server', () 
   }
   assert.ok(items[0].output.length <= 4096)
   assert.ok(items[0].output.endsWith('line 1999\n'))
+})
+
+test('a run of someone else’s steps is one marker, also once it is more than minor', () => {
+  const words = { type: 'text', content: 'Here it is.' }
+  const thinking = applyWorkEvent([words], { type: 'work', minor: true })
+  assert.deepEqual(thinking, [words, { type: 'work', minor: true }])
+  const working = applyWorkEvent(thinking, { type: 'work' })
+  assert.deepEqual(working, [words, { type: 'work' }])
+  assert.deepEqual(applyWorkEvent([...working, words], { type: 'work' }), [...working, words, { type: 'work' }])
+  // A reconnect's copy says it by leaving the field out.
+  assert.deepEqual(reconcileStreamItems(thinking, working), working)
 })
 
 test('a compaction runs until its end settles the same marker', () => {

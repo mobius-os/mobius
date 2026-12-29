@@ -7,7 +7,10 @@
 // `?received=1` an invitation and a chat shared with @sam. `?as=guest` is that chat as @alice sees it in
 // her chat-only session (the tree ChatEmbed renders once its grant is
 // exchanged); `?card=approval|key` ends it on a card only the owner may answer,
-// and `?alone=1` loads @alice's rows only. `?page=public` is the public
+// and `?alone=1` loads @alice's rows only. `?work=1` gives its second reply a
+// note and steps on the way, which @alice is sent as bare markers, and
+// `?live=1` has a reply still being written, whose stream
+// `window.chatEvent(event)` publishes on. `?page=public` is the public
 // read-only page for that chat; `window.publicChanged()` sends the page's
 // `changed` event and `window.publicReads` counts its reads. `?page=join` is
 // @alice opening her join link in a tab that kept another chat's pass, with no
@@ -16,7 +19,7 @@
 // on the shell's stream. All content is invented.
 import '../../ui/Button.css'
 import '../../../index.css'
-import { json, respond, shellRead, systemStream } from './ownerFakeServer.js'
+import { encode, eventStream, json, respond, respondStream, shellRead, systemStream } from './ownerFakeServer.js'
 
 // A dark theme as the server serves one, and the shell's fonts, which this
 // page does not link itself.
@@ -71,6 +74,25 @@ const transcripts = {
     reply('a3', now - 290000, 'Done. Two nights in a guesthouse near Graça, trains and tickets come to about 540 euros.'),
   ],
 }
+// The agent's steps as the server sends them (backend reply_view.py): whole to
+// the owner, one marker for a run of them to anyone else.
+const step = (id, tool, input, output) => ({ type: 'tool', tool, tool_use_id: id, input, output, status: 'done' })
+if (params.has('work')) {
+  const steps = as === 'guest' ? [[{ type: 'work' }], [{ type: 'work' }]] : [
+    [{ type: 'thinking', content: 'Sam is off on Monday, so Sunday can run late.', duration_ms: 4000 },
+      step('t1', 'Read', '/data/shared/calendar.md', 'Sam: off on Monday')],
+    [step('t2', 'Bash', 'trains lisbon sintra --saturday', '08:10, 08:40'), step('t3', 'WebSearch', 'Pena Palace opening hours', '')],
+  ]
+  const row = transcripts.trip.find(entry => entry.id === 'a2')
+  row.run_ended_ts = row.ts + 130000
+  row.blocks = [...steps[0], { type: 'text', content: 'I’ll look up the trains first.' }, ...steps[1], ...row.blocks]
+}
+const live = params.has('live')
+if (live) {
+  transcripts.trip.push({ role: 'user', id: 'u4', cid: 'c4', ts: now - 9000, content: 'Which train back on Sunday?', _author: alice })
+}
+let chatStream = null
+window.chatEvent = event => chatStream.enqueue(encode(event))
 // A card only the owner may answer, open at the end of the chat.
 const card = params.get('card')
 if (card) {
@@ -94,8 +116,9 @@ for (const entry of chats) {
 const detail = id => ({
   ...chats.find(entry => entry.id === id), messages: transcripts[id], offset: 0, total: transcripts[id].length,
   run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: null, handoff: null,
+  ...(live && id === 'trip' ? { running: true, run_id: 'a4', run_status: 'running', active_assistant_message_id: 'a4' } : {}),
   // A shared chat's queue holds the owner's next message and a guest's.
-  pending_messages: id === 'trip' && !card ? [
+  pending_messages: id === 'trip' && !card && !live ? [
     { role: 'user', cid: 'q-owner', ts: now - 2000, content: 'Then book the guesthouse.', _author: owner },
     { role: 'user', cid: 'q-alice', ts: now - 1000, content: 'And find a fado bar for Friday.', _author: alice },
   ] : [],
@@ -211,6 +234,17 @@ async function serve(path, method, body) {
   if (match) return transcripts[match[1]] ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
   match = path.match(/^\/api\/chats\/([^/]+)\/runtime$/)
   if (match && transcripts[match[1]]) return json(runtime(match[1]))
+  if (live && path === '/api/chats/trip/stream') {
+    return respondStream(() => eventStream(controller => {
+      chatStream = controller
+      window.chatEvent({ type: 'stream_snapshot', items: [], assistant_message_id: 'a4' })
+      window.chatEvent({ type: 'catch_up_done' })
+    }))
+  }
+  if (/\/(activity|goal-plan|message-sources)$/.test(path) && as === 'guest') {
+    window.refusedReads = [...(window.refusedReads || []), path]
+    return json({ detail: 'Not available to guests.' }, 403)
+  }
   if (/^\/api\/chats\/[^/]+\/stream$/.test(path)) return new Response(null, { status: 204 })
   return serveShares(path, method, body) || servePublic(path) || serveJoin(path, body) || shellRead(path) || json({})
 }

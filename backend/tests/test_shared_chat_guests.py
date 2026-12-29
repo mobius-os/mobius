@@ -329,4 +329,4 @@ def test_a_guest_is_served_the_open_questions_but_not_the_owners_approvals(clien
   assert keys(client.get(f"/api/chats/{chat.id}/runtime", headers=guest["headers"])) == ["tone"]
   assert keys(client.get(f"/api/chats/{chat.id}/runtime", headers=auth)) == ["publish", "tone"]
   event = {"type": "owner_requests_changed", **requests.owner_projection(db, chat)}
-  assert [request["key"] for request in guest_responses.event(event)["requests"]] == ["tone"]
+  assert [request["key"] for request in guest_responses.Stream().event(event)["requests"]] == ["tone"]

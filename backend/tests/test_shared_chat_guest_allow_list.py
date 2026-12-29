@@ -228,25 +228,15 @@ def test_a_guests_stop_body_is_allow_listed(client, chat, guest):
 
 GUEST_ROUTES = {
   # Every route a guest reaches, and how. With the guest's chat-only session:
-  ("GET", "/api/agent-coordination/chats/{chat_id}"),
-  ("GET", "/api/agent-coordination/chats/{chat_id}/history"),
-  ("GET", "/api/agent-coordination/chats/{chat_id}/messages/{message_id}"),
-  ("GET", "/api/chat-waits/dependencies/{dependency_id}/text"),
   ("POST", "/api/chat/stop"),
   ("GET", "/api/chats/{chat_id}"),
-  ("GET", "/api/chats/{chat_id}/activity"),
-  ("GET", "/api/chats/{chat_id}/activity-detail"),
-  ("GET", "/api/chats/{chat_id}/goal-plan"),
   ("POST", "/api/chats/{chat_id}/input-requests/answers"),
   ("POST", "/api/chats/{chat_id}/media-token"),
-  ("GET", "/api/chats/{chat_id}/message-sources"),
   ("POST", "/api/chats/{chat_id}/messages"),
   ("DELETE", "/api/chats/{chat_id}/pending/{cid}"),
   ("PATCH", "/api/chats/{chat_id}/pending/{cid}"),
   ("GET", "/api/chats/{chat_id}/runtime"),
   ("GET", "/api/chats/{chat_id}/stream"),
-  ("GET", "/api/chats/{chat_id}/thinking-trace/{thinking_id}"),
-  ("GET", "/api/chats/{chat_id}/tool-output/{tool_use_id}"),
   ("GET", "/api/chats/{chat_id}/upload-limits"),
   ("GET", "/api/chats/{chat_id}/uploads"),
   ("POST", "/api/chats/{chat_id}/uploads"),
@@ -255,7 +245,6 @@ GUEST_ROUTES = {
   ("POST", "/api/app-chat-embeds/session"),
   ("GET", "/api/chats/{chat_id}/generated-files/{name}"),
   ("GET", "/api/chats/{chat_id}/media/{filename:path}"),
-  ("GET", "/api/chats/{chat_id}/scratch-images/{filename:path}"),
   ("GET", "/api/chats/{chat_id}/uploads/{filename}"),
 }
 

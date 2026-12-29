@@ -2495,11 +2495,11 @@ async def stream_chat(
   embed_session_id = (
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )
-  guest = is_chat_guest(principal)
+  guest_stream = guest_responses.Stream() if is_chat_guest(principal) else None
 
   def shown(event: dict) -> dict | None:
     """The event as this reader is sent it, or None if it isn't a guest's."""
-    return guest_responses.event(event) if guest else event
+    return guest_stream.event(event) if guest_stream is not None else event
 
   # Release the DB connection before the stream loop. Like the shell SSE
   # in notify.py, this StreamingResponse would otherwise pin a pooled
@@ -2556,7 +2556,7 @@ async def stream_chat(
       if not embed_session_active():
         return
       if snapshot_state is not None:
-        yield _sse({"type": "stream_snapshot", **snapshot_state})
+        yield _sse(shown({"type": "stream_snapshot", **snapshot_state}))
       # Send all events buffered before this client connected.
       has_done = False
       for event in catch_up:

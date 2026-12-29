@@ -43,13 +43,12 @@ from app.deps import (
   Principal,
   get_agent_run_principal,
   get_current_owner,
-  get_owner_chat_embed_or_guest_principal,
-  is_chat_guest,
+  get_owner_or_chat_embed_principal,
   reject_cross_site,
   require_chat_embed_operation,
 )
 from app.resource_access import get_active_chat_for_principal, require_active_chat_access
-from app import guest_responses, models
+from app import models
 
 
 router = APIRouter(prefix="/api/agent-coordination", tags=["agent-coordination"])
@@ -400,7 +399,7 @@ def inspect_chat_room(
   limit: int = Query(default=50, ge=1, le=100),
   peer_after: str | None = Query(default=None, max_length=64),
   peer_limit: int = Query(default=100, ge=1, le=200),
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """Observe coordination without granting a browser token agent identity."""
@@ -423,8 +422,6 @@ def inspect_chat_room(
     raise HTTPException(422, str(exc)) from exc
   if snapshot is None:
     raise HTTPException(404, "Coordination scope not found.")
-  if is_chat_guest(principal):
-    snapshot["messages"] = guest_responses.notes(db, chat_id, snapshot["messages"])
   return snapshot
 
 
@@ -459,7 +456,7 @@ def inspect_project_room(
 def inspect_chat_message(
   chat_id: str,
   message_id: str,
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """One whole note, for a view that showed its head marked truncated.
@@ -471,7 +468,7 @@ def inspect_chat_message(
   message = peer_message_for_chat(db, chat_id, message_id)
   if message is None:
     raise HTTPException(404, "Peer note not found for this chat.")
-  return guest_responses.notes(db, chat_id, [message])[0] if is_chat_guest(principal) else message
+  return message
 
 
 @router.get("/chats/{chat_id}/history")
@@ -479,16 +476,13 @@ def inspect_chat_history(
   chat_id: str,
   before: str | None = Query(default=None, max_length=64),
   limit: int = Query(default=50, ge=1, le=100),
-  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+  principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
   """Read only the mail available to this exact chat, across retained history."""
   require_chat_embed_operation(principal, "chat:read")
   get_active_chat_for_principal(db, chat_id, principal)
   try:
-    history = chat_message_history(db, chat_id, before=before, limit=limit)
+    return chat_message_history(db, chat_id, before=before, limit=limit)
   except ValueError as exc:
     raise HTTPException(422, str(exc)) from exc
-  if is_chat_guest(principal):
-    history["messages"] = guest_responses.notes(db, chat_id, history["messages"])
-  return history

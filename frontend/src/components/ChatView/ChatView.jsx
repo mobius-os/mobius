@@ -442,16 +442,6 @@ function tailResumableBlock(messages) {
 // list-keyed effects.
 const NO_BUILT_APPS = []
 
-// The Goal rail as a shared chat's guest sees it: the same steps, without
-// Clear or Resume, which are the owner's.
-function guestRailItems(items) {
-  return (items || []).map(item => {
-    if (!item?.clearable && item?.actionKind !== 'resume-goal') return item
-    const { actionKind, actionLabel, ...rest } = item
-    return { ...rest, clearable: false, ...(actionKind === 'resume-goal' ? {} : { actionKind, actionLabel }) }
-  })
-}
-
 export default function ChatView({
   chatId,
   newChatSession = null,
@@ -7017,7 +7007,7 @@ export default function ChatView({
   // Goal ownership comes from authoritative runtime reconciliation, never
   // message text or a momentary browser transport signal.
   const visibleGoalObjective = activeGoalObjective
-  const goalRailItems = progressRailViewModel(
+  const progressRail = progressRailViewModel(
     progressGoal,
     buildPhaseRail,
     { turnActive, directHelpersInTray: !hasPendingQuestion && backgroundHelpers.with_goal?.goal_id === progressGoal?.id },
@@ -7068,8 +7058,6 @@ export default function ChatView({
         : {}),
     }
   })
-  // A guest sees the same rail without Clear or Resume (guestRailItems).
-  const progressRail = guestViewer ? guestRailItems(goalRailItems) : goalRailItems
   // A `/goal ` composer draft keeps the goal visual open while the objective is
   // still being typed (null once the draft is no longer a goal command).
   const draftGoal = draftGoalObjective(input)
@@ -7147,8 +7135,9 @@ export default function ChatView({
     chatId,
     displayedMessages,
     // Read beside the transcript, not after it shows: these rows then appear
-    // with it instead of moving it.
-    !hidden && !provisionalNewChat,
+    // with it instead of moving it. They are the agent's work: a guest is
+    // never sent them.
+    !hidden && !provisionalNewChat && !guestViewer,
     streamItems,
   )
   // Replies read only these two; the rest of the timeline must not redraw them.
@@ -8206,8 +8195,8 @@ export default function ChatView({
       <ChatPictures chatId={chatId} readTranscript={readLoadedPictures}>{pane}</ChatPictures>
     </SentAttachmentPreviews.Provider>
   )
-  // A shared chat's guest sees helper cards and results but never opens a
-  // helper's own conversation (the server refuses it too): no preview host.
+  // Helpers are part of the agent's work, which a shared chat's guest isn't
+  // sent: no preview host.
   return <ChatSurfaceHiddenContext.Provider value={hidden}><ChatGuestContext.Provider value={guestViewer}>
     <PaneHostProvider hostRef={chatRef}>
       {guestViewer ? paneWithPictures : (

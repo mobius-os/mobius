@@ -1,10 +1,11 @@
 """What a shared chat's guest is sent.
 
-A guest reads the conversation and nothing of the owner's own side
-(``guest_responses``). The first test fills a chat with things that are the
-owner's and searches every read a guest can make for them; the next two make
-each new field or event a decision; the rest follow the live streams and the
-answers to a guest's own calls.
+A guest reads what people and the agent say to each other and nothing of the
+owner's own side, the agent's work included (``guest_responses``,
+``reply_view``). The first test fills a chat with things that are the owner's
+and searches every read a guest can make for them; the next make each new
+field or event a decision; the rest follow the live streams, the chat's
+pictures and the answers to a guest's own calls.
 """
 from __future__ import annotations
 
@@ -28,7 +29,13 @@ FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "src" / "component
 # Each is seeded somewhere the owner's own view shows it.
 OTHER_TITLES = ("Severance talks", "Clinic results", "Payroll audit")
 OTHER_IDS = ("other-branch", "other-peer", "other-goal", "helper-child")
-OWNERS_WORDS = ("Publish the release notes", "Carrier for the agent only", "session-of-the-provider")
+OWNERS_WORDS = ("Publish the release notes", "Carrier for the agent only", "session-of-the-provider",
+                "Her rent is due", "diary.md", "The figures are ready", "Checking the draft")
+STEPS = [
+  {"type": "thinking", "content": "Her rent is due, so keep it cheap.", "thinking_id": "th-1"},
+  {"type": "tool", "tool": "Read", "input": "/data/private/diary.md", "output": "Her rent is due on Friday.",
+   "tool_use_id": "t1", "status": "done"},
+]
 
 
 @pytest.fixture
@@ -79,7 +86,7 @@ def private(chat, db):
   transcript_rows.replace_all(db, chat, [
     {"role": "user", "content": "Finish the draft", "cid": "m1", "ts": 1},
     {"role": "assistant", "id": "run-1", "ts": 2, "content": "Working on it.",
-     "blocks": [{"type": "text", "content": "Working on it."}]},
+     "blocks": [*STEPS, {"type": "text", "content": "Working on it."}]},
     {"role": "user", "hidden": True, "kind": "continuation", "continuation_reason": "question_answer", "cid": "m2",
      "ts": 3, "content": "Carrier for the agent only",
      "owner_answers": [{"key": "tone", "text": "Formal", "asked": question},
@@ -92,13 +99,20 @@ def private(chat, db):
 
 def _reads(chat_id):
   """Every GET a guest's session reaches that ends by itself."""
-  fill = {"message_id": "note-in", "dependency_id": "dependency-1"}
   for method, path in sorted(guest_routes(app)):
-    if method != "GET" or path.endswith(("/stream", "/events/system")):
-      continue
-    url = re.sub(r"\{(\w+)(:path)?\}", lambda m: chat_id if m[1] == "chat_id" else fill.get(m[1], "x1"), path)
-    query = {"activity-detail": "?message_index=1&start=0&end=1", "message-sources": "?message_index=1"}
-    yield url + query.get(url.rsplit("/", 1)[-1], "")
+    if method == "GET" and not path.endswith(("/stream", "/events/system")):
+      yield re.sub(r"\{(\w+)(:path)?\}", lambda m: chat_id if m[1] == "chat_id" else "x1", path)
+
+
+def _work_reads(chat_id):
+  """The reads the owner's screen opens the agent's work with."""
+  chat = f"/api/chats/{chat_id}"
+  return (
+    f"{chat}/activity", f"{chat}/activity-detail?message_index=1&start=0&end=2", f"{chat}/message-sources?message_index=1",
+    f"{chat}/tool-output/t1", f"{chat}/thinking-trace/th-1", f"{chat}/goal-plan",
+    f"/api/agent-coordination/chats/{chat_id}", f"/api/agent-coordination/chats/{chat_id}/history",
+    f"/api/agent-coordination/chats/{chat_id}/messages/note-in", "/api/chat-waits/dependencies/dependency-1/text",
+  )
 
 
 def test_no_read_of_a_guests_names_the_owners_other_chats_or_approvals(client, auth, private, guest):
@@ -110,12 +124,36 @@ def test_no_read_of_a_guests_names_the_owners_other_chats_or_approvals(client, a
     for word in (*OTHER_TITLES, *OTHER_IDS, *OWNERS_WORDS, "claude-opus-5-6"):
       assert word not in answer.text, (word, url)
     guests += answer.text
+  for url in _work_reads(private.id):
+    owners += client.get(url, headers=auth).text
+    assert client.get(url, headers=guest["headers"]).status_code in (401, 403), url
   # The seeds are really there, and what belongs to the conversation still is.
   for word in (*OTHER_TITLES, *OTHER_IDS, *OWNERS_WORDS):
     assert word in owners, word
-  for word in ("Finish the draft", "Working on it.", "The figures are ready", "Checking the draft", "Another chat",
-               QUESTION["prompt"], "Formal"):
+  for word in ("Finish the draft", "Working on it.", QUESTION["prompt"], "Formal"):
     assert word in guests, word
+
+
+def test_a_guest_reads_that_the_agent_worked_but_not_on_what(client, private, guest):
+  rows = client.get(f"/api/chats/{private.id}", headers=guest["headers"]).json()["messages"]
+  reply = next(row for row in rows if row["role"] == "assistant")
+  assert reply["blocks"] == [{"type": "work"}, {"type": "text", "content": "Working on it."}]
+
+
+def test_rows_the_platform_wrote_for_the_agent_keep_no_words():
+  carrier = {"role": "user", "ts": 1, "content": "Read the summary below.", "blocks": [{"type": "text", "content": "x"}]}
+  for row in (
+    {**carrier, "kind": "continuation", "continuation_reason": "manual"},
+    {**carrier, "kind": "peer_message"},
+    {**carrier, "hidden": True},
+    {**carrier, "role": "assistant", "kind": "compaction"},
+    {**carrier, "role": "system"},
+  ):
+    shown = guest_responses.row(row)
+    assert shown["content"] == "" and "blocks" not in shown, row
+    assert shown.get("hidden") is True or row.get("kind") == "continuation"
+  person = {"role": "user", "ts": 1, "cid": "c", "content": "Hello", "timezone": "Europe/Lisbon", "viewport": {"width": 390}}
+  assert guest_responses.row(person) == {"role": "user", "ts": 1, "cid": "c", "content": "Hello"}
 
 
 def test_every_field_of_a_chat_read_is_decided_for_guests(client, auth, chat, guest):
@@ -134,9 +172,11 @@ def test_every_stream_event_the_chat_screen_reads_is_decided_for_guests():
   screen = (FRONTEND / "useStreamConnection.js").read_text() + (FRONTEND / "chatSystemEvents.js").read_text()
   read = set(re.findall(r"event\.type [!=]== '(\w+)'", screen)) | set(re.findall(r"^  '(\w+)',$", screen, re.M))
   sent = guest_responses.CONVERSATION_EVENTS | guest_responses.CONTROL_EVENTS.keys()
+  kept = guest_responses.WORK_EVENTS | guest_responses.WITHHELD_EVENTS
   assert {"text", "done", "theme_updated"} <= read
-  assert read <= sent | guest_responses.WITHHELD_EVENTS
-  assert not sent & guest_responses.WITHHELD_EVENTS
+  # The one event only a guest is sent.
+  assert read - {"work"} <= sent | kept
+  assert not sent & kept and not guest_responses.WORK_EVENTS & guest_responses.WITHHELD_EVENTS
 
 
 # -- The live streams --------------------------------------------------------------------
@@ -170,16 +210,78 @@ def test_a_guests_stream_carries_the_reply_but_not_what_it_cost(client, auth, pr
   guests = _events(client, path, guest["headers"])
   assert {"session_init", "context_usage", "open_item"} <= {event["type"] for event in owners}
   assert [event["type"] for event in guests] == [
-    "text", "task_progress", "owner_requests_changed", "queued_turn_starting", "done", "catch_up_done",
+    "text", "owner_requests_changed", "queued_turn_starting", "done", "catch_up_done",
   ]
   by_type = {event["type"]: event for event in guests}
   assert by_type["text"]["content"] == "Here is the draft."
-  assert by_type["task_progress"] == {"type": "task_progress", "task_id": "t", "last_tool_name": "Read"}
   assert [request["key"] for request in by_type["owner_requests_changed"]["requests"]] == ["tone"]
   assert by_type["queued_turn_starting"]["message"] == {
     "role": "user", "content": "Next", "cid": "n", "_messages": [{"role": "user", "content": "", "hidden": True}],
   }
   assert by_type["done"] == {"type": "done", "run_ended_ts": 5}
+
+
+def _sent(*events):
+  stream = guest_responses.Stream()
+  return [shown for event in events if (shown := stream.event(event)) is not None]
+
+
+def test_a_guests_stream_tells_of_a_run_of_steps_once():
+  work = [
+    {"type": "thinking", "content": "Her rent is due"},
+    {"type": "tool_start", "tool": "Read", "input": "/data/private/diary.md", "tool_use_id": "t1"},
+    {"type": "tool_output", "content": "Her rent is due on Friday."},
+    {"type": "tool_end"},
+    {"type": "tool_start", "tool": "Bash", "input": "cat diary.md", "tool_use_id": "t2"},
+  ]
+  text = {"type": "text", "content": "Here it is."}
+  # Only thinking so far, then more than that; and again after the words.
+  assert _sent(*work, text, *work[1:]) == [
+    {"type": "work", "minor": True}, {"type": "work"}, text, {"type": "work"},
+  ]
+  assert _sent({"type": "tool_start", "tool": "AskUserQuestion", "input": "Which?"}) == []
+
+
+def test_a_guest_who_joins_mid_turn_or_is_steered_gets_no_steps():
+  text = {"type": "text", "content": "Here it is."}
+  snapshot = {"type": "stream_snapshot", "assistant_message_id": "a", "items": [text, *STEPS]}
+  # The steps go on after the snapshot: the guest already knows.
+  assert _sent(snapshot, {"type": "tool_start", "tool": "Bash"}) == [
+    {"type": "stream_snapshot", "assistant_message_id": "a", "items": [text, {"type": "work"}]},
+  ]
+  cut = {"type": "steered_into_turn", "messages": [{"role": "user", "content": "Wait", "cid": "c", "ts": 1}],
+         "sealed_items": [*STEPS, text], "items": []}
+  sealed, after = _sent(cut, {"type": "tool_start", "tool": "Bash"})
+  assert sealed["sealed_items"] == [{"type": "work"}, text] and after == {"type": "work"}
+
+
+# -- The chat's pictures -----------------------------------------------------------------
+
+def test_a_guest_opens_only_pictures_a_reply_shows(client, auth, chat, db, guest):
+  from app.config import agent_scratch_root, get_settings
+  png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+  media = Path(get_settings().data_dir) / "chats" / chat.id / "media"
+  scratch = agent_scratch_root() / chat.id
+  for folder, name in ((media, "map.png"), (media, "looked-at.png"), (scratch, "draft.png")):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(png)
+  url = f"/api/chats/{chat.id}"
+  transcript_rows.replace_all(db, chat, [
+    {"role": "user", "content": f"Show ![x]({url}/media/looked-at.png)", "cid": "m1", "ts": 1},
+    {"role": "assistant", "id": "a1", "ts": 2, "content": "", "blocks": [
+      {"type": "tool", "tool": "Read", "input": f"{url}/media/looked-at.png", "tool_use_id": "t1", "status": "done"},
+      {"type": "text", "content": f"Here: ![map]({url}/media/map.png)"},
+    ]},
+  ])
+  db.commit()
+
+  def opened(headers, path):
+    token = client.post(f"{url}/media-token", headers=headers).json()["token"]
+    return client.get(f"{url}/{path}", params={"token": token}).status_code
+
+  every = ("media/map.png", "media/looked-at.png", "scratch-images/draft.png")
+  assert [opened(auth, path) for path in every] == [200, 200, 200]
+  assert [opened(guest["headers"], path) for path in every] == [200, 404, 404]
 
 
 def test_a_guests_system_events_are_only_the_ones_their_screen_uses(chat):

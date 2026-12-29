@@ -442,14 +442,6 @@ def _root(chat_id: str, delegation_by_chat: dict[str, models.Delegation]) -> str
   return chat_id
 
 
-def chats_outside(db: Session, chat_id: str, chat_ids) -> set[str]:
-  """Of ``chat_ids``, the chats that are neither ``chat_id`` nor one of its
-  helpers, at any depth."""
-  ids = {str(other) for other in chat_ids}
-  above = _delegations_above(db, ids)
-  return {other for other in ids if _root(other, above) != chat_id}
-
-
 def _hidden_from(
   db: Session,
   viewer: str,
