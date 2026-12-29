@@ -90,7 +90,7 @@ export default function ProjectPreviewFrame({ projectId, sourcePath, title, clas
   }, [storageKey, readOnlyStorage])
 
   return <>
-    {inheritsTheme && theme.isError && <p role="alert">The inherited theme could not load. <Button size="sm" variant="outline" onClick={() => theme.refetch()}>Retry theme</Button></p>}
+    {inheritsTheme && theme.isError && <p role="alert">The inherited theme could not load. <Button size="sm" variant="outline" onClick={() => theme.refetch()}>Try again</Button></p>}
     <iframe
     ref={frameRef}
     title={title}

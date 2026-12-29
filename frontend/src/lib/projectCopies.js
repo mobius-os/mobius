@@ -17,6 +17,14 @@ export async function readPublicProjectCopy(token, signal) {
   }), 'This copy link is unavailable')
 }
 
+/** What to say of a copy link that did not open, when the server gave no reason:
+ *  only a link it could not read (422) needs sending again. */
+export function copyLinkProblem(error) {
+  return error?.status === 422
+    ? 'This copy link didn’t work. Ask the sender to copy the full link again.'
+    : 'Couldn’t check this copy link.'
+}
+
 export function projectCopyDestination(address, copyUrl) {
   let destination
   try { destination = new URL(address.trim()) } catch { throw new Error('Enter the full address of your Möbius, starting with https://.') }
