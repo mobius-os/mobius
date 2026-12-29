@@ -1,8 +1,5 @@
 // A shared harness for mounted shell suites: the real App, served by Vite with
-// one of the in-page fake backends (*.fixture.jsx), in Chromium. As the mounted
-// Shell test: CI installs Playwright's Chromium and must run these; elsewhere
-// CHROME_BIN or an installed Playwright Chromium is used, and without one the
-// suites are skipped (not failed).
+// one of the in-page fake backends (*.fixture.jsx), in Chromium.
 import { before, after } from 'node:test'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createViteServer } from 'vite'
