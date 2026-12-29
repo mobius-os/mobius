@@ -3639,7 +3639,7 @@ def test_resolver_learns_browser_tests_fail_loudly_and_why_an_old_candidate_cann
 ):
   current = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
   assert "repository-root `node_modules`" in current
-  assert "when it would skip mounted browser tests (Chromium is missing, or another" in " ".join(current.split())
+  assert "cannot start Chromium fails and names the install it needs" in " ".join(current.split())
   assert "inside `.git`" not in current
 
   for parked in (parked_resolution, {
@@ -9823,6 +9823,26 @@ def test_image_revert_keeps_all_displaced_resolver_inputs_after_gc_and_death(
   ).stdout == ignored_bytes for ref in refs), "ignored resolver owner bytes must survive deletion"
   assert pu.read_prepared_update()["state"] == "prepared"
   assert not pu.RECONCILE_PRE_FLAG.exists()
+
+
+def test_resolver_snapshots_keep_ignored_work_but_not_installed_packages(clone_env):
+  origin, platform = clone_env
+  _, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  (platform / ".git/info/exclude").write_text("node_modules/\nresolver-only.bin\n")
+  for package in ("node_modules/pkg/index.js", "frontend/node_modules/pkg/index.js"):
+    (resolver / package).parent.mkdir(parents=True)
+    (resolver / package).write_text(f"// {package}\n")
+  installed = pu._candidate_state(resolver)
+  (resolver / "node_modules/pkg/index.js").write_text("// another version\n")
+  assert pu._candidate_state(resolver) == installed
+  (resolver / "resolver-only.bin").write_text("ignored work\n")
+  assert pu._candidate_state(resolver) != installed
+
+  work = pu._set_aside_resolver_work(platform, resolver)[0]
+
+  saved = _git(platform, "ls-tree", "-r", "--name-only", work).stdout.splitlines()
+  assert "resolver-only.bin" in saved
+  assert not [path for path in saved if "node_modules" in path]
 
 
 def test_failed_resolver_preservation_leaves_its_worktree_and_index_intact(clone_env, monkeypatch):
