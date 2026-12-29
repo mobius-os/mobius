@@ -740,3 +740,47 @@ def test_wt_npm_warns_when_no_checkout_has_the_browser_test_package(tmp_path: Pa
 
   assert result.returncode == 0, result.stderr
   assert "browser tests will be SKIPPED" in result.stderr
+
+
+def test_wt_npm_refuses_a_test_run_when_the_package_resolves_but_chromium_is_missing(tmp_path: Path):
+  # The package alone cannot mount a page: without an executable Chromium the
+  # mounted tests would skip, so this refuses whatever other checkouts hold.
+  _, review, env = _browser_test_fixture(tmp_path)
+  fake_node = Path(env["PATH"].split(":")[0]) / "node"
+  fake_node.write_text(
+    "#!/bin/sh\n"
+    "if [ \"$1\" = --input-type=module ]; then echo 'no-browser /nowhere/chromium'; exit 0; fi\n"
+    "printf 'ready\\n'\n"
+  )
+
+  refused = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "test"],
+    cwd=review, env=env, text=True, capture_output=True, check=False,
+  )
+
+  assert refused.returncode == 6, refused.stderr
+  assert "no Chromium at /nowhere/chromium" in refused.stderr
+  assert not (tmp_path / "observed").exists()
+
+
+@pytest.mark.parametrize("case", ["could borrow", "lock differs", "no chromium"])
+def test_wt_npm_runs_a_caller_that_reports_skips_without_borrowing_or_refusing(tmp_path: Path, case: str):
+  # The updater's local change comparison counts skipped tests itself: it is
+  # never refused, and borrows no install that would start Chromium in it.
+  _, review, env = _browser_test_fixture(tmp_path, same_root_lock=case != "lock differs")
+  if case == "no chromium":
+    (Path(env["PATH"].split(":")[0]) / "node").write_text(
+      "#!/bin/sh\n"
+      "if [ \"$1\" = --input-type=module ]; then echo 'no-browser /nowhere/chromium'; exit 0; fi\n"
+      "printf 'ready\\n'\n"
+    )
+
+  result = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "exec", "--no", "--", "node", "--test", "x.test.js"],
+    cwd=review, env={**env, "MOBIUS_TEST_SKIPS_REPORTED": "1"}, text=True, capture_output=True, check=False,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert "this caller reports skipped tests itself" in result.stderr
+  assert "borrowing the browser-test package" not in result.stderr
+  assert not os.path.lexists(review / "node_modules")

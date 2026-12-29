@@ -353,11 +353,16 @@ browser_test_status() {
 
 if npm_runs_tests "$@"; then
   browser_status="$(browser_test_status)"
+  # A caller that reports skipped tests itself (the updater's local change
+  # comparison sets MOBIUS_TEST_SKIPS_REPORTED=1) runs as it is: it is never
+  # refused, and borrows no install, so it never starts Chromium.
+  skips_reported=""
+  [ "${MOBIUS_TEST_SKIPS_REPORTED:-}" = 1 ] && skips_reported=1
   # A checkout outside the main one (a worktree, the update's merge copy)
   # borrows the root install of a registered worktree on the same root lock,
   # the way frontend/node_modules is borrowed above.
   browser_installed_in=""
-  if [ "$browser_status" = no-package ]; then
+  if [ "$browser_status" = no-package ] && [ -z "$skips_reported" ]; then
     root_modules=""
     while IFS= read -r -d '' field; do
       case "$field" in
@@ -378,26 +383,30 @@ if npm_runs_tests "$@"; then
       browser_status="$(browser_test_status)"
     fi
   fi
-  case "$browser_status" in
-    ready) ;;
-    no-browser*)
-      echo "wt-npm: mounted browser tests would be skipped: no Chromium at ${browser_status#no-browser }" >&2
-      echo "  set CHROME_BIN to an executable Chromium, or run: (cd \"$ROOT\" && npx playwright install chromium)" >&2
-      exit 6
-      ;;
-    *)
-      if [ -n "$browser_installed_in" ]; then
-        echo "wt-npm: mounted browser tests would be skipped: this checkout cannot use @playwright/test" >&2
-        echo "  it is installed in $browser_installed_in, but $ROOT/node_modules is in the way or" >&2
-        echo "  package-lock.json differs there; install it here with: (cd \"$ROOT\" && npm ci)" >&2
+  if [ "$browser_status" != ready ] && [ -n "$skips_reported" ]; then
+    echo "wt-npm: mounted browser tests will be skipped; this caller reports skipped tests itself" >&2
+  else
+    case "$browser_status" in
+      ready) ;;
+      no-browser*)
+        echo "wt-npm: mounted browser tests would be skipped: no Chromium at ${browser_status#no-browser }" >&2
+        echo "  set CHROME_BIN to an executable Chromium, or run: (cd \"$ROOT\" && npx playwright install chromium)" >&2
         exit 6
-      fi
-      # Not installed in any checkout (the image does not ship it): nothing
-      # here can run these tests, and refusing would block every test run.
-      echo "wt-npm: WARNING: @playwright/test is not installed in any checkout, so mounted" >&2
-      echo "  browser tests will be SKIPPED, not run; install it with: (cd \"$ROOT\" && npm ci)" >&2
-      ;;
-  esac
+        ;;
+      *)
+        if [ -n "$browser_installed_in" ]; then
+          echo "wt-npm: mounted browser tests would be skipped: this checkout cannot use @playwright/test" >&2
+          echo "  it is installed in $browser_installed_in, but $ROOT/node_modules is in the way or" >&2
+          echo "  package-lock.json differs there; install it here with: (cd \"$ROOT\" && npm ci)" >&2
+          exit 6
+        fi
+        # Not installed in any checkout (the image does not ship it): nothing
+        # here can run these tests, and refusing would block every test run.
+        echo "wt-npm: WARNING: @playwright/test is not installed in any checkout, so mounted" >&2
+        echo "  browser tests will be SKIPPED, not run; install it with: (cd \"$ROOT\" && npm ci)" >&2
+        ;;
+    esac
+  fi
 fi
 
 cd "$FRONTEND" || exit 1

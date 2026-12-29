@@ -653,6 +653,31 @@ def test_a_conflict_parks_its_candidate_beside_the_clone_where_vite_can_serve_it
   assert candidate in _registered_worktrees(platform)
 
 
+def test_every_place_that_names_the_parked_copy_follows_the_updater(tmp_path):
+  # capacity, the /data safety repository's ignore list, backups and the owner's
+  # error text each spell the folder out; they must name where the updater parks it.
+  import importlib.util
+  from app import capacity
+  from app.routes import platform as platform_routes
+  name = pu._overlay_candidate_path(tmp_path / "platform").name
+  seen = {}
+  capacity.data_domains(tmp_path, dir_sizer=lambda path: seen.setdefault(path, {}))
+  assert tmp_path / name in seen
+  scripts = Path(__file__).resolve().parents[1] / "scripts"
+
+  def script(filename):
+    spec = importlib.util.spec_from_file_location(
+      "names_" + Path(filename).stem.replace("-", "_"), scripts / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+  assert f"/{name}/" in script("init_data_repo.py").DATA_GITIGNORE.splitlines()
+  assert name in script("backup-data.py").EXCLUDE_NAMES
+  taken = platform_routes._PLAN_ERROR_MESSAGES["update_copy_path_taken"]
+  assert name in taken and pu._LEGACY_OVERLAY_CANDIDATE_DIRNAME in taken
+
+
 def test_a_candidate_an_older_updater_parked_inside_git_still_finishes(clone_env):
   origin, platform = clone_env
   candidate = _park_foo_conflict(origin, platform)
@@ -3422,7 +3447,7 @@ def test_resolver_learns_browser_tests_fail_loudly_and_why_an_old_candidate_cann
 ):
   current = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
   assert "repository-root `node_modules`" in current
-  assert "when it would skip mounted browser tests that another checkout can run" in current
+  assert "when it would skip mounted browser tests (Chromium is missing, or another" in " ".join(current.split())
   assert "inside `.git`" not in current
 
   for parked in (parked_resolution, {
@@ -12421,6 +12446,20 @@ def test_an_image_revert_stops_rather_than_remove_a_checkout_in_the_resolver_cop
   assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
   assert not resolver.exists()
   assert _all_files(tmp_path / "experiments") == kept
+
+
+def test_an_image_revert_that_keeps_the_resolver_copy_for_another_reason_says_why(clone_env, monkeypatch):
+  # Kept with no checkout inside: boot must not blame a checkout the owner cannot find.
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  _boot_image(record["snapshot"])
+  monkeypatch.setattr(pu, "_remove_resolver_copy", lambda *_args: False)
+
+  with pytest.raises(pu.BootTransactionError, match="not certainly this clone's update copy") as stopped:
+    pu.settle_prepared_update_for_this_image(platform)
+
+  assert "Git checkout" not in str(stopped.value)
+  assert pu.CONFLICT_FLAG.exists() and pu.RECONCILE_PRE_FLAG.exists()
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])

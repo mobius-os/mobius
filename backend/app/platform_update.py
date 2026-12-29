@@ -3561,6 +3561,13 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
   return not os.path.lexists(worktree)
 
 
+_KEPT_COPY_REASONS = {
+  "resolver_nested_checkout": "A Git checkout is inside the resolver's copy",
+  "update_copy_path_taken": "The resolver's copy is not certainly this clone's update copy, or part of it "
+                            "could not be removed",
+}
+
+
 def _kept_copy_error(repo: Path, *paths: Path) -> PlatformUpdateError:
   """Why a resolver's copy was kept, as the error its owner can act on."""
   nested = any(_is_worktree_of(repo, path) and _nested_checkouts_under(path) for path in paths)
@@ -5555,7 +5562,8 @@ def _revert_swap(repo: Path, record: PreparedUpdate, *, reason: str) -> None:
       raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
     _set_aside_resolver_work(repo, worktree)
     if not _remove_resolver_copy(repo, worktree):
-      raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
+      raise BootTransactionError(f"{_KEPT_COPY_REASONS[str(_kept_copy_error(repo, worktree))]}; "
+                                 "recovery marker retained")
     CONFLICT_FLAG.unlink(missing_ok=True)
   _set_aside_unsaved_update_work(repo, local, record)
   _abort_interrupted(repo)
@@ -8473,8 +8481,9 @@ def _platform_conflict_resolver_message(
       "worktree runners share the main checkout's installed dependencies, "
       "including the frontend and repository-root `node_modules` (the root "
       "one holds the browser-test package); `wt-npm.sh` stops with an error "
-      "when it would skip mounted browser tests that another checkout can run, "
-      "and only warns when no checkout has that package. Do not run bare npm "
+      "when it would skip mounted browser tests (Chromium is missing, or another "
+      "checkout holds the browser-test package this one cannot use), and only "
+      "warns when no checkout has that package. Do not run bare npm "
       "in the candidate. "
       + _legacy_candidate_browser_note(overlay) + "Passing "
       "only the tests left after resolution does not prove preservation.\n\n"
