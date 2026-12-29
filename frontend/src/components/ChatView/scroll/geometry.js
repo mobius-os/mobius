@@ -249,13 +249,78 @@ function _entryNeighbours(scrollEl, row, entry, scrollTop, measurement) {
 }
 
 
-/** An entry hold whose entry left: the same place held on the nearest entry
- * still shown, where it was when the hold was taken. The mode itself when its
- * entry is still there, or when it is not an entry hold. */
+/** The one element drawing a request's entry: in the open block, or in the
+ * record of its answer once sent. */
+function _requestEntryEl(scrollEl, targetKey) {
+  return [...(scrollEl?.querySelectorAll?.('[data-scroll-anchor-key]') || [])]
+    .find(node => node.dataset.scrollAnchorKey === targetKey) || null
+}
+
+
+/** The place an answer keeps from its Submit: the first answered entry in
+ * view, or below it, where it is on screen; with every answered entry above
+ * the view, the last one brought to the top as a sent message is. The reservation keeps that
+ * place reachable (_computeSpacerH), so neither the block going nor a row
+ * leaving the foot slides the conversation down. */
+export function answerPlaceFromScroll(scrollEl, requestIds = []) {
+  const entries = requestIds.map(id => _requestEntryEl(scrollEl, `request:${id}`)).filter(Boolean)
+  if (!entries.length) return null
+  const placed = entries
+    .map(node => ({ targetKey: node.dataset.scrollAnchorKey, offset: _scrollTopOf(scrollEl, node) - scrollEl.scrollTop, height: node.offsetHeight }))
+    .sort((a, b) => a.offset - b.offset)
+  const shown = placed.find(({ offset, height }) => offset + height > 0)
+  return shown
+    ? { targetKey: shown.targetKey, offset: shown.offset }
+    : { targetKey: placed.at(-1).targetKey, offset: PIN_OFFSET }
+}
+
+
+/** The place the conversation keeps when the open questions step aside while a
+ * turn runs: where the row being read is on screen (the last one above the
+ * questions when only those show), or the latest sent message when it is below
+ * that row, since only a later message ends a place (_reservedTop). With the
+ * questions filling the view, holding the row far above it would leave the
+ * view empty: its end is brought into the top half instead. Kept reachable like an answer's place, so what the turn writes
+ * fills the room the questions leave before anything moves. */
+export function conversationPlaceFromScroll(scrollEl) {
+  if (!scrollEl) return null
+  const { scrollTop } = scrollEl
+  const visible = _topmostVisibleMsg(scrollEl)
+  const read = visible?.hasAttribute?.('data-anchor-entries') ? _lastConversationRow(scrollEl) : visible
+  const sent = _lastUserRowEl(scrollEl)
+  const row = sent && read && _scrollTopOf(scrollEl, sent) > _scrollTopOf(scrollEl, read) ? sent : read
+  if (!row?.dataset?.key) return null
+  const offset = _scrollTopOf(scrollEl, row) - scrollTop
+  const inset = PIN_OFFSET
+  return {
+    key: row.dataset.key,
+    offset: offset + row.offsetHeight > inset ? offset : inset - Math.max(0, row.offsetHeight - scrollEl.clientHeight / 2),
+  }
+}
+
+
+/** The element a held tail place (answerPlaceFromScroll,
+ * conversationPlaceFromScroll) is measured on; null once it is gone. */
+function _tailPlaceEl(scrollEl, place) {
+  if (!place) return null
+  return place.targetKey ? _requestEntryEl(scrollEl, place.targetKey) : _anchorRow(scrollEl, place.key)
+}
+
+
+/** An entry hold whose entry left: the same entry in its answer's record, or
+ * else the same place on the nearest entry still shown, where it was when the
+ * hold was taken. The mode itself when its entry is still there, or when it is
+ * not an entry hold. */
 export function entryHoldAfterRemoval(scrollEl, mode) {
   if (mode?.kind !== 'ANCHOR_AT' || !mode.targetKey || !Array.isArray(mode.neighbours)) return mode
   const row = _anchorRow(scrollEl, mode.key)
-  if (!row || _rowPartTarget(row, mode)) return mode
+  if (row && _rowPartTarget(row, mode)) return mode
+  // Answered: the entry is drawn by its answers' record, in the same place.
+  const { neighbours: _live, ...settled } = mode
+  const recorded = _requestEntryEl(scrollEl, mode.targetKey)
+  const record = recorded?.closest?.('.chat__msg[data-key]')
+  if (record) return { ...settled, key: record.dataset.key, part: _partPathToElement(record, recorded) }
+  if (!row) return mode
   const keyed = new Map([...(row.querySelectorAll?.('[data-scroll-anchor-key]') || [])]
     .map(node => [node.dataset.scrollAnchorKey, node]))
   const at = mode.neighbours.findIndex(n => keyed.has(n.targetKey))
@@ -321,12 +386,12 @@ function _isTextField(target) {
 
 /** The mode a press or focus on `target` leads to while the reader holds
  * `mode`: an ordinary hold is rebased onto the owner-requests entry worked
- * in. So is following once the owner works in an entry's text box: the block
- * sits in the conversation, so a turn that writes below it while they type
- * would otherwise scroll the box away; and once they open or close an entry's
- * details, which they are reading. A press on a choice keeps following
- * (it goes on to follow the reply the answers start), and a send pin and a
- * question submission keep theirs. Null when nothing changes. */
+ * in. So is following once the owner works in an entry's text box, which must
+ * stay put while they type; and once they open or close an entry's
+ * details, which they are reading. A press on a choice, a file input or
+ * the rest of the entry keeps following (it goes on to follow the reply the
+ * answers start), and a send pin and a question submission keep theirs. Null
+ * when nothing changes. */
 export function entryHoldOnWork(scrollEl, mode, target) {
   if (isQuestionSubmissionMode(mode)) return null
   const works = _isTextField(target) || Boolean(target?.closest?.('[aria-expanded]'))
@@ -335,19 +400,6 @@ export function entryHoldOnWork(scrollEl, mode, target) {
   if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
       && Math.abs(hold.offset - mode.offset) <= 0.5)) return null
   return hold
-}
-
-
-/** After an answer typed in the block starts its turn: following again when
- * the entry hold replaced following (`followedAt`, the reader generation it
- * did so at), the reader has not moved since (`intentVersion`) and the hold
- * is still on an entry, so the reply the answer starts is followed as a
- * picked answer's is. Null otherwise: a reader who scrolled, or whose place
- * something else set since, keeps it. */
-export function followAfterEntryAnswer({ mode, followedAt, intentVersion }) {
-  if (followedAt == null || followedAt !== intentVersion || mode?.kind !== 'ANCHOR_AT') return null
-  if (isQuestionSubmissionMode(mode) || !String(mode.targetKey || '').startsWith('request:')) return null
-  return { kind: 'FOLLOW_BOTTOM' }
 }
 
 
@@ -707,9 +759,77 @@ export function _lastUserRowEl(scrollEl) {
   return rows.length ? rows[rows.length - 1] : null
 }
 
+/** The open questions (the owner-requests block), which end the list below the
+ *  conversation; null while none are drawn. */
+export function questionAtTail(listEl) {
+  for (let row = listEl?.lastElementChild; row; row = row.previousElementSibling) {
+    if (row.hasAttribute?.('data-anchor-entries')) return row
+    if (!row.matches?.('.chat__reply--foot')) return null
+  }
+  return null
+}
+
+
+export const openQuestionCount = listEl => questionAtTail(listEl)?.querySelectorAll('[data-request-id]').length || 0
+
+
+/** The height of what follows the open questions (the reply's footer line):
+ *  the room a followed reply keeps when none was kept yet. */
+export function questionFootHeight(listEl) {
+  let height = 0
+  for (let row = questionAtTail(listEl)?.nextElementSibling; row; row = row.nextElementSibling) height += row.offsetHeight
+  return height
+}
+
+
+/** Whether any of these requests' entries shows in the view. */
+export function requestInView(scrollEl, requestIds = []) {
+  return requestIds.some(id => {
+    const node = _requestEntryEl(scrollEl, `request:${id}`)
+    const offset = node ? _scrollTopOf(scrollEl, node) - scrollEl.scrollTop : 0
+    return Boolean(node) && offset + node.offsetHeight > 0 && offset < scrollEl.clientHeight
+  })
+}
+
+
+/** Where the conversation ends, before the questions at the tail: the bottom
+ *  of its last row, without the reply's footer (it moves below the questions). */
+function _conversationEnd(scrollEl, listEl) {
+  for (let row = listEl?.lastElementChild; row; row = row.previousElementSibling) {
+    if (row.matches?.('[data-anchor-entries], .chat__reply--foot')) continue
+    const end = row.querySelector?.('.chat__reply-rows') || row
+    return _scrollTopOf(scrollEl, end) + end.offsetHeight
+  }
+  return 0
+}
+
+
+/** The room between the end of the conversation and the composer at
+ *  `scrollTop`: what a view following the tail keeps while questions wait
+ *  below it (followTopAboveQuestion). */
+export function conversationEndRoom(scrollEl, listEl) {
+  return scrollEl.scrollTop + scrollEl.clientHeight - _clearance(listEl) - _conversationEnd(scrollEl, listEl)
+}
+
+function _clearance(listEl) {
+  return parseFloat(getComputedStyle(listEl).paddingBottom) || 0
+}
+
+
+/** The scrollTop that follows the conversation but not the questions that
+ *  arrived below it: its end keeps `room` above the composer, and the place a
+ *  sent message or an answer holds is not scrolled past its reservation. */
+export function followTopAboveQuestion(scrollEl, listEl, room, lastUserMsgEl, tailPlace) {
+  const followed = _conversationEnd(scrollEl, listEl) + room + _clearance(listEl) - scrollEl.clientHeight
+  const reserved = _reservedTop(scrollEl, lastUserMsgEl, tailPlace)
+  return Math.max(0, followed, reserved == null ? 0 : _reservationMetrics(scrollEl, listEl).reachable(reserved))
+}
+
+
 /** Apply a scroll mode by setting scrollTop. Idempotent — call as
- *  often as layout changes happen. */
-export function applyMode(scrollEl, mode) {
+ *  often as layout changes happen. `followTop` replaces the physical tail for a
+ *  view that follows the conversation above unread questions. */
+export function applyMode(scrollEl, mode, { followTop = null } = {}) {
   if (!scrollEl || !mode) return
   switch (mode.kind) {
     case 'INITIAL':
@@ -730,7 +850,7 @@ export function applyMode(scrollEl, mode) {
       // desktop shell runs at zoom 0.9) it can land up to a layout pixel short
       // of the real end, and every follow write then lifted a reader resting
       // at the true bottom by that much (two device pixels on a 2x display).
-      scrollEl.scrollTop = scrollEl.scrollHeight
+      scrollEl.scrollTop = followTop ?? scrollEl.scrollHeight
       return
     case 'ANCHOR_AT': {
       const el = _anchorEl(scrollEl, mode)
@@ -971,6 +1091,10 @@ function _reservationMetrics(scrollEl, listEl) {
  *  authority, not permission for ordinary/restored off-content anchors to add
  *  blank space. Content growth consumes the deficit; no ceiling is retained.
  *
+ *  An answer from the owner-requests block keeps its place (`tailPlace`,
+ *  answerPlaceFromScroll) the same way a sent message keeps its pin: whatever
+ *  mode is active, the reply consumes the exact deficit.
+ *
  *  A question-submit anchor instead reserves only its exact reachability
  *  deficit. Viewport changes recompute that deficit and reapply the same
  *  anchor, so submission remains visually fixed until response activity.
@@ -980,7 +1104,7 @@ export function _computeSpacerH(
   listEl,
   lastUserMsgEl,
   mode = null,
-  { pinViewportHeight = 0 } = {},
+  { pinViewportHeight = 0, tailPlace = null } = {},
 ) {
   if (!scrollEl || !listEl) return 0
   const { viewH: activeViewH, listH, reachable } = _reservationMetrics(scrollEl, listEl)
@@ -1007,13 +1131,27 @@ export function _computeSpacerH(
     ? Math.max(0, viewH + reachable(anchorTarget) - listH)
     : 0
   if (questionSubmission) return anchorRoom
-  const pinTarget = lastUserMsgEl
-    ? Math.max(0, lastUserMsgEl.offsetTop - PIN_OFFSET)
-    : 0
-  const pinRoom = lastUserMsgEl
-    ? Math.max(0, viewH + reachable(pinTarget) - listH + PIN_BOTTOM_ROOM)
-    : 0
-  return Math.max(anchorRoom, pinRoom)
+  const reservedTop = _reservedTop(scrollEl, lastUserMsgEl, tailPlace)
+  const reservedRoom = reservedTop == null
+    ? 0
+    : Math.max(0, viewH + reachable(reservedTop) - listH + PIN_BOTTOM_ROOM)
+  return Math.max(anchorRoom, reservedRoom)
+}
+
+
+/** The scrollTop the tail keeps reachable: the latest sent message at its pin,
+ *  or the held tail place (an answer's, or the conversation's when the open
+ *  questions stepped aside), which counts until a message follows it (the
+ *  latest turn may start at either). Null with neither. */
+function _reservedTop(scrollEl, lastUserMsgEl, tailPlace) {
+  const placeEl = _tailPlaceEl(scrollEl, tailPlace)
+  const placeTop = placeEl ? _scrollTopOf(scrollEl, placeEl) : 0
+  const placeCounts = placeEl && !(lastUserMsgEl && _scrollTopOf(scrollEl, lastUserMsgEl) > placeTop)
+  if (!lastUserMsgEl && !placeCounts) return null
+  return Math.max(
+    lastUserMsgEl ? Math.max(0, lastUserMsgEl.offsetTop - PIN_OFFSET) : 0,
+    placeCounts ? Math.max(0, placeTop - tailPlace.offset) : 0,
+  )
 }
 
 

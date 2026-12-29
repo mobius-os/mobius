@@ -64,8 +64,9 @@ function coveredBottom(scrollEl, cover) {
 // `active` is false in a chat that is not on screen: the browser reports
 // everything in one as offscreen, and a chat shown again must find the target's
 // place before its first frame, not after.
-// With `coverRef` (the foot), a target behind that element is offscreen too.
-export default function useOffscreenNudge(scrollRef, active, element, coverRef) {
+// With `coverRef` (the foot), a target behind that element is offscreen too, and
+// so is one of which less than `peek` px shows above it.
+export default function useOffscreenNudge(scrollRef, active, element, coverRef, peek = 0) {
   const [offscreen, setOffscreen] = useState(false)
 
   useLayoutEffect(() => {
@@ -83,7 +84,7 @@ export default function useOffscreenNudge(scrollRef, active, element, coverRef) 
     let observer = null
     const watch = () => {
       observer?.disconnect()
-      const covered = coveredBottom(scrollEl, coverRef?.current)
+      const covered = coveredBottom(scrollEl, coverRef?.current) + peek
       // IntersectionObserver reports after paint. Recompute from the committed
       // geometry first so a newly visible card cannot paint beneath a stale
       // "tap to answer" cue while that callback is still queued.
@@ -103,7 +104,7 @@ export default function useOffscreenNudge(scrollRef, active, element, coverRef) 
       resize?.disconnect()
       observer?.disconnect()
     }
-  }, [active, scrollRef, element, coverRef])
+  }, [active, scrollRef, element, coverRef, peek])
 
   return offscreen
 }

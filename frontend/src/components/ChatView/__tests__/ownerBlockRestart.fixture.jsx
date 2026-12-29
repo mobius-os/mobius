@@ -39,16 +39,21 @@ const restartRequest = { asking_run_id: 'a-ask', id: 'r-restart', key: 'restart'
 const publish = { asking_run_id: 'a-ask', id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', options: [
     { id: '0', label: 'Publish', description: 'Post them now.' }, { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
+// `items=N` (holdsStill): N short requests are open instead, below a longer
+// conversation; `long=1` also makes the reply that asked them a long one.
+const itemCount = Number(params.get('items') || 0)
+const items = Array.from({ length: itemCount }, (_, i) => ({ ...publish, id: `r-p${i}`, key: `p${i}`, action_key: `site:p${i}`,
+  kind: i % 2 ? 'question' : 'approval', prompt: `Item ${i}: publish part ${i} of the notes to the public site now?` }))
 const messages = []
-for (let i = 0; i < 6; i += 1) {
+for (let i = 0; i < (itemCount ? 22 : 6); i += 1) {
   messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
   messages.push({ role: 'assistant', id: `a${i}`, ts: now - 2990000 + i * 60000, run_ended_ts: now - 2980000 + i * 60000, blocks: [{ type: 'text', content: para + para }] })
 }
 messages.push({ role: 'user', id: 'u-ask', cid: 'c-ask', ts: now - 600000, content: 'Get the notes ready; ask me what you need.' })
 messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: now - 580000, blocks: [
-  { type: 'text', content: 'The notes are drafted. One thing is yours, below.' }] })
+  { type: 'text', content: params.get('long') === '1' ? `${para.repeat(6)}\n\n`.repeat(6) : 'The notes are drafted. One thing is yours, below.' }] })
 
-const state = { open: params.get('approval') === '1' ? [publish] : params.get('restart') === '1' ? [tone, restartRequest] : [tone], queued: [], site: 'a-ask', version: 1,
+const state = { open: itemCount ? items : params.get('approval') === '1' ? [publish] : params.get('restart') === '1' ? [tone, restartRequest] : [tone], queued: [], site: 'a-ask', version: 1,
   running: false, runId: null, reply: '', asked: [], down: false, pressed: null }
 const lose = params.get('lose') === '1'
 // `withdrawn=1` (with `lose`): the answers never commit; meanwhile the agent
@@ -56,6 +61,9 @@ const lose = params.get('lose') === '1'
 // response is lost all the same.
 const withdrawn = params.get('withdrawn') === '1'
 window.calls = { answers: 0, restarts: 0 }
+// Each answer's own turn: `a-answer`, then `a-answer-2` and so on.
+let answerTurns = 0
+const nextAnswerRun = () => ((answerTurns += 1) === 1 ? 'a-answer' : `a-answer-${answerTurns}`)
 
 const nativeFetch = window.fetch.bind(window)
 const system = systemStream()
@@ -107,13 +115,14 @@ window.turn = {
     live = null
     const runId = state.runId
     if (state.queued.length) {
-      const [row] = state.queued
+      const rows = state.queued
+      const [row] = rows
       const { run_ended_ts: endedTs } = close()
       state.queued = []
-      messages.push(row)
-      begin('a-answer')
+      messages.push(...rows)
+      begin(nextAnswerRun())
       system.send({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT })
-      stream?.enqueue(encode({ assistant_message_id: runId, type: 'queued_turn_starting', ts: row.ts, message: row }))
+      stream?.enqueue(encode({ assistant_message_id: runId, type: 'queued_turn_starting', ts: row.ts, message: row, messages: rows }))
       stream?.enqueue(encode({ assistant_message_id: runId, type: 'done', run_ended_ts: endedTs }))
       stream?.close()
       return
@@ -137,6 +146,7 @@ window.turn = {
 
 if (params.get('waiting') === '1') {
   begin('later-1')
+  state.reply = 'Checking the links meanwhile. '
   state.open = []
   state.version += 1
   state.queued = [{ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '', ts: Date.now(),
@@ -187,11 +197,11 @@ window.fetch = async (input, options = {}) => {
   // While the platform is down nothing answers.
   return respond(async () => {
     if (state.down) throw new TypeError('Failed to fetch')
-    return serve(path, method, options)
+    return serve(path, method, options, parsed.searchParams)
   }, 20 + (path === `/api/chats/${CHAT}` ? window.server.readDelay : path.endsWith('/input-requests/answers') ? window.server.answerDelay : 0))
 }
 
-async function serve(path, method, options) {
+async function serve(path, method, options, query) {
   if (path === `/api/chats/${CHAT}/input-requests/answers` && method === 'POST') {
     window.calls.answers += 1
     const body = JSON.parse(options.body)
@@ -223,21 +233,21 @@ async function serve(path, method, options) {
     }
     state.version += 1
     if (state.running) {
-      state.queued = [row]
+      state.queued = [...state.queued, row]
       system.send({ type: 'chat_owner_input_changed', chatId: CHAT, inputKind: null })
       system.send({ type: 'chat_wait_changed', chatId: CHAT, chat_id: CHAT, source: 'owner_requests' })
       return json({ status: 'queued', answer_turn: 'queued', message: row, requests: state.open,
         block_run_id: state.site, requests_version: state.version }, 202)
     }
     messages.push(row)
-    begin('a-answer')
+    begin(nextAnswerRun())
     if (lose) {
       // Saved, and the turn started; the restart's drain cuts what the commit
       // published, and drops the response.
       await new Promise(resolve => { window.server.onRestart = resolve })
       throw new TypeError('Failed to fetch')
     }
-    await replayAnswerCommit({ chatId: CHAT, runId: 'a-answer', system: system.send, projection })
+    await replayAnswerCommit({ chatId: CHAT, runId: state.runId, system: system.send, projection })
     return json({ status: 'started', answer_turn: 'new', message: row, requests: state.open,
       block_run_id: state.site, requests_version: state.version }, 202)
   }
@@ -257,8 +267,15 @@ async function serve(path, method, options) {
     state.version += 1
     return json({ status: 'restart_requested', owner_requests: state.open, owner_block_run_id: state.site, owner_requests_version: state.version }, 202)
   }
+  // One page of the history, as the server cuts it.
+  const page = () => {
+    const all = served(), limit = Number(query.get('limit') || 20)
+    const start = query.get('after') !== null ? Number(query.get('after')) : Math.max(0, Number(query.get('before') ?? all.length) - limit)
+    const end = query.get('before') !== null ? Number(query.get('before')) : start + limit
+    return { messages: all.slice(start, end), offset: start, total: all.length }
+  }
   const detail = () => ({
-    ...chat, messages: served(), offset: 0, total: messages.length,
+    ...chat, ...page(),
     run_id: state.running ? state.runId : null, run_status: state.running ? 'running' : null,
     runtime_revision: 10 + state.version * 2 + (state.running ? 0 : 1),
     active_assistant_message_id: state.running ? state.runId : null, goal: null, handoff: null, pending_messages: state.queued, pending_question_id: null,

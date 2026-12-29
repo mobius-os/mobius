@@ -68,6 +68,9 @@ test('an approval that is waiting is still there after going to another chat and
     await pick(page)
     await page.evaluate(() => { window.turn.start('later-1') })
     await settled(page)
+    await page.evaluate(() => window.turn.text('Checking the links meanwhile. '))
+    await has(page, 'Checking the links meanwhile')
+    await settled(page)
     await watch(page)
     await submit(page)
     await page.waitForFunction(() => window.server.state.queued.length === 1)
@@ -123,6 +126,8 @@ for (const size of SIZES) {
 
 test('an answer that is waiting shows when the chat is opened, and stays as its turn starts', { skip }, async () => {
   await withPage(SIZES[1], 'approval=1&waiting=1', async page => {
+    await has(page, 'Checking the links meanwhile')
+    await settled(page)
     await watch(page)
     await changed(page)
     await page.evaluate(() => window.turn.end())

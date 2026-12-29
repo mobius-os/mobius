@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell, settled } from './ownerMountHarness.js'
-import { SIZES, quietPages, live, trace, precedingReply, blurBlock } from './ownerBlockQuietPage.js'
+import { SIZES, quietPages, live, precedingReply } from './ownerBlockQuietPage.js'
 
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted quiet-turn return test')
 const { skip } = shell
@@ -26,38 +26,21 @@ for (const [device, viewport, mobile] of SIZES) {
     })
   })
 
-  test(`reload during a run releases tab-local pin and restores the answer at finish (${device})`, { skip }, async () => {
+  test(`reload during a run keeps the question last, with its answer draft (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '', async page => {
       const textarea = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea')
       await textarea.fill('Keep through run reload')
-      await page.evaluate(() => document.activeElement.blur())
-      await page.evaluate(() => window.turn.start())
+      await page.waitForFunction(() => localStorage.getItem('qa-draft:quiet:owner-requests')?.includes('Keep through run reload'))
       await page.goto(`${shell.origin}/shell/?chat=quiet&running=1`)
-      await trace(page).first().waitFor()
-      assert.equal(await live(page).count(), 0, 'reload has no engagement pin')
-      await page.evaluate(() => window.turn.end())
+      await page.waitForFunction(() => document.body.textContent.includes('Checking the helper’s link report'))
       await live(page).first().waitFor()
-      assert.equal(await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').inputValue(), 'Keep through run reload')
-    })
-  })
-
-  test(`reload during grace releases the pin without losing the answer (${device})`, { skip }, async () => {
-    await withPage(viewport, mobile, '', async page => {
-      await page.clock.install()
-      const textarea = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea')
-      await textarea.focus()
-      await textarea.fill('Keep through grace reload')
-      await page.evaluate(() => window.turn.start())
-      assert.equal(await live(page).count(), 1)
-      await blurBlock(page)
-      await page.clock.fastForward(10000)
-      assert.equal(await live(page).count(), 1, 'grace had not expired before reload')
-      await page.goto(`${shell.origin}/shell/?chat=quiet&running=1`)
-      await trace(page).first().waitFor()
-      assert.equal(await live(page).count(), 0, 'reload does not restore a tab-local grace pin')
+      await settled(page)
+      assert.match(await precedingReply(page), /^Checking the helper/)
+      assert.equal(await textarea.inputValue(), 'Keep through run reload')
       await page.evaluate(() => window.turn.end())
-      await live(page).first().waitFor()
-      assert.equal(await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').inputValue(), 'Keep through grace reload')
+      await page.waitForFunction(() => !document.querySelector('.chat__stop'))
+      assert.match(await precedingReply(page), /^Checking the helper/)
+      assert.equal(await textarea.inputValue(), 'Keep through run reload')
     })
   })
 }
@@ -94,7 +77,7 @@ const assertObservedEnd = (frames, label) => {
   const gone = after.find(frame => frame.replyAt < 0)
   assert.equal(gone, undefined, `${label}: the observed reply never disappears (${JSON.stringify(gone)})`)
   const early = frames.find(frame => frame.blockAt >= 0 && (frame.blockAt < frame.userAt || frame.blockAt < frame.replyAt))
-  assert.equal(early, undefined, `${label}: the reopened block is never drawn above the new message or its reply (${JSON.stringify(early)})`)
+  assert.equal(early, undefined, `${label}: the open block is never drawn above the new message or its reply (${JSON.stringify(early)})`)
   const userDocs = new Set(frames.filter(frame => frame.userAt >= 0).map(frame => frame.userDoc))
   assert.equal(userDocs.size, 1, `${label}: the other tab's message never moves in the document (${[...userDocs]})`)
   const replyDocs = new Set(after.map(frame => frame.replyDoc))
@@ -136,28 +119,24 @@ for (const [device, viewport, mobile] of SIZES) {
         const frames = await page.evaluate(() => { window.observedFramesOn = false; return window.observedFrames })
         assertObservedEnd(frames, device)
         const last = frames.at(-1)
-        assert.ok(last.blockAt > last.replyAt && last.replyAt > last.userAt, 'the reopened block ends up after the observed reply')
+        assert.ok(last.blockAt > last.replyAt && last.replyAt > last.userAt, 'the open block ends up after the observed reply')
       })
     })
   }
 }
 
-test('switching chats and back releases the old pin but keeps that chat’s answer (desktop)', { skip }, async () => {
+test('switching chats and back mid-turn keeps the question and its answer draft (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '', async page => {
-    const textarea = page.locator('.owner-requests-row textarea')
+    const textarea = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea')
     await textarea.focus()
     await textarea.fill('Keep after chat switch')
     await page.evaluate(() => window.turn.start())
-    assert.equal(await live(page).count(), 1, 'focused block survives the start')
     await page.goto(`${shell.origin}/shell/?chat=other`)
     await page.waitForURL(/chat=other/)
     await page.waitForFunction(() => !document.querySelector('.owner-requests-row'))
     await page.goto(`${shell.origin}/shell/?chat=quiet&running=1`)
-    await trace(page).waitFor()
-    assert.equal(await live(page).count(), 0, 'the previous chat’s pin is gone')
-    await page.evaluate(() => window.turn.end())
     await live(page).waitFor()
-    assert.equal(await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').inputValue(), 'Keep after chat switch')
+    assert.equal(await textarea.inputValue(), 'Keep after chat switch')
   })
 })
 

@@ -718,9 +718,9 @@ def owner_record(
   Restart now press drawn on the record that shows it
   (`project_restart_records`).
 
-  ``site`` is the reply it is drawn at (`owner_block_run_id`; None is the end
-  of the conversation) and ``unanswered`` the rest of the block then, kept
-  as its trace (`owner_unanswered`). ``rows`` are the requests it settles:
+  ``site`` is the latest finished reply then (`owner_block_run_id`; None is
+  the end of the conversation) and ``unanswered`` the rest of the block then
+  (`owner_unanswered`). ``rows`` are the requests it settles:
   their Goal and source when they share one. ``into`` is the message that
   carries it (an answer's continuation the route built, or a projected one),
   whose own fields are kept; otherwise a new one is made with ``reason``.
@@ -748,7 +748,7 @@ def owner_record(
 
 
 def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRequest) -> None:
-  """Keep a shown request's non-owner closure as a durable, safe trace."""
+  """Keep a shown request's non-owner closure as a durable, safe record."""
   if row.shown_revision is None:
     return
   from app import transcript_rows
@@ -990,7 +990,7 @@ def stage_platform_withdrawn(
   db: Session, chat_id: str, row: models.OwnerInputRequest, reason: str,
 ) -> bool:
   """Withdraw an open request the platform can no longer offer as asked, in
-  the caller's transaction, with its reason and a durable unanswered trace.
+  the caller's transaction, with its reason and a durable unanswered record.
 
   Conditional, like an owner's answer: one the owner committed since the
   caller read it stays answered. False when it was no longer open.
@@ -1883,9 +1883,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   entry: dict[str, Any] = {
     "id": row.id, "key": row.key, "kind": kind, "revision": row.revision,
     **({"muted": True} if is_muted(row) else {}),
-    # The run that asked owns the question's one trace mark. A row from before
-    # creators were recorded has none; its view falls back to the record's
-    # site.
+    # The run that asked. A row from before creators were recorded has none.
     **({"asking_run_id": row.created_by_run_id} if row.created_by_run_id else {}),
   }
   if kind == SECRET:

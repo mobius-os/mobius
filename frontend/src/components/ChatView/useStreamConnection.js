@@ -209,6 +209,10 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   Fired when this browser exhausts its reconnect attempts but the backend
  *   turn may still be running. Callers may preserve the last-good payload,
  *   but must not treat this as a terminal run boundary.
+ * @param {() => void} [callbacks.onReplyReplaced]
+ *   Fired before a catch-up that belongs to another reply replaces the one on
+ *   screen, whose end this socket never saw. Callers keep that reply until the
+ *   authoritative read this asks for brings its saved row.
  * @param {(event: object) => void} [callbacks.onSystemEvent]
  *   Fired for non-chat SSE events (theme/app/shell). Not buffered.
  * @param {(opts?: object) => object|null|Promise<object|null>} [callbacks.onNeedsRefresh]
@@ -282,6 +286,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
 export default function useStreamConnection(chatId, {
   onStreamEnd,
   onConnectionLost,
+  onReplyReplaced,
   onSystemEvent,
   onNeedsRefresh,
   onCatchUpSettled,
@@ -852,6 +857,8 @@ export default function useStreamConnection(chatId, {
   onStreamEndRef.current = onStreamEnd
   const onConnectionLostRef = useRef(onConnectionLost)
   onConnectionLostRef.current = onConnectionLost
+  const onReplyReplacedRef = useRef(onReplyReplaced)
+  onReplyReplacedRef.current = onReplyReplaced
   const onSystemEventRef = useRef(onSystemEvent)
   onSystemEventRef.current = onSystemEvent
   const onNeedsRefreshRef = useRef(onNeedsRefresh)
@@ -1117,6 +1124,7 @@ export default function useStreamConnection(chatId, {
         const previousReplyId = latestAssistantMessageIdRef.current
         const replyReplaced = !catchUpRefreshRequested && !!previousReplyId
           && !!catchUpAssistantMessageId && previousReplyId !== catchUpAssistantMessageId
+        if (replyReplaced) onReplyReplacedRef.current?.()
         if (catchUpItems.length > 0) {
           // Reconcile-into-existing (lever 2c): merge the replayed items onto
           // the on-screen items by key so unchanged items keep their object +

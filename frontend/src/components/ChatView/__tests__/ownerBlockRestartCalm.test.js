@@ -1,7 +1,8 @@
 // Mounted contract for the restart question's calm: from Submit's press to the
 // restarted Möbius, the entries the owner answered are one card, at one place
 // and one size; only the words under Restart now change. The real App runs against
-// ownerBlockRestart.fixture.jsx, and every frame is read.
+// ownerBlockRestart.fixture.jsx, and every frame is read. Pressed beside a
+// question left open, it becomes a card of its own directly above it.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
@@ -83,13 +84,15 @@ for (const size of SIZES) {
     })
   })
 
-  test(`Restart now pressed beside an open question leaves the block whole until work resumes (${size[0]})`, { skip }, async () => {
+  test(`Restart now pressed beside an open question is its own still card above it (${size[0]})`, { skip }, async () => {
     await withPage(size, async page => {
       await press(page, { answer: false })
       await restart(page)
       const seen = await frames(page)
-      assert.equal(geometry(seen).length, 1, `nothing moves: ${geometry(seen).join('\n')}`)
-      assert.equal(seen[0].cards[0].entries, 'r-tone r-restart')
+      // The first frame is the block as it was pressed.
+      const [pressed, ...after] = geometry(seen).map(item => JSON.parse(item).cards.map(card => card.entries))
+      assert.deepEqual(pressed, ['r-tone r-restart'])
+      assert.deepEqual(after, [['r-restart', 'r-tone']], `then one layout through the restart: ${geometry(seen).join('\n')}`)
       // The question can still be answered.
       await row(page).locator('[role="radio"]').filter({ hasText: 'Formal' }).click()
       assert.equal(await row(page).locator('.qcard__submit').isEnabled(), true)
@@ -97,43 +100,20 @@ for (const size of SIZES) {
   })
 }
 
-test('the resumed turn leaves the press where it was made and takes only the open question along (desktop)', { skip }, async () => {
+test('the question still open steps aside for the resumed turn and comes back below what it wrote (desktop)', { skip }, async () => {
   await withPage(SIZES[1], async page => {
     await press(page, { answer: false })
     await restart(page)
     await page.evaluate(() => window.turn.start('resume-1'))
-    await page.waitForFunction(() => window.blockState().live === null, null, { timeout: 20000 })
-    assert.deepEqual((await frames(page)).at(-1).cards.map(card => card.entries), ['r-restart'], 'while it runs the question folds away')
-    await page.evaluate(() => { window.turn.text('Restarted; carrying on. '); window.turn.end() })
+    await page.waitForFunction(() => /Thinking/.test(document.body.textContent), null, { timeout: 20000 })
+    await page.evaluate(() => { window.turn.text('Restarted; carrying on. ') })
+    await page.waitForFunction(() => document.body.textContent.includes('Restarted; carrying on.'), null, { timeout: 20000 })
+    assert.equal((await page.evaluate(() => window.blockState())).live, null)
+    await page.evaluate(() => window.turn.end())
     await page.waitForFunction(() => window.blockState().follows?.startsWith('Restarted; carrying'), null, { timeout: 20000 })
     await settled(page)
     assert.equal((await page.evaluate(() => window.blockState())).live, 'r-tone:offered')
-    const { cards } = (await frames(page)).at(-1)
-    assert.deepEqual(cards.map(card => card.entries), ['r-restart', 'r-tone'])
-  })
-})
-
-test('Restart now pressed in a block kept at an earlier reply leaves it whole there (desktop)', { skip }, async () => {
-  await withPage(SIZES[1], async page => {
-    await row(page).locator('[data-request-id="r-restart"]').getByText('Restart now', { exact: true }).click()
-    // The owner is in the question while a turn runs and ends, so the block
-    // stays where it was though its site moved on.
-    await row(page).locator('[data-request-id="r-tone"] textarea').focus()
-    await page.evaluate(() => window.turn.start('later-1'))
-    await page.evaluate(() => { window.turn.text('One more note. '); window.turn.end() })
-    await page.waitForFunction(() => /One more note/.test(document.body.textContent) && window.server.state.site === 'later-1', null, { timeout: 20000 })
-    await settled(page)
-    assert.equal((await page.evaluate(() => window.blockState())).repliesAfter, 1)
-    await watch(page)
-    await page.evaluate(() => document.querySelector('.owner-requests .qcard__submit').click())
-    await page.waitForFunction(() => /Restarts once work finishes/.test(document.body.textContent), null, { timeout: 20000 })
-    await page.evaluate(() => window.server.restart())
-    await page.waitForTimeout(1500)
-    await page.evaluate(() => window.server.up())
-    await page.waitForFunction(() => /Möbius restarted/.test(document.body.textContent), null, { timeout: 30000 })
-    await settled(page)
-    const seen = await frames(page)
-    assert.equal(geometry(seen).length, 1, `nothing moves: ${geometry(seen).join('\n')}`)
-    assert.equal(seen[0].cards[0].entries, 'r-tone r-restart')
+    const orders = [...new Set((await frames(page)).map(frame => frame.cards.map(card => card.entries).join(' | ')))]
+    assert.deepEqual(orders, ['r-tone r-restart', 'r-restart | r-tone', 'r-restart'], 'the restart’s card stays above, in one order')
   })
 })

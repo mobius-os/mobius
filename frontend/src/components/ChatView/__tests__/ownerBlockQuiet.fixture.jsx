@@ -7,9 +7,10 @@
 // rewords the open one), `withdraw` (it withdraws it) and `end` (its reply is
 // saved, then done), `stopped()` (after the owner's Stop: the run's close,
 // which the dying runner writes some time after the stop answered).
+// `?away=1` gives the other chat a transcript, so the drawer lists it.
 // `?running=1` opens the chat with such a turn already
 // writing (a reload mid-turn), `?ended=<n>` after n of them. `window.blockFrames` records, every frame, the
-// live block (which DOM node, its top, what it draws) and any folded line.
+// live block (which DOM node, its top, what it draws).
 // Turn ends and answers publish in the server's recorded order
 // (ownerFakeServer.js). All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
@@ -24,7 +25,7 @@ const chats = [{
   running: false, has_messages: true, provider: 'claude', model: null,
 }, {
   id: 'other', title: 'Other chat', created_at: iso(3500000), updated_at: iso(120000),
-  running: false, has_messages: false, provider: 'claude', model: null,
+  running: false, has_messages: params.get('away') === '1', provider: 'claude', model: null,
 }]
 const para = 'The changelog lists every merged change since the winter release, grouped by area, and the style guide asks for short sentences, plain words and product names in full. '
 const tone = { asking_run_id: 'a-ask', id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
@@ -402,9 +403,11 @@ async function serve(path, options) {
   }
   if (path === '/api/events/system') return system.open()
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, ...(ownerSignal && chat.id === CHAT ? { owner_input_kind: ownerKind() } : {}) })))
-  if (path === '/api/chats/other') return json({ ...chats[1], messages: [], offset: 0, total: 0,
+  if (path === '/api/chats/other') return json({ ...chats[1], runtime_revision: 3, run_id: null, run_status: null, offset: 0, total: params.get('away') === '1' ? 2 : 0,
+    messages: params.get('away') === '1' ? [{ role: 'user', id: 'o-u', cid: 'o-c', ts: now - 130000, content: 'Another question.' },
+      { role: 'assistant', id: 'o-a', ts: now - 125000, run_ended_ts: now - 120000, blocks: [{ type: 'text', content: para }] }] : [],
     pending_messages: [], owner_requests: [], owner_requests_version: 0, running: false })
-  if (path === '/api/chats/other/runtime') return json({ ...chats[1], pending_messages: [],
+  if (path === '/api/chats/other/runtime') return json({ ...chats[1], runtime_revision: 3, run_id: null, run_status: null, pending_messages: [],
     owner_requests: [], owner_requests_version: 0, running: false })
   if (path === `/api/chats/${CHAT}`) return json(detail())
   if (path === `/api/chats/${CHAT}/runtime`) {
@@ -424,7 +427,7 @@ localStorage.setItem('token', 'fixture-token')
 
 // Every frame from `start()` until `stop()`: the live block (a number naming
 // its DOM node, so a remount reads as a new number), its top in the scroller,
-// the requests it draws, the row it follows, and any folded line.
+// the requests it draws and the row it follows.
 const nodeIds = new WeakMap()
 let nextNode = 1
 window.blockFrames = {
@@ -442,7 +445,6 @@ window.blockFrames = {
       // The reply it follows: the nearest one before it with prose.
       let before = row?.previousElementSibling
       while (before && !before.querySelector('.chat__text')) before = before.previousElementSibling
-      const lines = [...document.querySelectorAll('.owner-requests-row--aside')]
       const record = document.querySelector('.owner-requests-record')
       let recordAfter = record?.previousElementSibling
       while (recordAfter && !recordAfter.dataset.key) recordAfter = recordAfter.previousElementSibling
@@ -454,8 +456,6 @@ window.blockFrames = {
         prompts: [...(row?.querySelectorAll('.qcard__text') || [])].map(node => node.textContent.slice(0, 40)).join('|'),
         top: row && view ? Math.round(row.getBoundingClientRect().top - view.top) : null,
         follows: before?.querySelector('.chat__text')?.textContent.slice(0, 24) ?? null,
-        lines: lines.length,
-        lineAt: lines.map(line => Math.round(line.getBoundingClientRect().top - (view?.top || 0))).join(','),
         scrollTop: scroller ? Math.round(scroller.scrollTop) : null,
         scrollHeight: scroller?.scrollHeight ?? null,
         mode: scroller?.dataset.scrollMode ?? null,

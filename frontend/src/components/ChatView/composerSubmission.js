@@ -24,3 +24,10 @@ export function hasSendablePayload(text, attachments = []) {
 export function queueAwaitsOwnerSend({ turnActive, pendingMessages }) {
   return !turnActive && (pendingMessages || []).some(row => row?.held === true)
 }
+
+/** Whether a turn runs or the queue is about to start one: not a queue a Stop
+ * held, nor a rejected message kept only for the owner to recover. */
+export function turnRunsOrWaits({ turnActive, pendingMessages }) {
+  return turnActive || (!queueAwaitsOwnerSend({ turnActive, pendingMessages })
+    && (pendingMessages || []).some(row => !row.recoveryAvailable))
+}

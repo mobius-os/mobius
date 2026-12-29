@@ -1,14 +1,14 @@
 // Submitting the block moves nothing (see ownerBlockSubmit.test.js): the real App
 // runs in Chromium over an in-page fake backend (ownerBlockSubmit.fixture.jsx), the
 // chat sits at its bottom with the block just above the asking reply's footer,
-// and the block's top is read every frame from the press until the turn's
+// and the answers' top is read every frame from the press until the turn's
 // first text, at phone and desktop sizes, with every entry answered and with only
 // one. The started turn's own reads answer 300ms late, so the time between the
 // answer's response and the Thinking row spans many frames.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
-import { SIZES, submitPages, foldFrame, stillFrom, describeFrames } from './ownerBlockSubmitPage.js'
+import { SIZES, submitPages, pressFrame, stillFrom, describeFrames } from './ownerBlockSubmitPage.js'
 
 const shell = await mountedShell(() => 'ownerBlockSubmit.fixture.jsx', 'the mounted block-submit follow test')
 const { skip } = shell
@@ -25,7 +25,7 @@ const STARTS = [
 for (const [device, viewport, mobile] of SIZES) {
   for (const answered of ['every entry', 'one entry']) {
     for (const [start, query] of STARTS) {
-      test(`Following the bottom, the block does not move from Submit (or its fold) until the turn's first text (${device}, ${answered} answered, ${start})`, { skip }, async () => {
+      test(`Following the bottom, the answers do not move from Submit until the turn's first text (${device}, ${answered} answered, ${start})`, { skip }, async () => {
         const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
         try {
           const page = await context.newPage()
@@ -40,16 +40,13 @@ for (const [device, viewport, mobile] of SIZES) {
           const textAt = frames.findIndex(frame => frame.text)
           const thinkingAt = frames.findIndex(frame => frame.thinking)
           assert.ok(thinkingAt > 0 && textAt > thinkingAt, `Thinking, then text: ${describeFrames(frames)}`)
-          assert.ok(frames.slice(thinkingAt, textAt).some(frame => !frame.thinking && !frame.footer),
+          assert.ok(frames.slice(thinkingAt, textAt).some(frame => !frame.thinking),
             'the turn’s first activity replaced its Thinking row before the text')
-          // A partial answer shrinks the block once, in the Submit frame.
-          const from = answered === 'every entry' ? 0 : foldFrame(frames)
-          assert.ok(from >= 0 && from < thinkingAt, describeFrames(frames))
-          stillFrom(frames, 'top', 0, Math.max(from, 1))
-          stillFrom(frames, 'top', from, textAt)
+          const pressAt = pressFrame(frames)
+          assert.ok(pressAt > 0 && pressAt <= thinkingAt, describeFrames(frames))
+          stillFrom(frames, 'publishTop', 0, textAt)
           if (answered === 'one entry') {
-            assert.ok(frames[from].toneMark, 'the trace line is drawn in the fold frame')
-            assert.ok(frames.slice(from, textAt).every(frame => !frame.toneVisible && frame.toneMark), 'the fold holds, with its trace')
+            assert.ok(frames.every((frame, i) => frame.toneVisible === i < pressAt), 'what is still open steps aside in the press’s own frame')
           }
           assert.ok(frames.slice(0, thinkingAt).every(frame => frame.footer),
             'the footer’s line is held until the Thinking row takes its place in the same frame')
