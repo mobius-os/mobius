@@ -1161,6 +1161,20 @@ export default function SettingsView({
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
 
+        {/* What agents and apps can use, and what apps do on their own. */}
+        <section className="settings-group" aria-labelledby="settings-agents-title">
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-agents-title">Agents and apps</h2>
+            </div>
+          </div>
+          <div className="settings-list">
+            <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
+            <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
+            {showOwnerAccounts && <ScheduledTasksSummary onOpen={() => openDetailPage(SCHEDULED_PAGE)} />}
+          </div>
+        </section>
+
         <section
           className={`settings-group${attentionSection === 'customization' ? ' settings-setup-target' : ''}`}
           id="settings-customization"
@@ -1186,12 +1200,6 @@ export default function SettingsView({
             {showOwnerAccounts && <AgentEditModeRow active={active} />}
           </div>
         </section>
-
-        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-
-        <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
-
-        {showOwnerAccounts && <ScheduledTasksSummary onOpen={() => openDetailPage(SCHEDULED_PAGE)} />}
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
           inertBoundaryRef={settingsBoundaryRef} sectionRef={(node) => setSetupFocusRef('updates', node)}

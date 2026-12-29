@@ -94,58 +94,47 @@ function QuietRow({ children }) {
 // -- overview row and the Keys page -----------------------------------------
 
 /**
- * The overview row's two lines, from the key list (null while it loads).
+ * The overview row's second line, from the key list (null while it loads).
  * Key names stay on the Keys page: the overview row shows only a count, so
  * opening Settings never reveals which services the owner holds keys for.
  */
 function summaryOf(data) {
-  if (!data) return { title: 'Checking…', detail: 'Apps borrow a key without ever seeing it' }
-  if (!data.available) return { title: 'The key vault isn’t running', detail: 'A restart usually brings it back' }
+  if (!data) return 'Checking…'
+  if (!data.available) return 'The key vault isn’t running. A restart usually brings it back.'
   const keys = data.keys || []
-  if (keys.length === 0) return { title: 'No keys yet', detail: 'Apps borrow a key without ever seeing it' }
-  const title = `${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`
+  if (keys.length === 0) return 'Apps borrow a key without ever seeing it'
   const lastUsed = keys.map(key => key.last_used).filter(Boolean).sort().at(-1)
-  return { title, detail: lastUsed ? `Last used ${relativeTime(lastUsed)}` : 'Not used yet' }
+  return `${keys.length} ${keys.length === 1 ? 'key' : 'keys'} · ${lastUsed ? `last used ${relativeTime(lastUsed)}` : 'not used yet'}`
 }
 
-/** Settings › Keys as one row, like Notifications elsewhere; the row opens the Keys page. */
+/** The Keys row in Settings › Agents and apps; it opens the Keys page. */
 export default function KeysSummary({ onOpen }) {
   const keysQuery = useKeys()
   const guest = isSharedBrowserAuth()
   const data = guest ? null : keysQuery.data
   const waiting = settingsKeyRequests(data).length
-  const { title, detail } = keysQuery.error && !guest
-    ? { title: "Keys couldn't load", detail: keysQuery.error.message }
-    : summaryOf(data)
+  if (guest) {
+    return (
+      <div className="settings-item">
+        <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
+        <span className="settings-item__body">
+          <span className="settings-item__title">Keys</span>
+          <span className="settings-item__sub settings-item__sub--wrap">{GUEST_LINE}</span>
+        </span>
+      </div>
+    )
+  }
+  const summary = keysQuery.error ? `Couldn't load. ${keysQuery.error.message}` : summaryOf(data)
   return (
-    <section className="settings-group" aria-labelledby="settings-keys-title" id="settings-keys">
-      <div className="settings-group__head">
-        <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="settings-keys-title">Keys</h2>
-          <p className="settings-group__desc">Apps borrow a key without ever seeing it. You and your agents can read them.</p>
-        </div>
-      </div>
-      <div className="settings-list">
-        {guest ? (
-          <div className="settings-item">
-            <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
-            <span className="settings-item__body">
-              <span className="settings-item__sub settings-item__sub--wrap">{GUEST_LINE}</span>
-            </span>
-          </div>
-        ) : (
-          // Opens its own page, so no arrow: arrows in Settings mean "expands here".
-          <button type="button" className="settings-item" onClick={onOpen} aria-label={`Keys: ${title}. ${detail}`}>
-            <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
-            <span className="settings-item__body">
-              <span className="settings-item__title">{title}</span>
-              <span className="settings-item__sub">{detail}</span>
-            </span>
-            {waiting > 0 && <span className="settings-badge settings-badge--accent">{waiting} need{waiting === 1 ? 's' : ''} you</span>}
-          </button>
-        )}
-      </div>
-    </section>
+    // Opens its own page, so no arrow: arrows in Settings mean "expands here".
+    <button type="button" className="settings-item" onClick={onOpen} aria-label={`Keys: ${summary}`}>
+      <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
+      <span className="settings-item__body">
+        <span className="settings-item__title">Keys</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{summary}</span>
+      </span>
+      {waiting > 0 && <span className="settings-badge settings-badge--accent">{waiting} need{waiting === 1 ? 's' : ''} you</span>}
+    </button>
   )
 }
 
