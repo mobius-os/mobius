@@ -431,8 +431,9 @@ async function fetchModelRegistry() {
 // reads rather than making every shell query more aggressive.
 const MODEL_READ_RETRY_COUNT = 3
 
-function modelRegistryQueryOptions({ enabled = true } = {}) {
+function modelRegistryQueryOptions({ enabled = true, ...options } = {}) {
   return {
+    ...options,
     queryKey: modelRegistryKey,
     queryFn: fetchModelRegistry,
     enabled,
@@ -604,8 +605,9 @@ async function saveModelPrefsChanges(queryClient, changes) {
   return Boolean(saved)
 }
 
-function modelPrefsQueryOptions({ enabled = true } = {}) {
+function modelPrefsQueryOptions({ enabled = true, ...options } = {}) {
   return {
+    ...options,
     queryKey: modelPrefsKey,
     queryFn: fetchModelPrefs,
     // A newly opened job picker must confirm the latest saved agent, not a

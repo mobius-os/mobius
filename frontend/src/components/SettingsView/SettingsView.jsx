@@ -44,7 +44,7 @@ import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
-import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
+import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor, providerSetupTarget } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
 import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
@@ -217,6 +217,7 @@ export default function SettingsView({
   onThemeChange,
   onOpenChat,
   onStartChat,
+  onOpenApp,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -1143,7 +1144,8 @@ export default function SettingsView({
           )}
           {providerReady && backgroundOrder.map((provider, at) => isAppProvider(provider) && (
             <p key={provider} className="settings-group__desc settings-bg-note">
-              {providerLabel(provider)} also runs background tasks and is tried {at ? `after ${providerLabel(backgroundOrder[at - 1])}` : 'first'}. Change this in the app.
+              <button type="button" className="settings-link" onClick={() => onOpenApp(providerSetupTarget(provider).appId)}>{providerLabel(provider)}</button>
+              {' '}also runs background tasks and is tried {at ? `after ${providerLabel(backgroundOrder[at - 1])}` : 'first'}. Change this in the app. If you don’t see model settings there, update the app.
             </p>
           ))}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}

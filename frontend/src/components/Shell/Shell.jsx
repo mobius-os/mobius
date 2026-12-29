@@ -6367,6 +6367,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
                 onStartChat={draft => { void newChat({ draft, forceNew: true }) }}
+                onOpenApp={appId => navTo('canvas', { appId })}
                 focusTarget={settingsFocusTarget}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}
