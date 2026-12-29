@@ -61,6 +61,12 @@ class ConfirmationRequest:
   message: str
   options: list[dict]  # [{"value", "label"}]
 
+  def allowed_by(self, response: dict) -> bool:
+    """Whether ``response`` (from ``ask_owner``) may let the action happen.
+    Judged by the value the service gets: a label may be worded any way."""
+    value = (response.get("content") or {}).get(self.field)
+    return value is not None and not value.upper().startswith(_REFUSALS)
+
 
 def parse_input_required(result: object) -> tuple[ConfirmationRequest, str] | None:
   """Read an ``input_required`` result into (request, requestState), or None."""
@@ -261,8 +267,11 @@ def _card_text(prompt: str, why: str, preview: str = "") -> str:
   return "\n\n".join(part for part in (f"**{prompt}**", why, preview) if part)
 
 
+_REFUSALS = ("DENY", "REJECT")
+
+
 def _is_refusal(option: dict) -> bool:
-  return option["value"].upper().startswith(("DENY", "REJECT")) or option["label"].lower().startswith(("don", "deny"))
+  return option["value"].upper().startswith(_REFUSALS) or option["label"].lower().startswith(("don", "deny"))
 
 
 def _option_note(option: dict, provider: str) -> str:
@@ -279,8 +288,12 @@ async def ask_owner(
   chat_id: str | None,
   service: str,
   provider: str,
+  details: str = "",
 ) -> dict:
   """Ask the owner about a held action; the ``inputResponses`` entry for it.
+
+  ``details`` is what Möbius knows the action sends (its files, a draft's
+  sender), shown first in the preview: the service's own may leave it out.
 
   An unanswered or unaskable request becomes ``{"action": "cancel"}`` so the
   service, not Möbius, decides what a cancelled action returns.
@@ -292,10 +305,11 @@ async def ask_owner(
   # recipient, subject and the email itself) in the chat's quote box. Kept in
   # the question itself so a shell loaded before an update still shows the
   # preview the owner is approving.
+  preview = "\n\n".join(part for part in (details, request.message) if part)
   body = _card_text(
     request.question,
     f"{service} only does this once you OK it.",
-    _quoted(request.message) if request.message else "",
+    _quoted(preview) if preview else "",
   )
   label = await _ask_in_chat(chat_id, {
     "question": body,

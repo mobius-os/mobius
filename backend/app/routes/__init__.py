@@ -66,6 +66,9 @@ auth_router = _load("auth")
 chat_router = _load("chat")
 chat_continuity_router = _load("chat_continuity")
 chat_embed_router = _load("chat_embed")
+chat_shares_router = _load("chat_shares")
+chat_public_router = _load("chat_public")
+chat_invites_router = _load("chat_invites")
 chats_router = _load("chats")
 app_chat_router = _load("chats", "app_chat_router")
 chats_stream_router = _load("chats_stream")
@@ -94,9 +97,9 @@ generated_files_router = _load("generated_files")
 media_router = _load("media")
 github_router = _load("github")
 github_access_router = _load("github_access")
-reviewer_router = _load("reviewer")
 contribution_reviews_router = _load("contribution_reviews")
 owner_grants_router = _load("contribution_owner_grants")
+pull_snapshot_router = _load("contribution_pull_snapshot")
 identity_router = _load("identity")
 credits_router = _load("credits")
 push_router = _load("push")
@@ -158,6 +161,9 @@ __all__ = [
   "fs_router",
   "chat_router",
   "chat_embed_router",
+  "chat_shares_router",
+  "chat_public_router",
+  "chat_invites_router",
   "chats_router",
   "app_chat_router",
   "chats_stream_router",
@@ -184,9 +190,9 @@ __all__ = [
   "media_router",
   "github_router",
   "github_access_router",
-  "reviewer_router",
   "contribution_reviews_router",
   "owner_grants_router",
+  "pull_snapshot_router",
   "identity_router",
   "credits_router",
   "push_router",

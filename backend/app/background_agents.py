@@ -25,10 +25,9 @@ unset so the provider SDK uses its own default (this is deliberately NOT
 ``providers.background_agent_settings``, which fills ``effort="medium"`` for the
 Settings UI's display — the runner path wants the SDK default).
 
-This scheduled-agent policy is intentionally separate from the optional
-Subagents app. That app governs explicit, bounded coding delegation from a live
-chat, including its own enable switches and recursion limit; it is not a
-dependency of Memory, Reflection, or another scheduled app.
+This scheduled-agent policy is intentionally separate from helpers. Those are
+bounded tasks an agent starts from a live chat; their own switch and defaults
+are ``providers.helper_agent_settings``.
 """
 
 from __future__ import annotations
@@ -64,6 +63,7 @@ def _clean_choice(raw: dict | None, *, default_provider: str | None = None,
   if model and providers._model_belongs_to_other_provider(model, provider):
     log.info("%s model %r mismatches provider %r; dropping", label, model, provider)
     model = None
+  model = providers.saved_background_model(provider, model)
   effort = raw.get("effort")
   effort = effort.strip() if isinstance(effort, str) and effort.strip() else None
   return {"provider": provider, "model": model, "effort": effort}
@@ -219,7 +219,7 @@ def resolve_background_chat_choice(
         raise RuntimeError("Möbius model catalogue is unavailable; no background model was selected") from exc
   # A background choice with no pinned model means the provider's background
   # default, not the interactive model currently stored in owner settings.
-  model = choice.get("model") or providers.DEFAULT_BACKGROUND_MODELS.get(provider)
+  model = choice.get("model") or providers.default_model(provider, background=True)
   selection = providers.snapshot_chat_agent_settings(
     data_dir, provider, model=model, effort=choice.get("effort"),
   )

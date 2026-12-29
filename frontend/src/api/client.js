@@ -506,9 +506,10 @@ export function remoteProjectInvite(projectId) {
 
 // Where this document's API calls go. Normally this Möbius's own `/api`. An
 // embedded chat from a remote project instead uses the root its opener got
-// from routes/remote_project_chats, which passes the calls to the host. A
+// from routes/remote_project_chats, and a chat someone shared with the owner
+// the root from routes/chat_invites; both pass the calls to the host. A
 // document has one root: it holds one chat.
-const REMOTE_CHAT_ROOT = /^\/api\/remote-project-chats\/[^/?#]+\/[^/?#]+$/
+const REMOTE_CHAT_ROOT = /^\/api\/(?:remote-project-chats|chat-invites)\/[^/?#]+\/[^/?#]+$/
 let apiRootPath = '/api'
 
 export function setRemoteChatApiRoot(root) {
@@ -1298,6 +1299,7 @@ export const api = {
   },
   apps: {
     list: (options = {}) => apiFetch('/apps/', options),
+    schedules: (options = {}) => apiFetch('/apps/schedules', options),
     // Apps in their 7-day recovery window (undo with `recover`, below).
     uninstalled: (options = {}) => apiFetch('/apps/uninstalled', options),
     chatArtifacts: (chatId, options = {}) => apiFetch(

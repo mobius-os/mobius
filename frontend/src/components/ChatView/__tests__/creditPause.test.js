@@ -9,7 +9,7 @@ import { supersedeResumedPauseBlocks } from '../chatRuntimeState.js'
 import { streamItemsToAssistantPayload } from '../streamPromotion.js'
 
 const vite = await createSsrRenderServer()
-const { default: ErrorCard, errorCardViewModel } = await vite.ssrLoadModule('/src/components/ChatView/ErrorCard.jsx')
+const { creditsCopy, default: ErrorCard, errorCardViewModel } = await vite.ssrLoadModule('/src/components/ChatView/ErrorCard.jsx')
 const { default: MsgContent } = await vite.ssrLoadModule('/src/components/ChatView/MsgContent.jsx')
 after(() => vite.close())
 
@@ -35,6 +35,12 @@ test('a credits pause renders as a calm card without rewriting history', () => {
   assert.match(html, /Add credits, or ask whoever manages that workspace, then Resume/)
   assert.doesNotMatch(html, /role="alert"|>Error<|automatically|retry check|Rate limit/)
   assert.deepEqual(creditBlock, original)
+})
+
+test('in the iPhone app a credits pause does not ask the owner to buy credits', () => {
+  const copy = creditsCopy('codex', false)
+  assert.match(copy, /is out of credits\. Your progress is saved\. Resume once it has credits again\./)
+  assert.doesNotMatch(copy, /Add credits/)
 })
 
 test('live stream and persisted credit blocks have identical informative bodies', () => {

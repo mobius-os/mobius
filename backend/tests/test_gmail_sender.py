@@ -1,0 +1,356 @@
+"""An agent chooses which of the owner's addresses a Gmail draft goes out from.
+
+The calls go through the real connection broker to a fake Google holding one
+draft, whose tools put the main address on every draft, as Google's do.
+"""
+
+import asyncio
+import base64
+import json
+from email import message_from_bytes, policy
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app import connector_confirmations as confirmations
+from app import connectors as core
+from app import gmail_sender, models
+from app.google_workspace import SERVICES
+
+GMAIL = SERVICES[0]
+MAIN, ALIAS = "me@example.com", "info@company.example"
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_BODY = b"--b\r\nContent-Type: text/plain\r\n\r\nFrom: the team\r\nHi\r\n--b--\r\n"
+
+
+class FakeGoogle:
+  def __init__(self):
+    self.calls = []      # what the MCP server was asked
+    self.requests = []   # (method, path) at the Gmail API
+    self.raw = None
+    self.more_parts = []
+    self.thread = "thread-1"
+    self.version = 0
+    self.auth = set()
+    self.fail = {}       # (method, path ending) -> status
+    self.error = "no"
+    self.keeps_sender = False  # Gmail puts the main address back
+    self.send_as = [
+      {"sendAsEmail": MAIN, "displayName": "Zoë Me", "isPrimary": True},
+      {"sendAsEmail": ALIAS, "displayName": "", "verificationStatus": "accepted"},
+      {"sendAsEmail": "new@company.example", "verificationStatus": "pending"},
+    ]
+
+  def save(self, sender):
+    self.version += 1
+    self.raw = (
+      b"MIME-Version: 1.0\r\nIn-Reply-To: <1@x>\r\nfrom: " + sender.encode()
+      + b"\r\nTo: them@example.com\r\nBcc: quiet@example.com\r\n"
+      b"Content-Type: multipart/mixed; boundary=b\r\n\r\n" + _BODY
+    )
+
+  @property
+  def sender(self):
+    return message_from_bytes(self.raw, policy=policy.default)["from"]
+
+  def message(self, **more):
+    return {"id": "draft-1", "message": {"id": f"m{self.version}", "threadId": self.thread, **more}}
+
+  def handler(self, request):
+    self.auth.add(request.headers.get("authorization"))
+    if request.url.host == "gmailmcp.googleapis.com":
+      return self.mcp(json.loads(request.content))
+    path = request.url.path
+    self.requests.append((request.method, path))
+    for (method, ending), status in self.fail.items():
+      if request.method == method and path.endswith(ending):
+        return httpx.Response(status, json={"error": {"message": self.error}})
+    if path == "/gmail/v1/users/me/settings/sendAs":
+      return httpx.Response(200, json={"sendAs": self.send_as})
+    if request.method == "PUT":
+      assert path == "/upload/gmail/v1/users/me/drafts/draft-1"
+      assert request.url.params["uploadType"] == "multipart"
+      boundary = request.headers["content-type"].partition("boundary=")[2].encode()
+      _, about, email, end = request.content.split(b"--" + boundary)
+      assert end == b"--\r\n"
+      assert json.loads(about.partition(b"\r\n\r\n")[2]) == {"message": {"threadId": self.thread}}
+      self.version += 1
+      if not self.keeps_sender:
+        self.raw = email.partition(b"\r\n\r\n")[2].removesuffix(b"\r\n")
+      return httpx.Response(200, json=self.message())
+    assert path == "/gmail/v1/users/me/drafts/draft-1"
+    if request.url.params["format"] == "minimal":
+      return httpx.Response(200, json=self.message())
+    if request.url.params["format"] == "full":
+      return httpx.Response(200, json=self.message(payload={
+        "headers": [{"name": "From", "value": self.sender}], "filename": "",
+        "parts": [{"filename": "", "parts": [{"filename": "", "body": {"size": 9}}]},
+                  {"filename": "report.pdf", "body": {"attachmentId": "a1", "size": 2048}}, *self.more_parts],
+      }))
+    if request.url.params["format"] == "raw":
+      return httpx.Response(200, json=self.message(raw=base64.urlsafe_b64encode(self.raw).decode().rstrip("=")))
+    value = message_from_bytes(self.raw)["from"]
+    return httpx.Response(200, json=self.message(payload={"headers": [{"name": "From", "value": value}]}))
+
+  def mcp(self, body):
+    self.calls.append(body["params"])
+    if body["params"]["name"] == "send_message":
+      held = "inputResponses" not in body["params"]
+      return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+        "resultType": "input_required", "requestState": "s", "inputRequests": {"choice": {"params": {
+          "message": "**To:** them@example.com", "requestedSchema": {"properties": {"choice": {
+            "title": "Allow?", "enum": ["ALLOW_ONCE", "DENY_ONCE"],
+          }}},
+        }}},
+      } if held else {"content": [{"type": "text", "text": "sent"}]}})
+    self.save(MAIN)
+    draft = {"id": "draft-1", "messageId": f"m{self.version}", "threadId": self.thread}
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+      "content": [{"type": "text", "text": json.dumps(draft)}],
+    }})
+
+
+@pytest.fixture
+def google(monkeypatch):
+  fake = FakeGoogle()
+  monkeypatch.setattr(core, "_safe_endpoint", lambda url: (url, httpx.URL(url).host, httpx.URL(url).host))
+  monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: _REAL_ASYNC_CLIENT(
+    transport=httpx.MockTransport(fake.handler),
+    **{key: kwargs[key] for key in ("timeout", "headers", "base_url") if key in kwargs},
+  ))
+  return fake
+
+
+def _call(db, tool, arguments):
+  row = models.Connector(
+    slug="gmail", name="Gmail", url=GMAIL.url,
+    auth_header="Authorization", auth_value_encrypted=core.encrypt_secret("Bearer test-key"),
+    enabled=True, tools_json=[], status="ok",
+  )
+  db.add(row)
+  db.commit()
+  capability = core.mint_broker_capability(row.id, row.capability_id, chat_id="chat-sender")
+  from app.main import app
+  with TestClient(app, client=("127.0.0.1", 43110)) as loopback:
+    return loopback.post(
+      f"/api/connectors/{row.id}/broker",
+      headers={"Authorization": f"Bearer {capability}", "Accept": "application/json"},
+      json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+    ).json()["result"]
+
+
+def test_a_new_draft_goes_out_from_the_chosen_address_and_is_otherwise_untouched(db, google):
+  result = _call(db, "create_draft", {"subject": "Hi", "from": ALIAS.upper()})
+  assert google.calls[0]["arguments"] == {"subject": "Hi"}  # Google's tool knows no sender
+  assert google.sender == f"Zoë Me <{ALIAS}>"
+  kept = google.raw
+  google.save(MAIN)
+  line = next(part for part in kept.split(b"\r\n") if part.startswith(b"From: "))
+  assert kept.replace(line, b"from: " + MAIN.encode(), 1) == google.raw
+  draft = json.loads(result["content"][0]["text"])
+  assert draft == {"id": "draft-1", "messageId": "m2", "threadId": "thread-1", "sender": ALIAS}
+  assert google.auth == {"Bearer test-key"}
+
+
+@pytest.mark.parametrize("before, asked, after", [
+  (f'"Company, Ltd" <{ALIAS}>', {}, f'"Company, Ltd" <{ALIAS}>'),
+  (f"=?utf-8?q?Zo=C3=AB?= <{ALIAS}>", {"from": None}, f"Zoë <{ALIAS}>"),
+  (f"Company <{ALIAS}>", {"from": MAIN}, MAIN),
+])
+def test_updating_a_draft_keeps_its_sender_unless_told_otherwise(db, google, before, asked, after):
+  google.save(before)
+  _call(db, "update_draft", {"draftId": "draft-1", "subject": "New", **asked})
+  assert google.sender == after
+
+
+@pytest.mark.parametrize("value", [f"Zoë <{ALIAS}>", f"=?utf-8?q?Zo=C3=AB?= <{ALIAS}>"])
+def test_a_senders_name_is_read_whether_or_not_gmail_decoded_it(value):
+  draft = {"message": {"payload": {"headers": [{"name": "From", "value": value}]}}}
+  line = gmail_sender._from_line(draft)
+  assert line.isascii()
+  assert message_from_bytes(f"From: {line}\r\n\r\n".encode(), policy=policy.default)["from"] == f"Zoë <{ALIAS}>"
+
+
+def test_a_draft_from_the_main_address_is_not_saved_twice(db, google):
+  google.save(MAIN)
+  _call(db, "update_draft", {"draftId": "draft-1", "subject": "New"})
+  assert not [request for request in google.requests if request[0] == "PUT"]
+
+
+@pytest.mark.parametrize("address", ["someone@else.example", "new@company.example", "not an address", 7])
+def test_an_address_that_is_not_the_owners_saves_nothing(db, google, address):
+  result = _call(db, "create_draft", {"subject": "Hi", "from": address})
+  assert result["isError"] is True
+  assert f"{MAIN}, {ALIAS}. Nothing was sent" in result["content"][0]["text"]
+  assert google.calls == []
+
+
+@pytest.mark.parametrize("error, says", [
+  ("Request had insufficient authentication scopes.", "Gmail permission “Read”"), ("Rate limit exceeded", "(403)"),
+])
+def test_when_the_addresses_cannot_be_listed_the_agent_is_told_why(db, google, error, says):
+  google.fail[("GET", "/sendAs")], google.error = 403, error
+  result = _call(db, "create_draft", {"from": ALIAS})
+  assert says in result["content"][0]["text"]
+  assert google.calls == []
+
+
+@pytest.mark.parametrize("why", ["fails", "slow", "not kept"])
+def test_a_draft_saved_without_its_sender_is_reported_as_saved(db, google, monkeypatch, why):
+  if why == "fails":
+    google.fail[("PUT", "/drafts/draft-1")] = 500
+  elif why == "slow":
+    monkeypatch.setattr(gmail_sender, "_FINISH_SECONDS", 0.05)
+    monkeypatch.setattr(gmail_sender, "_replace_from_line", lambda *_: asyncio.sleep(5))
+  else:
+    google.keeps_sender = True
+  result = _call(db, "create_draft", {"from": ALIAS})
+  assert result["isError"] is True
+  text = result["content"][0]["text"]
+  assert "saved as draft-1" in text and "Do not create it again" in text
+  assert ("Gmail answered 500" in text) == (why == "fails")
+
+
+def test_a_sign_in_lost_after_the_draft_was_saved_is_not_reported_as_nothing_done(db, google, monkeypatch):
+  from fastapi import HTTPException
+  from app.routes import connectors as routes
+
+  async def attach(db, connector_id, snapshot):
+    if google.calls:
+      raise HTTPException(status_code=404, detail="MCP connection unavailable.")
+    return snapshot
+
+  monkeypatch.setattr(routes, "_attach_oauth_token", attach)
+  result = _call(db, "create_draft", {"from": ALIAS})
+  assert result["isError"] is True
+  assert "create_draft ran" in result["content"][0]["text"]
+  assert not [request for request in google.requests if request[0] == "PUT"]
+
+
+@pytest.mark.parametrize("status, updated", [(404, 1), (500, 0)])
+def test_a_draft_whose_sender_cannot_be_read_is_not_updated_unless_it_is_gone(db, google, status, updated):
+  google.save(ALIAS)
+  google.fail[("GET", "/drafts/draft-1")] = status
+  result = _call(db, "update_draft", {"draftId": "draft-1", "subject": "New"})
+  assert len(google.calls) == updated
+  assert bool(result.get("isError")) == (not updated)
+
+
+@pytest.mark.parametrize("tool, arguments", [
+  ("create_draft", {"from": ALIAS}), ("update_draft", {"draftId": "draft-1", "subject": "New"}),
+])
+def test_a_name_cannot_add_a_header(db, google, tool, arguments):
+  google.send_as[1]["displayName"] = "Evil\r\nBcc: spy@x.example"
+  google.save(f"=?utf-8?q?Evil=0D=0ABcc=3A_spy=40x.example?= <{ALIAS}>")
+  _call(db, tool, arguments)
+  assert message_from_bytes(google.raw, policy=policy.default).get_all("bcc") == ["quiet@example.com"]
+  assert google.sender.endswith(f"<{ALIAS}>")
+
+
+class Cards(list):
+  answer = "ALLOW_ONCE"
+  while_open = staticmethod(lambda: None)
+
+
+@pytest.fixture
+def cards(monkeypatch):
+  asked = Cards()
+
+  async def ask_in_chat(chat_id, question):
+    asked.append(question["question"])
+    asked.while_open()
+    return asked.answer
+
+  monkeypatch.setattr(confirmations, "_ask_in_chat", ask_in_chat)
+  monkeypatch.setattr(confirmations, "running_turn", lambda chat_id: ("sink", 1))
+  return asked
+
+
+def test_the_card_for_sending_a_draft_names_its_sender_and_files(db, google, cards):
+  google.save(f"Company <{ALIAS}>")
+  result = _call(db, "send_message", {"draftId": "draft-1", "attachments": [], "from": None})
+  assert result["content"][0]["text"] == "sent"
+  assert "from" not in google.calls[-1]["arguments"]
+  (card,) = cards
+  assert f"> **From:** `{ALIAS}`" in card
+  assert "> **File:** `report.pdf` (2 KB)" in card
+  assert "> **To:** them@example.com" in card
+
+
+def test_the_card_says_so_when_the_draft_cannot_be_read(db, google, cards):
+  google.fail[("GET", "/drafts/draft-1")] = 500
+  _call(db, "send_message", {"draftId": "draft-1"})
+  assert "could not read this draft’s sender and files" in cards[0]
+  assert len(google.calls) == 2  # sent, once the owner allowed it
+
+
+@pytest.mark.parametrize("part, listed", [
+  ({"mimeType": "text/plain", "headers": [{"name": "content-disposition", "value": "Attachment"}]}, True),
+  ({"mimeType": "application/pdf"}, True),
+  ({"mimeType": "text/html", "headers": [{"name": "Content-Disposition", "value": "inline"}]}, False),
+])
+def test_the_card_lists_a_file_without_a_name(db, google, cards, part, listed):
+  google.save(ALIAS)
+  google.more_parts = [{**part, "filename": "", "body": {"size": 3072}}]
+  _call(db, "send_message", {"draftId": "draft-1"})
+  assert ("> **File:** `unnamed file` (3 KB)" in cards[0]) == listed
+  assert cards[0].count("**File:**") == 1 + listed
+
+
+@pytest.mark.parametrize("why, says", [("changed", "the draft changed"), ("unreadable", "did not confirm")])
+def test_a_draft_that_may_have_changed_while_the_owner_decided_is_not_sent(db, google, cards, why, says):
+  google.save(ALIAS)
+  cards.while_open = (
+    (lambda: google.save(MAIN)) if why == "changed"
+    else (lambda: google.fail.update({("GET", "/drafts/draft-1"): 500}))
+  )
+  result = _call(db, "send_message", {"draftId": "draft-1"})
+  assert result["isError"] is True
+  assert says in result["content"][0]["text"] and "Nothing was sent" in result["content"][0]["text"]
+  assert len(google.calls) == 1  # held, never repeated
+
+
+def test_a_change_before_the_card_is_noticed_too(db, google, cards, monkeypatch):
+  google.save(ALIAS)
+  held = google.mcp
+
+  def changed_meanwhile(body):
+    google.save(MAIN)
+    return held(body)
+
+  monkeypatch.setattr(google, "mcp", changed_meanwhile)
+  assert _call(db, "send_message", {"draftId": "draft-1"})["isError"] is True
+  assert len(google.calls) == 1
+
+
+@pytest.mark.parametrize("label, answer", [
+  ("DENY_ONCE", {"action": "accept", "content": {"choice": "DENY_ONCE"}}), (None, {"action": "cancel"}),
+])
+def test_a_refusal_or_no_answer_reaches_google_even_if_the_draft_changed(db, google, cards, label, answer):
+  google.save(ALIAS)
+  cards.answer, cards.while_open = label, lambda: google.save(MAIN)
+  _call(db, "send_message", {"draftId": "draft-1"})
+  assert google.calls[-1]["inputResponses"] == {"choice": answer}
+
+
+@pytest.mark.parametrize("tool, arguments, says", [
+  ("send_message", {"draftId": "draft-1", "attachments": [{"content": "aGk=", "filename": "a.txt"}]}, "`update_draft`"),
+  ("send_message", {"to": ["them@example.com"], "from": ALIAS}, "`create_draft`"),
+  ("reply", {"messageId": "m", "from": ALIAS}, "`replyToMessageId`"),
+  ("forward", {"messageId": "m", "from": ALIAS}, "cannot be chosen"),
+])
+def test_a_send_that_would_ignore_a_file_or_sender_is_refused(db, google, cards, tool, arguments, says):
+  result = _call(db, tool, arguments)
+  assert result["isError"] is True
+  assert says in result["content"][0]["text"]
+  assert google.calls == [] and cards == []
+
+
+def test_the_tools_say_how_to_choose_the_sender():
+  tool = {"name": "create_draft", "inputSchema": {"type": "object", "properties": {"to": {}}}}
+  offered = gmail_sender.describe("create_draft", tool)["inputSchema"]["properties"]
+  assert set(offered) == {"to", "from"}
+  assert "from" not in tool["inputSchema"]["properties"]
+  assert "draftId" in gmail_sender.describe("send_message", {"description": "Sends."})["description"]
+  assert "own address" in gmail_sender.describe("forward", {"description": "Forwards."})["description"]

@@ -217,6 +217,16 @@ test('context compaction survives live promotion as its own block', () => {
   }, [item, { type: 'text', content: 'continued' }]), true)
 })
 
+test('a marker for steps only the owner is sent survives promotion and matches its saved copy', () => {
+  const items = [{ type: 'work' }, { type: 'text', content: 'Here it is.' }, { type: 'work', minor: true }]
+  assert.deepEqual(streamItemsToAssistantPayload(items).blocks, items)
+  assert.equal(assistantStreamCoversMessage({ role: 'assistant', blocks: items.slice(0, 1) }, items), true)
+  assert.equal(messageCoversAssistantStream({ role: 'assistant', blocks: items }, items), true)
+  // Nothing but the marker on both sides still names one reply, not two.
+  assert.notDeepEqual(chooseActiveAssistantSurface({ role: 'assistant', blocks: items.slice(0, 1) }, items.slice(0, 1)),
+    { hideMessage: false, suppressStream: false })
+})
+
 test('a compaction the end of its reply cut off leaves no marker', () => {
   const running = { type: 'context_compaction', provider: 'claude', status: 'running' }
   const pause = { type: 'error', message: 'Paused for a platform update.' }

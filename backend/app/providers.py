@@ -68,6 +68,7 @@ KNOWN_MODELS = {
   "claude": [
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
@@ -82,6 +83,8 @@ KNOWN_MODELS = {
     "claude-haiku-4-5-20251001",
   ],
   "codex": [
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -112,6 +115,8 @@ MODEL_EFFORT_LEVELS: dict[str, list[str]] = {
   # Keep the failure fallback aligned with Codex's shipped catalog. Live
   # discovery below carries each model's own advertised scale, so future
   # changes do not require a platform release.
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+  "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-5.6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-5.6-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
@@ -124,6 +129,7 @@ MODEL_EFFORT_LEVELS: dict[str, list[str]] = {
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
   "claude-fable-5-1": 1_000_000,
   "claude-fable-5": 1_000_000,
+  "claude-opus-5-6": 1_000_000,
   "claude-opus-5-5": 1_000_000,
   "claude-opus-5": 1_000_000,
   "claude-opus-4-8": 1_000_000,
@@ -134,6 +140,8 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
   "claude-sonnet-4-6": 1_000_000,
   "claude-sonnet-4-5-20250929": 200_000,
   "claude-haiku-4-5-20251001": 200_000,
+  "gpt-6.2-sol": 475_000,
+  "gpt-6.1-terra": 475_000,
   "gpt-5.6-sol": 258_400,
   "gpt-5.6-terra": 258_400,
   "gpt-5.6-luna": 258_400,
@@ -146,9 +154,10 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 # Runtime recovery defaults are intentionally independent of picker order.
 # Fable is presented first in the interactive picker, but a stale/mismatched
 # saved value must not silently opt an unattended retry into usage credits.
+# Read them through default_model(), which follows a family past a retirement.
 DEFAULT_MODELS = {
-  "claude": "claude-opus-4-8",
-  "codex": "gpt-5.6-sol",
+  "claude": "claude-opus-5-6",
+  "codex": "gpt-6.2-sol",
 }
 
 # Curated first-run model visibility: the older models a new owner starts with
@@ -176,15 +185,69 @@ DEFAULT_HIDDEN_MODELS: dict[str, frozenset[str]] = {
 # Unattended work gets deliberately conservative provider-specific defaults,
 # independent of the first model shown in the interactive chat picker.
 DEFAULT_BACKGROUND_MODELS = {
-  "claude": "claude-opus-4-8",
-  "codex": "gpt-5.6-terra",
+  "claude": "claude-opus-5-6",
+  "codex": "gpt-6.1-terra",
 }
+
+# Earlier built-in defaults that Settings saved as if the owner had picked them.
+# List one only once its provider has retired it (claude-opus-4-8 is still
+# offered): a listed model is replaced whenever the catalog has not been read
+# yet, which would swap a model the owner may really have picked.
+PAST_BACKGROUND_DEFAULTS = {"codex": frozenset({"gpt-5.6-terra"})}
 
 # Initial effort when no global default exists. Aligns with the
 # picker's middle option so new chats always render the picker with
 # something selected — no error handling needed for "user sent without
 # picking anything".
 DEFAULT_EFFORT = "medium"
+
+
+def _model_family(model_id: str) -> tuple[str, ...]:
+  """A model id without its version: ``gpt-6.2-sol`` is ``("gpt", "sol")``."""
+  return tuple(part for part in model_id.split("-") if part.isalpha())
+
+
+def default_model(provider_id: str, *, background: bool = False) -> str | None:
+  """The model to use on this provider when nobody chose one.
+
+  Providers retire models without naming a successor. Once the catalog no
+  longer lists the built-in default, the newest listed model of its family
+  stands in (catalogs are ordered newest first). A family that is gone keeps
+  the built-in default, so the run fails visibly rather than moving to another
+  kind of model.
+  """
+  defaults = DEFAULT_BACKGROUND_MODELS if background else DEFAULT_MODELS
+  preferred = defaults.get(provider_id)
+  cached = _model_registry_cache.get(provider_id)
+  if (
+    preferred is None or cached is None
+    # These catalogues declare their own current default.
+    or isinstance(PROVIDERS.get(provider_id), (MobiusProvider, AppModelProvider))
+  ):
+    return preferred
+  listed = [entry["id"] for entry in cached[1]]
+  if preferred in listed:
+    return preferred
+  family = _model_family(preferred)
+  return next((mid for mid in listed if _model_family(mid) == family), preferred)
+
+
+def saved_background_model(provider_id: str, model: str | None) -> str | None:
+  """A saved background model, with a retired built-in default replaced.
+
+  Connecting a provider in Settings saves the default of that day, so such a
+  value is Möbius's pick, not the owner's, and follows the default once the
+  provider stops listing it. Any other model is the owner's and is returned as
+  it is.
+  """
+  ours = (
+    model == DEFAULT_BACKGROUND_MODELS.get(provider_id)
+    or model in PAST_BACKGROUND_DEFAULTS.get(provider_id, ())
+  )
+  cached = _model_registry_cache.get(provider_id)
+  if not ours or (cached and any(entry["id"] == model for entry in cached[1])):
+    return model
+  return default_model(provider_id, background=True)
 
 _AGENT_SETTINGS_LOCK = threading.RLock()
 
@@ -462,8 +525,8 @@ def update_agent_settings(data_dir: str, updater) -> bool:
 
 
 def forget_app_model_connection_settings(data_dir: str, app_id: int) -> bool:
-  """Drop the owner's background-agent row and on/off switch for an app's
-  model connection.
+  """Drop the owner's background-agent row, helper choice and on/off switch
+  for an app's model connection.
 
   App ids are reused after a hard delete; a later app that declares a model
   provider must not inherit this one's priority, model or switch.
@@ -477,11 +540,12 @@ def forget_app_model_connection_settings(data_dir: str, app_id: int) -> bool:
         row for row in background["providers"]
         if not (isinstance(row, dict) and row.get("provider") == provider_id)
       ]}
-    enabled = current.get("model_providers_enabled")
-    if isinstance(enabled, dict):
-      current["model_providers_enabled"] = {
-        key: value for key, value in enabled.items() if key != provider_id
-      }
+    for name in ("model_providers_enabled", "helper_agents"):
+      choices = current.get(name)
+      if isinstance(choices, dict):
+        current[name] = {
+          key: value for key, value in choices.items() if key != provider_id
+        }
     return current
 
   return update_agent_settings(data_dir, forget)
@@ -659,7 +723,7 @@ def snapshot_owner_chat_choice(
     return provider, _chat_settings_snapshot(model.strip(), snapshot)
   return provider, snapshot_chat_agent_settings(
     data_dir, provider,
-    fallback_model=None if allow_unselected or provider.startswith("app-") else DEFAULT_MODELS.get(provider),
+    fallback_model=None if allow_unselected or provider.startswith("app-") else default_model(provider),
     file_layer=settings,
   )
 
@@ -672,7 +736,7 @@ def _background_default_choice(
 ) -> dict:
   return {
     "provider": provider,
-    "model": model if model is not None else DEFAULT_BACKGROUND_MODELS.get(provider),
+    "model": model if model is not None else default_model(provider, background=True),
     "effort": DEFAULT_EFFORT,
     "enabled": enabled,
   }
@@ -696,15 +760,71 @@ def _clean_background_choice(
   if isinstance(raw_model, str) and raw_model.strip():
     model = raw_model.strip()
     if _model_belongs_to_other_provider(model, provider):
-      model = DEFAULT_BACKGROUND_MODELS.get(provider)
+      model = default_model(provider, background=True)
   else:
     model = None
-  out["model"] = model
+  out["model"] = saved_background_model(provider, model)
   effort = raw.get("effort")
   out["effort"] = effort.strip() if isinstance(effort, str) and effort.strip() else None
   if include_enabled:
     out["enabled"] = raw.get("enabled") is not False
   return out
+
+
+def _clean_helper_agents(raw: Any) -> dict[str, dict]:
+  """Valid ``helper_agents`` rows keyed by provider; unknown ones are dropped."""
+  rows: dict[str, dict] = {}
+  for provider, choice in (raw.items() if isinstance(raw, dict) else ()):
+    if provider not in PROVIDERS or not isinstance(choice, dict):
+      continue
+    model, effort = (
+      value.strip() or None if isinstance(value, str) else None
+      for value in (choice.get("model"), choice.get("effort"))
+    )
+    if model and _model_belongs_to_other_provider(model, provider):
+      model = None
+    rows[provider] = {
+      "enabled": choice.get("enabled") is not False, "model": model, "effort": effort,
+    }
+  return rows
+
+
+def helper_agent_settings(data_dir: str) -> dict[str, dict]:
+  """The owner's choices for helpers an agent starts, keyed by provider.
+
+  Stored in agent-settings.json under ``helper_agents``. A provider without a
+  row is available and uses the calling chat's model and effort; None in a row
+  means the same for that one value.
+  """
+  sync_app_model_providers(data_dir)
+  return _clean_helper_agents(_load_agent_settings(data_dir).get("helper_agents"))
+
+
+def import_subagents_app_choices(data_dir: str, config: Any) -> bool:
+  """Carry the retired Subagents app's saved choices into Settings, once.
+
+  Any ``helper_agents`` value, an empty one included, means Settings already
+  owns these choices and the app's copy is history.
+  """
+  saved = config.get("providers") if isinstance(config, dict) else None
+  if not isinstance(saved, dict) and isinstance(config, dict) and config:
+    # The app's first settings covered Codex alone, at the top level.
+    saved = {"codex": {
+      "enabled": config.get("enabled"), "default_model": config.get("default"),
+    }}
+  if not isinstance(saved, dict) or "helper_agents" in _load_agent_settings(data_dir):
+    return False
+  rows = _clean_helper_agents({
+    provider: {
+      "enabled": row.get("enabled"),
+      "model": row.get("default_model"),
+      "effort": row.get("default_effort"),
+    }
+    for provider, row in saved.items() if isinstance(row, dict)
+  })
+  return update_agent_settings(
+    data_dir, lambda current: {"helper_agents": rows, **current},
+  )
 
 
 def background_agent_settings(data_dir: str, default_provider: str | None = None) -> dict:
@@ -773,7 +893,7 @@ def background_agent_settings(data_dir: str, default_provider: str | None = None
         _background_default_choice(
           provider_id,
           enabled=False,
-          model=DEFAULT_BACKGROUND_MODELS.get(provider_id),
+          model=default_model(provider_id, background=True),
         )
       )
 
@@ -1031,17 +1151,11 @@ class ClaudeProvider(BaseProvider):
     # block.
     if chat_id:
       env["AGENT_BROWSER_SESSION"] = f"chat-{chat_id}"
-    # The in-product agent reaches Codex for ensemble / delegated work via the
-    # installable Subagents app (slug `codex`/`subagents`; its
-    # `subagents.py run --background` shells out to `codex exec`), and that
-    # codex process inherits THIS environment. The codex CLI reads its
-    # credentials from CODEX_HOME, which otherwise only
-    # CodexProvider.build_env sets; a Claude turn left CODEX_HOME unset, so
-    # the spawned codex fell back to the empty default config and died "401
-    # Invalid authentication credentials" — which is why "leverage codex
-    # subagents" failed in-product. Point it at the shared codex auth dir
-    # (only when codex is actually connected) so cross-provider codex calls
-    # authenticate.
+    # A codex process started from a Claude turn inherits THIS environment and
+    # reads its credentials from CODEX_HOME, which otherwise only
+    # CodexProvider.build_env sets. Left unset it falls back to the empty
+    # default config and fails with a 401, so point it at the shared codex auth
+    # dir (only when codex is actually connected).
     codex_auth = Path(data_dir) / "cli-auth" / "codex" / "auth.json"
     if codex_auth.exists():
       env["CODEX_HOME"] = str(codex_auth.parent)
@@ -1070,8 +1184,9 @@ CODEX_FOREIGN_MODEL_TEXT_OFF = (
 )
 
 # Codex has no tool allow-list (no single `tools=[]` flag): a built-in tool
-# stays on until it is switched off, and Codex silently ignores a switch it
-# does not know. Tool-less runs (compaction, and session forks for /btw and
+# stays on until it is switched off, and Codex refuses to start on a switch it
+# does not know (0.180; test_codex_sdk_contract.py starts it with every one we
+# pass). Tool-less runs (compaction, and session forks for /btw and
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #
@@ -3558,7 +3673,7 @@ async def model_registry_snapshot(
     current = _app_provider_sync_at != 0.0
     apps = [(pid, provider) for pid, provider in PROVIDERS.items()
             if isinstance(provider, AppModelProvider)]
-    defaults = DEFAULT_BACKGROUND_MODELS.copy()
+    defaults = {pid: default_model(pid, background=True) for pid in DEFAULT_BACKGROUND_MODELS}
     broker = PROVIDERS["mobius"].registry_snapshot() if "mobius" in models else None
 
   # Outside the catalog cache, so a changed limit shows at once.

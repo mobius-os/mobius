@@ -37,7 +37,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  app_consent, app_contributions, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
   project_drawer, project_git, project_history, project_search, providers, questions, settled, workspace_files,
@@ -190,6 +190,8 @@ class ProjectImport(BaseModel):
 
   kind: Literal["artifact", "app"]
   source_id: str = Field(min_length=1, max_length=128)
+  # For an ``artifact``: the app whose declared creations hold it.
+  catalog_app_id: int | None = Field(default=None, ge=1)
   name: str | None = Field(default=None, max_length=256)
   recovery_request_id: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -1234,92 +1236,109 @@ def _installed_template(
   )
 
 
-def _artifact_catalog_app(db: Session) -> models.App | None:
-  return db.query(models.App).options(
+def _creation_apps(db: Session, app_id: int | None = None) -> list[tuple[models.App, dict[str, Any]]]:
+  """Live apps whose creations declaration names a folder of editable sources."""
+  query = db.query(models.App).options(
     defer(models.App.jsx_source),
     defer(models.App.icon_png),
     defer(models.App.icon_override_png),
-  ).filter(
-    # Local slug is "pages"; the upstream catalog identity remains "artifacts".
-    models.App.slug == "pages",
-    models.App.deleted_at.is_(None),
-  ).first()
+  ).filter(models.App.deleted_at.is_(None))
+  if app_id is not None:
+    query = query.filter(models.App.id == app_id)
+  found = []
+  for app in query.order_by(models.App.id).all():
+    creations = app_contributions.active(app)["creations"]
+    if isinstance(creations, dict) and creations.get("sources"):
+      found.append((app, creations))
+  return found
 
 
-def _artifact_catalog_root(app: models.App) -> Path:
+def _creation_storage_root(app: models.App) -> Path:
   root = Path(get_settings().data_dir) / "apps" / str(app.id)
   if not root.is_dir() or root.is_symlink():
-    raise HTTPException(409, "Artifact storage is unavailable.")
+    raise HTTPException(409, "The app's storage is unavailable.")
   return root.resolve()
 
 
-def _read_artifact_records(db: Session) -> list[tuple[models.App, Path, dict[str, Any]]]:
-  app = _artifact_catalog_app(db)
-  if app is None:
-    return []
-  try:
-    root = _artifact_catalog_root(app)
-  except HTTPException:
-    # A missing Pages catalog must not hide independently usable app sources.
-    return []
-  catalog = root / "artifacts"
-  if not catalog.is_dir() or catalog.is_symlink():
-    return []
-  rows: list[tuple[models.App, Path, dict[str, Any]]] = []
-  for path in sorted(catalog.glob("*.json")):
-    if path.is_symlink() or not path.is_file():
-      continue
+def _read_artifact_records(
+  db: Session, app_id: int | None = None,
+) -> list[tuple[models.App, dict[str, Any], Path, dict[str, Any]]]:
+  """Creation records that can name builder source, newest first.
+
+  Each app's records come only from its own storage, from the folder its
+  accepted declaration names; a record is the app's data, never trusted.
+  """
+  rows: list[tuple[models.App, dict[str, Any], Path, dict[str, Any]]] = []
+  for app, creations in _creation_apps(db, app_id):
     try:
-      if path.stat().st_size > 1024 * 1024:
+      root = _creation_storage_root(app)
+    except HTTPException:
+      # One app's missing storage must not hide other usable work.
+      continue
+    catalog = root / creations["records"]
+    if not catalog.is_dir() or catalog.is_symlink():
+      continue
+    for path in sorted(catalog.glob("*.json")):
+      if path.is_symlink() or not path.is_file():
         continue
-      record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-      continue
-    if not isinstance(record, dict):
-      continue
-    artifact_id = str(record.get("id") or "")
-    version = record.get("current_version")
-    if (
-      artifact_id != path.stem
-      or not _PROJECT_SOURCE_ID_RE.fullmatch(artifact_id)
-      or not isinstance(version, int)
-      or version < 1
-    ):
-      continue
-    version_path = root / "versions" / artifact_id / f"v{version}.html"
-    if not version_path.is_file() or version_path.is_symlink():
-      continue
-    rows.append((app, root, record))
+      try:
+        if path.stat().st_size > 1024 * 1024:
+          continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+      except (OSError, UnicodeError, json.JSONDecodeError):
+        continue
+      if not isinstance(record, dict):
+        continue
+      artifact_id = str(record.get("id") or "")
+      version = record.get("current_version")
+      if (
+        artifact_id != path.stem
+        or not _PROJECT_SOURCE_ID_RE.fullmatch(artifact_id)
+        or isinstance(version, bool)
+        or not isinstance(version, int)
+        or version < 1
+      ):
+        continue
+      rows.append((app, creations, root, record))
   rows.sort(
-    key=lambda item: str(item[2].get("updated_at") or item[2].get("created_at") or ""),
+    key=lambda item: str(item[3].get("updated_at") or item[3].get("created_at") or ""),
     reverse=True,
   )
   return rows
 
 
 def _artifact_import_source(
-  db: Session, artifact_id: str,
-) -> tuple[models.App, Path, dict[str, Any]]:
-  for row in _read_artifact_records(db):
-    if row[2].get("id") == artifact_id:
+  db: Session, app_id: int, artifact_id: str,
+) -> tuple[models.App, dict[str, Any], Path, dict[str, Any]]:
+  for row in _read_artifact_records(db, app_id):
+    if row[3].get("id") == artifact_id:
       return row
   raise HTTPException(404, "Artifact not found.")
 
 
+def _artifact_source_root(storage_root: Path, creations: dict[str, Any], artifact_id: str) -> Path | None:
+  """The item's source folder, or None when links lead out of this app's storage or nowhere."""
+  locator = storage_root / creations["sources"] / artifact_id
+  try:
+    root = locator.resolve()
+  except (OSError, RuntimeError):  # a link that loops
+    return None
+  return None if locator.is_symlink() or not root.is_relative_to(storage_root) else root
+
+
 def _linked_artifact_source(
-  db: Session, storage_root: Path, record: dict[str, Any],
+  db: Session, storage_root: Path, creations: dict[str, Any], record: dict[str, Any],
 ) -> tuple[Path, dict, models.App | None]:
-  """Resolve declared builder source in place; a rendered Page is not provenance."""
+  """Resolve declared builder source in place; a rendered item is not provenance."""
   metadata = record.get("project_import")
   template_id = metadata.get("template_id") if isinstance(metadata, dict) else None
   if not isinstance(template_id, str) or not template_id:
-    raise HTTPException(409, "This Page has no identifiable builder source.")
+    raise HTTPException(409, "This work has no identifiable builder source.")
   template_row = _installed_template(db, template_id)
   if template_row is None:
     raise HTTPException(409, "Install this work's builder before adding it to Projects.")
-  source_locator = storage_root / "sources" / str(record["id"])
-  root = source_locator.resolve()
-  if source_locator.is_symlink() or not root.is_dir() or not root.is_relative_to(storage_root):
+  root = _artifact_source_root(storage_root, creations, str(record["id"]))
+  if root is None or not root.is_dir():
     raise HTTPException(409, "This work's editable source is unavailable.")
   files = metadata.get("files")
   if not isinstance(files, list) or not files:
@@ -1703,11 +1722,11 @@ def list_project_import_sources(
   }
   roots = {_project_root(project) for project in projects}
   artifacts = []
-  for _catalog_app, storage_root, record in _read_artifact_records(db):
-    if ("artifact", str(record["id"])) in imported:
-      continue
+  # A creation is already managed when a Project owns its source folder; ids
+  # are only unique within one app, so the folder is the identity.
+  for _catalog_app, creations, storage_root, record in _read_artifact_records(db):
     try:
-      root, snapshot, _builder = _linked_artifact_source(db, storage_root, record)
+      root, snapshot, _builder = _linked_artifact_source(db, storage_root, creations, record)
     except HTTPException:
       # Ineligible records do not hide unrelated, usable work.
       continue
@@ -1777,7 +1796,9 @@ async def import_project_source(
         raise HTTPException(422, "App source_id must be a number.") from exc
       app = db.get(models.App, app_id)
     else:
-      app = _artifact_catalog_app(db)
+      if body.catalog_app_id is None:
+        raise HTTPException(422, "Name the app that holds this work.")
+      app = db.get(models.App, body.catalog_app_id)
     if app is None or app.deleted_at is not None:
       raise HTTPException(404, "The source app is no longer installed.")
     async with fs_locks.app_storage_lock(app.id), fs_locks.source_dir_lock(app.source_dir):
@@ -1795,17 +1816,28 @@ def _import_project_source(body: ProjectImport, db: Session):
       if generated is not None and generated.deleted_at is None:
         if (owner_project := _declared_source_project(db, generated)) is not None:
           return _project_response(owner_project, _live_project_chat_rows(db, owner_project.id))
-    existing = _source_project(db, body.kind, body.source_id)
-    if existing is not None:
-      if existing.deleted_at is not None:
-        raise HTTPException(409, "This work already has a deleted Project; recover it first.")
-      return _project_response(existing, _live_project_chat_rows(db, existing.id))
+    if body.kind == "artifact":
+      catalog_app, creations, storage_root, record = _artifact_import_source(
+        db, int(body.catalog_app_id), body.source_id,
+      )
+      # The source folder is this work's identity: a Project that already
+      # manages it is returned, before the builder source is checked again.
+      source_root = _artifact_source_root(storage_root, creations, str(record["id"]))
+      if source_root is not None and (existing := _project_at_root(db, source_root)):
+        if existing.deleted_at is not None:
+          raise HTTPException(409, "This work already has a deleted Project; recover it first.")
+        return _project_response(existing, _live_project_chat_rows(db, existing.id))
+    else:
+      existing = _source_project(db, body.kind, body.source_id)
+      if existing is not None:
+        if existing.deleted_at is not None:
+          raise HTTPException(409, "This work already has a deleted Project; recover it first.")
+        return _project_response(existing, _live_project_chat_rows(db, existing.id))
 
     if body.kind == "artifact":
-      _catalog_app, storage_root, record = _artifact_import_source(db, body.source_id)
-      root, snapshot, template_app = _linked_artifact_source(db, storage_root, record)
+      root, snapshot, template_app = _linked_artifact_source(db, storage_root, creations, record)
       imported_from = {
-        "kind": "artifact", "id": str(record["id"]),
+        "kind": "artifact", "id": str(record["id"]), "app_id": catalog_app.id,
         "version": int(record["current_version"]),
         "title": str(record.get("title") or "Untitled artifact"),
         "management": "linked",

@@ -1,35 +1,35 @@
-/* One AI provider's Settings page: usage, access, background tasks, chat models, and the connection, each as its own section. */
+/* One AI provider's Settings page: usage, access, background tasks, helpers, chat models, and the connection, each as its own section. */
 import { useState } from 'react'
+import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import ModelSheet from '../ui/ModelSheet.jsx'
 import ChatModelsList from './ChatModelsList.jsx'
-import { modelEfforts, validEffort } from '../ui/modelEfforts.js'
+import { modelEfforts } from '../ui/modelEfforts.js'
 import { AI_STUDIO, GoogleLink } from '../ProviderAuth/GeminiConnection.jsx'
+import { backgroundModelEffort } from './useBackgroundAgents.js'
 
-export function backgroundModelEffort(providerEfforts, model, previousEffort) {
-  return validEffort(modelEfforts(providerEfforts, model), previousEffort, model?.default_effort)
-}
-
-function BackgroundModel({ provider, info, models, enabled, model, effort, onModelChange, onEffortChange }) {
+/* One model + effort choice for this provider. `none` is the choice without a
+   model: its row title, its line under it and its name in the sheet. */
+function ModelChoiceRow({ provider, info, models, use, chosen, model, effort, none, usedFor, onModelChange, onEffortChange }) {
   const [sheetOpen, setSheetOpen] = useState(false)
   const Logo = info?.Logo
   const label = info?.label || provider
-  const selectedModel = enabled ? model : ''
+  const selectedModel = chosen ? model : ''
   const selectedRow = models.find((m) => m.id === selectedModel)
   const efforts = info?.efforts || []
   const selectedEfforts = modelEfforts(efforts, selectedRow)
-  const effortLabel = enabled
+  const effortLabel = chosen
     ? (selectedEfforts.find((e) => e.value === effort)?.label || '')
     : ''
   const selectedEffortIndex = Math.max(
     0,
     selectedEfforts.findIndex((candidate) => candidate.value === effort),
   )
-  const triggerLabel = enabled
+  const triggerLabel = chosen
     ? (selectedRow?.label || selectedModel || 'Choose model')
-    : 'None'
+    : none.title
   // This page is one fixed provider, so the sheet lists only its models plus
-  // "None", which takes the provider out of background work. Effort lives in
-  // the sheet under the chosen model because each model has its own scale.
+  // the choice without one. Effort lives in the sheet under the chosen model
+  // because each model has its own scale.
   const groups = [{
     key: provider,
     label,
@@ -41,21 +41,19 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
     <>
       <button
         type="button"
-        className={`settings-item settings-model-row${enabled ? '' : ' settings-model-row--off'}`}
+        className={`settings-item settings-model-row${chosen ? '' : ' settings-model-row--off'}`}
         title={selectedModel || triggerLabel}
         onClick={() => setSheetOpen(true)}
         aria-haspopup="dialog"
-        aria-label={`${label} background model: ${triggerLabel}${effortLabel ? `, ${effortLabel} effort` : ''}`}
+        aria-label={`${label} ${use} model: ${triggerLabel}${effortLabel ? `, ${effortLabel} effort` : ''}`}
       >
         <span className="settings-item__body">
           <span className="settings-item__title">{triggerLabel}</span>
           <span className="settings-item__sub">
-            {enabled
-              ? (effortLabel ? `${effortLabel} effort` : 'Used for background tasks')
-              : 'Not used for background tasks'}
+            {chosen ? (effortLabel ? `${effortLabel} effort` : usedFor) : none.detail}
           </span>
         </span>
-        {enabled && effortLabel && (
+        {chosen && effortLabel && (
           <span className="settings-bg-row__effort-visual" aria-hidden="true">
             {selectedEfforts.map((candidate, index) => (
               <span
@@ -75,7 +73,7 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
         onClose={() => setSheetOpen(false)}
         title={`${label} model`}
         groups={groups}
-        provider={enabled ? provider : ''}
+        provider={chosen ? provider : ''}
         model={selectedModel}
         efforts={efforts}
         effort={effort}
@@ -85,10 +83,78 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
           onModelChange(id, backgroundModelEffort(efforts, pickedModel, effort))
         }}
         allowNone
-        noneLabel="None (disable)"
+        noneLabel={none.option}
         onNone={() => onModelChange('')}
       />
     </>
+  )
+}
+
+const NO_BACKGROUND = {
+  title: 'None', detail: 'Not used for background tasks', option: 'None (disable)',
+}
+
+/** The row choosing a provider's background model, or none to leave it out of background work. */
+export function BackgroundModel({ enabled, ...row }) {
+  return (
+    <ModelChoiceRow
+      {...row}
+      use="background"
+      chosen={enabled}
+      none={NO_BACKGROUND}
+      usedFor="Used for background tasks"
+    />
+  )
+}
+
+function HelpersSection({ provider, info, models, choice, error, onChange }) {
+  const label = info?.label || provider
+  const titleId = `settings-${provider}-helpers`
+  const switchId = `settings-${provider}-helpers-on`
+  return (
+    <section className="settings-group" aria-labelledby={titleId}>
+      <div className="settings-group__head">
+        <div className="settings-group__heading">
+          <h2 className="settings-group__title" id={titleId}>Helpers</h2>
+          <p className="settings-group__desc">Agents can hand part of a task to a helper on {label}.</p>
+        </div>
+      </div>
+      <div className="settings-list">
+        <label className="settings-item settings-item--toggle" htmlFor={switchId}>
+          <span className="settings-item__body">
+            <span className="settings-item__title" id={`${switchId}-title`}>Use for helpers</span>
+            <span className="settings-item__sub settings-item__sub--wrap">
+              {choice.enabled ? 'Agents may start helpers here' : 'Only when you ask for it by name'}
+            </span>
+          </span>
+          <span className="settings-item__trail">
+            <Switch className="settings-switch" id={switchId} aria-labelledby={`${switchId}-title`}
+              checked={choice.enabled} onCheckedChange={(enabled) => onChange({ ...choice, enabled })} />
+          </span>
+        </label>
+        <ModelChoiceRow
+          provider={provider}
+          info={info}
+          models={models}
+          use="helper"
+          chosen={!!choice.model}
+          model={choice.model}
+          effort={choice.effort}
+          none={{
+            title: 'Automatic',
+            // A chat on another provider has no model to share with this one.
+            detail: `The chat's own model, or the default for ${label}`,
+            option: 'Automatic',
+          }}
+          usedFor="Used for helpers"
+          onModelChange={(model, effort) => onChange({
+            ...choice, model: model || null, effort: model ? effort || null : null,
+          })}
+          onEffortChange={(effort) => onChange({ ...choice, effort })}
+        />
+      </div>
+      {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
+    </section>
   )
 }
 
@@ -100,6 +166,8 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
  * lifts Connection above model controls when the page opens with a
  * reconnect due; the order is fixed for that visit, so a notice that appears
  * or clears later never moves the section being used.
+ * `helpers` ({ choice, error, onChange }) is this provider's helper choice, or
+ * null while the server does not offer one.
  * `chatModelsRef` and `chatModelsAttention` let a Settings request (the
  * `models` section) land on Chat models.
  */
@@ -113,6 +181,7 @@ export default function ProviderPage({
   effort,
   onModelChange,
   onEffortChange,
+  helpers = null,
   usage = null,
   access = null,
   connection = null,
@@ -186,6 +255,10 @@ export default function ProviderPage({
     </section>
   )
 
+  const helpersSection = helpers && (
+    <HelpersSection key="helpers" provider={provider} info={info} models={models} {...helpers} />
+  )
+
   const chatModelsSection = (
     <section
       key="chat-models"
@@ -215,8 +288,8 @@ export default function ProviderPage({
   // Moving a focused section in the DOM drops its focus, so the order is the
   // one chosen when the page opened (connectionFirst), never re-decided.
   const orderedSections = connectionFirst
-    ? [connectionSection, backgroundSection, chatModelsSection]
-    : [backgroundSection, chatModelsSection, connectionSection]
+    ? [connectionSection, backgroundSection, helpersSection, chatModelsSection]
+    : [backgroundSection, helpersSection, chatModelsSection, connectionSection]
 
   return (
     <>

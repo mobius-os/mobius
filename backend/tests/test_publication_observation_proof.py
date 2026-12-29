@@ -111,6 +111,57 @@ def test_observe_settles_a_description_edit_only_once_its_text_shows(monkeypatch
   assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
 
 
+MERGED = {"state": "closed", "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": BASE}
+CLOSED = {"state": "closed", "closed_at": "2026-01-01T00:00:00Z"}
+
+
+@pytest.mark.parametrize("finished,status", [(MERGED, "merged"), (CLOSED, "closed")])
+@pytest.mark.parametrize("text", ["Old body", "Someone else's body"])
+def test_an_edit_cut_off_before_its_pr_finished_settles(monkeypatch, finished, status, text):
+  """No update goes to a merged or closed PR, so waiting for the reviewed text would never end."""
+  record, attempt = fixture("pr_update", "pr_ambiguous")
+  record["plan"]["pr_metadata"]["old_body"] = "Old body"
+  attempt["effective_request"].update(
+    action="update_pr", number=7, title="Exact title", body="Exact body",
+  )
+  proof_remote(monkeypatch, live_patch={**finished, "body": text})
+  result = proof.observe_publication_effect(record, attempt)
+  assert result["outcome"] == "settled", result
+  assert result["result"]["status"] == status
+  # The reviewed code still has to be what finished, on the reviewed base.
+  other_head = {"repo": {"full_name": "owner/repo"}, "ref": "topic", "sha": OLD}
+  proof_remote(monkeypatch, live_patch={**finished, "body": text, "head": other_head})
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
+  proof_remote(monkeypatch, live_patch={**finished, "body": text}, parent_ref="other")
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
+
+
+def test_a_cut_off_create_is_not_an_earlier_closed_pr_of_the_same_commit(monkeypatch):
+  record, attempt = fixture()
+  proof_remote(monkeypatch, live_patch={**CLOSED, "body": "Earlier body"})
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
+
+
+def test_a_successor_settles_after_its_own_merge_moved_the_target_base(monkeypatch):
+  record, attempt = fixture("pr_update", "pr_ambiguous")
+  record["plan"].update(
+    successor={"old_head_sha": OLD, "old_base_sha": "d" * 40,
+               "old_base_branch": "old-parent", "base_branch": "main"},
+    base_sha=BASE,
+  )
+  attempt["record_patch"] = {"last_submit_push_sha": HEAD}
+  attempt["effective_request"].update(action="retarget_successor_pr", number=7)
+  proof_remote(monkeypatch, parent_sha=OLD)
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
+  proof_remote(monkeypatch, parent_sha=OLD, live_patch=MERGED)
+  result = proof.observe_publication_effect(record, attempt)
+  assert result["outcome"] == "settled", result
+  assert result["result"]["status"] == "merged"
+  # One that finished on its old base can no longer move, so nothing is on its way.
+  proof_remote(monkeypatch, parent_ref="old-parent", live_patch=MERGED)
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
+
+
 def test_no_pre_effect_or_unavailable_read_is_success(monkeypatch):
   record, attempt = fixture()
   attempt["phase"] = "armed"

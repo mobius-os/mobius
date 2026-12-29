@@ -57,9 +57,14 @@ def _dir_name(chat_id: str) -> str:
   return re.sub(r"[^A-Za-z0-9_-]", "_", chat_id or "default")
 
 
+def scratch_path(chat_id: str) -> Path:
+  """Where this chat's scratch directory is, whether or not it exists."""
+  return agent_scratch_root() / _dir_name(chat_id)
+
+
 def scratch_for_chat(chat_id: str) -> Path:
   """Create and return the scratch directory this chat's agents may use."""
-  path = agent_scratch_root() / _dir_name(chat_id)
+  path = scratch_path(chat_id)
   path.mkdir(parents=True, exist_ok=True)
   return path
 

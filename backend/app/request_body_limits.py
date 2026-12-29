@@ -9,20 +9,15 @@ headers alone, before the route runs.
 
 Every path gets ``DEFAULT_BODY_BYTES`` unless a rule below says otherwise. A
 rule exists only for a route that really takes more, and it keeps the old
-``LARGEST_BODY_BYTES`` ceiling for that route. Rules come in three kinds:
+``LARGEST_BODY_BYTES`` ceiling for that route. Rules come in two kinds:
 
 * ``login="token"``: FastAPI parses the body before login, so the big limit is
   granted only to a request that carries a validly signed, unexpired token. It
   is the same cheap signature check the route's own login does (no database).
-* ``login="bearer"``: the same, for the host token of a paired computer. That
-  token is not a signed one, so only its presence can be checked here. A made-up
-  token therefore still lets a 64 MiB body through, and Connect output/result
-  parse it before they verify the host (a gap that predates this table).
-* no login: the route reads its raw body itself, after its own login dependency
-  where it has one, with its own tighter cap (storage 50 MB, app services, model
-  relay...), or it serves anonymous visitors by design (public app services).
-  ``/api/fs/write`` is the exception: it declares a FastAPI body parameter, so
-  FastAPI reads its body before the login runs, as it did before this table.
+* no login: the route reads its raw body itself, after its own login where it
+  has one, with its own cap (storage 50 MB, a paired computer's output, app
+  services, model relay...), or it serves anonymous visitors by design (public
+  app services).
 
 A route whose schema allows a larger body than its path's limit is caught by
 ``test_request_body_limits.py``, so a new big-body route cannot be forgotten.
@@ -41,7 +36,7 @@ DEFAULT_BODY_BYTES = 1 * MIB
 # The global backstop: the ceiling for routes that really take big bodies.
 LARGEST_BODY_BYTES = MAX_REQUEST_BODY_BYTES
 
-Login = Literal["token", "bearer"]
+Login = Literal["token"]
 
 
 @dataclass(frozen=True)
@@ -108,15 +103,9 @@ BODY_RULES: tuple[BodyRule, ...] = (
     r"^/api/github/(?:contributions/[^/]+/)?review-runs/", 2 * MIB,
     methods=("POST",), login="token",
   ),
-  # A paired computer posts command output with its host token. Only the
-  # token's presence is checked here; both routes parse their body model before
-  # they verify the host, so a made-up token still reaches the 64 MiB parse.
-  _rule(r"^/api/connect/(?:output|result)$", methods=("POST",), login="bearer"),
   # Raw bodies the route reads after its own login, with its own tighter cap.
+  _rule(r"^/api/connect/(?:output|result)$", methods=("POST",)),
   _rule(r"^/api/storage/(?:apps/[^/]+|shared)/", methods=("PUT",)),
-  # NOT login-gated here, and FastAPI parses this body before the route's login
-  # (``Body(...)``), so an anonymous caller can still make it read up to 64 MiB.
-  # Known gap, not changed by this table; it needs the route to read a raw body.
   _rule(r"^/api/fs/write$", methods=("PUT",)),
   _rule(r"^/api/projects/[^/]+/(?:file-bytes|versions/[^/]+)$", methods=("PUT",)),
   _rule(r"^/api/apps/[^/]+/(?:source/file-bytes|icon)$", methods=("PUT",)),
@@ -133,6 +122,10 @@ BODY_RULES: tuple[BodyRule, ...] = (
   _rule(r"^/api/model-relay/"),
   _rule(r"^/api/remote-projects/[^/]+"),
   _rule(r"^/api/remote-project-chats/[^/]+/[^/]+/"),
+  # A shared chat's upload relayed to the Möbius that holds it: the same
+  # limit as that host's own upload route. The relay checks its key before
+  # it reads the body; every other relayed call keeps the default.
+  _rule(r"^/api/chat-invites/[^/]+/[^/]+/chats/[^/]+/uploads$", methods=("POST",)),
 )
 
 _DEFAULT_RULE = _rule(r"", DEFAULT_BODY_BYTES)
@@ -167,10 +160,8 @@ def _bearer(authorization: str | None) -> str:
   return token.strip() if scheme.lower() == "bearer" else ""
 
 
-def _may_send_big_body(login: Login, authorization: str | None) -> bool:
+def _signed_in(authorization: str | None) -> bool:
   token = _bearer(authorization)
-  if login == "bearer":
-    return bool(token)
   return bool(token) and auth.decode_access_token(token) is not None
 
 
@@ -183,6 +174,6 @@ def body_limit(
     return BodyLimit(DEFAULT_BODY_BYTES)
   # A body no longer than the default needs no login to be read.
   small = declared_length is not None and declared_length <= DEFAULT_BODY_BYTES
-  if rule.login and not small and not _may_send_big_body(rule.login, authorization):
+  if rule.login and not small and not _signed_in(authorization):
     return BodyLimit(DEFAULT_BODY_BYTES, signed_out=True)
   return BodyLimit(rule.max_bytes)

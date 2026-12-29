@@ -10,8 +10,8 @@ from datetime import datetime, timedelta
 import pytest
 
 from app import (
-  compaction, github_auth, models, platform_tools, project_facts, project_filing, project_git, project_knowledge,
-  project_notes, project_retention, project_writes, storage_io,
+  chat_authors, compaction, github_auth, models, platform_tools, project_facts, project_filing, project_git,
+  project_knowledge, project_notes, project_retention, project_writes, storage_io,
 )
 from app.chat_context import _build_app_context
 from app.chat_writer import create_chat
@@ -525,6 +525,28 @@ def test_what_a_chats_model_did_not_save_is_found_in_what_the_owner_wrote(client
   assert "prices-in-km" in {note.id for note in project_notes.read(_root(db, pid))[0]}
   _file(pid)
   assert len(asked) == 1  # nothing new, so no model is asked
+
+
+def test_what_a_guest_wrote_in_a_shared_chat_moved_here_is_not_taken_as_the_owners(client, auth, db, model):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  now = now_naive_utc().replace(microsecond=0)
+  owner = chat_authors.author("owner", "sam")
+  guest = chat_authors.author("guest", "alice", "member-1")
+  _wrote(
+    db, pid, (now, {"content": "GUEST CLAIM", chat_authors.STAMP: guest}),
+    (now, {
+      "content": "GUEST ANSWER", "kind": "continuation", "hidden": True,
+      "continuation_reason": "question_answer", chat_authors.STAMP: guest,
+    }),
+  )
+  _file(pid)
+  assert not asked  # nothing of the owner's to look over
+  _wrote(db, pid, (now, {"content": "Only KM.", chat_authors.STAMP: owner}), chat_id="theirs-too")
+  answers.append(_answer(facts=0))
+  _file(pid)
+  assert "Only KM." in asked[0][0]
+  assert "GUEST CLAIM" not in asked[0][0] and "GUEST ANSWER" not in asked[0][0]
 
 
 def test_the_model_sees_no_key_and_no_server_path_of_what_the_owner_wrote(client, auth, db, model):

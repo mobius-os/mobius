@@ -37,6 +37,7 @@ test('a connected service’s card reads as an owner-requests entry', () => {
   assert.match(text.textContent, /only does this once you OK it/)
   assert.equal(byClass(view, 'md-blockquote').length, 1)
   assert.match(byClass(view, 'md-blockquote')[0].textContent, /To: Sam/)
+  assert.equal(byClass(view, 'md-block-copy').length, 0, 'a preview to approve is not a draft to copy')
 })
 
 test('a connected service’s choices are the block’s rows, never chips its stacked list would stretch', () => {

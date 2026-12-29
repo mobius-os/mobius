@@ -7,9 +7,9 @@ import { RowDismissButton } from './RowDismissButton.jsx'
 
 export default function WaitingCard({
   expanded, onToggle, ariaLabel, title, text, meta,
-  rows = [], action, dismiss, stateLabel = 'Waiting',
+  rows = [], action, dismiss, needsYou = false,
 }) {
-  const label = stateLabel ? `${stateLabel}${text ? ` · ${text}` : ''}` : text
+  const label = `${needsYou ? 'Needs you' : 'Waiting'}${text ? ` · ${text}` : ''}`
   return (
     <section className="chat__wait-card" aria-label={ariaLabel}>
       <FootRise open={expanded} onTapAway={onToggle}>

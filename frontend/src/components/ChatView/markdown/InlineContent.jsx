@@ -1,11 +1,11 @@
 import { useContext, useState, useEffect, useRef } from 'react'
-import DOMPurify from 'dompurify'
 import { getToken, isEphemeralAuth, BASE, apiFetch, apiUrl } from '../../../api/client.js'
 import { mediaTokenParam } from '../../../api/mediaToken.js'
 import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
 import {
   getMediaChatId,
+  isPublicChatMedia,
   pictureReferenceForSrc,
   privateChatImageLink,
   previewSrcForChatMedia,
@@ -291,7 +291,8 @@ function ProjectFileDownloadLink({ target, token }) {
 }
 
 function safeUrl(href, protocols) {
-  const cleaned = DOMPurify.sanitize(href || '').trim()
+  // The one character that can start markup, written as a browser writes it.
+  const cleaned = (href || '').replaceAll('<', '%3C').trim()
   if (!cleaned) return null
   try {
     const url = new URL(cleaned, location.origin)
@@ -322,6 +323,8 @@ export function resolveStaticImageSrc(href) {
   let src = safeImageHref(href)
   if (!src) return null
   if (src.startsWith('/api/') || src.startsWith(BASE + '/api/')) {
+    const { pathname } = new URL(src, location.origin)
+    if (isPublicChatMedia(pathname)) return apiUrl(pathname)
     // Embedded-chat bearer material is memory-only and must never enter a URL,
     // browser history, proxy log or Referer. Authorized chat media follows the
     // dedicated short-lived media-token path below; other API images stay inert.
@@ -417,7 +420,10 @@ export function ExpandableImage({
       })
     } else {
       // Non-media API path or external URL: use owner token (or no token for external).
-      setResolvedSrc(resolveStaticImageSrc(rawSrc))
+      const src = resolveStaticImageSrc(rawSrc)
+      setResolvedSrc(src)
+      // No address may be used here, so no <img> will report the failure.
+      if (!src) setPreviewResult({ src: null, state: 'failed' })
     }
     return () => { cancelled = true }
   }, [rawSrc, mediaChatId, dimensionError])
@@ -524,31 +530,10 @@ export function ExpandableImage({
   )
 }
 
-// KaTeX produces MathML + SVG markup — DOMPurify supports both namespaces
-// out of the box via ADD_TAGS / FORCE_BODY.  The config below is the
-// minimal allow-list that lets KaTeX output survive without stripping its
-// namespaced elements while blocking all non-math HTML injection paths.
-const KATEX_PURIFY_CONFIG = {
-  ADD_TAGS: ['math', 'mrow', 'mn', 'mo', 'mi', 'mspace', 'msup', 'msub',
-             'msubsup', 'mfrac', 'msqrt', 'mroot', 'mtext', 'mstyle',
-             'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd',
-             'menclose', 'mpadded', 'mphantom', 'semantics', 'annotation',
-             'annotation-xml'],
-  ADD_ATTR: ['xmlns', 'display', 'encoding', 'columnalign', 'mathvariant',
-             'mathsize', 'stretchy', 'symmetric', 'lspace', 'rspace',
-             'rowalign', 'columnspacing', 'rowspacing', 'width', 'height',
-             'depth', 'voffset'],
-  FORCE_BODY: true,
-}
-
-function sanitizeKatex(html) {
-  return DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG)
-}
-
 function BlockMathDiv({ tex }) {
   const html = useMathHtml(tex, true)
   if (html) {
-    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: sanitizeKatex(html) }} />
+    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: html }} />
   }
   return <div className="md-math-block">{tex}</div>
 }
@@ -556,7 +541,7 @@ function BlockMathDiv({ tex }) {
 function InlineMathSpan({ tex }) {
   const html = useMathHtml(tex, false)
   if (html) {
-    return <span className="md-math-inline" dangerouslySetInnerHTML={{ __html: sanitizeKatex(html) }} />
+    return <span className="md-math-inline" dangerouslySetInnerHTML={{ __html: html }} />
   }
   return <span className="md-math-inline">{tex}</span>
 }

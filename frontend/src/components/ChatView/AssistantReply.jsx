@@ -11,7 +11,7 @@ import { mergeProjectedActivity } from './peerTimeline.js'
 import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQuestionSuppression } from './assistantReplies.js'
 import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
-import { foldFinishedReply, foldsIntoReplyLine } from './activityGrouping.js'
+import { foldFinishedReply, listsInReplyLine } from './activityGrouping.js'
 import { REVEAL_FOLDED_EVENT } from './replyFoldContext.js'
 import { useDisclosureState } from './disclosureState.js'
 import { searchTextMatches } from '../../lib/searchTermHighlight.js'
@@ -23,7 +23,7 @@ const EMPTY_LEAD = <div className="chat__reply-lead" />
 
 // Whether a row of a finished reply puts anything in its block of work.
 const holdsFoldedWork = (message, positions) => !message.hidden && (!!positions.get(message.id)?.length
-  || !!message.blocks?.some(block => block.reply_folded || foldsIntoReplyLine(block)))
+  || !!message.blocks?.some(listsInReplyLine))
 
 // Both the component and payload stay memoized: a composer edit must not
 // recreate the expensive answer tree or its live-to-saved disclosure identities.
@@ -268,6 +268,7 @@ function AssistantReply({
               activityMessageId={row.message.id}
               activitySourceBlocks={sourceBlocksAt(index)}
               isStreaming={active && isStreaming}
+              replyStreaming={isStreaming}
               isActiveAnswer={active}
               isLastMsg={tail && isLastMsg}
               previousMsg={tail ? messageProps.previousMsg : null}

@@ -8,6 +8,7 @@ import logging
 import secrets
 import dataclasses
 import json
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -20,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import access_signal
+from app import connection_files
 from app import connection_managers
 from app import connector_confirmations as confirmations
 from app import connectors as core
@@ -53,6 +55,7 @@ public_router = APIRouter(prefix="/api/connectors", tags=["connectors"])
 
 _MAX_CONNECTORS = 32
 _BROKER_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+_UPLOAD_CHUNK_BYTES = 64 * 1024
 _BROKER_REQUEST_HEADERS = {
   "accept",
   "content-type",
@@ -364,12 +367,19 @@ def _broker_request_headers(
       or name.lower().startswith("mcp-param-")
     )
   }
-  headers.update(core.auth_headers(snapshot.auth_header, snapshot.secret))
-  # Provider-required static headers last, so an incoming request (which cannot
+  # The connection's own headers last, so an incoming request (which cannot
   # name these — they are not in the forwarded allowlist) can never displace or
-  # forge them, and they sit beside, not over, the Authorization header.
-  headers.update(dict(snapshot.extra_headers))
+  # forge them.
+  headers.update(_service_headers(snapshot))
   return headers
+
+
+def _service_headers(snapshot: _BrokerSnapshot) -> dict[str, str]:
+  """What signs in to the service: the credential, and beside it any static
+  headers the provider requires."""
+  return {
+    **core.auth_headers(snapshot.auth_header, snapshot.secret), **dict(snapshot.extra_headers),
+  }
 
 
 def _broker_secret_echoes(snapshot: _BrokerSnapshot):
@@ -418,6 +428,22 @@ async def _redacted_broker_stream(
     yield out
 
 
+async def _in_chunks(body: bytes, wanted: Callable[[], bool] | None = None):
+  """``body`` in pieces, so the write timeout limits each piece: sent whole, a
+  large file a service reads slowly would have to arrive within one timeout.
+
+  Ends the upload once ``wanted`` says no, or when all of it takes longer than
+  ``UPLOAD_SECONDS``: the agent must not be told its call timed out while the
+  call still goes through. A service discards a body cut short of its length."""
+  deadline = asyncio.get_running_loop().time() + core.UPLOAD_SECONDS
+  for start in range(0, len(body), _UPLOAD_CHUNK_BYTES):
+    if wanted is not None and not wanted():
+      raise HTTPException(status_code=409, detail="This turn ended, so the call was not sent.")
+    if asyncio.get_running_loop().time() > deadline:
+      raise HTTPException(status_code=504, detail="The MCP service took too long to receive the call.")
+    yield body[start:start + _UPLOAD_CHUNK_BYTES]
+
+
 async def _open_broker_upstream(
   request: Request,
   snapshot: _BrokerSnapshot,
@@ -425,6 +451,7 @@ async def _open_broker_upstream(
   *,
   stateless_headers: dict[str, str] | None = None,
   rpc_method: str | None = None,
+  wanted: Callable[[], bool] | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
   try:
     pinned_url, host_header, sni_host = await asyncio.wait_for(
@@ -452,12 +479,14 @@ async def _open_broker_upstream(
       or "transfer-encoding" in request.headers
     )
     content = (
-      body if body is not None else
-      _revocable_broker_upload(request, snapshot.connector_id, snapshot)
-      if has_body and snapshot.connector_id is not None else
+      _in_chunks(body, wanted) if body is not None else
       request.stream() if has_body else None
     )
+    if content is not None and snapshot.connector_id is not None:
+      content = _revocable_broker_upload(content, snapshot.connector_id, snapshot)
     headers = _broker_request_headers(request, snapshot)
+    if body is not None:
+      headers["content-length"] = str(len(body))
     if stateless_headers is not None:
       # This POST is a stateless exchange, even when the agent opened a
       # legacy MCP session with the broker. These routing values belong to
@@ -541,11 +570,11 @@ def _until_broker_revoked(
 
 
 async def _revocable_broker_upload(
-  request: Request, connector_id: int, snapshot: _BrokerSnapshot,
+  body: AsyncIterator[bytes], connector_id: int, snapshot: _BrokerSnapshot,
 ):
   """Stop forwarding a long request body as soon as its grant disappears."""
   async with aclosing(
-    _until_broker_revoked(request.stream(), connector_id, snapshot),
+    _until_broker_revoked(body, connector_id, snapshot),
   ) as chunks:
     try:
       async for chunk in chunks:
@@ -699,10 +728,13 @@ async def _read_managed_response(
 async def _open_managed_tool_upstream(
   request: Request, snapshot: _BrokerSnapshot,
   message: dict, manager: connection_managers.Manager,
+  wanted: Callable[[], bool] | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
   """Translate a managed tool exchange and its routing headers together."""
   if not manager.holds_actions:
-    return await _open_broker_upstream(request, snapshot, body=json.dumps(message).encode())
+    return await _open_broker_upstream(
+      request, snapshot, body=json.dumps(message).encode(), wanted=wanted,
+    )
   params = confirmations.declare_capability(message.get("params"))
   message["params"] = params
   method = message["method"]
@@ -717,7 +749,7 @@ async def _open_managed_tool_upstream(
       and name == name.strip() and all(" " <= char <= "~" for char in name)):
     headers["mcp-name"] = name
   return await _open_broker_upstream(
-    request, snapshot, body=json.dumps(message).encode(), stateless_headers=headers,
+    request, snapshot, body=json.dumps(message).encode(), stateless_headers=headers, wanted=wanted,
   )
 
 
@@ -762,13 +794,19 @@ def _granted_tool_views(
   tools: list, snapshot: _BrokerSnapshot, manager: connection_managers.Manager,
 ) -> list[tuple[dict, str | None]]:
   """Each tool a managed service may list, with a note when its permission is
-  not granted yet; a tool no offered permission allows is left out."""
+  not granted yet; a tool no offered permission allows is left out. A tool
+  that takes a file also offers it by path (``connection_files``), and the
+  service's adapter describes what it adds."""
   service = manager.service(snapshot.url)
   views: list[tuple[dict, str | None]] = []
   for tool in tools:
     if not isinstance(tool, dict):
       continue
     name = str(tool.get("name"))
+    if (takes := service.files.get(name)) is not None:
+      tool = connection_files.describe(tool, takes)
+    if service.adapter is not None:
+      tool = service.adapter.describe(name, tool)
     if service.allows_tool(name, snapshot.granted_scopes):
       views.append((tool, None))
     elif (permission := service.permission_for(name)) is not None:
@@ -1041,6 +1079,16 @@ async def _step_up(
   )
 
 
+def _is_helper(chat_id: str) -> bool:
+  """Whether ``chat_id`` is a helper's chat. Helpers of one chat share a
+  process and its capability, minted for the first of them (``helper_hosts``),
+  so a call's chat may be a sibling's, whose turn says nothing about this one."""
+  with SessionLocal() as db:
+    return db.query(models.Delegation.id).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first() is not None
+
+
 def _turn_ended(tool: str) -> str:
   return f"This turn ended while {tool} waited for the owner, so it did not run."
 
@@ -1127,11 +1175,26 @@ async def _managed_call(
   original_id: object,
   turn: object | None,
 ):
-  """One managed ``tools/call``: step-up if needed, then held-action rounds."""
+  """One managed ``tools/call``: files given by path put in, step-up if
+  needed, then held-action rounds."""
   from fastapi.responses import Response
 
   waited = False  # on the owner: a permission card, or a held action's card
+  stoppable = turn is not None and not await asyncio.to_thread(_is_helper, chat_id)
   service = manager.service(snapshot.url)
+  # Read once, before the owner is asked anything: a bad path costs them no
+  # card, and what they approve below is what every replay sends.
+  files: list[connection_files.SentFile] = []
+  if service is not None and (takes := service.files.get(tool)) is not None:
+    params = message["params"]
+    try:
+      arguments, files = await asyncio.to_thread(
+        connection_files.insert_files, params.get("arguments"), takes, chat_id,
+      )
+    except connection_managers.CallRefused as exc:
+      return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
+    if "arguments" in params:
+      message["params"] = {**params, "arguments": arguments}
   if (
     service is not None and snapshot.granted_scopes is not None
     and not service.allows_tool(tool, snapshot.granted_scopes)
@@ -1149,12 +1212,26 @@ async def _managed_call(
     with SessionLocal() as db:
       snapshot = await _attach_oauth_token(db, connector_id, snapshot)
     echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+  prepared = connection_managers.PreparedCall(None)
+  if service is not None and service.adapter is not None and isinstance(message.get("params"), dict):
+    try:
+      prepared = await service.adapter.prepare(
+        tool, message["params"].get("arguments"), _service_headers(snapshot),
+      )
+    except connection_managers.CallRefused as exc:
+      return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
+    if "arguments" in message["params"]:
+      message["params"] = {**message["params"], "arguments": prepared.arguments}
   for round_number in range(confirmations.MAX_CONFIRMATION_ROUNDS + 1):
     # After any wait on the owner, the call goes out only if its turn is
     # still the chat's live one, checked last, just before it is sent.
     if waited and not confirmations.turn_still_running(chat_id, turn):
       return _tool_error(original_id, _turn_ended(tool))
-    client, upstream = await _open_managed_tool_upstream(request, snapshot, message, manager)
+    client, upstream = await _open_managed_tool_upstream(
+      request, snapshot, message, manager,
+      # A large file takes minutes to send: Stop ends the upload too.
+      wanted=(lambda: confirmations.turn_still_running(chat_id, turn)) if stoppable else None,
+    )
     body = await _read_managed_response(connector_id, snapshot, client, upstream)
     headers = _broker_response_headers(upstream, echoes)
     rpc = confirmations.rpc_from_response(
@@ -1162,7 +1239,20 @@ async def _managed_call(
     )
     held = confirmations.parse_input_required(rpc.get("result")) if rpc else None
     if held is None or round_number == confirmations.MAX_CONFIRMATION_ROUNDS:
-      if round_number and rpc is not None:
+      finished = prepared.finish is not None and rpc is not None and isinstance(rpc.get("result"), dict)
+      if finished:
+        # Sending a large file may have used up the access token.
+        try:
+          with SessionLocal() as db:
+            snapshot = await _attach_oauth_token(db, connector_id, snapshot)
+        except HTTPException:
+          return _tool_error(original_id, (
+            f"{tool} ran, but {service.name} was disconnected before Möbius could finish it. "
+            "Do not run it again without checking what it saved."
+          ))
+        echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+        rpc["result"] = await prepared.finish(rpc["result"], _service_headers(snapshot))
+      if rpc is not None and (round_number or finished):
         # A replay carried its own JSON-RPC id; answer under the provider's.
         rpc["id"] = original_id
         body = json.dumps(rpc).encode()
@@ -1178,6 +1268,7 @@ async def _managed_call(
       chat_id=chat_id,
       service=snapshot.name or "This connection",
       provider=manager.connection,
+      details=connection_files.owner_summary(files) + prepared.card,
     )
     waited = True
     # The owner may have disconnected while deciding, and the access token may
@@ -1189,6 +1280,11 @@ async def _managed_call(
       snapshot = await _attach_oauth_token(db, connector_id, snapshot)
     if snapshot.secret != previous_secret:
       echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+    if prepared.recheck is not None and held_request.allowed_by(answer):
+      try:
+        await prepared.recheck(_service_headers(snapshot))
+      except connection_managers.CallRefused as exc:
+        return _tool_error(original_id, f"{exc} Nothing was sent.")
     message["params"] = confirmations.replay_params(
       message["params"], state, held_request.field, answer,
     )

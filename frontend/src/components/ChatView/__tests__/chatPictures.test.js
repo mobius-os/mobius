@@ -12,11 +12,8 @@ window.location = globalThis.location
 let viewer = null
 globalThis.__chatPictureViewer = props => { viewer = props }
 const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
   plugins: [{
     name: 'chat-picture-stubs', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-    load: id => id === '\0dompurify-stub' ? 'export default { sanitize: value => String(value) }' : null,
     transform: (source, id) => (/\/markdown\/ImageLightbox\.jsx$/.test(id)
       ? 'export default function ImageLightbox(props) { globalThis.__chatPictureViewer(props); return null }'
       : null),

@@ -274,7 +274,8 @@ def test_the_agent_sees_every_tool_and_which_need_a_permission_not_granted(clien
     return {t["name"]: t.get("description") for t in _broker(db, url, "tools/list", {})["result"]["tools"]}
 
   gmail = listed(GMAIL)
-  assert gmail["search_threads"] is None and gmail["send_message"] is None  # granted: untouched
+  assert gmail["search_threads"] is None  # granted: no note
+  assert "Needs the owner" not in gmail["send_message"]
   assert gmail["trash_thread"].startswith("Needs the owner's Gmail permission “Full access”, not granted yet.")
   assert set(listed(CALENDAR)) == {"list_events", "delete_event"}
   drive = listed(DRIVE)

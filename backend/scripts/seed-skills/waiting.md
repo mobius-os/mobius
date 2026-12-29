@@ -23,7 +23,7 @@ in another chat; recurring work is a cron app.
 When NOT to use it:
 
 - **Work a delegated subagent is doing** — background delegations already wake
-  this chat on completion (see `subagents.md`); do not add a wait on top.
+  this chat on completion (see `delegation.md`); do not add a wait on top.
 - **Another Goal's claimed work** — a confirmed claim dependency follows that
   exact acquisition and delivers its outcome without a command check or
   deadline. Do not poll the peer chat, add a timer, or ask for an interrupt.

@@ -16,6 +16,7 @@ asserts before it relies on it.
 """
 
 import asyncio
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -893,7 +894,7 @@ async def test_a_reviewed_stable_update_reaches_no_network(
 
 
 def test_main_binds_a_plan_to_exactly_what_it_did_before_channels(
-  clone_env, published, monkeypatch,
+  clone_env, published,
 ):
   _origin, platform = clone_env
   overlay = app_git.overlay_evidence_fingerprint(platform)
@@ -903,9 +904,6 @@ def test_main_binds_a_plan_to_exactly_what_it_did_before_channels(
   assert pu._plan_evidence(platform) == overlay
   _follow_stable()
   assert pu._plan_evidence(platform) not in ("", overlay)
-  # A hosted instance follows main whatever record it carries.
-  monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
-  assert pu._plan_evidence(platform) == overlay
 
 
 def test_the_status_summary_is_recomputed_when_the_channel_changes(
@@ -1010,9 +1008,50 @@ def test_a_stable_review_whose_deepening_fails_shows_the_history_it_has(
   assert reviewed["target_sha"] == release and reviewed["plan_id"]
 
 
-def test_a_main_review_never_deepens(clone_env, published, tmp_path, monkeypatch):
-  """Deepening in Review belongs to the Stable channel: on Main a review reads
-  the clone as it is, as before channels."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_an_install_made_from_a_stable_release_can_switch_to_latest_and_back(
+  clone_env, published, tmp_path, monkeypatch, hosted,
+):
+  """The release is a merge commit that main does not contain, so a one-commit
+  clone of it shares no visible history with main."""
+  origin, _platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "v1\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  platform = tmp_path / "from-stable"
+  _git(tmp_path, "clone", "-q", "--depth", "1", "--branch", "v1.0.0", f"file://{origin}", str(platform))
+  _git(platform, "checkout", "-q", "-B", "main")
+  _git(platform, "branch", "-f", "upstream", "HEAD")
+  _write_frontend_build(platform)
+  newest = _advance_origin(origin, edits={"release.txt": "v1\nand newer\n"})
+  if hosted:
+    monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
+  _follow_stable()
+  assert pu.check_for_updates(platform)["available"] is False
+
+  pu.set_release_channel(platform_channel.MAIN, platform)
+  # The account service names the exact commit on a hosted instance.
+  target = {"target_sha": newest} if hosted else {}
+  assert pu.check_for_updates(platform, **target)["available"] is True
+  assert pu._is_shallow(platform)
+  reviewed = pu.platform_update_preview(platform, **target)
+
+  assert (reviewed["target_sha"], reviewed["conflict_paths"]) == (newest, [])
+  assert [entry["path"] for entry in reviewed["files"]] == ["release.txt"]
+  await pu.apply_platform_update(SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform)
+  assert pu._is_ancestor(platform, newest, "main")
+
+  # Back on Stable it is newer than the release, so it waits and never moves back.
+  pu.set_release_channel(platform_channel.STABLE, platform)
+  assert pu.check_for_updates(platform)["available"] is False
+  assert pu.release_baseline(platform).waiting == "installed_not_in_release"
+
+
+def test_a_main_review_that_sees_the_common_history_never_deepens(
+  clone_env, published, tmp_path, monkeypatch,
+):
+  """On Main a review reads the clone as it is, as before channels."""
   origin, _platform = clone_env
   platform, _release = _shallow_install_following_stable(tmp_path, origin, published)
   _local_commit(platform, edits={"backend/app/local.py": "LOCAL = 1\n"})
@@ -1094,34 +1133,84 @@ def test_a_channel_switch_is_refused_while_the_updater_is_at_work(
   assert not platform_channel.STATE_PATH.exists()
 
 
-def test_stable_cannot_be_chosen_on_a_hosted_instance(clone_env, published, monkeypatch):
-  """A hosted instance's releases come from the account service, which serves
-  main; the record must not claim a channel that service does not follow."""
-  _origin, platform = clone_env
-  monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
-
-  with pytest.raises(pu.PlatformUpdateError, match="stable_channel_not_hosted"):
-    pu.set_release_channel(platform_channel.STABLE, platform)
-
-  assert not platform_channel.STATE_PATH.exists()
-  pu.set_release_channel(platform_channel.MAIN, platform)
-  assert platform_channel.read_channel() == platform_channel.MAIN
-
-
-def test_a_hosted_instance_follows_main_whatever_record_it_carries(
+def test_a_hosted_owner_can_choose_stable_and_is_offered_its_proven_image(
   clone_env, published, monkeypatch,
 ):
+  """The account service names main's newest image only. A hosted instance on
+  Stable reads the published release file, like every other install."""
   origin, platform = clone_env
-  _follow_stable()  # recorded while the data was self-hosted
   monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
-  newest = _advance_origin(origin, edits={"release.txt": "newest main\n"})
+  assert pu.account_service_names_release()
+  _advance_origin(origin, edits={"release.txt": "new in v1.0.0\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
 
-  status = pu.check_for_updates(platform)  # a release lookup would raise
+  pu.set_release_channel(platform_channel.STABLE, platform)
 
-  assert pu.followed_channel() == platform_channel.MAIN
-  assert status["release_channel"] == _channel("main")
-  assert status["checked_target_sha"] == newest
-  assert "stable" not in _refs(platform)
+  assert not pu.account_service_names_release()
+  assert pu.check_for_updates(platform)["checked_target_sha"] == release
+  preview = pu.platform_update_preview(platform)
+  assert (preview["available"], preview["target_sha"], preview["image_digest"]) == (
+    True, release, DIGEST,
+  )
+  pu.set_release_channel(platform_channel.MAIN, platform)
+  assert pu.account_service_names_release()
+
+
+@pytest.mark.parametrize("switch_during", ["lookup", "check", None])
+def test_switching_to_stable_during_a_hosted_scheduled_update_installs_nothing(
+  clone_env, published, monkeypatch, switch_during,
+):
+  """The account service named main's image for a channel the owner has left."""
+  origin, platform = clone_env
+  monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
+  _advance_origin(origin, edits={"release.txt": "v1\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  newest = _advance_origin(origin, edits={"release.txt": "unreleased\n"})
+  served = _served_sha(platform)
+
+  def switch(moment):
+    if moment == switch_during:
+      pu.set_release_channel(platform_channel.STABLE, platform)
+
+  async def newest_main_image():
+    switch("lookup")
+    return {"build_sha": newest, "image_digest": "sha256:" + "9" * 64}
+
+  check, preview, apply = pu.check_for_updates, pu.platform_update_preview, pu.apply_platform_update
+
+  def checked(**kwargs):
+    status = check(platform, **kwargs)
+    switch("check")
+    return status
+
+  monkeypatch.setattr(runner.deployment_control, "latest_official_release", newest_main_image)
+  monkeypatch.setattr(pu, "check_for_updates", checked)
+  monkeypatch.setattr(pu, "platform_update_preview", lambda **kwargs: preview(platform, **kwargs))
+  monkeypatch.setattr(pu, "apply_platform_update", lambda db, **plan: apply(db, repo=platform, **plan))
+
+  result = asyncio.run(runner.run_update(
+    lambda: contextlib.nullcontext(SimpleNamespace()), AutoUpdateSchedule(enabled=True),
+  ))
+
+  if switch_during:
+    assert (result.outcome, result.detail) == ("failed", "update_plan_invalid")
+    assert _served_sha(platform) == served
+  else:
+    assert result.outcome != "failed"
+    assert _served_sha(platform) == newest
+
+
+def test_a_hosted_choice_that_cannot_be_read_is_not_taken_for_main(
+  clone_env, published, monkeypatch,
+):
+  _origin, platform = clone_env
+  monkeypatch.setattr(pu.platform_activation, "deployment_kind", lambda: "railway")
+  platform_channel.STATE_PATH.write_text("not json")
+
+  assert not pu.account_service_names_release()
+  assert pu.check_for_updates(platform)["available"] is False
 
 
 # ── the record ────────────────────────────────────────────────────────────
