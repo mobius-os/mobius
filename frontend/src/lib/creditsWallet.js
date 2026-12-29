@@ -8,6 +8,7 @@
 
 import { openerThemeToken } from '../utils/authWindow.js'
 import { creditsMoney, currencySymbol } from './creditsMoney.js'
+import { formatCredit } from './mobiusAccount.js'
 
 /** Statuses after which a purchase will not change again on its own. */
 const SETTLED = new Set(['paid', 'rejected', 'expired', 'needs_review'])
@@ -162,11 +163,13 @@ export function microMoney(micro, currency) {
  */
 export function fundingOutcome(result, currency) {
   const amount = Number.isSafeInteger(result?.amount_micro) ? microMoney(result.amount_micro, currency) : ''
+  // What the service says it gave, not what was shown before.
+  const given = Number.isSafeInteger(result?.granted_usd_micro) ? `${formatCredit(result.granted_usd_micro)} of model credit` : 'model credit'
   if (result?.status === 'funded' && amount) {
-    return { text: `Done. ${amount} of credits was added to your model credit.` }
+    return { text: `Done. ${amount} of credits became ${given}.` }
   }
   if (result?.status === 'pending' && amount) {
-    return { text: `${amount} of credits is on its way to your model credit. This can take a few minutes.` }
+    return { text: `${amount} of credits is on its way to becoming ${given}. This can take a few minutes.` }
   }
   if (result?.status === 'reversed') {
     return { refusal: 'Möbius models could not take that just now, so your credits are back in your wallet.' }

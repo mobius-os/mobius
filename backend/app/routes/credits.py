@@ -95,6 +95,8 @@ class _FundingRequest(BaseModel):
   idempotency_key: str = Field(min_length=8, max_length=200)
   # The ``pairing`` the balance was read under; see ``_TopupRequest``.
   pairing: str | None = Field(default=None, max_length=64)
+  # The rate shown, as the purchase terms wrote it.
+  usd_per_credit: str | None = Field(default=None, max_length=32, pattern=r"^\d+(\.\d+)?$")
 
 
 class _PriceRequest(BaseModel):
@@ -198,7 +200,8 @@ def fund_model_balance(
   """Spend credits on Möbius-hosted model usage."""
   try:
     return _credits(
-      credits_client.fund_models, body.amount_micro, body.idempotency_key, body.pairing)
+      credits_client.fund_models, body.amount_micro, body.idempotency_key, body.pairing,
+      body.usd_per_credit)
   finally:
     # Usage may have been granted even when the answer is lost.
     mobius_account_changed()

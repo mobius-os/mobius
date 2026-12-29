@@ -579,12 +579,14 @@ def transactions(limit: int = 50, before: str | None = None,
 
 
 def fund_models(amount_micro: int, idempotency_key: str,
-                pairing: str | None = None) -> dict:
+                pairing: str | None = None, usd_per_credit: str | None = None) -> dict:
   """Move credits into this owner's Möbius-hosted model balance.
 
   ``pairing`` is the pairing the caller read the balance and rate under, as
-  for ``start_topup``: under another one nothing is moved. A repeat with the
-  same key answers for the first try instead of moving credits again.
+  for ``start_topup``: under another one nothing is moved. ``usd_per_credit``
+  is the rate the owner was shown, which the service refuses once it changed.
+  A repeat with the same key answers for the first try instead of moving
+  credits again.
   """
   credentials = _paired()
   if pairing is not None and pairing != credentials["pairing"]:
@@ -592,8 +594,10 @@ def fund_models(amount_micro: int, idempotency_key: str,
       "This Möbius was connected to a different credits service after your "
       "balance was shown. Check it and try again.",
       status=409, code=CHARGE_PAIRING_CHANGED)
-  return _call("POST", "model-funding", credentials, {
-    "amount_micro": int(amount_micro), "idempotency_key": idempotency_key})
+  body = {"amount_micro": int(amount_micro), "idempotency_key": idempotency_key}
+  if usd_per_credit is not None:
+    body["usd_per_credit"] = usd_per_credit
+  return _call("POST", "model-funding", credentials, body)
 
 
 def prices(seller: str, app: str | None = None) -> dict:

@@ -453,7 +453,7 @@ function ModelVisibilityRow() {
 }
 
 /* `account` is 'loading', 'signed_out', 'outage' (signed in, account service unreachable) or 'ready'. */
-function ModelAccessSection({ account, onSignIn = null, credits = null }) {
+function ModelAccessSection({ account, onSignIn = null, credits = null, funding = null, onUse }) {
   const queryClient = useQueryClient()
   const agent = mobiusAccountQueries.agent.useQuery({ enabled: account === 'ready' })
   const [confirming, setConfirming] = useState(false)
@@ -480,6 +480,8 @@ function ModelAccessSection({ account, onSignIn = null, credits = null }) {
   }
 
   const loadingRow = <div className="settings-item" aria-busy="true"><span className="settings-item__body"><span className="mobius-account__skeleton mobius-account__skeleton--line" /></span></div>
+  // A move of credits keeps saying what came of it while the account can't be read.
+  const known = account === 'ready' && access && !['signed_out', 'unavailable'].includes(access.agent_access)
   let accessRows = null
   if (account === 'loading') {
     accessRows = loadingRow
@@ -547,8 +549,8 @@ function ModelAccessSection({ account, onSignIn = null, credits = null }) {
         </div>
       )}
       {/* Before the trial starts there may already be credit bought with credits. */}
-      {(!trialReady || credits || access.balance.available_units > 0) && (
-        <ModelCredit units={access.balance.available_units} credits={credits} />
+      {(!trialReady || credits || funding || access.balance.available_units > 0) && (
+        <ModelCredit units={access.balance.available_units} credits={credits} funding={funding} onUse={onUse} />
       )}
       <div className="settings-item settings-item--top">
         <span className="settings-item__icon"><Lock width={16} height={16} aria-hidden="true" /></span>
@@ -585,6 +587,7 @@ function ModelAccessSection({ account, onSignIn = null, credits = null }) {
       <GroupHead id="mobius-account-models" title="Möbius models" desc="Credit for the models Möbius runs for you, and where they appear." />
       <div className="settings-list">
         {accessRows}
+        {!known && funding && <ModelCredit funding={funding} onUse={onUse} />}
         <ModelVisibilityRow />
       </div>
       <ErrorMessage error={error} />
@@ -595,9 +598,9 @@ function ModelAccessSection({ account, onSignIn = null, credits = null }) {
 /**
  * Möbius model credit, trial, picker visibility and rates, for the Möbius
  * provider page. `onSignIn` opens the account page when the owner is signed out;
- * `credits` is what `ModelCredit` adds from, while credits can pay for models.
+ * `credits`, `funding` and `onUse` are for `ModelCredit`.
  */
-export function MobiusModelAccess({ onSignIn = null, credits = null }) {
+export function MobiusModelAccess({ onSignIn = null, credits = null, funding = null, onUse }) {
   const identityQuery = mobiusAccountQueries.identity.useQuery()
   const identity = identityQuery.data
   const mode = identity?.account_mode
@@ -606,7 +609,7 @@ export function MobiusModelAccess({ onSignIn = null, credits = null }) {
   const account = !identity
     ? identityQuery.isPending ? 'loading' : 'outage'
     : mode === 'signed_out' ? 'signed_out' : identity.account_unavailable ? 'outage' : 'ready'
-  return <ModelAccessSection account={account} onSignIn={onSignIn} credits={credits} />
+  return <ModelAccessSection account={account} onSignIn={onSignIn} credits={credits} funding={funding} onUse={onUse} />
 }
 
 /*

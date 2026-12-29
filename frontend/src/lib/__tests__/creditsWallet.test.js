@@ -652,8 +652,8 @@ const FUNDS_MODELS = { ...TERMS, currency: 'gbp', creator_market_enabled: false,
   model_funding: { available: true, usd_per_credit: '1.25' } }
 const RICH = { ...SUMMARY, balance: { ...SUMMARY.balance, available: '7.25', available_micro: 7_250_000 } }
 
-const model = (credits, units = 1_500_000) => renderToStaticMarkup(createElement(ModelCredit, {
-  units, credits: credits && { balance: RICH.balance, terms: FUNDS_MODELS, funding: null, onUse: () => {}, onOpen: () => {}, ...credits },
+const model = (credits, units = 1_500_000, funding = null) => renderToStaticMarkup(createElement(ModelCredit, {
+  units, funding, credits: credits && { balance: RICH.balance, terms: FUNDS_MODELS, onOpen: () => {}, ...credits },
 }))
 const adding = (balance, props) => renderToStaticMarkup(createElement(AddModelCredit, {
   ...props,
@@ -668,6 +668,7 @@ test('model credit is added to from credits, beside what is left of it', () => {
   // The Credits page keeps to credits: nothing is moved from there.
   assert.doesNotMatch(render({ summary: RICH, terms: FUNDS_MODELS }), /model credit|Use credits/i)
   assert.match(render({ summary: RICH, terms: FUNDS_MODELS }), /Pays for Möbius models\./)
+  assert.doesNotMatch(render({ summary: RICH, terms: { ...FUNDS_MODELS, model_funding: undefined } }), /Möbius models|apps that charge/)
 })
 
 test('a service that cannot fund models, or does not say, offers nothing', () => {
@@ -707,16 +708,30 @@ test('the form says what is given, and that it stays there', () => {
 })
 
 test('only an answer that says so means credits moved', () => {
-  assert.match(fundingOutcome({ status: 'funded', amount_micro: 5_000_000 }, 'gbp').text, /£5 of credits was added to your model credit/)
+  // The dollars are the ones the service gave, whatever was shown before.
+  assert.match(fundingOutcome({ status: 'funded', amount_micro: 5_000_000, granted_usd_micro: 5_500_000 }, 'gbp').text, /£5 of credits became \$5\.50 of model credit/)
+  assert.match(fundingOutcome({ status: 'funded', amount_micro: 5_000_000 }, 'gbp').text, /£5 of credits became model credit/)
   assert.match(fundingOutcome({ status: 'pending', amount_micro: 5_000_000 }, 'gbp').text, /on its way/)
   assert.match(fundingOutcome({ status: 'reversed', amount_micro: 5_000_000 }, 'gbp').refusal, /back in your wallet/)
   for (const strange of [null, {}, { status: 'funded' }, { status: 'new', amount_micro: 1 }]) {
     assert.equal(fundingOutcome(strange, 'gbp').unsure, true)
   }
-  const html = model({ funding: { ...fundingOutcome(null), busy: false } })
+  const html = model({}, 1_500_000, { ...fundingOutcome(null), busy: false })
   assert.match(html, />Check again</)
   assert.match(html, /never taken twice/)
   assert.doesNotMatch(html, />Add</)
+})
+
+test('what came of a move stays while the wallet or the account cannot be read', () => {
+  const unsure = { ...fundingOutcome(null), busy: false }
+  for (const units of [0, null]) {
+    const html = model(null, units, unsure)
+    assert.match(html, />Check again</)
+    assert.match(html, /could not confirm/)
+    assert.doesNotMatch(html, /Ask your Möbius provider|No credit/)
+  }
+  assert.match(model(null, 0, { busy: true }), /disabled=""[^>]*>Adding…</)
+  assert.match(model(null, 1_500_000, { refusal: 'Paired again.' }), /role="alert">Paired again\./)
 })
 
 test('with the creator market off, only someone with earnings still sees them', () => {

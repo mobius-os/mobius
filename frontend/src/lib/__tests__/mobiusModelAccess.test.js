@@ -120,9 +120,18 @@ test('used-up credit can be added to while credits can pay for models', () => {
     [mobiusAccountQueries.agent.key, { ...available, trial: { state: 'expired' }, balance: { available_units: 0 } }],
     [['auth', 'providers', 'status'], { mobius: { available: true } }],
   ]
-  const html = render(seed, { credits: { balance: null, terms: {}, funding: null } })
+  const html = render(seed, { credits: { balance: null, terms: {} } })
   assert.match(html, />Add<\/button>/)
   assert.doesNotMatch(html, /Ask your Möbius provider/)
+})
+
+test('a move still to be checked stays on the page while the account is unavailable', () => {
+  const html = render([
+    [mobiusAccountQueries.identity.key, { ...linked, account_unavailable: true }],
+    [['auth', 'providers', 'status'], { mobius: { available: true } }],
+  ], { funding: { unsure: true, text: 'We could not confirm.', busy: false } })
+  assert.match(html, /Temporarily unavailable/)
+  assert.match(html, />Check again</)
 })
 
 test('credit bought before the trial starts is shown beside it', () => {

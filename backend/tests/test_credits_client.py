@@ -1475,9 +1475,11 @@ def test_credits_shown_under_an_earlier_pairing_fund_no_model_usage(client, auth
 
   current = client.get("/api/identity/credits", headers=auth).json()["pairing"]
   funded = client.post("/api/identity/credits/model-funding", headers=auth,
-                       json={**body, "pairing": current})
+                       json={**body, "pairing": current, "usd_per_credit": "1.25"})
   assert funded.status_code == 200, funded.text
   assert paired.calls[-1]["url"] == "https://credits.example.test/api/billing/model-funding"
+  # The service checks the rate the owner was shown.
+  assert paired.calls[-1]["json"] == {**body, "usd_per_credit": "1.25"}
 
 
 @pytest.mark.parametrize("status", [200, 503])

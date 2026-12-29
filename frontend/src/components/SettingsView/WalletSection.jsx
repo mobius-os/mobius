@@ -48,8 +48,8 @@ export default function WalletSection({
           <div className="settings-group__heading">
             <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
             <p className="settings-group__desc">
-              {!paysApps ? 'Pays for Möbius models.'
-                : modelRate(terms) ? 'Pays for Möbius models and apps that charge per use.' : 'Pays for apps that charge per use.'}
+              {!modelRate(terms) ? (paysApps ? 'Pays for apps that charge per use.' : 'Your credits for Möbius.')
+                : paysApps ? 'Pays for Möbius models and apps that charge per use.' : 'Pays for Möbius models.'}
             </p>
           </div>
         </div>

@@ -1014,9 +1014,10 @@ export default function SettingsView({
             <MobiusModelAccess
               onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
               credits={modelRate(wallet.terms) ? {
-                balance: wallet.summary?.balance, terms: wallet.terms,
-                funding: wallet.funding, onUse: wallet.fundModels, onOpen: () => openDetailPage(CREDITS_PAGE),
+                balance: wallet.summary?.balance, terms: wallet.terms, onOpen: () => openDetailPage(CREDITS_PAGE),
               } : null}
+              funding={wallet.funding}
+              onUse={wallet.fundModels}
             />
           ) : !configured ? (
             <p className="settings__notice">Möbius models use the owner’s Möbius account, which only the owner can sign in to.</p>

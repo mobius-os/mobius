@@ -8,7 +8,8 @@
  * The purchase terms (currency, amounts, waiver) belong to the service this
  * Möbius is paired with. Pairing again can point it at another service, so
  * terms carry the `pairing` they were read under and are only shown, and only
- * bought with, while that is still the current pairing.
+ * bought with, while that is still the current pairing. They are read again
+ * with each summary, since the service can change what a credit buys.
  *
  * Earnings live there too: what other people's paid runs of this owner's apps
  * brought in, the bank account they are withdrawn to, and keeping them as
@@ -16,14 +17,14 @@
  * only asks and shows its answer.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
 import { authQueries } from '../../hooks/queries.js'
 import { mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import { restartHistory } from '../../lib/creditsActivity.js'
 import {
   checkoutPage, fundingOutcome, fundingUnsure, openStripeWindow, payoutErrorUncertain, payoutOutcome, payoutUncertain,
-  settleTopup, termsFor,
+  sentence, settleTopup, termsFor,
 } from '../../lib/creditsWallet.js'
 
 const read = async (path, signal) => jsonOrThrow(await apiFetch(path, { signal }))
@@ -55,9 +56,9 @@ export function useWallet({ queryClient, active }) {
   const [notice, setNotice] = useState(null)
   const [refusal, setRefusal] = useState(null)
   const [earningsResult, setEarningsResult] = useState(null)
-  // The last move of credits to Möbius models: { pairing, amountMicro, key,
-  // busy, unsure, text, refusal }. Its key outlives an unsure answer, so
-  // checking again asks about that same move.
+  // The last move of credits to Möbius models: { pairing, currency, amountMicro,
+  // rate, key, busy, unsure, text, refusal, elsewhere }. Its key outlives an unsure
+  // answer, so checking again asks about that same move.
   const [funding, setFunding] = useState(null)
   const fundingBusy = useRef(false)
   const generation = useRef(0)
@@ -147,7 +148,7 @@ export function useWallet({ queryClient, active }) {
   const terms = termsFor(readTerms, summary)
   const currentPairing = summary?.mode === 'customer' ? summary.pairing ?? null : null
   useEffect(() => {
-    if (!active || !currentPairing || terms) return undefined
+    if (!active || !currentPairing) return undefined
     let current = true
     read('/identity/credits/purchase-terms').then(body => {
       if (!current) return
@@ -156,13 +157,13 @@ export function useWallet({ queryClient, active }) {
       if (body?.pairing === pairing.current) setReadTerms(body)
       else void load()
     }).catch(() => {
-      // Without the service's amounts the buy control stays hidden rather
-      // than offering amounts it may refuse, until the next refresh below.
+      // Terms already shown stay. Without any, the buy control stays hidden
+      // rather than offering amounts the service may refuse.
     })
     return () => { current = false }
     // `summary`, not only `currentPairing`: each refresh (focus, return to the
-    // window) brings a new summary, so terms that failed to load are read again.
-  }, [active, summary, currentPairing, terms, load])
+    // window) brings a new summary, and the terms are read again with it.
+  }, [active, summary, currentPairing, load])
 
   const buy = useCallback(async ({ amountCents, waiverAccepted }) => {
     if (!mounted.current || checkout.current) return
@@ -238,28 +239,32 @@ export function useWallet({ queryClient, active }) {
 
   const currency = summary?.activityCurrency || terms?.currency
 
-  const moved = funding?.pairing === currentPairing ? funding : null
-  const fundModels = useCallback(async ({ amountMicro } = {}) => {
-    if (!mounted.current || !currentPairing || fundingBusy.current) return
+  // Matched to the wallet last read, which an outage keeps, so an unsure move
+  // can still be checked. `elsewhere`: refused because that wallet was replaced
+  // meanwhile, which is said beside the new one.
+  const moved = useMemo(() => (!funding || funding.pairing === summary?.pairing ? funding
+    : funding.elsewhere ? { refusal: funding.refusal } : null), [funding, summary?.pairing])
+  const fundModels = useCallback(async ({ amountMicro, rate } = {}) => {
+    const checking = Boolean(moved?.unsure)
+    if (!mounted.current || !(checking || currentPairing) || fundingBusy.current) return
     fundingBusy.current = true
-    const request = {
-      pairing: currentPairing, busy: true,
-      ...(moved?.unsure
-        ? { amountMicro: moved.amountMicro, key: moved.key, unsure: true }
-        : { amountMicro, key: crypto.randomUUID() }),
-    }
+    const request = checking
+      ? { ...moved, text: null, refusal: null, busy: true }
+      : { pairing: currentPairing, currency, amountMicro, rate, key: crypto.randomUUID(), busy: true }
     setFunding(request)
     let outcome
     try {
       outcome = fundingOutcome(await post('/identity/credits/model-funding', {
         amount_micro: request.amountMicro, idempotency_key: request.key, pairing: request.pairing,
-      }), currency)
+        // The rate shown: the service refuses a new move at any other.
+        usd_per_credit: request.rate,
+      }), request.currency)
     } catch (error) {
       // Only an answer about the move says nothing moved: not a lost one, a
       // sign-in that ended or a server that was too busy to look.
       outcome = !error?.status || error.status >= 500 || [401, 408, 429].includes(error.status)
         ? fundingUnsure()
-        : { refusal: error.message || 'That could not be done just now.' }
+        : { refusal: sentence(error.message) || 'That could not be done just now.' }
     }
     // Both balances first, so the outcome never sits beside the old figures.
     await Promise.all([
@@ -268,7 +273,11 @@ export function useWallet({ queryClient, active }) {
       authQueries.provider.statuses.invalidate(queryClient),
     ])
     fundingBusy.current = false
-    if (mounted.current) setFunding({ ...request, unsure: false, ...outcome, busy: false })
+    if (!mounted.current) return
+    const elsewhere = Boolean(outcome.refusal) && pairing.current !== request.pairing
+    // A check refused by another wallet says nothing about the move itself.
+    const unsure = Boolean(outcome.unsure || (elsewhere && checking))
+    setFunding({ ...request, ...outcome, elsewhere, unsure, busy: false })
   }, [currentPairing, moved, currency, load, queryClient])
 
   // Don't unlock another wallet's action if its request started meanwhile.
