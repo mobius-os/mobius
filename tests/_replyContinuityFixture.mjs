@@ -68,7 +68,7 @@ export async function checkHiddenReplyContinuity(page, chat, base, provider = 'c
   await page.evaluate(({ firstId, nextId, carrier, prefix }) => window.__emitReplyFixture({
     type: 'steered_into_turn', assistant_message_id: firstId, next_assistant_message_id: nextId,
     sealed_items: [{ type: 'text', content: prefix, text_item_id: 'reply-text' }],
-    items: [], messages: [carrier], ts: carrier.ts,
+    items: [], messages: [carrier],
   }), { firstId, nextId, carrier, prefix })
   await expect(usableSources).toHaveCount(0)
   await page.evaluate(() => window.__emitReplyFixture({ type: 'text', content: 'This sentence', text_item_id: 'reply-next' }))

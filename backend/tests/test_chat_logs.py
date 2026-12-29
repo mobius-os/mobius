@@ -538,11 +538,8 @@ def test_chat_logs_list_pages_by_covering_index_and_loads_only_the_page(
   """
   from sqlalchemy import event
 
-  from app import schema_migrations
   from app.database import engine
 
-  # A real install has the drawer's covering index; create_all does not make it.
-  schema_migrations._add_chat_archive(engine)
   for index in range(4):
     _seed_chat(db, chat_id=f"paged{index}")
   statements = []

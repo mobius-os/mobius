@@ -10,8 +10,8 @@ import ConfirmDialog from '../components/ui/ConfirmDialog.jsx'
 let root = null
 let pending = null
 
-export function confirmDialog({ title, message, details, confirmLabel, cancelLabel, tone } = {}) {
-  return ask({ title, message, details, confirmLabel, cancelLabel, tone }, false)
+export function confirmDialog({ title, message, points, details, confirmLabel, cancelLabel, tone } = {}) {
+  return ask({ title, message, points, details, confirmLabel, cancelLabel, tone }, false)
 }
 
 /* A question with several actions (`choices`: [{ value, label, tone }], the

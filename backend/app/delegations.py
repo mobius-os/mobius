@@ -288,7 +288,13 @@ def uncounted_goal_helpers(db: Session, chat_id: str) -> list[dict]:
 
 
 def uncounted_goal_helper_notice(db: Session, chat_id: str) -> dict:
-  """Bound owner-facing projection; adoption validation still sees all rows."""
+  """Bound owner-facing projection; adoption validation still sees all rows.
+
+  Empty in a shared project's chat: its agent starts no helpers, so these are
+  ones of the owner's own agent, whose names it must not get."""
+  from app.project_agent_access import room_access
+  if room_access(db, chat_id) is not None:
+    return {"uncounted_helpers": []}
   rows = uncounted_goal_helpers(db, chat_id)
   return {"uncounted_helpers": rows[:5],
           **({"uncounted_helpers_omitted": len(rows) - 5} if len(rows) > 5 else {})}
@@ -2539,6 +2545,24 @@ async def cancel_delegation_execution(
   ) != _BRANCH_BUSY
 
 
+async def stop_unanswered_goal_helpers(chat_id: str, goal_id: str) -> None:
+  """Stop the closed Goal's helpers whose question no one in a shared project
+  can answer: the Goal closed without them (``goal_plans._delegation_tree``),
+  and no one answers for a closed Goal."""
+  from app.database import SessionLocal
+  from app.goal_plans import goal_helper_tree, unanswerable_goal_helpers
+  from app.project_agent_access import holds_background_results
+
+  with SessionLocal() as db:
+    if not holds_background_results(db, chat_id):
+      return
+    goal = db.get(models.ChatGoal, goal_id)
+    run = db.get(models.ChatRun, goal.completion_run_id)
+    unanswered = unanswerable_goal_helpers(goal_helper_tree(db, run, goal))
+  for delegation_id in unanswered:
+    await cancel_delegation_execution(delegation_id)
+
+
 async def _cancel_branch(
   delegation_id: str, *, _seen: frozenset[str] = frozenset(),
   held_chat_locks: frozenset[str] = frozenset(),
@@ -2964,6 +2988,9 @@ def parent_wake_blocker(
     # Not "helper_stopped": followup_refusal passes this through, and that
     # names the helper's own cancellation, not its parent helper's hold.
     return "parent_helper_stopped", None
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, parent_chat_id):
+    return "project_shared", None
 
   latest_status = db.query(models.ChatRun.status).filter(
     models.ChatRun.chat_id == parent_chat_id,
@@ -3654,7 +3681,11 @@ def _wake_eligible_rows_for_parent(
   reached a real terminal and has no queued receipt — the set a single wake
   coalesces. Pending ownership deliberately keeps the delivery latch open, but
   it must exclude that row before the bounded batch limit so newer siblings
-  cannot either duplicate behind it or starve beyond it."""
+  cannot either duplicate behind it or starve beyond it. None while the parent
+  runs in a shared project's room, which must not get them."""
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, parent_chat_id):
+    return []
   query = (
     db.query(models.Delegation)
     .join(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
@@ -3976,6 +4007,9 @@ def _committed_parent_wake(
   """
   recorded_ids = _wake_message_delegation_ids(message)
   if not recorded_ids or not isinstance(message, dict):
+    return None
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, chat.id):
     return None
   source_work_id = message.get("source_work_id")
   if not isinstance(source_work_id, str) or not source_work_id:

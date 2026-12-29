@@ -458,7 +458,8 @@ async def test_restart_now_dispatches_once_and_settles_the_request(
   assert dispatched == [True]
   row = inputs.request_row("restart")
   assert row.status == "answered"
-  assert row.answer_json == {"text": "Restart now", "status": "restart_requested", "recorded_in": None,
+  assert row.answer_json == {"text": "Restart now", "status": "restart_requested",
+                             "recorded_in": f"restart-press:{row.id}",
                              "block_run_id": inputs.asking_run_id(chat)}
   assert inputs.restart_wait().action_approved_at is not None
   # Settled, so a later turn end shows no restart and links no second wait.
@@ -570,8 +571,8 @@ async def test_the_ready_boot_a_press_caused_reads_it_as_restarted(
   row = inputs.request_row("restart")
   assert row.status == "answered"
   assert row.answer_json == {
-    "text": "Möbius restarted", "status": "activated", "pressed": True, "recorded_in": None,
-    "block_run_id": inputs.asking_run_id(chat)}
+    "text": "Möbius restarted", "status": "activated", "pressed": True,
+    "recorded_in": f"restart-press:{row.id}", "block_run_id": inputs.asking_run_id(chat)}
   # The agent's list says so too.
   assert requests._settled_answer(row, "restart") == {"text": "Möbius restarted", "status": "activated"}
   retry = inputs.press_restart(client, auth, chat.id)
@@ -613,7 +614,7 @@ async def test_a_restart_refused_after_its_press_was_accepted_settles_that_press
   assert row.status == "answered"
   assert row.answer_json == {
     "text": "Möbius did not restart", "status": "restart_refused", "pressed": True,
-    "reason": "platform_source_locked", "recorded_in": None,
+    "reason": "platform_source_locked", "recorded_in": f"restart-press:{row.id}",
     "block_run_id": inputs.asking_run_id(chat)}
   wait = inputs.restart_wait()
   # Closed and owed to its chat now, not after the confirmation deadline.
@@ -776,9 +777,45 @@ async def test_a_press_after_answers_from_its_block_is_shown_in_their_record(
   assert record()["owner_answers"][1]["restart"] == "activated"
 
 
-def test_a_press_made_alone_is_shown_on_the_continuation_that_reports_it(chat, db):
-  """No answer was sent from the block: the activation continuation, the
-  first thing in the conversation after the restart, carries the record."""
+@pytest.mark.asyncio
+async def test_a_press_made_alone_is_recorded_where_it_was_pressed_from_the_press_on(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  """A reload or a second tab between the press and its restart draws the
+  same one card the restart then updates: nothing vanishes and nothing is
+  drawn twice, and a repeated press writes no second record."""
+  from app import restart_util
+
+  async def restart():
+    return None
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", restart)
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  asked = inputs.shown(chat.id)[0]
+  assert inputs.press_restart(client, auth, chat.id).status_code == 202
+  assert inputs.press_restart(client, auth, chat.id).status_code == 202
+
+  def records():
+    detail = client.get(f"/api/chats/{chat.id}", headers=auth).json()
+    return [message for message in detail["messages"] if message.get("owner_answers")]
+
+  [pressed] = records()
+  assert pressed["hidden"] and pressed["owner_block_run_id"] == inputs.asking_run_id(chat)
+  assert "owner_unanswered" not in pressed and not pressed["content"]
+  [answer] = pressed["owner_answers"]
+  assert (answer["restart"], answer["asked"]["id"]) == ("restart_requested", asked["id"])
+  # Word for word what the owner was shown.
+  assert answer["prompt"] == asked["prompt"]
+
+  await _ready_boot(inputs.restart_wait().id)
+  [restarted] = records()
+  assert restarted["cid"] == pressed["cid"]
+  assert restarted["owner_answers"][0]["restart"] == "activated"
+
+
+def test_a_lone_press_from_before_presses_kept_their_own_record_is_shown_on_its_continuation(chat, db):
+  """Saved by an earlier release: the activation continuation, the first
+  thing in the conversation after the restart, carries the record."""
   row = models.OwnerInputRequest(
     id="alone-restart", chat_id=chat.id, key="restart", revision=1,
     spec_json={"kind": "restart", "prompt": requests.RESTART_PROMPT}, blocks_json={},
@@ -1388,9 +1425,10 @@ async def test_after_a_press_later_input_waits_for_the_ready_boot_which_resumes_
     assert [m["content"] for m in session.get(models.Chat, chat.id).pending_messages] == ["B"]
   # The restart the press asked for happened: the press reads as restarted,
   # recorded at the block site, the turn that finished after the ask.
-  assert inputs.request_row("restart").answer_json == {
-    "text": "Möbius restarted", "status": "activated", "pressed": True, "recorded_in": None,
-    "block_run_id": "unpressed-turn"}
+  row = inputs.request_row("restart")
+  assert row.answer_json == {
+    "text": "Möbius restarted", "status": "activated", "pressed": True,
+    "recorded_in": f"restart-press:{row.id}", "block_run_id": "unpressed-turn"}
 
 
 # ---- Secrets: values go only to the consumer, once --------------------------

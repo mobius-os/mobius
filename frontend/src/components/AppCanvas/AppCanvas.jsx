@@ -1,10 +1,10 @@
 import {
   forwardRef, lazy, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
-  useReducer, useRef, useState,
+  useReducer, useRef, useState, useSyncExternalStore,
 } from 'react'
 import { flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api } from '../../api/client.js'
+import { api, jsonOrThrow } from '../../api/client.js'
 import { appQueries, themeQueries } from '../../hooks/queries.js'
 import { serviceSurfaceFrameUrl } from '../../lib/serviceSurface.js'
 import { forgetKeySpots, keySpotFromMessage, liveKeySpots as liveKeySpotsOf, recordKeySpot } from '../../lib/frameKeySpots.js'
@@ -32,6 +32,7 @@ import { builtInCapabilityProviders } from '../../lib/capabilityProviders.js'
 import { clampCameraPreviewRect } from '../../lib/cameraPreview.js'
 import { createCallTileLayer } from '../../lib/callTileLayer.js'
 import { requestAppCodeWarm } from '../../lib/appPrecache.js'
+import { documentAnswerSlot } from '../../lib/ownerRequestAnswer.js'
 import AppConsentPanel from './AppConsentPanel.jsx'
 import { AppCreditsPaymentDialog } from './AppCreditsDialogs.jsx'
 import { appHostRequest } from '../../lib/appHostRequest.js'
@@ -50,8 +51,10 @@ import {
   confirmAppOwnerGrant,
   navPushOutcome,
   retireStaleAppFileExport,
+  retireStaleAppModelControls,
   retireStaleAppOwnerGrant,
   serveAppFileExportRequest,
+  serveAppModelControlsRequest,
   serveAppOwnerGrantRequest,
   serveClipboardWrite,
   serveModuleRequest,
@@ -67,6 +70,7 @@ import { writeClipboardText } from '../../runtime/clipboard.js'
 import { answerRefusalSheet, paysWithCredits } from '../../lib/creditsPayment.js'
 import { fileExportInk, finishAppFileExport } from '../../lib/appFileExport.js'
 import { closeAppOwnerGrant } from '../../lib/appOwnerGrant.js'
+import { finishAppModelControls } from '../../lib/appModelControls.js'
 import OwnerConfirmSheet from './OwnerConfirmSheet.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import {
@@ -74,9 +78,14 @@ import {
 } from '../../lib/previewSwapState.js'
 import { GlobeOffRealTimeSearch } from '@openai/apps-sdk-ui/components/Icon'
 import Spinner from '../ui/Spinner.jsx'
+import { MOBIUS_RUNTIME_URL } from '../../lib/publicFile.js'
 import './AppCanvas.css'
 
+// The owner's controls for the app's own models, loaded only when an app opens them.
+const AppModelControls = lazy(() => import('./AppModelControls.jsx'))
 const AppKeyRequestCard = lazy(() => import('./AppKeyRequestCard.jsx'))
+// Carries the chat's owner-request card, so it loads only when an app asks.
+const OwnerRequestAnswerSheet = lazy(() => import('./OwnerRequestAnswerSheet.jsx'))
 
 function appFrameRequestUrl(appId, version, frameRev) {
   return `${api.apps.frameUrl(appId)}?v=${encodeURIComponent(version)}`
@@ -169,6 +178,10 @@ function AppFileExportDialog({ appName, themeColor, request, onCancel, onConfirm
 //      short-lived grant minted with the owner's bearer; result is
 //      owner-grant-result {ok | cancelled | error, code?}. No app id, no grant id.
 //
+//   Model controls: {type:'moebius:model-controls', requestId}
+//      live visible frame → parent, acked at once and answered by
+//      moebius:model-controls-result when the shell's own sheet closes. Only
+//      an app that provides models, in the owner's shell, may open it.
 //   2. {type: 'moebius:frame-mounted', appId, supportsAppBlocks} frame → parent
 //      Fired by the frame AFTER its first render COMMITS (MountSignal's
 //      stable DOM ref in app-frame.html — NOT right after
@@ -550,21 +563,27 @@ const AppCanvas = forwardRef(function AppCanvas({
   // is the screen's, so the runtime turns an edge swipe into Back
   // (edgeSwipeBack.js). No host sets it yet: see hostEdgeSwipeBack.
   edgeSwipeBack = false,
-  // Whether this canvas asks its app's key requests over it
-  // (AppKeyRequestCard): only the owner's own shell does.
-  keyRequests = false,
+  // Whether this canvas is the owner's own shell (never a shared browser or a
+  // chat block): only there does it ask its app's key requests over it
+  // (AppKeyRequestCard), show another chat's request for the owner to
+  // answer (`chat.owner-requests.answer`, OwnerRequestAnswerSheet) and open
+  // the controls for the app's own models (AppModelControls).
+  ownerShell = false,
+  // `(chatId)`: in the owner's shell, a chat's saved composer draft changed
+  // (OwnerRequestAnswerSheet), for a copy of that chat the shell keeps open.
+  onChatDraftSaved,
   // Whether this canvas's live frame is the app's shell navigation target:
   // `data-app-id` (below) and the app's saved shell location. An embedded
   // transcript view of the same app neither restores nor overwrites that place.
   navigationTarget = true,
   pendingIntent = null,
   // Optional transcript block session (see 6b above).
-  blockSession = null, blockEvent = null, blockRefresh = null, onBlockState, onBlockCapability,
+  ownerOpened = false, blockSession = null, blockEvent = null, blockRefresh = null, onBlockState, onBlockCapability,
   shellShortcuts = null,
   onNavPush, onNavPop, onNavReset, onNavForwardResult,
   // Opens where credits are bought, for a Pay sheet the balance can't cover.
   onAddCredits,
-  onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
+  onAppFocus, onImmersive, onIntentDelivered, onAppError, onFrameError, onHostRequest,
   onMediaSession, onShellShortcut,
 }, hostRef) {
   // Before app code can play: app frames cannot set the page's audio session.
@@ -578,6 +597,17 @@ const AppCanvas = forwardRef(function AppCanvas({
   const pendingFileExportRef = useRef(null)
   const [pendingOwnerGrant, setPendingOwnerGrant] = useState(null)
   const pendingOwnerGrantRef = useRef(null)
+  const [pendingModelControls, setPendingModelControls] = useState(null)
+  const pendingModelControlsRef = useRef(null)
+  // Another chat's request the owner is answering over this app:
+  // {chatId, chatTitle, request, stale, suggested, finish}.
+  const [pendingOwnerAnswer, setPendingOwnerAnswer] = useState(null)
+  // Whether any pane of this shell holds the one answer sheet, from the app's
+  // ask (before the chat is read and the sheet loads) until it settles. The
+  // sheet is modal to the whole document, so this pane's payment waits too.
+  const ownerAnswerHeld = useSyncExternalStore(documentAnswerSlot.subscribe, documentAnswerSlot.held)
+  const ownerShellRef = useRef(ownerShell)
+  ownerShellRef.current = ownerShell
   // A charge waiting for the owner's Pay (see AppCreditsPaymentDialog). Only
   // an app whose contract may spend credits can raise one, so no other app's
   // opening reads the waiting payments.
@@ -785,8 +815,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     },
     tokenIdentity: appTokenIdentity,
     async createStorage(options) {
-      const runtimeUrl = `${import.meta.env.BASE_URL || '/'}mobius-runtime.js`
-      const runtime = await import(/* @vite-ignore */ runtimeUrl)
+      const runtime = await import(/* @vite-ignore */ MOBIUS_RUNTIME_URL)
       return runtime.makeStorage({ ...options, isOnline: getOnlineSnapshot })
     },
     send(source, message) {
@@ -866,6 +895,7 @@ const AppCanvas = forwardRef(function AppCanvas({
             finishFileExport(pendingExport, { cancelled: true })
           }
           if (pendingOwnerGrantRef.current?.source === detachedSource) cancelOwnerGrant()
+          if (pendingModelControlsRef.current?.source === detachedSource) closeModelControls({ cancelled: true })
           capabilityHostRef.current?.detachSource?.(
             detachedSource,
           )
@@ -878,6 +908,9 @@ const AppCanvas = forwardRef(function AppCanvas({
           // unmounting AppCanvas or advancing the buffered version. Retire its
           // host sentinels at this exhaustive document-removal boundary too.
           if (v === liveVersionRef.current) onNavReset?.(appId)
+          // The page's immersive request ends with it too: a kept compact menu
+          // would otherwise hide the Möbius bar over a panel with no header.
+          if (v === liveVersionRef.current) onImmersive?.(appId, false)
           framesRef.current.delete(v)
           loadedDocsRef.current.delete(v)
           frameNavRef.current.delete(v)
@@ -957,6 +990,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   function cancelOwnerGrant() {
     closeAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant })
   }
+  function closeModelControls(result = { ok: true }) {
+    finishAppModelControls({ pendingRef: pendingModelControlsRef, setPending: setPendingModelControls, result })
+  }
   function confirmOwnerGrant() {
     return confirmAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant,
       appId, visible: visibleRef.current, liveVersion: liveVersionRef.current, frames: framesRef.current })
@@ -994,6 +1030,23 @@ const AppCanvas = forwardRef(function AppCanvas({
           onIndicator: setCallIndicator,
         },
         screenControl: { appId },
+        ownerRequestAnswer: {
+          isOwnerShell: () => ownerShellRef.current,
+          readChat: async chatId => {
+            const response = await api.chats.detail(chatId, { limit: 1, compact: true })
+            // Not the owner's to read, or gone: the same answer to the app.
+            if (response.status === 403 || response.status === 404) return null
+            return jsonOrThrow(response, 'Chat read failed')
+          },
+          present(offer, finish) {
+            const shown = { ...offer, finish(outcome) {
+              setPendingOwnerAnswer(current => (current === shown ? null : current))
+              finish(outcome)
+            } }
+            setPendingOwnerAnswer(shown)
+            return () => setPendingOwnerAnswer(current => (current === shown ? null : current))
+          },
+        },
       }),
       getDeclaration(capability) {
         return capabilityContractRef.current?.runtime?.[capability] || null
@@ -1195,6 +1248,11 @@ const AppCanvas = forwardRef(function AppCanvas({
         frames: framesRef.current, liveVersion: liveVersionRef.current,
         visible: visibleRef.current, pendingRef: pendingOwnerGrantRef,
         setPending: setPendingOwnerGrant, appId })) return
+      if (serveAppModelControlsRequest({ message: msg, source: e.source,
+        frames: framesRef.current, liveVersion: liveVersionRef.current,
+        visible: visibleRef.current, ownerShell: ownerShellRef.current,
+        providesModels: Boolean(capabilityContractRef.current?.model_provider),
+        pendingRef: pendingModelControlsRef, setPending: setPendingModelControls })) return
       // ATTRIBUTE the message to the exact frame that sent it. Two frames are
       // alive during a swap, so we must NOT assume a single contentWindow —
       // compare e.source to each mounted frame's window and recover its version.
@@ -1254,6 +1312,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       // panel becomes visible (existing behaviour).
       if (msg.type === 'moebius:frame-error' && String(msg.appId) === String(appId)) {
         dispatchSwap({ type: 'frame-error', version: srcVersion })
+        if (srcVersion === liveVersionRef.current) onFrameError?.()
         return
       }
       // Token-expiry recovery. The parent-side module broker can read a 401/403
@@ -1286,18 +1345,6 @@ const AppCanvas = forwardRef(function AppCanvas({
         return
       }
 
-      // Immersive intent. Record it for EVERY frame — including a hidden
-      // incoming one — so the replay effect can apply the visible frame's
-      // intent whenever it becomes the one on screen (promotion, or this
-      // canvas becoming active). Forward LIVE only when this frame is both
-      // the visible frame AND this canvas is the active one: Shell's
-      // immersive holder is global last-writer-wins, so a hidden cached
-      // app's post would otherwise steal chrome/insets from the app the
-      // user is actually looking at. Forward with THIS canvas's appId, not
-      // msg.appId — the source check already proved identity, and trusting
-      // the payload would let any frame toggle immersive for a different
-      // app. `=== true` keeps the wire contract strictly boolean (truthy
-      // garbage reads as a release, the safe direction).
       if (msg.type === 'moebius:key-spot') {
         const spot = keySpotFromMessage(msg)
         // App code runs only after this document's frame-init, which its
@@ -1311,6 +1358,16 @@ const AppCanvas = forwardRef(function AppCanvas({
         return
       }
 
+      // Immersive intent. Record it for EVERY frame, including a hidden
+      // incoming one, so the replay effect can apply the live frame's intent
+      // on promotion. createImmersiveLifecycle decides what is forwarded now:
+      // taking the screen needs the live frame of the active canvas, while a
+      // hidden live frame may still declare a compact menu or withdraw.
+      // Forward with THIS canvas's appId, not msg.appId: the source check
+      // already proved identity, and trusting the payload would let any frame
+      // toggle immersive for a different app. `=== true` keeps the wire
+      // contract strictly boolean (truthy garbage reads as a release, the
+      // safe direction).
       if (msg.type === 'moebius:immersive' || msg.type === 'moebius:immersive-menu') {
         const menu = msg.type === 'moebius:immersive-menu'
         if (menu && !supportsImmersiveMenu) return
@@ -1325,6 +1382,8 @@ const AppCanvas = forwardRef(function AppCanvas({
           liveVersion: liveVersionRef.current,
           active: activeRef.current,
           frameVisible: frameVisibleRef.current,
+          value,
+          mode,
         })) {
           onImmersive?.(appId, value, mode)
         }
@@ -1612,7 +1671,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     return () => window.removeEventListener('message', onMessage)
   }, [
     appId, appSlug, onNavPush, onNavPop, onNavForwardResult,
-    onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
+    onAppFocus, onImmersive, onIntentDelivered, onAppError, onFrameError, onHostRequest,
     queryClient, supportsImmersiveMenu,
   ])
 
@@ -1632,11 +1691,14 @@ const AppCanvas = forwardRef(function AppCanvas({
     retireStaleAppOwnerGrant({ pendingRef: pendingOwnerGrantRef,
       setPending: setPendingOwnerGrant, appId, visible,
       liveVersion: swap.liveVersion, frames: framesRef.current })
+    retireStaleAppModelControls({ pendingRef: pendingModelControlsRef,
+      setPending: setPendingModelControls, visible, liveVersion: swap.liveVersion })
   }, [appId, visible, swap.liveVersion])
   useEffect(() => () => {
     const request = pendingFileExportRef.current
     if (request) finishFileExport(request, { cancelled: true })
     cancelOwnerGrant()
+    closeModelControls({ cancelled: true })
   }, [appId])
 
   // Capabilities belong to a visible workspace pane, not merely the focused
@@ -1724,17 +1786,19 @@ const AppCanvas = forwardRef(function AppCanvas({
   }, [appId, swap.liveVersion, onNavReset])
 
   // Real-time immersive messages are forwarded in onMessage above. Lifecycle
-  // replay is intentionally narrower: leaving releases; returning to the same
-  // cached frame does NOT resurrect its old request; only a newly promoted
-  // frame, or a request made during this showing, may replay. This makes the
-  // shell's Exit choice survive app switches while preserving seamless
-  // in-place app updates. The pure helper keeps that policy regression-testable.
+  // replay is intentionally narrower: a compact menu is kept, everything else is
+  // released on leaving; returning to the same cached frame does NOT resurrect
+  // an old request; only a newly promoted frame, or a request made during this
+  // showing, may replay. This makes the shell's Exit choice survive app switches
+  // while preserving seamless in-place app updates. The pure helper keeps that
+  // policy regression-testable.
   useEffect(() => {
     if (!appId) return
     const intent = frameImmersiveRef.current.get(swap.liveVersion)
     const value = immersiveLifecycleRef.current.transition(
       { appId, liveVersion: swap.liveVersion, active },
       intent?.value,
+      intent?.mode,
     )
     if (value !== null) onImmersive?.(appId, value, intent?.mode)
   }, [appId, swap.liveVersion, active, onImmersive])
@@ -1879,9 +1943,10 @@ const AppCanvas = forwardRef(function AppCanvas({
   // window.mobius.immersive helper stays authoritative — toggle()/`.hidden`
   // must reflect a release the shell made on its own (the floating exit button,
   // or an app switch that dropped the lease), not just the app's last request.
-  // `immersiveMode` is exactly that applied verdict (active canvas AND this app
-  // holds the lease). Only the live frame is the immersive holder, so a
-  // hidden/incoming buffered frame always learns `false`.
+  // `immersiveMode` is that applied verdict (active canvas AND this app holds
+  // the lease), or for a hidden compact-menu app the one it gets when shown.
+  // Only the live frame is the immersive holder, so an incoming buffered frame
+  // always learns `false`.
   function sendImmersiveState(v) {
     const mode = v === liveVersionRef.current ? immersiveMode : null
     postToFrame(v, {
@@ -2261,7 +2326,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   // dialogs, or a loading or intent cover. A shell question asked over the app
   // (a key request, a call prompt) stays out of sight meanwhile and waits again
   // once revealed.
-  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
+  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || pendingOwnerAnswer || shownPayment || pendingModelControls
     || covered || !swap.liveLoaded || intentHandoffPending)
 
   // The iframe key OMITS `token` (a token refresh must not remount and drop
@@ -2309,8 +2374,10 @@ const AppCanvas = forwardRef(function AppCanvas({
               // lets an app open the device share sheet from a tap; the browser
               // still requires that user gesture and shows its own sheet. Pointer
               // lock is a sandbox flag in the frame's response CSP (backend
-              // `app_frame_csp`), not a feature.
-              allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
+              // `app_frame_csp`), not a feature. `ownerOpened`: the press that
+              // opened this frame was the owner asking for it, so it may start
+              // its sound without a second tap inside.
+              allow={`clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *${ownerOpened ? '; autoplay *' : ''}`}
               allowFullScreen
               onLoad={() => handleFrameLoad(v)}
             />
@@ -2334,14 +2401,31 @@ const AppCanvas = forwardRef(function AppCanvas({
         <OwnerConfirmSheet appName={appName} themeColor={themeColor} request={pendingOwnerGrant}
           onCancel={cancelOwnerGrant} onConfirm={confirmOwnerGrant} />
       )}
-      {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && (
+      {pendingOwnerAnswer && visible && !pendingFileExport && !pendingOwnerGrant && (
+        <Suspense fallback={null}>
+          <OwnerRequestAnswerSheet key={pendingOwnerAnswer.request.id} appName={appName} themeColor={themeColor}
+            offer={pendingOwnerAnswer} onFinish={pendingOwnerAnswer.finish} onChatDraftSaved={onChatDraftSaved} />
+        </Suspense>
+      )}
+      {/* The app's model controls wait for every other sheet, a payment
+          included: the app may ask for them at any moment, and a sheet opened
+          later would take focus from the one the owner is answering. */}
+      {pendingModelControls && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && !ownerAnswerHeld && !shownPayment && (
+        <Suspense fallback={null}>
+          <AppModelControls appId={appId} onClose={() => closeModelControls()} />
+        </Suspense>
+      )}
+      {/* A payment waits while the owner answers a chat's request in this
+          pane or any other, from the moment the app asks (the sheet may
+          still be loading): one sheet at a time holds focus and paints. */}
+      {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && !ownerAnswerHeld && (
         <AppCreditsPaymentDialog key={`${shownPayment.id}:${paymentRefusal ? 'refused' : 'waiting'}`}
           appId={appId} appName={appName} payment={shownPayment}
           busy={paymentBusy} error={paymentError} refusal={paymentRefusal}
           onCancel={() => answerPayment(false)} onPay={() => answerPayment(true)}
           onClose={() => setPaymentRefusal(null)} onAddCredits={onAddCredits} />
       )}
-      {keyRequests && visible && (
+      {ownerShell && visible && (
         <Suspense fallback={null}>
           <AppKeyRequestCard appId={appId} covered={shellCovers} spots={liveKeySpots} onSpotMessage={postToKeySpot} />
         </Suspense>

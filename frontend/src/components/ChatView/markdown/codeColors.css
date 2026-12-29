@@ -1,0 +1,23 @@
+/* One set of code colours for messages and files, by what a word does: verbs
+   (keywords) warm, the names being called or defined cool, values in between,
+   and commentary receding. Every colour keeps 4.5:1 on --bg and --surface. */
+:root {
+  --code-text: color-mix(in srgb, var(--text) 88%, var(--bg));
+  --code-keyword: light-dark(#b4431a, #f2a07b);
+  --code-string: light-dark(#2b7541, #9ccc9c);
+  --code-number: light-dark(#8a5a00, #e6c07b);
+  --code-function: light-dark(#1d5fc4, #82b1ff);
+  --code-type: light-dark(#0b6e75, #7fd1c7);
+  --code-property: light-dark(#47598a, #a9bfe8);
+}
+.hljs-keyword, .hljs-tag, .hljs-name, .hljs-selector-tag, .hljs-doctag, .hljs-variable.language_ { color: var(--code-keyword); }
+.hljs-string, .hljs-regexp, .hljs-link, .hljs-code { color: var(--code-string); }
+.hljs-number, .hljs-literal, .hljs-bullet, .hljs-symbol, .hljs-meta, .hljs-variable.constant_ { color: var(--code-number); }
+.hljs-title, .hljs-section { color: var(--code-function); }
+.hljs-title.class_, .hljs-type, .hljs-built_in, .hljs-selector-class, .hljs-selector-id { color: var(--code-type); }
+.hljs-attr, .hljs-attribute, .hljs-property { color: var(--code-property); }
+/* Code inside a template string is code again. */
+.hljs-subst { color: var(--code-text); }
+.hljs-comment, .hljs-quote, .hljs-comment .hljs-doctag { color: var(--muted); }
+.hljs-section, .hljs-strong { font-weight: 600; }
+.hljs-emphasis { font-style: italic; }

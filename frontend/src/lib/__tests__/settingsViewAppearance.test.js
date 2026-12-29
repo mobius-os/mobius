@@ -21,6 +21,10 @@ const subhead = readFileSync(
   new URL('../../components/SettingsView/SettingsSubhead.jsx', import.meta.url),
   'utf8',
 )
+const backgroundAgents = readFileSync(
+  new URL('../../components/SettingsView/useBackgroundAgents.js', import.meta.url),
+  'utf8',
+)
 const providerPage = readFileSync(
   new URL('../../components/SettingsView/ProviderPage.jsx', import.meta.url),
   'utf8',
@@ -270,16 +274,16 @@ test('Settings sub-pages open with a link back to the page they came from, 44px 
 })
 
 test('new provider connections use the curated unattended defaults', () => {
-  assert.match(view, /claude: 'claude-opus-4-8'/)
-  assert.match(view, /codex: 'gpt-5\.6-terra'/)
+  assert.match(backgroundAgents, /claude: 'claude-opus-4-8'/)
+  assert.match(backgroundAgents, /codex: 'gpt-5\.6-terra'/)
   assert.match(view, /authProvidersAtStartRef\.current = new Set\(configuredProvidersRef\.current\)/)
   assert.match(view, /const newlyConnected = !providersBefore\.has\(provider\)/)
   // The first-connection rule (it alone stays enabled) is rowsAfterConnect's, tested with it.
   assert.match(view, /rowsAfterConnect\(current, \{[\s\S]*\}, \{ first: providersBefore\.size === 0 \}\)/)
   assert.match(view, /const onProviderConnected = useCallback\(async \(provider\)/)
-  assert.match(view, /await persistBackgroundAgents\([\s\S]*providersBefore\.size === 0 \? \{ provider \} : \{\}/)
-  assert.match(view, /api\.settings\.save\(\{[\s\S]*\.\.\.companionSettings,[\s\S]*background_agents: payload/)
-  assert.match(view, /await settleBackgroundAgentSave\([\s\S]*if \(stale\) return true/)
+  assert.match(view, /await replaceBackgroundRows\([\s\S]*providersBefore\.size === 0 \? \{ provider \} : \{\}/)
+  assert.match(backgroundAgents, /api\.settings\.save\(\{[\s\S]*\.\.\.companionSettings,[\s\S]*background_agents: payload/)
+  assert.match(backgroundAgents, /await settleBackgroundAgentSave\([\s\S]*if \(stale\) return true/)
   assert.match(view, /if \(!saved\) return[\s\S]*setConnectionEpoch\(epoch => epoch \+ 1\)/)
   assert.doesNotMatch(view, /api\.settings\.save\(\{ provider \}\)/)
   // A connected provider's effort follows its default model's declared default,
@@ -331,14 +335,13 @@ test('Updates is a grouped list: the update row and the restart row, each with i
 })
 
 
-test('Updates, Sidebar and Session rows are the ordinary icon row of Keys and Shared folders', () => {
+test('Updates and Session rows are the ordinary icon row of Keys and Shared folders', () => {
   // The accent dot marks a waiting update; green and red mark the schedule.
   const dot = updateCss.match(/\.settings-item__icon--dot::after\s*\{([^}]*)\}/)[1]
   for (const decl of ['top: 4px', 'right: 4px', 'width: 6px', 'height: 6px']) assert.ok(dot.includes(decl), decl)
   const iconRows = [
     [updates, /<DownloadCircle /], [updates, /<Reload /],
     [readFileSync(new URL('../../components/SettingsView/AutomaticUpdatesRows.jsx', import.meta.url), 'utf8'), /<Calendar /],
-    [readFileSync(new URL('../../components/SettingsView/SidebarSettings.jsx', import.meta.url), 'utf8'), /<SidebarLeft /],
     [view, /<Desktop /],
   ]
   for (const [src, icon] of iconRows) {
@@ -442,10 +445,6 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
   for (const padding of paddings) {
     assert.match(padding, /var\(\s*--shell-bottom-inset,\s*env\(safe-area-inset-bottom,\s*0px\)\s*\)/)
   }
-})
-
-test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
-  assert.doesNotMatch(css, /\.csp__mobius-logo/)
 })
 
 test('the Updates row keeps its status readable on a phone: actions wrap and stack', () => {

@@ -350,7 +350,7 @@ def test_clear_picker_settings_keeps_resolver_lifecycle(client, auth, chat, db):
   batch = {"12": {"upstream_commit": "abc", "completed": None}}
   chat.agent_settings_json = {
     "model": "old-model", "_app_update_resolver_batch": batch,
-    "archive_on_goal_complete": True,
+    "archive_on_goal_complete": True, "archive_when_finished": True,
   }
   db.commit()
   _write_global_settings({"model": "fallback-model"})
@@ -363,6 +363,7 @@ def test_clear_picker_settings_keeps_resolver_lifecycle(client, auth, chat, db):
   assert settings["model"] == "fallback-model"
   assert settings["_app_update_resolver_batch"] == batch
   assert settings["archive_on_goal_complete"] is True
+  assert settings["archive_when_finished"] is True
 
 
 def test_auto_resume_is_per_chat_and_survives_runtime_clear(

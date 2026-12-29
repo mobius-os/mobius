@@ -96,6 +96,8 @@ class CustomizationBody(BaseModel):
   text: Literal["default", "large"] | None = None
   density: Literal["comfortable", "compact"] | None = None
   chat_width: Literal["normal", "wide"] | None = None
+  background: str | None = Field(default=None, max_length=16)
+  contrast: Literal["default", "high"] | None = None
 
 
 def _with_customization(settings: Settings) -> dict:

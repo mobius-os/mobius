@@ -9,6 +9,7 @@ import AppIcon from '../AppIcon.jsx'
 import {
   ICON_STRIP_GAP, ICON_STRIP_TILE, IconStripToggle, updateIconStripEdges, useIconStripTooltip,
 } from '../ui/IconStrip.jsx'
+import useIconStripScroll from '../ui/useIconStripScroll.js'
 import { dpx } from '../../lib/desktopDensity.js'
 import { artifactRowStatus } from '../../lib/projectArtifacts.js'
 
@@ -19,7 +20,7 @@ function marker(status) {
   return null
 }
 
-function ArtifactTile({ artifact, active, onOpen, showTip, hideTip }) {
+function ArtifactTile({ artifact, template, active, onOpen, showTip, hideTip }) {
   const status = artifactRowStatus(artifact)
   const name = artifact.name || 'Artifact'
   const mark = marker(status)
@@ -37,19 +38,21 @@ function ArtifactTile({ artifact, active, onOpen, showTip, hideTip }) {
     >
       {artifact.app
         ? <AppIcon item={artifact.app} label={name} className="icon-strip__icon" />
-        : <ArtifactIdentityIcon artifact={artifact} size={36} className="icon-strip__icon" />}
+        : <ArtifactIdentityIcon artifact={artifact} template={template} />}
       {mark && <span className={`drawer__apps-card-dot drawer__apps-card-dot--${mark}`} aria-hidden="true" />}
     </button>
   )
 }
 
-// `activeId` is the artifact whose tab is in front; `pageOpen` the Artifacts page.
-export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, pageOpen, onOpenAll }) {
+// `template` is the project's type; `activeId` the artifact whose tab is in
+// front; `pageOpen` the Artifacts page.
+export default function ProjectArtifactRows({ artifacts, template, activeId = '', onOpen, pageOpen, onOpenAll }) {
   const sectionRef = useRef(null)
   const rowRef = useRef(null)
   const [expanded, setExpanded] = useState(false)
   const [perRow, setPerRow] = useState(Infinity)
   const { showTip, hideTip, tooltip } = useIconStripTooltip(sectionRef, rowRef)
+  const { rowProps, rollToStart } = useIconStripScroll(rowRef, { expanded })
 
   useLayoutEffect(() => {
     const row = rowRef.current
@@ -87,7 +90,11 @@ export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, 
             expanded={expanded}
             controls="project-artifacts-strip"
             itemsLabel="artifacts"
-            onToggle={() => { hideTip(); setExpanded(value => !value) }}
+            onToggle={() => {
+              hideTip()
+              if (expanded) setExpanded(false)
+              else rollToStart(() => setExpanded(true))
+            }}
           />
         )}
       </div>
@@ -96,11 +103,13 @@ export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, 
         ref={rowRef}
         className={`icon-strip__grid icon-strip__grid--${expanded ? 'expanded' : 'row'}`}
         onScroll={expanded ? undefined : () => { hideTip(); updateIconStripEdges(rowRef.current) }}
+        {...rowProps}
       >
         {artifacts.map(artifact => (
           <li key={artifact.id}>
             <ArtifactTile
               artifact={artifact}
+              template={template}
               active={String(artifact.id) === activeId}
               onOpen={onOpen}
               showTip={showTip}

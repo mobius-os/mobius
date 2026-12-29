@@ -37,13 +37,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 
 from app import models
 from app.config import get_settings
 from app.deps import get_owner_or_app_with_filesystem_access, reject_cross_site
 from app.path_utils import has_overlong_segment, validate_path_within_base
+from app.storage_io import read_capped_body
 
 router = APIRouter(prefix="/api/fs", tags=["fs"])
 
@@ -481,6 +482,7 @@ def fs_read(
   path: str = Query(..., description="path relative to the FS root"),
   meta: int = Query(0, description="1 = return metadata only, no body"),
   head: int = Query(0, description="1 = peek the top of an oversized text file"),
+  raw: int = Query(0, description="1 = the file's exact bytes, for a download"),
   _owner: models.Owner = Depends(get_owner_or_app_with_filesystem_access),
 ):
   """Read a single file.
@@ -488,11 +490,14 @@ def fs_read(
   Text ≤256 KB is returned inline; larger text + binaries stream. Over the
   5 MB cap → 413. `?meta=1` returns size/mime/is_binary/writable without the
   body so the UI can avoid auto-loading a big log or a binary, and know
-  whether to offer editing. `?head=1` on a text file over the cap returns the
+  whether to offer editing; `downloadable` says whether the file is within
+  the cap, so the UI offers only a download this reader can serve. `?head=1` on a text file over the cap returns the
   first 256 KB (utf-8, errors replaced) as text with `X-Mobius-Truncated: 1`
   and `X-Mobius-Total-Size` headers, so the UI can peek the top of a big log
   instead of refusing it; on a file within the cap `head` changes nothing, and
-  a binary over the cap still 413s (no partial binary)."""
+  a binary over the cap still 413s (no partial binary). `?raw=1` streams any
+  file within the cap byte for byte: the inline text path decodes and
+  normalizes line endings for display, which a download must not do."""
   root = _fs_root()
   resolved = _resolve(path, root)
   if _is_denied(resolved, root):
@@ -506,6 +511,7 @@ def fs_read(
   if meta:
     return {"name": resolved.name, "size": size, "mime_type": mime,
             "is_binary": is_binary, "writable": _is_writable(resolved),
+            "downloadable": size <= _READ_MAX,
             "modified_at": datetime.datetime.fromtimestamp(
               resolved.stat().st_mtime, tz=datetime.timezone.utc
             ).isoformat().replace("+00:00", "Z")}
@@ -530,7 +536,7 @@ def fs_read(
       detail=f"File too large to preview ({size // 1024} KB > "
              f"{_READ_MAX // 1024} KB cap). Open it via the agent.",
     )
-  if is_binary:
+  if is_binary or raw:
     return FileResponse(resolved, media_type=mime or "application/octet-stream")
   if size <= _INLINE_READ_MAX:
     try:
@@ -561,11 +567,24 @@ def _is_writable(resolved: Path) -> bool:
   return parent.exists() and os.access(parent, os.W_OK)
 
 
+async def _text_to_write(
+  request: Request,
+  _owner: models.Owner = Depends(get_owner_or_app_with_filesystem_access),
+) -> bytes:
+  """The file's new text, read only once the caller is known: a ``Body``
+  parameter would be read before the login, for anyone."""
+  body = await read_capped_body(request, _WRITE_MAX, too_large="File too large to write.")
+  try:
+    body.decode("utf-8")
+  except UnicodeDecodeError as exc:
+    raise HTTPException(status_code=422, detail="The file must be UTF-8 text.") from exc
+  return body
+
+
 @router.put("/write", dependencies=[Depends(reject_cross_site)])
 def fs_write(
   path: str = Query(..., description="path relative to the data dir"),
-  content: str = Body(..., media_type="text/plain"),
-  _owner: models.Owner = Depends(get_owner_or_app_with_filesystem_access),
+  data: bytes = Depends(_text_to_write),
 ):
   """Write (create or overwrite) a TEXT file under `/data`.
 
@@ -583,9 +602,6 @@ def fs_write(
     raise HTTPException(status_code=403, detail="This file is protected.")
   if resolved.is_dir():
     raise HTTPException(status_code=400, detail="Path is a directory.")
-  data = content.encode("utf-8")
-  if len(data) > _WRITE_MAX:
-    raise HTTPException(status_code=413, detail="File too large to write.")
   try:
     resolved.parent.mkdir(parents=True, exist_ok=True)
     tmp = resolved.with_name(resolved.name + ".fswrite.tmp")

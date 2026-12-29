@@ -35,7 +35,12 @@ def _frame_blocks() -> tuple[dict[str, str], dict[str, str]]:
   dark = re.search(r"\n\s*:where\(:root\) \{(.*?)\n\s*\}", html, re.S)
   light = re.search(r':where\(:root\[data-theme="light"\]\) \{(.*?)\}', html, re.S)
   assert dark and light
-  frame_dark = {k: v for k, v in _vars(dark.group(1)).items() if not k.startswith("--mobius-")}
+  # The --m- shape, space and type tokens beside the palette mirror
+  # src/index.css, and scripts/check-app-frame-tokens.mjs compares those.
+  frame_dark = {
+    k: v for k, v in _vars(dark.group(1)).items()
+    if not k.startswith(("--mobius-", "--m-"))
+  }
   return frame_dark, _vars(light.group(1))
 
 
@@ -424,7 +429,18 @@ def _composed_states():
   model_selected_hover = _rule("components/ui/ModelOption.css", ".model-option--selected:hover")
   queued_row = _rule(chat, ".queued__row--in-composer")
   queued_label = _rule(chat, ".queued__in-composer")
-  nudge = _rule("components/ChatView/ChatView.css", ".chat__question-nudge,\n.chat__resume-nudge")
+  # The question nudge wears the composer's shared glass, whose pigment is
+  # declared on the foot; the resume nudge keeps its own accent-tinted fill.
+  nudge = _rule(chat, ".chat__question-nudge,\n.chat__resume-nudge")
+  glass_fill = _prop(_rule(chat, ".chat__pill,\n.chat__plus,\n.chat__question-nudge,\n.chat__jump-latest::before"),
+                     "background-color")
+  m = re.fullmatch(r"var\((--[\w-]+)\)", glass_fill)
+  assert m, f"question nudge fill is not one foot variable: {glass_fill}"
+  question_fill = _prop(_rule(chat, ".chat__foot"), m.group(1))
+  question_hover = _rule(chat, ".chat__question-nudge:hover")
+  # Its own rule, not the shared layout rule whose list it ends.
+  resume = re.search(r"\}\s*\.chat__resume-nudge\s*\{([^}]*)\}", (SRC / chat).read_text(encoding="utf-8")).group(1)
+  resume_hover = _rule(chat, ".chat__resume-nudge:hover")
   receipt = _rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt")
   reveal = _rule("components/ChatView/SecureInputCard.css", ".secure-card--reveal .secure-card__receipt")
   qcard = _rule("components/ChatView/QuestionCard.css", ".qcard")
@@ -441,6 +457,14 @@ def _composed_states():
   share_primary = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
   peer_kind = _rule(chat, ".chat__peer-kind--request,\n.chat__peer-kind--finding,\n.chat__peer-kind--handoff")
   suggested = _rule("components/ChatView/SharedFolderUploadPrompt.css", ".upload-folder-prompt__share")
+  # The Brain menu is the composer's glass made opaque (declared on the foot);
+  # a hovered row darkens over it, and its grey second line darkens with it.
+  menu_panel = _prop(_rule(chat, ".chat__foot"), "--composer-panel")
+  menu = _rule(chat, ".composer-popover")
+  menu_hover = _prop(menu, "--composer-popover-hover").replace("var(--composer-panel)", menu_panel)
+  assert "var(--composer-popover-sub-hover)" in _rule(chat, ".composer-popover__row:hover .composer-popover__row-sub")
+  assert "var(--composer-popover-sub-hover)" in _rule(
+    chat, ".composer-popover .model-option:not(.model-option--selected):hover .model-option__sub")
   badges = [
     (f"app-block {tone} badge", _rule("components/ChatView/markdown/AppBlock.css", f".md-app-block__badge.is-{tone}"))
     for tone in ("success", "attention", "danger", "accent")
@@ -454,9 +478,12 @@ def _composed_states():
     ("resting tab", _prop(_rule("components/Shell/Shell.css", ".shell__tab-open"), "color"),
      "transparent", "var(--bg)"),
     # The selected row is a bold title on the selected-tab fill.
-    ("active drawer row", _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "color"),
-     _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "background"), "var(--bg)"),
-    ("question nudge at rest", _prop(nudge, "color"), _prop(nudge, "background"), "var(--bg)"),
+    ("active drawer row", _prop(_rule("components/Drawer/Drawer.css", ".drawer__item:is(.drawer__item--active, [data-menu-open])"), "color"),
+     _prop(_rule("components/Drawer/Drawer.css", ".drawer__item:is(.drawer__item--active, [data-menu-open])"), "background"), "var(--bg)"),
+    ("question nudge at rest", _prop(nudge, "color"), question_fill, "var(--bg)"),
+    ("question nudge hover", _prop(nudge, "color"), _prop(question_hover, "background-color"), "var(--bg)"),
+    ("resume nudge at rest", _prop(nudge, "color"), _prop(resume, "background"), "var(--bg)"),
+    ("resume nudge hover", _prop(resume_hover, "color"), _prop(resume_hover, "background"), "var(--bg)"),
     ("secure receipt (green)",
      _prop(_rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt strong"), "color"),
      _prop(receipt, "background"), "var(--surface)"),
@@ -514,6 +541,8 @@ def _composed_states():
     ("peer note kind tag", _prop(peer_kind, "color"), _prop(peer_kind, "background"), "var(--surface)"),
     ("update badge", _prop(update_badge, "color"), _prop(update_badge, "background"), "var(--bg)"),
     ("suggested upload choice", "var(--text)", _prop(suggested, "background"), "var(--surface)"),
+    ("Brain menu row subtitle", _prop(_rule(chat, ".composer-popover__row-sub"), "color"), "transparent", menu_panel),
+    ("hovered Brain menu row or model subtitle", _prop(menu, "--composer-popover-sub-hover"), menu_hover, menu_panel),
   ]
 
 
@@ -530,3 +559,22 @@ def test_composed_states_read_at_4_5_on_their_real_backgrounds(mode):
     if ratio < 4.5:
       failures.append(f"{label}: {text} on {surface} = {ratio:.2f}")
   assert not failures, f"{mode}: " + "; ".join(failures)
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+def test_an_attached_card_keeps_a_visible_edge_in_the_see_through_field(mode):
+  """A file or image card's fill nearly matches the field's, so its edge carries its outline.
+
+  The edge is drawn from the text colour and must stand out from the field more
+  clearly than the theme's --border-light hairline would, and by at least 1.2:1.
+  A failed upload keeps its danger edge instead (see the selector)."""
+  palette = _shipped(mode)
+  chat = "components/ChatView/ChatView.css"
+  field = _over(_eval_color(_prop(_rule("index.css", ".drawer, .chat__input-row"), "--composer-fill"), palette),
+                _eval_color("var(--bg)", palette))
+  edge = _over(_eval_color(_prop(_rule(chat, ".chat__pill .chat__attach-card:not(.chat__attach-card--error)"), "border-color"), palette),
+               _eval_color(field, palette))
+  hairline = _over(_eval_color("var(--border-light)", palette), _eval_color(field, palette))
+  ratio = _contrast(edge, field)
+  assert ratio > _contrast(hairline, field), f"{mode}: the edge reads no better than --border-light"
+  assert ratio >= 1.2, f"{mode}: card edge {edge} on field {field} = {ratio:.2f}"

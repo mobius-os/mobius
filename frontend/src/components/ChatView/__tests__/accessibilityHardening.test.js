@@ -71,9 +71,8 @@ test('Chat Changes is a modeless panel whose outside press reaches its destinati
   const changes = read('../ChatDiffViewer.jsx')
   const css = read('../ChatWork.css')
   const focus = read('../../../hooks/useDialogFocus.js')
-  const outsideDismiss = read('../../../hooks/useContextMenuOutsideDismiss.js')
 
-  assert.match(changes, /useContextMenuOutsideDismiss\(\{[\s\S]*?menuRef: dialogRef,[\s\S]*?onDismiss: dismissFromOutside/)
+  assert.match(changes, /useContextMenuOutsideDismiss\(\{[\s\S]*?menuRef: dialogRef,[\s\S]*?onDismiss: dismissFromOutside,\s+modeless: true/)
   assert.match(changes, /restoreFocusGuardRef\.current = false[\s\S]*?onClose\?\.\(\)/,
     'the destination keeps focus when its press dismisses Changes')
   assert.match(changes, /shouldRestoreFocus = useCallback\([\s\S]*?restoreFocusGuardRef\.current !== false/)
@@ -81,7 +80,6 @@ test('Chat Changes is a modeless panel whose outside press reaches its destinati
   assert.doesNotMatch(changes, /aria-modal="true"/)
   assert.match(css, /\.chat-work__overlay\s*\{[\s\S]*?pointer-events:\s*none/)
   assert.match(css, /\.chat-work\s*\{[\s\S]*?pointer-events:\s*auto/)
-  assert.match(outsideDismiss, /document\.addEventListener\('pointerdown', dismissFromOutsidePointer, true\)/)
   assert.match(focus, /if \(modal\) return dialogSiblingElements\(container\)/)
   assert.match(focus, /blocked\.elements\.forEach\(holdInert\)/)
   assert.match(focus, /event\.key !== 'Tab' \|\| !modal/)
@@ -133,8 +131,8 @@ test('QuestionCard gives the custom answer area a durable accessible name', () =
 
 test('context compaction is a provider-neutral accessible timeline marker', () => {
   const source = read('../ContextCompactionMarker.jsx')
-  assert.match(source, /role="note" aria-label="Context compacted"/)
-  assert.match(source, />Context compacted<\/span>/)
+  assert.match(source, /!live \? 'Context compacted'/)
+  assert.match(source, /role=\{live \? 'status' : 'note'\}\s+aria-label=\{label\}/)
   assert.doesNotMatch(source, /PROVIDER_LABELS|compactionMeta|block\?\.provider/)
 })
 

@@ -17,7 +17,9 @@ function memoryStorage() {
 }
 globalThis.window = new EventTarget()
 globalThis.localStorage = memoryStorage()
-const { typingCopies, leftTyping, forgetLeftTyping, onLeftTyping } = await import('../typingCopies.js')
+const {
+  typingCopies, leftTyping, forgetLeftTyping, onLeftTyping, guestTyping, guestTypingScope,
+} = await import('../typingCopies.js')
 const { clearOwnerDraftStorage } = await import('../ownerDraftStorage.js')
 
 beforeEach(() => {
@@ -121,4 +123,33 @@ test('forgetting what was offered spares newer text under the same key, and tell
   window.dispatchEvent(Object.assign(new Event('storage'), { key: copy.key }))
   stop()
   assert.equal(heard, 3)
+})
+
+// Last: a page that begins a guest's session never goes back to the owner's.
+test('a link guest’s typing is kept for their own membership, through a renewed pass and the page going', async () => {
+  const { beginEphemeralAuth, setEphemeralAuthSession } = await import('../../api/client.js')
+  const { memberFileSource } = await import('../projectMembership.js')
+  assert.equal(memberFileSource('p1', 'maintainer', 'kim').typingScope, undefined, 'a member in their own Möbius keeps the project’s')
+  beginEphemeralAuth()
+  setEphemeralAuthSession('kims-pass', null)
+  const scope = memberFileSource('p1', 'maintainer', 'kim').typingScope
+  assert.equal(scope, guestTypingScope('p1', 'kim'))
+  const copies = typingCopies(scope)
+  copies.note('a.txt', 'one')
+  setEphemeralAuthSession('kims-renewed-pass', null)
+  copies.note('a.txt', 'one two')
+  assert.deepEqual(guestTyping('p1', 'kim').map(({ path, text }) => [path, text]), [['a.txt', 'one two']])
+  copies.close()
+  assert.deepEqual(left(scope), ['one two'])
+  assert.deepEqual(left('p1'), [], 'never offered to the owner in the same browser')
+  assert.deepEqual(guestTyping('p1', 'sam'), [])
+  assert.deepEqual(guestTyping('p2'), [])
+  assert.deepEqual(guestTyping('p1').map(copy => copy.text), ['one two'])
+})
+
+test('before a guest’s membership is known, nothing is kept', () => {
+  const copies = typingCopies(guestTypingScope('p1', ''))
+  copies.note('a.txt', 'one')
+  copies.close()
+  assert.equal(localStorage.length, 1) // the token
 })

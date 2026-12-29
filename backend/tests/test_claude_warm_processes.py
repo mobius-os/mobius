@@ -548,12 +548,11 @@ async def test_restart_drain_closes_kept_processes(warm, tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_turn_ending_while_admission_is_closed_keeps_nothing(warm, tmp_path):
-  lease = registry.acquire_idle_admission_lease()
-  assert lease is not None
+  registry.close_admission()
   try:
     await _turn(tmp_path, session_id=None)
   finally:
-    registry.release_admission_lease(lease)
+    registry._admission_closed = False
   [client] = warm.clients
   assert client.disconnected and warm.pool.parked_chat_ids() == []
 

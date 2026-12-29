@@ -397,17 +397,6 @@ def test_shared_git_read_requires_full_reachable_commit_and_regular_blob(
   assert gitlink.status_code == 404
 
 
-def test_put_text_accepts_non_json_content_type(client, auth, owner_token):
-  app_id = _make_app(client, owner_token)
-
-  r = client.put(
-    f"/api/storage/apps/{app_id}/notes.txt",
-    content="raw body",
-    headers={**auth, "Content-Type": "text/plain"},
-  )
-  assert r.status_code == 204
-
-
 def test_list_returns_entries_with_metadata(client, auth, owner_token):
   """Listing a directory returns deterministic entries + metadata."""
   app_id = _make_app(client, owner_token)

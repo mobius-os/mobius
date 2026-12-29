@@ -1,18 +1,9 @@
-const TRUNCATE_AT = 80
-
-// One-line preview for a queued message. A cut that would land between the
-// two UTF-16 halves of an emoji backs off one unit, so the preview never ends
-// in a lone surrogate (rendered as a replacement glyph).
+// The one line a queued message shows while closed: its first line with text.
+// The row cuts it to its own width; `multiline` says more follows below it.
 export function queuedPreview(text) {
-  const firstLine = text.split('\n')[0]
-  const multiline = text.includes('\n')
-  const needsTruncation = text.length > TRUNCATE_AT || multiline
-  if (firstLine.length <= TRUNCATE_AT) {
-    return { preview: firstLine + (multiline ? ' …' : ''), needsTruncation }
-  }
-  const splitsPair = /[\uD800-\uDBFF]/.test(firstLine[TRUNCATE_AT - 1])
-  const end = splitsPair ? TRUNCATE_AT - 1 : TRUNCATE_AT
-  return { preview: `${firstLine.slice(0, end)}…`, needsTruncation }
+  const [firstLine = '', ...rest] = text.trim().split('\n')
+  const multiline = rest.length > 0
+  return { preview: firstLine + (multiline ? ' …' : ''), multiline }
 }
 
 // Names a message's attached files: the first name, plus how many more. A

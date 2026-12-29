@@ -10,6 +10,8 @@
 export const SETTINGS_SECTIONS = Object.freeze([
   'ai-providers',
   'background-agents',
+  // Colors and layout, and "Let the agent change Möbius itself".
+  'customization',
   'github',
   // Accounts › Google: Gmail, Calendar and Drive (connection_managers).
   'google',
@@ -20,6 +22,8 @@ export const SETTINGS_SECTIONS = Object.freeze([
   // trial and Möbius models).
   'mobius-account',
   'mobius-models',
+  // Möbius's own updates. Apps ask `runtimeFeatures.settingsUpdates` first.
+  'updates',
 ])
 
 /** The sub-page a section id opens, or null for a section on the overview. */

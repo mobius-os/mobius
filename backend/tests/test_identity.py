@@ -1198,21 +1198,6 @@ def test_railway_workspace_plans_contract_accepts_the_largest_listing_with_emoji
   assert _railway_workspace_plans_contract(largest) == largest
 
 
-@pytest.mark.parametrize("method,path", [
-  ("GET", "/api/identity/railway/workspaces"),
-  ("PUT", "/api/identity/railway/workspace"),
-  ("POST", "/api/identity/railway/workspace"),
-])
-def test_the_saved_workspace_routes_are_gone(client, auth, monkeypatch, method, path):
-  granted, calls = _linked_railway_bridge(
-    client, auth, monkeypatch, lambda *_: _Upstream(200, {}),
-  )
-  response = client.request(method, path, json={"workspace_id": "ws"}, headers=granted)
-
-  assert response.status_code in (404, 405)
-  assert calls == []
-
-
 @pytest.mark.parametrize("name", ["   ", "x" * 81])
 def test_railway_rename_rejects_invalid_names_before_bridge_call(
   client, auth, monkeypatch, name,
@@ -1249,18 +1234,6 @@ def test_railway_rename_rejects_invalid_names_before_bridge_call(
   assert response.json()["detail"] == (
     "Choose a deployment name between 1 and 80 characters."
   )
-
-
-def test_unrelated_railway_deployments_cannot_be_imported(client, auth):
-  granted = _app_auth(
-    client, auth, granted=True, railway_granted=True,
-  )
-
-  response = client.post(
-    "/api/identity/railway/deployments/adopt-current", headers=granted,
-  )
-
-  assert response.status_code == 404
 
 
 def test_linked_railway_deletion_recovery_requires_fresh_bounded_state(

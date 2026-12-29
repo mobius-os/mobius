@@ -273,12 +273,17 @@ _OWNER_HELPER_REFUSALS = {
   "helper_stopped": "This helper was stopped. Ask its parent chat to start a new one.",
   "helper_cannot_resume": "This helper can't continue. Ask its parent chat to start a new one.",
   "parent_helper_stopped": (
-    "The helper that started this one was stopped. Resume that helper's chat "
-    "first, then message this one."
+    "The helper that started this one was stopped. Open that helper from the "
+    "parent chat and resume it first, then message this one."
   ),
   "helper_awaiting_parent": (
     "This helper is waiting for its parent chat to answer a question. "
     "Message it once that is answered, or stop it."
+  ),
+  "project_shared": (
+    "This helper started before the project was shared, so its result can't "
+    "go to its parent chat. Message it once the project is private and "
+    "trusted again."
   ),
   "followup_owner_unavailable": (
     "This helper's original work has ended, so a new result would have "
@@ -954,28 +959,19 @@ def _steered_response(
   chat_id: str,
   pending_messages: list[dict],
   pending_revision: int,
-  *,
-  cut_deferred: bool = False,
 ) -> JSONResponse:
   """202 for a message steered into the live turn.
 
-  The live handle has admitted the durable row via `steer()`. Where the message
-  lives right now depends on whether its transcript cut has settled, and
-  `cut_deferred` states which:
-
-  Both providers now return ``cut_deferred=True``: admission is complete, but
-  the row remains in ``pending_messages`` until the live handle receives its
-  provider acknowledgement and publishes the authoritative
-  ``steered_into_turn`` cut. This keeps provider I/O outside the route's queue
-  lock while preserving an exactly-once durable reserve.
+  The live handle has admitted the durable row via `steer()`. The row remains
+  in ``pending_messages`` until the handle receives its provider acknowledgement
+  and publishes the authoritative ``steered_into_turn`` cut. This keeps provider
+  I/O outside the route's queue lock while preserving an exactly-once durable
+  reserve.
   """
-  payload = {
+  return JSONResponse(status_code=202, content={
     "status": "steered", "chat_id": chat_id,
     "pending_messages": pending_messages, "pending_revision": pending_revision,
-  }
-  if cut_deferred:
-    payload["cut_deferred"] = True
-  return JSONResponse(status_code=202, content=payload)
+  })
 
 
 def _not_steered_response(chat_id: str) -> JSONResponse:
@@ -1744,6 +1740,8 @@ async def _send_message_locked(
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
         steer_content = reserved.get("content", "")
+      from app.room_files import steered_into_room
+      steer_content = steered_into_room(db, chat_id, user_msgs, steer_content)
       if body._helper_owner_message:
         # The provider's copy puts the owner's words in the owner block.
         steer_content = owner_message_for_helper(steer_content)
@@ -1785,7 +1783,6 @@ async def _send_message_locked(
         # through this deferred window.
         return _steered_response(
           chat_id, list(chat.pending_messages or []), chat.pending_revision,
-          cut_deferred=True,
         )
       if body.force_steer:
         return _not_steered_response(chat_id)

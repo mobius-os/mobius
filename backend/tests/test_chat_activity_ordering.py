@@ -24,15 +24,15 @@ def test_steered_message_advances_drawer_recency(db):
   result = get_writer().submit(AppendSteeredUserMessage(
     chat_id=chat.id,
     run_token="steer-recency-run",
-    user_msg={
+    user_msgs=[{
       "role": "user",
       "content": "change course",
       "ts": 3,
       "cid": "steer-recency-cid",
-    },
+    }],
   )).result(timeout=5)
 
-  assert result["stored"]["content"] == "change course"
+  assert result["stored_messages"][-1]["content"] == "change course"
   db.expire_all()
   persisted = db.query(models.Chat).filter(models.Chat.id == chat.id).one()
   assert persisted.activity_at.replace(tzinfo=UTC) > old_activity

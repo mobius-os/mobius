@@ -1,0 +1,10 @@
+/* A fold in a diff: one quiet row between its lines, in the viewer's own
+   colours (DiffView/styles.js). */
+.diff-gap { display: flex; align-items: stretch; min-width: 0; color: var(--muted); background: var(--surface-2); font: 12px/1.4 var(--font); }
+.diff-view__hunk + .diff-view__hunk .diff-gap { border-top: 0; }
+.diff-gap__label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 12px; }
+.diff-gap button { border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.diff-gap__step { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 12px; }
+.diff-gap button:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+@media (hover: hover) { .diff-gap button:hover { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); } }
+@media (hover: none) { .diff-gap__label { min-height: 40px; } .diff-gap__step { min-width: 44px; justify-content: center; } }

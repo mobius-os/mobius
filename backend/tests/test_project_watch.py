@@ -104,3 +104,62 @@ def test_a_turns_first_edit_is_announced_however_its_timing_falls(client, auth, 
     assert project_watch.look(project_id, chat_id) is False  # now there is a baseline
   finally:
     project_watch.reset_for_tests()
+
+
+def test_an_incomplete_look_refreshes_screens_and_keeps_the_last_baseline(client, auth, db, monkeypatch):
+  from app import project_builders
+  project_watch.reset_for_tests()
+  project_id = client.post("/api/projects", headers=auth, json={"name": "Partial", "template_id": "blank"}).json()["id"]
+  chat_id = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  root = _project_root(db.get(models.Project, project_id))
+  assert project_watch.look(project_id, chat_id) is True
+  assert project_watch.look(project_id, chat_id) is False
+
+  # A folder the scan cannot read hides nothing: an edit may be in the files.
+  (root / "notes.md").write_text("edited while a folder was unreadable\n")
+  scan = project_builders.source_fingerprint
+  with monkeypatch.context() as patch:
+    patch.setattr(project_builders, "source_fingerprint", lambda _root: None)
+    assert project_watch.look(project_id, chat_id) is True
+    assert project_watch.look(project_id, chat_id) is True
+  # The next complete look compares with the last complete one, not with
+  # nothing: the edit it sees is recorded, and then nothing new.
+  assert scan(root) is not None
+  assert project_watch.look(project_id, chat_id) is True
+  assert project_watch.look(project_id, chat_id) is False
+
+  db.expire_all()
+  rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
+  assert len(rows) == 4
+  project_watch.reset_for_tests()
+
+
+def test_a_complete_look_after_an_incomplete_one_tells_screens_once(client, auth, db, monkeypatch):
+  # Results read while the tree could not be scanned say their freshness is
+  # unknown; a scan that works again, with no file edited, must still reach
+  # those screens once, and a recovery that failed to record stays owed.
+  from app import project_builders
+  project_watch.reset_for_tests()
+  project_id = client.post("/api/projects", headers=auth, json={"name": "Recover", "template_id": "blank"}).json()["id"]
+  chat_id = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  assert project_watch.look(project_id, chat_id) is True
+  assert project_watch.look(project_id, chat_id) is False
+
+  with monkeypatch.context() as patch:
+    patch.setattr(project_builders, "source_fingerprint", lambda _root: None)
+    assert project_watch.look(project_id, chat_id) is True
+
+  def fail(*args, **kwargs):
+    raise OSError("write failed")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(type(db), "commit", fail)
+    with pytest.raises(OSError, match="write failed"):
+      project_watch.look(project_id, chat_id)
+  assert project_watch.look(project_id, chat_id) is True  # the files match the baseline
+  assert project_watch.look(project_id, chat_id) is False
+
+  db.expire_all()
+  rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
+  assert len(rows) == 3
+  project_watch.reset_for_tests()

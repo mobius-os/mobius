@@ -21,7 +21,9 @@ function LineNumber({ value }) {
   )
 }
 
-export default function DiffView({ file }) {
+// `hunkHeader(hunk)` draws what stands between hunks instead of Git's own
+// "@@" line; a null draws nothing.
+export default function DiffView({ file, hunkHeader = null }) {
   if (!file) return null
   if (file.binary) {
     return (
@@ -50,10 +52,12 @@ export default function DiffView({ file }) {
       <div className="diff-view__content">
         {hunks.map((hunk, hunkIndex) => (
           <div className="diff-view__hunk" key={`${hunk.header}-${hunkIndex}`}>
-            <div className="diff-view__hunk-header">
-              <span className="diff-view__hunk-gutter" aria-hidden="true" />
-              <code>{hunk.header}</code>
-            </div>
+            {hunkHeader ? hunkHeader(hunk) : (
+              <div className="diff-view__hunk-header">
+                <span className="diff-view__hunk-gutter" aria-hidden="true" />
+                <code>{hunk.header}</code>
+              </div>
+            )}
             {/* Guarded like file.hunks above. The canonical parser always emits
                 lines, so the platform suite can never catch a producer that does
                 not — and in a mini-app frame an exception here is a frame-error

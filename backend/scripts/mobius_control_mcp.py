@@ -73,6 +73,7 @@ SEND_AGENT_MESSAGE_TOOL = _CONTRACT.SEND_AGENT_MESSAGE_TOOL
 CLAIM_AGENT_WORK_TOOL = _CONTRACT.CLAIM_AGENT_WORK_TOOL
 FINISH_AGENT_WORK_TOOL = _CONTRACT.FINISH_AGENT_WORK_TOOL
 NOTIFY_OWNER_TOOL = _CONTRACT.NOTIFY_OWNER_TOOL
+REMEMBER_FOR_PROJECT_TOOL = _CONTRACT.REMEMBER_FOR_PROJECT_TOOL
 OPEN_ITEM_TOOL = _CONTRACT.OPEN_ITEM_TOOL
 OWNER_INPUT_TOOL = _CONTRACT.OWNER_INPUT_TOOL
 LIST_APPS_TOOL = _CONTRACT.LIST_APPS_TOOL
@@ -456,6 +457,7 @@ def _available_tool_names() -> tuple[str, ...]:
   return _PLATFORM_TOOLS.expected_control_tool_names(
     top_level=_offered_as_owner(),
     coordination_enabled=_run_environ().get("MOBIUS_COORDINATION_ENABLED") != "0",
+    in_project=bool(_run_environ().get(_PLATFORM_TOOLS.PROJECT_ENV)),
     app_agent_tools=_app_agent_tools(),
     app_tools_on_demand=_run_environ().get(_PLATFORM_TOOLS.APP_TOOLS_ON_DEMAND_ENV) == "1",
   )
@@ -1508,6 +1510,21 @@ def _call_notify_owner(arguments: dict[str, Any]) -> str:
   return f"Sent. Tapping it opens {payload['target']}."
 
 
+def _call_remember_for_project(arguments: dict[str, Any]) -> str:
+  saved = _agent_api_call("POST", "/api/agent/project-facts", {"fact": arguments["fact"]})
+  answer = (
+    "Saved for this project. Its other chats see it from their next message, "
+    "and it is filed into the project's notes overnight."
+  )
+  if saved["changed"]:
+    answer += (
+      f" What looked like a key was taken out: {saved['saved']!r}. If it was no secret "
+      "but a link, an id or a long path, write it in a project file and save a fact "
+      "that names the file."
+    )
+  return answer
+
+
 class _PageText(HTMLParser):
   """Readable text of an HTML page, with each link's address kept beside it."""
 
@@ -1626,23 +1643,42 @@ def _app_repository(app: dict[str, Any]) -> str:
   return "/".join(root.repository) if root else ""
 
 
+# Social was installed from here before it moved; its manifest does not say so.
+_MOVED_APPS = {"mobius-os/app-social": "hamzamerzic/app-social"}
+# Every version of the App Store opens Workout by its old id; older ones know no other.
+_STORE_PAGE_IDS = {"mobius-os/app-workout": "gym"}
+
+
 def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-  """The official apps the installed App Store lists, from its own catalog."""
-  installed = {_app_repository(app): app["id"] for app in apps}
+  """Möbius's own apps, as the Store's server lists them.
+
+  A search for the publisher finds them all; the verified repository says which are ours.
+  """
+  installed = {repo: app["id"] for app in apps if (repo := _app_repository(app))}
   store = installed.get("mobius-os/app-store")
   if store is None:
     raise RuntimeError("the App Store is not installed")
-  catalog = _agent_api_json("GET", f"/api/apps/{store}/source/file?path=catalog.json", timeout=30)
-  return [
-    {
-      "name": app["name"], "description": app["description"],
-      "installed": any(
-        repo.lower() in installed for repo in (app["repo"], *app.get("previous_repositories", []))
-      ),
-      "store_page": f"/shell/?app={store}&intent=app:{app['id']}",
-    }
-    for app in json.loads(catalog["content"])["apps"]
-  ]
+  official = []
+  offset = 0
+  while offset is not None:
+    page = _agent_api_json(
+      "GET", f"/api/community/apps?q=mobius-os&limit=100&offset={offset}", timeout=60,
+    )
+    for app in page["items"]:
+      repo, manifest = app["repository"].lower(), app["manifest"]
+      if not repo.startswith("mobius-os/"):
+        continue
+      previous = _MOVED_APPS.get(repo) or _app_repository({"manifest_url": manifest.get("previous_manifest_url")})
+      official.append({
+        "name": manifest["name"],
+        "description": (manifest.get("store") or {}).get("description") or manifest["description"],
+        "installed": repo in installed or previous in installed,
+        "store_page": f"/shell/?app={store}&intent=app:{_STORE_PAGE_IDS.get(repo, manifest['id'])}",
+      })
+    offset = page.get("next_offset")
+  if not official:
+    raise RuntimeError("the App Store lists no official apps right now")
+  return official
 
 
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1974,6 +2010,7 @@ _TOOL_HANDLERS = {
   CLAIM_AGENT_WORK_TOOL: _call_claim_agent_work,
   FINISH_AGENT_WORK_TOOL: _call_finish_agent_work,
   NOTIFY_OWNER_TOOL: _call_notify_owner,
+  REMEMBER_FOR_PROJECT_TOOL: _call_remember_for_project,
   OPEN_PAGE_TOOL: _call_open_page,
   APP_SCREENSHOT_TOOL: _call_app_screenshot,
   REQUEST_DELETION_CONFIRMATION_TOOL: _call_request_deletion_confirmation,

@@ -1,8 +1,122 @@
 import logging
+import os
 import signal
+import subprocess
+import sys
 from uuid import uuid4
 
-from app import process_groups
+import pytest
+
+from app import local_metrics, process_groups
+
+
+@pytest.fixture(autouse=True)
+def cpu_quota(monkeypatch):
+  """No quota unless a test sets one: some tests name made-up process ids,
+  which must never reach a real process's processor settings."""
+  def set_quota(cores):
+    monkeypatch.setattr(local_metrics, "cpu_quota_cores", lambda: cores)
+    process_groups.agent_cpus.cache_clear()
+
+  set_quota(None)
+  yield set_quota
+  process_groups.agent_cpus.cache_clear()
+
+
+def test_agents_leave_one_core_of_the_quota_to_the_server(cpu_quota, monkeypatch):
+  monkeypatch.setattr(process_groups.os, "sched_getaffinity", lambda _pid: set(range(48)))
+
+  sizes = {}
+  for quota in (8.0, 4.0, 2.0, 1.5):
+    cpu_quota(quota)
+    sizes[quota] = len(process_groups.agent_cpus())
+
+  assert sizes == {8.0: 7, 4.0: 3, 2.0: 1, 1.5: 1}
+
+
+def test_agents_share_one_processor_set(cpu_quota, monkeypatch):
+  """Separate sets would add up past the quota and starve the server again."""
+  monkeypatch.setattr(process_groups.os, "sched_getaffinity", lambda _pid: set(range(48)))
+  cpu_quota(4.0)
+
+  assert process_groups.agent_cpus() == process_groups.agent_cpus()
+
+
+@pytest.mark.parametrize("quota", [None, 1.0, 0.5])
+def test_agents_are_unrestricted_when_there_is_no_core_to_spare(cpu_quota, quota):
+  """Tying them to one processor would slow them and free nothing."""
+  cpu_quota(quota)
+
+  assert process_groups.agent_cpus() is None
+
+
+@pytest.mark.skipif(
+  not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2,
+  reason="needs two processors whose use Linux can limit",
+)
+def test_a_command_started_by_any_agent_thread_stays_on_the_background_processors(cpu_quota):
+  """The limit is kept per thread, and a command inherits its starter's."""
+  cpu_quota(2.0)
+  agent = subprocess.Popen(
+    [sys.executable, "-c", (
+      "import subprocess, sys, threading\n"
+      "go = threading.Event()\n"
+      "worker = threading.Thread(target=lambda: (go.wait(), subprocess.run(['nproc'])))\n"
+      "worker.start()\n"
+      "print('ready', flush=True)\n"
+      "sys.stdin.readline()\n"
+      "go.set()\n"
+      "worker.join()\n"
+    )],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True,
+  )
+  try:
+    assert agent.stdout.readline() == "ready\n"
+    assert process_groups.lower_process_group_priority(
+      agent.pid, logger=logging.getLogger(__name__), label="test",
+    ) is True
+    output, _ = agent.communicate("go\n", timeout=20)
+    assert output == "1\n"
+  finally:
+    agent.kill()
+    agent.wait()
+
+
+@pytest.mark.skipif(
+  not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 3,
+  reason="needs three processors whose use Linux can limit",
+)
+@pytest.mark.parametrize("quota,own,held", [
+  pytest.param(3.0, [1, 2], [1], id="keeps-to-the-processors-both-allow"),
+  pytest.param(2.0, [2], [0], id="takes-the-shared-set-when-none-is-in-both"),
+])
+def test_a_guest_room_already_at_lowest_priority_is_still_held_to_the_shared_set(
+  cpu_quota, monkeypatch, quota, own, held,
+):
+  """A member's room arrives at nice 19 with a limit of its own. The server may
+  not raise that priority, and the refusal must not skip the processor limit."""
+  cpus = sorted(os.sched_getaffinity(0))
+  monkeypatch.setattr(process_groups.random, "sample", lambda pool, count: pool[:count])
+  cpu_quota(quota)
+  room = subprocess.Popen(
+    [sys.executable, "-c", (
+      "import os, sys\n"
+      "os.nice(19)\n"
+      f"os.sched_setaffinity(0, {[cpus[i] for i in own]})\n"
+      "print('ready', flush=True)\n"
+      "sys.stdin.readline()\n"
+    )],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True,
+  )
+  try:
+    assert room.stdout.readline() == "ready\n"
+    process_groups.lower_process_group_priority(
+      room.pid, logger=logging.getLogger(__name__), label="test",
+    )
+    assert os.sched_getaffinity(room.pid) == {cpus[i] for i in held}
+  finally:
+    room.kill()
+    room.wait()
 
 
 def test_isolated_process_group_id_refuses_shared_group(monkeypatch):
@@ -346,10 +460,11 @@ _SLEEP = "import time; time.sleep(60)"
 # ``node``, the runtime's own ``sys.executable`` resolves to that program.
 _RUNTIME = f"""
 import subprocess, sys, time
-command_name, python = sys.argv[1:]
+command_name, python, unmarked = sys.argv[1:]
 mcp = subprocess.Popen(["python3.12", "-c", {_SLEEP!r}], executable=python)
 command = subprocess.Popen(
   [command_name, "-c", {_SLEEP!r}], executable=python, start_new_session=True,
+  env={{"PATH": "/usr/bin"}} if unmarked else None,
 )
 print(mcp.pid, command.pid, flush=True)
 time.sleep(60)
@@ -360,7 +475,7 @@ class _Turn:
   """A runtime launched as ``runtime_name`` plus its MCP server and command."""
 
   def __init__(
-    self, marker, *, runtime_name="node", command_name="npm", own_session=True,
+    self, marker, *, runtime_name="node", command_name="npm", own_session=True, unmarked=False,
   ):
     import os
     import subprocess
@@ -370,14 +485,14 @@ class _Turn:
     # The Codex app-server is the npm ``#!/usr/bin/env node`` wrapper, so its
     # argv[0] is ``node``, not ``codex``.
     self.runtime = subprocess.Popen(
-      [runtime_name, "-c", _RUNTIME, command_name, sys.executable],
+      [runtime_name, "-c", _RUNTIME, command_name, sys.executable, "1" if unmarked else ""],
       executable=sys.executable, env=env, start_new_session=own_session,
       stdout=subprocess.PIPE, text=True,
     )
     self.mcp, self.command = map(int, self.runtime.stdout.readline().split())
     try:
       for pid in self.pids:
-        _await_exec(pid, marker)
+        _await_exec(pid, None if unmarked and pid == self.command else marker)
     except BaseException:
       self.close()
       raise
@@ -496,6 +611,20 @@ def test_storage_stop_spares_a_run_the_owner_continued(monkeypatch):
     assert _alive(continued.command)
   finally:
     continued.close()
+    other.close()
+
+
+@pytest.mark.parametrize("unmarked", [False, True])
+def test_one_rooms_commands_are_stopped_alone_marked_or_not(unmarked):
+  filling = _Turn(f"filling-alone-{uuid4().hex}", command_name="curl", unmarked=unmarked)
+  other = _Turn(f"other-alone-{uuid4().hex}", command_name="curl")
+  try:
+    assert process_groups.stop_room_commands(filling.marker) == 1
+    assert _ended(filling.command)
+    assert filling.runtime.poll() is None and _alive(filling.mcp) and _alive(other.command)
+    assert process_groups.stop_room_commands(f"no-such-run-{uuid4().hex}") == 0
+  finally:
+    filling.close()
     other.close()
 
 

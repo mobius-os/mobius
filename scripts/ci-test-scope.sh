@@ -33,6 +33,6 @@ touches() {
 backend=$(touches -v '^(frontend/(src|scripts)|tests)/')
 frontend=$(touches -v '^backend/')
 # What an existing instance's updater runs or replaces.
-upgrade=$(touches '^(Dockerfile|\.dockerignore|backend/requirements\.(txt|lock)|backend/runtime/|backend/scripts/(entrypoint\.sh|install_platform_release\.py|prepare-container-cutover\.py)|backend/app/(platform_update|platform_boot|platform_activation|deployment_control|restart_util|restart_ledger|main|startup|auth)\.py|backend/app/routes/(platform|admin|auth)\.py|backend/app/(transcript_rows|chat_writer|schema_migrations|models|chat_search)\.py|scripts/(mobius-rebuild-host\.py|test-upgrade-path\.sh|test-boot-transaction\.sh|test-transcript-rollback\.sh|transcript_rollback_probe\.py|ci-test-scope\.sh)|deployment/|\.github/workflows/test\.yml)')
+upgrade=$(touches '^(Dockerfile|\.dockerignore|backend/requirements\.(txt|lock)|backend/runtime/|backend/scripts/(entrypoint\.sh|install_platform_release\.py|prepare-container-cutover\.py)|backend/app/(platform_update|platform_boot|platform_activation|deployment_control|restart_util|restart_ledger|main|startup|auth)\.py|backend/app/routes/(platform|admin|auth)\.py|backend/app/(transcript_rows|chat_writer|schema_migrations|schema_baseline|data_floor|models|chat_search)\.py|scripts/(mobius-rebuild-host\.py|test-upgrade-path\.sh|test-boot-transaction\.sh|test-transcript-rollback\.sh|transcript_rollback_probe\.py|ci-test-scope\.sh)|deployment/|\.github/workflows/test\.yml)')
 
 printf 'backend=%s\nfrontend=%s\nupgrade=%s\n' "$backend" "$frontend" "$upgrade"

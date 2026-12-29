@@ -2,21 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import DOMPurify from 'dompurify'
-import { Marked } from 'marked'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
-import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
-import Columns2 from 'lucide-react/dist/esm/icons/columns-2.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
-import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
+import Button from '../ui/Button.jsx'
 import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
+import { useDiffLayout } from './DiffLayout.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, extensionOf } from './ProjectFileTree.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -30,7 +27,8 @@ import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
-import CodeEditor from './CodeEditor.jsx'
+import { BackLink } from './BackLink.jsx'
+import CodeEditor, { loadCodeEditor } from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { refreshSourceViews } from '../../lib/projectArtifacts.js'
@@ -44,7 +42,6 @@ import {
   updateProjectCsvCell,
 } from '../../lib/projectFormats.js'
 import {
-  canInitializeProjectGit,
   gitChangeCount,
   gitIdentityLabel,
   onlyUntrackedSharedFiles,
@@ -63,6 +60,7 @@ import {
   PROJECT_CHANGES_ACTIVE_MS,
   nextProjectChangesDelay,
 } from '../../lib/projectChangeCadence.js'
+import ProjectMarkdown from './ProjectMarkdown.jsx'
 import ProjectPdfPreview, { PdfPages, usePdfView } from './ProjectPdfPreview.jsx'
 import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.jsx'
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
@@ -70,6 +68,7 @@ import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { highlightCode } from '../ChatView/markdown/highlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 import './ProjectSourceEditor.css'
@@ -89,19 +88,6 @@ const AFTER_SAVE_MS = 2_500
 // Highlighting/rendering the whole of a very large file janks the tab; window it
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
-const PROJECT_MARKDOWN = new Marked({ gfm: true, breaks: false })
-const DIFF_LAYOUT_KEY = 'mobius:project-diff-layout'
-
-function readDiffLayout() {
-  try { return localStorage.getItem(DIFF_LAYOUT_KEY) === 'unified' ? 'unified' : 'split' } catch { return 'split' }
-}
-
-// Saved changes read as chosen here; until then a narrow Finder (a phone),
-// where two columns would cut off the new text, reads them inline, and a
-// wide one as last remembered.
-export function diffLayoutFor({ chosen, remembered, narrow }) {
-  return chosen ?? (narrow ? 'unified' : remembered)
-}
 
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
@@ -158,6 +144,10 @@ export default function ProjectFinder({
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
+  // The versions Möbius saves of the project by itself (ProjectHistory), when
+  // it does: they are the Changes level then, and a Git repository the project
+  // has of its own adds only what it has not committed yet.
+  versions = null,
 }) {
   const inProject = !!onOpenFile
   // The bar's place for a PDF's page buttons.
@@ -173,7 +163,6 @@ export default function ProjectFinder({
     files: (nextPath, options) => api.projects.files(projectId, nextPath, options),
     gitStatus: options => api.projects.gitStatus(projectId, options),
     gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
-    initGit: () => api.projects.initGit(projectId),
     commitGit: payload => api.projects.commitGit(projectId, payload),
     discardGit: paths => api.projects.discardChanges(projectId, paths),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
@@ -224,9 +213,11 @@ export default function ProjectFinder({
   // text here is not saved until that is done. And `choices`, where
   // only a choice can go on (a save's `choice`): nothing saves that file, by
   // itself, on Done or on leaving it, until the choice is made.
+  const typingScope = source.typingScope ?? source.id
   const stay = useMemo(() => ({
-    copies: typingCopies(source.id), leaving: new Map(), saves: {}, choices: {}, open: true,
-  }), [source.id])
+    copies: typingCopies(typingScope), leaving: new Map(), saves: {}, choices: {}, open: true,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [source.id, typingScope])
   const { copies } = stay
   // That typing is shown or saved here again: it goes on from here alone.
   const endLeaving = useCallback(path => {
@@ -398,13 +389,6 @@ export default function ProjectFinder({
   const [commitMessage, setCommitMessage] = useState('')
   const [discardBusy, setDiscardBusy] = useState(false)
   const [discardError, setDiscardError] = useState('')
-  // Saved changes read side by side or inline; the choice is remembered.
-  const [rememberedDiffLayout] = useState(readDiffLayout)
-  const [chosenDiffLayout, setChosenDiffLayout] = useState(null)
-  const setDiffLayout = layout => {
-    setChosenDiffLayout(layout)
-    try { localStorage.setItem(DIFF_LAYOUT_KEY, layout) } catch { /* the choice lasts this visit */ }
-  }
   const [versionBusy, setVersionBusy] = useState(false)
   const [versionError, setVersionError] = useState('')
   // Type-to-filter narrows the tree to matching files and the folders that
@@ -670,6 +654,11 @@ export default function ProjectFinder({
       }
     : null
   const unconfirmed = livePending && liveUpRef.current === selected
+  // A text file open to read loads the editor's code, so Edit normally shows
+  // the editor at once; the project screen alone never downloads it.
+  useEffect(() => {
+    if (!readOnly && fileKind === 'text' && loaded) loadCodeEditor().catch(() => { /* Edit tries again */ })
+  }, [fileKind, loaded, readOnly])
   const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
   // The copy of the shown file's typing follows it; typed back to what is
@@ -722,7 +711,7 @@ export default function ProjectFinder({
     observer.observe(node)
     return () => observer.disconnect()
   }, [])
-  const diffLayout = diffLayoutFor({ chosen: chosenDiffLayout, remembered: rememberedDiffLayout, narrow })
+  const [diffLayout, diffLayouts] = useDiffLayout(narrow)
   useEffect(() => {
     if (!entryFile?.path) return undefined
     const frame = requestAnimationFrame(() => {
@@ -757,10 +746,6 @@ export default function ProjectFinder({
   const htmlLike = selected && ['html', 'htm'].includes(extensionOf(selected))
   const markdownLike = selected && ['md', 'markdown'].includes(extensionOf(selected))
   const csvLike = selected && extensionOf(selected) === 'csv'
-  const markdownPreview = useMemo(() => {
-    if (fileKind !== 'text' || !markdownLike) return ''
-    return DOMPurify.sanitize(String(PROJECT_MARKDOWN.parse(content) || ''))
-  }, [content, fileKind, markdownLike])
   const csvRows = useMemo(
     () => (fileKind === 'text' && csvLike && !windowed ? parseProjectCsv(content) : []),
     [content, csvLike, fileKind, windowed],
@@ -932,6 +917,16 @@ export default function ProjectFinder({
     const selectedAtStart = snapshot.selected
     const heldAtStart = heldRef.current.readStarts(selectedAtStart)
     const res = await source.readFile(selectedAtStart)
+    const type = res.headers.get('content-type') || ''
+    // A missing or non-text file says nothing of the session. Its read is out
+    // of date all the same when the hold it started under ended meanwhile:
+    // answers can arrive out of order. Read again, also for a Load latest.
+    if ((res.status === 404 || !type.includes('application/json'))
+        && liveFileRef.current?.selected === selectedAtStart
+        && heldRef.current.endedSince(selectedAtStart, heldAtStart)) {
+      await refreshAgainRef.current({ replacing, change })
+      return
+    }
     if (res.status === 404) {
       if (liveFileRef.current?.selected !== selectedAtStart) return
       const movedTo = change?.prior_path === selectedAtStart ? change?.path || null : null
@@ -944,7 +939,6 @@ export default function ProjectFinder({
       askChoice(selectedAtStart, { deleted: true })
       return
     }
-    const type = res.headers.get('content-type') || ''
     if (type.includes('application/json')) {
       const data = await jsonOrThrow(res, 'File refresh failed:')
       if (liveFileRef.current?.selected !== selectedAtStart) return
@@ -1224,17 +1218,6 @@ export default function ProjectFinder({
     }
   }
   outputChangedRef.current = refreshOutputAfterSourceChange
-
-  async function initializeVersioning() {
-    if (!source.initGit || versionBusy) return
-    setVersionBusy(true); setVersionError('')
-    try {
-      await jsonOrThrow(await source.initGit(), 'Versioning failed:')
-      await refetchWorkspace()
-    } catch (cause) {
-      setVersionError(cause?.message || 'Could not start versioning.')
-    } finally { setVersionBusy(false) }
-  }
 
   async function commitChanges(event) {
     event.preventDefault()
@@ -1599,11 +1582,13 @@ export default function ProjectFinder({
   useEffect(() => { onUnsavedChangeRef.current?.(unsaved) }, [unsaved])
 
   const inspecting = !!selected
-  const keptTyping = <KeptTyping key={source.id} source={source} busy={busy} onKeep={readOnly ? null : keepTyping} />
+  const keptTyping = <KeptTyping key={`${source.id} ${typingScope}`} source={source} busy={busy} onKeep={readOnly ? null : keepTyping} />
   const selectedName = selected ? selected.split('/').pop() : ''
 
-  const hasVersioning = gitStatus?.available || (!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus))
+  const hasVersioning = !!gitStatus?.available
   const canCommit = gitTotal > 0 && !readOnly && gitStatus?.repository_scope === 'project' && !!source.commitGit
+  // The conflict card's first answer is its filled button.
+  const savesMine = !!remoteChange?.unsure && !remoteChange.replaced
   // The project's changes: where its history stands, Commit, and every changed
   // file with Discard. Inside a project it is the sidebar's Changes level.
   const changesBody = (
@@ -1611,17 +1596,10 @@ export default function ProjectFinder({
       {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
       {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
       {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
-      {/* One quiet line: whether the project keeps a history, and which one. */}
-      {gitQuery.isSuccess && canInitializeProjectGit(gitStatus) ? (
-        <div className="project-finder__history">
-          <History size={16} aria-hidden="true" />
-          <span>History is off</span>
-          {!readOnly && source.initGit && <button type="button" disabled={versionBusy} onClick={initializeVersioning}>{versionBusy ? 'Turning on…' : 'Turn on'}</button>}
-        </div>
-      ) : gitStatus?.available && (
+      {gitStatus?.available && gitStatus.repository_scope === 'project' && (
         <div
           className="project-finder__history"
-          title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
+          title={`Project repository${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
         >
           <GitBranch size={16} aria-hidden="true" />
           <span aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}`}>{gitIdentityLabel(gitStatus)}</span>
@@ -1630,7 +1608,7 @@ export default function ProjectFinder({
       )}
       {canCommit && (
         <form className="project-finder__commit" onSubmit={commitChanges}>
-          <div><input aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</button></div>
+          <div><input className="m-input" aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><Button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</Button></div>
           {String(source.id).startsWith('member:') && <small>The owner controls publishing separately.</small>}
         </form>
       )}
@@ -1650,7 +1628,18 @@ export default function ProjectFinder({
   const addMenu = !readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />
 
   const explorer = inProject && explorerView === 'changes' ? (
-    <div className="project-finder__explorer-scroll project-finder__changes-view">{changesBody}</div>
+    <div className="project-finder__explorer-scroll project-finder__changes-view">
+      {versions && gitStatus?.available && gitStatus.repository_scope === 'project' && (
+        <details className="project-finder__changes">
+          <summary>
+            <span><GitBranch size={14} aria-hidden="true" /> Since your last commit</span>
+            <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />
+          </summary>
+          {changesBody}
+        </details>
+      )}
+      {versions || changesBody}
+    </div>
   ) : (
     <div className="project-finder__explorer-scroll">
       {overview}
@@ -1674,7 +1663,7 @@ export default function ProjectFinder({
           {changesBody}
         </details>
       )}
-      {!inProject && gitQuery.isError && <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button>}
+      {!inProject && gitQuery.isError && <Button size="sm" variant="outline" onClick={() => gitQuery.refetch()}>Retry changes</Button>}
 
       {!inProject && <div className="project-finder__bar">
         <label className="project-finder__search">
@@ -1748,13 +1737,11 @@ export default function ProjectFinder({
   )
 
   const editState = saveStatus({ saving, refused: Boolean(shownNotSaved), typing: dirty || unconfirmed })
-  const diffLayouts = [['split', 'Side by side', Columns2], ['unified', 'Inline', Rows2]]
-    .map(([id, label, Icon]) => ({ id, label, Icon, checked: diffLayout === id, onClick: () => setDiffLayout(id) }))
   return (
     <section ref={finderRef} className={`project-finder${inProject ? ' project-finder--in-project' : ''}`} aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
       {inProject && explorerNode && createPortal(<div className="project-finder-side">{explorer}</div>, explorerNode)}
       {inProject && explorerAsideNode && createPortal(explorerView === 'changes'
-        ? gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
+        ? !versions && gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
         : addMenu, explorerAsideNode)}
       <div className="project-finder__body">
         {!inProject && <div className="project-finder__explorer">{explorer}</div>}
@@ -1769,7 +1756,7 @@ export default function ProjectFinder({
             <>
               <ProjectToolbar>
                 {!inProject && <>
-                  <ToolbarButton label="Back to files" Icon={ArrowLeft} action className="project-finder__pane-back" onClick={closeFileView} />
+                  <BackLink to="Files" className="project-finder__pane-back" onClick={closeFileView} />
                   <strong className="project-toolbar__title" title={selected}>{selectedName}</strong>
                 </>}
                 {(viewCount > 1 || fileView === 'changes') && <div className="project-toolbar__group" role="group" aria-label="File view">
@@ -1814,7 +1801,7 @@ export default function ProjectFinder({
                     <span>There’s no room left for collaborators’ changes, so what was typed here together is kept but not in the file. Saving puts it in the file as your change.</span>
                   </div>
                   <div>
-                    <button type="button" disabled={savingHeld} onClick={() => void saveHeld()}>{savingHeld ? 'Saving…' : 'Save it now'}</button>
+                    <Button size="sm" disabled={savingHeld} onClick={() => void saveHeld()}>{savingHeld ? 'Saving…' : 'Save it now'}</Button>
                   </div>
                 </div>
               ) : shownNotSaved && (
@@ -1844,14 +1831,15 @@ export default function ProjectFinder({
                             : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
                   </div>
                   <div>
-                    {remoteChange.unsure && !remoteChange.replaced && (
-                      <button type="button" disabled={busy || saving} onClick={saveMine}>Save mine</button>
+                    {savesMine && (
+                      <Button size="sm" disabled={busy || saving} onClick={saveMine}>Save mine</Button>
                     )}
-                    <button type="button" disabled={busy || saving} onClick={() => void saveConflictCopy()}>
+                    <Button size="sm" variant={savesMine ? 'outline' : 'filled'} disabled={busy || saving} onClick={() => void saveConflictCopy()}>
                       Keep as a new file
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
                       disabled={busy || saving}
                       onClick={() => {
                         if (!remoteChange.deleted) {
@@ -1864,7 +1852,7 @@ export default function ProjectFinder({
                       }}
                     >
                       {remoteChange.deleted ? 'Close file' : 'Load latest'}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
@@ -1875,8 +1863,8 @@ export default function ProjectFinder({
                   csvLike && fileView === 'preview' && !windowed ? (
                     <div className="project-sheet" data-editing={editing || undefined}>
                       {editing && <div className="project-sheet__toolbar" role="toolbar" aria-label="Spreadsheet actions">
-                        <button type="button" onClick={appendCsvRow}><Plus size={14} aria-hidden="true" /> Row</button>
-                        <button type="button" onClick={appendCsvColumn}><Plus size={14} aria-hidden="true" /> Column</button>
+                        <Button size="sm" variant="outline" onClick={appendCsvRow}><Plus size={14} aria-hidden="true" /> Row</Button>
+                        <Button size="sm" variant="outline" onClick={appendCsvColumn}><Plus size={14} aria-hidden="true" /> Column</Button>
                         <span>{csvRows.length > 1 ? `${csvRows.length - 1} rows` : 'No data rows'}</span>
                       </div>}
                       <div className="project-sheet__scroll">
@@ -1894,11 +1882,11 @@ export default function ProjectFinder({
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live reading preview">
                         <span>Reading view</span>
-                        <article className="project-markdown" dangerouslySetInnerHTML={{ __html: markdownPreview }} />
+                        <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                       </section>
                     </div>
                   ) : markdownLike && fileView === 'preview' ? (
-                    <div className="project-markdown__scroll"><article className="project-markdown" dangerouslySetInnerHTML={{ __html: markdownPreview }} /></div>
+                    <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                   ) : htmlLike && fileView === 'preview' && editing && !windowed ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">
@@ -1948,7 +1936,7 @@ export default function ProjectFinder({
                 ) : fileKind === 'pdf' ? (
                   <ProjectPdfPreview data={pdfData} title={selected} view={pdfView} />
                 ) : fileKind === 'binary' ? (
-                  <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><button type="button" onClick={() => downloadFile()}>Download</button></div>
+                  <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><Button variant="outline" onClick={() => downloadFile()}>Download</Button></div>
                 ) : fileKind === 'error' ? (
                   <div className="project-document__empty" role="alert"><File size={42} strokeWidth={1.4} /><h2>Couldn’t open this file</h2><p>{fileError || 'The file may have moved or become unavailable.'}</p></div>
                 ) : (
@@ -1984,7 +1972,9 @@ function countedLines(stats, clean = false) {
 function FilesAddMenu({ busy, folder, onCreate, onUpload }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
-  usePopoverDismiss(open, rootRef, useCallback(() => setOpen(false), []))
+  const close = useCallback(() => setOpen(false), [])
+  usePopoverDismiss(open, rootRef, close)
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
   const where = folder ? ` in ${folder}` : ''
   const items = [
     { id: 'file', label: `New file${where}`, Icon: FileText, onClick: () => onCreate('file') },
@@ -1997,7 +1987,7 @@ function FilesAddMenu({ busy, folder, onCreate, onUpload }) {
         <Plus size={16} aria-hidden="true" />
       </button>
       {open && (
-        <div className="project-finder__add-menu" role="menu" aria-label="Add to Files">
+        <div ref={menuRef} className="project-finder__add-menu" role="menu" aria-label="Add to Files" onKeyDown={onKeyDown}>
           {items.map(({ id, label, Icon, onClick }) => (
             <button key={id} type="button" role="menuitem" onClick={() => { setOpen(false); onClick() }}>
               <Icon size={16} aria-hidden="true" /><span>{label}</span>

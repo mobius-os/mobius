@@ -19,7 +19,6 @@ from app.broadcast import ChatBroadcast
 from app.chat_event_sink import ChatEventSink
 from app.chat_retention import purge_expired_chat_tombstones
 from app.config import get_settings
-from app.schema_migrations import _move_chat_media_out_of_generated
 from app.agent_activity import EMPTY_AGENT_ACTIVITY_BINDING
 
 
@@ -813,17 +812,6 @@ def test_unknown_format_is_frozen_with_an_opaque_storage_name(tmp_path):
   assert (
     gf.stored_dir(data_dir, "chat") / captured["path"]
   ).read_bytes() == b"custom"
-
-
-def test_deliverables_namespace_survives_legacy_media_fix_forward(db, chat):
-  settings = get_settings()
-  stored_name = _stored_file(chat, content=b"stable")
-  _write_row(db, chat, name="report.pdf", path=stored_name)
-
-  _move_chat_media_out_of_generated(db.get_bind())
-  assert (
-    gf.stored_dir(settings.data_dir, chat.id) / stored_name
-  ).read_bytes() == b"stable"
 
 
 def test_output_dir_cannot_escape_chat_root(tmp_path):

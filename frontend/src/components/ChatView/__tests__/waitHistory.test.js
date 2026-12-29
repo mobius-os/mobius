@@ -151,6 +151,7 @@ test('finished-but-undelivered checks show the blocker, not expired polling prom
     ['provider_park', 'waiting for agent availability'],
     ['live_turn', 'waiting for current turn'],
     ['resume_failed', 'follow-up needs attention'],
+    ['project_shared', 'held while the project is shared'],
   ]) {
     const wait = {
       id: 'owed-result', kind: 'command', status: 'met',
@@ -189,6 +190,8 @@ test('history distinguishes a saved result from the continuation it has not woke
   const html = renderToStaticMarkup(createElement(WaitHistoryCard, { summary }))
   assert.doesNotMatch(html, /Wait completed/)
   assert.match(html, /follow-up pending/)
+  assert.match(html, /chat__wait-history--met/, 'a met condition is good news, not a call for attention')
+  for (const status of ['failed', 'expired']) assert.equal(waitHistoryViewModel({ ...summary, status }).tone, 'attention')
   assert.equal(waitWokeItsAnswer({ ...summary, delivery_pending: false }), true)
 })
 

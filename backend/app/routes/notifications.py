@@ -1,6 +1,8 @@
 """Notification send and history endpoints."""
 
+import json
 import logging
+import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -19,7 +21,7 @@ from app.deps import (
   require_nondelegated_owner_control,
   require_owner_or_full_access_control,
 )
-from app.push import notify_owner
+from app.push import NotificationNotSaved, notify_owner
 from app.schemas import NotificationOut, NotificationSendRequest
 
 logger = logging.getLogger(__name__)
@@ -39,12 +41,15 @@ def _record_sender_bucket(
   the request, and runs after dependencies resolve, so the resolved principal
   hands its identity over through request.state.
   """
+  request.state.notification_sender = _sender(principal)
+
+
+def _sender(principal: Principal) -> str:
   if principal.app_id is not None:
-    request.state.notification_sender = f"app:{principal.app_id}"
-  elif principal.chat_id is not None:
-    request.state.notification_sender = f"agent:{principal.chat_id}"
-  else:
-    request.state.notification_sender = "owner"
+    return f"app:{principal.app_id}"
+  if principal.chat_id is not None:
+    return f"agent:{principal.chat_id}"
+  return "owner"
 
 
 def _sender_bucket(request: Request) -> str:
@@ -119,18 +124,43 @@ def send_notification(
     source_type, source_id = "app", str(principal.app_id)
   else:
     source_type, source_id = body.source_type, body.source_id
-  notification_id = notify_owner(
-    db,
-    principal.owner.id,
-    title=body.title,
-    body=body.body,
-    source_type=source_type,
-    source_id=source_id,
-    icon=body.icon,
-    target=body.target,
-    actions=actions_list,
-    tag=body.tag,
-  )
+    if source_type == "agent" and not source_id:
+      # Which agent it was, so chats that pick the same tag stay apart.
+      source_id = principal.chat_id
+  notification_id = None
+  if body.idempotency_key:
+    # A retry with the same key names the same row, so the primary key admits
+    # one insert and one delivery even while the first request is running.
+    # The sender is part of the name: two apps choosing one key never collide.
+    # So is the app's installation, because a purged app's id can be reused
+    # while its notifications stay in history.
+    notification_id = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
+      "mobius:notification", principal.owner.id, _sender(principal),
+      principal.app_install_id, body.idempotency_key,
+    ])))
+  try:
+    notification_id = notify_owner(
+      db,
+      principal.owner.id,
+      title=body.title,
+      body=body.body,
+      source_type=source_type,
+      source_id=source_id,
+      icon=body.icon,
+      target=body.target,
+      actions=actions_list,
+      tag=body.tag,
+      progress=body.progress.model_dump() if body.progress else None,
+      notification_id=notification_id,
+      raise_unsaved=True,
+    )
+  except NotificationNotSaved as exc:
+    # Nothing was saved or pushed. Say so, so the sender retries rather than
+    # treating an id with no row as sent. A failure after the save is not
+    # this: it stays a 500, since a retry without a key would duplicate it.
+    raise HTTPException(
+      status_code=503, detail="The notification was not saved. Try again.",
+    ) from exc
   return {"id": notification_id}
 
 

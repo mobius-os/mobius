@@ -10,6 +10,7 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, flush, shimHooksFor } from './compon
 const hooks = shimHooksFor({
   '/components/Projects/ProjectFinder.jsx?hooks': {
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
+    './DiffLayout.jsx': 'export function useDiffLayout() { return ["split", []] }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
   '/components/Projects/ProjectPdfPreview.jsx': {},
@@ -116,7 +117,7 @@ function openNotes(source = fileSource()) {
     },
     status: () => textOf(all().find(element => element.props.className === 'project-source-editor__state')),
     warning: () => textOf(all().find(element => element.props.className === 'projects-error' && element.props.role === 'alert')),
-    button: label => all().find(element => (element.type === 'button' || element.type?.name === 'ToolbarButton') && textOf(element).trim() === label),
+    button: label => all().find(element => (element.type === 'button' || ['ToolbarButton', 'Button'].includes(element.type?.name)) && textOf(element).trim() === label),
   }
   return finder
 }

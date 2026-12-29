@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session, defer
 
@@ -35,6 +35,7 @@ from app import (
   providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
+from app.manifest_contract import mobius_mismatch
 from app.manifest_identity import (
   requested_manifest_source, stored_manifest_fetch_url,
 )
@@ -92,7 +93,7 @@ from app.deps import (
   require_owner_or_full_access_control,
   get_current_owner_for_full_access_control,
   get_current_owner_or_app, get_principal, get_principal_or_public_service,
-  Principal, revocable_browser_stream, acts_for_guest, get_owner_principal,
+  Principal, acts_for_guest, get_owner_principal,
   is_owner_input_principal,
   get_owner_or_app_with_manage_apps, install_reads_signed_in, reject_cross_site,
   update_reads_signed_in,
@@ -1561,6 +1562,40 @@ def _read_pending_update(repo: Path, app_id: int) -> tuple[
   return receipt, state
 
 
+def _pending_update_resolver(
+  app_id: int, upstream_commit: str,
+) -> schemas.UpdateResolverOut | None:
+  """The live chat bound to exactly this pending update, if one was opened."""
+  from app import database, owner_input_requests, questions, secure_inputs
+  from app.chat import is_chat_running
+  from app.chat_handoffs import chat_handoff
+  from app.run_state import running_chat_ids
+
+  with database.SessionLocal() as db:
+    row = db.get(models.App, app_id)
+    if row is None or row.conflict_resolver_upstream_commit != upstream_commit:
+      return None
+    chat = db.get(models.Chat, row.conflict_resolver_chat_id or "")
+    if chat is None or chat.deleted_at is not None:
+      return None
+    running = is_chat_running(chat.id) or bool(running_chat_ids(db, [chat.id]))
+    handoff = chat_handoff(db, chat, running=running)["kind"]
+    awaiting_owner = handoff == "owner_input"
+    return schemas.UpdateResolverOut(
+      chat_id=chat.id,
+      handoff=handoff,
+      running=running and not awaiting_owner,
+      awaiting_owner=awaiting_owner,
+      needs_owner=awaiting_owner and (
+        chat.id in secure_inputs.pending_chat_ids()
+        or questions.owner_waiting(
+          chat.pending_question_id,
+          owner_input_requests.needs_owner(db, chat.id), running=running,
+        )
+      ),
+    )
+
+
 def _update_check_access_change(
   app_id: int, candidate_manifest: dict,
 ) -> Literal["widens", "changed", "unchanged"] | None:
@@ -1705,7 +1740,8 @@ async def update_check(
   # Mirror update-preview's trust boundary exactly: an app token may check its
   # OWN app; an App-Store-style manager token (manage_apps) may check other
   # apps; the owner (app_id is None) may check any.
-  if principal.app_id is not None and principal.app_id != app_id:
+  checks_other_apps = principal.app_id is None
+  if principal.app_id is not None:
     caller = (
       db.query(models.App)
       .filter(models.App.id == principal.app_id)
@@ -1713,7 +1749,8 @@ async def update_check(
     )
     if caller is None:
       raise HTTPException(status_code=401, detail="App not found.")
-    if not bool(caller.manage_apps):
+    checks_other_apps = bool(caller.manage_apps)
+    if not checks_other_apps and principal.app_id != app_id:
       raise HTTPException(
         status_code=403,
         detail=(
@@ -1766,14 +1803,19 @@ async def update_check(
   ):
     return _unknown()
 
-  def _pending_result(
+  async def _pending_result(
     receipt: dict,
     state: Literal["needs_resolution", "replay_pending", "unknown"],
   ) -> schemas.UpdateCheckOut:
+    # An app checking only itself is not told about the owner's chats.
+    resolver = await asyncio.to_thread(
+      _pending_update_resolver, target_app_id, str(receipt["upstream_commit"]),
+    ) if checks_other_apps else None
     return schemas.UpdateCheckOut(
       update_available=True,
       pending_update_state=state,
       needs_resolution=state == "needs_resolution",
+      resolver=resolver,
       upstream_version=str(receipt["manifest"].get("version") or "") or None,
       local_version=local_version,
       installed_source_revision=str(receipt["upstream_commit"]),
@@ -1793,7 +1835,7 @@ async def update_check(
     # but do not send already-resolved source back through the resolver endpoint
     # (which correctly 409s once upstream is an ancestor of main). The explicit
     # resolver can replay the same durable receipt after a restart.
-    return _pending_result(pending, pending_state)
+    return await _pending_result(pending, pending_state)
 
   # A catalog-aware caller supplies the mutable discovery locator explicitly.
   # Direct/unlisted installs fall back to the stored canonical identity key,
@@ -1848,7 +1890,7 @@ async def update_check(
       # The durable pending receipt wins before parsing/comparing a baseline.
       # This fence stays inside the source lock after the fetch/identity check.
       if pending is not None:
-        return _pending_result(pending, pending_state)
+        return await _pending_result(pending, pending_state)
       recorded_package = await settled.run_settled(
         install.package_content_digest_from_git, repo, app_git.UPSTREAM_BRANCH,
       )
@@ -1906,6 +1948,11 @@ async def update_check(
           for key in ("added", "removed", "changed")
         )
       )
+
+  # Discovery reads a release without gating on what it declares; only one that
+  # would be offered has to run here, so an installed app stays "up to date".
+  if update_available and (mismatch := mobius_mismatch(candidate.manifest)):
+    return _unknown({"code": mismatch.code, "message": str(mismatch)})
 
   return schemas.UpdateCheckOut(
     update_available=update_available,
@@ -2057,93 +2104,6 @@ async def update_candidate_preview(
     source_digest=candidate.source_digest,
     pending_update_state=pending_state or "none",
     history_restart=install.history_restart_out(history_restart),
-  )
-
-
-# Keepalive cadence for the per-app event stream — matches the shell-level
-# /api/events/system so reverse proxies see one consistent traffic pattern.
-_APP_EVENT_KEEPALIVE = 30
-
-
-def _app_stream_should_forward(event: dict, app_id: int) -> bool:
-  """Whether a SystemBroadcast event is visible to app_id's scoped stream.
-
-  The least-privilege invariant behind the app-token event stream: an app
-  may see ONLY `app_updated` notifications for its OWN id. Every other
-  system event — another app's `app_updated`, and the owner-scoped
-  `theme_updated` / `shell_rebuild_*` / `chat_run_*` types — is dropped
-  server-side, so an app token cannot use this stream as a back door to
-  owner-visible platform state. The SystemBroadcast fans one queue out to
-  every subscriber, so the filter (not the subscription) is what keeps the
-  scope narrow.
-  """
-  if event.get("type") != "app_updated":
-    return False
-  return str(event.get("appId")) == str(app_id)
-
-
-@router.get("/{app_id}/events")
-async def stream_app_events(
-  app_id: int,
-  request: Request,
-  principal: Principal = Depends(get_principal),
-  db: Session = Depends(get_db),
-):
-  """Per-app SSE stream of this app's own `app_updated` events.
-
-  This lets an installed standalone PWA (`/apps/<slug>/`) offer a live
-  "Updated — tap to refresh" pill. Its trusted host subscribes with the owner
-  credential; app-authored code remains in the opaque frame and has only its
-  app-scoped token.
-
-  Auth boundary (least privilege): an app-scoped token may open ONLY its
-  own app's stream — a token whose `app_id` claim differs from the path id
-  is 403, never a way to watch a different app. The owner token (`app_id`
-  is None) may open any app's stream. Beyond opening, the generator filters
-  every event through `_app_stream_should_forward`, so even a broadened
-  SystemBroadcast can never leak theme/shell/other-app events onto an app's
-  stream. This deliberately does NOT grant the App-Store-style manage_apps
-  cross-app read that update-check/update-preview allow — the standalone
-  shell only ever needs to watch itself.
-  """
-  if principal.app_id is not None and principal.app_id != app_id:
-    raise HTTPException(
-      status_code=403,
-      detail="An app token may only watch its own app's events.",
-    )
-  # 404 a missing/tombstoned app so an owner token can't open a stream for a
-  # nonexistent app (an app token already fails this in get_principal's
-  # scope check, which rejects a token whose app row is gone).
-  app = live_app_or_404(db, app_id)
-  # Release the pooled DB connection BEFORE the (possibly hours-long) stream
-  # loop, exactly as /api/events/system does — auth already ran against this
-  # session, so holding it open for the stream's lifetime would pin one
-  # connection per open standalone PWA.
-  db.close()
-  queue = get_system_broadcast().subscribe()
-
-  async def generate():
-    try:
-      yield f"data: {json.dumps({'type': 'app_stream_open'})}\n\n"
-      while True:
-        if await request.is_disconnected():
-          break
-        try:
-          event = await asyncio.wait_for(
-            queue.get(), timeout=_APP_EVENT_KEEPALIVE,
-          )
-        except asyncio.TimeoutError:
-          yield ": keepalive\n\n"
-          continue
-        if _app_stream_should_forward(event, app_id):
-          yield f"data: {json.dumps(event)}\n\n"
-    finally:
-      get_system_broadcast().unsubscribe(queue)
-
-  return StreamingResponse(
-    revocable_browser_stream(generate(), principal),
-    media_type="text/event-stream",
-    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
   )
 
 
@@ -3799,6 +3759,11 @@ async def delete_app(
         settings=get_settings(), app_id=app_id, app_gen=app.token_nonce,
       )
 
+      # Before the tombstone, so a restored app never regains a device and no
+      # command of its service outlives it on the owner's machine.
+      from app.routes import connect
+      connect.forget_app(app.install_id)
+
       # Naive UTC to match SQLite's naive storage + the naive TTL comparison in
       # list_apps / recover_app (same contract chats.py documents). Avoids a
       # platform-dependent aware/naive round-trip mismatch.
@@ -4090,6 +4055,9 @@ async def recover_app(
             status_code=422,
             detail=f"Could not rebuild app for recovery: {exc}",
           )
+      # An allowance given while the app was being deleted ends here.
+      from app.routes import connect
+      connect.forget_app(app.install_id)
       with drawer_pins.serialized_write():
         app.deleted_at = None
         if body is not None:

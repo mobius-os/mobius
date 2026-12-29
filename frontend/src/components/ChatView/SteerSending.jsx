@@ -43,10 +43,10 @@ export function SteerSendingRow({ message, fromQueue }) {
   const text = queuedPreview(stripAugmentation(message.content || '')).preview
     || queuedFilesLabel(message.attachments)
   return (
-    <div className={`queued queued--sending${fromQueue ? ' queued--in-place' : ''}`}>
-      <div className="queued__row">
+    <div className={`queued queued--single queued--sending${fromQueue ? ' queued--in-place' : ''}`}>
+      <div className="queued__line">
         <div className="queued__toggle queued__toggle--static">
-          <DoubleChevronRight width={14} height={14} aria-hidden="true" />
+          <DoubleChevronRight className="queued__icon" width={14} height={14} aria-hidden="true" />
           <span className="queued__text">{text}</span>
           <span className="queued__sending">Sending…</span>
         </div>

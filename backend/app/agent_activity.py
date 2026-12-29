@@ -175,7 +175,7 @@ def _running(command: ActivityCommand) -> dict:
   }
 
 
-def _control_tool_name(tool: object) -> str | None:
+def control_tool_name(tool: object) -> str | None:
   """The bare name of a call to the Möbius control server, else None."""
   if isinstance(tool, str):
     for prefix in _CONTROL_TOOL_PREFIXES:
@@ -187,7 +187,7 @@ def _control_tool_name(tool: object) -> str | None:
 def _declared_app_tool(
   tool: object, binding: AgentActivityBinding,
 ) -> ActivityCommand | None:
-  name = _control_tool_name(tool)
+  name = control_tool_name(tool)
   return binding.by_app_tool.get(name) if name else None
 
 
@@ -206,7 +206,7 @@ def is_routine_tool(tool: object, binding: AgentActivityBinding) -> bool:
   routine call inside the surrounding activity rather than as its own beat; a
   failed one stays visible.
   """
-  return _control_tool_name(tool) in binding.routine_app_tools
+  return control_tool_name(tool) in binding.routine_app_tools
 
 
 def is_app_tool_call(tool: object, binding: AgentActivityBinding) -> bool:

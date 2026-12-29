@@ -704,30 +704,46 @@ test('a hidden twin retiring its own stale frame leaves the painted owner cache 
   assert.equal(storedAnswer(), '')
 })
 
-test('a newly revealed twin retires its stale frame locally until catch-up; boundaries still evict', async () => {
+test('a newly revealed twin shows the frame the outgoing owner handed over, before its own catch-up', async () => {
   await setup()
   hook.unmount()
   const painted = { onSettled: () => {}, current: () => hook.result.current.painted }
-  const parked = { onSettled: () => {}, current: () => hook.result.current.parked }
   hook = renderHook(active => ({
     painted: useStreamConnection('a', { transportActive: active, onCatchUpSettled: () => painted.onSettled() }),
-    parked: useStreamConnection('a', { transportActive: !active, onCatchUpSettled: () => parked.onSettled() }),
+    parked: useStreamConnection('a', { transportActive: !active }),
   }), true)
   await attachNewerFrame(painted)
-
-  // The other world is revealed: the outgoing owner hands its newer frame to
-  // the cache, and the twin owns the chat while still showing its parked frame.
-  hook.rerender(false)
-  hook.result.current.painted.disconnect()
-  assert.equal(storedAnswer(), 'Newer live answer', 'the outgoing owner hands off its frame')
   assert.equal(text(hook.result.current.parked.streamItems), 'The answer before interruption')
 
-  // ChatView's restored-question retirement judges only that parked frame.
+  hook.rerender(false)
+  assert.equal(text(hook.result.current.parked.streamItems), 'Newer live answer')
+  assert.equal(storedAnswer(), 'Newer live answer', 'the outgoing owner hands off its frame')
+  window.dispatchEvent(new Event('pagehide'))
+  assert.equal(storedAnswer(), 'Newer live answer')
+
+  // The cache mirrors the frame it took, so a verdict on that frame speaks for
+  // both: ChatView's restored-question retirement evicts it.
   hook.result.current.parked.retireStaleStreamFrame()
   assert.deepEqual(hook.result.current.parked.streamItems, [])
-  assert.equal(storedAnswer(), 'Newer live answer', 'local retirement keeps the handed-off frame')
+  assert.equal(storedAnswer(), '')
+})
+
+test('a twin revealed after the turn was cleared retires its parked frame without write authority', async () => {
+  await setup()
+  hook.unmount()
+  hook = renderHook(active => ({
+    painted: useStreamConnection('a', { transportActive: active }),
+    parked: useStreamConnection('a', { transportActive: !active }),
+  }), true)
+  hook.result.current.painted.clearStreamItems()
+  hook.rerender(false)
+  assert.equal(text(hook.result.current.parked.streamItems), 'The answer before interruption', 'nothing was handed over')
+  // A frame it did not take from the cache says nothing about the cache.
+  writeStoredStreamSnapshot('a', { items: [{ type: 'text', content: 'Newer live answer' }], assistantMessageId: 'assistant-a' })
+  hook.result.current.parked.retireStaleStreamFrame()
+  assert.deepEqual(hook.result.current.parked.streamItems, [])
+  assert.equal(storedAnswer(), 'Newer live answer', 'local retirement keeps the newer frame')
   window.dispatchEvent(new Event('pagehide'))
-  window.dispatchEvent(new Event(BEFORE_SHELL_RELOAD_EVENT))
   assert.equal(storedAnswer(), 'Newer live answer', 'local retirement grants no write authority')
 
   // A confirmed Stop or terminal boundary still evicts through clearStreamItems.

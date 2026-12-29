@@ -382,6 +382,28 @@ def test_replace_dist_attics_outgoing_generation(fw_dirs):
   assert (gens[0] / "index.html").is_file()  # index retained per generation
 
 
+def test_outgoing_files_are_retained_before_they_leave_dist(fw_dirs, monkeypatch):
+  dist, nxt, old, attic = (
+    fw_dirs["dist"], fw_dirs["next"], fw_dirs["old"], fw_dirs["attic"]
+  )
+  _fw_build(dist, "g1")
+  _fw_build(nxt, "g2")
+  real_rename = Path.rename
+  retained_at_swap = []
+
+  def observed_rename(path, target):
+    if path == dist and Path(target) == old:
+      retained_at_swap.append(
+        [p.name for p in attic.glob("gen-*/assets/index-g1.js")]
+      )
+    return real_rename(path, target)
+
+  monkeypatch.setattr(Path, "rename", observed_rename)
+  fw._replace_dist()
+
+  assert retained_at_swap == [["index-g1.js"]]
+
+
 def test_first_build_has_no_outgoing_generation(fw_dirs):
   dist, nxt, attic = fw_dirs["dist"], fw_dirs["next"], fw_dirs["attic"]
   _fw_build(nxt, "g1")  # no existing dist -> nothing to attic

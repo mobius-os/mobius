@@ -1,0 +1,63 @@
+/* Input: the shell's one text field.
+
+   A single line of typing, in Settings, in Projects and on the pages a guest
+   opens, takes its height, corner, edge and focus look from here. A screen
+   places the field (width, margin, its slot in a row) with its own class; it
+   does not restyle it.
+
+   - .m-input is the field itself. Settings writes the same field as
+     .settings-input, on fields all over its pages, so that name stays.
+   - .m-input-box is the same field drawn around an input that shares its box
+     with something else: an icon before it, chips, or a clear button.
+
+   Typing takes a neutral edge, never the accent ring that marks a focused
+   button. */
+.m-input,
+.settings-input,
+.m-input-box {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  /* A label around the field is bold; what is typed is not. */
+  font-weight: 400;
+  outline: 0;
+}
+.m-input,
+.settings-input { padding: 8px 11px; }
+.m-input-box { display: flex; align-items: center; gap: 8px; padding: 0 11px; }
+.m-input-box > svg { flex: none; color: var(--muted); }
+.m-input-box input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+.m-input::placeholder,
+.settings-input::placeholder,
+.m-input-box input::placeholder { color: var(--muted); opacity: 0.8; }
+/* A focused field gets a brighter grey edge plus a 1px ring of the same
+   colour, so the change reads as a thicker edge, not only a slightly
+   lighter one (the edge alone is ~2.3:1 against the resting border in
+   light mode). */
+.m-input:focus,
+.settings-input:focus,
+.m-input-box:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+/* The page's own accent ring (index.css input:focus-visible) would draw a
+   second one around it. */
+.m-input:focus-visible,
+.settings-input:focus-visible,
+.m-input-box input:focus-visible { outline: none; }
+.m-input[aria-invalid="true"],
+.settings-input[aria-invalid="true"] { border-color: var(--danger); }
+.settings-input--multiline { min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.4; }

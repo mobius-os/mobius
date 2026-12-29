@@ -105,7 +105,6 @@ export function createConnectivityStore({
   let ready = false
   let restartPending = false
   let restartSourceBootId = null
-  let restartFromLegacyServer = false
   // Recovery is an edge for work that delivery refused: it needs evidence that
   // delivery was lost or denied. A cold page's first ready verdict only ends
   // the unknown startup state, during which every read already reached the
@@ -141,10 +140,6 @@ export function createConnectivityStore({
     readinessRevision += 1
     restartSourceBootId = typeof sourceBootId === 'string' && sourceBootId.trim()
       ? sourceBootId : null
-    // Old servers omit the field entirely. If this event beats our first
-    // probe, a later boot-identifying readiness response still proves that
-    // the upgraded backend replaced that legacy event producer.
-    restartFromLegacyServer = sourceBootId === undefined
     const changed = !restartPending
     restartPending = true
     ready = false
@@ -183,15 +178,14 @@ export function createConnectivityStore({
       })
       let body
       try { body = await response.json() } catch { /* A proxy response is not readiness. */ }
-      const isReadinessBody = typeof body?.ready === 'boolean'
-      const readinessBootId = isReadinessBody && typeof body?.boot_id === 'string' && body.boot_id.trim()
+      const readinessBootId = typeof body?.ready === 'boolean'
+        && typeof body.boot_id === 'string' && body.boot_id.trim()
         ? body.boot_id : null
-      const legacyReadiness = isReadinessBody && body.boot_id === undefined
       return {
         reachable: true,
         startedReadinessRevision,
         ready: response.ok === true && body?.ready === true
-          && (legacyReadiness || readinessBootId !== null),
+          && readinessBootId !== null,
         bootId: readinessBootId,
       }
     } catch {
@@ -223,16 +217,12 @@ export function createConnectivityStore({
         type: 'reachable', strong: false,
         navigatorOnline: navigatorTarget?.onLine !== false,
       }))
-      // Readiness and boot identity must come from the same response. The
-      // legacy producer omitted boot identity from both events and readiness;
-      // a modern readiness response therefore also proves its replacement.
+      // Readiness and boot identity must come from the same response.
       const laterBoot = result.bootId && restartSourceBootId
         && result.bootId !== restartSourceBootId
-      const upgradedLegacyServer = restartFromLegacyServer && result.bootId
-      if (restartPending && result.ready && (laterBoot || upgradedLegacyServer)) {
+      if (restartPending && result.ready && laterBoot) {
         restartPending = false
         restartSourceBootId = null
-        restartFromLegacyServer = false
         notify()
       }
       setReady(result.ready === true)

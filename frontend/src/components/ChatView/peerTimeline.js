@@ -1,5 +1,6 @@
 /* Project retained peer mail onto transcript boundaries without changing delivery or stored messages. */
-import { isAgentWorkBlock } from './activityGrouping.js'
+import { isAgentWorkBlock, isTimelineMail } from './activityGrouping.js'
+import { keepUnchangedEntries, keepUnchangedMessages } from './chatMessageList.js'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 /** Stored coordinates of one projected block. Recorded positions name a
  * boundary in the stored message's blocks; projections that renumber those
@@ -186,9 +187,7 @@ export function foldPeerActivity(messages, projection, chatId) {
 
 const projectedActivityId = block => {
   if (block?.type === 'helper_result') return block.activityId || block.id
-  return block?.type === 'tool' && block.tool === 'PeerMessage'
-    && typeof block.tool_use_id === 'string' && block.tool_use_id.startsWith('peer-')
-    ? block.tool_use_id : null
+  return isTimelineMail(block) ? block.tool_use_id : null
 }
 
 const blockIdentity = block => block?.tool_use_id
@@ -226,4 +225,18 @@ export function mergeProjectedActivity(liveBlocks = [], projectedBlocks = [], ra
   // Recorded positions count stored blocks, never the projected rows inserted
   // here. Stamp that coordinate before prepending, as foldPeerActivity does.
   return [...before, ...liveBlocks.map(withStoredBlockIndex), ...after]
+}
+
+/** The timeline is projected again on every refresh and every sent message.
+ *  Whatever comes out equal keeps its earlier object, so the replies beside an
+ *  unchanged note do not redraw with it. */
+export function keepUnchangedTimeline(prior, next) {
+  if (!prior) return next
+  const messages = keepUnchangedMessages(prior.messages, next.messages)
+  const slots = keepUnchangedEntries(prior.slots, next.slots)
+  const tools = keepUnchangedEntries(prior.tools, next.tools)
+  const positions = keepUnchangedEntries(prior.positions, next.positions)
+  return messages === prior.messages && slots === prior.slots && tools === prior.tools
+    && positions === prior.positions && next.activityEvents === prior.activityEvents
+    ? prior : { ...next, messages, slots, tools, positions }
 }
