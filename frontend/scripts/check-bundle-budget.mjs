@@ -21,10 +21,10 @@ import path from 'node:path'
 // by 1 KiB for paging a chat window opened at a saved reading spot toward the
 // latest message (ChatView's newer-history pages and detached-window state;
 // about 1.5 KiB measured over main's 581.38 KiB, 582.86 KiB in all), and
-// by 5 KiB for shared chats (who wrote each message, the sidebar's Shared
-// list and the guest's view of a chat; 4.9 KiB measured over main's
-// 582.42 KiB, 587.28 KiB in all).
-export const FIRST_PAINT_JS_GZIP_BUDGET = 588 * 1024
+// by 6 KiB for shared chats (who wrote each message, the sidebar's Shared
+// list and the guest's view of a chat; 5.6 KiB measured over main's
+// 582.43 KiB, 588.04 KiB in all).
+export const FIRST_PAINT_JS_GZIP_BUDGET = 589 * 1024
 // Chunks that must never be part of that closure.
 export const DEFERRED_CHUNK_NAMES = Object.freeze([
   'codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt',
