@@ -61,6 +61,7 @@ from app import (
   models,
   owner_grants,
   pending_update,
+  pull_set_approval,
   settled,
   transcript_rows,
 )
@@ -1183,6 +1184,9 @@ class ContributionSubmitBody(BaseModel):
   # The frozen record the owner confirmed. Publication refuses a missing or
   # changed proposal before its first write (confirmed_publication_records).
   expected_record: dict | None = None
+  # The owner's live set card in the calling conversation that lists this
+  # prepared pull request (pull_set_approval.require_push_approved).
+  set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ContributionUpdateBody(BaseModel):
@@ -1190,6 +1194,8 @@ class ContributionUpdateBody(BaseModel):
   # provenance as first publication.
   submitter: Literal["contribute-update-button"] = "contribute-update-button"
   expected_record: dict | None = None
+  # As on ContributionSubmitBody: the set card covering the pull request updated.
+  set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _assert_confirmed_publication(
@@ -3538,6 +3544,9 @@ async def observe_contribution_publication(
         settled = _finish_observation_settlement(app_id, record_id, attempt)
         if settled is not None:
           log_settled(attempt)
+          if (attempt.get("action_input") or {}).get("action") == "submit":
+            # The server-signed settlement resumed: bind as its first pass would have.
+            pull_set_approval.bind_opened(db, app_id, record_id, settled.get("url"), settled.get("number"))
           return response("settled", settled, "The observed outcome is saved.")
         if not _observation_unapplied(record, attempt):
           return response("changed", record, "The saved settlement no longer matches the ledger.", attempt)
@@ -3579,6 +3588,9 @@ async def observe_contribution_publication(
       if saved is None:
         return response("changed", current, "The settlement changed before its ledger write.", attempt)
       log_settled(attempt)
+      if (attempt.get("action_input") or {}).get("action") == "submit":
+        # A lost submit response settled: bind its set card row to the pull request GitHub shows.
+        pull_set_approval.bind_opened(db, app_id, record_id, proof["result"]["url"], proof["result"]["number"])
       return response("settled", saved, "The exact publication outcome is saved.")
 
 
@@ -3615,6 +3627,14 @@ async def submit_contribution(
     [body.expected_record]
     if body is not None and body.expected_record is not None else None,
   )
+  if body is not None and body.set_card is not None:
+    if body.autopilot:
+      # Following lets agents answer reviews in the owner's name, which no set card allows.
+      raise HTTPException(status_code=403, detail="A set card does not switch on following. Nothing was sent.")
+    # Checked on the frozen record the claim is bound to, before anything is sent.
+    await pull_set_approval.require_push_approved(
+      db, principal, body.set_card, app_id=app_id, record_id=record_id, record=confirmed[record_id],
+    )
   # Never wait for the storage lock while retaining the authorization query's
   # connection. The nonce is rechecked inside the lock before the claim.
   submitter = body.submitter if body is not None else "contribute-button"
@@ -3694,6 +3714,12 @@ async def submit_contribution(
           attempt_owner,
         ),
       )
+      try:
+        # As soon as GitHub names the pull request, a set card row naming this
+        # prepared record names it too, before any later step can fail.
+        pull_set_approval.bind_opened(db, app_id, record_id, pr_url, number)
+      except Exception:
+        log.warning("set card binding failed %s/%s", app_id, record_id, exc_info=True)
       try:
         await _record_pending_equivalence_locked(
           {**publication_record, **record_patch},
@@ -4074,6 +4100,11 @@ async def update_existing_contribution(
     [body.expected_record]
     if body is not None and body.expected_record is not None else None,
   )
+  if body is not None and body.set_card is not None:
+    # Checked on the frozen record the claim is bound to, before anything is sent.
+    await pull_set_approval.require_push_approved(
+      db, principal, body.set_card, app_id=app_id, record_id=record_id, record=confirmed[record_id],
+    )
   submitter = (
     body.submitter if body is not None else "contribute-update-button"
   )

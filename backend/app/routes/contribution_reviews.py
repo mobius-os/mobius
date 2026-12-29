@@ -19,7 +19,7 @@ from sqlalchemy import Text, and_, cast, null, or_
 from sqlalchemy.orm import Session, load_only, object_session
 
 from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, owner_input_requests, providers, transcript_rows, settled
-from app import owner_typed_messages
+from app import owner_typed_messages, pull_set_approval
 from app.owner_typed_messages import OwnerMessageCitation
 from app.timeutil import now_naive_utc
 from app import contribution_review_list as list_view
@@ -47,9 +47,9 @@ from app.config import get_settings
 from app.contribution_autopilot import resolve_round_choice
 from app.contribution_review_effects import DispatchResult, WriteWatch
 from app.database import get_db
-from app.deps import (Principal, get_agent_run_principal, get_principal, is_owner_input_principal,
-                      reject_cross_site, require_account_owner, require_account_owner_control,
-                      require_nondelegated_owner_or_app_control)
+from app.deps import (Principal, acts_for_guest, get_agent_run_principal, get_principal, is_owner_input_principal,
+                      is_owner_typed_principal, reject_cross_site, require_account_owner,
+                      require_account_owner_control, require_nondelegated_owner_or_app_control)
 from app.github_contributions import _validate_submit_app
 from app.github_contribution_git import _gh
 from app.github_connection import _github_connection_transaction
@@ -1986,6 +1986,9 @@ class ChatStatusIntent(BaseModel):
   # session, cited instead of asking with a card. The server checks only its
   # provenance (owner_typed_messages); the agent judges what it approves.
   owner_message: OwnerMessageCitation | None = None
+  # The owner's live set card in this conversation that covers this step
+  # (pull_set_approval): the step is then saved already answered by it.
+  set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
   @model_validator(mode="after")
   def card_only(self):
@@ -1994,6 +1997,11 @@ class ChatStatusIntent(BaseModel):
     if self.action in CARD_ONLY_ACTIONS and self.owner_message is not None:
       raise ValueError(f"a {'verdict is submitted' if self.action == 'verdict' else self.action + ' is approved'} "
                        "only on its own card: ask without owner_message")
+    if self.set_card is not None and self.owner_message is not None:
+      raise ValueError("name either set_card or owner_message, not both")
+    if self.set_card is not None and self.action not in pull_set_approval.STEPS:
+      raise ValueError(f"a set card covers only {', '.join(sorted(pull_set_approval.STEPS))}; "
+                       f"{self.action} needs its own approval")
     return self
 
 
@@ -2376,19 +2384,31 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     if cited is not None:
       # Refused here, before anything is saved, when the message cannot cover it.
       await _cited_conditions(db, principal, intent.action, body)
+    covered = None
+    if intent.set_card is not None:
+      # The card covers this step only while live, for a ticked pull request, with the account it was approved
+      # with; a merge also needs its own conditions, read now, before anything is saved.
+      covered = pull_set_approval.require_step(db, principal.chat_id, intent.set_card, body.repo, body.number,
+                                               sheet["identity"].get("actor_id"))
+      if intent.action == "merge":
+        await pull_set_approval.merge_conditions(db, principal, body)
+    # Who already answered: the owner's cited message, or their set card.
+    settled = ((owner_input_requests.OWNER_MESSAGE_ANSWER, _owner_message_answer(cited)) if cited is not None
+               else (pull_set_approval.STEP_ANSWER, pull_set_approval.step_answer(covered)) if covered else None)
     existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
     if existing is not None:
-      if cited is None:
+      if settled is None:
         return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
-      # The owner already said yes in chat: their message settles the open card.
+      # The owner already said yes in chat or on their set card: that settles the open card.
       if not owner_input_requests.stage_answered(
-          db, existing, _owner_message_answer(cited), revision=existing.revision,
-          by=owner_input_requests.OWNER_MESSAGE_ANSWER):
+          db, existing, settled[1], revision=existing.revision, by=settled[0]):
         db.rollback()
         raise HTTPException(409, "The open approval changed. Ask again.")
-      owner_input_requests.stage_owner_message_record(db, existing, cited)
+      if cited is not None:
+        owner_input_requests.stage_owner_message_record(db, existing, cited)
       db.commit()
-      return _approved_by_message(existing.id, spec, cited)
+      return _approved_by_message(existing.id, spec, cited) if cited is not None else _approved_by_set_card(
+        existing.id, spec, covered)
     try:
       normalized = owner_input_requests.normalize_spec({**spec, "context": None})
       normalized["context"] = spec["context"]
@@ -2407,11 +2427,11 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     row = models.OwnerInputRequest(id=str(uuid.uuid4()), chat_id=principal.chat_id,
       goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id, key=key, revision=1,
       spec_json=normalized, blocks_json={}, status="open")
-    if cited is not None:
-      # Saved already answered by the owner's message: no card is shown, and
-      # the same one-use apply below spends it.
-      row.status, row.answer_json, row.answered_revision = "answered", _owner_message_answer(cited), 1
-      row.answered_by, row.answered_at = owner_input_requests.OWNER_MESSAGE_ANSWER, now_naive_utc()
+    if settled is not None:
+      # Saved already answered by the owner's message or set card: no card is
+      # shown, and the same one-use apply below spends it.
+      row.status, row.answer_json, row.answered_revision = "answered", settled[1], 1
+      row.answered_by, row.answered_at = settled[0], now_naive_utc()
     db.add(row)
     if cited is not None:
       db.flush()
@@ -2419,6 +2439,8 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     db.commit()
     if cited is not None:
       return _approved_by_message(row.id, spec, cited)
+    if covered is not None:
+      return _approved_by_set_card(row.id, spec, covered)
     return {"approval_id": row.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
 
 
@@ -2429,6 +2451,11 @@ def _owner_message_answer(cited: dict) -> dict:
 def _approved_by_message(approval_id: str, spec: dict, cited: dict) -> dict:
   return {"approval_id": approval_id, "state": "approved_by_owner_message",
           "work_key": spec["work_key"], "owner_message": cited}
+
+
+def _approved_by_set_card(approval_id: str, spec: dict, covered: dict) -> dict:
+  return {"approval_id": approval_id, "state": "approved_by_set_card",
+          "work_key": spec["work_key"], "set_card": covered["id"]}
 
 
 def _recheck_owner_message(db, principal, cited) -> None:
@@ -2482,9 +2509,15 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     cited = (row.answer_json or {}).get("owner_message")
     if not isinstance(cited, dict):
       raise HTTPException(403, "The owner has not approved this exact status change.")
-  # A cited message's own conditions (merge and ready) are read from GitHub before the burn,
-  # so a refusal leaves the approval unspent; the merge checks them again on its own read.
-  checked = await _cited_conditions(db, principal, intent.action, body) if cited is not None else None
+  set_card = pull_set_approval.step_card(row)
+  pinned_actor = (row.spec_json.get("github_identity") or {}).get("actor_id")
+  if set_card is not None:
+    pull_set_approval.require_step(db, principal.chat_id, set_card["id"], body.repo, body.number, pinned_actor)
+  # A cited message's own conditions (merge and ready), and a set card's merge conditions, are read from GitHub
+  # before the burn, so a refusal leaves the approval unspent; the merge checks them again on its own read.
+  checked = (await _cited_conditions(db, principal, intent.action, body) if cited is not None
+             else await pull_set_approval.merge_conditions(db, principal, body)
+             if set_card is not None and intent.action == "merge" else None)
   evidence = checked[0] if checked else None
 
   # A released or transferred claim cannot carry consent into another acquisition.
@@ -2493,8 +2526,11 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     if cited is not None:
       # A deleted or rewritten message withdraws the approval it gave.
       _recheck_owner_message(db, principal, cited)
-      if evidence and _run_evidence(db, principal, body) != evidence:
-        raise HTTPException(409, "The review evidence changed. Nothing was sent.")
+    if set_card is not None:
+      # A Stop, a newer card or the card's end withdraws it, up to the write.
+      pull_set_approval.require_step(db, principal.chat_id, set_card["id"], body.repo, body.number, pinned_actor)
+    if evidence and _run_evidence(db, principal, body) != evidence:
+      raise HTTPException(409, "The review evidence changed. Nothing was sent.")
     released = status_approval_released(db, principal.owner.id, row)
     if released:
       raise HTTPException(409, released)
@@ -2505,7 +2541,9 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if not burned:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  merge_guard = (_cited_merge_guard(evidence, body.head_sha, checked[1])
+  merge_guard = (pull_set_approval.merge_guard(evidence, body, checked[1])
+                 if checked and set_card is not None and intent.action == "merge"
+                 else _cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
   watch = WriteWatch(_gh)
   try:
@@ -2526,6 +2564,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     raise HTTPException(exc.status_code, detail, headers=exc.headers) from exc
   if intent.action == "repair-push" and _hand_back(db, row, intent.action, body, watch, authorize):
     result = {**result, "approval": "unspent"}
+  if set_card is not None and isinstance(result, dict) and result.get("state") == "merged":
+    pull_set_approval.note_merged(db, set_card["id"], body.repo, body.number)
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
 
 
@@ -2546,6 +2586,33 @@ def status_approval_released(db, owner_id, row) -> str | None:
       acquisition_id=row.spec_json["acquisition"], released_at=None, completed_at=None).first():
     return "This status approval's work is no longer held by this chat."
   return None
+
+
+@router.post("/api/github/pulls/set-approval", dependencies=[Depends(reject_cross_site)])
+async def ask_pull_set_approval(body: pull_set_approval.PullSetAsk, db: Session = Depends(get_db),
+                                principal: Principal = Depends(get_agent_run_principal)):
+  """Ask the owner, on one platform-written card, to let this conversation get several of their own pull requests
+  merged (pull_set_approval). Returns ``{card_id, state: "waiting_for_owner"}``; the owner ticks it in this chat.
+  Each step it covers is then asked at status-approval with ``set_card`` and applied as usual."""
+  return await pull_set_approval.ask(db, principal, body)
+
+
+@router.get("/api/github/pulls/set-approval/{card_id}")
+async def read_pull_set_approval(card_id: str, db: Session = Depends(get_db),
+                                 principal: Principal = Depends(get_principal)):
+  """A set card as its record shows it: each pull request's state, whether it is live, why it ended."""
+  if principal.scope != "owner" or principal.app_id is not None or acts_for_guest(principal):
+    raise HTTPException(403, "Only the owner and their agents read a set card.")
+  return await pull_set_approval.read_view(db, card_id, chat_id=principal.chat_id)
+
+
+@router.post("/api/github/pulls/set-approval/{card_id}/stop", dependencies=[Depends(reject_cross_site)])
+def stop_pull_set_approval(card_id: str, db: Session = Depends(get_db),
+                           principal: Principal = Depends(get_principal)):
+  """The owner's Stop on a set card: nothing more is allowed under it. Idempotent; only their own session."""
+  if not is_owner_typed_principal(principal):
+    raise HTTPException(403, "Only you can stop a set card, from your own Möbius session.")
+  return pull_set_approval.stop(db, card_id)
 
 
 # True for every hand-back: a cause that clears lets the same approval through, while a pull

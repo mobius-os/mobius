@@ -1012,6 +1012,8 @@ class OwnerRequestAnswer(BaseModel):
   revision: int
   selected: list[str] = Field(default_factory=list, max_length=8)
   text: str | None = None
+  # A set card's answer: the ids of the pull requests left ticked (pull_set_approval).
+  rows: list[str] | None = Field(default=None, max_length=20)
 
 
 class OwnerRequestAnswers(BaseModel):
