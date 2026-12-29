@@ -6439,6 +6439,8 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   gap: 8px;
   min-height: 32px;
 }
+/* The switch's place while its code downloads. */
+.chat__retry-switch-space { width: 36px; }
 /* The label fills the row, so a tap anywhere on its height toggles the
    switch; it is not focusable, so the switch stays the one tab stop. */
 .chat__retry-auto > label {

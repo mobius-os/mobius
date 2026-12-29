@@ -401,6 +401,7 @@
   "src/lib/__tests__/appsSdkLodash.test.js": 0.2,
   "src/lib/__tests__/artifactOutputRevalidates.test.js": 0.2,
   "src/lib/__tests__/audioSession.test.js": 0.2,
+  "src/lib/__tests__/autoContinueSwitchMounted.test.js": 12.5,
   "src/lib/__tests__/backgroundAgentSave.test.js": 0.2,
   "src/lib/__tests__/backgroundProviderOrder.test.js": 0.2,
   "src/lib/__tests__/bundleBudget.test.js": 0.2,
