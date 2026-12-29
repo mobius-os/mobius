@@ -271,11 +271,15 @@ to fix, and each fix needs another release, so check these before publishing:
   downloaded content as text, or clean it. Never build a command, query, file
   path or storage key from it unchecked.
 - **Agents that read outside content alone are locked in.** Web pages, feeds,
-  documents or messages that reach an agent in the background need an `agent`
-  scope below `admin` (see "What the app's agents can reach"). Telling the agent
-  to ignore instructions is not a boundary.
+  documents or messages that reach an agent in the background need a scope
+  below `admin`, for the whole app or for that chat with `agent_access` (see
+  "What the app's agents can reach"), and only the `allow_tools` they need:
+  `web` or `keys` next to private data is a way out. Telling the agent to ignore
+  instructions is not a boundary.
 - **The reviewed code is the code that runs.** Use exact versions or commits for
-  everything loaded or installed, and no code whose purpose can't be read.
+  everything loaded or installed from outside Möbius, and no code whose purpose
+  can't be read. For what Möbius provides, keep the bare imports and the
+  unversioned `/vendor/katex/` path (see "Libraries").
 - **No keys in the source, and no unused access.** Say in the listing when
   server code reads other apps, chats or Möbius itself.
 
@@ -1399,7 +1403,7 @@ for `\cancel`, so check the formulas the app uses.
 
 Do not make an offline-capable app depend on an absolute CDN import. A dynamic `https://esm.sh/...` import bypasses the app bundle, fails cold offline, and can strand the entire render path. If a package is not in the supported list, it needs a deliberate platform change (see `mobius-development.md`); do not work around it with a CDN import in an offline-capable app. Keep the browser-level module under the parent broker's 8 MiB transfer cap.
 
-Online-only apps may still use an explicit `https://esm.sh/...` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
+Online-only apps may still use an explicit `https://esm.sh/<package>@<exact version>` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
 
 ---
 
