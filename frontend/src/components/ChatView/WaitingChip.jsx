@@ -126,9 +126,9 @@ function HandoffNotes({ unlistedHelpers, automatic }) {
 
 // Many handoffs fold into one line of calm counts; opening it lists every row
 // above it, grouped by who acts next, inside the foot's own scroll.
-function HandoffSummary({ label, needsYou, open, onToggle }) {
+function HandoffSummary({ label, open, onToggle }) {
   return (
-    <section className="chat__wait-card chat__handoff-summary" data-needs-owner={needsYou ? '' : undefined} aria-label="In progress">
+    <section className="chat__wait-card chat__handoff-summary" aria-label="In progress">
       <button type="button" className="chat__wait-summary" title={label}
         aria-expanded={open} aria-label={`${open ? 'Collapse' : 'Expand'} in-progress work: ${label}`}
         onPointerDown={event => event.preventDefault()}
@@ -277,7 +277,6 @@ export default memo(function WaitingChip({
           </FootRise>
           <HandoffSummary
             label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
-            needsYou={waits.some(waitNeedsOwner)}
             open={listOpen}
             onToggle={toggleList}
           />
