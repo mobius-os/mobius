@@ -144,7 +144,7 @@ def remembered_sources(path: Path) -> list[dict]:
   """The source list the current index was built from, or [] when unknown."""
   try:
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-      head = handle.read(16384)
+      head = handle.read(65536)  # above the longest list normalize_sources keeps, escaped
     match = _SOURCE_LIST.search(head)
     return normalize_sources(json.loads(match[1])) if match else []
   except (OSError, ValueError):

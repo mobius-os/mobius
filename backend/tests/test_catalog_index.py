@@ -360,6 +360,15 @@ def test_a_refresh_without_sources_scans_the_list_the_index_was_built_from(
   assert ci.remembered_sources(skills_dir / ci.INDEX_FILENAME)[0]["label"] == owned["label"]
 
 
+def test_the_longest_list_a_refresh_keeps_is_remembered(skills_dir):
+  longest = ci.normalize_sources([
+    {"repo": f"{'-' * 39}/{'-' * 98}{n:02}", "path": "-" * 200, "ref": "-" * 100, "label": "-" * 200} for n in range(12)])
+  assert len(longest) == ci._MAX_SOURCES
+  index = skills_dir / ci.INDEX_FILENAME
+  index.write_text(ci._source_list_line(longest) + "\n", encoding="utf-8")
+  assert ci.remembered_sources(index) == longest
+
+
 def test_a_refresh_without_any_known_list_scans_the_defaults(skills_dir, monkeypatch):
   scanned = []
 
