@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { advanceChatRunSignal, chatRunSignalDelta, EMPTY_CHAT_RUN_SIGNAL } from '../../../lib/chatRunSignal.js'
+import { runtimeReadMergesQueue } from '../embeddedSystemStream.js'
 import { chatDetailCacheValue, shouldRefetchTranscriptForRuntime } from '../../../lib/chatDetailCache.js'
 import { chatPath } from '../../../api/client.js'
 import {
@@ -447,6 +448,7 @@ function runtimeRefreshHarness(owner, server, overrides = {}) {
     queryClient: { getQueryData: () => harness.cache }, chatMessagesQueryKey: chatId => ['chat', chatId],
     goalPresentationFromRuntime, normalizeBackgroundHelpers: value => value,
     hasPendingQuestionMessage: () => true, pendingQueue: { hydrate: noop },
+    runtimeReadMergesQueue, sharedQueueRef: { current: false },
     fetchMessages: (...args) => owner.state.fetchMessages(...args),
     commitRuntimeSnapshot: noop, updateChatRuntimeCache: noop, onRuntimeSettledIdle: noop,
     setActiveAssistantMessageId: noop, setRecoveryRunId: noop, setContinuationWait: noop,

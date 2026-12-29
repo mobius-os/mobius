@@ -149,7 +149,7 @@ def test_an_app_created_conversation_cannot_ask_to_follow(follow):
   db, principal, _record, _live = follow
   db.query(models.Chat).filter_by(id=principal.chat_id).update({"created_by_app_id": 1})
   db.commit()
-  assert refused(ask, db, principal, follow_intent()) == 409
+  assert refused(ask, db, principal, follow_intent()) == 403
   assert grant_row(db) is None
 
 

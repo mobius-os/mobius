@@ -2716,10 +2716,11 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: authorize failed (${res.status})`);
 		const data = await res.json();
 		if (!data || typeof data.capability !== "string") throw new Error("window.mobius.chat: authorize failed (missing capability)");
+		embedUrls.granted?.(data);
 		return data.capability;
 	}
 	async function revokeEmbed(chatId, instanceId) {
-		if (!chatId || !instanceId) return;
+		if (!chatId || !instanceId || !embedUrls.sessions) return;
 		try {
 			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
@@ -3087,6 +3088,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 					if (guidance) msg.guidance = guidance;
 					if (desktopMedia) msg.desktop = desktopMedia.matches;
 					if (opts.focus === true) msg.focus = true;
+					if (typeof opts.viewerHandle === "string" && opts.viewerHandle) msg.viewerHandle = opts.viewerHandle;
 					targetFrame.contentWindow.postMessage(msg, "*");
 				},
 				onAttemptError: (error) => {
@@ -5399,8 +5401,9 @@ function cleanText(value, maximum = 256) {
 /** Host-mediated Projects access for opaque mini-app frames.
 *
 * The shell attributes every request to the exact AppCanvas window and only
-* exposes projects created from that app's own installed templates. Pages can
-* additionally add its own eligible builder output through the attributed host. Apps never
+* exposes projects created from that app's own installed templates. An app that
+* declares `contributes.creations` can also add its own eligible items to
+* Projects through the attributed host. Apps never
 * receive the owner's bearer token or arbitrary project filesystem access.
 */
 function makeProjects() {

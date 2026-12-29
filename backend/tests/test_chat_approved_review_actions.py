@@ -1008,7 +1008,7 @@ def test_an_app_created_conversation_cannot_ask_for_a_respond_card(respond):
   db, principal, _root, _write, _pull = respond
   db.query(models.Chat).filter_by(id=principal.chat_id).update({"created_by_app_id": 1})
   db.commit()
-  assert refused(ask, db, principal, respond_intent()) == 409
+  assert refused(ask, db, principal, respond_intent()) == 403
 
 
 # -- Post findings and Post it anyway, for a core run -----------------------------------

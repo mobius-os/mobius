@@ -25,6 +25,27 @@ test('the queued message open in the chat box offers Stop editing instead of the
     'only the other row keeps its pencil')
 })
 
+test('a shared chat names someone else\'s queued message and offers its controls only to whoever may use them', () => {
+  const shared = [
+    { cid: 'g1', content: 'From alice', _author: { role: 'guest', handle: '@alice', member: 'm1' } },
+    { cid: 'o1', content: 'From the owner', _author: { role: 'owner', handle: '@sam', member: null } },
+  ]
+  const asBob = renderToStaticMarkup(createElement(QueuedMessages, { items: shared, viewer: { role: 'guest', handle: '@bob' } }))
+  assert.match(asBob, /class="queued__author">@alice<\/span>/)
+  assert.match(asBob, /class="queued__author">@sam<\/span>/)
+  assert.doesNotMatch(asBob, /Edit queued message|Cancel queued message/)
+  const asOwner = renderToStaticMarkup(createElement(QueuedMessages, { items: shared }))
+  assert.match(asOwner, /class="queued__author">@alice<\/span>/)
+  assert.equal(asOwner.match(/aria-label="Edit queued message"/g)?.length, 1, 'only her own row has a pencil')
+  assert.equal(asOwner.match(/aria-label="Cancel queued message"/g)?.length, 2)
+  // Only the owner sends queued rows into the running turn; a guest never does.
+  const steering = { items: shared, steerActive: true }
+  assert.equal(renderToStaticMarkup(createElement(QueuedMessages, steering))
+    .match(/aria-label="Send this queued message now"/g)?.length, 2)
+  assert.doesNotMatch(renderToStaticMarkup(createElement(QueuedMessages, { ...steering, viewer: { role: 'guest', handle: '@alice' } })),
+    /Send this queued message now/)
+})
+
 test('the tray never renders its own editor', () => {
   const html = renderToStaticMarkup(createElement(QueuedMessages, { items }))
   assert.doesNotMatch(html, /<textarea/)
@@ -68,6 +89,14 @@ test('an open queued message can be saved while a question waits or the draft up
     'a draft still waits for the question card')
   assert.match(primaryButton({ hasUploading: true }), /aria-label="Send"[^>]*disabled/,
     'a draft still waits for its uploads')
+})
+
+test('a guest is offered Stop only for a turn guests alone started', () => {
+  const stop = /aria-label="Stop"/
+  assert.match(primaryButton({ sending: true, hasInput: false }), stop)
+  assert.doesNotMatch(primaryButton({ sending: true, hasInput: false, stopOffered: false }), stop)
+  assert.doesNotMatch(primaryButton({ questionBlocked: true, stopOffered: false }), stop)
+  assert.match(primaryButton({ sending: true, hasInput: false, stopOffered: false }), /aria-label="Voice input"/)
 })
 
 test('a held queue is sent from its tray while the empty composer keeps the mic', () => {

@@ -56,7 +56,7 @@ test('Send, Steer, and Stop reuse one continuously visible primary action', () =
     /if \(!holdsQueuedEdit && !questionBlocked && sending && !hasInput && showSteer\)[\s\S]*?<button[\s\S]*?<\/button>/,
   )?.[0] || ''
   const stopBlock = inputBar.match(
-    /if \(!holdsQueuedEdit && \(questionBlocked \|\| \(sending && !hasInput\)\)\)[\s\S]*?<button[\s\S]*?<\/button>/,
+    /if \(stopOffered && !holdsQueuedEdit && \(questionBlocked \|\| \(sending && !hasInput\)\)\)[\s\S]*?<button[\s\S]*?<\/button>/,
   )?.[0] || ''
   const sendBlock = inputBar.match(
     /if \(holdsQueuedEdit \|\| \(hasInput && !listening\)\)[\s\S]*?<button[\s\S]*?<\/button>/,

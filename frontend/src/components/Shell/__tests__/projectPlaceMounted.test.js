@@ -100,6 +100,17 @@ test('a chat open here that joins a project moves into it: the one on screen wit
   assert.deepEqual(Object.values(panes).flatMap(pane => pane.tabs), [chat('other')], 'and neither stays a tab here')
 })
 
+test('a notice about a shared chat steps out of a project to the Shared list', { skip }, async t => {
+  const page = await open(t, '&chat=garden-a')
+  await chatOnScreen(page, 'garden-a')
+  await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+    data: { type: 'notification-click', target: '/shell/?drawer=shared' },
+  })))
+  await page.locator('.drawer [data-list-tab="shared"][aria-selected="true"]').waitFor()
+  await page.locator('.projects-directory').waitFor()
+  assert.equal(await openProject(page).count(), 0)
+})
+
 for (const opened of [true, false]) {
   test(`a chat on screen that joins a project stays the one shown, also when only the chat list is refreshed (its project ${opened ? 'opened before' : 'never opened'})`, { skip }, async t => {
     const page = await open(t, '&chat=target')

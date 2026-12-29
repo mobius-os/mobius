@@ -277,9 +277,14 @@ def _live_sent(secret: str) -> dict | None:
   return None
 
 
-def _connect_app_target(db: Session) -> str | None:
-  app_id = db.query(models.App.id).filter(models.App.slug == "connect").scalar()
-  return f"/shell/?app={app_id}" if app_id else None
+def _machine_manager(db: Session) -> tuple[str, str | None]:
+  """Where offers are handled: the installed app the owner allowed to manage
+  paired computers (the oldest if several may), as `" in <name>"` for a
+  sentence and its address, or nothing when no app may."""
+  app = db.query(models.App).filter(
+    models.App.connect_manage.is_(True), models.App.deleted_at.is_(None),
+  ).order_by(models.App.id.asc()).first()
+  return (f" in {app.name}", f"/shell/?app={app.id}") if app is not None else ("", None)
 
 
 # -- granter ---------------------------------------------------------------
@@ -545,12 +550,12 @@ async def redeem_offer(request: Request, body: OfferRedeem, db: Session = Depend
       raise HTTPException(410, GONE)
   finally:
     _redeeming.discard(offer_id)
+  where, target = _machine_manager(db)
   await notify_owner_async(
     db, owner_id,
     title=f"@{record['handle']} can now control this Möbius",
-    body="They accepted your Connect access offer. Revoke it any time in Connect.",
-    source_type="system", source_id=offer_id,
-    target=_connect_app_target(db), tag=f"connect-offer:{offer_id}",
+    body=f"They accepted your offer of access. Revoke it any time{where}.",
+    source_type="system", source_id=offer_id, target=target, tag=f"connect-offer:{offer_id}",
   )
   return {"status": "connected"}
 
@@ -634,12 +639,13 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
     _admit_sender(handle, now)
     _save("received", record)
   access = "full access" if details.agent else "command access"
+  where, target = _machine_manager(db)
   await notify_owner_async(
     db, owner_id,
     title=f"@{handle} offered you access to their Möbius",
-    body=f"Accept in Connect to add it to your machines ({access}).",
+    body=f"Accept it{where} to add it to your machines ({access}).",
     source_type="system", source_id=record["id"],
-    target=_connect_app_target(db), tag=f"connect-offer:{record['id']}",
+    target=target, tag=f"connect-offer:{record['id']}",
   )
   return {"status": "received"}
 

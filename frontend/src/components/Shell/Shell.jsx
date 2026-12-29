@@ -93,6 +93,7 @@ import {
   isImmersiveActive,
 } from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
+import { creationAppsFrom, creationAppsKey } from '../ChatView/chatArtifacts.js'
 import {
   invalidateChatActivityForSystemEvent,
 } from '../ChatView/chatActivityQueries.js'
@@ -861,7 +862,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   useEffect(() => {
     for (const app of apps) migrateLegacyAppFrameStorage(app.id, app.slug)
   }, [apps])
-  const artifactsAppId = apps.find(app => app.slug === 'pages')?.id ?? null
+  // Apps that list their creations in a chat's menu. Keyed by declaration so
+  // an apps refetch does not hand every chat pane a new array.
+  const creationAppsSignature = creationAppsKey(creationAppsFrom(apps))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const creationApps = useMemo(() => creationAppsFrom(apps), [creationAppsSignature])
   const projects = projectsQuery.data ?? EMPTY_LIST
   const projectTemplates = projectTemplatesQuery.data ?? EMPTY_LIST
   const chats = chatsQuery.data ?? EMPTY_LIST
@@ -2165,6 +2170,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const response = await api.projects.importSource({
       kind: source.kind,
       source_id: String(source.id),
+      ...(source.kind === 'artifact' ? { catalog_app_id: Number(source.catalog_app_id) } : {}),
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project import failed:')
@@ -2177,7 +2183,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     queryClient.setQueryData(projectQueries.keys.importSources, current => current && ({
       ...current,
       apps: current.apps?.filter(row => source.kind !== 'app' || String(row.id) !== String(source.id)),
-      artifacts: current.artifacts?.filter(row => source.kind !== 'artifact' || String(row.id) !== String(source.id)),
+      artifacts: current.artifacts?.filter(row => source.kind !== 'artifact'
+        || String(row.id) !== String(source.id)
+        || String(row.catalog_app_id) !== String(source.catalog_app_id)),
     }))
     void projectQueries.importSources.invalidate(queryClient)
     openProject(project)
@@ -2391,6 +2399,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     closeDrawer,
     openDrawer,
   ])
+  // The list the sidebar is asked to show. A fresh object asks again.
+  const [drawerListRequest, setDrawerListRequest] = useState(null)
+  // Open the sidebar on its Shared list, for a notice about an invitation
+  // waiting there. A project in front takes the sidebar's place on a wide
+  // screen, so it steps back to Projects first.
+  const openSharedChatsRef = useRef(null)
+  openSharedChatsRef.current = () => {
+    if (projectFocus) navTo('projects')
+    setDrawerListRequest({ tab: 'shared' })
+    if (!(persistentDrawer ? desktopSidebarOpen : drawerOpen)) handleToggleNavigation()
+  }
+  useEffect(() => {
+    if (bootRouteApplied && deepLink?.drawer === 'shared') openSharedChatsRef.current()
+  }, [bootRouteApplied])
   useWorkspaceDrag({
     contentElRef,
     sceneInputsRef,
@@ -3176,6 +3198,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (target?.view === 'projects') {
       navToRef.current('projects')
+    } else if (target?.view === 'shared-chats') {
+      openSharedChatsRef.current()
     }
   }, [openAppWithIntent, openProjectTarget, openSettingsSection, requestComposer])
 
@@ -3571,6 +3595,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
     } else if (ev.type === 'project_invites_changed') {
       void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
+    } else if (ev.type === 'chat_invites_changed') {
+      // The Shared list's received part (receivedChatsQuery), if it was opened.
+      void queryClient.invalidateQueries({ queryKey: ['chat-invites'] })
     } else if (ev.type === 'project_file_changed') {
       const projectId = ev.projectId == null ? null : String(ev.projectId)
       if (projectId) {
@@ -5273,7 +5300,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           projectId={projectId}
           onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
-          artifactsAppId={artifactsAppId}
+          creationApps={creationApps}
           runtimeActive={active}
           keepTranscriptPainted={false}
           focusedPresentation={false}
@@ -5495,6 +5522,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
       <Drawer
         open={navigationOpen}
+        listRequest={drawerListRequest}
         onInternalNav={handleChatInternalNav}
         persistent={persistentDrawer}
         width={desktopSidebarWidth}
@@ -5883,7 +5911,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNewChatRetry={retryDraftFirstNewChat}
                 onNewChatCommand={handleNewChatCommand}
                 onBranchChat={handleBranchChat}
-                artifactsAppId={artifactsAppId}
+                creationApps={creationApps}
                 // Runtime activity and painting are independent during a handoff:
                 // staging owns the work while held remains the visual cover.
                 runtimeActive={surfaceVisible && chatPanesVisible && role !== 'held'}

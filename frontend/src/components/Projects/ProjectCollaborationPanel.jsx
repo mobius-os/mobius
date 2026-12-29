@@ -4,7 +4,6 @@ import { useQuery } from '@tanstack/react-query'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
-import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import Files from 'lucide-react/dist/esm/icons/files.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import GitFork from 'lucide-react/dist/esm/icons/git-fork.mjs'
@@ -22,6 +21,7 @@ import PersonRow, { PeopleList, presenceLine } from './PersonRow.jsx'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
 import LoadError from './LoadError.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
+import LinkToCopy from './LinkToCopy.jsx'
 import './ProjectCollaborationPanel.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -48,24 +48,6 @@ function useCollaboration(projectId) {
 // Your own line is your @handle, unless it is already the name.
 function memberLine(member, ownHandle, name) {
   return member.you && ownHandle && name !== `@${ownHandle}` ? `@${ownHandle}` : presenceLine(member)
-}
-
-// A private link to send, shown once: only its digest is kept.
-function LinkToCopy({ url, label }) {
-  const [copied, setCopied] = useState(false)
-  const [error, setError] = useState('')
-  async function copy() {
-    setError('')
-    try { await navigator.clipboard.writeText(url); setCopied(true) }
-    catch { setError('Copy failed. Select the link and copy it manually.') }
-  }
-  return <>
-    <div className="share-link">
-      <input className="m-input" readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
-      <Button variant="outline" size="lg" onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</Button>
-    </div>
-    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
-  </>
 }
 
 // One person with access: the owner, or a member (everyone else is one kind

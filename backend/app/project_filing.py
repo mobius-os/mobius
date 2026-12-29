@@ -496,8 +496,9 @@ def _messages(
   """What the owner wrote in the project's chats after ``since``, their
   answers to agents' questions included, oldest first, ``most`` of them at
   most, and how far that reads. Never a member's chat, which stays when the
-  project was shared. What looks like a key is taken out."""
-  from app import project_guest_chats
+  project was shared, nor what a guest wrote in the owner's chat before it
+  was moved here. What looks like a key is taken out."""
+  from app import chat_authors, project_guest_chats
   from app.chat_log_redaction import scrub_secrets
   from app.chat_message_content import strip_upload_augmentation
   message, chat = models.ChatMessage, models.Chat
@@ -511,6 +512,8 @@ def _messages(
   for (body,) in bodies:
     at, text = body.get("ts"), body.get("content")
     if not isinstance(at, int) or at <= since or not isinstance(text, str):
+      continue
+    if chat_authors.is_guest(body):
       continue
     text = scrub_secrets(strip_upload_augmentation(text)).strip()
     if not text:

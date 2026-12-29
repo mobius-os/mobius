@@ -219,7 +219,9 @@ export function MemberProjectChat({ projectId, chatId, newChat = null, focus = f
           )}
         </ChatGreeting>
       ) : chats.isLoading || membership.query.isLoading ? <p className="projects-empty" role="status">Opening chat…</p>
-        : chats.isError ? (
+        // Only a list that was never read shows the error instead of the chat:
+        // what was typed or just sent is in the chat's frame and nowhere else.
+        : chats.isError && !chats.data ? (
           <div className="projects-empty" role="alert">
             <p>{chats.error?.message || 'Chats are unavailable.'}</p>
             <Button onClick={() => chats.refetch()}>Try again</Button>

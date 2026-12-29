@@ -10,6 +10,9 @@ from app import models, project_feed
 
 
 PROJECT_CHANGE_LIMIT = 1000
+# How a change names the agent that made it. Everyone in the project reads
+# changes, and a chat's title belongs to whoever may open the chat.
+PROJECT_AGENT = "Project agent"
 
 
 def append_project_change(
@@ -81,6 +84,7 @@ def project_change_view(row: models.ProjectChange) -> dict:
     # Files changed together share it: one transaction is all of them.
     "txn_id": row.txn_id,
     "actor_key": row.actor_key,
-    "display_name": row.display_name,
+    # Rows from before agents were recorded this way hold the chat's title.
+    "display_name": PROJECT_AGENT if row.actor_key.startswith("agent:") else row.display_name,
     "created_at": row.created_at.isoformat() if row.created_at else None,
   }

@@ -285,6 +285,25 @@ for (const as of ['link', 'handle']) {
     assert.equal(await tabs(page).count(), 3)
   })
 
+  test(`a member's (${as}) open chat stays while the owner's Möbius is out of reach`, { skip }, async () => {
+    const page = await open({ as }, DESKTOP)
+    await page.evaluate(key => sessionStorage.setItem(key, JSON.stringify({ tabs: ['chat:a'], activeTab: 'chat:a' })),
+      `mobius:project-open:member:${as === 'handle' ? 'remote-garden' : 'garden'}`)
+    await page.addInitScript(() => {
+      window.startWith = [{ id: 'a', title: 'Chat a', mine: true, author: 'Sam', shared: false, has_messages: true, title_locked: false }]
+    })
+    await page.reload()
+    const frame = page.locator('.project-tabs__panel:not([hidden]) iframe')
+    await frame.waitFor({ state: 'attached' })
+    // What was typed or just sent is only in this frame: another one, even of
+    // the same chat, would open without it.
+    await frame.evaluate(node => { node.dataset.kept = 'yes' })
+    await page.evaluate(() => { window.unreachable = true; return window.refresh() })
+    assert.equal(await page.locator('iframe[data-kept="yes"]').count(), 1)
+    await page.evaluate(() => { window.unreachable = false; return window.refresh() })
+    assert.equal(await page.locator('iframe[data-kept="yes"]').count(), 1)
+  })
+
   test(`a member (${as}) opens as many new chats as they press for`, { skip }, async () => {
     const page = await open({ as, hold: 1 }, DESKTOP)
     await newChat(page).waitFor()

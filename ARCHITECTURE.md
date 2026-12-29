@@ -2320,7 +2320,7 @@ existing participant-answer contract. The owner's Möbius account (profile,
 sign-in email, deployments and credit), management of the owner's GitHub
 connection, and publishing or changing anything on GitHub or the Community
 Store under the owner's identity (Contribute's sends, updates, assignments,
-merges and replies, project pushes, Reviewer posts, Store listings, reviews
+merges and replies, project pushes, Store listings, reviews
 and install receipts) are refused to any bearer carrying a guest's lineage:
 the guest's session and the apps, services, agents and helpers it starts,
 whatever access the guest holds (`deps.require_account_owner`,

@@ -5,7 +5,8 @@
   "contributes": {
     "actions": [{"id": "save", "title": "Save to Notes", "in": ["message"], "opens": "saver"}],
     "components": [{"id": "saver", "title": "Save to Notes"}],
-    "parts": [{"part": "composer", "file": "ui/composer.jsx"}]
+    "parts": [{"part": "composer", "file": "ui/composer.jsx"}],
+    "creations": {"version": 1, "records": "items", "sources": "sources", "open": "item"}
   }
 
 - An **action** is a button in a place; pressing it opens a component.
@@ -15,6 +16,14 @@
   ``"replaces": true`` replaces. It runs in the shell's page as the owner and no
   permission can hold it back, so only an app made on this Möbius may have one
   (``page_code_allowed``; compiled by ``app_page_code``).
+- **creations** are the items the app keeps in its own storage, one JSON
+  record per item at ``<records>/<id>.json``. A chat's message-box menu lists
+  the ones that chat made or changed and opens one with the intent
+  ``<open>:<id>``. With ``sources``, an item whose record names its builder
+  source (``project_import``) can be added to Projects in place, from
+  ``<sources>/<id>/``. Möbius reads only this app's own storage, and the
+  record is the app's data: untrusted, shown as text. The record fields are
+  documented in ``building-apps.md`` ("Listing what an app makes").
 
 Places and parts name something about Möbius, never an app. Ones this Möbius
 does not know are left out rather than refused, so a newer app still installs
@@ -42,7 +51,14 @@ PARTS = {
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _TITLE_MAX = 40
-_NOTHING = {"actions": [], "components": [], "parts": []}
+_NOTHING = {"actions": [], "components": [], "parts": [], "creations": None}
+# The record format a creations declaration promises. A version this Möbius
+# does not know is left out, like an unknown place.
+CREATIONS_VERSION = 1
+# One folder name at the top of the app's storage; never hidden or a path.
+_FOLDER = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# The intent kind an item opens with, as in /shell/?app=<slug>&intent=<kind>:<id>.
+_INTENT_KIND = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
 class ContributionError(ValueError):
@@ -78,7 +94,33 @@ def _shown(where: str, entry: Mapping, known: frozenset[str]) -> dict[str, Any]:
   return {"id": entry["id"], "title": title.strip(), "in": sorted(known.intersection(places))}
 
 
-def normalize(manifest: Mapping) -> dict[str, list[dict[str, Any]]] | None:
+def _creations(value: Any) -> dict[str, Any] | None:
+  if value is None:
+    return None
+  if not isinstance(value, Mapping):
+    raise ContributionError("Manifest `contributes.creations` must be an object.")
+  if type(value.get("version")) is not int:
+    raise ContributionError("Manifest `contributes.creations.version` must be a whole number.")
+  if value["version"] != CREATIONS_VERSION:
+    return None
+  records, sources, kind = value.get("records"), value.get("sources"), value.get("open")
+  if not isinstance(records, str) or not _FOLDER.fullmatch(records):
+    raise ContributionError("Manifest `contributes.creations.records` must be one folder name such as `items`.")
+  if sources is not None and (
+    not isinstance(sources, str) or not _FOLDER.fullmatch(sources) or sources == records
+  ):
+    raise ContributionError(
+      "Manifest `contributes.creations.sources` must be one folder name other than `records`.",
+    )
+  if not isinstance(kind, str) or not _INTENT_KIND.fullmatch(kind):
+    raise ContributionError("Manifest `contributes.creations.open` must be an intent kind such as `item`.")
+  found = {"version": CREATIONS_VERSION, "records": records, "open": kind}
+  if sources is not None:
+    found["sources"] = sources
+  return found
+
+
+def normalize(manifest: Mapping) -> dict[str, Any] | None:
   """The declaration this Möbius can honour, or None when there is none.
 
   Raises ContributionError for a mistake; a place or part it does not know is
@@ -117,11 +159,15 @@ def normalize(manifest: Mapping) -> dict[str, list[dict[str, Any]]] | None:
     if entry["part"] in PARTS:
       parts.append({"part": entry["part"], "file": file, "replaces": replaces})
 
-  found = {"actions": actions, "components": components, "parts": parts}
+  found: dict[str, Any] = {"actions": actions, "components": components, "parts": parts}
+  # Present only when declared, so the contracts (and digests) of apps that
+  # declare none are unchanged.
+  if (creations := _creations(declared.get("creations"))) is not None:
+    found["creations"] = creations
   return found if any(found.values()) else None
 
 
-def from_contract(contract: Any) -> dict[str, list[dict[str, Any]]]:
+def from_contract(contract: Any) -> dict[str, Any]:
   """The accepted contributions, empty when the app declares none."""
   accepted = contract.get("contributes") if isinstance(contract, Mapping) else None
   return {**_NOTHING, **accepted} if isinstance(accepted, dict) else _NOTHING
@@ -133,7 +179,7 @@ def page_code_allowed(app: Any) -> bool:
   return getattr(app, "manifest_url", None) is None
 
 
-def active(app: Any) -> dict[str, list[dict[str, Any]]]:
+def active(app: Any) -> dict[str, Any]:
   """What the shell may show for this app now: nothing until the owner has
   answered a Store app's permissions, the one approval it needs."""
   from app.app_consent import dormant

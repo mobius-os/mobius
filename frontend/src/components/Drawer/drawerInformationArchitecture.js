@@ -98,8 +98,9 @@ export function projectPendingDrawerPins(
  * Pinned chats and apps share one stable section ordered
  * oldest-pin-first, so a
  * new pin appends at the bottom and manual drag-to-reorder owns the rest.
- * Unpinned chats share one newest-first Recents section and every installed
- * app appears in its own newest-first Apps strip; archived
+ * Unpinned chats share one newest-first Recents section, shared ones a Shared
+ * section beside it, and every installed app appears in its own newest-first
+ * Apps strip; archived
  * chats leave both for the Archived section, newest archive first. A project's
  * chats are in none of them: they list, pinned and archived included, in the
  * project's own sidebar. Projects
@@ -148,11 +149,14 @@ export function buildDrawerSections(chats = [], apps = []) {
       .map(item => ({ kind: 'app', item })),
   ].sort(oldestPinnedFirst)
 
-  const recents = [
-    ...chatRows
-      .filter(chat => !chat.pinned_at)
-      .map(item => ({ kind: 'chat', item })),
-  ].sort(newestRecentFirst)
+  // A chat with people or a live public link (`shared`, from the server) is
+  // listed under Shared instead of Chats; it returns to Chats when sharing
+  // stops. Archiving wins (it left `chatRows` above) and a pin keeps it pinned.
+  const unpinned = chatRows
+    .filter(chat => !chat.pinned_at)
+    .map(item => ({ kind: 'chat', item }))
+  const recents = unpinned.filter(({ item }) => !item.shared).sort(newestRecentFirst)
+  const shared = unpinned.filter(({ item }) => item.shared).sort(newestRecentFirst)
 
   // Every installed app, pinned or not, lives in the drawer's Apps strip rather
   // than Recents, most recently opened first. Pinning adds a Pinned shortcut;
@@ -165,6 +169,7 @@ export function buildDrawerSections(chats = [], apps = []) {
   return {
     pinned,
     recents,
+    shared,
     recentApps,
     archived,
     apps: appRows,

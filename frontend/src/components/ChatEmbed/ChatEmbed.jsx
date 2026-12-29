@@ -23,7 +23,14 @@ import {
   EMPTY_TURN_DONE_GATE,
   advanceTurnDoneGate,
 } from '../../lib/chatRunSignal.js'
+import { OWNER_VIEWER } from '../ChatView/chatPeople.js'
 import './ChatEmbed.css'
+
+// A handle as the directory writes it (@ and up to 40 letters, digits, dots,
+// dashes or underscores), or '' for anything else.
+function guestHandle(value) {
+  return typeof value === 'string' && /^@[A-Za-z0-9._-]{1,40}$/.test(value) ? value : ''
+}
 
 // This document is intentionally inert after navigation. The opaque outer app
 // sandbox propagates inward, so it cannot read owner localStorage and does not
@@ -47,6 +54,10 @@ export default function ChatEmbed() {
   // project chat) may not send; a project member's own chat they pay for may
   // also be condensed and moved to another provider (chat:lifecycle).
   const [operations, setOperations] = useState([])
+  // Who is looking, for a shared chat's author labels: a guest of someone's
+  // shared chat names their own @handle (the session's, else INIT's
+  // `viewerHandle`, which only chooses which bubbles sit on the right).
+  const [viewer, setViewer] = useState(OWNER_VIEWER)
   // A project's New chat asks for the cursor in its composer (INIT's `focus`).
   const [composerRequest, setComposerRequest] = useState(null)
   const authorizedRef = useRef(false)
@@ -166,7 +177,7 @@ export default function ChatEmbed() {
         if (
           session.chat_id !== msg.chatId
           || session.instance_id !== msg.instanceId
-          || !['participant', 'reader'].includes(session.role)
+          || !['participant', 'reader', 'guest'].includes(session.role)
         ) throw new Error('authorization response mismatch')
         // A parent acknowledgement timeout may already have started a newer
         // one-use exchange. Never let a late response overwrite that newer
@@ -188,6 +199,10 @@ export default function ChatEmbed() {
 
         setEphemeralAuthSession(session.token, msg.instanceId)
         setOperations(Array.isArray(session.operations) ? session.operations : [])
+        setViewer(session.role === 'guest'
+          ? { role: 'guest', handle: guestHandle(session.handle) || guestHandle(msg.viewerHandle),
+            ownerHandle: guestHandle(session.owner_handle) }
+          : OWNER_VIEWER)
         chatIdRef.current = session.chat_id
         setChatId(session.chat_id)
         setPicker(typeof msg.picker === 'boolean' ? msg.picker : true)
@@ -331,6 +346,7 @@ export default function ChatEmbed() {
           embedGreeting={projectChat}
           readOnly={!operations.includes('chat:send')}
           embedOperations={operations}
+          viewer={viewer}
           showPicker={picker}
           guidance={guidance}
           quickActions={quickActions}

@@ -41,6 +41,8 @@ const StandaloneApp = lazy(() => import('./components/StandaloneApp/StandaloneAp
 const ProjectShare = lazy(() => import('./components/Projects/ProjectShare.jsx'))
 const ProjectCopyPage = lazy(() => import('./components/Projects/ProjectCopyPage.jsx'))
 const SharedApp = lazy(() => import('./components/Projects/SharedApp.jsx'))
+const ChatGuestPage = lazy(() => import('./components/ChatShare/ChatGuestPage.jsx'))
+const PublicChatPage = lazy(() => import('./components/ChatShare/PublicChatPage.jsx'))
 // Only a built-in copy serving the page needs it, which is rare. That copy
 // works, so if the notice cannot load, the failure is logged and it opens.
 const PlatformDegradedNotice = lazy(() => (
@@ -95,8 +97,14 @@ const SHARED_APP_INVITE_ROUTE = (() => {
   try { return window.location.pathname === `${BASE}/app-invite` }
   catch { return false }
 })()
+// A shared chat's guest (`/join-chat#<secret>`) and its public read-only page
+// (`/view-chat#<token>`). Neither reads the owner's token: the guest works with
+// a chat-only pass and the public page sends no credential at all.
+const CHAT_GUEST_ROUTE = window.location.pathname === `${BASE}/join-chat`
+const PUBLIC_CHAT_ROUTE = window.location.pathname === `${BASE}/view-chat`
 const STANDALONE_APP = readStandaloneBoot()
-if (!PROJECT_COPY_ROUTE && !PROJECT_SHARE_ROUTE && !EMBED_ROUTE && !SHARED_APP_ROUTE && !SHARED_BROWSER_ROUTE) {
+if (!PROJECT_COPY_ROUTE && !PROJECT_SHARE_ROUTE && !EMBED_ROUTE && !SHARED_APP_ROUTE && !SHARED_BROWSER_ROUTE
+    && !CHAT_GUEST_ROUTE && !PUBLIC_CHAT_ROUTE) {
   // Identity sign-in leaves this page; retain only this one explicit copy
   // intent in tab-scoped storage, never in an OAuth URL or owner cache.
   try { rememberProjectCopyRequest(window.location.href, window.sessionStorage) } catch { /* fragment still works for local sign-in */ }
@@ -106,7 +114,8 @@ if (SHARED_BROWSER_ROUTE) {
 } else if (EMBED_ROUTE) {
   beginEphemeralAuth()
   beginEmbedBootstrap()
-} else if (PROJECT_SHARE_ROUTE || PROJECT_COPY_ROUTE || SHARED_APP_INVITE_ROUTE) {
+} else if (PROJECT_SHARE_ROUTE || PROJECT_COPY_ROUTE || SHARED_APP_INVITE_ROUTE
+    || CHAT_GUEST_ROUTE || PUBLIC_CHAT_ROUTE) {
   beginEphemeralAuth()
 } else {
   // Capture Chromium's one-shot install event before setup or sign-in can keep
@@ -154,6 +163,16 @@ export default function App() {
   if (PROJECT_COPY_ROUTE) {
     return <ErrorBoundary label="project-copy" recoveryKey="project-copy:root" canAskAgent={false}>
       <Suspense fallback={<RouteLoading />}><ProjectCopyPage /></Suspense>
+    </ErrorBoundary>
+  }
+  if (CHAT_GUEST_ROUTE) {
+    return <ErrorBoundary label="chat-guest" recoveryKey="chat-guest:root" canAskAgent={false}>
+      <Suspense fallback={<RouteLoading />}><ChatGuestPage /></Suspense>
+    </ErrorBoundary>
+  }
+  if (PUBLIC_CHAT_ROUTE) {
+    return <ErrorBoundary label="public-chat" recoveryKey="public-chat:root" canAskAgent={false}>
+      <Suspense fallback={<RouteLoading />}><PublicChatPage /></Suspense>
     </ErrorBoundary>
   }
   if (PROJECT_SHARE_ROUTE) {

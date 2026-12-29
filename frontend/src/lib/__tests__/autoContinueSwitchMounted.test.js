@@ -25,10 +25,10 @@ test('the row keeps its shape when the switch arrives, and the switch works', { 
   const label = page.getByText('Auto-continue')
   await label.waitFor()
   assert.equal(await page.getByRole('switch').count(), 0, 'its code is still on the way')
-  const before = [await label.boundingBox(), await page.locator('.chat__retry-next').boundingBox()]
+  const before = [await label.boundingBox(), await page.locator('.chat__limit-options').boundingBox()]
   release()
   await turnsOff(page)
-  assert.deepEqual([await label.boundingBox(), await page.locator('.chat__retry-next').boundingBox()], before)
+  assert.deepEqual([await label.boundingBox(), await page.locator('.chat__limit-options').boundingBox()], before)
 })
 
 test('a switch whose code fails to download is the browser’s own', { skip }, async () => {
@@ -36,4 +36,40 @@ test('a switch whose code fails to download is the browser’s own', { skip }, a
   await page.route(SWITCH_CODE, route => route.abort())
   await page.evaluate(() => window.show())
   await turnsOff(page)
+})
+
+test('Technical details and the switch never cover each other, however little room there is', { skip }, async () => {
+  for (const { width, text } of [{ width: 390, text: 12 }, { width: 320, text: 12 }, { width: 280, text: 12 }, { width: 390, text: 20 }]) {
+    const page = await open({}, { viewport: { width, height: 844 }, hasTouch: true })
+    await page.addStyleTag({ content: `.chat__limit-options :is(summary, label) { font-size: ${text}px; }` })
+    await page.evaluate(() => window.show())
+    await page.getByRole('switch').waitFor()
+    const measure = () => page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect()
+      const reaches = selector => {
+        const { left, right, top, bottom } = box(selector)
+        const target = document.querySelector(selector)
+        return [left + 1, (left + right) / 2, right - 1].every(x => [top + 1, bottom - 1].every(y => target.contains(document.elementFromPoint(x, y))))
+      }
+      const row = box('.chat__limit-options')
+      return {
+        summary: reaches('.chat__limit-options summary'), policy: reaches('.chat__auto-continue'),
+        retry: box('.chat__recovery-action').top - row.bottom,
+        top: box('.chat__auto-continue').top, rowTop: row.top, rowWidth: row.width, rowEnd: row.right,
+        end: box('.chat__auto-continue').right, details: box('.chat__recovery-details > :not(summary)').width,
+      }
+    })
+    const at = `${width}px, ${text}px text`
+    const closed = await measure()
+    assert.ok(closed.summary && closed.policy, `${at}: a tap anywhere on either control reaches it`)
+    assert.ok(closed.retry >= 5, `${at}: the buttons' tap area stays clear of the row (${closed.retry})`)
+    assert.ok(Math.abs(closed.end - closed.rowEnd) < 1, `${at}: the switch ends the row`)
+    if (width === 390 && text === 12) assert.equal(closed.top, closed.rowTop, 'both share one row on an ordinary phone')
+    await page.locator('summary').click()
+    const opened = await measure()
+    assert.ok(opened.summary && opened.policy, `${at}: both stay reachable with the details open`)
+    assert.ok(Math.abs(opened.details - opened.rowWidth) < 1, `${at}: opened details use the full width`)
+    if (width === 390 && text === 12) assert.equal(opened.top, closed.top, 'opening the details never moves the switch')
+    await page.context().close()
+  }
 })
