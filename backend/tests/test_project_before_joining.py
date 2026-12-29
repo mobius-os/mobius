@@ -5,7 +5,7 @@ to see, wherever the project shows more than what it holds now
 import asyncio
 import json
 
-from app import agent_workspaces, models
+from app import agent_workspaces, models, project_git
 from app.agent_coordination import build_coordination_context_delivery
 from app.chat_writer import create_chat
 from tests.test_agent_workspaces import _git
@@ -67,6 +67,59 @@ def test_the_changes_since_an_older_commit_hold_nothing_from_before_a_member_joi
   assert client.post(f"/api/projects/{pid}/git/commit", headers=mia, json={"message": "Tidy"}).status_code == 200
   _save(client, auth, pid, "notes.txt", "nothing here\nstill\nmore\n")
   assert "+more" in _get(client, mia, pid, "git/diff", path="notes.txt").json()["patch"]
+
+
+def test_a_file_that_went_away_before_a_member_joined_keeps_its_name_to_itself(client, auth, db, project):  # noqa: F811
+  """Also when its content is still in the project, under another name."""
+  pid, root = project
+  _git(root, "init", "-q", "-b", "main")
+  (root / f"{SECRET}.txt").write_text("the plan\n")
+  (root / f"empty {SECRET}.txt").write_text("")
+  (root / "a.txt").write_text(f"{SECRET}\n")
+  _git(root, "add", "-A")
+  _git(root, "commit", "-qm", "Start", when=BEFORE)
+  (root / f"{SECRET}.txt").rename(root / "plan.txt")
+  (root / f"empty {SECRET}.txt").unlink()
+  (root / "other.txt").write_text("")
+  (root / "a.txt").write_text("nothing here\n")
+  (root / "b.txt").write_text(f"{SECRET}\n")
+  (root / f"staged {SECRET}.txt").write_text("never committed\n")
+  _git(root, "add", f"staged {SECRET}.txt")
+  (root / f"staged {SECRET}.txt").unlink()
+  mia = _bearer(_join(client, auth, pid))
+  gone = [f"{SECRET}.txt", f"empty {SECRET}.txt", f"staged {SECRET}.txt"]
+  assert set(gone) < {row["path"] for row in _get(client, auth, pid, "git/status").json()["changes"]}
+
+  answer = _get(client, mia, pid, "git/status")
+  assert {row["path"] for row in answer.json()["changes"]} == {"plan.txt", "other.txt", "b.txt"}
+  assert SECRET not in answer.text
+  assert all(_get(client, mia, pid, "git/diff", path=path).status_code == 404 for path in gone)
+  assert _get(client, mia, pid, "git/diff", path="a.txt").json()["status"] == "clean"
+
+  # A file renamed since she came was hers to see under both names.
+  (root / "same.txt").write_text("same\n")
+  _git(root, "add", "same.txt")
+  _git(root, "commit", "-qm", "Same", when=BEFORE)
+  zoe = _bearer(_join(client, auth, pid, "Zoe"))
+  (root / "same.txt").rename(root / "moved same.txt")
+  _quiet(pid)
+  changes = {row["path"]: row["status"] for row in _get(client, zoe, pid, "git/status").json()["changes"]}
+  assert (changes["same.txt"], changes["moved same.txt"]) == ("deleted", "untracked")
+
+
+def test_what_a_member_may_have_seen_is_told_apart_inside_a_larger_repository(tmp_path):
+  _git(tmp_path, "init", "-q", "-b", "main")
+  root = tmp_path / "inside"
+  root.mkdir()
+  for name in ("a.txt", "b.txt"):
+    (root / name).write_text("same\n")
+  _git(tmp_path, "add", "-A")
+  _git(tmp_path, "commit", "-qm", "Start", when=BEFORE)
+  held = _git(tmp_path, "rev-parse", "HEAD:inside/a.txt")
+  for name in ("a.txt", "b.txt"):
+    (root / name).unlink()
+  status = project_git.project_status(root, seen=frozenset({("a.txt", held)}))
+  assert [row["path"] for row in status["changes"]] == ["a.txt"]
 
 
 def test_a_members_agent_starts_from_the_files_as_they_stand(client, auth, db, project):  # noqa: F811

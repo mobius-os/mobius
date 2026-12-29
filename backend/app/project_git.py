@@ -975,10 +975,12 @@ def _hidden_pathspecs(context: _GitContext, visibility: SourceVisibility) -> tup
   return tuple(specs)
 
 
-def _unseen(context: _GitContext, seen: frozenset[str] | None) -> Callable[[str, str], bool]:
-  """Whether the last commit holds a changed file (its repository path and
-  status) as the reader never saw it. ``seen``: every content they may have
-  seen, by Git's id for it; None for a reader who may see all of it."""
+def _unseen(context: _GitContext, seen: frozenset[tuple[str, str]] | None) -> Callable[[str, str], bool]:
+  """Whether a changed file (its project path and status) tells of something
+  the reader never saw: the last commit's version of it, or a new file that
+  went away before it was committed. ``seen``: every file they may have seen,
+  as its project path and Git's id for its content; None for a reader who may
+  see all of it."""
   if seen is None:
     return lambda _path, _status: False
   held: dict[str, str] = {}
@@ -988,8 +990,14 @@ def _unseen(context: _GitContext, seen: frozenset[str] | None) -> Callable[[str,
     for record in output.split(b"\0")[:-1]:
       about, path = record.split(b"\t", 1)
       held[path.decode("utf-8", "replace")] = about.split()[2].decode("ascii")
-  # What the read did not reach is not known to be theirs to see.
-  return lambda path, status: status not in {"untracked", "added"} and held.get(path) not in seen
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+
+  def unseen(path: str, status: str) -> bool:
+    if status in {"untracked", "added"}:
+      return not os.path.lexists(context.root / path)
+    # What the read did not reach is not known to be theirs to see.
+    return (path, held.get(prefix + path)) not in seen
+  return unseen
 
 
 def _status_name(code: str) -> str:
@@ -1025,7 +1033,7 @@ def project_status(
   root: Path,
   *,
   visibility: SourceVisibility = PROJECT_VISIBILITY,
-  seen: frozenset[str] | None = None,
+  seen: frozenset[tuple[str, str]] | None = None,
 ) -> dict:
   """Return repository identity and working changes confined to ``root``.
   ``seen`` leaves out files whose last commit its reader may not see
@@ -1073,7 +1081,7 @@ def project_status(
     if path is None:
       continue
     status = _status_name(code_value)
-    if unseen(record[3:], status):
+    if unseen(path, status):
       continue
     counts[status] = counts.get(status, 0) + 1
     if len(changes) < _CHANGE_LIMIT:
@@ -1175,7 +1183,7 @@ def project_file_diff(
   target: Path,
   *,
   visibility: SourceVisibility = PROJECT_VISIBILITY,
-  seen: frozenset[str] | None = None,
+  seen: frozenset[tuple[str, str]] | None = None,
 ) -> dict:
   """Return compact line annotations for one confined Project file.
   ``seen``: see ``project_status``."""
@@ -1204,7 +1212,7 @@ def project_file_diff(
       for record in output.split(b"\0")[:-1]:
         if record[3:] == os.fsencode(repo_path):
           status = _status_name(record[:2].decode("ascii"))
-          if _unseen(context, seen)(repo_path, status):
+          if _unseen(context, seen)(relative, status):
             status = None
           break
     else:

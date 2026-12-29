@@ -3564,8 +3564,10 @@ async def undo_project_version(
   }
 
 
-def _seen_contents(db: Session, project: models.Project, principal: ProjectPrincipal) -> frozenset[str] | None:
-  """Every content the files had since a member joined, when the last commit
+def _seen_files(
+  db: Session, project: models.Project, principal: ProjectPrincipal,
+) -> frozenset[tuple[str, str]] | None:
+  """Every file the project held since a member joined, when the last commit
   is older than that and so may hold what was removed before; None when it may
   be compared with in full (``project_git.project_status``)."""
   joined = joined_at(db, principal)
@@ -3573,7 +3575,7 @@ def _seen_contents(db: Session, project: models.Project, principal: ProjectPrinc
     return None
   start = project_history.seen_from(str(project.id), principal.member_id)
   # Not settled yet, or a project whose history is an app's: only new files.
-  return frozenset() if start is None else project_history.contents_since(str(project.id), start)
+  return frozenset() if start is None else project_history.files_since(str(project.id), start)
 
 
 @router.get("/{project_id}/git/status")
@@ -3585,7 +3587,7 @@ def get_project_git_status(
   project = _project_for(db, project_id, principal, "viewer")
   root = _project_root(project)
   with _project_git(db, project):
-    status = project_git.project_status(root, seen=_seen_contents(db, project, principal))
+    status = project_git.project_status(root, seen=_seen_files(db, project, principal))
     app_id = linked_app_id(project.template_snapshot_json)
     if app_id:
       app = db.get(models.App, app_id)
@@ -3751,7 +3753,7 @@ def get_project_git_diff(
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
   with _project_git(db, project):
-    seen = _seen_contents(db, project, principal)
+    seen = _seen_files(db, project, principal)
     if not target.is_file():
       relative = target.relative_to(root).as_posix()
       deleted = any(row["path"] == relative and row["status"] == "deleted"

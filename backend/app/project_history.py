@@ -689,18 +689,24 @@ def seen_from(project_id: str, member_id: str) -> str | None:
   return _read_shared(project_id).members.get(member_id)
 
 
-def contents_since(project_id: str, since: str) -> frozenset[str]:
-  """Every content the project's files had from ``since`` (``seen_from``) on,
-  by Git's id for it: what a member may have seen of them."""
+def files_since(project_id: str, since: str) -> frozenset[tuple[str, str]]:
+  """Every file the project held from ``since`` (``seen_from``) on, as its path
+  and Git's id for its content: what a member may have seen. Both, since what a
+  file was called, or which one held a text, can be what was taken out."""
   repo = repository(project_id)
   if (tip := _tip(repo)) is None:
     return frozenset()
   start = _Sight(repo, since).since
-  held = _git(repo, "ls-tree", "-r", "--format=%(objectname)", start or tip, read_only=True).split()
-  later = _git(repo, "log", "--format=", "--raw", "--no-renames", "--no-abbrev", "--root",
-               tip, *([f"^{start}"] if start else []), "--", read_only=True)
-  held += (line.split(" ", 4)[3] for line in later.splitlines() if line.startswith(":"))
-  return frozenset(held)
+  files = set()
+  for entry in filter(None, _git(repo, "ls-tree", "-r", "-z", start or tip, read_only=True).split("\0")):
+    about, path = entry.split("\t", 1)
+    files.add((path, about.split()[2]))
+  later = iter(_git(repo, "log", "-z", "--format=", "--raw", "--no-renames", "--no-abbrev", "--root",
+                    tip, *([f"^{start}"] if start else []), "--", read_only=True).split("\0"))
+  for about in later:
+    if about := about.strip():  # nothing stands between two versions
+      files.add((next(later), about.split(" ", 4)[3]))
+  return frozenset(files)
 
 
 def _listed(paths) -> str:
