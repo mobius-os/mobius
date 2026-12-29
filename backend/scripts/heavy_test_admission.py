@@ -257,31 +257,42 @@ _NPM_RUN = ("run", "run-script", "rum", "urn")
 _NPM_EXEC = ("exec", "x")
 
 
-def _npm_command(args: list[str]) -> list[str]:
-  """The npm command without options before it, as in ``npm -s test`` or
-  ``npm --loglevel error run build``. The word after an option may be its
-  value, so it counts as the command only when it is one known here."""
+def _from_first_word(args: list[str], known) -> list[str]:
+  """``args`` without the options before its first word. The word after an
+  option may be its value, as in ``--loglevel error``, so it counts as the
+  first word only when it is a known one."""
   may_be_value = False
   for index, arg in enumerate(args):
     if arg.startswith("-"):
       may_be_value = "=" not in arg
-    elif may_be_value and arg not in (*_NPM_TEST, *_NPM_RUN, *_NPM_EXEC):
+    elif may_be_value and arg not in known:
       may_be_value = False
     else:
       return args[index:]
   return []
 
 
-def npm_script_name(args: list[str]) -> str | None:
+def _npm_command(args: list[str]) -> list[str]:
+  return _from_first_word(args, (*_NPM_TEST, *_NPM_RUN, *_NPM_EXEC))
+
+
+def npm_scripts(frontend_dir: Path) -> dict[str, str]:
+  try:
+    return json.loads((frontend_dir / "package.json").read_text()).get("scripts", {})
+  except (OSError, ValueError):
+    return {}
+
+
+def npm_script_name(args: list[str], scripts: dict[str, str]) -> str | None:
   args = _npm_command(args)
   if not args:
     return None
   if args[0] in _NPM_TEST:
     return "test"
   if args[0] in _NPM_RUN:
-    for arg in args[1:]:
-      if not arg.startswith("-"):
-        return arg
+    # With no script known there, the first word is still the one npm is asked for.
+    words = _from_first_word(args[1:], scripts) or _from_first_word(args[1:], args)
+    return words[0] if words else None
   return None
 
 
@@ -398,10 +409,10 @@ def admit_focused(per_worker_bytes: int, *, measure) -> None:
   admit_workers(1, per_worker_bytes, measure=measure, wait_seconds=_wait_seconds())
 
 
-def npm_runs_tests(args: list[str]) -> bool:
+def npm_runs_tests(args: list[str], scripts: dict[str, str]) -> bool:
   """A test script, or ``exec``/``x`` running ``node --test`` directly (the
   platform update's local change tests run that way)."""
-  name = npm_script_name(args)
+  name = npm_script_name(args, scripts)
   if name is not None:
     return name == "test" or name.startswith("test:")
   args = _npm_command(args)
@@ -413,7 +424,8 @@ def npm_runs_tests(args: list[str]) -> bool:
 
 def main(argv: list[str], *, measure=measure_capacity) -> int:
   if argv[:2] == ["npm-runs-tests", "--"]:
-    print("yes" if npm_runs_tests(argv[2:]) else "no")
+    scripts = npm_scripts(Path(__file__).resolve().parents[2] / "frontend")
+    print("yes" if npm_runs_tests(argv[2:], scripts) else "no")
     return 0
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("runner", choices=("pytest", "npm"))
@@ -449,16 +461,13 @@ def main(argv: list[str], *, measure=measure_capacity) -> int:
       sys.stdout.write("".join(f"{arg}\0" for arg in out))
       return 0
 
-    try:
-      scripts = json.loads((options.frontend_dir / "package.json").read_text()).get("scripts", {})
-    except (OSError, ValueError):
-      scripts = {}
-    if npm_script_is_concurrent(npm_script_name(args), scripts):
+    scripts = npm_scripts(options.frontend_dir)
+    if npm_script_is_concurrent(npm_script_name(args, scripts), scripts):
       remaining = _admit_heavy(options.lock_fd)
       plan = admit_workers(None, FRONTEND_TEST_WORKER_BYTES, measure=measure, wait_seconds=remaining)
       print(f"{label}: test concurrency {plan.workers} ({plan.reason})", file=sys.stderr)
       sys.stdout.write(str(plan.workers))
-    elif npm_runs_tests(args):
+    elif npm_runs_tests(args, scripts):
       admit_focused(FRONTEND_TEST_WORKER_BYTES, measure=measure)
     return 0
   except Refused as refusal:

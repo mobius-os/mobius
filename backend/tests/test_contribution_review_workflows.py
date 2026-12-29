@@ -490,6 +490,36 @@ def test_a_private_review_keeps_the_independent_receipt_it_accepted(setup):
   assert '"independent_receipt_id"' in domain.brief(row)
 
 
+@pytest.mark.parametrize("posted", [False, True])
+def test_a_finished_review_can_still_name_its_independent_receipt(setup, posted):
+  """One that reported all clear without the id, or before a newer receipt, is not stuck: only the id changes."""
+  db, row, _ = setup
+  row.mode = "review"
+  row.options_json = {"provider": "codex", "model": "gpt-5", "reasoning_effort": "xhigh", "post_review": posted}
+  chat = db.get(models.Chat, row.chat_id)
+  chat.provider = "codex"
+  chat.agent_settings_json = {"model": "gpt-5", "effort": "xhigh"}
+  receipts = [{"id": name, "delegation_id": "child", "state": "all_clear", "tests_passed": True,
+               "head_sha": TARGET["head_sha"], "base_sha": TARGET["base_sha"]} for name in ("first", "second")]
+  item_key = domain.key(ITEM)
+  saved = {"state": "all_clear", "summary": "Full diff reviewed", "scope": sorted(routes.SCOPE),
+           "tests": "Focused tests passed", "tests_passed": True, "reviewed_base_sha": BASE,
+           "head_sha": ITEM["head_sha"], "independent_reviews": receipts,
+           **({"public_review": {"state": "posted"}} if posted else {})}
+  row.outcomes_json = {item_key: saved}
+  db.commit()
+
+  def again(receipt_id):
+    report(setup, tests_passed=True, reviewed_base_sha=BASE, independent_receipt_id=receipt_id, publish=posted)
+    db.refresh(row)
+    return row.outcomes_json[item_key]
+
+  assert again(None) == again("not-this-review's") == saved
+  assert again("first") == {**saved, "independent_receipt_id": "first"}
+  assert again("second") == {**saved, "independent_receipt_id": "second"}
+  assert routes._all_clear_receipt(again(None), TARGET)["id"] == "second"
+
+
 
 def test_second_report_from_one_reviewer_names_the_real_recovery(setup, monkeypatch):
   """One reviewer per head/base: /reviewers returns it again, so do not advise another."""

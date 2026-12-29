@@ -111,11 +111,12 @@ def test_full_and_multi_worker_runs_are_heavy_with_n_removed(backend, args, requ
 def test_frontend_suites_are_heavy_when_they_fan_out_over_the_concurrency_variable():
   scripts = json.loads((REPO / "frontend" / "package.json").read_text())["scripts"]
   concurrent = lambda *args: admission.npm_script_is_concurrent(  # noqa: E731
-    admission.npm_script_name(list(args)), scripts,
+    admission.npm_script_name(list(args), scripts), scripts,
   )
   assert concurrent("test")
   assert concurrent("run", "-s", "test:lib")
   assert concurrent("run", "test:coverage")
+  assert concurrent("run", "--loglevel", "error", "test:lib")
   assert not concurrent("run", "-s", "test:lib:file", "--", "src/lib/x.test.js")
   assert not concurrent("run", "build")
   assert not concurrent("ci")
@@ -294,9 +295,11 @@ def test_npm_exec_of_node_test_is_a_focused_test_run(no_override, held_heavy_loc
   measure = lambda: readings.append(1) or _capacity(10, 2)  # noqa: E731
   assert _npm_exec_node_test(held_heavy_lock, frontend, measure) == 0
   assert len(readings) == 1
-  assert admission.npm_runs_tests(["x", "node", "--test", "a.test.js"])
-  assert not admission.npm_runs_tests(["exec", "--", "node", "scripts/build.mjs"])
-  assert not admission.npm_runs_tests(["exec", "--", "eslint", "--test"])
+  assert admission.npm_runs_tests(["x", "node", "--test", "a.test.js"], {})
+  assert not admission.npm_runs_tests(["exec", "--", "node", "scripts/build.mjs"], {})
+  assert not admission.npm_runs_tests(["exec", "--", "eslint", "--test"], {})
+  # Without a readable package.json, the script asked for still counts.
+  assert admission.npm_runs_tests(["run", "-s", "test:lib"], {})
 
 
 @pytest.mark.parametrize(("command", "answer"), [
@@ -307,6 +310,8 @@ def test_npm_exec_of_node_test_is_a_focused_test_run(no_override, held_heavy_loc
   (["--loglevel", "error", "run", "-s", "test:lib:file"], "yes"), (["--loglevel", "error", "test"], "yes"),
   (["--loglevel", "error", "exec", "--", "node", "--test", "x.test.js"], "yes"),
   (["--loglevel", "error", "run", "build"], "no"), (["--loglevel", "error", "install"], "no"),
+  (["run", "--loglevel", "error", "test:lib"], "yes"), (["run", "--loglevel", "error", "build"], "no"),
+  (["run", "-s", "test:lib:file", "x.test.js"], "yes"), (["run", "-s", "testing"], "no"),
   (["--loglevel", "error", "install", "test"], "no"), (["--loglevel=error", "view", "t"], "no"),
   ([], "no"), (["install"], "no"), (["run", "build"], "no"), (["run", "testing"], "no"),
   (["exec", "--", "node", "script.mjs"], "no"),

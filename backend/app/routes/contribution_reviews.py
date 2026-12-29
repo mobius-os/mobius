@@ -758,6 +758,20 @@ def _reported_outcome(previous, body, row, principal):
     "review_chat_id": row.chat_id, "review_run_id": principal.run_id}
 
 
+async def _name_receipt_later(db, row, item_key, body, principal):
+  """A Review that reported all clear without its independent receipt, or before a newer one, may still name it.
+
+  Its judgment stays as recorded; `_all_clear_receipt` checks the receipt in full whenever it is used."""
+  async with chat_queue.get_transition_lock(f"review-admission:{row.id}"):
+    _parent(db, row, principal)  # Refresh before considering any private evidence.
+    current = (row.outcomes_json or {}).get(item_key, {})
+    named = body.independent_receipt_id
+    if (row.mode == "review" and current.get("state") == body.state == "all_clear"
+        and named != current.get("independent_receipt_id")
+        and any(receipt.get("id") == named for receipt in current.get("independent_reviews", []))):
+      reviews.save_outcome(db, row, item_key, {**current, "independent_receipt_id": named})
+
+
 async def _record_failed_live_read(db, row, item_key, body, principal, error):
   """A read failure cannot erase a receipt another worker armed during I/O."""
   async with chat_queue.get_transition_lock(f"review-admission:{row.id}"):
@@ -866,12 +880,14 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
       raise HTTPException(409, "This head was not in the approved selection.")
     previous = row.outcomes_json.get(item_key, {})
     if public.require_same_evidence(previous, body.model_dump()) and not _merge_continues(row, previous):
+      await _name_receipt_later(db, row, item_key, body, principal)
       return {"run": _run_view(db, row)}
     attempted = _merge_attempted(previous)
     if previous.get("state") == "merged":
       return {"run": _run_view(db, row)}
     if row.mode == "review" and previous.get("state") == "all_clear":
       if not (row.options_json or {}).get("post_review"):
+        await _name_receipt_later(db, row, item_key, body, principal)
         return {"run": _run_view(db, row)}
       # Failed-live-read reporting also writes evidence without arming a post.
       # Preserve this precheck as well as the concurrent writer-fenced check.
