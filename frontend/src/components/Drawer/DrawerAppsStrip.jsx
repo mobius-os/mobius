@@ -9,6 +9,7 @@ import {
 import useIconStripScroll from '../ui/useIconStripScroll.js'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
+import useHeldTouchPan from '../Shell/heldTouchPan.js'
 import { drawerNameMaxLength } from './drawerRename.js'
 import { appTileLabel, appTileMarker, isPrimaryChordClick, reconcileStripOrder, visibleStripCount } from './drawerInformationArchitecture.js'
 import { dpx } from '../../lib/desktopDensity.js'
@@ -58,6 +59,7 @@ const DrawerAppTile = memo(function DrawerAppTile({
 }) {
   const name = itemDisplayName('app', app.name)
   const buttonRef = useRef(null)
+  useHeldTouchPan(buttonRef)
   function openMenuAt(point, trigger = buttonRef.current, { focusFirstAction = false } = {}) {
     actions?.openMenu({
       kind: 'app',
@@ -73,6 +75,7 @@ const DrawerAppTile = memo(function DrawerAppTile({
   const gestureHandlerRef = useRef(null)
   gestureHandlerRef.current = {
     openMenu: point => openMenuAt(point, buttonRef.current),
+    closeMenu: () => actions?.closeMenu({ restoreFocus: false }),
   }
   const gestureKey = stripTileGestureKey(app.id)
   useLayoutEffect(() => {

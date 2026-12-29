@@ -2282,8 +2282,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   sceneInputsRef.current = { projection, mode: workspaceMode, contentRect }
   const labelForTabRef = useRef(labelForTab)
   labelForTabRef.current = labelForTab
-  const openTabMenuAtRef = useRef(openTabMenuAt)
-  openTabMenuAtRef.current = openTabMenuAt
+  const tabMenuGestureRef = useRef(null)
+  tabMenuGestureRef.current = { openAt: openTabMenuAt, close: closeTabMenu }
   const drawerRowGesturesRef = useRef(new Map())
   // A single-mode drag previews the builder world through the ONE descriptor
   // (INV 5): arm is phase 'drag-preview', and the id it mints is carried to the
@@ -2400,7 +2400,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     drawerRowGesturesRef,
     closeDrawer,
     openDrawer,
-    openTabMenuAtRef,
+    tabMenuGestureRef,
     onPreviewBuilder: onModeDragPreview,
   })
 
