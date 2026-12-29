@@ -176,10 +176,7 @@ import {
 } from './questionAnswerHandoff.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
-import {
-  noteChatOpeningSettled, noteChatTranscriptGone, noteChatTranscriptShown, noteChatViewStarted,
-  noteChatViewStopped,
-} from '../../lib/chatOpenNotes.js'
+import { noteChatOpening } from '../../lib/chatOpenNotes.js'
 import {
   focusComposerElement,
   placeCaretAtTextEnd,
@@ -6398,37 +6395,21 @@ export default function ChatView({
   useKeyboardBarrier(useCallback(
     () => (transcriptPaintable ? [] : [scrollRef.current]), [transcriptPaintable],
   ))
-  // Times this opening up to the frame that shows the transcript; slow ones
-  // reach the server's chat log with where the wait went (chatOpenTiming.js).
+  // What the owner sees of this chat, for the chat-opening timer
+  // (chatOpenTiming.js). Nothing is waited for on the empty screen, in a New
+  // Chat not created yet, or on a load error no retry is working on: a first
+  // message or a Retry later starts a new wait.
+  const onScreen = !embedded && !hidden
+  const openingStage = provisionalNewChat || showEmpty || (showLoadError && !activationRetrying)
+    ? 'settled'
+    : transcriptPaintable && !showLoadError ? 'shown' : 'waiting'
   const openedFromSavedCopy = initialEntryPhase === 'cached' || initialEntryPhase === 'stream-catchup'
-  const openedFromSavedCopyRef = useRef(openedFromSavedCopy)
-  openedFromSavedCopyRef.current = openedFromSavedCopy
-  // A visible, active view is waiting for its transcript, unless it is an
-  // embedded copy or a draft New Chat with nothing to load yet. The empty
-  // screen and a load error no retry is working on end that wait without a
-  // transcript: the first message typed later, or a Retry, starts a new one.
-  const timedView = !embedded && !hidden && !provisionalNewChat
-  const settledWithoutTranscript = timedView
-    && (showEmpty || (showLoadError && !activationRetrying))
-  const awaitingTranscript = timedView && !settledWithoutTranscript
   useEffect(() => {
-    if (!awaitingTranscript) return undefined
-    noteChatViewStarted(chatId)
-    return () => noteChatViewStopped(chatId)
-  }, [chatId, awaitingTranscript])
-  useEffect(() => {
-    if (!settledWithoutTranscript) return undefined
-    noteChatOpeningSettled(chatId)
-    return () => noteChatTranscriptGone(chatId)
-  }, [chatId, settledWithoutTranscript])
-  // An empty chat or a load error replaces the transcript even while the
-  // entry gate is open; neither is an opening that finished.
-  const transcriptOnScreen = timedView && transcriptPaintable && !showEmpty && !showLoadError
-  useEffect(() => {
-    if (!transcriptOnScreen) return undefined
-    noteChatTranscriptShown(chatId, { fromSavedCopy: openedFromSavedCopyRef.current })
-    return () => noteChatTranscriptGone(chatId)
-  }, [chatId, transcriptOnScreen])
+    if (onScreen) noteChatOpening('viewChanged', chatId, openingStage, openedFromSavedCopy)
+  }, [chatId, onScreen, openingStage, openedFromSavedCopy])
+  useEffect(() => (
+    onScreen ? () => noteChatOpening('viewChanged', chatId, null) : undefined
+  ), [chatId, onScreen])
 
   // Transcript geometry reads force a synchronous layout of the whole
   // transcript, so they follow its size (content, spacer, and viewport) rather

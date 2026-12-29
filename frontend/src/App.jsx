@@ -1,8 +1,7 @@
-import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client'
 import { QueryClient, QueryClientProvider, useIsRestoring } from '@tanstack/react-query'
 import ErrorBoundary from './components/ErrorBoundary/ErrorBoundary.jsx'
-import PlatformDegradedNotice from './components/ErrorBoundary/PlatformDegradedNotice.jsx'
 import './components/ErrorBoundary/RecoveryPanel.css'
 import { api, beginEphemeralAuth, beginSharedBrowserAuth, getToken, setToken, BASE } from './api/client.js'
 import * as setupSession from './lib/setupSession.js'
@@ -28,7 +27,7 @@ import { DATA_FLOOR_COPY, refusesOldData } from './lib/dataFloor.js'
 import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
 import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
-import { noteChatShellRequested } from './lib/chatOpenNotes.js'
+import { noteChatOpening } from './lib/chatOpenNotes.js'
 
 // These flows are mutually exclusive. Keep setup, login, the full shell, and
 // the opaque embed out of one another's startup path; first boot should not
@@ -41,6 +40,14 @@ const StandaloneApp = lazy(() => import('./components/StandaloneApp/StandaloneAp
 const ProjectShare = lazy(() => import('./components/Projects/ProjectShare.jsx'))
 const ProjectCopyPage = lazy(() => import('./components/Projects/ProjectCopyPage.jsx'))
 const SharedApp = lazy(() => import('./components/Projects/SharedApp.jsx'))
+// Only a built-in copy serving the page needs it, which is rare. That copy
+// works, so if the notice cannot load, the failure is logged and it opens.
+const PlatformDegradedNotice = lazy(() => (
+  import('./components/ErrorBoundary/PlatformDegradedNotice.jsx').catch(error => {
+    reportError(error)
+    return { default: ContinueWithoutNotice }
+  })
+))
 const SharedBrowserAccess = lazy(() => import('./components/SharedBrowserAccess/SharedBrowserAccess.jsx'))
 const SHARED_BROWSER_ROUTE = isSharedBrowserRoute(window.location.pathname)
 const sharedBrowserEntry = SHARED_BROWSER_ROUTE
@@ -216,15 +223,6 @@ function AppRoot() {
                     ? 'mobius-login-error'
                     : 'loading')))))
   const [status, setStatus] = useState(initialStatus)
-  // A page that starts signed out spends its first moments on sign-in or
-  // setup, which is the owner's time, not loading: the chat-opening timer
-  // counts this page's openings from when the shell is asked for instead.
-  const signedInThisPageRef = useRef(initialStatus !== 'shell')
-  useEffect(() => {
-    if (status !== 'shell' || !signedInThisPageRef.current) return
-    signedInThisPageRef.current = false
-    noteChatShellRequested()
-  }, [status])
   const mobiusRedirectStarted = useRef(false)
   const [shellVisualReady, setShellVisualReady] = useState(false)
   const markShellVisualReady = useCallback(() => {
@@ -423,6 +421,17 @@ function AppRoot() {
     }
   }, [hasToken, isRestoring, shellVisualReady, status, degradedVariant, oldDataRefused])
 
+  // A built-in copy is serving (backend or shell) instead of the owner's
+  // edited tree. Surface it before the shell instead of running silently;
+  // "Continue" dismisses to the working fallback. Shell only (a standalone
+  // mini-app is not the repair owner).
+  const showDegradedNotice = hasToken && status === 'shell' && !!degradedVariant && !degradedDismissed
+  // Sign-in, setup and that notice take the owner's time, not loading time: the
+  // chat-opening timer counts this page's openings from when they end. A layout
+  // effect, so it is noted before the shell they held back starts routing.
+  const shellHeld = status !== 'shell' || showDegradedNotice
+  useLayoutEffect(() => { noteChatOpening('shellHeld', shellHeld) }, [shellHeld])
+
   if (status === 'loading' || isRestoring) {
     return <RouteLoading />
   }
@@ -481,22 +490,14 @@ function AppRoot() {
       }} />
     </Suspense>
   )
-  // A built-in copy is serving (backend or shell) instead of the owner's
-  // edited tree. Surface it before the shell instead of running silently;
-  // "Continue" dismisses to the working fallback. Shell only (a standalone
-  // mini-app is not the repair owner).
-  if (hasToken && status === 'shell' && degradedVariant && !degradedDismissed) {
-    return (
+  if (showDegradedNotice) return (
+    <Suspense fallback={<RouteLoading />}>
       <PlatformDegradedNotice
         variant={degradedVariant}
-        onContinue={() => {
-          // Reading the notice is the owner's time, like sign-in.
-          noteChatShellRequested()
-          setDegradedDismissed(true)
-        }}
+        onContinue={() => setDegradedDismissed(true)}
       />
-    )
-  }
+    </Suspense>
+  )
   return (
     <Suspense fallback={<RouteLoading />}>
       {STANDALONE_APP
@@ -504,6 +505,11 @@ function AppRoot() {
         : <AppExtrasProvider><Shell onInitialVisualReady={markShellVisualReady} /></AppExtrasProvider>}
     </Suspense>
   )
+}
+
+function ContinueWithoutNotice({ onContinue }) {
+  useEffect(() => { onContinue() }, [onContinue])
+  return <RouteLoading />
 }
 
 function RouteLoading() {

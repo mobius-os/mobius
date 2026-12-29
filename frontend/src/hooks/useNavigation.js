@@ -30,7 +30,7 @@ import { drawerOpenBlockedByDrag } from '../lib/drawerLifecycle.js'
 import { shellReload } from '../lib/shellReloadState.js'
 import { isOwnerWorkspace, localStore, ownerStore } from '../lib/workspaceStorage.js'
 import { recordClientError } from '../lib/errorLog.js'
-import { noteChatPageRestored, noteChatRouteChanged } from '../lib/chatOpenNotes.js'
+import { noteChatOpening } from '../lib/chatOpenNotes.js'
 import * as tabModel from '../components/Shell/tabModel.js'
 import { openLinkedFile } from '../components/Shell/workspacePlacement.js'
 import * as paneModel from '../components/Shell/paneModel.js'
@@ -1181,15 +1181,9 @@ export default function useNavigation({
   // sentinel, else push a fresh nav entry. Exactly one pushState/retag per
   // navigation (§5.3.12). Callers reject a same-route no-op first and apply the
   // destination afterwards.
-  function recordNavigation(previousRoute, nextRoute, { draftChat = false } = {}) {
+  function recordNavigation(previousRoute, nextRoute) {
     navigationEpochRef.current += 1
-    // Starts the opening timer for the chat this route opens, and stops any
-    // opening still pending in that pane. A draft New Chat has no transcript
-    // to wait for: its first reply arriving later is not an opening.
-    noteChatRouteChanged(
-      nextRoute.paneId,
-      nextRoute.view === 'chat' && !draftChat ? nextRoute.chatId : null,
-    )
+    noteChatOpening('routeChanged', nextRoute)
     if (drawerPushedRef.current) {
       const closeTraversal = drawerCloseTraversalRef.current
       const recoveredClose = closeTraversal?.recovered
@@ -1227,7 +1221,7 @@ export default function useNavigation({
     const nextRoute = navRoute('chat', String(chatId), null, targetPaneFor(paneId))
     if (sameRoute(previousRoute, nextRoute)) return false
     cancelDrawerPreparation()
-    recordNavigation(previousRoute, nextRoute, { draftChat: true })
+    recordNavigation(previousRoute, nextRoute)
     return true
   }
   function navTo(view, opts = {}) {
@@ -1347,11 +1341,8 @@ export default function useNavigation({
   const restoreRoute = useCallback((route) => {
     if (!isRestorableRoute(route)) return
     navigationEpochRef.current += 1
-    // Back and Forward open chats too; time them like a navigation.
-    noteChatRouteChanged(
-      route.paneId,
-      route.view === 'chat' ? (route.homeSeed ? lastChatIdRef.current : route.chatId) : null,
-    )
+    // Back and Forward open chats too.
+    noteChatOpening('routeChanged', route.homeSeed ? { ...route, chatId: lastChatIdRef.current } : route)
     if (route.view === 'settings') {
       // Same mode-conditional destination as a fresh nav: builder restores the
       // Settings tab into the route's pane hint (dedup follows a moved tab),
@@ -1626,11 +1617,9 @@ export default function useNavigation({
       // The chats this page load put on screen open as part of it; any chat
       // opened after this point is timed from its own navigation.
       const bootWs = workspaceStateRef.current.ws
-      noteChatPageRestored(() => {
-        if (bootWs.viewMode !== 'single') return [...paneModel.visibleChatIds(bootWs)]
-        const slot = paneModel.singleScreenRoute(bootWs)
-        return slot.view === 'chat' && slot.chatId != null ? [slot.chatId] : []
-      })
+      noteChatOpening('pageRestored', bootWs.viewMode === 'single'
+        ? [paneModel.singleScreenRoute(bootWs).chatId]
+        : [...paneModel.visibleChatIds(bootWs)])
     } else {
       // StrictMode re-runs effect setup. Do not replace the already-pushed deep
       // destination with another base entry.

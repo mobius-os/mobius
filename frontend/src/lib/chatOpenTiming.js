@@ -16,6 +16,7 @@
  * swallows every failure.
  */
 
+import { receiveChatOpenNotes } from './chatOpenNotes.js'
 import { ownerStore } from './workspaceStorage.js'
 
 export const SLOW_CHAT_OPEN_MS = 2000
@@ -46,8 +47,8 @@ const round = value => Math.max(0, Math.round(value))
  * - `takePendingEntries()` — hands over performance entries the browser has
  *   recorded but not yet delivered (a long task in the frame just painted)
  *
- * The caller feeds `noteVisibilityChange`, `noteLongTask` and `noteResource` from
- * the page's own observers.
+ * The shell feeds it the steps below through chatOpenNotes.js; `noteLongTask`
+ * and `noteResource` come from the page's own observers.
  */
 export function createChatOpenTimer({
   now, isHidden, afterPaint, navigationTiming, send, takePendingEntries = () => {},
@@ -59,20 +60,20 @@ export function createChatOpenTimer({
   // the moment its opening began. One timed view per chat: the workspace keeps
   // a chat in one pane at a time.
   const openings = new Map()
-  // Chats on screen now, showing their transcript or settled on the empty or
-  // error screen (a fresh token per showing): a navigation to one opens
-  // nothing, and a report waiting for its frame is dropped if the transcript
-  // leaves before that frame is painted.
-  const showing = new Map()
+  // What the view of each chat on screen shows ({ stage }, a new object per
+  // change; see viewChanged). A report waiting for its frame is dropped if the
+  // transcript leaves before that frame is painted.
+  const views = new Map()
   // Chats the page load itself put on screen: their openings are timed from
   // navigation start. Known once the shell's startup routing is done (chat
   // panes mount only after it); route changes before then are that routing
   // (a deep link, crash recovery), not the owner's.
   let startupRouted = false
   const bootChats = new Set()
-  // Where the page load's openings start: navigation start, or the moment the
-  // shell was asked for after a sign-in or setup screen (the owner's time).
+  // Where the page load's openings start: navigation start, or the moment
+  // sign-in, setup or a notice (the owner's time) let the shell through.
   let pageStart = 0
+  let shellWasHeld = false
   // The latest moment the page was hidden, or came back: an opening that spans
   // it is not timed (a hidden page's frames are throttled, and a transcript
   // shown while hidden waits for the owner's return to paint).
@@ -167,110 +168,107 @@ export function createChatOpenTimer({
     new Promise(resolve => resolve(send(body))).catch(() => {})
   }
 
+  // `id`'s view has nothing on screen yet and is waiting for its transcript.
+  function startOpening(id) {
+    const at = now()
+    const requestedAt = takeIntent(id)
+    let opening
+    if (requestedAt != null) opening = { start: requestedAt, opened_by: 'navigation' }
+    else if (bootChats.delete(id)) opening = { start: pageStart, opened_by: 'page load' }
+    else opening = { start: at, opened_by: 'pane' }
+    openings.set(id, { ...opening, viewStartedAt: at })
+  }
+
+  // `id`'s transcript became visible. Measures to the end of the frame that
+  // paints it, then reports the opening if it was slow.
+  function finishOpening(id, view, fromSavedCopy) {
+    // A navigation to a chat whose view was already loading joins that
+    // opening, which began earlier.
+    const requestedAt = takeIntent(id)
+    const opening = openings.get(id)
+      ?? (requestedAt == null ? null
+        : { start: requestedAt, opened_by: 'navigation', viewStartedAt: null })
+    openings.delete(id)
+    if (!opening) return
+    afterPaint(() => {
+      try {
+        if (views.get(id) !== view) return
+        takePendingEntries()
+        report(id, opening, now(), fromSavedCopy)
+      } catch { /* telemetry only */ }
+    })
+  }
+
   return {
     /**
-     * The page showed a sign-in or setup screen and now asks for the shell:
-     * its openings are timed from here rather than from navigation start.
+     * Whether sign-in, setup or a notice keeps the shell from the page. The
+     * page load's openings are timed from when that ends.
      */
-    shellRequested() {
-      if (!startupRouted) pageStart = now()
+    shellHeld(held) {
+      if (shellWasHeld && !held && !startupRouted) pageStart = now()
+      shellWasHeld = held
     },
 
     /**
-     * The shell's startup routing is done and put `chatIds` on screen. Only
-     * the first call counts.
+     * The shell's startup routing is done and put `chatIds` on screen (null
+     * for a screen without a chat). Only the first call counts.
      */
     pageRestored(chatIds) {
       if (startupRouted) return
       startupRouted = true
-      for (const chatId of chatIds) bootChats.add(String(chatId))
+      for (const chatId of chatIds) if (chatId != null) bootChats.add(String(chatId))
     },
 
     /**
-     * The shell changed the route of pane `paneId` (a navigation, or Back and
-     * Forward). `chatId` is the chat that route opens, or null for anything
-     * else; either way it supersedes the pane's earlier pending navigation.
+     * The shell changed a pane's route (a navigation, or Back and Forward).
+     * Whatever it opens, it supersedes the pane's earlier pending navigation.
      */
-    routeChanged(paneId, chatId) {
+    routeChanged({ paneId, view, chatId }) {
       if (!startupRouted) return
       // The owner has moved on: a restored chat not loading yet now opens by
       // this route or its own pane, not by the page load.
       bootChats.clear()
       const pane = String(paneId ?? '')
-      const id = chatId == null ? null : String(chatId)
       intents.delete(pane)
-      if (id != null && !showing.has(id)) intents.set(pane, { chatId: id, at: now() })
-    },
-
-    /** A view became responsible for loading `chatId` (visible and active). */
-    viewStarted(chatId) {
+      if (view !== 'chat' || chatId == null) return
+      // Going to a chat already on screen opens nothing.
       const id = String(chatId)
-      const at = now()
-      forgetStaleStarts(at)
-      const requestedAt = takeIntent(id)
-      if (showing.has(id) || openings.has(id)) return
-      let opening
-      if (requestedAt != null) opening = { start: requestedAt, opened_by: 'navigation' }
-      else if (bootChats.delete(id)) opening = { start: pageStart, opened_by: 'page load' }
-      else opening = { start: at, opened_by: 'pane' }
-      openings.set(id, { ...opening, viewStartedAt: at })
-    },
-
-    /** The view stopped loading `chatId` (hidden, switched or unmounted). */
-    viewStopped(chatId) {
-      openings.delete(String(chatId))
+      const stage = views.get(id)?.stage
+      if (stage !== 'shown' && stage !== 'settled') intents.set(pane, { chatId: id, at: now() })
     },
 
     /**
-     * `chatId` settled on a screen that is not its transcript (the empty
-     * screen, or a load error no retry is working on), possibly without its
-     * view ever starting (a saved blank chat shows at once). Whatever was
-     * waiting to open it is over: a message or a Retry later starts afresh.
+     * What the owner sees in `chatId`'s view changed:
+     * - `waiting`: its transcript is still loading
+     * - `shown`: its transcript, `fromSavedCopy` when that needed no download
+     * - `settled`: a screen that waits for the owner instead (the empty screen,
+     *   a load error). Whatever was waiting to open the chat is over: a message
+     *   or a Retry later starts afresh.
+     * - null: nothing; the view was hidden, switched or unmounted
      */
-    openingSettled(chatId) {
+    viewChanged(chatId, stage, fromSavedCopy = false) {
       const id = String(chatId)
-      takeIntent(id)
-      bootChats.delete(id)
-      openings.delete(id)
-      showing.set(id, {})
-    },
-
-    /**
-     * The view made `chatId`'s transcript visible. Measures to the end of the
-     * frame that paints it, then reports the opening if it was slow.
-     */
-    transcriptShown(chatId, { fromSavedCopy = false } = {}) {
-      const id = String(chatId)
+      const before = views.get(id)?.stage
+      if (stage === before) return
       forgetStaleStarts(now())
-      const token = {}
-      showing.set(id, token)
-      // A navigation to a chat whose view was already loading joins that
-      // opening, which began earlier.
-      const requestedAt = takeIntent(id)
-      const opening = openings.get(id)
-        ?? (requestedAt == null ? null
-          : { start: requestedAt, opened_by: 'navigation', viewStartedAt: null })
+      const view = { stage }
+      if (stage == null) views.delete(id)
+      else views.set(id, view)
+      if (stage === 'waiting' || stage === 'shown') {
+        // A transcript that is briefly covered and shown again is one opening.
+        if (before == null || before === 'settled') startOpening(id)
+        if (stage === 'shown') finishOpening(id, view, fromSavedCopy)
+        return
+      }
       openings.delete(id)
-      if (!opening) return
-      afterPaint(() => {
-        try {
-          if (showing.get(id) !== token) return
-          takePendingEntries()
-          report(id, opening, now(), fromSavedCopy)
-        } catch { /* telemetry only */ }
-      })
-    },
-
-    /**
-     * `chatId`'s transcript, or the empty or error screen it settled on, left
-     * the screen (hidden, replaced or unmounted).
-     */
-    transcriptGone(chatId) {
-      showing.delete(String(chatId))
+      if (stage === 'settled') {
+        takeIntent(id)
+        bootChats.delete(id)
+      }
     },
 
     /** The page became hidden or visible at `at` (default now). */
-    noteVisibilityChange(at = now()) {
+    visibilityChanged(at = now()) {
       lastVisibilityChangeAt = Math.max(lastVisibilityChangeAt, at)
     },
 
@@ -338,58 +336,52 @@ export function observeEntries(type, onEntry, Observer = globalThis.PerformanceO
   }
 }
 
-// Any page without the surfaces it reads (a server render, a test's stand-in
-// window, an old browser) simply has no timer: timing must never be the reason
-// a shell module fails to load.
 /**
- * createChatOpenTimer plus `replay(calls)`, which runs calls the shell made
- * before the timer existed ({ method, args, at }; see chatOpenNotes.js) as if
- * each happened at `at`. A transcript shown back then was painted long ago, so
- * that opening's end is unknown and it is not reported.
+ * createChatOpenTimer fed by the shell's notes (chatOpenNotes.js): `take(note)`
+ * for one just made, `replay(notes)` for those made before the timer existed,
+ * each taken as if it happened at its `at`. A transcript shown back then was
+ * painted long ago, so that opening's end is unknown and it is not reported.
  */
-export function createReplayableTimer({ now, afterPaint, ...surfaces }) {
+export function createNotedTimer({ now, afterPaint, ...surfaces }) {
   let replayingAt = null
   const timer = createChatOpenTimer({
     ...surfaces,
     now: () => replayingAt ?? now(),
     afterPaint: callback => { if (replayingAt == null) afterPaint(callback) },
   })
+  const take = ({ step, args }) => {
+    try { timer[step](...args) } catch { /* telemetry only */ }
+  }
   return {
     ...timer,
-    replay(calls) {
-      for (const { method, args, at } of calls) {
-        replayingAt = at
-        try { timer[method](...args) } catch { /* telemetry only */ }
+    take,
+    replay(notes) {
+      for (const note of notes) {
+        replayingAt = note.at
+        take(note)
       }
       replayingAt = null
     },
   }
 }
 
-/**
- * The page's timer, or null where the browser cannot time openings. The shell
- * reaches it through chatOpenNotes.js, which loads this module after the
- * first-paint code and replays what happened before.
- */
+/** Starts the page's timer. main.jsx loads it after the first-paint code. */
 export function startChatOpenTimer() {
-  if (typeof document === 'undefined' || typeof performance === 'undefined'
-    || typeof performance.now !== 'function'
-    || typeof requestAnimationFrame !== 'function') return null
   const observers = []
-  const timer = createReplayableTimer({
+  const timer = createNotedTimer({
     now: () => performance.now(),
     isHidden: () => document.visibilityState === 'hidden',
     afterPaint: callback => requestAnimationFrame(() => setTimeout(callback, 0)),
-    navigationTiming: () => performance.getEntriesByType?.('navigation')?.[0] || null,
+    navigationTiming: () => performance.getEntriesByType('navigation')[0] || null,
     send: postSlowChatOpen,
     takePendingEntries: () => {
       for (const { observer, onEntry } of observers) observer.takeRecords().forEach(onEntry)
     },
   })
   // Chrome keeps the page's visibility history, including any hidden spell
-  // before the shell's entry code ran (chatOpenNotes.js hears the rest).
-  for (const entry of performance.getEntriesByType?.('visibility-state') || []) {
-    if (entry.name === 'hidden') timer.noteVisibilityChange(entry.startTime)
+  // before the shell's entry code ran (main.jsx notes the changes after it).
+  for (const entry of performance.getEntriesByType('visibility-state')) {
+    if (entry.name === 'hidden') timer.visibilityChanged(entry.startTime)
   }
   const watch = (type, onEntry) => {
     const observer = observeEntries(type, onEntry)
@@ -398,5 +390,5 @@ export function startChatOpenTimer() {
   }
   watch('resource', entry => timer.noteResource(entry))
   if (watch('longtask', entry => timer.noteLongTask(entry))) timer.markLongTasksSupported()
-  return timer
+  timer.replay(receiveChatOpenNotes(timer.take))
 }
