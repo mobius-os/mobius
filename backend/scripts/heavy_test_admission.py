@@ -33,6 +33,9 @@ worker fits, or another heavy run holds the lock, the run waits up to
 ``MOBIUS_TEST_WORKERS=<n>`` is the explicit override for a human on a
 dedicated machine: it skips the memory measurement (focused runs then start at
 once) but a heavy run still takes the lock.
+
+``npm-runs-tests -- <npm arguments>`` admits nothing: it prints ``yes`` or
+``no``, for ``wt-npm.sh`` to know whether a command runs tests.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
+from itertools import dropwhile
 from pathlib import Path
 
 MIB = 1024 * 1024
@@ -249,7 +253,13 @@ def classify_pytest(args: list[str], backend_dir: Path) -> PytestRun:
 _CHAINED_SCRIPT = re.compile(r"npm run(?:-script)?(?:\s+-\w+)*\s+([\w:.-]+)")
 
 
+def _npm_command(args: list[str]) -> list[str]:
+  """The npm command without options before it, as in ``npm -s test``."""
+  return list(dropwhile(lambda arg: arg.startswith("-"), args))
+
+
 def npm_script_name(args: list[str]) -> str | None:
+  args = _npm_command(args)
   if not args:
     return None
   if args[0] in ("test", "t", "tst"):
@@ -380,6 +390,7 @@ def npm_runs_tests(args: list[str]) -> bool:
   name = npm_script_name(args)
   if name is not None:
     return name == "test" or name.startswith("test:")
+  args = _npm_command(args)
   if not args or args[0] not in ("exec", "x"):
     return False
   command = args[args.index("--") + 1:] if "--" in args else args[1:]
@@ -387,6 +398,9 @@ def npm_runs_tests(args: list[str]) -> bool:
 
 
 def main(argv: list[str], *, measure=measure_capacity) -> int:
+  if argv[:2] == ["npm-runs-tests", "--"]:
+    print("yes" if npm_runs_tests(argv[2:]) else "no")
+    return 0
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("runner", choices=("pytest", "npm"))
   parser.add_argument("--lock-fd", type=int, required=True)

@@ -5718,6 +5718,14 @@ def _set_aside_unsaved_update_work(
   return [_keep_set_aside(repo, commit)]
 
 
+def _ignored_work(worktree: Path) -> list[str]:
+  """The ignored files removing ``worktree`` would lose. Not ``node_modules``:
+  a resolver's ``npm ci`` there is reinstallable, and large in Git objects."""
+  ignored = _git("ls-files", "--others", "--ignored", "--exclude-standard", "-z",
+                 repo=worktree).stdout.split("\0")
+  return [path for path in ignored if path and "node_modules" not in Path(path).parts]
+
+
 def _set_aside_resolver_work(repo: Path, worktree: Path | None = None) -> list[str]:
   """Preserve the complete resolver checkout before removing its worktree."""
   if worktree is None:
@@ -5726,11 +5734,7 @@ def _set_aside_resolver_work(repo: Path, worktree: Path | None = None) -> list[s
   if not head:
     return []  # A resumed revert may already have removed the journaled worktree.
   # Removal displaces all ignored files, not just target checkout obstructions.
-  ignored = _git("ls-files", "--others", "--ignored", "--exclude-standard", "-z",
-                 repo=worktree).stdout.split("\0")
-  refs = _preserve_checkout_state(
-    worktree, head, head, force_paths=[path for path in ignored if path],
-  )
+  refs = _preserve_checkout_state(worktree, head, head, force_paths=_ignored_work(worktree))
   return [ref for ref in refs if ref]
 
 
@@ -5740,14 +5744,9 @@ def _candidate_state(worktree: Path) -> str | None:
   if not (worktree / ".git").exists():
     return None
   head = _rev(worktree, "HEAD")
-  ignored = [
-    path for path in _git(
-      "ls-files", "--others", "--ignored", "--exclude-standard", "-z", repo=worktree,
-    ).stdout.split("\0") if path
-  ]
   staged = _git("write-tree", repo=worktree, check=False)
   index = staged.stdout.strip() if staged.returncode == 0 else "unmerged"
-  return f"{_working_tree_oid(worktree, head, force_paths=ignored)}:{index}"
+  return f"{_working_tree_oid(worktree, head, force_paths=_ignored_work(worktree))}:{index}"
 
 
 def _keep_candidate_edits(repo: Path, worktree: Path, admitted: str | None) -> list[str]:
@@ -8605,11 +8604,10 @@ def _platform_conflict_resolver_message(
       "`scripts/wt-npm.sh run -s <test-script>` for frontend). These "
       "worktree runners share the main checkout's installed dependencies, "
       "including the frontend and repository-root `node_modules` (the root "
-      "one holds the browser-test package); `wt-npm.sh` stops with an error "
-      "when it would skip mounted browser tests (Chromium is missing, or another "
-      "checkout holds the browser-test package this one cannot use), and only "
-      "warns when no checkout has that package. Do not run bare npm "
-      "in the candidate, except the install `wt-npm.sh` names when it stops. "
+      "one holds the browser-test package). A mounted browser test that cannot "
+      "start Chromium fails and names the install it needs; when no checkout "
+      "has the browser-test package, `wt-npm.sh` warns and those tests skip. Do "
+      "not run bare npm in the candidate, except an install named that way. "
       + _legacy_candidate_browser_note(overlay) + "Passing "
       "only the tests left after resolution does not prove preservation.\n\n"
     )
