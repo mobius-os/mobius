@@ -4,7 +4,7 @@ import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds, recordedSettlements,
   closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts, pickOrReply, replySetAside, takesFiles,
-  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, pressOutcomes, withPressesInRecords,
+  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, pressOutcomes, withPressesInRecords, savedAnswerRecords, withSavedAnswerRecords, recordPlaces,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -544,4 +544,33 @@ test('the record of a press made alone waits only while the block still asks at 
     assert.deepEqual(withPressesInRecords([record], [press], { openAt }), [record], `openAt ${openAt}`)
   }
   assert.deepEqual(pressOutcomes([record], [press]), { [restart.id]: { restartStatus: 'activated', restartReason: undefined } })
+})
+
+test('a saved answer record is held until a newer whole read has neither its queue row nor its saved one', () => {
+  const row = { role: 'user', hidden: true, cid: 'answer-1', ts: 5, owner_block_run_id: 'run-a', owner_answers: [{ kind: 'approval', asked: { id: 'r1' } }] }
+  const typed = { role: 'user', cid: 'typed-1', ts: 6, content: 'And the summary?' }
+  const none = new Map()
+  const waiting = savedAnswerRecords(none, { pending_messages: [row, typed] })
+  assert.deepEqual([...waiting.keys()], ['answer-1'], 'only answers, never a queued message')
+  // A read of the queue alone cannot tell started from gone.
+  assert.equal(savedAnswerRecords(waiting, { pending_messages: [] }), waiting)
+  assert.equal(savedAnswerRecords(waiting, { requests: [] }), waiting, 'a value with no rows says nothing')
+  assert.equal(savedAnswerRecords(waiting, { pending_messages: [], messages: [{ ...row }] }), waiting, 'saved: kept against an older read')
+  assert.equal(savedAnswerRecords(waiting, { pending_messages: [], messages: [typed] }).size, 0, 'gone from both')
+  assert.equal(savedAnswerRecords(none, { pending_messages: [], messages: [row] }), none, 'the transcript owns its own records')
+})
+
+test('a saved answer record is drawn once, after the last row, and only where its reply is loaded', () => {
+  const rootOf = msg => (msg?.role === 'assistant' ? msg.id : null)
+  const row = { role: 'user', hidden: true, cid: 'answer-1', ts: 5, owner_block_run_id: 'run-a', owner_answers: [{ kind: 'approval', asked: { id: 'r1' } }] }
+  const saved = new Map([['answer-1', row]])
+  const messages = [{ role: 'assistant', id: 'run-a' }, { role: 'assistant', id: 'run-b' }]
+  assert.deepEqual(withSavedAnswerRecords(messages, saved, { rootOf }), [...messages, row])
+  assert.equal(recordPlaces(withSavedAnswerRecords(messages, saved, { rootOf }), { rootOf }).get(2), 0, 'placed at the reply it answered')
+  const elsewhere = [{ role: 'assistant', id: 'run-b' }, { role: 'user', id: 'u' }]
+  assert.equal(recordPlaces(withSavedAnswerRecords(elsewhere, saved, { rootOf }), { rootOf, savedCount: 2 }).get(2), 1, 'after the last row when its reply is not loaded')
+  const has = [...messages, { ...row }]
+  assert.equal(withSavedAnswerRecords(has, saved, { rootOf }), has, 'never twice')
+  const older = [{ role: 'assistant', id: 'run-0' }]
+  assert.equal(withSavedAnswerRecords(older, saved, { rootOf, hasUnloadedNewer: true }), older, 'not in a window of older history')
 })
