@@ -8,14 +8,13 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 import { DESKTOP_DENSITY, densityRound } from '../../../lib/desktopDensity.js'
 
-const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURE = '/src/components/ChatView/__tests__/paperclipLayout.fixture.jsx'
 let vite, http, browser, viteCache, origin
 
@@ -24,8 +23,7 @@ const { skip, launch } = await findChromium('the mounted paperclip test')
 before(async () => {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'paperclip-layout-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+  vite = await createPageTestServer(viteCache)
   http = createHttpServer(async (req, res) => {
     if (req.url.startsWith('/shell/')) {
       res.writeHead(200, { 'Content-Type': 'text/html' })
