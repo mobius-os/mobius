@@ -1,7 +1,8 @@
 // An app's model controls over an "app" whose one button opens them, for
 // appModelControlsMounted.test.js. `?x=&y=` puts that button's middle there,
-// `?slow=1` leaves the model list loading until `window.load()`, `?light=1`
-// uses the light theme. `window.saves` lists every write.
+// `?slow=1` leaves the model list loading until `window.load()` and
+// `?slow=choices` the picker's saved choices for eight models, `?light=1` uses
+// the light theme. `window.saves` lists every write.
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -29,18 +30,22 @@ window.fetch = async (url, { method = 'GET', body } = {}) => {
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
 client.setQueryData(settingsQueries.owner.key, settings)
-client.setQueryData(modelQueries.prefs.key, prefs)
+const slow = query.get('slow')
+function load(key, data, held) {
+  if (!held) return client.setQueryData(key, data)
+  client.setQueryDefaults(key, { queryFn: () => new Promise(resolve => { window.load = () => resolve(data) }) })
+  return client.prefetchQuery({ queryKey: key })
+}
+void load(modelQueries.prefs.key, prefs, slow === 'choices')
 client.setQueryData(authQueries.provider.statuses.key, Object.fromEntries(['claude', 'codex', 'app-52'].map(id => [id, {
   name: id === 'app-52' ? 'Example Lab' : id, configured: true, authenticated: true, available: true,
 }])))
 const registry = { providers: {
   claude: [{ id: 'claude-x', label: 'Claude X' }], codex: [{ id: 'gpt-x', label: 'GPT X' }],
-  'app-52': [{ id: 'glm', label: 'GLM' }, { id: 'tuned', label: 'My tuned model' }],
+  'app-52': [{ id: 'glm', label: 'GLM' }, { id: 'tuned', label: 'My tuned model' },
+    ...(slow === 'choices' ? [1, 2, 3, 4, 5, 6] : []).map(n => ({ id: `extra-${n}`, label: `Extra ${n}` }))],
 } }
-if (query.get('slow')) {
-  client.setQueryDefaults(modelQueries.registry.key, { queryFn: () => new Promise(resolve => { window.load = () => resolve(registry) }) })
-  void client.prefetchQuery({ queryKey: modelQueries.registry.key })
-} else client.setQueryData(modelQueries.registry.key, registry)
+void load(modelQueries.registry.key, registry, slow === '1')
 
 function App() {
   const [open, setOpen] = useState(false)

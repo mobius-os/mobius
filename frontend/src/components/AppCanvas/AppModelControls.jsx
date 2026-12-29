@@ -72,6 +72,7 @@ export default function AppModelControls({ appId, onClose }) {
   const statusQuery = authQueries.provider.statuses.useQuery()
   const registryQuery = modelQueries.registry.useQuery()
   const settingsQuery = settingsQueries.owner.useQuery()
+  const prefsQuery = modelQueries.prefs.useQuery()
   const registry = registryQuery.data
   const [awake, setAwake] = useState(false)
   const wake = useCallback(() => setAwake(true), [])
@@ -89,8 +90,9 @@ export default function AppModelControls({ appId, onClose }) {
   const active = activeBackgroundOrder(rows, configuredProviders)
   const inBackground = active.includes(provider)
   // The controls appear together, with what was saved, so none turns up late
-  // under a finger once they are awake.
-  const loading = statusQuery.isPending || (connected && (registryQuery.isPending || settingsQuery.isPending))
+  // or moves under a finger once they are awake.
+  const loading = statusQuery.isPending
+    || (connected && [registryQuery, settingsQuery, prefsQuery].some(query => query.isPending))
   const shown = connected && !loading
 
   return (

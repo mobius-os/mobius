@@ -67,6 +67,19 @@ test('controls that load late wait from when they appear', { skip }, async () =>
   assert.deepEqual(await saves(page), [])
 })
 
+test('no control moves once awake, however late the saved picker choices load', { skip }, async () => {
+  const page = await open({ slow: 'choices' }, { viewport, reducedMotion: 'reduce' })
+  await page.getByText('App button').click()
+  await page.getByRole('dialog').waitFor()
+  await pause(ASLEEP_MS + 200)
+  await page.evaluate(() => window.load())
+  await page.getByText('Extra 6').waitFor()
+  const at = await middle(page.locator('[aria-label="Use Example Lab earlier"]'))
+  assert.equal(await page.locator('.app-model-controls [inert]').count(), 1, 'the list that just grew is asleep')
+  await awake(page)
+  assert.deepEqual(await middle(earlier(page)), at)
+})
+
 test('once awake, several switches flip in a row, and a tap beside the sheet closes it', { skip }, async () => {
   const page = await open({}, { viewport, reducedMotion: 'reduce' })
   await page.getByText('App button').click()
