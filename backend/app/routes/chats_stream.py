@@ -15,7 +15,7 @@ from starlette.responses import Response
 from sqlalchemy.orm import Session, object_session
 
 from app import guest_requests, guest_responses, transcript_rows
-from app import activity, chat_archive, chat_authors, models, questions, schemas
+from app import activity, chat_archive, chat_authors, chat_shares, models, questions, schemas
 from app.broadcast import create_broadcast, get_broadcast, get_system_broadcast
 from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_event_sink import active_sink_stream_snapshot
@@ -561,8 +561,11 @@ def _message_persist_unavailable(exc: Exception, *, chat_id: str) -> HTTPExcepti
 
   The writer is the durability boundary for both fresh and queued messages. If
   it is dead or cannot acquire a DB connection, the request is retryable service
-  unavailability—not an opaque route-specific 500.
+  unavailability—not an opaque route-specific 500. A guest removed while their
+  message was on its way gets what every later request of theirs gets.
   """
+  if isinstance(exc, chat_shares.AccessEnded):
+    return HTTPException(401, chat_shares.ACCESS_ENDED)
   log.warning("message persistence unavailable chat_id=%s: %r", chat_id, exc)
   return HTTPException(
     status_code=503,

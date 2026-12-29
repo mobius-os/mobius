@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import chat_writer, models, transcript_rows
+from app import chat_writer, guest_responses, models, transcript_rows
+from app.chat_writer import AppendPending, AppendSteeredUserMessage, PromotePending, StartTurn, get_writer
 from app.config import get_settings
 from app.routes import chat_public
 from app.routes import chat_shares as share_routes
@@ -87,6 +88,40 @@ def test_the_public_page_shows_only_the_allow_list(client, auth, chat, db):
   assert "noindex" in res.headers["x-robots-tag"]
   assert res.headers["referrer-policy"] == "no-referrer"
   assert "authorization" not in {k.lower() for k in res.headers}
+
+
+@pytest.mark.parametrize("arrives", ["starts a turn", "waits in the queue", "joins a running reply"])
+def test_what_another_agent_or_a_shared_browser_sent_never_reads_as_the_owners_words(
+  client, auth, chat, db, monkeypatch, arrives,
+):
+  """As the writer saves it, not as a test would mark it."""
+  monkeypatch.setattr(chat_writer, "_require_browser_grant", lambda *_a: None)
+
+  def send(cid, **by):
+    command = {"chat_id": chat.id, "user_msg": {"role": "user", "content": cid, "ts": 1, "cid": cid}, **by}
+    if arrives == "starts a turn":
+      result = StartTurn(run_token=f"run-{cid}", **command)
+    else:
+      queued = get_writer().submit(AppendPending(run_token="", **command)).result(timeout=5)["stored"]
+      result = PromotePending(chat_id=chat.id, run_token=f"run-{cid}")
+      if arrives == "joins a running reply":
+        result = AppendSteeredUserMessage(chat_id=chat.id, user_msgs=[queued], consume_pending_cids=[cid])
+    get_writer().submit(result).result(timeout=5)
+    db.expire_all()
+    db.query(models.ChatRun).filter_by(chat_id=chat.id).update({"status": "completed"})
+    db.commit()
+
+  send("from an agent")
+  send("from the owner", owner_input=True)
+  send("from a shared browser", browser_grant_id="a-browser-grant")
+  page = client.get(f"/api/public-chats/{_link_on(client, auth, chat.id)}").json()
+  assert [(m["author"]["role"], m["text"]) for m in page["messages"]] == [
+    ("owner", "from the owner"), ("browser_guest", "from a shared browser"),
+  ]
+  shown = guest_responses.rows(transcript_rows.read_all(db, chat))
+  assert [(row["content"], bool(row.get("hidden"))) for row in shown] == [
+    ("", True), ("from the owner", False), ("from a shared browser", False),
+  ]
 
 
 def test_the_page_itself_stays_out_of_search_engines(client):

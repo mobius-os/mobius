@@ -294,7 +294,8 @@ const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 // embedded chat: a project member's page mints its grants from the project
 // (``routes/project_guest_chats``). Defaults to the app's own chat routes.
 // An optional `apiRoot(chatId)` resolves where the frame sends its calls
-// instead of `/api`, for a chat that lives on another Möbius.
+// instead of `/api`, for a chat that lives on another Möbius, and an optional
+// `granted(answer)` sees each grant's whole answer.
 const APP_EMBED_URLS = {
   capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
   sessions: (chatId, instanceId) => (
@@ -439,6 +440,7 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
     if (!data || typeof data.capability !== 'string') {
       throw new Error('window.mobius.chat: authorize failed (missing capability)')
     }
+    embedUrls.granted?.(data)
     return data.capability
   }
 

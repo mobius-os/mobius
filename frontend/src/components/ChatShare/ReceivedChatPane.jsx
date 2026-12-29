@@ -114,10 +114,10 @@ export default function ReceivedChatPane({ invite, onClose }) {
             <section className="project-share__join" role="alert">
               <span className="project-share__mark"><Users size={22} /></span>
               <h1>{state === 'ended'
-                ? `${invite.from_handle} no longer shares this chat with you`
+                ? 'Your access to this chat has ended'
                 : 'The chat couldn’t open'}</h1>
               <span>{state === 'ended'
-                ? 'You can leave it to take it off your list.'
+                ? `Ask ${invite.from_handle} to invite you again, or leave it to take it off your list.`
                 : `Check your connection. ${invite.from_handle}’s Möbius may also be off.`}</span>
               {state === 'problem' && <Button onClick={() => setState('open')}>Try again</Button>}
             </section>

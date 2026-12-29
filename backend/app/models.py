@@ -1854,7 +1854,12 @@ class ChatShareMember(Base):
   # "handle": delivered to their Möbius. "link": a one-use join link.
   kind = Column(String(16), nullable=False, default="handle")
   invited_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  # Cleared when someone whose pass ended is invited again.
   joined_at = Column(DateTime, nullable=True)
+  # Until when their newest guest pass works, and the owner's sign-in epoch it
+  # was made under (chat_shares.issue_pass, has_pass).
+  pass_expires_at = Column(DateTime, nullable=True)
+  pass_owner_epoch = Column(Integer, nullable=True)
   removed_at = Column(DateTime, nullable=True, index=True)
   # Set when the person left by themselves (their Möbius told this one);
   # removed_at is set too. The sheet shows them as having left until the

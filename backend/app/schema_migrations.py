@@ -146,6 +146,31 @@ def _add_chat_run_started_by_guests(eng) -> None:
       conn.execute(text("ALTER TABLE chat_runs ADD COLUMN started_by_guests BOOLEAN"))
 
 
+def _add_chat_share_member_pass(eng) -> None:
+  """Know when each guest's pass ends. Idempotent.
+
+  Only an install that ran shared chats before has the table without these
+  columns. The passes it gave out lasted 30 days from joining."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_share_members" not in set(inspector.get_table_names()):
+    return
+  columns = {c["name"] for c in inspector.get_columns("chat_share_members")}
+  with eng.begin() as conn:
+    if "pass_expires_at" not in columns:
+      conn.execute(text("ALTER TABLE chat_share_members ADD COLUMN pass_expires_at DATETIME"))
+    if "pass_owner_epoch" not in columns:
+      conn.execute(text("ALTER TABLE chat_share_members ADD COLUMN pass_owner_epoch INTEGER"))
+    conn.execute(text(
+      "UPDATE chat_share_members SET (pass_expires_at, pass_owner_epoch) = ("
+      "SELECT strftime('%Y-%m-%d %H:%M:%f000', i.consumed_at, '+30 days'), i.owner_epoch "
+      "FROM chat_share_invites i WHERE i.member_id = chat_share_members.id "
+      "AND i.consumed_at IS NOT NULL ORDER BY i.consumed_at DESC LIMIT 1) "
+      "WHERE joined_at IS NOT NULL AND pass_expires_at IS NULL"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -154,6 +179,7 @@ _SCHEMA_MIGRATIONS = (
   ("0147_notification_progress", _add_notification_progress),
   ("0145_chat_embed_guest_member", _add_chat_embed_guest_member),
   ("0146_chat_run_started_by_guests", _add_chat_run_started_by_guests),
+  ("0148_chat_share_member_pass", _add_chat_share_member_pass),
 )
 
 

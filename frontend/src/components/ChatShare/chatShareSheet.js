@@ -59,13 +59,18 @@ export function invitationOutcome(result, handle) {
 }
 
 // Whether the owner may make this person a one-use join link: anyone not in
-// yet, and someone who joined by link, whose one browser tab was their only
-// way in (chat_shares.issue_invitation). An accepted invitation needs none.
+// yet, anyone whose access ended, and someone who joined by link, whose one
+// browser tab was their only way in (chat_shares.issue_invitation). An
+// accepted invitation needs none.
 export function canGetJoinLink(person) {
-  return person?.state === 'invited' || (person?.state === 'joined' && person.kind === 'link')
+  return person?.state === 'invited' || person?.state === 'ended'
+    || (person?.state === 'joined' && person.kind === 'link')
 }
 
+// `ended`: they joined, but a month away or signing out everywhere ended it.
 export function personStateLabel(person) {
   if (person?.state === 'left') return 'Left'
-  return person?.state === 'joined' ? 'Joined' : 'Invited'
+  if (person?.state === 'ended') return 'Access ended'
+  const state = person?.state === 'joined' ? 'Joined' : 'Invited'
+  return person?.kind === 'link' ? `${state} by link` : state
 }

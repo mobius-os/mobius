@@ -129,6 +129,8 @@ class Capability(BaseModel):
   capability: str = Field(min_length=20, max_length=200, pattern=r"^[A-Za-z0-9_-]+$")
   expires_at: str = Field(max_length=64, pattern=r"^[0-9A-Za-z:.+-]+$")
   chat_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+  # Takes the place of the guest pass it was asked with.
+  pass_: str = Field(alias="pass", min_length=20, max_length=4000)
 
 
 class InstanceBody(StrictBody):
@@ -442,6 +444,14 @@ async def _tell_host_we_left(host: str, guest_pass: str) -> None:
     log.info("telling %s we left failed: %s", host, type(exc).__name__)
 
 
+def _keep_pass(invite_id: str, guest_pass: str) -> None:
+  with SessionLocal() as db:
+    row = db.get(models.ReceivedChatInvite, invite_id)
+    if row is not None:  # not left meanwhile
+      row.pass_sealed = sealed_secrets.seal(SEALED, guest_pass)
+      db.commit()
+
+
 @router.post("/{invite_id}/open", dependencies=[Depends(reject_cross_site)])
 async def open_received(invite_id: str, body: InstanceBody, _: Principal = Depends(get_receiving_owner),
                         db: Session = Depends(get_db)):
@@ -459,13 +469,14 @@ async def open_received(invite_id: str, body: InstanceBody, _: Principal = Depen
   except PEER_ERRORS as exc:
     raise HTTPException(502, f"Couldn't reach {row.from_handle}'s Möbius. Try again soon.") from exc
   if minted.status_code in (401, 403, 404, 410):
-    raise HTTPException(410, f"{row.from_handle} no longer shares this chat with you.")
+    raise HTTPException(410, f"Your access to this chat has ended. Ask {row.from_handle} to invite you again.")
   if minted.status_code != 200:
     raise HTTPException(502, f"{row.from_handle}'s Möbius couldn't open it right now.")
   try:
     grant = Capability.model_validate_json(minted.content)
   except ValidationError as exc:
     raise HTTPException(502, "The answer could not be read.") from exc
+  await settled.run_settled(_keep_pass, invite_id, grant.pass_)
   key, expires = frame_relay.relay_key(RELAY_PURPOSE, invite_id)
   return {
     "capability": grant.capability, "chat_id": grant.chat_id,

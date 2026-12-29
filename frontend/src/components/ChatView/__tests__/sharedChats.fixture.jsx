@@ -2,7 +2,7 @@
 // `?as=owner` (the default) is the real App: chats in Chats, Shared, Pinned and
 // Archived, one shared chat where the owner (@sam) and a guest (@alice) have
 // both written, and its sharing sheet starting as `?sheet=empty|people|link|
-// refused`; the sheet's changes are kept like the server keeps them, and
+// ended|refused`; the sheet's changes are kept like the server keeps them, and
 // `window.shareCalls` lists them. `?many=1` adds a long Chats list, and
 // `?received=1` an invitation and a chat shared with @sam. `?as=guest` is that chat as @alice sees it in
 // her chat-only session (the tree ChatEmbed renders once its grant is
@@ -135,9 +135,11 @@ const PEOPLE = [
   { id: 'm-alice', handle: '@alice', kind: 'handle', state: 'joined' },
   { id: 'm-bob', handle: '@bob', kind: 'link', state: 'invited' },
 ]
+const ENDED = { id: 'm-alice', handle: '@alice', kind: 'link', state: 'ended' }
 const share = {
   refusal: sheetStart === 'refused' ? 'This chat belongs to a project. Share it with the project instead.' : null,
-  people: sheetStart === 'people' || sheetStart === 'link' ? PEOPLE.map(person => ({ ...person })) : [],
+  people: sheetStart === 'ended' ? [ENDED]
+    : sheetStart === 'people' || sheetStart === 'link' ? PEOPLE.map(person => ({ ...person })) : [],
   link: sheetStart === 'link' ? { on: true, url: 'https://mobius.example/view-chat#pub-token-1' } : { on: false, url: null },
 }
 let linkTurns = 1
@@ -217,12 +219,28 @@ function serveJoin(path, body) {
   if (window.joinKeys.length === 1) throw new TypeError('network error')
   return json({ pass: 'guest-pass', chat_id: 'trip', handle: '@alice' })
 }
+// Each opening of the joined chat is asked with a pass and answers a fresh one.
+window.passesSent = []
+function serveGrant(path, headers) {
+  if (path !== '/api/chat-guests/embed-capability') return null
+  window.passesSent.push(new Headers(headers).get('Authorization'))
+  return json({ capability: 'grant', pass: `pass-${window.passesSent.length}`, chat_id: 'trip', handle: '@alice' })
+}
+// What the frame of a shared chat says once it can take its grant.
+window.frameReady = () => {
+  const frame = document.querySelector('.chat-guest__frame iframe')
+  window.dispatchEvent(new MessageEvent('message', {
+    data: { type: 'moebius:chat-embed:bootstrap-ready' }, origin: location.origin, source: frame.contentWindow,
+  }))
+}
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
   if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
   if (page === 'public' && options.headers && JSON.stringify(options.headers).includes('Bearer')) {
     window.publicSentCredential = true
   }
+  const grant = serveGrant(parsed.pathname, options.headers)
+  if (grant) return grant
   return respond(() => serve(parsed.pathname, (options.method || 'GET').toUpperCase(), options.body ? JSON.parse(options.body) : {}))
 }
 
@@ -230,6 +248,7 @@ async function serve(path, method, body) {
   if (path === '/api/events/system') return system.open()
   if (path === '/api/chats') return json(chats)
   if (path === '/api/chat-invites') return json(received)
+  if (path === '/api/chat-invites/i-2/open') return json({ detail: 'Your access to this chat has ended. Ask @alice to invite you again.' }, 410)
   let match = path.match(/^\/api\/chats\/([^/]+)$/)
   if (match) return transcripts[match[1]] ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
   match = path.match(/^\/api\/chats\/([^/]+)\/runtime$/)

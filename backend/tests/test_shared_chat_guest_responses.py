@@ -146,6 +146,7 @@ def test_rows_the_platform_wrote_for_the_agent_keep_no_words():
     {**carrier, "kind": "continuation", "continuation_reason": "manual"},
     {**carrier, "kind": "peer_message"},
     {**carrier, "hidden": True},
+    {**carrier, "_agent_input": True},
     {**carrier, "role": "assistant", "kind": "compaction"},
     {**carrier, "role": "system"},
   ):

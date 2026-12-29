@@ -15,6 +15,7 @@ from app.compaction import build_transcript_text
 from app.continuations import not_owner_speech_label
 from app.deps import Principal, is_owner_input_principal, is_owner_typed_principal
 from app.routes import chats_stream
+from app.timeutil import now_naive_utc
 
 STAMP = chat_authors.STAMP
 ALICE = chat_authors.author("guest", "alice", "m-alice")
@@ -39,9 +40,11 @@ def queued(db, chat_id, cid):
   return next((m for m in chat.pending_messages or [] if m.get("cid") == cid), None)
 
 
-def share(db, chat_id, *, guest="alice"):
+def share(db, chat_id, *, guest="alice", joined=True):
   db.add(models.ChatShare(chat_id=chat_id, owner_handle="olivia"))
-  member = models.ChatShareMember(id=f"m-{guest}", chat_id=chat_id, handle=f"@{guest}")
+  member = models.ChatShareMember(
+    id=f"m-{guest}", chat_id=chat_id, handle=f"@{guest}", joined_at=now_naive_utc() if joined else None,
+  )
   db.add(member)
   db.commit()
   return member
@@ -208,7 +211,7 @@ def test_a_steer_reaches_the_agent_in_its_senders_envelope(client, auth, db, mon
 
 
 def test_a_shared_chats_turn_carries_the_people_note(chat, db):
-  member = share(db, chat.id)
+  member = share(db, chat.id, joined=False)
   note = chat_authors.people_note(db, chat.id)
   assert "<chat_people>" in note and "@olivia: the owner" in note
   assert "@alice: invited as a guest, not joined yet." in note

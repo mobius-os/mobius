@@ -13,6 +13,9 @@ reachable with it. Who wrote each message is stamped by the chat writer
 - Redeeming it (``redeem``) marks the member joined and returns a chat-only
   guest pass (``auth.create_chat_guest_token``), from which the guest's page
   mints short embedded sessions. A retry with the same key gets a new pass.
+- Each opening renews the pass (``issue_pass``). One that ended, after 30 days
+  away or the owner's sign-out everywhere, needs a new invitation
+  (``has_pass``).
 - Removing a member, deleting the chat or signing out everywhere ends every
   session at once (``end_guest_sessions``; ``guest_may_enter`` is checked on
   every request and by every open stream's liveness check).
@@ -32,7 +35,7 @@ from fastapi import HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app import chat_authors, models
+from app import auth, chat_authors, models
 from app.chat_public_view import link_url, set_link
 from app.chat_visibility import coerce_agent_settings
 from app.timeutil import now_naive_utc
@@ -42,6 +45,11 @@ INVITE_TTL = timedelta(days=7)
 # become a broadcast list. Not a security boundary.
 MAX_PEOPLE = 20
 GONE = "This invitation is invalid or has expired."
+ACCESS_ENDED = "Your access to this chat has ended."
+
+
+class AccessEnded(Exception):
+  """The chat writer refused a message of a guest who may no longer enter."""
 
 
 def _digest(secret: str) -> str:
@@ -107,10 +115,11 @@ def live_shared_ids(db: Session) -> set[str]:
   return {row[0] for row in linked} | {row[0] for row in peopled}
 
 
-def guest_may_enter(db: Session, chat: models.Chat, member_id: str) -> bool:
+def guest_may_enter(db: Session, chat: models.Chat, member_id: str | None) -> bool:
   """Whether this guest may still use this chat: still in it, it still live
-  and still shareable. Every guest request and open stream asks this."""
-  member = db.get(models.ChatShareMember, member_id)
+  and still shareable. Every guest request and open stream asks this, and the
+  chat writer again as it accepts their message or starts a queued one."""
+  member = db.get(models.ChatShareMember, member_id) if member_id else None
   return (
     member is not None and member.chat_id == chat.id and member.removed_at is None
     and member.joined_at is not None
@@ -119,12 +128,50 @@ def guest_may_enter(db: Session, chat: models.Chat, member_id: str) -> bool:
   )
 
 
+def may_still_run(db: Session, chat: models.Chat, row: dict) -> bool:
+  """Whether a queued row may start a turn: anyone's but that of a guest who
+  may no longer enter."""
+  mark = chat_authors.of(row)
+  return mark is None or mark["role"] != "guest" or guest_may_enter(db, chat, mark["member"])
+
+
+def issue_pass(owner: models.Owner, member: models.ChatShareMember) -> str:
+  """A fresh guest pass, and on the member until when it works. The caller
+  has checked the member may enter, and commits."""
+  member.pass_expires_at = now_naive_utc() + auth.CHAT_GUEST_TTL
+  member.pass_owner_epoch = owner.token_epoch
+  return auth.create_chat_guest_token(
+    owner_username=owner.username, owner_epoch=owner.token_epoch,
+    chat_id=member.chat_id, member_id=member.id, expires_delta=auth.CHAT_GUEST_TTL,
+  )
+
+
+def has_pass(db: Session, member: models.ChatShareMember) -> bool:
+  """Whether someone who joined can still open the chat: their newest pass has
+  not run out, and the owner has not signed out everywhere since."""
+  return (
+    member.pass_expires_at is not None and member.pass_expires_at > now_naive_utc()
+    and member.pass_owner_epoch == db.query(models.Owner.token_epoch).scalar()
+  )
+
+
+def person_state(db: Session, member: models.ChatShareMember) -> str:
+  """``left``, ``invited``, ``joined``, or ``ended``: joined once, but their
+  pass no longer opens the chat, so the owner may invite them again."""
+  if member.left_at is not None:
+    return "left"
+  if member.joined_at is None:
+    return "invited"
+  return "joined" if has_pass(db, member) else "ended"
+
+
 def invite(db: Session, chat: models.Chat, handle: str, *,
            owner_handle: str | None) -> tuple[models.ChatShareMember, str]:
   """A new member and its one-use invitation secret. The caller commits.
 
   Inviting someone already invited or in the chat refuses: the owner
-  removes them first. Their own handle is refused too.
+  removes them first. Someone whose access ended by itself is invited again
+  as the same member. Their own handle is refused too.
   """
   clean = chat_authors.clean_handle(handle)
   if clean is None:
@@ -133,13 +180,17 @@ def invite(db: Session, chat: models.Chat, handle: str, *,
     raise HTTPException(400, "That's your own @handle.")
   ensure_share(db, chat, owner_handle)
   people = live_members(db, chat.id)
-  if any(member.handle == clean for member in people):
-    raise HTTPException(409, f"{clean} is already in this chat.")
-  if len(people) >= MAX_PEOPLE:
-    raise HTTPException(409, "This chat has as many people as it can.")
-  member = models.ChatShareMember(id=str(uuid.uuid4()), chat_id=chat.id, handle=clean, kind="handle")
-  db.add(member)
-  db.flush()
+  member = next((person for person in people if person.handle == clean), None)
+  if member is not None:
+    if person_state(db, member) != "ended":
+      raise HTTPException(409, f"{clean} is already in this chat.")
+    member.kind = "handle"
+  else:
+    if len(people) >= MAX_PEOPLE:
+      raise HTTPException(409, "This chat has as many people as it can.")
+    member = models.ChatShareMember(id=str(uuid.uuid4()), chat_id=chat.id, handle=clean, kind="handle")
+    db.add(member)
+    db.flush()
   secret = issue_invitation(db, member)
   return member, secret
 
@@ -148,9 +199,12 @@ def issue_invitation(db: Session, member: models.ChatShareMember) -> str:
   """A fresh one-use secret for a member. Earlier unused ones are revoked.
   Someone who joined by link holds their pass in one browser tab, so a new
   link is their only way back; a person whose own Möbius joined still has
-  theirs there and is refused. The caller commits."""
-  if member.removed_at is not None or (member.joined_at is not None and member.kind != "link"):
+  theirs there and is refused, until it ends. The caller commits."""
+  state = person_state(db, member)
+  if member.removed_at is not None or (state == "joined" and member.kind != "link"):
     raise HTTPException(409, "That person can't be invited again this way.")
+  if state == "ended":
+    member.joined_at = None  # Invited, until they join with this one.
   now = now_naive_utc()
   db.query(models.ChatShareInvite).filter(
     models.ChatShareInvite.member_id == member.id,
@@ -209,7 +263,7 @@ def redeem(db: Session, owner: models.Owner, secret: str, key: str | None) -> mo
       key_hash is not None and row.redeem_key_hash is not None
       and secrets.compare_digest(row.redeem_key_hash, key_hash)
       and row.owner_epoch == owner.token_epoch
-      and member is not None and member.removed_at is None
+      and member is not None and member.removed_at is None and member.joined_at is not None
       and chat is not None and refusal(db, chat) is None
     ):
       return member
@@ -337,8 +391,9 @@ def sheet(db: Session, chat: models.Chat) -> dict:
   share = db.get(models.ChatShare, chat.id)
   people = []
   for member in shown_members(db, chat.id):
-    state = "left" if member.left_at is not None else "joined" if member.joined_at is not None else "invited"
-    people.append({"id": member.id, "handle": member.handle, "kind": member.kind, "state": state})
+    people.append({
+      "id": member.id, "handle": member.handle, "kind": member.kind, "state": person_state(db, member),
+    })
   return {
     "chat_id": chat.id,
     "refusal": refusal(db, chat),

@@ -13,11 +13,13 @@ import contextlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -26,9 +28,11 @@ import pytest
 import uvicorn
 
 from app import federation_transport, models
+from app.auth import create_access_token
 from app.config import get_settings
 from app.main import app
 from app.routes import chat_invites, chats_stream, identity
+from app.timeutil import now_naive_utc
 
 HOST, PEER = "ana.example", "bob.example"
 INSTANCE = "bob-frame-instance-0001"
@@ -232,6 +236,47 @@ def test_removing_bob_ends_the_relayed_view_at_once(client, auth, chat, db, ana,
   invitation, _accepted, opened = _accept_and_open(bob)
   assert opened.status_code == 200, opened.text
   assert [i["id"] for i in _bob_invitations(bob)["shared_with_me"] if i["chat_id"] == chat.id] == [invitation["id"]]
+
+
+def _saved_pass(bob, invitation_id):
+  """What bob's Möbius keeps sealed for this chat (it opens only there)."""
+  with sqlite3.connect(Path(bob["data"]) / "peer.db") as peer:
+    return peer.execute("SELECT pass_sealed FROM received_chat_invites WHERE id = ?", (invitation_id,)).fetchone()[0]
+
+
+def test_bobs_access_renews_as_he_uses_the_chat_and_once_ended_he_can_be_invited_back(client, auth, chat, db, ana, bob):
+  shared = _share(client, auth, chat.id, "bob")
+  invitation, _accepted, opened = _accept_and_open(bob)
+  assert opened.status_code == 200, opened.text
+  member = db.get(models.ChatShareMember, shared["invited"])
+  member.pass_expires_at = now_naive_utc() + timedelta(days=1)
+  db.commit()
+  before = _saved_pass(bob, invitation["id"])
+
+  def reopen():
+    return httpx.post(f"{bob['base']}/api/chat-invites/{invitation['id']}/open", headers=bob["auth"],
+                      json={"instance_id": INSTANCE}, timeout=20)
+
+  assert reopen().status_code == 200
+  db.refresh(member)
+  assert member.pass_expires_at > now_naive_utc() + timedelta(days=29)
+  assert _saved_pass(bob, invitation["id"]) != before
+  assert reopen().status_code == 200  # with the renewed one
+
+  # Ana signs out everywhere: bob's access ends and both sides say so.
+  owner = db.query(models.Owner).first()
+  owner.token_epoch += 1
+  db.commit()
+  auth = {"Authorization": f"Bearer {create_access_token({'sub': owner.username}, token_epoch=owner.token_epoch)}"}
+  ended = reopen()
+  assert ended.status_code == 410 and "Ask @ana to invite you again" in ended.json()["detail"]
+  assert [p["state"] for p in client.get(f"/api/chat-shares/{chat.id}", headers=auth).json()["people"]] == ["ended"]
+  again = _share(client, auth, chat.id, "bob")
+  assert again["invited"] == shared["invited"] and again["delivery"] == "delivered"
+  invitation, _accepted, opened = _accept_and_open(bob)
+  assert opened.status_code == 200, opened.text
+  assert [i["id"] for i in _bob_invitations(bob)["shared_with_me"]] == [invitation["id"]]
+  assert [p["state"] for p in client.get(f"/api/chat-shares/{chat.id}", headers=auth).json()["people"]] == ["joined"]
 
 
 def test_an_older_or_unreachable_mobius_falls_back_to_a_join_link(client, auth, chat, ana, bob):

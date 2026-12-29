@@ -2240,8 +2240,11 @@ class ChatWriterActor:
           # serving.  For a coalesced `_SnapshotReady`, `cmd.ack` is the
           # marker's None ack — the ack a caller awaits is the popped
           # snapshot's (`_inflight_ack`), so fail that too.
+          from app.chat_shares import AccessEnded
           from app.owner_input_requests import RequestChanged
-          if isinstance(exc, ScopedStartRefused):
+          if isinstance(exc, AccessEnded):
+            log.info("chat writer refused %s: the guest's access ended", type(cmd).__name__)
+          elif isinstance(exc, ScopedStartRefused):
             # An expected outcome the caller maps, not a writer failure.
             log.info("chat writer refused a scoped start: %s", exc)
           elif isinstance(exc, CommitDropped):
@@ -3877,6 +3880,7 @@ class ChatWriterActor:
     if chat is None:
       raise _PersistFailed("StartTurn: chat not found or deleted")
     from app.chat_waits import wait_result_message_blocker
+    _require_guest_access(db, chat, cmd.author)
     from app.goal_dependencies import dependency_result_message_blocker
     if dependency_result_message_blocker(db, cmd.chat_id, cmd.user_msg):
       raise _PersistFailed("StartTurn: dependency result is no longer receivable")
@@ -4053,7 +4057,8 @@ class ChatWriterActor:
     # collision with the last transcript row must bump, never collide
     # (identity is the cid and is untouched by the bump).
     if not resuming:
-      # Only this writer stamps owner-typed provenance, never message data.
+      # Only this writer stamps provenance, never message data.
+      _stamp_sender(cmd.user_msg, cmd)
       ensure_user_cid(cmd.user_msg)
       owner_typed_messages.stamp(cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
       chat_authors.stamp(cmd.user_msg, cmd.author)
@@ -5213,6 +5218,7 @@ class ChatWriterActor:
     chat = _active_chat(db, cmd.chat_id)
     if chat is None:
       raise _PersistFailed("AppendPending: chat not found or deleted")
+    _require_guest_access(db, chat, cmd.author)
     pending = list(chat.pending_messages or [])
     from app.goal_dependencies import dependency_result_message_blocker
     if dependency_result_message_blocker(db, cmd.chat_id, cmd.user_msg) in {
@@ -5220,22 +5226,12 @@ class ChatWriterActor:
     }:
       raise _PersistFailed("AppendPending: dependency result is no longer receivable")
     new_msg = dict(cmd.user_msg)
-    # Only the authenticated route may supply this provenance, never message data.
-    new_msg.pop("_browser_grant_id", None)
     _require_browser_grant(db, cmd.browser_grant_id)
-    if cmd.browser_grant_id is not None:
-      new_msg["_browser_grant_id"] = cmd.browser_grant_id
+    _stamp_sender(new_msg, cmd)
     new_msg.pop("_owner_input_at", None)
-    new_msg.pop("_agent_input", None)
     _stamp_past_owner_requests(db, cmd.chat_id, new_msg, cmd.owner_input)
     if cmd.owner_input:
       new_msg["_owner_input_at"] = datetime.now(UTC).isoformat()
-    elif (cmd.initiated_by_app_id is None and cmd.browser_grant_id is None
-          and not new_msg.get("hidden") and not _from_chat_guest(cmd.author)):
-      # A visible row neither the owner, an app, a browser guest nor a shared
-      # chat's guest sent: an agent's. Stop drops it, and it never releases
-      # the owner's held rows.
-      new_msg["_agent_input"] = True
     ensure_user_cid(new_msg)
     # Only this writer stamps owner-typed provenance, never message data; an
     # agent-queued row (`_agent_input`) is never stamped.
@@ -5395,7 +5391,6 @@ class ChatWriterActor:
       new_msg = dict(raw_msg)
       new_msg.pop("_owner_authored", None)
       new_msg.pop("_owner_input_at", None)
-      new_msg.pop("_agent_input", None)
       # Framed when it was steered; a later turn did not start with it.
       new_msg.pop("_past_request_card", None)
       new_msg.pop("held", None)
@@ -5943,12 +5938,15 @@ class ChatWriterActor:
     # now runs in a shared project's room; it stays owed on its own row.
     held_results = holds_background_results(db, cmd.chat_id)
     from app.agent_coordination import without_carriers_kept_from_room
+    from app.chat_shares import may_still_run
     runnable = [
       row for row in without_carriers_kept_from_room(db, cmd.chat_id, pending)
       if row.get("delivery_status") != "rejected"
       if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)
       if not dependency_result_message_blocker(db, cmd.chat_id, row)
+      # A removed guest's row never runs, even before `drop_queued` takes it.
+      if may_still_run(db, chat, row)
       if not goal_clear_requested(str(row.get("content") or ""))
       and not is_retired_goal_handoff(row)
     ]
@@ -7884,6 +7882,23 @@ def _from_chat_guest(author: dict | None) -> bool:
   return isinstance(author, dict) and author.get("role") == "guest"
 
 
+def _stamp_sender(message: dict, cmd: StartTurn | AppendPending) -> None:
+  """Mark a shared browser's row and an agent's row, replacing any mark the
+  message itself carried: only the authenticated route says who sent it.
+
+  An agent's row is a visible one that neither the owner, an app, a browser
+  guest nor a shared chat's guest sent. While queued, Stop drops it and it
+  never releases the owner's held rows; saved, it keeps the mark, so a shared
+  chat never shows its words as the owner's."""
+  message.pop("_browser_grant_id", None)
+  message.pop("_agent_input", None)
+  if cmd.browser_grant_id is not None:
+    message["_browser_grant_id"] = cmd.browser_grant_id
+  elif (not cmd.owner_input and cmd.initiated_by_app_id is None
+        and not message.get("hidden") and not _from_chat_guest(cmd.author)):
+    message["_agent_input"] = True
+
+
 def _combine_pending_messages(pending: list[dict]) -> dict:
   """Return the provider-facing user message for pending follow-ups.
 
@@ -7984,7 +7999,6 @@ def _pending_messages_for_transcript(
     # owner-steer marker; strip it so it never reaches the transcript.
     msg.pop("_owner_authored", None)
     msg.pop("_owner_input_at", None)
-    msg.pop("_agent_input", None)
     msg.pop("held", None)
     # Preserve an explicit cid, or stamp the legacy fallback before changing
     # ts so queue identity stays byte-identical across promotion.
@@ -8103,6 +8117,16 @@ def _require_browser_grant(db, grant_id: str | None) -> None:
     raise _PersistFailed("Invalid browser grant lineage") from exc
   if not is_live(db, browser, db.query(models.Owner.id).scalar()):
     raise _PersistFailed("Browser grant is no longer active")
+
+
+def _require_guest_access(db, chat: models.Chat, author: dict | None) -> None:
+  """Refuse a shared chat's guest whose access ended after the route let their
+  request in: only the commit that accepts a message can be sure."""
+  if not _from_chat_guest(author):
+    return
+  from app.chat_shares import AccessEnded, guest_may_enter
+  if not guest_may_enter(db, chat, author["member"]):
+    raise AccessEnded()
 
 
 def _root_browser_lineage(db, root_run_id: str) -> str | None:

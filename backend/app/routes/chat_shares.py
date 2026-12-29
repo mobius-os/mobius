@@ -8,7 +8,8 @@ session or shared-browser guest, so nothing is shared as a side effect):
   invitation goes to their Möbius; when it cannot be delivered, the answer
   carries a one-use join link for the owner to send herself.
 - ``POST /api/chat-shares/{chat_id}/people/{member_id}/join-link``: a fresh
-  one-use join link for someone not joined yet.
+  one-use join link for someone not joined yet, who joined by link, or whose
+  access ended.
 - ``DELETE /api/chat-shares/{chat_id}/people/{member_id}``: remove; their
   sessions and open streams end at once.
 
@@ -17,7 +18,8 @@ Guest (``chat_shares``):
 - ``POST /api/chat-guests/join``: spend an invitation secret (from a join
   link or the invitee's Möbius) for a chat-only guest pass. Rate limited.
 - ``POST /api/chat-guests/embed-capability``: with the pass, a one-use grant
-  for that chat's embedded session (``routes/chat_embed``).
+  for that chat's embedded session (``routes/chat_embed``) and a fresh pass,
+  so access lasts while the person keeps coming back.
 """
 from __future__ import annotations
 
@@ -203,14 +205,9 @@ def join(request: Request, body: JoinBody, db: Session = Depends(get_db)):
   if owner is None:
     raise HTTPException(410, chat_shares.GONE)
   member = chat_shares.redeem(db, owner, body.secret, body.key)
-  return {
-    "pass": auth.create_chat_guest_token(
-      owner_username=owner.username, owner_epoch=owner.token_epoch,
-      chat_id=member.chat_id, member_id=member.id,
-    ),
-    "chat_id": member.chat_id,
-    "handle": member.handle,
-  }
+  guest_pass = chat_shares.issue_pass(owner, member)
+  db.commit()
+  return {"pass": guest_pass, "chat_id": member.chat_id, "handle": member.handle}
 
 
 def _guest_member(token: str, db: Session) -> tuple[models.Owner, models.ChatShareMember, models.Chat]:
@@ -220,14 +217,16 @@ def _guest_member(token: str, db: Session) -> tuple[models.Owner, models.ChatSha
   member = db.get(models.ChatShareMember, payload.get("chat_member"))
   chat = db.get(models.Chat, payload.get("chat_id"))
   if member is None or chat is None or member.chat_id != chat.id or not chat_shares.guest_may_enter(db, chat, member.id):
-    raise HTTPException(401, "Your access to this chat has ended.")
+    raise HTTPException(401, chat_shares.ACCESS_ENDED)
   return owner, member, chat
 
 
 @guest_router.post("/embed-capability")
 def guest_embed_capability(body: EmbedInstanceBody, token: str = Depends(_oauth2), db: Session = Depends(get_db)):
   owner, member, chat = _guest_member(token, db)
+  guest_pass = chat_shares.issue_pass(owner, member)  # committed with the grant
   return {
+    "pass": guest_pass,
     **mint_grant(
       db, chat_id=chat.id, instance_id=body.instance_id,
       owner_epoch=owner.token_epoch, role="guest", chat_share_member_id=member.id,

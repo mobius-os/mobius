@@ -2716,6 +2716,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: authorize failed (${res.status})`);
 		const data = await res.json();
 		if (!data || typeof data.capability !== "string") throw new Error("window.mobius.chat: authorize failed (missing capability)");
+		embedUrls.granted?.(data);
 		return data.capability;
 	}
 	async function revokeEmbed(chatId, instanceId) {

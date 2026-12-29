@@ -46,13 +46,16 @@ test('a join link is offered only when their Möbius could not take the invitati
 test('a person reads as invited until they join', () => {
   assert.equal(personStateLabel({ state: 'invited' }), 'Invited')
   assert.equal(personStateLabel({ state: 'joined' }), 'Joined')
-  assert.equal(personStateLabel({ state: 'left' }), 'Left')
+  assert.equal(personStateLabel({ state: 'joined', kind: 'link' }), 'Joined by link')
+  assert.equal(personStateLabel({ state: 'left', kind: 'link' }), 'Left')
+  assert.equal(personStateLabel({ state: 'ended', kind: 'link' }), 'Access ended')
 })
 
 test('a join link is made for anyone not in yet, and again for someone who joined by one', () => {
   assert.equal(canGetJoinLink({ state: 'invited', kind: 'handle' }), true)
   assert.equal(canGetJoinLink({ state: 'joined', kind: 'link' }), true)
   assert.equal(canGetJoinLink({ state: 'joined', kind: 'handle' }), false)
+  assert.equal(canGetJoinLink({ state: 'ended', kind: 'handle' }), true)
   assert.equal(canGetJoinLink({ state: 'left', kind: 'link' }), false)
 })
 

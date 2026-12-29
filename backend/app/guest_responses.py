@@ -116,13 +116,16 @@ def _questions(entries: Iterable[Any]) -> list[dict]:
 
 
 def _person_wrote(message: dict) -> bool:
-  return message.get("role") == "user" and message.get("kind") is None and not message.get("hidden")
+  return (
+    message.get("role") == "user" and message.get("kind") is None and not message.get("hidden")
+    and not message.get("_agent_input")
+  )
 
 
 def row(message: Any) -> Any:
   """One message row. Only what a person wrote and what the agent replied keep
-  their words. A row the platform wrote for the agent keeps its place, for
-  what is drawn from it, without them."""
+  their words. A row the platform or another agent wrote for the agent keeps
+  its place, for what is drawn from it, without them."""
   if not isinstance(message, dict):
     return message
   shown = {key: value for key, value in message.items() if key in ROW_FIELDS}

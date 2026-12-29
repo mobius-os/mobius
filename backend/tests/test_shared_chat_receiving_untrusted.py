@@ -127,7 +127,7 @@ def test_a_hosts_title_is_one_plain_line():
 
 
 def test_a_hosts_capability_must_be_a_plain_token():
-  good = {"capability": "A" * 30, "expires_at": "2026-12-27T10:00:00+00:00", "chat_id": CHAT}
+  good = {"capability": "A" * 30, "expires_at": "2026-12-27T10:00:00+00:00", "chat_id": CHAT, "pass": "p" * 30}
   chat_invites.Capability.model_validate(good)
   for bad in ({"capability": "A" * 30 + "\"><script>"}, {"chat_id": "../x"}, {"expires_at": "<b>"}):
     with pytest.raises(ValidationError):

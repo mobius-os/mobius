@@ -6,6 +6,7 @@
     "0146_chat_run_room": "4bb9eb07a9106841a4b0d52a077a1ef8773fe446af12d691fec58eb14049f433",
     "0147_notification_progress": "14b75358d3bf0c24ded0278b4070413f104fc07179065ef043184b7e120175c2",
     "0145_chat_embed_guest_member": "817ee3f3d58cde95d58629ce00efb9742b4fdf1fb46b85c4ffdd1adad34c6933",
-    "0146_chat_run_started_by_guests": "a6e253dc4b7ef90d18938b9292de39fe58dcc618d994524a0393dd7967b06b9e"
+    "0146_chat_run_started_by_guests": "a6e253dc4b7ef90d18938b9292de39fe58dcc618d994524a0393dd7967b06b9e",
+    "0148_chat_share_member_pass": "27a0e0078e4e64fb237257a531c6aca8e7a70d8114677e0cdadca4b098732d24"
   }
 }

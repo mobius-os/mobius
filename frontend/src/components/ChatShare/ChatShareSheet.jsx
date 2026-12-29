@@ -36,13 +36,12 @@ function useChatShareSheet(chatId) {
 }
 
 function PersonRow({ person, busy, joinUrl, onRemove, onJoinLink }) {
-  const state = personStateLabel(person)
   const mayGetLink = canGetJoinLink(person)
   return <li className={person.state === 'joined' ? undefined : 'is-pending'}>
     <span className={`share-avatar${person.state === 'joined' ? '' : ' share-avatar--pending'}`}>{initials(person.handle)}</span>
     <span className="share-people__who">
       <strong>{person.handle}</strong>
-      <small>{person.kind === 'link' ? `${state} by link` : state}</small>
+      <small>{personStateLabel(person)}</small>
     </span>
     <span className="share-people__end">
       {mayGetLink && <button type="button" className="share-icon-button share-people__remove"

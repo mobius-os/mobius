@@ -17,10 +17,12 @@ import pytest
 
 from app import auth as auth_mod
 from app import chat_shares, chat_writer, guest_responses, models, owner_typed_messages, transcript_rows
-from app.chat_writer import StartTurn, get_writer
+from app.chat_writer import AppendPending, PromotePending, StartTurn, get_writer
+from app.database import SessionLocal
 from app.deps import chat_embed_owner_reader, chat_embed_session_is_active
 from app.routes import chat_shares as routes
 from app.routes import chats_stream
+from app.timeutil import now_naive_utc
 
 
 @pytest.fixture(autouse=True)
@@ -293,6 +295,142 @@ def test_signing_out_everywhere_ends_guest_passes_and_sessions(client, chat, db,
   assert client.get(f"/api/chats/{chat.id}", headers=guest["headers"]).status_code == 401
   assert client.post("/api/chat-guests/embed-capability", json={"instance_id": "guest-instance-0004"},
                      headers={"Authorization": f"Bearer {guest['pass']}"}).status_code == 401
+
+
+# -- Access that ends by itself: 30 days away, or the owner's sign-out everywhere --------
+
+def _open_status(client, guest_pass):
+  return client.post("/api/chat-guests/embed-capability", json={"instance_id": "guest-instance-0009"},
+                     headers={"Authorization": f"Bearer {guest_pass}"})
+
+
+def _states(client, auth, chat_id):
+  return [person["state"] for person in client.get(f"/api/chat-shares/{chat_id}", headers=auth).json()["people"]]
+
+
+def test_opening_the_chat_renews_the_pass(client, auth, chat, db, guest):
+  member = db.get(models.ChatShareMember, guest["member"])
+  member.pass_expires_at = now_naive_utc() + timedelta(days=1)
+  db.commit()
+  opened = _open_status(client, guest["pass"])
+  assert opened.status_code == 200, opened.text
+  db.refresh(member)
+  assert member.pass_expires_at > now_naive_utc() + timedelta(days=29)
+  assert _open_status(client, opened.json()["pass"]).status_code == 200
+  assert _states(client, auth, chat.id) == ["joined"]
+
+
+@pytest.mark.parametrize("ended_by", ["thirty days away", "sign-out everywhere"])
+@pytest.mark.parametrize("kind", ["link", "handle"])
+@pytest.mark.parametrize("way_back", ["join link", "invite"])
+def test_someone_whose_access_ended_is_invited_back_as_the_same_person(
+  client, auth, chat, db, monkeypatch, ended_by, kind, way_back,
+):
+  invited = _invite(client, auth, chat.id)
+  secret, member_id = _secret(invited), invited["invited"]
+  with monkeypatch.context() as patched:
+    if ended_by == "thirty days away":
+      patched.setattr(auth_mod, "CHAT_GUEST_TTL", timedelta(seconds=-1))
+    old_pass = _join(client, secret, key="k" * 32).json()["pass"]
+  db.get(models.ChatShareMember, member_id).kind = kind
+  if ended_by == "sign-out everywhere":
+    owner = db.query(models.Owner).first()
+    owner.token_epoch += 1
+    db.commit()
+    auth = {"Authorization": f"Bearer {auth_mod.create_access_token({'sub': owner.username}, token_epoch=owner.token_epoch)}"}
+  db.commit()
+  assert _open_status(client, old_pass).status_code == 401
+  assert _states(client, auth, chat.id) == ["ended"]
+
+  if way_back == "invite":
+    again = _invite(client, auth, chat.id)
+    assert again["invited"] == member_id
+  else:
+    again = client.post(f"/api/chat-shares/{chat.id}/people/{member_id}/join-link", headers=auth)
+    assert again.status_code == 200, again.text
+    again = again.json()
+  # Invited, not in the chat: neither the old pass nor the old invitation opens it.
+  assert _states(client, auth, chat.id) == ["invited"]
+  assert _open_status(client, old_pass).status_code == 401
+  assert _join(client, secret, key="k" * 32).status_code == 410
+  joined = _join(client, _secret(again))
+  assert joined.status_code == 200, joined.text
+  assert _open_status(client, joined.json()["pass"]).status_code == 200
+  assert _states(client, auth, chat.id) == ["joined"]
+
+
+def test_people_who_joined_before_passes_were_recorded_keep_their_access(tmp_path, monkeypatch):
+  """An install that ran shared chats before the columns existed: someone who
+  joined reads as joined until their pass ends, someone invited as invited."""
+  from sqlalchemy import create_engine, text
+  from sqlalchemy.orm import Session
+  from app.schema_migrations import _add_chat_share_member_pass
+  eng = create_engine(f"sqlite:///{tmp_path}/older.db")
+  models.Base.metadata.create_all(bind=eng)
+  joined = now_naive_utc() - timedelta(days=10)
+  with eng.begin() as conn:
+    for column in ("pass_expires_at", "pass_owner_epoch"):
+      conn.execute(text(f"ALTER TABLE chat_share_members DROP COLUMN {column}"))
+    for who, at in (("in", joined), ("invited", None)):
+      conn.execute(text(
+        "INSERT INTO chat_share_members (id, chat_id, handle, kind, invited_at, joined_at) "
+        "VALUES (:who, 'c', '@' || :who, 'handle', :invited, :at)"), {"who": who, "invited": joined, "at": at})
+    conn.execute(text(
+      "INSERT INTO chat_share_invites (id, chat_id, member_id, token_hash, owner_epoch, created_at, expires_at, consumed_at) "
+      "VALUES ('i', 'c', 'in', 'd', 3, :at, :at, :at)"), {"at": joined})
+  for _ in range(2):
+    _add_chat_share_member_pass(eng)
+  with Session(eng) as old:
+    member = old.get(models.ChatShareMember, "in")
+    assert abs(member.pass_expires_at - (joined + timedelta(days=30))) < timedelta(seconds=1)
+    assert member.pass_owner_epoch == 3
+    assert old.get(models.ChatShareMember, "invited").pass_expires_at is None
+  eng.dispose()
+
+
+# -- A message on its way when access ends -----------------------------------------------
+
+def _remove(member_id):
+  with SessionLocal() as other:
+    chat_shares.remove(other, other.get(models.ChatShareMember, member_id))
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_a_message_on_its_way_when_its_sender_is_removed_is_refused(client, chat, db, guest, monkeypatch, busy):
+  """The route let it in; only the commit that would save it can be sure."""
+  if busy:
+    monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
+  settings = chats_stream._selected_settings_for_send
+
+  async def removed_meanwhile(*args):
+    _remove(guest["member"])
+    return await settings(*args)
+
+  monkeypatch.setattr(chats_stream, "_selected_settings_for_send", removed_meanwhile)
+  sent = client.post(f"/api/chats/{chat.id}/messages", headers=guest["headers"],
+                     json={"content": "too late", "cid": str(uuid.uuid4())})
+  assert sent.status_code == 401 and sent.json()["detail"] == chat_shares.ACCESS_ENDED
+  db.expire_all()
+  stored = db.get(models.Chat, chat.id)
+  assert not stored.pending_messages and transcript_rows.read_all(db, stored) == []
+  assert db.query(models.ChatRun).filter_by(chat_id=chat.id).count() == 0
+
+
+def test_a_queued_message_never_starts_a_turn_once_its_sender_is_removed(chat, db, guest):
+  """Even when a turn ends between the removal and the queue being cleared."""
+  member = db.get(models.ChatShareMember, guest["member"])
+  mine = {"role": "guest", "handle": member.handle, "member": member.id}
+  for cid, author in (("hers", mine), ("owners", None)):
+    get_writer().submit(AppendPending(
+      chat_id=chat.id, run_token="", author=author, owner_input=author is None,
+      user_msg={"role": "user", "content": cid, "ts": 1, "cid": cid},
+    )).result(timeout=5)
+  member.removed_at = now_naive_utc()
+  db.commit()
+  promoted = get_writer().submit(PromotePending(chat_id=chat.id, run_token="next")).result(timeout=5)
+  assert [row["cid"] for row in promoted["promoted"]["_messages"]] == ["owners"]
+  db.expire_all()
+  assert not db.get(models.Chat, chat.id).pending_messages
 
 
 def test_a_guest_answers_nothing_only_the_owner_settles(client, chat, db, guest, monkeypatch):

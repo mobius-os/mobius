@@ -54,11 +54,20 @@ function GuestChat({ pass, onEnded }) {
   useEffect(() => {
     const mount = mountRef.current
     if (!mount) return undefined
+    let current = pass.pass
     const embed = makeChat({
       appId: CHAT_GUEST_EMBED_ID,
-      getToken: async () => pass.pass,
+      getToken: async () => current,
       storage: null,
-      embedUrls: { capability: () => `${BASE}/api/chat-guests/embed-capability` },
+      embedUrls: {
+        capability: () => `${BASE}/api/chat-guests/embed-capability`,
+        // Each grant brings a fresh pass, so access lasts while the tab is used.
+        granted: answer => {
+          if (typeof answer.pass !== 'string') return
+          current = answer.pass
+          rememberGuestPass({ ...pass, pass: current })
+        },
+      },
     })
     let handle = null
     let gone = false

@@ -19,6 +19,9 @@ const SHOTS = process.env.SHARED_CHATS_SHOTS || ''
 
 async function open(query, { width = 426, height = 860, touch = width < 1024 } = {}) {
   const context = await shell.browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, isMobile: touch, hasTouch: touch })
+  // The frame of a chat opened as a guest is another document: left empty, so
+  // `window.frameReady` speaks for it.
+  await context.route('**/shell/embed/chat', route => route.fulfill({ contentType: 'text/html', body: '' }))
   const page = await context.newPage()
   const errors = []
   page.on('pageerror', error => {
@@ -252,6 +255,8 @@ test('the sharing sheet lists people and the live public link', { skip }, async 
       const dialog = linkPage.getByRole('dialog', { name: 'Share chat' })
       assert.equal(await dialog.getByRole('textbox', { name: 'Public link' }).inputValue(), 'https://mobius.example/view-chat#pub-token-1')
       assertLevel(await rowCentres(linkPage, '.chat-share__link-body .share-link', '.m-input, .m-btn'), 'the link row')
+      assert.equal(await linkPage.locator('.chat-share__link-body').evaluate(node => getComputedStyle(node).borderTopWidth), '0px',
+        'the link belongs to its switch, with no line between them')
       await shot(linkPage, 'sheet-426-link')
       // Off, then on again: a new address.
       await dialog.getByRole('switch').click()
@@ -262,6 +267,36 @@ test('the sharing sheet lists people and the live public link', { skip }, async 
     } finally { await linked.close() }
   }
   assert.deepEqual(errors, [])
+})
+
+test('someone whose access ended by itself can be invited back from their row', { skip }, async () => {
+  const { context, page, errors } = await open('chat=trip&sheet=ended')
+  try {
+    await openSheetFromChatMenu(page)
+    const dialog = page.getByRole('dialog', { name: 'Share chat' })
+    await dialog.getByText('Access ended').waitFor()
+    await dialog.getByRole('button', { name: 'Make a join link for @alice' }).click()
+    await dialog.getByRole('textbox', { name: 'Join link for @alice' }).waitFor()
+    await shot(page, 'sheet-426-ended')
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('a chat from someone else whose access ended says how to get back in', { skip }, async () => {
+  const { context, page, errors } = await open('chat=notes&received=1')
+  try {
+    await openSidebar(page)
+    await page.getByRole('tab', { name: 'Shared' }).click()
+    await page.getByRole('button', { name: /Book club/ }).click()
+    await page.locator('.chat-guest__frame iframe').waitFor({ state: 'attached' })
+    await page.evaluate(() => window.frameReady())
+    await page.getByRole('heading', { name: 'Your access to this chat has ended' }).waitFor()
+    await page.getByText('Ask @alice to invite you again, or leave it to take it off your list.').waitFor()
+    assert.equal(await page.getByRole('button', { name: 'Leave' }).count(), 1)
+    await settled(page)
+    await shot(page, 'received-426-ended')
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
 })
 
 test('a refused chat shows why instead of sharing controls', { skip }, async () => {
@@ -447,6 +482,14 @@ test('a join link whose answer was lost is tried again with the same key, also a
     assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('mobius:chat-guest-pass')).chatId), 'trip',
       'the chat the link is for opens, not one this tab had before')
     assert.equal(await page.evaluate(() => sessionStorage.getItem('mobius:chat-guest-join')), null, 'a settled join is forgotten')
+    // Each opening asks with the newest pass, and this tab keeps the fresh one.
+    for (const round of [1, 2]) {
+      await page.evaluate(() => window.frameReady())
+      await page.waitForFunction(count => window.passesSent.length === count, round)
+    }
+    assert.deepEqual(await page.evaluate(() => window.passesSent), ['Bearer guest-pass', 'Bearer pass-1'])
+    assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('mobius:chat-guest-pass'))),
+      { pass: 'pass-2', chatId: 'trip', handle: '@alice' })
     assert.deepEqual(errors, [])
   } finally { await context.close() }
 })
