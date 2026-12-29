@@ -6308,8 +6308,6 @@ def _continue_parked_resolution(
     _restore_working_edits(repo, local)
   if result.status != "updated":
     return result.status, result.error
-  # _finalize_update removed the copy unless it had to be kept.
-  cause = _kept_copy_cause(_resolver_copy_kept_reason(repo, worktree), worktree, "installed")
   # A late-edit merge's ``target`` is local; the swap recorded the release.
   release = recorded_upstream_sha(repo) if parked.get("replay") else target
   if flag.get("chat_id"):
@@ -6319,18 +6317,19 @@ def _continue_parked_resolution(
   # Record what the checkout holds once transient edit commits are unwound.
   head = _rev(repo, local)
   _record_update_activation(repo, head, release)
-  if not parked.get("replay"):
-    return result.status, cause
-  # The server booted before these edits returned, so it still owes the
-  # restart that loads them. The swap stays until a later boot serves them
-  # (``confirm_platform_swap_loaded``) or its bound replacement confirms it,
-  # so that boot can still return a merged tree that cannot start.
-  record = read_prepared_update()
-  if record is not None:
-    _write_prepared_update(PreparedUpdate(**{
-      **record, "replayed": head,
-      "replayed_boot": _current_boot_id(),
-    }))
+  if parked.get("replay"):
+    # The server booted before these edits returned, so it still owes the
+    # restart that loads them. The swap stays until a later boot serves them
+    # (``confirm_platform_swap_loaded``) or its bound replacement confirms it,
+    # so that boot can still return a merged tree that cannot start.
+    record = read_prepared_update()
+    if record is not None:
+      _write_prepared_update(PreparedUpdate(**{
+        **record, "replayed": head,
+        "replayed_boot": _current_boot_id(),
+      }))
+  # _finalize_update removed the copy unless it had to be kept.
+  cause = _kept_copy_cause(_resolver_copy_kept_reason(repo, worktree), worktree, "installed")
   return result.status, cause
 
 

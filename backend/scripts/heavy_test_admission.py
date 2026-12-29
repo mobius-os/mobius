@@ -49,7 +49,6 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from itertools import dropwhile
 from pathlib import Path
 
 MIB = 1024 * 1024
@@ -260,11 +259,17 @@ _NPM_EXEC = ("exec", "x")
 
 def _npm_command(args: list[str]) -> list[str]:
   """The npm command without options before it, as in ``npm -s test`` or
-  ``npm --loglevel error run build``. An option's value cannot be told from a
-  command, so after an option the first command known here counts."""
-  if not args or not args[0].startswith("-"):
-    return args
-  return list(dropwhile(lambda arg: arg not in (*_NPM_TEST, *_NPM_RUN, *_NPM_EXEC), args))
+  ``npm --loglevel error run build``. The word after an option may be its
+  value, so it counts as the command only when it is one known here."""
+  may_be_value = False
+  for index, arg in enumerate(args):
+    if arg.startswith("-"):
+      may_be_value = "=" not in arg
+    elif may_be_value and arg not in (*_NPM_TEST, *_NPM_RUN, *_NPM_EXEC):
+      may_be_value = False
+    else:
+      return args[index:]
+  return []
 
 
 def npm_script_name(args: list[str]) -> str | None:
