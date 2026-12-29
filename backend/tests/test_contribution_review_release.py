@@ -15,7 +15,7 @@ from app import contribution_pr_machine as machine, contribution_review_runs as 
 from app.deps import Principal
 from app.routes import contribution_reviews as routes
 from tests import owner_input_fixtures as inputs
-from tests.test_contribution_review_admission import owner, refusal, start  # noqa: F401  (fixture)
+from tests.test_contribution_review_admission import REASON, comments, owner, refusal, start  # noqa: F401  (fixture)
 from tests.test_contribution_review_runs import ITEM, TARGET, report, setup, snapshot_owning_chat  # noqa: F401  (fixture)
 from tests.test_contribution_respond_chat_job import respond_chat, working  # noqa: F401  (fixture)
 from tests.test_contribution_review_only_revision import report_clear, start_private_reviewer, take_up
@@ -356,3 +356,34 @@ def test_an_apps_agent_lookup_names_the_respond_chat_holding_the_pr(owner, worki
   assert machine.job_busy(named) == f"{machine.JOB_BUSY} Chat respond-7 holds it."
   # The owner's own lookup keeps the plain words.
   assert "held_by" not in routes._pr_job(db, principal.owner.id, "example/project", 7, app_id=1)
+
+
+def test_releasing_a_takeover_whose_comment_github_never_confirmed_never_sends_it_again(owner, setup, monkeypatch):  # noqa: F811
+  """The request id is what keeps a lost takeover comment from going out twice, so release keeps it then."""
+  db, row, _owner_principal, started = owner
+  _db, _row, agent = setup
+  settle_fixture_review(db, row)
+  snapshot_owning_chat(db, agent)
+  posted = comments(monkeypatch, "unknown")
+  takeover = {"mode": "review_fix_merge", "takeover_reason": REASON, "request_id": "same-takeover",
+              "chat_approval": {"context": "The owner asked to take over this PR in this chat."}}
+  assert refusal(db, agent, **takeover)[0] == 502
+  stopped = db.query(models.ContributionReviewRun).filter_by(request_id="same-takeover").one()
+  assert release(db, agent, run_id=stopped.id)["released"] is True
+  db.refresh(stopped)
+  assert routes._review_stop_requested(stopped) and stopped.request_id == "same-takeover"
+  # The same start hands back the released run; GitHub gets no second comment.
+  assert start(db, agent, **takeover)["run"]["id"] == stopped.id
+  assert len(posted) == 1 and started == []
+
+
+@pytest.mark.parametrize("state, keeps", [("posting", True), ("unknown", True),
+                                          ("posted", False), ("not_dispatched", False)])
+def test_release_keeps_the_request_id_only_while_a_takeover_comment_is_unconfirmed(setup, state, keeps):  # noqa: F811
+  db, row, agent = setup
+  row.outcomes_json = {routes.TAKEOVER_NOTICE_KEY: {"example/project#7": {"state": state}}}
+  db.commit()
+  assert release(db, agent)["released"] is True
+  db.refresh(row)
+  assert (row.request_id == "request-1") is keeps
+  assert routes._review_stop_requested(row)

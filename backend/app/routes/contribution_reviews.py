@@ -513,6 +513,12 @@ def _require_takeover_announced(row) -> None:
       raise HTTPException(502, TAKEOVER_NOTICE_UNCONFIRMED)
 
 
+def _takeover_unconfirmed(row) -> bool:
+  """A takeover comment is still on its way or GitHub's answer to it was lost: it may be posted."""
+  return any(notice.get("state") in {"posting", "unknown"}
+             for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values())
+
+
 def _takeover_refusal(db, row, actor) -> str | None:
   """Why the comment must not go out now, or None: the connected account is not the one that approved
   the run, the owner stopped it, or Contribute's permission was withdrawn since admission."""
@@ -1540,7 +1546,8 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
   refused. Its repair checkouts are left to the supervisor's periodic sweep.
   The run also gives up its request id, so starting the same selection again
   (the review script derives the id from it) makes a fresh run rather than
-  returning this one.
+  returning this one; while its takeover comment is unconfirmed it keeps the
+  id, so the same start returns this run and never sends that comment twice.
   """
   row = _row(db, app_id, run_id, principal)
   if principal.delegation_id is not None or principal.chat_id != row.chat_id:
@@ -1556,8 +1563,11 @@ async def release_review(app_id: int | None, run_id: str, db: Session, principal
     # Committed with the stop record (alone when the run was already stopped):
     # start_reviews returns the run holding a request id, and the same selection
     # must start fresh rather than revive this one. A refused write rolls back both.
-    row.request_id = f"released-{row.id}"
-    db.flush()
+    # A takeover comment GitHub has not confirmed keeps the id: it is what stops the
+    # same start from sending that comment a second time.
+    if not _takeover_unconfirmed(row):
+      row.request_id = f"released-{row.id}"
+      db.flush()
     if not _review_stop_requested(row):
       reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": "agent",
                                                       "released_by_owning_chat": True})
