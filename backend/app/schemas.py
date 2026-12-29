@@ -385,7 +385,7 @@ class AppOut(BaseModel):
     from app.app_capabilities import frame_component_digest
 
     active = app_contributions.active(self)
-    if not (active["components"] or active["parts"]):
+    if not (active["components"] or active["parts"] or active["creations"]):
       return None
     return {
       **active,

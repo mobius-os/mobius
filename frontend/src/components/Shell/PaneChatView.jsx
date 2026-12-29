@@ -32,7 +32,7 @@ function PaneChatView({
   projectId = null,
   onNewChatCommand,
   onBranchChat,
-  artifactsAppId = null,
+  creationApps = undefined,
   runtimeActive = true,
   keepTranscriptPainted = false,
   focusedPresentation = false,
@@ -119,15 +119,11 @@ function PaneChatView({
     void openAppWithIntent(target, intent, () => true, { paneId })
   }, [openAppWithIntent, paneId])
 
-  const handleOpenArtifact = useCallback((artifactId) => {
-    if (artifactsAppId == null || artifactId == null) return
-    void openAppWithIntent(
-      artifactsAppId,
-      `artifact:${artifactId}`,
-      () => true,
-      { paneId },
-    )
-  }, [artifactsAppId, openAppWithIntent, paneId])
+  // An item an app declares as its creation opens in that app, by its intent.
+  const handleOpenArtifact = useCallback((item) => {
+    if (item?.appId == null || !item.intent) return
+    void openAppWithIntent(item.appId, item.intent, () => true, { paneId })
+  }, [openAppWithIntent, paneId])
 
   const handleChatMissing = useCallback((missingId) => {
     onChatMissing?.(missingId, chatId)
@@ -182,7 +178,7 @@ function PaneChatView({
         builtApps={builtApps}
         builtAppsReady={appArtifactsQuery.isSuccess}
         onOpenApp={handleOpenApp}
-        artifactsAppId={artifactsAppId}
+        creationApps={creationApps}
         onOpenArtifact={handleOpenArtifact}
         onInternalNav={onInternalNav}
         onOpenProviderSettings={onOpenProviderSettings}

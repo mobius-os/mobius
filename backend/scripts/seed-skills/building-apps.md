@@ -1061,6 +1061,40 @@ a message of type `moebius:app-block-init` with the new scene in
   when nothing moves and while `window.mobius.visible` is false, and respect
   `prefers-reduced-motion`.
 
+### Listing what an app makes
+
+An app that keeps items in its own storage (pages, boards, reports) can show the
+ones a chat made in that chat's Brain menu, and let the owner add one to
+Projects. Declare where the items are:
+
+```json
+"contributes": {
+  "creations": {"version": 1, "records": "items", "sources": "sources", "open": "item"}
+}
+```
+
+- Each item is one JSON record in storage at `<records>/<id>.json`, the id
+  1-64 letters, digits, `-` or `_` and equal to the file name:
+  `{"id", "title", "description", "chat_id", "created_at", "updated_at",
+  "current_version", "versions": [{"v", "chat_id", "created_at"}],
+  "related_apps": [{"id", "slug"}], "project_import"}`. Only `id` is required
+  for the menu; the rest is read when present.
+- A chat lists an item it started (`chat_id`), one any of its `versions` came
+  from, and one whose `related_apps` names an app the chat built. Pressing it
+  opens your app with the intent `<open>:<id>`, which arrives as
+  `{type: 'moebius:app-intent', intent}` like any other.
+- With `sources`, an item whose record has `"current_version"` (1 or more) and
+  `"project_import": {"template_id": "<an installed project template>",
+  "files": [{"path": "index.html", "storage_path": "<sources>/<id>/index.html"}]}`
+  can be added to Projects, where it is edited in place in `<sources>/<id>/`
+  (each file at the same path inside it; at most 500 files, 100 MiB). Offer the
+  button with `window.mobius.projects.importSources()`, which lists your own
+  eligible items as `{id, name}`, and `importSource(id)`, which opens the
+  Project (PROJECT-APPS.md). An app can list and hand over only its own items.
+- Möbius reads records as your app wrote them and shows them as text; a record
+  over 1 MiB is not offered for Projects. An older Möbius ignores the
+  declaration, and one that knows a later `version` only leaves yours out.
+
 ### Changing a part of Möbius
 
 When the owner wants Möbius itself to look or work differently (another message

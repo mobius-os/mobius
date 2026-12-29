@@ -56,10 +56,12 @@ export async function handleAppProjectsRequest({
     return rows
   }
 
-  // Pages can promote only its own eligible builder outputs. The owner API
-  // stays in the attributed host; no owner credential enters the app frame.
+  // An app can promote only its own eligible creations (its declared
+  // `contributes.creations`): the server lists those of every declaring app,
+  // and this keeps the ones of the attributed app. The owner API stays in the
+  // attributed host; no owner credential enters the app frame.
   if (request.action === 'import-sources' || request.action === 'import-source') {
-    if (app.slug !== 'pages') throw new Error('Source import is unavailable to this app.')
+    if (!app.contributes?.creations?.sources) throw new Error('Source import is unavailable to this app.')
     const catalog = await readJson(await client.importSources(), 'Source discovery failed:')
     if (catalog?.management !== 'linked') {
       if (request.action === 'import-sources') return []
@@ -72,14 +74,14 @@ export async function handleAppProjectsRequest({
       return sources.map(row => ({ id: String(row.id), name: String(row.name || '') }))
     }
     const source = sources.find(row => String(row.id) === request.sourceId)
-    if (!source) throw new Error('This page is already managed or is not an eligible builder output. Refresh and try again.')
+    if (!source) throw new Error('This item is already managed or is not an eligible builder output. Refresh and try again.')
     const project = await readJson(await client.importSource({
-      kind: 'artifact', source_id: source.id,
+      kind: 'artifact', source_id: source.id, catalog_app_id: Number(app.id),
     }), 'Add to Projects failed:')
     const imported = project?.template?.imported_from
     if (imported?.management !== 'linked' || imported.kind !== 'artifact'
       || String(imported.id) !== String(source.id)) {
-      throw new Error('The server did not return a linked Project for this page.')
+      throw new Error('The server did not return a linked Project for this item.')
     }
     // The successful import already returned the linked Project. Open it
     // without making completion depend on a second network request.

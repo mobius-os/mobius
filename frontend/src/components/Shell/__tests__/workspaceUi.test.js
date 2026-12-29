@@ -74,7 +74,7 @@ test('the app catalog runs the bounded storage cutover before any app opens', ()
     /const apps = appsQuery\.data \?\? EMPTY_LIST[\s\S]*?useEffect\(\(\) => \{[\s\S]*?for \(const app of apps\) migrateLegacyAppFrameStorage\(app\.id, app\.slug\)[\s\S]*?\}, \[apps\]\)/)
   const checkpoint = shell.slice(
     shell.indexOf('const apps = appsQuery.data ?? EMPTY_LIST'),
-    shell.indexOf('const artifactsAppId'),
+    shell.indexOf('const creationAppsSignature'),
   )
   assert.doesNotMatch(checkpoint, /renderedAppIds/)
 })
