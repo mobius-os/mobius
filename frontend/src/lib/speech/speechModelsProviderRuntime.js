@@ -1,11 +1,11 @@
 import {
+  addCopiedVoice,
+  copyVoice,
   installSpeechEngine,
   installSpeechModel,
   installSpeechProfile,
   removeSpeechEngine,
   removeSpeechModel,
-  resetSpeechClones,
-  saveSpeechClone,
   selectSpeechModel,
   speechModelCatalog,
   streamSpeechModel,
@@ -13,7 +13,7 @@ import {
 import {
   DEFAULT_SPEECH_ENGINE_ID,
   DEFAULT_SPEECH_MODEL_ID,
-  speechEngineLoadSnapshot,
+  recordingUnsupported,
   speechModelLoadSnapshot,
 } from './speechModels.js'
 
@@ -69,12 +69,8 @@ export function openSpeechModelsCapability({
     // governs the workers it spawns, and the shell's is not always the policy
     // that permits WebAssembly, so synthesis cannot only ever live here.
     if (operation === 'read') {
-      // `engineId` streams the bare language engine so a consumer can supply
-      // its own voice recording (a server-stored clone). `modelId` streams a
-      // built-in voice or a legacy local clone.
-      const snapshot = input?.engineId
-        ? speechEngineLoadSnapshot(input.engineId)
-        : speechModelLoadSnapshot(modelId, storage)
+      if (input?.engineId) throw recordingUnsupported()
+      const snapshot = speechModelLoadSnapshot(modelId, storage)
       if (!snapshot) {
         throw speechError(
           'not_installed',
@@ -83,9 +79,11 @@ export function openSpeechModelsCapability({
         )
       }
       channel.event('manifest', {
+        // Which engine reads these bytes: its worker and binary, all served
+        // by Möbius. A consumer starts that worker before any byte arrives.
+        runtime: { ...snapshot.runtime },
         assetBytes: snapshot.assetBytes,
         temperature: snapshot.temperature,
-        clonedVoiceSamples: snapshot.clonedVoiceSamples || null,
       })
       // The consumer needs the manifest to size its buffer, and the bytes must
       // not start arriving until that buffer exists. Waiting for its `start`
@@ -105,17 +103,9 @@ export function openSpeechModelsCapability({
       })
       return { modelId: snapshot.modelId, assetBytes: snapshot.assetBytes }
     }
-    if (operation === 'save-clone') return saveSpeechClone(input, options)
-    if (operation === 'reset-clones') {
-      if (input?.confirm !== true) {
-        throw speechError(
-          'confirmation_required',
-          'Confirm before resetting the cloned voice library.',
-          'TypeError',
-        )
-      }
-      return resetSpeechClones(options)
-    }
+    if (operation === 'copy-voice') return copyVoice(input, options)
+    if (operation === 'add-copied-voice') return addCopiedVoice(input, options)
+    if (operation === 'save-clone') throw recordingUnsupported()
     if (operation === 'remove') {
       const [{ disposeSpeechEngine }, value] = await Promise.all([
         import('./speechProviderRuntime.js'),
