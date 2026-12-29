@@ -49,10 +49,13 @@ def save(db: Session, project_id: str, chat_id: str, text: str) -> str:
   return fact
 
 
-def waiting(db: Session, project_id: str) -> list[models.ProjectFact]:
-  """The project's facts not filed yet, oldest first."""
+def waiting(db: Session, project_id: str, member: models.ProjectMember | None = None) -> list[models.ProjectFact]:
+  """The project's facts not filed yet, oldest first; for a ``member``, those
+  saved since they joined. An earlier one may be private, and it reaches them
+  once filing, which leaves such facts out, has put it in a note."""
   return db.query(models.ProjectFact).filter(
     models.ProjectFact.project_id == project_id,
+    *([models.ProjectFact.saved_at >= member.joined_at] if member is not None else []),
   ).order_by(models.ProjectFact.id).all()
 
 
