@@ -827,7 +827,7 @@ test('selecting a pane restyles its foot, never the transcript above it', () => 
   // the browser recheck every message in both panes on each switch.
   const subjects = [...css.matchAll(/\[data-pane-unselected\]([^{]*)\{/g)].map(([, subject]) => subject.trim())
   assert.deepEqual(subjects, ['.chat__foot:not(:focus-within)'])
-  // Brightness only says which chat is selected: no row is exempt.
+  // A row's brightness only says which chat is selected: none is exempt.
   assert.equal((css.match(/--foot-content-opacity:/g) || []).length, 1)
   assert.match(css, /@media \(prefers-contrast: no-preference\) \{\s*\[data-pane-unselected\]/)
   const [, rows, spared] = css.match(/:where\(([^)]*)\) > :where\(:not\(([^)]*)\)\) \{\s*opacity: var\(--foot-content-opacity, 1\);/)
