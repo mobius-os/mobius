@@ -753,8 +753,8 @@ def _reported_outcome(previous, body, row, principal):
   """Build private review evidence once; callers add only transition facts."""
   return {**previous, "state": body.state, "summary": body.summary, "scope": body.scope,
     "tests": body.tests, "tests_passed": body.tests_passed,
-    "reviewed_base_sha": body.reviewed_base_sha, "head_sha": body.head_sha, "blocking": body.blocking,
-    "blocked": body.blocked,
+    "reviewed_base_sha": body.reviewed_base_sha, "independent_receipt_id": body.independent_receipt_id,
+    "head_sha": body.head_sha, "blocking": body.blocking, "blocked": body.blocked,
     "review_chat_id": row.chat_id, "review_run_id": principal.run_id}
 
 
@@ -908,8 +908,7 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
               "not_posted": held.not_posted_reply(str(exc.detail), target["head_sha"],
                                                   await held.current_head(_gh, cwd, target),
                                                   core=row.app_id is None and _proposes_verdict(row))}
-    outcome = {**_reported_outcome(previous, body, row, principal),
-               "independent_receipt_id": body.independent_receipt_id}
+    outcome = _reported_outcome(previous, body, row, principal)
     if attempted:
       reviews.settle_merge_observation(db, row, item_key, previous,
                                        await _observe_merge(previous, target, pull, cwd))

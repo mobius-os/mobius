@@ -460,6 +460,36 @@ def test_independent_review_must_match_frozen_child_prompt(setup, monkeypatch):
   assert report(setup, tests_passed=True, reviewed_base_sha=BASE, independent_receipt_id=receipt_id)["run"]["state"] == "complete"
 
 
+def test_a_private_review_keeps_the_independent_receipt_it_accepted(setup):
+  """A cited owner message in the review's chat later matches the run's all-clear by this receipt id."""
+  db, row, principal = setup
+  row.mode = "review"
+  row.options_json = {"provider": "codex", "model": "gpt-5", "reasoning_effort": "xhigh",
+                      "review_prompt": "Review completely"}
+  chat = db.get(models.Chat, row.chat_id)
+  chat.provider = "codex"
+  chat.agent_settings_json = {"model": "gpt-5", "effort": "xhigh"}
+  db.commit()
+  child_chat = create_chat(id="independent-child", title="Independent")
+  db.add(child_chat)
+  db.add(models.ChatRun(id="child-review-run", chat_id=child_chat.id, status="running"))
+  child = models.Delegation(id="independent", parent_chat_id=row.chat_id, parent_root_run_id=principal.run_id,
+    task_key="independent-review", child_chat_id=child_chat.id, provider="codex", model="gpt-5", effort="xhigh",
+    scope="write", cwd="/tmp", prompt_sha256=hashlib.sha256(domain.independent_brief(row, row.targets_json[0]).encode()).hexdigest())
+  db.add(child)
+  db.commit()
+  register_reviewer(db, row, child, row.targets_json[0])
+  reviewer = Principal(owner=principal.owner, app_id=None, chat_id=child_chat.id, run_id="child-review-run", delegation_id=child.id)
+  body = routes.ReviewOutcome(**ITEM, state="all_clear", summary="Full diff clear", scope=sorted(routes.SCOPE), tests="Passed", tests_passed=True, reviewed_base_sha=BASE)
+  receipt_id = asyncio.run(routes.independent_review(1, row.id, body, db, reviewer))["independent_receipt_id"]
+  report(setup, tests_passed=True, reviewed_base_sha=BASE, independent_receipt_id=receipt_id)
+  db.refresh(row)
+  item = row.outcomes_json[domain.key(ITEM)]
+  assert item["state"] == "all_clear" and item["independent_receipt_id"] == receipt_id
+  assert routes._all_clear_receipt(item, TARGET)["id"] == receipt_id
+  assert '"independent_receipt_id"' in domain.brief(row)
+
+
 
 def test_second_report_from_one_reviewer_names_the_real_recovery(setup, monkeypatch):
   """One reviewer per head/base: /reviewers returns it again, so do not advise another."""
