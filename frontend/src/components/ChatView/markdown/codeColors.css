@@ -1,14 +1,15 @@
-/* One set of code colours for messages and files, by what a word does: verbs
-   (keywords) warm, the names being called or defined cool, values in between,
-   and commentary receding. Every colour keeps 4.5:1 on --bg and --surface. */
+/* One set of code colours for messages and files, mixed from the theme's own
+   roles so they follow it: keywords in the accent, names in softer steps of it,
+   text values green, other values amber, and commentary receding. Every colour
+   keeps 4.5:1 on --bg and --surface. */
 :root {
   --code-text: color-mix(in srgb, var(--text) 88%, var(--bg));
-  --code-keyword: light-dark(#b4431a, #f2a07b);
-  --code-string: light-dark(#2b7541, #9ccc9c);
-  --code-number: light-dark(#8a5a00, #e6c07b);
-  --code-function: light-dark(#1d5fc4, #82b1ff);
-  --code-type: light-dark(#0b6e75, #7fd1c7);
-  --code-property: light-dark(#47598a, #a9bfe8);
+  --code-keyword: var(--accent-text, var(--accent));
+  --code-function: color-mix(in srgb, var(--accent-text, var(--accent)) 50%, var(--text));
+  --code-type: color-mix(in srgb, var(--accent-text, var(--accent)) 45%, var(--green-text, var(--green)));
+  --code-property: color-mix(in srgb, var(--accent-text, var(--accent)) 22%, var(--text));
+  --code-string: color-mix(in srgb, var(--green-text, var(--green)) 75%, var(--text));
+  --code-number: color-mix(in srgb, var(--warning-text, var(--warning)) 80%, var(--text));
 }
 .hljs-keyword, .hljs-tag, .hljs-name, .hljs-selector-tag, .hljs-doctag, .hljs-variable.language_ { color: var(--code-keyword); }
 .hljs-string, .hljs-regexp, .hljs-link, .hljs-code { color: var(--code-string); }

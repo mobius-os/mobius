@@ -828,41 +828,13 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__code pre {
   margin: 0;
   padding: clamp(14px, 3vw, 24px);
-  color: var(--text);
+  color: var(--code-text);
   background: var(--bg);
   font: 13px/1.6 var(--mono);
   font-variant-ligatures: none;
   tab-size: 2;
   white-space: pre;
 }
-/* Compact, theme-adaptive syntax palette for the read view. The app's markdown
-   code blocks ship no token colors; the Finder is a primary inspection surface,
-   so it earns a quiet one: strings and numbers are --text tinted with a little
-   of a status role (green, warning), low enough in chroma to stay neutral
-   chrome. Keywords take no hue (accent is kept for small marks): bold --text
-   faded toward --muted, so they stay distinct from bold names. Comments are
-   --muted italic. */
-.project-finder__code .hljs-keyword,
-.project-finder__code .hljs-selector-tag,
-.project-finder__code .hljs-literal,
-.project-finder__code .hljs-section,
-.project-finder__code .hljs-doctag { color: color-mix(in srgb, var(--muted) 45%, var(--text)); font-weight: 600; }
-.project-finder__code .hljs-string,
-.project-finder__code .hljs-regexp,
-.project-finder__code .hljs-attr,
-.project-finder__code .hljs-attribute { color: color-mix(in srgb, var(--green-text, var(--green)) 50%, var(--text)); }
-.project-finder__code .hljs-title,
-.project-finder__code .hljs-name,
-.project-finder__code .hljs-built_in,
-.project-finder__code .hljs-type { color: var(--text); font-weight: 600; }
-.project-finder__code .hljs-number,
-.project-finder__code .hljs-symbol,
-.project-finder__code .hljs-bullet { color: color-mix(in srgb, var(--warning-text, var(--warning)) 50%, var(--text)); }
-.project-finder__code .hljs-comment,
-.project-finder__code .hljs-quote,
-.project-finder__code .hljs-meta { color: var(--muted); font-style: italic; }
-.project-finder__code .hljs-emphasis { font-style: italic; }
-.project-finder__code .hljs-strong { font-weight: 700; }
 .project-finder__notice {
   margin: 0;
   padding: 7px 12px;
