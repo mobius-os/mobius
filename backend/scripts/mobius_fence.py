@@ -23,6 +23,13 @@ inherits it and can only narrow it further:
   limits, and ``no_new_privs`` stops ``sudo``. It may change CPU and I/O
   priority, CPUs and scheduling only of the calling thread (id 0 or its own
   thread id); naming any other thread, process, group or user is refused.
+- Processes: the kernel shows every process's command line to the whole
+  container, and a command can hold what its chat is about. Landlock can allow
+  all of ``/proc`` or none of its process folders, so it allows none, and the
+  supervisor opens a room process's own details (``PROCESS_FILES``) for the
+  room: ``/proc/self`` and ``ps`` work, and show nothing outside. Every open()
+  therefore asks the supervisor first; it adds no more than that, and Landlock
+  still decides the rest.
 - Doors (Landlock ports + seccomp user notification): a connect() succeeds
   only to an exact ``--door`` address. Landlock alone matches ports, not
   hosts, so a supervisor *outside* the room checks each connect(), makes the
@@ -52,6 +59,7 @@ Exit status 125 means the room could not be built and the program never ran.
 from __future__ import annotations
 
 import argparse
+import array  # noqa: F401  # socket.send_fds needs it when the room can no longer open files
 import ctypes
 import ctypes.util
 import errno
@@ -60,6 +68,7 @@ import ipaddress
 import json
 import os
 import queue
+import re
 import resource
 import signal
 import socket
@@ -99,7 +108,6 @@ SYSTEM_READ_PATHS = (
   "/lib32",
   "/lib64",
   "/etc",
-  "/proc",
   "/sys",
   # The Python Möbius runs on, wherever it is installed (a virtualenv in
   # development or CI), so the platform's own tools also run inside.
@@ -148,6 +156,17 @@ _SCHEDULING_SYSCALLS = {
   "sched_setaffinity": 0, "sched_setscheduler": 0, "sched_setparam": 0, "sched_setattr": 0,
 }
 _PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1
+# Calls that open a file by name, with the position of the name (the flags
+# follow it). Not every machine has open(). Any other way to open a file still
+# meets the walls.
+_OPEN_SYSCALLS = {"open": 0, "openat": 1}
+# What a room may read of its own processes, in ``/proc/<pid>`` and in
+# ``/proc/<pid>/task/<tid>``. No links (``root``, ``cwd``, ``fd``): the
+# supervisor, which has no walls, opens these.
+PROCESS_FILES = frozenset({
+  "auxv", "cgroup", "cmdline", "comm", "environ", "io", "limits", "maps", "mountinfo", "mounts", "oom_score",
+  "oom_score_adj", "sched", "schedstat", "smaps", "smaps_rollup", "stat", "statm", "status", "wchan",
+})
 
 
 class RoomUnavailable(RuntimeError):
@@ -225,7 +244,7 @@ _NOTIF_RECV = _iowr(0, ctypes.sizeof(_Notif))
 _NOTIF_SEND = _iowr(1, ctypes.sizeof(_NotifResp))
 _NOTIF_ID_VALID = (1 << 30) | (8 << 16) | (ord("!") << 8) | 2
 _NOTIF_ADDFD = (1 << 30) | (ctypes.sizeof(_NotifAddFd) << 16) | (ord("!") << 8) | 3
-_ADDFD_FLAG_SETFD = 1
+_ADDFD_FLAG_SETFD, _ADDFD_FLAG_SEND = 1, 2
 _libc = ctypes.CDLL(None, use_errno=True)
 
 
@@ -362,6 +381,12 @@ def _apply_walls(
   try:
     for path in (*SYSTEM_READ_PATHS, *ro):
       _add_path(ruleset, path, READ_EXEC, handled)
+    # The system's own entries; a process's are opened by the supervisor.
+    _add_path(ruleset, "/proc", FS_READ_DIR, handled)
+    with os.scandir("/proc") as entries:
+      for entry in entries:
+        if not entry.name.isdigit() and not entry.is_symlink():
+          _add_path(ruleset, entry.path, READ_EXEC, handled)
     _add_path(
       ruleset,
       "/dev",
@@ -451,6 +476,7 @@ def _apply_seccomp(*, count_tasks: bool = False) -> int:
   # scheduling call asks only when it names an id: 0 is the caller itself.
   notify = lib.seccomp_init(0x7FFF0000)
   asks = [(n, ()) for n in ("connect", *(_TASK_SYSCALLS if count_tasks else ()))]
+  asks += [(n, ()) for n in _OPEN_SYSCALLS if resolve(n) >= 0]
   asks += [(n, (_ArgCmp(at, ne, 0, 0),)) for n, at in _SCHEDULING_SYSCALLS.items()]
   if (
     any(lib.seccomp_rule_add_array(
@@ -669,6 +695,64 @@ def _answer_connects(
     _reply(listener, notif_id, error)
 
 
+def _status_id(pid: int, name: str) -> int:
+  with open(f"/proc/{pid}/status", "rb") as handle:
+    return int(next(line for line in handle if line.startswith(name.encode() + b":")).split()[1])
+
+
+def _in_room(pid: int, supervisor: int) -> bool:
+  while pid > 1:
+    pid = _status_id(pid, "PPid")
+    if pid == supervisor:
+      return True
+  return False
+
+
+def _open_process_file(name: str, caller: int, supervisor: int) -> int | None:
+  """Open one of ``PROCESS_FILES`` of the caller or another process of its
+  room; None for any other name or process."""
+  if name == "/proc/mounts":
+    name = "/proc/self/mounts"
+  name = name.replace("/proc/thread-self/", f"/proc/self/task/{caller}/", 1)
+  found = re.fullmatch(r"/proc/(self|[0-9]+)/((?:task/[0-9]+/)?([a-z_]+))", name)
+  if found is None or found[3] not in PROCESS_FILES:
+    return None
+  own = _status_id(caller, "Tgid")
+  pid = own if found[1] == "self" else int(found[1])
+  # Held open, the folder stays this process's even if its id is reused.
+  folder = os.open(f"/proc/{pid}", os.O_PATH | os.O_CLOEXEC)
+  try:
+    if pid != own and not _in_room(pid, supervisor):
+      return None
+    return os.open(found[2], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=folder)
+  finally:
+    os.close(folder)
+
+
+def _answer_open(listener: int, notif: _Notif, at: int, supervisor: int) -> None:
+  """Answer an open(): a room process's own details are opened here; anything
+  else goes on to the kernel, where the walls decide, so a name changed after
+  this read gains nothing."""
+  notif_id, caller, flags = notif.id, notif.pid, notif.data.args[at + 1]
+  try:
+    with open(f"/proc/{caller}/mem", "rb", buffering=0) as mem:
+      name = os.pread(mem.fileno(), 64, notif.data.args[at]).split(b"\0")[0]
+    if name.startswith(b"/proc/") and not flags & os.O_ACCMODE:
+      fd = _open_process_file(os.fsdecode(name), caller, supervisor)
+      if fd is not None:
+        try:
+          # One step: open() returns the descriptor it is given. Refused when
+          # the caller is gone, so a reused id never gets another's file.
+          given = _NotifAddFd(notif_id, _ADDFD_FLAG_SEND, fd, 0, flags & os.O_CLOEXEC)
+          _libc.ioctl(listener, _NOTIF_ADDFD, ctypes.byref(given))
+        finally:
+          os.close(fd)
+  except (OSError, StopIteration, ValueError):
+    pass  # gone meanwhile, or not ours to open
+  # Already answered when a descriptor was given, and then this is refused.
+  _reply(listener, notif_id, 0, _SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+
+
 def _own_thread(target: int, caller: int) -> bool:
   """Whether a scheduling call's id, read as the kernel reads it (a 32-bit
   int), is the caller itself: blocked in the call, it is the one target that
@@ -679,8 +763,8 @@ def _own_thread(target: int, caller: int) -> bool:
 def _guard(listener: int, doors: set[tuple[str, int]], tasks: GuestTasks | None) -> None:
   """Receive every request from the room. A connect() waits as long as the
   program's own socket would, so a few workers make them; a new process or
-  thread (with ``tasks``) is answered here at once: continue, or EAGAIN; so is
-  a scheduling call, which may name only the calling thread."""
+  thread (with ``tasks``) is answered here at once: continue, or EAGAIN; so are
+  a scheduling call, which may name only the calling thread, and an open()."""
   pending: queue.Queue = queue.Queue(CONNECT_QUEUE)
   for _ in range(CONNECT_WORKERS):
     threading.Thread(
@@ -690,6 +774,8 @@ def _guard(listener: int, doors: set[tuple[str, int]], tasks: GuestTasks | None)
   lib = _seccomp_library()
   number = lambda name: lib.seccomp_syscall_resolve_name(name.encode())  # noqa: E731
   task_calls = {number(n) for n in _TASK_SYSCALLS} if tasks is not None else set()
+  opens = {number(n): at for n, at in _OPEN_SYSCALLS.items()}
+  supervisor = os.getpid()
   scheduling = {number(n): at for n, at in _SCHEDULING_SYSCALLS.items()}
   while True:
     ctypes.memset(ctypes.byref(notif), 0, ctypes.sizeof(notif))
@@ -698,6 +784,9 @@ def _guard(listener: int, doors: set[tuple[str, int]], tasks: GuestTasks | None)
       if ctypes.get_errno() in (errno.EINTR, errno.ENOENT):
         continue
       return
+    if notif.data.nr in opens:
+      _answer_open(listener, notif, opens[notif.data.nr], supervisor)
+      continue
     if notif.data.nr in scheduling:
       _reply(listener, notif.id, *(
         (0, _SECCOMP_USER_NOTIF_FLAG_CONTINUE)
