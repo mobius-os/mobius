@@ -17,9 +17,14 @@ never make a draft from anyone else promotable.
 Because the draft exists before the image tags move, a later tag is always
 checked against an interrupted release.
 
-Two steps serve .github/workflows/main-image.yml: `tested` refuses a stable
-commit that the merge queue did not test as merged, and `seed` names the
-published release that a new image on stable must be upgrade-tested from.
+Three steps serve .github/workflows/main-image.yml: `tested` refuses a stable
+commit that the merge queue did not test as merged, `seed` names the published
+release that a new image on stable must be upgrade-tested from, and `tag` gives
+the merge of a version branch its version once its image is proven.
+
+Two steps serve .github/workflows/release-to-stable.yml, which makes that
+version branch: `choose` picks the commit of main and the version, and
+`propose` opens or updates the pull request into stable.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ RECORD_NAME = "release.json"
 PROOF_ARTIFACT = "image-proof"
 IMAGE_WORKFLOW = "main-image.yml"
 TEST_WORKFLOW = "test.yml"
+RELEASE_WORKFLOW = "stable-release.yml"
 # The merge queue tests each group on a branch named after its target branch.
 STABLE_QUEUE_PREFIX = "gh-readonly-queue/stable/"
 # The app id GitHub gives GitHub Actions; a required check can name the app that reports it.
@@ -54,6 +60,22 @@ VERSION = re.compile(r"v[0-9]+(?:\.[0-9A-Za-z-]+)*")
 INTENT = re.compile(r"<!-- mobius-stable-release (\{.*?\}) -->")
 # The author GitHub gives a release that a workflow's own token creates.
 WORKFLOW_AUTHOR = ("github-actions[bot]", "Bot")
+# The branch of one version. Merging it into stable is the approval to release
+# it; any other branch merged into stable waits for a tag made by hand.
+VERSION_BRANCH = re.compile(r"release/(v[0-9]+\.[0-9]+\.[0-9]+)")
+NUMBERED = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
+# What people write for owners stands between these lines of the pull request.
+OWNER_TEXT = ("<!-- text for owners: start -->", "<!-- text for owners: end -->")
+OWNER_HINT = (
+    "<!-- Optional. What you write here is published at the top of the release: what owners get, "
+    "or what they must know before they update. -->"
+)
+# GitHub refuses a pull request body over 65536 characters.
+PULL_CHANGES_LIMIT = 40_000
+# How GitHub ends each line of its generated notes.
+CREDIT = re.compile(r" by @\S+ in https://\S+$", re.MULTILINE)
+DISPATCH_TRIES = 6
+DISPATCH_WAIT_SECONDS = 5
 # GitHub refuses a release body over 125000 characters. The notes are measured
 # in UTF-8 bytes, never fewer than the characters, and kept well under it.
 NOTES_LIMIT = 100_000
@@ -467,15 +489,16 @@ def notes_size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def capped_notes(intent: str, changes: str, more: str) -> str:
+def capped_notes(intent: str, changes: str, more: str, limit: int | None = None) -> str:
     """The intent whole, then as many whole lines of the changes as fit the limit.
 
     When lines are left out, the line `more` ends the notes.
     """
+    limit = NOTES_LIMIT if limit is None else limit
     notes = f"{intent}\n\n{changes}"
-    if notes_size(notes) <= NOTES_LIMIT:
+    if notes_size(notes) <= limit:
         return notes
-    room = NOTES_LIMIT - notes_size(f"{intent}\n\n\n\n{more}")
+    room = limit - notes_size(f"{intent}\n\n\n\n{more}")
     kept = []
     for line in changes.splitlines(keepends=True):
         room -= notes_size(line)
@@ -485,15 +508,43 @@ def capped_notes(intent: str, changes: str, more: str) -> str:
     return f"{intent}\n\n{''.join(kept).rstrip()}\n\n{more}"
 
 
+def owner_text(body: str | None) -> str:
+    """What people wrote for owners in a release pull request, without comments."""
+    start, end = OWNER_TEXT
+    _, found, rest = (body or "").partition(start)
+    text, closed, _ = rest.partition(end)
+    return re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).strip() if found and closed else ""
+
+
+def merged_pull(repo: str, sha: str) -> dict | None:
+    """The pull request whose merge into stable made exactly this commit."""
+    pulls = json.loads(gh_api(f"repos/{repo}/commits/{sha}/pulls"))
+    return next((
+        pull for pull in pulls
+        if pull["base"]["ref"] == "stable" and pull.get("merged_at") and pull.get("merge_commit_sha") == sha
+    ), None)
+
+
+def version_branch(repo: str, pull: dict) -> str | None:
+    """The version a pull request's branch names, when the branch is this repository's own."""
+    head = pull["head"]
+    named = VERSION_BRANCH.fullmatch(head["ref"])
+    own = (head.get("repo") or {}).get("full_name") == repo
+    return named.group(1) if named and own else None
+
+
 def release_notes(repo: str, tag: str, sha: str, wanted: dict) -> str:
-    """The draft's notes: the intent, then the changes since the last published release.
+    """The draft's notes: the intent, what people wrote for owners, then the
+    changes since the last published release.
 
     GitHub's default range starts at the release it picks as previous; with
     none it lists the whole history, which passed the limit once. So the range
     starts at the published Stable release that the upgrade proof starts from,
     and the first release names its commit instead of listing all history.
     """
-    intent = intent_note(wanted)
+    written = owner_text((merged_pull(repo, sha) or {}).get("body"))
+    # The intent stays first: it is found by its first match.
+    intent = "\n\n".join(filter(None, (intent_note(wanted), written)))
     previous = predecessor(repo, sha)
     if previous is None:
         return f"{intent}\n\nThe first Stable release of Möbius, built from https://github.com/{repo}/commit/{sha}."
@@ -534,6 +585,213 @@ def publish(repo: str, tag: str, sha: str) -> None:
     run("gh", "release", "edit", tag, "--repo", repo, "--draft=false")
 
 
+def version_number(tag: str) -> tuple[int, ...] | None:
+    numbered = NUMBERED.fullmatch(tag)
+    return tuple(map(int, numbered.groups())) if numbered else None
+
+
+def next_version(released: list[str], taken: set[str], typed: str) -> str:
+    """The version to make: the typed one, or the last release's next number.
+
+    `taken` holds every tag name. A number whose release failed keeps its tag,
+    which cannot move, so counting on skips it.
+    """
+    latest = max(filter(None, map(version_number, released)), default=(0, 0, 0))
+    if typed:
+        version = typed if typed.startswith("v") else f"v{typed}"
+        number = version_number(version)
+        if number is None:
+            raise Refused(f"{typed} is not a version: use three numbers, such as v1.2.3.")
+        if number <= latest or version in taken:
+            raise Refused(f"{version} is taken or not newer than the last release, v{'.'.join(map(str, latest))}.")
+        return version
+    major, minor, patch = latest
+    while (version := f"v{major}.{minor}.{(patch := patch + 1)}") in taken:
+        pass
+    return version
+
+
+def open_release(repo: str) -> dict | None:
+    """The one open pull request that brings a release branch into stable."""
+    pulls = json.loads(gh_api(f"repos/{repo}/pulls?base=stable&state=open&per_page=100"))
+    found = [pull for pull in pulls if pull["head"]["ref"].startswith("release/")]
+    by_hand = [pull for pull in found if version_branch(repo, pull) is None]
+    if by_hand or len(found) > 1:
+        numbers = ", ".join(f"#{pull['number']}" for pull in (by_hand or found))
+        raise Refused(f"Another release is open: {numbers}. Merge or close it first, then run this again.")
+    return found[0] if found else None
+
+
+def main_image_states(repo: str) -> dict[str, str]:
+    """The standing of the image publication of each recent commit of main."""
+    path = f"repos/{repo}/actions/workflows/{IMAGE_WORKFLOW}/runs?branch=main&per_page=100"
+    conclusions: dict[str, list[str]] = {}
+    for run_ in json.loads(gh_api(path))["workflow_runs"]:
+        conclusions.setdefault(run_["head_sha"], []).append(run_["conclusion"] or "running")
+    return {sha: proof_state(found) for sha, found in conclusions.items()}
+
+
+def choose_commit(commits: list[str], states: dict[str, str]) -> str:
+    """The newest of main's commits, newest first, whose image passed its start test."""
+    chosen = next((sha for sha in commits if states.get(sha) == "success"), None)
+    if chosen is None:
+        raise Refused("No recent commit of main has an image that passed its start test.")
+    return chosen
+
+
+def choose(repo: str, typed: str) -> dict[str, str]:
+    """What the workflow releases, decided before the browser tests run."""
+    git("fetch", "-q", "--tags", "origin", "main", "stable")
+    commits = git("rev-list", "--first-parent", "--max-count=100", "origin/main").splitlines()
+    commit = choose_commit(commits, main_image_states(repo))
+    if is_ancestor(commit, "origin/stable"):
+        raise Refused(f"Stable already has everything on main up to {commit}, the newest commit with a tested image.")
+    require_nothing_only_on_stable(commit)
+    pull = open_release(repo)
+    if pull is not None:
+        version = version_branch(repo, pull)
+        if typed and typed.removeprefix("v") != version.removeprefix("v"):
+            raise Refused(f"{version} is open as #{pull['number']}. Merge or close it before making {typed}.")
+        if is_ancestor(commit, pull["head"]["sha"]):
+            raise Refused(f"#{pull['number']} already has {commit}, the newest commit of main with a tested image.")
+    else:
+        released = [r["tag_name"] for r in releases(repo) if r["draft"] or record_asset(r)]
+        version = next_version(released, set(git("tag", "--list").splitlines()), typed)
+    return {"commit": commit, "version": version}
+
+
+def require_nothing_only_on_stable(commit: str) -> None:
+    """Refuse when stable has a change that main lacks.
+
+    The release is the tree of a commit of main, the one the browser tests ran
+    on. A fix made only on stable would be lost in it, so it goes to main first.
+    """
+    merged = run("git", "merge-tree", "--write-tree", "origin/stable", commit, check=False)
+    if merged.returncode != 0 or merged.stdout.split()[0] != git("rev-parse", f"{commit}^{{tree}}"):
+        raise Refused("Stable has changes that main lacks. Bring them to main first, so that this release keeps them.")
+
+
+def left_out(commit: str) -> str:
+    """The newer changes of main that this release does not have, for its description."""
+    newer = git("log", "--first-parent", "--format=- %s", f"{commit}..origin/main")
+    if not newer:
+        return ""
+    return (
+        "## Not in this release\n\nThese changes are newer on `main`, but the image of none of them has passed "
+        f"its start test yet:\n\n{newer}\n\nTo include them, run **Release to Stable** again once it has.\n\n"
+    )
+
+
+def pull_body(repo: str, version: str, commit: str, written: str) -> str:
+    start, end = OWNER_TEXT
+    published = [r["tag_name"] for r in releases(repo) if not r["draft"] and record_asset(r)]
+    previous = max(published, key=lambda name: version_number(name) or (0,), default=None)
+    # Titles only: a name or a link here would notify every author and mark
+    # every pull request, each time the workflow runs.
+    changes = CREDIT.sub("", generated_notes(repo, version, commit, previous)) if previous else ""
+    head = (
+        f"**Merging this releases {version} to everyone on Stable.** GitHub then builds the final image, tests it "
+        "and publishes the version. If the image fails, nothing is released.\n\n"
+        f"This is `main` at {commit}. The browser tests passed on it.\n\n"
+        f"{left_out(commit)}"
+        f"## For owners\n\n{start}\n{written or OWNER_HINT}\n{end}"
+    )
+    return capped_notes(head, changes, "The list is cut to fit GitHub's limit.", notes_size(head) + PULL_CHANGES_LIMIT)
+
+
+def dispatch(repo: str, workflow: str, ref: str, sleep=time.sleep) -> None:
+    """Start a workflow on a ref that was made a moment ago.
+
+    What the workflow token does starts no workflow by itself; this is GitHub's
+    exception. The new ref can take a moment to be known.
+    """
+    for attempt in range(DISPATCH_TRIES):
+        done = run("gh", "workflow", "run", workflow, "--repo", repo, "--ref", ref, check=False)
+        if done.returncode == 0:
+            return
+        if attempt + 1 < DISPATCH_TRIES:
+            sleep(DISPATCH_WAIT_SECONDS)
+    raise Refused(f"{workflow} could not be started on {ref}: {done.stderr.strip()}")
+
+
+def release_commit(repo: str, version: str, commit: str, start: str) -> str:
+    """A commit on GitHub with exactly `commit`'s tree, on top of `start`."""
+    parents = [start] if is_ancestor("origin/stable", start) else [start, git("rev-parse", "origin/stable")]
+    fields = [f"parents[]={parent}" for parent in (*parents, commit)]
+    answer = gh_api(
+        f"repos/{repo}/git/commits", "--method", "POST",
+        "-f", f"message=Stable release {version}: main at {commit[:9]}",
+        "-f", f"tree={git('rev-parse', f'{commit}^{{tree}}')}",
+        *(part for field in fields for part in ("-f", field)),
+    )
+    return json.loads(answer)["sha"]
+
+
+def propose(repo: str, version: str, commit: str) -> None:
+    """Open the version's pull request into stable, or bring the open one up to date.
+
+    Everything is decided again: the browser tests took a while.
+    """
+    git("fetch", "-q", "--tags", "origin", "main", "stable")
+    require_nothing_only_on_stable(commit)
+    branch = f"release/{version}"
+    pull = open_release(repo)
+    if pull is not None and pull["head"]["ref"] != branch:
+        raise Refused(f"#{pull['number']} was opened meanwhile. Merge or close it first, then run this again.")
+    # Written before anything is created, so a failure here leaves nothing behind.
+    title, body = f"Stable release {version}", pull_body(repo, version, commit, owner_text((pull or {}).get("body")))
+    if pull is None:
+        if git("ls-remote", "origin", f"refs/heads/{branch}", f"refs/tags/{version}"):
+            raise Refused(f"{version} already has a branch or a tag. Delete the unused branch, or type another version.")
+        head = release_commit(repo, version, commit, git("rev-parse", "origin/stable"))
+        gh_api(f"repos/{repo}/git/refs", "--method", "POST", "-f", f"ref=refs/heads/{branch}", "-f", f"sha={head}")
+    else:
+        git("fetch", "-q", "origin", branch)
+        start = git("rev-parse", "FETCH_HEAD")
+        # The last parent is the commit of main that the branch is so far.
+        so_far = git("rev-parse", f"{start}^@").splitlines()[-1]
+        if git("rev-parse", f"{start}^{{tree}}") != git("rev-parse", f"{so_far}^{{tree}}"):
+            raise Refused(f"#{pull['number']} has changes of its own, which an update would drop. Bring them to main first.")
+        head = release_commit(repo, version, commit, start)
+        gh_api(f"repos/{repo}/git/refs/heads/{branch}", "--method", "PATCH", "-f", f"sha={head}", "-F", "force=false")
+    if pull is None:
+        answer = gh_api(
+            f"repos/{repo}/pulls", "--method", "POST", "-f", f"title={title}", "-f", f"body={body}",
+            "-f", f"head={branch}", "-f", "base=stable",
+        )
+    else:
+        answer = gh_api(f"repos/{repo}/pulls/{pull['number']}", "--method", "PATCH", "-f", f"body={body}")
+    dispatch(repo, TEST_WORKFLOW, branch)
+    summary(f"[{title}]({json.loads(answer)['html_url']}) is ready. Merge it into stable to release it.")
+
+
+def tag(repo: str, sha: str) -> None:
+    """Give a merged version branch its version and start its release.
+
+    Safe to repeat: a tag that already names this commit is kept, and the
+    release continues or finds itself done.
+    """
+    pull = merged_pull(repo, sha)
+    version = version_branch(repo, pull) if pull else None
+    if version is None:
+        summary("This merge is not of a release/v1.2.3 branch, so nothing is released until someone tags it.")
+        return
+    named = remote_tag_commit(version)
+    if named is None:
+        gh_api(f"repos/{repo}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{version}", "-f", f"sha={sha}")
+    elif named != sha:
+        raise Refused(f"{version} already names {named}, not this merge.")
+    dispatch(repo, RELEASE_WORKFLOW, version)
+    summary(f"{version} is tagged, and its release has started.")
+
+
+def summary(text: str) -> None:
+    print(text)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(f"{text}\n")
+
+
 def write_output(name: str, value: str) -> None:
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"{name}={value}\n")
@@ -552,13 +810,25 @@ def run_step(args: argparse.Namespace, repo: str, ref: str, sha: str) -> dict[st
     if args.step == "tested":
         require_queue_tested(repo, sha)
         return {}
+    if args.step == "choose":
+        return choose(repo, args.version.strip())
+    if args.step == "propose":
+        propose(repo, args.version, args.commit)
+        return {}
+    if args.step == "tag":
+        tag(repo, sha)
+        return {}
     publish(repo, ref, sha)
     return {}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=("gate", "proof", "record", "publish", "seed", "tested"))
+    parser.add_argument("step", choices=(
+        "gate", "proof", "record", "publish", "seed", "tested", "choose", "propose", "tag",
+    ))
+    parser.add_argument("--version", default="")
+    parser.add_argument("--commit", default="")
     parser.add_argument("--digest", default="")
     parser.add_argument("--state", default="")
     args = parser.parse_args()

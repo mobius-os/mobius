@@ -134,13 +134,17 @@ when mobius.you starts it from the Stable image
 (`MOBIUS_NEW_INSTALL_CHANNEL=stable`). The owner chooses Latest or Stable in
 Settings › Updates › Version.
 
-1. Open a pull request into `stable`: from `main` to release everything, or
-   from a release branch made from `stable` that picks the changes to release.
-   Neither its checks nor the queue run the browser suite: look at the latest
-   Browser tests run on `main` first, or for a release branch start that
-   workflow on it.
-2. Add it to the merge queue. The queue tests the merged tree and adds it as a
-   merge commit, so `stable` keeps the history of `main`. `main-image.yml`
+1. Run **Actions** › **Release to Stable** on `main`. It takes the newest commit
+   of `main` whose image passed its start test, runs the browser suite on it,
+   and opens a pull request into `stable` from a branch such as
+   `release/v1.2.3`. Leave the version empty for the next number. What you write
+   under "For owners" is published at the top of the release. While a release is
+   open, running it again updates that pull request. It refuses when `stable`
+   has a change that `main` lacks.
+2. Add the pull request to the merge queue. **This is the approval: the version
+   goes out to everyone on Stable once its image passed.** The queue tests the
+   merged tree and adds it as a merge commit, so `stable` keeps the history of
+   `main`. `main-image.yml`
    publishes the image of the commit that `stable` points at after the queue's
    update and records the digest that passed its launcher proof. It publishes
    only when every check that the rules of `stable` require passed in the
@@ -148,13 +152,19 @@ Settings › Updates › Version.
    hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
-3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
-   and `git push origin v1.2.3`. `.github/workflows/stable-release.yml` checks
+3. When the image passed, `main-image.yml` tags the merge with the version of its
+   branch and starts `.github/workflows/stable-release.yml`, which checks
    the tag, waits for the image proof, records a draft release with
    `release.json` (version, commit and image digest), moves the `stable` and
    `v1.2.3` image tags to that digest, and publishes the release last.
 
-The merge alone offers nothing; the tag does. Tags are released in order, one
+To release only some changes, such as an urgent fix, make a branch from `stable`
+by hand, start the Browser tests workflow on it and merge it the same way. A
+branch that is not named `release/v1.2.3` releases nothing by itself: push the
+tag for the commit that got the image, `git tag v1.2.3 <commit>` and
+`git push origin v1.2.3`.
+
+The tag offers the version, not the merge. Tags are released in order, one
 at a time. A tag that is not newer than every recorded release is refused. So
 is a tag on a commit that got no image; a version tag cannot be moved, so tag
 the built commit with the next version. The decisions are in
