@@ -167,16 +167,19 @@ def _index_live_drawer_work(eng) -> None:
 
 def _end_shares_of_left_projects(eng) -> None:
   """Everyone had left these projects before leaving ended the owner's shares
-  (``project_guest_chats.end_owner_sharing``)."""
+  (``project_guest_chats.end_owner_sharing``). A chat shared after the last
+  person left was meant for whoever comes next."""
   from sqlalchemy import inspect as sa_inspect, text
 
   if not {"project_shared_chats", "project_members", "chats"} <= set(sa_inspect(eng).get_table_names()):
     return
-  people = "SELECT 1 FROM project_members AS m WHERE m.project_id = c.project_id"
+  people = "FROM project_members AS m WHERE m.project_id = c.project_id"
   with eng.begin() as conn:
     conn.execute(text(
-      "DELETE FROM project_shared_chats WHERE chat_id IN (SELECT c.id FROM chats AS c "
-      f"WHERE EXISTS ({people}) AND NOT EXISTS ({people} AND m.revoked_at IS NULL))"
+      "DELETE FROM project_shared_chats WHERE chat_id IN ("
+      "SELECT c.id FROM chats AS c JOIN project_shared_chats AS s ON s.chat_id = c.id "
+      f"WHERE NOT EXISTS (SELECT 1 {people} AND m.revoked_at IS NULL) "
+      f"AND s.shared_at <= (SELECT max(m.revoked_at) {people}))"
     ))
 
 

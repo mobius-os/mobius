@@ -2415,8 +2415,8 @@ def _link_members(db: Session, project_id: str) -> list[models.ProjectMember]:
 def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
   """Recover a deleted project without the access it gave by link (the
   owner's choice, ``recover_project``): each link member is removed, as
-  ``end_project_membership`` would, and each unused invitation that is, or
-  may be, a link is revoked.
+  ``end_project_membership`` would (the owner's shares end with the last of
+  them), and each unused invitation that is, or may be, a link is revoked.
   Staged in the caller's transaction, so no link session is valid again for
   a moment. Returns the ids of the removed members' private chats, which
   nobody can reach any more: they stay deleted, already stopped by the
@@ -2426,6 +2426,10 @@ def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
   for member in members:
     member.revoked_at = ended_at
     member.token_epoch += 1
+  db.flush()
+  from app import project_agent_access, project_guest_chats
+  if members and not project_agent_access.is_shared(db, project_id):
+    project_guest_chats.end_owner_sharing(db, project_id)
   _open_link_invites(db, project_id).update(
     {models.ProjectInvite.revoked_at: ended_at}, synchronize_session=False,
   )
@@ -3222,7 +3226,7 @@ async def recover_project(
           db.commit()
     if link_access == "end":
       from app import project_feed
-      project_feed.touch(str(project.id), "members")
+      project_feed.touch(str(project.id), "members", "chats")
     # Repeat these idempotent post-commit steps for a completed receipt. The
     # first request may have committed the database transaction and then lost
     # its response before the in-memory registry or live shell converged.
