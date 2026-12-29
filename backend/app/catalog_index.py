@@ -1,7 +1,7 @@
 """Cached index of the public skill catalogs, for the agent's skill-hunting.
 
 `shared/skills/catalog-index.md` lists every skill in the curated catalog
-sources (the same list the Skills app's Browse screen scans) as one greppable
+sources (the list the owner browses, when an app sends it) as one greppable
 line each — name, one-line description, install coordinates. The agent greps
 it before any live GitHub crawling (see the `finding-skills` seed skill), so a
 "find me a skill for X" request costs one local file read instead of a chain
@@ -39,9 +39,9 @@ log = logging.getLogger(__name__)
 INDEX_FILENAME = skills.CATALOG_INDEX_FILENAME
 FRESH_SECONDS = 24 * 3600
 
-# Mirror of the Skills app's DEFAULT_SOURCES (app-skills/catalog.js). The app
-# side can be overridden by a sources.json in the app's storage; the route
-# passes that override through when present so both surfaces scan one list.
+# The curated catalogs the `finding-skills` seed skill names. An app that lets
+# the owner browse catalogs sends its own list with a refresh; the index keeps
+# that list (`source-list` below), so a refresh without one scans it again.
 CATALOG_SOURCES: list[dict] = [
   {"label": "Anthropic Skills", "repo": "anthropics/skills", "path": "skills", "ref": "main"},
   {"label": "Anthropic Knowledge Work", "repo": "anthropics/knowledge-work-plugins", "path": "", "ref": "main"},
@@ -76,7 +76,7 @@ def normalize_sources(raw: object) -> list[dict]:
   Overrides come from an owner-editable app file, so a malformed or hostile
   entry is dropped (never a 500), the list is capped, and every field is
   forced into the same repo/path/ref shapes the installer accepts. Returns []
-  when nothing survives — callers fall back to CATALOG_SOURCES.
+  when nothing survives — callers fall back to the remembered or default list.
   """
   out: list[dict] = []
   for entry in raw if isinstance(raw, list) else []:
@@ -130,6 +130,27 @@ def is_fresh(path: Path, fingerprint: str, now: float | None = None) -> bool:
   return f"<!-- sources:{fingerprint} -->" in head
 
 
+_SOURCE_LIST = re.compile(r"^<!-- source-list:(.*) -->$", re.M)
+
+
+def _source_list_line(sources: list[dict]) -> str:
+  """The scanned list, kept in the index so a later refresh can reuse it.
+  Escaping `-` keeps the JSON from ending the comment early."""
+  encoded = json.dumps(sources, separators=(",", ":")).replace("-", "\\u002d")
+  return f"<!-- source-list:{encoded} -->"
+
+
+def remembered_sources(path: Path) -> list[dict]:
+  """The source list the current index was built from, or [] when unknown."""
+  try:
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+      head = handle.read(16384)
+    match = _SOURCE_LIST.search(head)
+    return normalize_sources(json.loads(match[1])) if match else []
+  except (OSError, ValueError):
+    return []
+
+
 def _sanitize_field(text: object, max_len: int) -> str:
   """One safe Markdown-inline line from an untrusted external string.
 
@@ -171,10 +192,11 @@ def build_index(
     "# Skill catalogs index",
     "",
     f"<!-- sources:{fingerprint} -->",
+    _source_list_line([entry["source"] for entry in per_source]),
     "",
     f"Generated {generated_at} — do not hand-edit. A cached list of every "
-    "skill in the curated public catalogs (the same sources as the Skills "
-    "app's Browse screen). Hunting for a skill? **Grep this file first**; "
+    "skill in the curated public catalogs (the same sources the owner "
+    "browses). Hunting for a skill? **Grep this file first**; "
     "fall back to live GitHub search only for topics not covered here. Each "
     "line ends with install coordinates `(repo dir @ref)` — use them with "
     "`POST /api/skills/install` as the `finding-skills` skill describes "
@@ -273,15 +295,19 @@ async def refresh(force: bool = False, sources: list[dict] | None = None) -> dic
 
   Fresh means younger than 24h AND generated from the same (normalized)
   source list — a changed Browse-source configuration invalidates the cache
-  immediately. Caller-supplied sources are normalized/bounded first; an
-  override where nothing survives validation falls back to the defaults.
+  immediately. Caller-supplied sources are normalized/bounded first. Without
+  any that survive, the refresh scans the list the current index was built
+  from, else the defaults.
   Returns {refreshed, skills, generated_at, path}; `refreshed` False means
   the freshness gate skipped the scan.
   """
-  src_list = normalize_sources(sources) or normalize_sources(CATALOG_SOURCES)
   # All source lists share one output file. Check freshness inside the lock
   # so simultaneous opens share a scan and later source changes win.
   async with _refresh_lock:
+    src_list = (
+      normalize_sources(sources) or remembered_sources(index_path())
+      or normalize_sources(CATALOG_SOURCES)
+    )
     return await _refresh_index(src_list, force)
 
 
