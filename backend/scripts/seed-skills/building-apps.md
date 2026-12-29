@@ -1056,7 +1056,7 @@ Projects. Declare where the items are:
   `{type: 'moebius:app-intent', intent}` like any other.
 - With `sources`, an item whose record has `"current_version"` (1 or more) and
   `"project_import": {"template_id": "<an installed project template>",
-  "files": [{"path": "index.html", "storage_path": "sources/<id>/index.html"}]}`
+  "files": [{"path": "index.html", "storage_path": "<sources>/<id>/index.html"}]}`
   can be added to Projects, where it is edited in place in `<sources>/<id>/`
   (each file at the same path inside it; at most 500 files, 100 MiB). Offer the
   button with `window.mobius.projects.importSources()`, which lists your own
