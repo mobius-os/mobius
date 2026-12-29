@@ -14,6 +14,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+import subprocess
 
 from app import (
   auth, deployment_control, models, platform_activation, platform_update, push,
@@ -429,7 +430,26 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
-    if now() - parse_time(pending["since"]) > PENDING_LIMIT:
+    status = None
+  # Every stage needs an absolute start time to enforce its wait or judge a
+  # restart. A damaged record must not wedge the tick or start a fresh wait:
+  # it dispatches nothing, says Updated only for a confirmed install, and
+  # otherwise hands the step back. The install check may ask Git about release
+  # ancestry, so it runs in a worker, and a Git failure counts as unconfirmed.
+  since = parse_time(pending.get("since"))
+  if since is None or since.tzinfo is None:
+    target, chat_id = pending["target_sha"], pending["chat_id"]
+    installed = False
+    if status is not None:
+      try:
+        installed = await asyncio.to_thread(_installed, status, target)
+      except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("automatic update could not confirm the install: %r", exc)
+    if installed:
+      return RunResult("updated", target, chat_id)
+    return RunResult("needs_help", target, chat_id)
+  if status is None:
+    if now() - since > PENDING_LIMIT:
       # Unseen is not failed: the step may well have finished.
       return RunResult("unconfirmed", pending["target_sha"], pending["chat_id"], unread=pending)
     return RunResult(None, pending=pending)
