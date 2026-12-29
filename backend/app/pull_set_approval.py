@@ -422,7 +422,7 @@ async def ask(db: Session, principal, body: PullSetAsk) -> dict:
   """Record the owner's set card for these pull requests, open for their answer; never answered here."""
   from app import chat_queue
   from app.routes import contribution_reviews as routes
-  routes._chat_status_actor(db, principal)
+  routes._chat_status_actor(db, principal, "set-card")
   actor = await connected_actor()
   actor_id = str(actor.get("id") or "")
   if not actor_id:
@@ -442,7 +442,7 @@ async def ask(db: Session, principal, body: PullSetAsk) -> dict:
   spec[SPEC_FIELD] = {"v": 1, "actor_id": actor_id, "rows": rows}
   key = KEY_PREFIX + digest[:40]
   async with chat_queue.get_transition_lock(f"pull-set-ask:{principal.chat_id}"):
-    routes._chat_status_actor(db, principal)
+    routes._chat_status_actor(db, principal, "set-card")
     existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
     if existing is not None:
       return {"card_id": existing.id, "state": "waiting_for_owner"}
@@ -580,7 +580,7 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
   from app.routes import contribution_reviews as routes
   from app.contribution_errors import ContributionSubmitError
   from app.routes import github as publication
-  routes._chat_status_actor(db, principal)
+  routes._chat_status_actor(db, principal, "set-card")
   card = _card(db, principal.chat_id, card_id)
   _require_reviewed_record(record)
   plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}

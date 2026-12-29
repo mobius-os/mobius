@@ -19,7 +19,7 @@ from fastapi import HTTPException
 
 from app import models, owner_input_requests as requests, pull_set_approval as cards
 from app.chat_writer import create_chat
-from app.deps import Principal, get_chat_view_principal
+from app.deps import Principal, get_chat_view_principal_with_guests
 from app.routes import chats_stream
 from app.routes import contribution_owner_grants as sheets
 from app.routes import contribution_reviews as routes
@@ -195,6 +195,16 @@ def test_someone_elses_or_a_closed_pull_request_is_refused_at_ask_naming_it(gith
   assert github.db.query(models.OwnerInputRequest).count() == 0
 
 
+def test_a_conversation_an_app_created_has_no_set_card(github, client, owner_token):
+  """An app can show that conversation in its own frame, so only its merge has its own proof of the owner's hand."""
+  app_id, _token = _app_token(client, owner_token)
+  card_id = approved(github, 17)
+  github.db.query(models.Chat).filter_by(id=github.chat.id).update({"created_by_app_id": app_id})
+  github.db.commit()
+  assert ask_card(github, 18, status=403) == routes.APP_CHAT_ONLY_MERGES
+  assert step(github, "request-review", 17, card_id, extra={"reviewers": ["sam"]}).status_code == 403
+
+
 def test_a_helper_cannot_ask_for_a_set_card(github, monkeypatch):
   monkeypatch.setattr(routes, "_chat_status_actor", lambda *_a: (_ for _ in ()).throw(HTTPException(403, "no")))
   ask_card(github, 17, status=403)
@@ -264,11 +274,11 @@ def test_the_answer_route_lets_the_owner_session_and_refuses_an_embedded_frame(g
   for principal in (
       Principal(owner=owner, app_id=1, scope="chat_embed", chat_id=github.chat.id, embed_role="owner",
                 operations=frozenset({"chat:send"})),):
-    github.client.app.dependency_overrides[get_chat_view_principal] = lambda principal=principal: principal
+    github.client.app.dependency_overrides[get_chat_view_principal_with_guests] = lambda principal=principal: principal
     try:
       response = inputs.answer(github.client, auth, github.chat.id, item)
     finally:
-      github.client.app.dependency_overrides.pop(get_chat_view_principal, None)
+      github.client.app.dependency_overrides.pop(get_chat_view_principal_with_guests, None)
     assert response.status_code == 409 and "own session" in response.text, response.text
     assert github.db.get(models.OwnerInputRequest, card_id, populate_existing=True).status == "open"
   response = inputs.answer(github.client, auth, github.chat.id, item)
