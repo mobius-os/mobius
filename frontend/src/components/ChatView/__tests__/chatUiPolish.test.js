@@ -415,3 +415,31 @@ test('the Goal and Waiting cards and the queued messages share the composer pane
   assert.doesNotMatch(css, /\.chat__progress-rail:has\([^)]*\) \{\s*background/, 'an open Goal keeps the same panel')
   assert.doesNotMatch(css, /\.chat__handoffs \.chat__wait-card \{[^}]*background/, 'grouped waits keep the same panel')
 })
+
+test('inside the foot cards, lines and the edited row are drawn from the text, and grey text darkens on a lit row', () => {
+  const css = stripComments(chatCss)
+  const foot = css.match(/\n\.chat__foot \{([^}]*)\}/)?.[1] || ''
+  assert.match(foot, /--foot-card-line: color-mix\(in srgb, var\(--text\) 12%, transparent\);/)
+  assert.match(foot, /--foot-row-muted: color-mix\(in srgb, var\(--muted\) 70%, var\(--text\)\);/)
+  for (const selector of ['.chat__wait-details', '.chat__goal-plan', '.chat__progress-text']) {
+    const body = css.match(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`))?.[1] || ''
+    assert.match(body, /border-bottom: 1px solid var\(--foot-card-line\);/, `${selector}: a text-tint line`)
+  }
+  const edited = css.match(/\n\.queued__row--in-composer \{([^}]*)\}/)?.[1] || ''
+  assert.match(edited, /background: color-mix\(in srgb, var\(--text\) 10%, transparent\);/)
+  assert.match(edited, /--muted: var\(--foot-row-muted\);/)
+  assert.match(css, /\n\.queued__row:has\(> \.chat__foot-rise\) \{\s*--muted: var\(--foot-row-muted\);/)
+  const { gated } = splitFinePointerHover(css)
+  assert.match(gated, /--foot-row-wash: [^;]+;\s*--muted: var\(--foot-row-muted\);/, 'a hovered row darkens its grey text')
+  assert.doesNotMatch(css, /\.chat__wait-card:has\(> \.chat__foot-rise\) \{\s*border-color/, 'opening a wait keeps its edge')
+  // Small error text on the cards uses the theme's readable danger text colour.
+  assert.match(css, /\n\.chat__progress-error \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
+  assert.match(css, /\n\.chat__wait-error \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
+})
+
+test('send, stop and mic stay centred on one line, even with Large text, and bottom-align only beside a tall draft', () => {
+  const css = stripComments(chatCss)
+  const action = css.match(/\n\.chat__action \{([^}]*)\}/)?.[1] || ''
+  assert.doesNotMatch(action, /align-self/)
+  assert.match(css, /\[data-composer-tall\] \.chat__input-line \{\s*align-items: flex-end;\s*\}/)
+})

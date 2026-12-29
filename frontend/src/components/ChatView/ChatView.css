@@ -61,9 +61,9 @@
    ║      (not 30, not 50). 31 ≈ single line, 55 ≈ two lines,   ║
    ║      45 sits safely between. Earlier 30-threshold fired    ║
    ║      on every keystroke and yanked send/mic to the bottom. ║
-   ║      Tall state bottom-aligns the text row; send/stop/mic  ║
-   ║      always sit at the bottom of their line, so the action ║
-   ║      stays near the cursor.                                ║
+   ║      Tall state bottom-aligns the text row and anchors     ║
+   ║      send/stop/mic to its end, so the action stays near    ║
+   ║      the cursor.                                           ║
    ║                                                            ║
    ║   8. Attachments add room above the text row, not a new   ║
    ║      alignment policy. Single-line text stays centered;    ║
@@ -2829,6 +2829,12 @@
      which must hide the text behind it. */
   --composer-glass: color-mix(in srgb, var(--surface-2) 86%, transparent);
   --composer-panel: color-mix(in srgb, var(--surface-2) 86%, var(--bg));
+  /* On the panel the theme's hairlines and selection fill nearly vanish, so
+     the Goal, Waiting and queued cards draw their inner lines from the text
+     colour (like the Brain menu). Their grey text darkens on a hovered or
+     opened row, whose fill is darker, so it still reads at 4.5:1. */
+  --foot-card-line: color-mix(in srgb, var(--text) 12%, transparent);
+  --foot-row-muted: color-mix(in srgb, var(--muted) 70%, var(--text));
   position: absolute;
   /* Android Chrome paints the shell's gesture backdrop in the unsafe band;
      dipping the composer into that band makes the backdrop clip the pill, so
@@ -3272,8 +3278,8 @@
 }
 
 /* Multi-line: pill grows downward and the send/mic stay at the bottom-right
-   (see .chat__action) so the action stays near the cursor. An expanded draft
-   keeps the shared see-through material. */
+   (see `[data-composer-tall] .chat__input-line`) so the action stays near the
+   cursor. An expanded draft keeps the shared see-through material. */
 [data-composer-tall] { align-items: flex-end; }
 
 /* The rim brightens on what is in use: the field while it holds the caret,
@@ -3371,13 +3377,10 @@
 }
 
 /* A --composer-slot circle. Its fill stops inside a 2px transparent border,
-   so Send draws a disc 4px smaller than the slot. It sits at the bottom of its
-   line: a single line is one slot tall, so there it is centred, and beside a
-   longer draft it stays next to the last line. */
+   so Send draws a disc 4px smaller than the slot. */
 .chat__action {
   position: relative;
   flex-shrink: 0;
-  align-self: flex-end;
   width: var(--composer-slot);
   height: var(--composer-slot);
   padding: 0;
@@ -4950,7 +4953,7 @@
 
 .chat__progress-error {
   flex: 1 0 100%;
-  color: var(--danger);
+  color: var(--danger-text, var(--danger));
   font-size: 11px;
 }
 
@@ -5019,10 +5022,6 @@
   transition: border-color 140ms ease, background 140ms ease;
 }
 
-.chat__wait-card:has(> .chat__foot-rise) {
-  border-color: var(--border);
-}
-
 .chat__wait-summary {
   font: inherit;
   font-size: var(--chat-status-font-size);
@@ -5077,7 +5076,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 .chat__wait-action { padding: 0 12px 10px; }
 .chat__wait-cancel:disabled { opacity: .55; cursor: default; }
-.chat__wait-error { color: var(--danger); font-size: 12px; margin: 8px 0 0; }
+.chat__wait-error { color: var(--danger-text, var(--danger)); font-size: 12px; margin: 8px 0 0; }
 .chat__wait-dismiss-error { margin: 0; padding: 10px 12px 0; }
 
 /* The summary and its optional × share one line. */
@@ -5101,7 +5100,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   align-items: stretch;
   gap: 12px;
   padding: 10px 12px 12px;
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--foot-card-line);
 }
 
 .chat__wait-detail-list {
@@ -5222,6 +5221,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   .queued__row:hover,
   .chat__helper-list .chat__subagent--openable[aria-expanded="true"]:hover {
     --foot-row-wash: color-mix(in srgb, var(--text) 5%, transparent);
+    --muted: var(--foot-row-muted);
     background-image: linear-gradient(var(--foot-row-wash), var(--foot-row-wash));
   }
 }
@@ -5451,7 +5451,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   /* Long saved helper questions scroll here without moving the transcript. */
   overscroll-behavior: contain;
   padding: 1px 0 7px;
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--foot-card-line);
 }
 
 /* A Goal without a plan opens to its whole text; a long one (a pasted brief,
@@ -5464,7 +5464,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--foot-card-line);
 }
 
 /* The plan spans the rail, whose own padding insets its row. */
@@ -5836,6 +5836,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   transition: background 0.15s;
 }
 .queued__row:has(> .chat__foot-rise) {
+  --muted: var(--foot-row-muted);
   background-color: color-mix(in srgb, var(--text) 4%, transparent); /* CONTRACT: one quiet tint holds an open message and its line together */
 }
 
@@ -5959,7 +5960,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    the owner can see where the edit will land, and its pencil becomes Stop
    editing, which hands the chat box back to the draft without saving. */
 .queued__row--in-composer {
-  background: var(--sel-fill, var(--surface-2)); /* CONTRACT: selected neutral fill on opaque surface */
+  --muted: var(--foot-row-muted);
+  background: color-mix(in srgb, var(--text) 10%, transparent); /* CONTRACT: text tint over the composer panel */
   box-shadow: inset 2px 0 0 var(--text);
 }
 

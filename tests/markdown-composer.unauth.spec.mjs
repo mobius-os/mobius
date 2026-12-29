@@ -403,6 +403,21 @@ for (const { width, field, pad, action, brainGlyph } of [
 }
 
 
+// Large text makes one line taller than the 32px action slot wider than a phone,
+// yet still short of the tall state; the action stays centred on that line.
+test('send stays centred beside one line of Large text wider than a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 844 })
+  await open(page)
+  await page.evaluate(() => document.documentElement.style.setProperty('--m-chat-text-scale', '1.15'))
+  await page.keyboard.insertText('One line')
+  const { line, action } = await page.evaluate(() => {
+    const centre = element => { const r = element.getBoundingClientRect(); return r.top + r.height / 2 }
+    return { line: centre(document.querySelector('.chat__input-line')), action: centre(document.querySelector('.chat__action')) }
+  })
+  await expect(page.locator('[data-composer-tall]')).toHaveCount(0)
+  expect(Math.abs(action - line)).toBeLessThan(0.5)
+})
+
 // The empty editor's caret is as tall as the letters: its line box is 1.1em,
 // the rest of the leading is padding, and the placeholder lends its full
 // leading back, so nothing moves and the field keeps its height. All of it
