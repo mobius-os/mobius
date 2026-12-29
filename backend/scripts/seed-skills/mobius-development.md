@@ -224,11 +224,15 @@ merging. To diagnose failed checks, run
 
 Before any public step on a pull request (update, ready, merge, re-review),
 run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
-instead of rebuilding its state by hand. It reads, never writes, and prints
-what GitHub and this Möbius record about the pull request, ending with a
-next-step line. That line is guidance only: it grants no approval, says
-unknown when a read failed, and the guarded routes still decide. When it
-blocks or names an approval, the lines above it show why.
+instead of rebuilding its state by hand. It asks this Möbius's read-only
+snapshot route (`GET /api/github/pulls/snapshot`), which answers with the
+guarded routes' own rules, and prints what GitHub and this Möbius record about
+the pull request, ending with a next-step line. That line is guidance only: it
+grants no approval, says unknown when a read failed, and the guarded routes
+still decide. When it blocks or names an approval, the lines above it show
+why. It exits 0 when it printed a snapshot, 1 when it could read none (a
+Möbius older than the route needs an update and restart), and 2 on a usage
+error.
 
 ## Preparing a change for upstream
 
