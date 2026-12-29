@@ -237,8 +237,9 @@ def mint_broker_capability(
 ) -> str:
   """Mint one short-lived, connector-scoped credential for a provider turn.
 
-  ``chat_id`` is informational, not authority: it names the chat an owner
-  confirmation came from. ``app_chat_id`` binds the credential to an app's
+  ``chat_id`` grants nothing by itself: it names the chat an owner
+  confirmation came from, and whose own folders a file given by path may come
+  from (``connection_files``). ``app_chat_id`` binds the credential to an app's
   grant: the app chat whose connections the turn was given
   (``agent_roles.connection_origin``), and ``app_grant`` the state of that
   grant when it was minted (``app_grant_state``). The broker checks on every
@@ -946,8 +947,13 @@ def needs_instructions(tool: dict, arguments: object) -> bool:
 # grant a missing permission on the provider's consent screen
 # (routes.connectors._STEP_UP_SECONDS), then answer a held action's
 # confirmation (connector_confirmations.CONFIRMATION_TIMEOUT_SECONDS), plus
-# the calls themselves. Other connections keep each runtime's own default.
-_OWNER_WAIT_TOOL_TIMEOUT_SECONDS = 840
+# sending the call before and after that answer (UPLOAD_SECONDS each). Other
+# connections keep each runtime's own default.
+_OWNER_WAIT_TOOL_TIMEOUT_SECONDS = 1260
+
+# Longest one call may take to reach its service. Google reads a full 25 MB
+# email in about 100 seconds.
+UPLOAD_SECONDS = 240
 
 
 def _broker_url(connector_id: int) -> str:

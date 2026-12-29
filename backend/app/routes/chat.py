@@ -3,11 +3,12 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app import schemas
-from app.chat import stop_chat_tree
+from app import guest_requests, schemas
+from app.chat import interrupt_turn_for_guest, stop_chat_tree
 from app.database import get_db
 from app.deps import (
-  Principal, get_owner_or_chat_embed_principal, reject_cross_site, is_owner_input_principal,
+  get_owner_chat_embed_or_guest_principal, is_chat_guest,
+  Principal, reject_cross_site, is_owner_input_principal,
   require_chat_embed_operation, require_nondelegated_owner_control,
 )
 from app.resource_access import require_active_chat_access
@@ -19,7 +20,7 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 async def chat_stop(
   body: schemas.ChatStopRequest,
   db: Session = Depends(get_db),
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
 ):
   """Stops the agent subprocess and settles the chat's queue.
 
@@ -50,6 +51,13 @@ async def chat_stop(
     raise HTTPException(status_code=403, detail="Embedded chat id is required.")
   if body.chat_id:
     require_active_chat_access(db, body.chat_id, principal)
+  if is_chat_guest(principal):
+    # A guest's Stop ends the turn running now and nothing else.
+    guest_requests.allow_only(body, guest_requests.STOP_ALLOWED)
+    outcome = await interrupt_turn_for_guest(body.chat_id, db=db)
+    db.rollback()
+    return {"stopped": outcome.stopped, "cleared_pending_cids": [],
+            "cancelled_delegations": [], "stop_receipt": None}
   # This route is the owner's explicit Stop. Planned restart draining bypasses
   # it and therefore leaves durable child tasks parked/resumable.
   outcome = await stop_chat_tree(

@@ -428,6 +428,7 @@ def test_project_agent_completion_advances_recents_and_reconnect_cursor():
     ).one()
     assert change.kind == "agent_run_completed"
     assert change.actor_key == "agent:project-agent"
+    assert change.display_name == "Project agent"  # never the chat's title
     assert db.query(models.ProjectWorkClaim).filter(
       models.ProjectWorkClaim.project_id == "project-recency",
     ).count() == 0

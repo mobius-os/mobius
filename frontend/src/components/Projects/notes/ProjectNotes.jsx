@@ -13,6 +13,8 @@ import useDialogFocus from '../../../hooks/useDialogFocus.js'
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import { knowledgeFileQuery } from '../../../lib/projectKnowledgeFile.js'
 import { confirmDialog } from '../../../lib/confirmDialog.js'
+import { scrollWideTables } from '../../FileView/fileDocument.js'
+import '../../FileView/fileDocument.css'
 import Button from '../../ui/Button.jsx'
 import { useOverlayHost } from '../../ui/PaneHost.jsx'
 import NotesGraph from './NotesGraph.jsx'
@@ -25,6 +27,7 @@ const TEXT_ONLY = {
   USE_PROFILES: { html: true },
   FORBID_TAGS: ['img', 'picture', 'source', 'video', 'audio', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'style'],
   FORBID_ATTR: ['style', 'id', 'class'],
+  RETURN_DOM: true,
 }
 const VIEWS = [['graph', 'Graph'], ['list', 'List']]
 const COLUMNS = [['title', 'Note'], [null, 'Type'], ['links', 'Links'], ['updated', 'Updated']]
@@ -174,7 +177,10 @@ function NoteText({ projectId, note, model, onOpen }) {
   const text = file.data?.content
   const html = useMemo(() => {
     const body = noteBody(text ?? '', note.title)
-    return body && body !== note.description ? DOMPurify.sanitize(MARKDOWN.parse(withNoteLinks(body, model)), TEXT_ONLY) : ''
+    if (!body || body === note.description) return ''
+    const page = DOMPurify.sanitize(MARKDOWN.parse(withNoteLinks(body, model)), TEXT_ONLY)
+    scrollWideTables(page)
+    return page.innerHTML
   }, [text, note.title, note.description, model])
   if (text == null) {
     return file.isError
@@ -195,7 +201,7 @@ function NoteText({ projectId, note, model, onOpen }) {
     }
   }
   if (!html) return note.description && note.type !== 'overview' ? null : <p className="notes__muted">Nothing here yet.</p>
-  return <div className="note-reader__text" onClick={follow} dangerouslySetInnerHTML={{ __html: html }} />
+  return <div className="file-document" onClick={follow} dangerouslySetInnerHTML={{ __html: html }} />
 }
 
 function NoteReader({ projectId, note, model, before, onBack, onOpen, onClose, canEdit, isUnsaved, renderEditor, onDiscuss }) {
@@ -213,11 +219,9 @@ function NoteReader({ projectId, note, model, before, onBack, onOpen, onClose, c
   useEffect(() => { scrollRef.current?.scrollTo(0, 0) }, [editing])
   if (!overlay.host) return null
   const hub = note.type !== 'note'
-  const color = note.color || 'var(--muted)'
   return createPortal(
     <div ref={layerRef} className={`note-reader ${overlay.layerClass}`} onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
       <section className="note-reader__panel" role="dialog" aria-modal="true" aria-label={note.title}>
-        <div className="note-reader__accent" style={{ background: color }} />
         <header className="note-reader__head">
           <button type="button" className="note-reader__icon" aria-label={before ? `Back to ${before.title}` : 'No previous note'} disabled={!before} onClick={onBack}><ArrowLeft aria-hidden="true" /></button>
           <div className="note-reader__title">
@@ -249,7 +253,7 @@ function NoteReader({ projectId, note, model, before, onBack, onOpen, onClose, c
         {(canEdit || onDiscuss) && <footer className="note-reader__foot">
           {editing ? view === 'text' && <Button variant="outline" onClick={() => setEditing(false)}>{unsaved ? 'Back to reading' : 'Done'}</Button>
             : canEdit && <Button variant="outline" onClick={() => { setView('text'); setEditing(true) }}>{unsaved ? 'Continue editing' : 'Edit'}</Button>}
-          {onDiscuss && <button type="button" className="note-reader__discuss" onClick={() => { onClose(); onDiscuss(note) }}><Chat aria-hidden="true" />Discuss in a new chat</button>}
+          {onDiscuss && <Button onClick={() => { onClose(); onDiscuss(note) }}><Chat aria-hidden="true" />Discuss in a new chat</Button>}
         </footer>}
       </section>
     </div>,

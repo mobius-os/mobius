@@ -476,6 +476,25 @@
 .chat__msg:focus { outline: none; }
 
 .chat__msg--user { align-items: flex-end; }
+/* A shared chat with more than one person: each person's message names its
+   author above the bubble, and someone else's sits on the left in an outlined
+   bubble (the reply side), so it never reads as one's own. */
+.chat__author {
+  max-width: min(85%, 75ch);
+  overflow: hidden;
+  padding: 0 4px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat__msg--user.chat__msg--others { align-items: flex-start; }
+.chat__msg--others .chat__text--user {
+  border-radius: 18px 18px 18px 5px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
 /* "Sending…" under a steered message. It takes no room, so the row keeps its
    height when the agent takes the message. */
 .chat__steer-status {
@@ -586,7 +605,7 @@
   height: auto;
   min-height: 28px;
 }
-.chat__msg-meta--start:has(> .chat__sources) > .chat__ts {
+.chat__msg-meta--start > .chat__ts:has(~ .chat__sources) {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -637,7 +656,8 @@
    transparent so a keyboard can reach it. Its line stays reserved, so
    revealing it moves nothing. */
 .chat__reply > .chat__msg-meta--start { visibility: inherit; }
-.chat__reply:has(:focus-visible) > .chat__msg-meta--start {
+.chat__reply-rows:has(:focus-visible) ~ .chat__msg-meta--start,
+.chat__msg-meta--start:has(:focus-visible, ~ .app-extras-reply :focus-visible) {
   opacity: 1;
   pointer-events: auto;
   transition-delay: 0s;
@@ -1267,10 +1287,10 @@
 .chat__text--assistant + .chat__text--assistant { margin-top: 0.75rem; }
 
 /* Lifecycle cards and the prose that follows are separate reading blocks. */
-/* An emptied fold part may sit between the two; it draws nothing, so the gap
-   holds across it unless something visible follows the card first. */
+/* An emptied fold part between the two draws nothing, so the gap holds across
+   it (MsgContent marks the ones with nothing visible since the card). */
 .chat__goal-history + .chat__text--assistant,
-.chat__goal-history ~ .chat__reply-fold-part:empty + .chat__text--assistant:not(.chat__goal-history ~ :not(.chat__reply-fold-part:empty) ~ .chat__text--assistant) {
+.chat__goal-history ~ .chat__reply-fold-part.chat__reply-fold-part--after-goal:empty + .chat__text.chat__text--assistant {
   margin-top: 16px;
 }
 
@@ -1341,8 +1361,8 @@
   list-style: none;
 }
 
-.chat__memory-list li + li,
-.chat__app-activity-list li + li {
+.chat__memory-list > li:not(:first-child),
+.chat__app-activity-list > li:not(:first-child) {
   border-block-start: 1px solid var(--border-light);
 }
 
@@ -2336,6 +2356,7 @@
 }
 
 .chat__activity-label {
+  position: relative; /* LabelSweep lies over it */
   /* No stretch: the calm label stays left-aligned rather than spreading across
      the row. The header button remains full-width. */
   flex: 0 1 auto;
@@ -2344,62 +2365,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted); /* CONTRACT: calm prose voice — regular UI font, NOT --mono; identifiers live in the expanded ToolBlock */
-}
-
-/* Liveness IS the label — a masked solid-text sweep (the sibling's chat-
-   polish contract, chatUiPolish.test.js). The base text stays normal muted
-   text; an aria-hidden overlay carries the SAME text in a brighter colour,
-   aligned exactly over the base (position:absolute; inset:0; NO transform),
-   and a bright band is slid across it by animating the MASK POSITION alone,
-   in ChatGPT's stepped cadence (~1s sweep at steps(48), then ~1.4s rest,
-   folded into one 2.4s loop). The earlier version translated the overlay
-   window AND its text so the two would cancel; in WebKit they did not,
-   painting a doubled/offset "Thinking" (owner report, 2026-07-17). With
-   NOTHING transformed the overlay can only sit over the base — a drifting
-   ghost is impossible — and because the text is solid (never transparent
-   fill) it can never blank either. */
-.chat__activity-label { position: relative; }
-.chat__activity-label-sweep { display: none; }
-
-@media (prefers-reduced-motion: no-preference) {
-  @supports ((-webkit-mask-image: linear-gradient(#000, #000)) or (mask-image: linear-gradient(#000, #000))) {
-    .chat__activity--running .chat__activity-label-sweep {
-      display: block;
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      white-space: nowrap;
-      overflow: hidden;
-      color: color-mix(in srgb, var(--text) 94%, var(--bg)); /* CONTRACT: the bright band colour over the muted base */
-      -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 32%, transparent 50%);
-      mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 32%, transparent 50%);
-      -webkit-mask-repeat: no-repeat;
-      mask-repeat: no-repeat;
-      -webkit-mask-size: 300% 100%;
-      mask-size: 300% 100%;
-      -webkit-mask-position: 120% 0;
-      mask-position: 120% 0;
-      animation: chat-cadenced-mask 2.4s steps(48, end) infinite;
-    }
-  }
-}
-
-@media (forced-colors: active) {
-  .chat__activity--running .chat__activity-label-sweep { display: none !important; }
-}
-
-/* The band crosses in the first ~42% of the cycle (~1s), then rests fully
-   OFF the text for the remainder (muted line, no visible band) before the
-   next pass. The end position (-50%) is past the point where the band clears
-   the right edge (~-40%, measured) — an earlier -20% left it parked bright on
-   the last glyphs through the whole rest, so the band appeared to "stay at the
-   finish then disappear" at the loop (owner report, 2026-07-17). Both endpoints
-   now sit off the glyphs, so the loop's snap is invisible. Only mask-position
-   animates. */
-@keyframes chat-cadenced-mask {
-  0% { -webkit-mask-position: 120% 0; mask-position: 120% 0; }
-  42% { -webkit-mask-position: -50% 0; mask-position: -50% 0; }
-  100% { -webkit-mask-position: -50% 0; mask-position: -50% 0; }
 }
 
 /* A quiet rail makes the expanded parent/child hierarchy scannable. */
@@ -2511,12 +2476,13 @@
 /* Alone in its row, the next row's own space separates it from the answer. */
 .chat__reply-rows > :not(:last-child) .chat__reply-lead:not(:has(~ :not(:empty))) { margin-bottom: 0; }
 .chat__reply-fold-part { align-self: stretch; min-width: 0; }
-.chat__text ~ .chat__reply-fold-part:not(:empty),
-.chat__reply-fold-part:not(:empty) + .chat__text--assistant {
+.chat__text ~ .chat__reply-fold-part--kept,
+.chat__reply-fold-part--kept + .chat__text--assistant {
   margin-top: var(--activity-block-gap, 8px);
 }
-:is(.chat__text, .chat__reply-fold-part:not(:empty)) ~ .chat__reply-fold-part:empty + .chat__text--assistant { margin-top: 0.75rem; }
-.chat__reply-fold-part:not(:empty) ~ .chat__reply-fold-part:not(:empty) { margin-top: var(--activity-row-gap, 4px); }
+.chat__text ~ .chat__reply-fold-part:empty + .chat__text--assistant,
+.chat__reply-fold-part--kept ~ .chat__reply-fold-part:empty + .chat__text--assistant { margin-top: 0.75rem; }
+.chat__reply-fold-part--kept ~ .chat__reply-fold-part--kept { margin-top: var(--activity-row-gap, 4px); }
 .chat__reply-fold-body {
   list-style: none;
   margin: 0;
@@ -2525,7 +2491,7 @@
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 .chat__reply-fold-body[hidden] { display: none; }
-.chat__reply-fold-body > li + li { margin-top: var(--activity-row-gap, 4px); }
+.chat__reply-fold-body > li:not(:first-child) { margin-top: var(--activity-row-gap, 4px); }
 .chat__reply-fold-body .chat__tools { padding-left: 0; }
 /* What the agent said on the way reads as a quiet note, not as the answer:
    the size of the step rows around it. */
@@ -2750,7 +2716,7 @@
    as Goal history. Markers opening an answer, standalone rows and compaction
    cards (nested in .chat__tools) keep their existing spacing; the answer cause
    already owns the gap below it. */
-.chat__markdown-copy-surface > :not(.chat__answer-cause, .chat__reply-lead:empty) + .chat__marker { margin-top: 10px; }
+.chat__markdown-copy-surface > .chat__marker:not(:first-child, .chat__answer-cause + .chat__marker, .chat__reply-lead:empty + .chat__marker) { margin-top: 10px; }
 .chat__recovery-events { list-style: none; margin: 0; padding: 0; }
 .chat__recovery-events li {
   display: flex;
@@ -3654,7 +3620,7 @@
 .chat__question-nudge:active,
 .chat__resume-nudge:active { transform: scale(0.96); }
 
-.chat__offscreen-nudges > button + button { margin-top: 8px; }
+.chat__offscreen-nudges > button:not(:first-child) { margin-top: 8px; }
 
 /* Jump-to-latest: a round control floating in the same slot above the
    composer, shown once the reader has scrolled away from the physical tail
@@ -5965,6 +5931,22 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex: 1;
   min-width: 0;
 }
+/* Someone else's queued message in a shared chat names them first. */
+.queued__summary:has(.queued__author) {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+.queued__author {
+  flex: 0 1 auto;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queued__summary:has(.queued__author) .queued__text { flex: 1; min-width: 0; }
 /* A steered message's row has the text alone (SteerSending). */
 .queued--sending .queued__text { flex: 1; min-width: 0; }
 
@@ -6492,6 +6474,8 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   gap: 8px;
   min-height: 32px;
 }
+/* The switch's place while its code downloads. */
+.chat__retry-switch-space { width: 36px; }
 /* The label fills the row, so a tap anywhere on its height toggles the
    switch; it is not focusable, so the switch stays the one tab stop. */
 .chat__retry-auto > label {

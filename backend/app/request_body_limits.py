@@ -122,6 +122,10 @@ BODY_RULES: tuple[BodyRule, ...] = (
   _rule(r"^/api/model-relay/"),
   _rule(r"^/api/remote-projects/[^/]+"),
   _rule(r"^/api/remote-project-chats/[^/]+/[^/]+/"),
+  # A shared chat's upload relayed to the Möbius that holds it: the same
+  # limit as that host's own upload route. The relay checks its key before
+  # it reads the body; every other relayed call keeps the default.
+  _rule(r"^/api/chat-invites/[^/]+/[^/]+/chats/[^/]+/uploads$", methods=("POST",)),
 )
 
 _DEFAULT_RULE = _rule(r"", DEFAULT_BODY_BYTES)

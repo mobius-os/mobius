@@ -734,7 +734,7 @@ export function checklistEntry(props) {
       </div>
       <div className="owner-requests__check-body">
         {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
-        {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
+        {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{contextText(request)}</div>}
         <div className="owner-requests__check-foot">
           {requestChanges(request)}
           {requestLinks(links, onInternalNav)}
@@ -753,6 +753,16 @@ export function checklistEntry(props) {
       </div>
     </>
   )
+}
+
+/** The context as drawn. One the platform wrote whole states a fact a line, so
+ * each line hangs: where a long one wraps, its rest stays indented and cannot
+ * pass for a line of its own. */
+function contextText({ context, whole }) {
+  if (!whole) return context
+  return context.split('\n').map((line, index, lines) => (
+    <span key={index} className="owner-requests__fact">{index < lines.length - 1 ? `${line}\n` : line}</span>
+  ))
 }
 
 /** How much a GitHub approval changes: files, then lines added and removed. */
@@ -812,7 +822,7 @@ export function answerEntry({
     <>
       {!nested && entryHead(entry)}
       {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} /></div>}
-      {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
+      {!nested && request.context && <div className="owner-requests__context">{contextText(request)}</div>}
       {!nested && requestChanges(request)}
       {!nested && requestLinks(links, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,

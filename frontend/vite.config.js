@@ -236,9 +236,9 @@ export default defineConfig({
             },
             // Small modules that several first-paint chunks share with lazy
             // ones: how peer notes read (PeerNoteBody and its card model),
-            // the model providers, the switch and a few icons. Left alone,
-            // each became its own tiny first-paint chunk; grouped, they share
-            // one, so the shell's first download stays within its budget
+            // the model providers and a few icons. Left alone, each became
+            // its own tiny first-paint chunk; grouped, they share one, so the
+            // shell's first download stays within its budget
             // (scripts/check-bundle-budget.mjs). List only modules the first
             // paint already loads: anything else here would join it.
             {
@@ -248,7 +248,6 @@ export default defineConfig({
                 'src/components/ChatView/peerMessageCard\\.js',
                 'src/components/ui/modelEfforts\\.js',
                 'src/lib/modelCatalog\\.js',
-                'apps-sdk-ui/dist/es/components/Switch/.*',
                 'apps-sdk-ui/dist/es/components/Icon/svg/(?:ArrowRotateCw|ArrowUp|ChatTemporary|CheckCircle|Download|Warning|X)\\.js',
               ].join('|').replaceAll('/', '[\\\\/]')})$`),
             },

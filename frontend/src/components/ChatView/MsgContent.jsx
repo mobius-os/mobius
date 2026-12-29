@@ -1,4 +1,4 @@
-import { Fragment, memo, useMemo } from 'react'
+import { Fragment, memo, useContext, useMemo } from 'react'
 import { useGeneratedFiles } from './hooks/useGeneratedFiles.js'
 import { usePositionedPeerNotes } from './peerTimelineContext.js'
 import {
@@ -18,7 +18,7 @@ import {
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity } from './activityGrouping.js'
+import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity, listsInReplyLine } from './activityGrouping.js'
 import QuestionCard from './QuestionCard.jsx'
 import LazyKeyQuestionCard from './LazyKeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
@@ -59,7 +59,15 @@ import GoalHistoryCard from './GoalHistoryCard.jsx'
 import WaitHistoryCard from './WaitHistoryCard.jsx'
 import { waitWokeItsAnswer } from './waitHistory.js'
 import HelperResultCard from './HelperResultCard.jsx'
+import { ChatGuestContext } from './chatGuestContext.js'
 
+
+// Whether only the chat's owner may answer this card: a sealed secret, a key,
+// or a connected service's approval (`owner_only`, set by the server).
+function ownerOnlyBlock(block) {
+  return !!(block.secure_input || block.key_request
+    || block.questions?.some(question => question.owner_only))
+}
 
 // Answerability is a function of the block + its position + live hint; a
 // legacy Restart card is history and never answerable (questionCardOpen).
@@ -291,6 +299,9 @@ function MsgContentInner({
   // active thinking timer; it never selects a different component tree.
   isActiveAnswer = false,
   isStreaming = false,
+  // The reply this row belongs to is still running. AssistantReply passes it
+  // to every row; isStreaming is only the row the turn is writing.
+  replyStreaming = isStreaming,
   // Set of questionKey strings currently live in streamItems. When
   // non-null, any question block whose key appears here is already
   // rendered by the streaming <li> and should be suppressed to prevent
@@ -306,6 +317,7 @@ function MsgContentInner({
   // The slot at the top of a reply's first row that holds that block.
   lead,
 }) {
+  const guest = useContext(ChatGuestContext)
   const positionedNotes = usePositionedPeerNotes(activityMessageId || msg.id)
   // One identity per message while its files are unchanged: open image
   // previews and document cards derive from this list. It holds every
@@ -417,7 +429,7 @@ function MsgContentInner({
     )
     const folds = item => item.reply_folded || foldsIntoReplyLine(item)
     const finalEntries = mergeAdjacentCompactActivityEntries(
-      foldPart === 'work' ? operationEntries.filter(({ item }) => folds(item)) : operationEntries,
+      foldPart === 'work' ? operationEntries.filter(({ item }) => listsInReplyLine(item)) : operationEntries,
       { folding: !!foldPart },
     )
     // The rendered tail's entry idx — the anchor for "is this block the tail"
@@ -547,6 +559,7 @@ function MsgContentInner({
                   text={text}
                   markdownRange={block.markdown_range}
                   isStreaming={block.reply_live_text || (isStreaming && i === lastEntryIdx)}
+                  replyStreaming={replyStreaming}
                   renderFraction={block._coldRenderFraction}
                   onInternalNav={onInternalNav}
                   mediaDimensions={msg.media_dimensions}
@@ -598,15 +611,19 @@ function MsgContentInner({
         // tool/subagent output or a terminal error; openness is identity, not
         // tail position. blockAnswerable scopes to isLastMsg + the live id, and
         // the backend agrees via app.chat.open_question_id.
-        const answerable = !!(
+        const offered = !!(
           onQuestionAnswer && isQuestionAnswerable?.(block)
         )
+        // A shared chat's guest answers the agent's questions; what only the
+        // owner may answer is shown to them, never offered.
+        const ownersToAnswer = offered && guest && ownerOnlyBlock(block)
+        const answerable = offered && !ownersToAnswer
         if (block.secure_input) {
           return (
             <div key={assistantBlockKey(block, i)} className="chat__owner-card" ref={answerable ? pendingQuestionRef : undefined}>
               <SecureInputCard
                 chatId={chatId}
-                interactive={answerable}
+                interactive={offered}
                 block={{
                   ...block.secure_input,
                   request_id: block.question_id,
@@ -640,6 +657,7 @@ function MsgContentInner({
               onPrepareAnswer={answerable ? onQuestionSubmitIntent : undefined}
               onCancelAnswer={answerable ? onQuestionSubmitCancel : undefined}
               disabled={!answerable && !answers}
+              ownersToAnswer={ownersToAnswer}
               pendingCardRef={answerable ? pendingQuestionRef : undefined}
             />
           </div>
@@ -875,16 +893,29 @@ function MsgContentInner({
         </MarkdownCopySurface>
       )
     }
+    // Whether a goal card is still the last thing drawn: its gap to the text
+    // after it holds across the empty slots between them.
+    let afterGoal = false
     // A folded node leaves an empty slot, so a reader's place in the row, saved
     // by position, still names the same thing after the work folds. What stays
     // of a run (failed service calls) shows there, each in its own words: a
     // summary of several would not say they failed.
     const renderRest = (node, nodeIdx) => {
-      if (!node.group && !folds(node.single.item)) return renderNode(node, nodeIdx)
+      if (!node.group && !folds(node.single.item)) {
+        const drawn = renderNode(node, nodeIdx)
+        if (drawn) afterGoal = node.single.item.type === 'goal_history'
+        return drawn
+      }
       const entries = node.group || [node.single]
+      const staying = entries.filter(entry => !folds(entry.item))
+      const emptyAfterGoal = afterGoal && !staying.length
+      afterGoal = emptyAfterGoal && !stepAttachments(node).length
       return (
-        <div key={assistantBlockKey(entries[0].item, entries[0].idx)} className="chat__reply-fold-part">
-          {entries.filter(entry => !folds(entry.item)).map(entry => renderGroup([entry], false))}
+        <div
+          key={assistantBlockKey(entries[0].item, entries[0].idx)}
+          className={`chat__reply-fold-part${staying.length ? ' chat__reply-fold-part--kept' : emptyAfterGoal ? ' chat__reply-fold-part--after-goal' : ''}`}
+        >
+          {staying.map(entry => renderGroup([entry], false))}
         </div>
       )
     }
@@ -925,6 +956,7 @@ function MsgContentInner({
                 text={text}
                 markdownRange={msg.markdown_range}
                 isStreaming={isStreaming}
+                replyStreaming={replyStreaming}
                 onInternalNav={onInternalNav}
                 mediaDimensions={msg.media_dimensions}
                 allowAppBlocks
@@ -1001,6 +1033,7 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.resumeCardRef === next.resumeCardRef
     && prev.isActiveAnswer === next.isActiveAnswer
     && prev.isStreaming === next.isStreaming
+    && prev.replyStreaming === next.replyStreaming
     // suppressedQuestionKeys is a Set (new reference each render) or null.
     // Compare by size + content when both are Sets; treat null vs Set as unequal.
     // This is intentionally conservative — a false inequality triggers a

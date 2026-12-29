@@ -14,21 +14,7 @@ const shellLocation = { origin: 'http://localhost', href: 'http://localhost/shel
 globalThis.window = { location: shellLocation, innerHeight: 800 }
 globalThis.location = shellLocation
 
-// Server rendering has no DOM for DOMPurify. The image hrefs here are plain
-// paths, so an identity sanitizer exercises the same URL checks.
-const domPurifyStub = {
-  name: 'dompurify-ssr-stub',
-  enforce: 'pre',
-  resolveId: id => (id === 'dompurify' ? '\0dompurify-stub' : null),
-  load: id => (id === '\0dompurify-stub'
-    ? 'export default { sanitize: value => String(value) }'
-    : null),
-}
-
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [domPurifyStub],
-})
+const vite = await createSsrRenderServer()
 const { default: MsgContent } = await vite.ssrLoadModule(
   '/src/components/ChatView/MsgContent.jsx',
 )

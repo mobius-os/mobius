@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import re
-import json
 from contextlib import AsyncExitStack
-from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -279,9 +277,9 @@ async def submit_or_attach(
   selection = providers.snapshot_chat_agent_settings(
     get_settings().data_dir,
     body.provider,
-    model=body.model or providers.DEFAULT_MODELS.get(body.provider),
+    model=body.model or providers.default_model(body.provider),
     effort=body.effort or providers.DEFAULT_EFFORT,
-    fallback_model=providers.DEFAULT_MODELS.get(body.provider),
+    fallback_model=providers.default_model(body.provider),
   )
   if selection is None:
     raise HTTPException(
@@ -405,8 +403,8 @@ async def delegation_capabilities(
 ):
   """Read-only helper preferences and registry, confined to the caller.
 
-  A live Subagents installation is optional configuration, not delegation
-  authority. Genuine app-owned children still require their live owner app.
+  ``helpers`` is the owner's Settings choice per provider: configuration, not
+  delegation authority. App-owned children still require their live owner app.
   """
   if principal.delegation_id is not None:
     delegation = db.query(models.Delegation).filter(
@@ -426,20 +424,6 @@ async def delegation_capabilities(
     principal.scope != "owner" or principal.app_id is not None
   ):
     raise HTTPException(status_code=403, detail="Owner agent or delegated child required.")
-  app = db.query(models.App).filter(
-    models.App.slug == "subagents", models.App.deleted_at.is_(None),
-  ).first()
-
-  def read_json(name: str) -> dict:
-    if app is None:
-      return {}
-    path = Path(get_settings().data_dir) / "apps" / str(app.id) / name
-    try:
-      value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-      return {}
-    return value if isinstance(value, dict) else {}
-
   connections = {}
   # check_auth may be a broker round trip (Möbius); keep it off the loop.
   for provider_id, provider in list(providers.PROVIDERS.items()):
@@ -460,25 +444,16 @@ async def delegation_capabilities(
     ]
     for provider_id, entries in registry.items()
   }
-  aliases: dict[str, dict[str, list[str]]] = {}
-  if app is not None and app.source_dir:
-    try:
-      catalog = json.loads((Path(app.source_dir) / "models.json").read_text(encoding="utf-8"))
-      for provider_id, spec in (catalog.get("providers") or {}).items():
-        aliases[provider_id] = {
-          row["id"]: row.get("aliases", [])
-          for row in spec.get("models", []) if isinstance(row, dict) and row.get("id")
-        }
-    except (OSError, ValueError, AttributeError, TypeError):
-      pass
   return {
-    "app_id": app.id if app is not None else None,
-    "config": read_json("config.json"),
-    "runtime": read_json("status.json"),
+    "helpers": await run_in_threadpool(
+      providers.helper_agent_settings, get_settings().data_dir,
+    ),
     "connections": connections,
     "models": models_by_provider,
-    "aliases": aliases,
-    "defaults": {**providers.DEFAULT_MODELS, "mobius": snapshot["default"]},
+    "defaults": {
+      **{pid: providers.default_model(pid) for pid in providers.DEFAULT_MODELS},
+      "mobius": snapshot["default"],
+    },
     "replacements": {"mobius": snapshot["replacements"]},
   }
 

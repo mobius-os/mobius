@@ -328,171 +328,35 @@ if [ -z "${CHROME_BIN:-}" ] && [ -r /app/agent-browser-config.json ]; then
   fi
 fi
 
-# Whether this command runs tests: a test script, or exec/x running
-# `node --test` directly (the platform update's local change tests). The same
-# rule as heavy_test_admission.npm_runs_tests; a test runs both on one list.
-npm_runs_tests() {
-  local arg
-  case "${1:-}" in
-    test|t|tst) return 0 ;;
-    run|run-script|rum|urn)
-      shift
-      for arg in "$@"; do
-        case "$arg" in
-          -*) ;;
-          test|test:*) return 0 ;;
-          *) return 1 ;;
-        esac
-      done
-      return 1
-      ;;
-    exec|x)
-      shift
-      local -a command=("$@")
-      for arg in "${!command[@]}"; do
-        if [ "${command[$arg]}" = "--" ]; then
-          command=("${command[@]:$((arg + 1))}")
-          break
-        fi
-      done
-      [ "${command[0]:-}" = node ] || return 1
-      for arg in "${command[@]}"; do
-        [ "$arg" != "--test" ] || return 0
-      done
-      return 1
-      ;;
-  esac
-  return 1
-}
-
-# Whether a test run would load a mounted browser test, read from what it
-# runs: frontend/package.json's scripts (with their pre/post scripts and the
-# scripts they `npm run`), and the test files given. A `node --test` with a
-# `$(...)` listing, a glob or extended glob (Node expands both) or no file
-# that exists (Node then runs its default set; an option's value such as
-# --test-name-pattern's is no file) may load any test; with files, only those
-# that reach @playwright/test through their relative imports. A plain `node
-# script` counts when its source runs `--test` (the lib shard runner); a
-# check script such as test:structure does not. Prints yes or no; a script
-# or command it cannot read counts as yes, and beside a file that exists, one
-# that does not counts as no (node --test fails on it anyway).
-read -r -d '' RUN_MOUNTS_PAGES_JS <<'JS'
-const { existsSync, readFileSync } = await import('node:fs')
-const { dirname, resolve } = await import('node:path')
-const read = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
-const scripts = JSON.parse(read('package.json') || '{}').scripts || {}
-const reachesBrowser = (file, seen = new Set()) => {
-  for (const path of [file, `${file}.js`, `${file}.mjs`, `${file}/index.js`]) {
-    const source = read(path)
-    if (source === null) continue
-    if (seen.has(resolve(path))) return false
-    seen.add(resolve(path))
-    for (const [, spec] of source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*['"]([^'"]+)['"]/g)) {
-      if (spec === '@playwright/test') return true
-      if (spec.startsWith('.') && reachesBrowser(resolve(dirname(path), spec), seen)) return true
-    }
-    return false
-  }
-  return false
-}
-const nodeRun = (words, extra) => {
-  const operands = [...words.slice(1), ...extra].filter(word => word && !word.startsWith('-'))
-  if (!words.includes('--test')) return /--test\b/.test(read(operands[0] || '') || '')
-  if (words.some(word => word.startsWith('$(')) || !operands.length) return true
-  // Node expands a glob operand itself, so it may name any test file.
-  if (operands.some(file => /[*?[{(]/.test(file))) return true
-  if (!operands.some(file => existsSync(resolve(file)))) return true
-  return operands.some(file => reachesBrowser(resolve(file)))
-}
-const scriptRuns = (name, extra, depth = 0) => {
-  const command = scripts[name]
-  if (typeof command !== 'string' || depth > 20) return true
-  if ([`pre${name}`, `post${name}`].some(hook => hook in scripts && scriptRuns(hook, [], depth + 1))) return true
-  return command.split(/&&|\|\||[;|]/).some(segment => {
-    const words = segment.trim().split(/\s+/).filter(word => word && !/^\w+=/.test(word))
-    if (!words.length) return false
-    if (words[0] === 'node') return nodeRun(words, extra)
-    if (words[0] === 'npm' && ['run', 'run-script'].includes(words[1])) {
-      const target = words.slice(2).find(word => !word.startsWith('-'))
-      return !target || scriptRuns(target, [], depth + 1)
-    }
-    return true
-  })
-}
-const [verb, ...rest] = process.argv.slice(1)
-const named = rest.findIndex(word => !word.startsWith('-'))
-const command = rest.includes('--') ? rest.slice(rest.indexOf('--') + 1) : rest
-const mounts = ['test', 't', 'tst'].includes(verb) ? scriptRuns('test', [])
-  : ['exec', 'x'].includes(verb) ? command[0] !== 'node' || nodeRun(command, [])
-  : named < 0 || scriptRuns(rest[named], rest.slice(named + 1))
-console.log(mounts ? 'yes' : 'no')
-JS
-run_mounts_pages() {
-  local answer
-  answer="$(cd "$FRONTEND" && node --input-type=module -e "$RUN_MOUNTS_PAGES_JS" "$@" 2>/dev/null)" || answer=yes
-  [ "$answer" != no ]
-}
-
 # Mounted browser tests import @playwright/test from frontend/, which Node
-# resolves up to the repository root's node_modules; when the package or its
-# Chromium is missing they skip and the suite still reports ok. Prints ready,
-# no-package, or no-browser <path>.
-browser_test_status() {
-  (cd "$FRONTEND" && node --input-type=module -e '
-    let chromium
-    try { ({ chromium } = await import("@playwright/test")) } catch { console.log("no-package"); process.exit(0) }
-    const path = process.env.CHROME_BIN || chromium.executablePath()
-    const { accessSync, constants } = await import("node:fs")
-    try { accessSync(path, constants.X_OK); console.log("ready") } catch { console.log(`no-browser ${path}`) }
-  ' 2>/dev/null) || echo "no-package"
-}
-
-if npm_runs_tests "$@" && run_mounts_pages "$@"; then
-  browser_status="$(browser_test_status)"
-  # A caller that reports skipped tests itself (the updater's local change
-  # comparison sets MOBIUS_TEST_SKIPS_REPORTED=1) runs as it is: it is never
-  # refused, and borrows no install, so it never starts Chromium.
-  skips_reported=""
-  [ "${MOBIUS_TEST_SKIPS_REPORTED:-}" = 1 ] && skips_reported=1
-  # A checkout outside the main one (a worktree, the update's merge copy)
-  # borrows the root install the way frontend/node_modules is borrowed above:
-  # same lock, proven install, same before/after proof.
-  browser_installed_in=""
-  if [ "$browser_status" = no-package ] && [ -z "$skips_reported" ]; then
-    find_exact_lock_install "$ROOT" @playwright/test
-    browser_installed_in="$install_seen_in"
-    if [ -n "$exact_lock_install" ] && [ ! -e "$ROOT/node_modules" ] && [ ! -L "$ROOT/node_modules" ] \
+# resolves up to the repository root's node_modules, and skip without it or its
+# Chromium. MOBIUS_REQUIRE_BROWSER_TESTS makes each of them fail instead
+# (frontend/src/lib/__tests__/chromium.mjs). A checkout outside the main one (a
+# worktree, the update's merge copy) borrows the root install the way
+# frontend/node_modules is borrowed above. A caller that reports skipped tests
+# itself (the updater's local change comparison sets
+# MOBIUS_TEST_SKIPS_REPORTED=1) gets neither. Without a readable answer from
+# the admission tool a command counts as a test run.
+if [ "${MOBIUS_TEST_SKIPS_REPORTED:-}" != 1 ] \
+    && [ "$(python3 "$admission_tool" npm-runs-tests -- "$@" 2>/dev/null)" != no ]; then
+  export MOBIUS_REQUIRE_BROWSER_TESTS=1
+  # Asked with import, as the tests do: require would also search NODE_PATH.
+  if ! (cd "$FRONTEND" && node -e 'import("@playwright/test").catch(() => process.exit(1))') 2>/dev/null; then
+    if find_exact_lock_install "$ROOT" @playwright/test \
+        && [ ! -e "$ROOT/node_modules" ] && [ ! -L "$ROOT/node_modules" ] \
         && lend_modules root_borrowed "$ROOT/node_modules" "$exact_lock_install"; then
       echo "wt-npm: borrowing the browser-test package from $(dirname "$exact_lock_install")" >&2
       record_dependency_proof root_borrowed "$ROOT"
-      browser_status="$(browser_test_status)"
+    elif [ -z "$install_seen_in" ]; then
+      # The image does not ship the package. With no install on this machine,
+      # failing would block every test run.
+      unset MOBIUS_REQUIRE_BROWSER_TESTS
+      echo "wt-npm: WARNING: @playwright/test is not installed in any checkout, so mounted" >&2
+      echo "  browser tests will be SKIPPED, not run; install it with: (cd \"$ROOT\" && npm ci)" >&2
+    else
+      echo "wt-npm: this checkout cannot use the @playwright/test installed in $install_seen_in, so" >&2
+      echo "  mounted browser tests cannot run; install it with: (cd \"$ROOT\" && npm ci)" >&2
     fi
-  fi
-  if [ "$browser_status" != ready ] && [ -n "$skips_reported" ]; then
-    echo "wt-npm: mounted browser tests will be skipped; this caller reports skipped tests itself" >&2
-  else
-    case "$browser_status" in
-      ready) ;;
-      no-browser*)
-        echo "wt-npm: mounted browser tests would be skipped: no Chromium at ${browser_status#no-browser }" >&2
-        echo "  set CHROME_BIN to an executable Chromium, or run: (cd \"$ROOT\" && npx playwright install chromium)" >&2
-        exit 6
-        ;;
-      *)
-        if [ -n "$browser_installed_in" ]; then
-          echo "wt-npm: mounted browser tests would be skipped: this checkout cannot use @playwright/test" >&2
-          echo "  it is installed in $browser_installed_in, but $ROOT/node_modules is in the way, or no" >&2
-          echo "  checkout has an install built from this package-lock.json; install it here with:" >&2
-          echo "  (cd \"$ROOT\" && npm ci)" >&2
-          echo "  install check in $browser_installed_in: $(mobius_frontend_deps_status "$browser_installed_in")" >&2
-          exit 6
-        fi
-        # Not installed in any checkout (the image does not ship it): nothing
-        # here can run these tests, and refusing would block every test run.
-        echo "wt-npm: WARNING: @playwright/test is not installed in any checkout, so mounted" >&2
-        echo "  browser tests will be SKIPPED, not run; install it with: (cd \"$ROOT\" && npm ci)" >&2
-        ;;
-    esac
   fi
 fi
 

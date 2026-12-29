@@ -15,6 +15,7 @@ import { cidOf } from './messageIdentity.js'
 import { queuedHint, queuedHintMatters } from './queuedHint.js'
 import { queuedFilesLabel, queuedPreview } from './queuedPreview.js'
 import { RowDismissButton } from './RowDismissButton.jsx'
+import { OWNER_VIEWER, queuedAuthorship } from './chatPeople.js'
 
 // Whether the row's own width cuts its one line short. Only the browser knows:
 // it depends on the screen, the font and the buttons beside it. Returns the ref
@@ -39,9 +40,14 @@ function useCutShort(text) {
    width; the line then offers to close it in the same place. */
 function QueuedRow({
   msg, chatId, number, single, hint, inComposer, inComposerSaving, onStopEditing,
-  steerActive, steerBusy, onSteerOne, onRetry, onEditInComposer, onCancel,
+  steerActive: steerOffered, steerBusy, onSteerOne, onRetry, onEditInComposer, onCancel, viewer,
 }) {
   const [open, setOpen] = useState(false)
+  // In a shared chat: whose row this is, and whether this viewer may change it.
+  const { label: author, mayEdit, mayCancel } = queuedAuthorship(msg, viewer)
+  // A guest never sends queued rows into the running turn (the server
+  // refuses their force-steer); the owner may send any row now.
+  const steerActive = steerOffered && viewer?.role !== 'guest'
   const key = cidOf(msg)
   const text = stripAugmentation(msg.content || '')
   const { preview, multiline } = queuedPreview(text)
@@ -84,6 +90,7 @@ function QueuedRow({
           {single && <span className="chat__sr-only">{hint}: </span>}
           {(!filesOnly || rejected) && (
             <span className="queued__summary">
+              {author && <span className="queued__author">{author}</span>}
               {text && <span ref={textRef} className={`queued__text${open && moreText ? ' queued__text--repeated' : ''}`}>{preview}</span>}
               {rejected && <span className="queued__rejection" role="status">
                 Send rejected. Your message is kept here.
@@ -160,7 +167,7 @@ function QueuedRow({
           >
             {inComposerSaving ? 'Saving…' : 'Stop editing'}
           </button>
-        ) : (
+        ) : mayEdit && (
           <button
             type="button"
             className="queued__action queued__edit"
@@ -175,14 +182,14 @@ function QueuedRow({
             <Pencil width={15} height={15} aria-hidden="true" />
           </button>
         )}
-        <RowDismissButton
+        {mayCancel && <RowDismissButton
           label={rejected ? 'Discard local copy of this message' : 'Cancel queued message'}
           confirmLabel={rejected ? 'Confirm discard local copy' : 'Confirm cancel queued message'}
           resetKey={`${key}:${rejected ? 'discard' : 'cancel'}`}
           onConfirm={() => onCancel?.(key)}
           className="queued__action queued__cancel"
           iconSize={15}
-        />
+        />}
       </div>
     </div>
   )
@@ -212,7 +219,7 @@ export default function QueuedMessages({
   items, chatId, onCancel, onEditInComposer, inComposerCid = null, inComposerSaving = false, onStopEditing,
   onRetry, onSteerOne,
   steerActive, steerBusy = false, turnActive = false, online = true,
-  restarting = false, onSendHeld, sharedGuest = false,
+  restarting = false, onSendHeld, sharedGuest = false, viewer = OWNER_VIEWER,
 }) {
   const [collapsed, setCollapsed] = useState(false)
   const [keptCid, setKeptCid] = useState(null)
@@ -245,13 +252,12 @@ export default function QueuedMessages({
     key={cidOf(msg)} msg={msg} chatId={chatId} number={index + 1} single={single} hint={hint}
     inComposer={inComposerCid === cidOf(msg)} inComposerSaving={inComposerSaving} onStopEditing={onStopEditing}
     steerActive={steerActive} steerBusy={steerBusy} onSteerOne={onSteerOne}
-    onRetry={onRetry} onEditInComposer={onEditInComposer} onCancel={onCancel}
+    onRetry={onRetry} onEditInComposer={onEditInComposer} onCancel={onCancel} viewer={viewer}
   />))
 
   return (
     <div
       className={`queued${single ? ' queued--single' : ''}`}
-      data-needs-owner={rejectedCount ? '' : undefined}
       role="list"
       aria-label="Queued messages"
     >

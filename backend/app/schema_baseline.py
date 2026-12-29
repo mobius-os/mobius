@@ -8,6 +8,8 @@ SQLAlchemy cannot express lives here, as SQLite DDL:
 * the triggers that keep those entries current for every writer and remove a
   deleted chat's transcript-derived rows (``chats_deleted``; connections never
   enforce foreign keys);
+* the triggers that keep each helper's newest run on its row
+  (``Delegation.latest_run_id``) for every writer;
 * the triggers that refuse an app without a slug and source directory, and a
   connector without a capability identity.
 
@@ -101,6 +103,23 @@ IDENTITY_TRIGGERS = {
     "SELECT RAISE(ABORT, 'connectors require capability_id'); END",
 }
 
+_HELPER_NEWEST_RUN = (
+  "UPDATE delegations SET latest_run_id = ("
+  "SELECT id FROM chat_runs WHERE chat_runs.chat_id = delegations.child_chat_id "
+  "ORDER BY started_at DESC, id DESC LIMIT 1)"
+)
+HELPER_TRIGGERS = {
+  "chat_runs_latest_ai":
+    f"AFTER INSERT ON chat_runs BEGIN {_HELPER_NEWEST_RUN} WHERE child_chat_id = NEW.chat_id; END",
+  "chat_runs_latest_au":
+    f"AFTER UPDATE OF started_at ON chat_runs BEGIN {_HELPER_NEWEST_RUN} "
+    "WHERE child_chat_id = NEW.chat_id; END",
+  "chat_runs_latest_ad":
+    f"AFTER DELETE ON chat_runs BEGIN {_HELPER_NEWEST_RUN} WHERE child_chat_id = OLD.chat_id; END",
+  "delegations_latest_ai":
+    f"AFTER INSERT ON delegations BEGIN {_HELPER_NEWEST_RUN} WHERE id = NEW.id; END",
+}
+
 # Triggers of the transcript storage that 0087/0123 retired. A first start of
 # an older version cut off between those two leaves them behind; their tables
 # are left alone (nothing reads them).
@@ -121,7 +140,7 @@ def install_baseline(conn) -> None:
   # Always the current body: an interrupted older first start may have left
   # one that also names its retired tables.
   conn.exec_driver_sql("DROP TRIGGER IF EXISTS chats_deleted")
-  for name, body in {**TRANSCRIPT_TRIGGERS, **IDENTITY_TRIGGERS}.items():
+  for name, body in {**TRANSCRIPT_TRIGGERS, **IDENTITY_TRIGGERS, **HELPER_TRIGGERS}.items():
     conn.exec_driver_sql(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
 
 

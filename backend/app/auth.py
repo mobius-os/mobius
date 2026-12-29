@@ -355,6 +355,34 @@ def create_project_collaborator_token(
   )
 
 
+CHAT_GUEST_SCOPE = "chat_guest"
+CHAT_GUEST_TTL = timedelta(days=30)
+
+
+def create_chat_guest_token(
+  *,
+  owner_username: str,
+  owner_epoch: int,
+  chat_id: str,
+  member_id: str,
+  expires_delta: timedelta = CHAT_GUEST_TTL,
+) -> str:
+  """Mint a shared chat guest's pass: it only mints that guest's short
+  embedded sessions of that one chat (``routes/chat_shares``). Every other
+  resolver refuses its scope; removal, deletion and the owner's sign-out
+  everywhere end it."""
+  return create_access_token(
+    {
+      "sub": owner_username,
+      "scope": CHAT_GUEST_SCOPE,
+      "chat_id": chat_id,
+      "chat_member": member_id,
+    },
+    expires_delta=expires_delta,
+    token_epoch=owner_epoch,
+  )
+
+
 def create_shared_app_collaborator_token(
   *,
   owner_username: str,

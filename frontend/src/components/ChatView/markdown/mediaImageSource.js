@@ -12,6 +12,12 @@ export function getMediaChatId(src) {
   return match ? match[1] : null
 }
 
+// A public chat's picture (routes/chat_public.py). Its address alone opens it,
+// so it needs no token and is never given one.
+export function isPublicChatMedia(path) {
+  return /\/api\/public-chats\/[^/]+\/media\/[^/]+$/.test(path)
+}
+
 // A plain link to this instance's chat media needs the signed-in viewer: a new
 // tab has no credential. Never treat a lookalike path on another origin, a URL
 // that carries its own query or fragment, or another API resource as one.

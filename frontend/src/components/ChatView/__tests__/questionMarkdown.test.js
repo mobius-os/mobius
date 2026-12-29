@@ -8,11 +8,7 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 // No DOM in SSR: these fixtures exercise formatting, not DOM sanitization.
 globalThis.window = { location: new URL('https://mobius.test/shell/') }
 globalThis.location = window.location
-const vite = await createSsrRenderServer({ noExternal: ['dompurify'], plugins: [{
-  name: 'dompurify-ssr-stub', enforce: 'pre',
-  resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-  load: id => id === '\0dompurify-stub' ? 'export default { sanitize: value => String(value) }' : null,
-}] })
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: QuestionCard } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
 const question = 'Install **Möbius**?\n\n1. Preserve `local changes`.\n2. Check *Contribute*.'

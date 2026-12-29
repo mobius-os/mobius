@@ -7,8 +7,13 @@ import {
   artifactTouchForChat,
   artifactsTouchedByChat,
   chatArtifactPickerItems,
+  creationAppsFrom,
+  creationAppsKey,
   loadChatArtifacts,
 } from '../chatArtifacts.js'
+
+// What Pages declares (contributes.creations), as the shell projects it.
+const PAGES = [{ id: 88, records: 'artifacts', open: 'artifact' }]
 
 test('built apps become durable chat artifacts without duplicate rows', () => {
   const apps = appArtifactsFromBuiltApps([
@@ -31,6 +36,7 @@ test('artifact picker orders apps and documents together by their chat touch', (
   ], [
     {
       id: 'launch-brief',
+      appId: 4,
       title: 'Launch brief',
       touchedAt: '2026-08-21T10:00:00Z',
       version: 2,
@@ -39,7 +45,7 @@ test('artifact picker orders apps and documents together by their chat touch', (
 
   assert.deepEqual(items.map(item => item.key), [
     'app:7',
-    'artifact:launch-brief',
+    'artifact:4:launch-brief',
     'app:9',
   ])
   assert.equal(items[0].title, 'Atlas')
@@ -154,7 +160,7 @@ test('artifact loading resolves related apps from the durable chat relation', as
     }
   }
 
-  const loaded = await loadChatArtifacts(88, 'app-chat', {
+  const loaded = await loadChatArtifacts(PAGES, 'app-chat', {
     request,
     relatedApps: [{ id: 39, slug: 'app-store' }],
   })
@@ -184,6 +190,69 @@ test('artifact loading keeps origin provenance when no related apps are supplied
     }
   }
 
-  const loaded = await loadChatArtifacts(88, 'app-chat', { request })
+  const loaded = await loadChatArtifacts(PAGES, 'app-chat', { request })
   assert.deepEqual(loaded.map(item => item.id), ['origin-artifact'])
+})
+
+test('only apps that declare creations are listed, with the shapes a URL may hold', () => {
+  const creations = { version: 1, records: 'items', open: 'item' }
+  const found = creationAppsFrom([
+    { id: 3, slug: 'pages' },
+    { id: 4, slug: 'boards', contributes: { creations } },
+    { id: 5, slug: 'gone', deleted_at: '2026-08-20T10:00:00Z', contributes: { creations } },
+    { id: 6, slug: 'odd', contributes: { creations: { ...creations, records: '../x' } } },
+    { id: 7, slug: 'odd-intent', contributes: { creations: { ...creations, open: 'Item' } } },
+    { id: 8, slug: 'notes', contributes: { components: [] } },
+  ])
+  assert.deepEqual(found, [{ id: 4, records: 'items', open: 'item' }])
+  assert.equal(creationAppsKey(found), '4:items:item')
+})
+
+test('each declaring app is read from its own folder and opens its items by its intent', async () => {
+  const calls = []
+  const request = async (path) => {
+    calls.push(path)
+    const appId = path.split('/')[3]
+    return {
+      ok: true,
+      json: async () => ({
+        entries: [{ content: {
+          id: 'same-id', title: `From ${appId}`, chat_id: 'chat-a',
+          created_at: appId === '4' ? '2026-08-22T10:00:00Z' : '2026-08-21T10:00:00Z',
+        } }],
+        next_cursor: null,
+      }),
+    }
+  }
+  const loaded = await loadChatArtifacts([
+    { id: 4, records: 'items', open: 'item' },
+    { id: 88, records: 'artifacts', open: 'artifact' },
+  ], 'chat-a', { request })
+  assert.deepEqual(calls, [
+    '/storage/apps-list/4/items/?limit=500&include_content=true',
+    '/storage/apps-list/88/artifacts/?limit=500&include_content=true',
+  ])
+  assert.deepEqual(loaded.map(item => [item.appId, item.intent, item.title]), [
+    [4, 'item:same-id', 'From 4'],
+    [88, 'artifact:same-id', 'From 88'],
+  ])
+  const keys = chatArtifactPickerItems([], loaded).map(item => item.key)
+  assert.deepEqual(keys, ['artifact:4:same-id', 'artifact:88:same-id'])
+})
+
+test('no declaring app means no request at all', async () => {
+  const loaded = await loadChatArtifacts([], 'chat-a', {
+    request: () => { throw new Error('must not fetch') },
+  })
+  assert.deepEqual(loaded, [])
+})
+
+test('one app that cannot be read does not hide another app\'s items', async () => {
+  const request = async path => (path.includes('/4/')
+    ? { ok: false, status: 500 }
+    : { ok: true, json: async () => ({ entries: [{ content: { id: 'kept', chat_id: 'chat-a' } }], next_cursor: null }) })
+  const broken = { id: 4, records: 'items', open: 'item' }
+  const loaded = await loadChatArtifacts([broken, { id: 88, records: 'artifacts', open: 'artifact' }], 'chat-a', { request })
+  assert.deepEqual(loaded.map(item => item.id), ['kept'])
+  await assert.rejects(loadChatArtifacts([broken], 'chat-a', { request }), /500/)
 })

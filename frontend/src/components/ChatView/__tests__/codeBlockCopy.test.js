@@ -24,13 +24,13 @@ function stripComments(css) {
 }
 
 test('code block copy button copies raw text via the shared helper', () => {
-  assert.match(blocksJsx, /import \{ copyPlainText \} from '\.\.\/messageCopy\.js'/,
+  assert.match(blocksJsx, /import \{ copyPlainText, writeClipboard \} from '\.\.\/messageCopy\.js'/,
     'reuse the shared clipboard helper (API + textarea fallback), not a bespoke path')
   assert.match(blocksJsx, /copyPlainText\(code\)/,
     'the raw token text is copied — never the highlighted HTML')
-  assert.match(blocksJsx, /className=\{`md-code-copy/,
-    'CodeBlock renders the md-code-copy button')
-  assert.match(blocksJsx, /aria-label=\{copied \? 'Copied' : 'Copy code'\}/,
+  assert.match(blocksJsx, /<BlockCopyButton label="Copy code"/,
+    'CodeBlock renders the shared block copy button')
+  assert.match(blocksJsx, /aria-label=\{copied \? 'Copied' : label\}/,
     'button announces its state to assistive tech')
 })
 
@@ -43,7 +43,7 @@ test('copy button is pinned outside the scrolling pre', () => {
   const css = stripComments(markdownCss)
   const wrapRule = css.match(/\.md-code-wrap\s*\{[^}]*\}/)?.[0] || ''
   const blockRule = css.match(/\.md-code-block\s*\{[^}]*\}/)?.[0] || ''
-  const copyRule = css.match(/\.md-code-copy\s*\{[^}]*\}/)?.[0] || ''
+  const copyRule = css.match(/\.md-block-copy\s*\{[^}]*\}/)?.[0] || ''
 
   assert.match(wrapRule, /position:\s*relative/,
     'wrapper establishes the positioning context')

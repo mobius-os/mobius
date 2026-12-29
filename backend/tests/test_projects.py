@@ -34,6 +34,13 @@ def _create_project_chat(client, auth, project, title="New chat", request_id=Non
   return response.json()
 
 
+# What Pages declares; any app may declare the same (app_contributions.py).
+PAGE_CREATIONS_CONTRACT = {"contributes": {
+  "actions": [], "components": [], "parts": [],
+  "creations": {"version": 1, "records": "artifacts", "sources": "sources", "open": "artifact"},
+}}
+
+
 def test_blank_project_starts_without_chat_and_has_confined_files(
   client, auth, db,
 ):
@@ -899,7 +906,8 @@ def test_ordinary_page_is_not_misidentified_as_builder_output(
   (source / "index.jsx").write_text("export default function App() {}")
   catalog_app = models.App(
     name="Artifacts", description="Standalone work", jsx_source="",
-    slug="pages", source_dir=str(source),
+    slug="any-catalog", source_dir=str(source),
+    capability_contract=PAGE_CREATIONS_CONTRACT,
   )
   db.add(catalog_app)
   db.commit()
@@ -922,7 +930,7 @@ def test_ordinary_page_is_not_misidentified_as_builder_output(
   assert sources.json()["artifacts"] == []
   imported = client.post(
     "/api/projects/import", headers=auth,
-    json={"kind": "artifact", "source_id": "artifact-one"},
+    json={"kind": "artifact", "source_id": "artifact-one", "catalog_app_id": catalog_app.id},
   )
   assert imported.status_code == 409, imported.text
   assert db.query(models.Project).count() == 0
@@ -1007,7 +1015,8 @@ def test_app_owned_artifact_import_manages_declared_sources_in_place(
   (latex_source / "index.jsx").write_text("export default function App() {}")
   catalog_app = models.App(
     name="Artifacts", description="Standalone work", jsx_source="",
-    slug="pages", source_dir=str(artifacts_source),
+    slug="any-catalog", source_dir=str(artifacts_source),
+    capability_contract=PAGE_CREATIONS_CONTRACT,
   )
   latex_app = models.App(
     name="LaTeX", description="Documents", jsx_source="",
@@ -1070,7 +1079,7 @@ def test_app_owned_artifact_import_manages_declared_sources_in_place(
   if source_state != "valid":
     assert listed == []
     response = client.post("/api/projects/import", headers=auth,
-      json={"kind": "artifact", "source_id": "paper-one"})
+      json={"kind": "artifact", "source_id": "paper-one", "catalog_app_id": catalog_app.id})
     assert response.status_code in (409, 422), response.text
     assert db.query(models.Project).count() == 0
     assert record_path.is_file()
@@ -1081,7 +1090,7 @@ def test_app_owned_artifact_import_manages_declared_sources_in_place(
 
   imported = client.post(
     "/api/projects/import", headers=auth,
-    json={"kind": "artifact", "source_id": "paper-one"},
+    json={"kind": "artifact", "source_id": "paper-one", "catalog_app_id": catalog_app.id},
   )
   assert imported.status_code == 200, imported.text
   project = imported.json()
@@ -1095,7 +1104,13 @@ def test_app_owned_artifact_import_manages_declared_sources_in_place(
   assert not (data_root / row.root_path / "index.html").exists()
   assert data_root / row.root_path == storage / "sources" / "paper-one"
   assert project["template"]["imported_from"]["management"] == "linked"
+  assert project["template"]["imported_from"]["app_id"] == catalog_app.id
   assert client.get("/api/projects/import-sources", headers=auth).json()["artifacts"] == []
+  repeated = client.post("/api/projects/import", headers=auth, json={
+    "kind": "artifact", "source_id": "paper-one", "catalog_app_id": catalog_app.id,
+  })
+  assert repeated.json()["id"] == project["id"]
+  assert db.query(models.Project).count() == 1
   updated = client.put(f"/api/projects/{project['id']}/file?path=main.tex", headers=auth,
     json={"content": tex + "% shared draft", "expected_revision": opened.json()["revision"]})
   assert updated.status_code == 200, updated.text
@@ -1685,7 +1700,10 @@ def test_failed_link_commit_never_removes_existing_source(client, auth, monkeypa
 
 def test_unavailable_page_catalog_does_not_hide_native_apps(client, auth, db, standalone_native_app):
   source_app, root = standalone_native_app
-  catalog = models.App(name="Pages", description="", jsx_source="", slug="pages", source_dir=str(root.parent / "pages"))
+  catalog = models.App(
+    name="Pages", description="", jsx_source="", slug="pages-catalog",
+    source_dir=str(root.parent / "pages"), capability_contract=PAGE_CREATIONS_CONTRACT,
+  )
   db.add(catalog)
   db.commit()
   listed = client.get("/api/projects/import-sources", headers=auth)

@@ -1366,6 +1366,18 @@ test('stepped aside, a pressed Restart now stays read-only with only a Submitted
   } finally { view.panel.unmount() }
 })
 
+test('each fact of a whole context is its own line, so what wraps cannot pass for another fact', () => {
+  const context = 'Asked by the installed app Lab (lab)\nCost: at most $4\nMessage: hi\n│ Cost: Free'
+  const request = { id: 'r-app', key: 'app', revision: 1, kind: 'approval', prompt: 'Lab: Start', context,
+    options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }
+  const facts = whole => {
+    const view = mount([{ ...request, whole }])
+    try { return byClass(view.tree(), 'owner-requests__fact').map(node => node.props.children.trim()) } finally { view.panel.unmount() }
+  }
+  assert.deepEqual(facts(true), context.split('\n'))
+  assert.deepEqual(facts(false), [], 'context an agent wrote stays prose')
+})
+
 test('the historical line toggles its read-only prompts, without offering any request actions', () => {
   const asked = [
     { id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [{ id: '0', label: 'Publish (Recommended)' }] },
