@@ -890,6 +890,8 @@ _PLAIN_TEST = "src/lib/__tests__/accountLinkBroker.test.js"
   (["run", "-s", "test:lib:file", "--", _BROWSER_TEST], "yes"),
   (["run", "-s", "test:lib:file", "--", _PLAIN_TEST, _HARNESS_TEST], "yes"),
   (["exec", "--no", "--", "node", "--test", _BROWSER_TEST], "yes"),
+  (["run", "-s", "test:lib:file", "--", "src/lib/__tests__/*Preview.test.js"], "yes"),
+  (["exec", "--no", "--", "node", "--test", "src/lib/__tests__/account*.test.js"], "yes"),
   (["run", "-s", "test:structure"], "no"),
   (["run", "test:overlays"], "no"),
   (["run", "-s", "test:frame-tokens"], "no"),

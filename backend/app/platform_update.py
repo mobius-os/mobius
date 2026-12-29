@@ -3579,6 +3579,8 @@ def _resolver_copy_kept_reason(repo: Path, worktree: Path) -> str | None:
 def _discard_removed_candidate(repo: Path) -> None:
   """Delete what an earlier removal renamed aside (``_REMOVED_CANDIDATE_DIRNAME``)."""
   removed = repo / ".git" / _REMOVED_CANDIDATE_DIRNAME
+  if os.path.lexists(removed):
+    log.info("platform: deleting %s", removed)
   if removed.is_symlink() or removed.is_file():
     removed.unlink()
   elif removed.exists():
@@ -3596,7 +3598,7 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> str | None:
   if os.path.lexists(worktree):
     try:
       os.rename(worktree, repo / ".git" / _REMOVED_CANDIDATE_DIRNAME)
-    except OSError as exc:  # Another filesystem: remove it in place.
+    except OSError as exc:  # Another filesystem, or an undeletable leftover there: remove it in place.
       log.warning("platform: could not set %s aside to remove it: %s", worktree, exc)
     _discard_removed_candidate(repo)
   app_git.remove_overlay_worktree(repo, worktree)  # prunes its record
@@ -8577,9 +8579,9 @@ def _platform_conflict_resolver_message(
       f"in the isolated candidate at `{overlay.get('worktree')}`.\n\n"
       + (review + "Then " if review else (
         "Preserve the intended local behavior and the incoming upstream "
-        "behavior, including both sides' tests. "
+        "behavior, including both sides' tests. Stage the resolved files. "
         + _legacy_candidate_browser_note(overlay) +
-        "Stage the resolved files, run the tests covering them from the "
+        "Run the tests covering them from the "
         "candidate (`scripts/wt-pytest.sh <tests>` for Python or "
         "`scripts/wt-npm.sh run -s <test-script>` for frontend; both share "
         "the main checkout's installed dependencies), then "
@@ -8612,13 +8614,17 @@ def _legacy_candidate_browser_note(overlay: dict) -> str:
   if ".git" not in Path(worktree).parts:
     return ""
   candidate = shlex.quote(worktree)
+  # Chained so a failed step (an unstaged conflict makes write-tree fail)
+  # stops it, instead of adding a copy of HEAD that tests the wrong code.
   return (
     "This candidate is parked inside `.git`, where Vite "
     "refuses to serve files, so mounted browser tests fail there with 403 "
-    "whatever the answer. Run those from a copy of the staged answer instead: "
-    f"`T=$(mktemp -d)/answer; git -C {candidate} worktree add --detach \"$T\" "
-    f"$(git -C {candidate} commit-tree $(git -C {candidate} write-tree) -p HEAD "
-    "-m answer)`, run `scripts/wt-npm.sh` in it, then "
+    "whatever the answer. Once the resolved files are staged, run those from "
+    "a copy of the staged answer instead: "
+    f"`T=$(mktemp -d)/answer && tree=$(git -C {candidate} write-tree) && "
+    f"c=$(git -C {candidate} commit-tree \"$tree\" -p HEAD -m answer) && "
+    f"git -C {candidate} worktree add --detach \"$T\" \"$c\"`, run "
+    "`scripts/wt-npm.sh` in it, then "
     f"`git -C {candidate} worktree remove --force \"$T\"`. "
   )
 

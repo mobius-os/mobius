@@ -3511,6 +3511,46 @@ def test_resolver_learns_browser_tests_fail_loudly_and_why_an_old_candidate_cann
     assert "git -C /data/platform/.git/mobius-overlay-candidate commit-tree" in content
 
 
+def test_the_inside_git_browser_test_recipe_copies_only_a_staged_answer(tmp_path):
+  # With a conflict still unstaged the recipe must stop, not add a copy of
+  # HEAD whose browser tests would pass or fail for the wrong code.
+  ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+
+  def git(cwd, *args, check=True):
+    return subprocess.run(["git", *ident, *args], cwd=cwd, capture_output=True, text=True, check=check)
+
+  repo = tmp_path / "repo"
+  repo.mkdir()
+  git(repo, "init", "-q", "-b", "main")
+  (repo / "f.txt").write_text("base\n")
+  git(repo, "add", "f.txt")
+  git(repo, "commit", "-qm", "base")
+  git(repo, "checkout", "-qb", "other")
+  (repo / "f.txt").write_text("other\n")
+  git(repo, "commit", "-qam", "other")
+  git(repo, "checkout", "-q", "main")
+  (repo / "f.txt").write_text("main\n")
+  git(repo, "commit", "-qam", "main")
+  candidate = repo / ".git" / "mobius-overlay-candidate"
+  git(repo, "worktree", "add", "-q", "--detach", str(candidate), "main")
+  assert git(candidate, "merge", "-q", "other", check=False).returncode != 0
+
+  note = pu._legacy_candidate_browser_note({"worktree": str(candidate)})
+  script = note.split("instead: `", 1)[1].split("`", 1)[0] + ' && printf %s "$T"'
+  env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+  stopped = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+  assert stopped.returncode != 0 and not stopped.stdout
+  assert "/answer" not in git(repo, "worktree", "list").stdout
+
+  (candidate / "f.txt").write_text("answer\n")
+  git(candidate, "add", "f.txt")
+  copied = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True,
+                          check=True)
+  # git worktree add reports the checkout first; the copy's path is the last line.
+  assert (Path(copied.stdout.splitlines()[-1]) / "f.txt").read_text() == "answer\n"
+
+
 @pytest.mark.parametrize("stage", ["committed", "working"])
 @pytest.mark.parametrize("replay", [False, True])
 def test_resolver_reviews_both_exact_inputs_including_saved_working_edits(

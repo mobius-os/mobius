@@ -368,7 +368,8 @@ npm_runs_tests() {
 # Whether a test run would load a mounted browser test, read from what it
 # runs: frontend/package.json's scripts (with their pre/post scripts and the
 # scripts they `npm run`), and the test files given. A `node --test` with a
-# `$(...)` listing or no files may load any test; with files, only those that
+# `$(...)` listing, a glob (Node expands it) or no files may load any test;
+# with files, only those that
 # reach @playwright/test through their relative imports. A plain `node
 # script` counts when its source runs `--test` (the lib shard runner); a
 # check script such as test:structure does not. Prints yes or no; anything
@@ -396,6 +397,8 @@ const nodeRun = (words, extra) => {
   const operands = [...words.slice(1), ...extra].filter(word => word && !word.startsWith('-'))
   if (!words.includes('--test')) return /--test\b/.test(read(operands[0] || '') || '')
   if (words.some(word => word.startsWith('$(')) || !operands.length) return true
+  // Node expands a glob operand itself, so it may name any test file.
+  if (operands.some(file => /[*?[{]/.test(file))) return true
   return operands.some(file => reachesBrowser(resolve(file)))
 }
 const scriptRuns = (name, extra, depth = 0) => {
@@ -478,6 +481,7 @@ if npm_runs_tests "$@" && run_mounts_pages "$@"; then
           echo "  it is installed in $browser_installed_in, but $ROOT/node_modules is in the way, or no" >&2
           echo "  checkout has an install built from this package-lock.json; install it here with:" >&2
           echo "  (cd \"$ROOT\" && npm ci)" >&2
+          echo "  install check in $browser_installed_in: $(mobius_frontend_deps_status "$browser_installed_in")" >&2
           exit 6
         fi
         # Not installed in any checkout (the image does not ship it): nothing
