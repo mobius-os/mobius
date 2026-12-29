@@ -2201,7 +2201,7 @@ async def answer_owner_requests(
     **({"attachments": attachments} if attachments else {}),
   }
   ensure_user_cid(user_msg)
-  from app.owner_input_requests import RequestError
+  from app.owner_input_requests import OwnerSessionRequired, RequestError
   try:
     async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
       guest_author = chat_authors.author_for(db, principal, chat_id) if is_chat_guest(principal) else None
@@ -2216,9 +2216,11 @@ async def answer_owner_requests(
           answer_site_run_id=body.answer_site_run_id,
           initiated_by_app_id=principal.app_id,
           browser_grant_id=principal.browser_grant_id,
-          owner_input=owner, restore_archived=restore,
-          author=guest_author,
+          owner_input=owner, owner_session=is_owner_typed_principal(principal),
+          restore_archived=restore, author=guest_author,
         )))
+      except OwnerSessionRequired as exc:
+        raise HTTPException(403, detail={"code": exc.code, "message": str(exc)}) from exc
       except RequestError as exc:
         raise _request_changed(exc) from exc
       except Exception as exc:
