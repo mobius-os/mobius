@@ -51,6 +51,7 @@ import { providerSetupHandlers } from './providerSetupLinks.js'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
   chatArtifactPickerItems,
+  creationAppsKey,
   loadChatArtifacts,
 } from './chatArtifacts.js'
 import { api, apiFetch } from '../../api/client.js'
@@ -76,6 +77,8 @@ import {
 import { formatUsageMenuText } from './chatUsageFormat.js'
 import { useChatChanges } from './useChatChanges.js'
 import './ChatWork.css'
+
+const EMPTY_CREATION_APPS = Object.freeze([])
 
 export default function ComposerPopover({
   chatInfo,
@@ -115,7 +118,7 @@ export default function ComposerPopover({
   onOpenNetwork,
   onOpenChanges,
   initialChangeEntries = [],
-  artifactsAppId = null,
+  creationApps = EMPTY_CREATION_APPS,
   onOpenArtifact,
   appArtifacts = [],
   appArtifactsReady = false,
@@ -164,18 +167,18 @@ export default function ComposerPopover({
   const artifactsQuery = useQuery({
     queryKey: [
       'chat-work-artifacts',
-      String(artifactsAppId || ''),
+      creationAppsKey(creationApps),
       String(chatId || ''),
       appArtifacts.map(app => `${app.id}:${app.chat_touched_at || ''}`).join(','),
     ],
     queryFn: ({ signal }) => loadChatArtifacts(
-      artifactsAppId,
+      creationApps,
       chatId,
       { signal, request: apiFetch, relatedApps: appArtifacts },
     ),
     // Load with the chat, not with the menu: opening the picker should not
     // insert artifacts after the rest of the menu has already painted.
-    enabled: Boolean(!embedded && chatReady && artifactsAppId && chatId),
+    enabled: Boolean(!embedded && chatReady && creationApps.length && chatId),
     staleTime: 30_000,
   })
   // Changes is informational, so its summary is read only while the menu
@@ -312,9 +315,9 @@ export default function ComposerPopover({
     onOpenChanges?.(triggerRef.current)
   }
 
-  function handleOpenArtifact(artifactId) {
+  function handleOpenArtifact(item) {
     setOpen(false)
-    onOpenArtifact?.(artifactId)
+    onOpenArtifact?.(item)
   }
 
   function handleOpenAppArtifact(app) {
@@ -336,7 +339,7 @@ export default function ComposerPopover({
       handleOpenAppArtifact(item.app)
       return
     }
-    handleOpenArtifact(item.id)
+    handleOpenArtifact(item)
   }
 
   function acknowledgeUnseenAppUpdates(touches) {
@@ -467,7 +470,7 @@ export default function ComposerPopover({
               ))}
             </div>
           )}
-          {!embedded && artifactsAppId && artifactsQuery.isError && !artifactItems.length && (
+          {!embedded && creationApps.length > 0 && artifactsQuery.isError && !artifactItems.length && (
             <div className="composer-popover__section composer-popover__section--artifacts">
               <button
                 type="button"
