@@ -37,7 +37,7 @@ import selectors
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -48,6 +48,7 @@ from app import github_auth
 _GIT_TIMEOUT_SECONDS = 5
 _STATUS_OUTPUT_MAX = 512 * 1024
 _DIFF_OUTPUT_MAX = 1024 * 1024
+_TREE_OUTPUT_MAX = 16 * 1024 * 1024
 _CHANGE_LIMIT = 1000
 _LINE_LIMIT = 5000
 _HUNK_RE = re.compile(
@@ -266,7 +267,7 @@ def _naming(message: str, editors: Sequence[str]) -> str:
   return message + ("\n" if joins else "\n\n") + "\n".join(f"Edited-by: {name}" for name in editors)
 
 
-def _last_commit_at(root: Path) -> datetime:
+def last_commit_at(root: Path) -> datetime:
   """When the last commit was made (naive UTC), or the start of time."""
   code, output, _ = _run_git(root, "log", "-1", "--format=%ct", limit=1024)
   if code != 0:
@@ -283,7 +284,7 @@ def _staged_editors(root: Path, member_edits: Sequence[MemberEdit]) -> list[str]
   if not member_edits:
     return []
   # Commit times are whole seconds; an edit saved within that second counts.
-  since = _last_commit_at(root)
+  since = last_commit_at(root)
   code, output, _ = _run_git(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
   if code != 0:
     raise GitProjectError("Git could not inspect the staged changes.")
@@ -974,6 +975,23 @@ def _hidden_pathspecs(context: _GitContext, visibility: SourceVisibility) -> tup
   return tuple(specs)
 
 
+def _unseen(context: _GitContext, seen: frozenset[str] | None) -> Callable[[str, str], bool]:
+  """Whether the last commit holds a changed file (its repository path and
+  status) as the reader never saw it. ``seen``: every content they may have
+  seen, by Git's id for it; None for a reader who may see all of it."""
+  if seen is None:
+    return lambda _path, _status: False
+  held: dict[str, str] = {}
+  code, output, truncated = _run_git(
+    context.repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD", limit=_TREE_OUTPUT_MAX)
+  if code == 0:
+    for record in output.split(b"\0")[:-1]:
+      about, path = record.split(b"\t", 1)
+      held[path.decode("utf-8", "replace")] = about.split()[2].decode("ascii")
+  # What the read did not reach is not known to be theirs to see.
+  return lambda path, status: status not in {"untracked", "added"} and held.get(path) not in seen
+
+
 def _status_name(code: str) -> str:
   if "U" in code or code in {"AA", "DD"}:
     return "conflict"
@@ -1007,8 +1025,11 @@ def project_status(
   root: Path,
   *,
   visibility: SourceVisibility = PROJECT_VISIBILITY,
+  seen: frozenset[str] | None = None,
 ) -> dict:
-  """Return repository identity and working changes confined to ``root``."""
+  """Return repository identity and working changes confined to ``root``.
+  ``seen`` leaves out files whose last commit its reader may not see
+  (``_unseen``)."""
   context = _discover(root)
   if context is None:
     return {
@@ -1039,6 +1060,7 @@ def project_status(
   incomplete_untracked = truncated
   changes = []
   counts: dict[str, int] = {}
+  unseen = _unseen(context, seen)
   records = output.split(b"\0")
   if truncated and output and not output.endswith(b"\0"):
     records = records[:-1]
@@ -1051,6 +1073,8 @@ def project_status(
     if path is None:
       continue
     status = _status_name(code_value)
+    if unseen(record[3:], status):
+      continue
     counts[status] = counts.get(status, 0) + 1
     if len(changes) < _CHANGE_LIMIT:
       changes.append({
@@ -1064,7 +1088,7 @@ def project_status(
         incomplete_untracked = True
   changes.sort(key=lambda row: row["path"].lower())
   branch, head = _branch_and_head(context)
-  line_stats = _status_line_stats(context, changes, visibility=visibility)
+  line_stats = _status_line_stats(context, changes, visibility=visibility, listed_only=seen is not None)
   if incomplete_untracked:
     line_stats["truncated"] = True
   return {
@@ -1151,8 +1175,10 @@ def project_file_diff(
   target: Path,
   *,
   visibility: SourceVisibility = PROJECT_VISIBILITY,
+  seen: frozenset[str] | None = None,
 ) -> dict:
-  """Return compact line annotations for one confined Project file."""
+  """Return compact line annotations for one confined Project file.
+  ``seen``: see ``project_status``."""
   context = _discover(root)
   if context is None:
     return {
@@ -1178,6 +1204,8 @@ def project_file_diff(
       for record in output.split(b"\0")[:-1]:
         if record[3:] == os.fsencode(repo_path):
           status = _status_name(record[:2].decode("ascii"))
+          if _unseen(context, seen)(repo_path, status):
+            status = None
           break
     else:
       status_truncated = True
@@ -1282,7 +1310,7 @@ def applied_source_status(
   return {"state": "pending" if changed or added else "current"}
 
 
-def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dict:
+def _status_line_stats(context, changes, *, visibility: SourceVisibility, listed_only: bool = False) -> dict:
   """One bounded numstat read plus a shared read budget for untracked text."""
   code, output, truncated = _run_git(
     context.repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--", context.scope,
@@ -1301,6 +1329,8 @@ def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dic
       truncated = True
       continue
     by_path[path] = {"additions": 0 if binary else int(fields[0]), "deletions": 0 if binary else int(fields[1]), "binary": binary}
+  if listed_only:
+    by_path = {row["path"]: by_path[row["path"]] for row in changes if row["path"] in by_path}
   budget = _DIFF_OUTPUT_MAX
   for row in changes:
     if row["status"] == "untracked":

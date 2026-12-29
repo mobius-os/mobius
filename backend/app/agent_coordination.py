@@ -3157,9 +3157,14 @@ def build_coordination_context_delivery(
   claims: list[dict[str, Any]] = []
   scope = snapshot["scope"]
   if scope["kind"] == "project":
+    from app import project_guest_chats
+    # A member's agent hears of what they themselves may see (``joined_at``
+    # in routes/projects.py).
+    member = project_guest_chats.member_of(db, chat_id)
     claim_rows = db.query(models.ProjectWorkClaim).filter(
       models.ProjectWorkClaim.project_id == scope["id"],
       models.ProjectWorkClaim.expires_at > now_naive_utc(),
+      *([models.ProjectWorkClaim.updated_at >= member.joined_at] if member else []),
     ).order_by(models.ProjectWorkClaim.updated_at.desc()).limit(24).all()
     private = private_names(db, chat_id, [row.chat_id for row in claim_rows])
     claims = [{
