@@ -29,10 +29,11 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app import app_consent, app_services, models, provider_availability
+from app import app_approvals, app_consent, app_services, models, provider_availability
 # Importing it registers the record of every change to an app's tool surface.
 from app import app_tool_revisions  # noqa: F401
 from app.app_capabilities import agent_tools_from_contract
+from app.deps import Principal
 from app.general_memory import provided_by
 
 
@@ -66,6 +67,9 @@ class AppTool:
   # Owner-declared routine bookkeeping: the chat folds a successful call into
   # the surrounding activity (agent_activity.is_routine_tool).
   routine: bool = False
+  # The app may answer a call by asking for the owner's approval first
+  # (app_approvals); each approved call then carries the platform's proof of it.
+  owner_approval: bool = False
   # The serving app's slug: with ``name``, the tool's identity.
   app_slug: str = ""
   # Served by the app that owns the owner's general memory, which a project
@@ -123,6 +127,7 @@ def live_app_tools(db: Session) -> list[AppTool]:
         input_schema=declaration["input_schema"],
         always_load=declaration.get("always_load") is True,
         routine=declaration.get("routine") is True,
+        owner_approval=declaration.get("owner_approval") is True,
         app_slug=app.slug,
         general_memory=provided_by(contract),
       ))
@@ -149,7 +154,7 @@ def call_moment(
 
 async def call_app_tool(
   db: Session,
-  owner: models.Owner,
+  principal: Principal,
   *,
   exposed_name: str,
   arguments: dict[str, Any],
@@ -162,6 +167,10 @@ async def call_app_tool(
   (app_services.request_actor): an active helper is ``delegated`` and uses
   one trusted mode. A retired delegated identity reports ``access: "read"``
   defensively; this is not a selectable read-only helper boundary.
+
+  A tool with ``owner_approval`` that the owner was already asked about for
+  this exact call is not run again until they answer; their tick is then used
+  once and reaches the service as ``approval``.
   """
   tool = next(
     (item for item in live_app_tools(db) if item.exposed_name == exposed_name),
@@ -171,12 +180,26 @@ async def call_app_tool(
     raise HTTPException(404, "App tool not found.")
   app = db.get(models.App, tool.app_id)
   request = {"arguments": arguments, "call": moment}
+  if tool.owner_approval:
+    asked = app_approvals.waiting(db, principal.chat_id, app, tool.name, exposed_name, arguments)
+    if asked is not None:
+      return asked, False
+    asked_version = (app.runtime_revision, app.token_nonce)
+    approval = app_approvals.spend(db, principal, app, tool.name, arguments)
+    if approval is not None:
+      request["approval"] = approval
+      # The commit that used the tick expired what the call below still reads,
+      # and an update may have landed since: that version was not approved.
+      db.refresh(app)
+      db.refresh(principal.owner)
+      if (app.runtime_revision, app.token_nonce) != asked_version:
+        return f"{app.name} was updated during this call, so nothing was done. Call the tool again.", True
   if app_services.runs_provider_clis(app.capability_contract.get("service") or {}):
     request["limited_providers"] = provider_availability.limited_providers(db)
   db.close()  # A tool can run for minutes; it needs no connection of ours.
   status, body, _headers, media_type = await app_services.invoke_service(
     app,
-    owner,
+    principal.owner,
     {
       "schema": 1,
       "method": "POST",
@@ -195,4 +218,10 @@ async def call_app_tool(
   if status >= 400:
     detail = body.get("detail") if isinstance(body, dict) else body
     return detail or "App tool failed.", True
+  if tool.owner_approval and isinstance(body, dict) and set(body) == {"needs_approval"}:
+    try:
+      return app_approvals.ask(
+        db, principal, app, tool.name, exposed_name, arguments, body["needs_approval"]), False
+    except app_approvals.ApprovalError as exc:
+      return str(exc), True
   return body, False

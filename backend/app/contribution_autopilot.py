@@ -198,6 +198,10 @@ def _lease_expired(row: models.ContributionAutopilot) -> bool:
 
 
 def _release_claim(row: models.ContributionAutopilot) -> None:
+  # A head this round pushed through the server-mediated /update is public and
+  # proven; keep the grant covering it when the claim is released.
+  if row.round_head_sha:
+    row.granted_head_sha = row.round_head_sha
   row.state = "idle"
   row.blocked_at = None
   row.run_id = None
@@ -269,7 +273,7 @@ def _nonproductive_entry(
     "finished_at": now_naive_utc().isoformat(),
     "outcome": outcome,
     "summary": summary,
-    "head_sha": row.granted_head_sha,
+    "head_sha": row.round_head_sha or row.granted_head_sha,
   }
 
 
@@ -280,6 +284,10 @@ def _reclaim_expired(
   failures = int(row.consecutive_failures or 0) + 1
   values = {
     **_release_values(),
+    # A head this round pushed through the server-mediated /update is public
+    # and proven; keep the grant covering it, as complete_round and escalate
+    # do.
+    **({"granted_head_sha": row.round_head_sha} if row.round_head_sha else {}),
     "rounds_json": _append_round_value(
       row, _nonproductive_entry(
         row, outcome="stale", summary="Round lease expired.",
@@ -288,6 +296,11 @@ def _reclaim_expired(
     "consecutive_failures": failures,
     "updated_at": now_naive_utc(),
   }
+  head_match = (
+    models.ContributionAutopilot.round_head_sha.is_(None)
+    if row.round_head_sha is None
+    else models.ContributionAutopilot.round_head_sha == row.round_head_sha
+  )
   app_id, record_id = row.app_id, row.record_id
   result = db.execute(
     update(models.ContributionAutopilot)
@@ -296,6 +309,7 @@ def _reclaim_expired(
       models.ContributionAutopilot.lease_expires_at
       == row.lease_expires_at,
       models.ContributionAutopilot.lease_expires_at <= now_naive_utc(),
+      head_match,
     )
     .values(**values)
   )
@@ -982,7 +996,7 @@ def ensure_followup_chat(
     provider,
     model=model,
     effort=effort,
-    fallback_model=providers.DEFAULT_BACKGROUND_MODELS.get(provider),
+    fallback_model=providers.default_model(provider, background=True),
   )
   if selection is None:
     raise RuntimeError("Autopilot resolved no explicit model for its follow-up chat")

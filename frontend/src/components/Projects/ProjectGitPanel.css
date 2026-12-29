@@ -4,9 +4,7 @@
 .project-git { display: flex; flex-direction: column; color: var(--text); }
 .project-git__body { display: grid; gap: 0; padding: 0; }
 .project-git__body > section { padding: 0; }
-.project-git__body > section + section { margin-top: 30px; }
-
-.project-git__body > .m-notice + section { margin-top: 30px; }
+.project-git__body > section:not(:first-child) { margin-top: 30px; }
 
 /* Section headings with a small tag on the right. */
 .project-git__section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }

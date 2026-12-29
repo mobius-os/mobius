@@ -946,6 +946,8 @@ For EACH target submit POST {endpoint} with your run bearer {RUN_BEARER_NOTE} an
 {{"repo": "owner/repo", "number": 1, "head_sha": "exact selected SHA",
 {publish_field} "state": "all_clear" or "needs_you", "summary": "evidence or concrete question",
  "scope": ["correctness", "maintainability", "simplicity", "tests", "security_privacy", "technical_debt"], "tests": "checks run and exact evidence, or justified limitations"}}.
+When an independent review child reported this exact head all clear, add its receipt's
+"independent_receipt_id": without it, a message the owner types here to approve a merge is refused.
 Only report all_clear after thorough exact-head review. The guarded endpoint,
 not you, attempts a normal merge only if this batch explicitly granted it and
 GitHub clears its checks. Changed heads, ambiguous outcomes, unsafe changes and

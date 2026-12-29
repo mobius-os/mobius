@@ -42,6 +42,17 @@ test('background model picker keeps the catalogue default through Settings proje
   assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'max'), 'max')
 })
 
+test('a background model nobody chose is the server default, not the first one listed', () => {
+  const registry = { defaults: { codex: 'gpt-6.1-terra' }, providers: { codex: [
+    { id: 'gpt-6.3-astra' }, { id: 'gpt-6.1-terra' },
+  ] } }
+  const model = catalog => normalizeBackgroundAgents(null, 'codex', catalog)
+    .find(row => row.provider === 'codex').model
+  assert.equal(model(registry), 'gpt-6.1-terra')
+  // Before the list arrives nothing is named, so the server decides.
+  assert.equal(model(null), '')
+})
+
 test('reloading background agents honours the model effort default, never a synthetic medium', () => {
   const registry = { defaults: { mobius: 'reflect' }, providers: { mobius: [
     { id: 'reflect', label: 'Reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low' },

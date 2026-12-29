@@ -316,6 +316,15 @@ async function fetchAppConsent(appId) {
   return jsonOrThrow(res, 'app consent fetch failed:')
 }
 
+// The recurring jobs installed apps declare.
+function useAppSchedulesQuery() {
+  return useQuery({
+    queryKey: ['app-schedules'],
+    queryFn: async () => jsonOrThrow(await api.apps.schedules(), 'app schedules fetch failed:'),
+    staleTime: 60_000,
+  })
+}
+
 // What the app asks for, or `accepted` / `not_applicable` when nothing is needed.
 function useAppConsentQuery(appId) {
   return useQuery({
@@ -431,8 +440,9 @@ async function fetchModelRegistry() {
 // reads rather than making every shell query more aggressive.
 const MODEL_READ_RETRY_COUNT = 3
 
-function modelRegistryQueryOptions({ enabled = true } = {}) {
+function modelRegistryQueryOptions({ enabled = true, ...options } = {}) {
   return {
+    ...options,
     queryKey: modelRegistryKey,
     queryFn: fetchModelRegistry,
     enabled,
@@ -604,8 +614,9 @@ async function saveModelPrefsChanges(queryClient, changes) {
   return Boolean(saved)
 }
 
-function modelPrefsQueryOptions({ enabled = true } = {}) {
+function modelPrefsQueryOptions({ enabled = true, ...options } = {}) {
   return {
+    ...options,
     queryKey: modelPrefsKey,
     queryFn: fetchModelPrefs,
     // A newly opened job picker must confirm the latest saved agent, not a
@@ -865,6 +876,7 @@ export const appQueries = {
       queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
     ]),
   },
+  schedules: { useQuery: useAppSchedulesQuery },
   creditsBalance: { useQuery: useCreditsBalanceQuery },
   creditsPayments: {
     useQuery: useAppWaitingPaymentsQuery,

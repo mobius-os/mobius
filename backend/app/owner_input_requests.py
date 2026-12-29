@@ -256,9 +256,11 @@ _SENDS_RE = re.compile(
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
-  """Whether the owner must see all of a request's context before a tick: a
-  GitHub approval that sends or allows something of its own."""
-  return bool(spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or ""))
+  """Whether the owner must see all of a request's context before a tick: an
+  installed app's approval (app_approvals), or a GitHub approval that sends or
+  allows something of its own."""
+  return bool(spec.get("app_approval")
+              or (spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or "")))
 
 
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1091,6 +1093,24 @@ def _forget_changed(session: Session, transaction) -> None:
     session.info.pop(_CHANGED_CHATS, None)
 
 
+def owner_approved(row: models.OwnerInputRequest) -> bool:
+  """Whether the owner chose this approval's first option, at the wording it has now."""
+  return (row.status == "answered" and row.answered_by in OWNER_APPROVERS
+          and row.answered_revision == row.revision and (row.answer_json or {}).get("selected") == ["0"])
+
+
+def stage_approval_spent(db: Session, row: models.OwnerInputRequest) -> bool:
+  """Use an answered approval once, in the caller's transaction; False when it already was.
+
+  The conditional write decides a race. A caller commits it before the action
+  it allows, so a lost response can never start that action a second time.
+  """
+  return db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_(None)).update(
+      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False) == 1
+
+
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
   """Completing an action this chat asked its owner to approve needs the
   owner's chosen option.
@@ -1212,9 +1232,14 @@ def _naive_utc(value: Any) -> Any:
 
 
 def _last_completed_turn_start(db: Session, chat_id: str) -> Any:
-  """When the chat's most recent successfully completed turn started."""
+  """When the chat's most recent successfully completed turn started.
+
+  A turn parked before its provider started also ends "completed", but no
+  agent saw what it carried, so it does not count.
+  """
   return _naive_utc(db.query(func.max(models.ChatRun.started_at)).filter(
     models.ChatRun.chat_id == chat_id, models.ChatRun.status == "completed",
+    models.ChatRun.provider_execution_admitted.is_not(False),
   ).scalar())
 
 
@@ -2426,12 +2451,23 @@ class AnswerInvalid(RequestError):
   code = "answer_invalid"
 
 
+class OwnerSessionRequired(RequestError):
+  """A guarded yes from a session that does not prove the owner's hand."""
+
+  code = "owner_session_required"
+
+  def __init__(self):
+    super().__init__(
+      "An app created this conversation, so approve this in your own signed-in Möbius. Nothing was sent."
+    )
+
+
 MAX_ANSWER_CHARS = 20_000
 
 
 def stage_owner_answers(
   db: Session, chat: models.Chat, items: Any, *, owner: bool, guest: bool = False,
-  files: dict[str, list[str]] | None = None,
+  owner_session: bool = False, files: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
   """Record answers to some of the chat's requests, all or none.
 
@@ -2446,10 +2482,16 @@ def stage_owner_answers(
   text or files is refused, so a reply never rides along with a grant. A participant other
   than the owner (``owner`` False) may answer only a question, and a
   shared-browser guest (``guest``, the submission's grant lineage) never
-  answers an edit mode request: it decides an installation setting. ``files``
+  answers an edit mode request, which decides an installation setting, nor an
+  approval used as the owner's own word: an app's or a GitHub action's. ``files``
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
-  secret takes none.
+  secret takes none. ``owner_session`` says the submission is the owner's own
+  signed-in shell (``deps.is_owner_typed_principal``). An app may show a
+  conversation it created in its own frame, so there a guarded pull-request
+  card takes a yes only from that shell (`OwnerSessionRequired`). It is refused
+  here, not when applied: erasing the app clears the chat's attribution, and a
+  stored yes would then pass for the owner's.
 
   Returns, per item, what the owner is reported to have answered (labels,
   text and file names, and the picked option ids as ``chosen``), in the
@@ -2473,6 +2515,10 @@ def stage_owner_answers(
   files = files or {}
   answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [])
              for row, item in zip(rows, items)]
+  if chat.created_by_app_id is not None and not owner_session and any(
+      row.spec_json.get("platform_status") and answer.get("selected") == ["0"]
+      for row, (answer, _settles) in zip(rows, answers)):
+    raise OwnerSessionRequired()
   reports = []
   for row, (answer, settles) in zip(rows, answers):
     field = (row.spec_json.get("fields") or [{}])[0]
@@ -2525,8 +2571,8 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid("a secret is entered through its own sealed form")
   if not owner and kind != QUESTION:
     raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
-  if guest and kind == EDIT_MODE:
-    raise AnswerInvalid("only the installation owner answers an edit_mode request")
+  if guest and (kind == EDIT_MODE or row.spec_json.get("app_approval") or row.spec_json.get("platform_status")):
+    raise AnswerInvalid(f"only the installation owner answers this {kind} request")
   if kind in _CHOICE_KINDS and len(selected) > 1:
     raise AnswerInvalid(f"{row.key!r}: {article(kind)} {kind} request takes exactly one option")
   if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):

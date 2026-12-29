@@ -258,6 +258,35 @@ of the app's source, so it is reviewed, versioned and published with the code:
   repository's old `mobius-release-*` branches that still hold the removed
   data, and treat a leaked secret as compromised: rotate it.
 
+### What the Store's review checks
+
+Every published version is reviewed by reading its code. A rejection names what
+to fix, and each fix needs another release, so check these before publishing:
+
+- **Promises match the code.** Compare every claim in the listing and on screen
+  ("stays private", "nothing is sent", "works offline") with what the app does,
+  its agents included. When personal data goes to an outside service people
+  wouldn't expect, say which service and what it gets.
+- **Outside content stays data.** Show names, messages, feeds and pasted or
+  downloaded content as text, or clean it. Never build a command, query, file
+  path or storage key from it unchecked.
+- **Agents that read outside content alone are locked in.** Web pages, feeds,
+  documents or messages that reach an agent in the background need a scope
+  below `admin`, for the whole app or for that chat with `agent_access` (see
+  "What the app's agents can reach"), and only the `allow_tools` they need:
+  `web` or `keys` next to private data is a way out. Telling the agent to ignore
+  instructions is not a boundary.
+- **The reviewed code is the code that runs.** Use exact versions or commits for
+  everything loaded or installed from outside Möbius, and no code whose purpose
+  can't be read. For what Möbius provides, keep the bare imports and the
+  unversioned `/vendor/katex/` path (see "Libraries").
+- **No keys in the source, and no unused access.** Say in the listing when
+  server code reads other apps, chats or Möbius itself.
+
+After a rejection, fix every point of the note in one version, then look for the
+same problem in the rest of the app. Make the change the note asks for rather
+than a bigger one: new machinery is new code to review.
+
 **Don't hand-bump a version constant in app source.** If an app carries its released version inline (e.g. `const APP_VERSION = '1.2.0'`), leave that line alone — the catalog/installer sets it per release, not your edits. Bumping it locally guarantees a merge conflict on the *next* update: your bump and the new release's bump land on the same line, so every update stops to ask the owner to reconcile a version number. Git already tracks your edits — you never need a version bump to record them. (This is the single most common avoidable update conflict.)
 
 ### Verify your own output — don't make the owner the test loop
@@ -376,7 +405,10 @@ manifest, layered by how always-on they are:
   `always_load` controls eager tool discovery. Optional boolean `routine`
   marks bookkeeping whose successful result the owner never needs to act on
   (a save or a log): the chat folds such a call into the surrounding activity
-  instead of giving it its own row, and a failed call still shows. Requires a
+  instead of giving it its own row, and a failed call still shows. Möbius has
+  no wording of its own for an app's tool: its row reads as the app and tool
+  name with the first argument ("Notes add entry: Launch plans") unless the
+  app declares an activity card for it (below). Requires a
   `service`: agents see `<app slug>_<name>`, and each call reaches the service
   as `POST /tools/<name>` with body `{"arguments": ..., "call": ...}` and the
   app's own authority (`backend/app/app_tools.py`). Only the platform reaches
@@ -392,6 +424,27 @@ manifest, layered by how always-on they are:
   per app (unlike a service's private/public requests), so several — from this
   chat, other chats, or helpers — can reach the service at once; a tool that
   writes must do its own file or database locking. Keep tools few.
+- **A tool that needs the owner's yes.** Spending money, publishing or deleting
+  should be the owner's decision, and an agent saying "they agreed" is not
+  proof. Add `"owner_approval": true` to the tool. When a call needs a yes, the
+  service does nothing and answers status 200 with only
+  `{"needs_approval": {"title", "facts", "links", "state"}}`: `title` is one
+  plain line saying exactly what will happen (at most 160 characters; Möbius
+  puts your app's name before it), and the rest
+  is optional: `facts` (up to 20 `{"label", "value"}`, with everything the
+  owner must know, such as the cost or the full text that goes out), `links`
+  (up to 4 `{"label", "url"}`) and `state` (any JSON up to 4 KB, never shown).
+  Möbius shows that on its own card in the chat, naming your app, and tells the
+  agent to wait. After the owner's tick the agent makes the same call again,
+  and the body then also carries `"approval": {"id", "approved_at", "state"}`.
+  That field comes only from Möbius, so act on it and on nothing in
+  `arguments`. A tick covers that exact call in that chat and is used once,
+  even if your service then fails; a tick given to one
+  version of your app never reaches another. Before acting, compare `state` with now
+  (the price, the version) and answer `needs_approval` again if it changed.
+  Decide per call: a free or harmless one can simply run. Helpers, app agents
+  and conversations an app created cannot ask, and their agent is told so.
+  Your own screen needs none of this for a button the owner presses there.
 - **Python dependencies for a service or Python job.** Without a declaration,
   these run on the platform's interpreter and borrow its libraries, which can
   change on any platform update, and anything installed live disappears when
@@ -1032,6 +1085,40 @@ a message of type `moebius:app-block-init` with the new scene in
   when nothing moves and while `window.mobius.visible` is false, and respect
   `prefers-reduced-motion`.
 
+### Listing what an app makes
+
+An app that keeps items in its own storage (pages, boards, reports) can show the
+ones a chat made in that chat's Brain menu, and let the owner add one to
+Projects. Declare where the items are:
+
+```json
+"contributes": {
+  "creations": {"version": 1, "records": "items", "sources": "sources", "open": "item"}
+}
+```
+
+- Each item is one JSON record in storage at `<records>/<id>.json`, the id
+  1-64 letters, digits, `-` or `_` and equal to the file name:
+  `{"id", "title", "description", "chat_id", "created_at", "updated_at",
+  "current_version", "versions": [{"v", "chat_id", "created_at"}],
+  "related_apps": [{"id", "slug"}], "project_import"}`. Only `id` is required
+  for the menu; the rest is read when present.
+- A chat lists an item it started (`chat_id`), one any of its `versions` came
+  from, and one whose `related_apps` names an app the chat built. Pressing it
+  opens your app with the intent `<open>:<id>`, which arrives as
+  `{type: 'moebius:app-intent', intent}` like any other.
+- With `sources`, an item whose record has `"current_version"` (1 or more) and
+  `"project_import": {"template_id": "<an installed project template>",
+  "files": [{"path": "index.html", "storage_path": "<sources>/<id>/index.html"}]}`
+  can be added to Projects, where it is edited in place in `<sources>/<id>/`
+  (each file at the same path inside it; at most 500 files, 100 MiB). Offer the
+  button with `window.mobius.projects.importSources()`, which lists your own
+  eligible items as `{id, name}`, and `importSource(id)`, which opens the
+  Project (PROJECT-APPS.md). An app can list and hand over only its own items.
+- Möbius reads records as your app wrote them and shows them as text; a record
+  over 1 MiB is not offered for Projects. An older Möbius ignores the
+  declaration, and one that knows a later `version` only leaves yours out.
+
 ### Changing a part of Möbius
 
 When the owner wants Möbius itself to look or work differently (another message
@@ -1374,7 +1461,7 @@ for `\cancel`, so check the formulas the app uses.
 
 Do not make an offline-capable app depend on an absolute CDN import. A dynamic `https://esm.sh/...` import bypasses the app bundle, fails cold offline, and can strand the entire render path. If a package is not in the supported list, it needs a deliberate platform change (see `mobius-development.md`); do not work around it with a CDN import in an offline-capable app. Keep the browser-level module under the parent broker's 8 MiB transfer cap.
 
-Online-only apps may still use an explicit `https://esm.sh/...` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
+Online-only apps may still use an explicit `https://esm.sh/<package>@<exact version>` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
 
 ---
 
@@ -2312,6 +2399,11 @@ the count says nothing about other new activity. The default `kind` is
 ignores the field and shows the count as unread, and its answer has no
 `kind`, so an app can send `kind` without checking the version. A report's
 kind applies with its count: a stale report changes neither.
+
+Tapping an updates count opens the app with the intent `updates`, delivered as
+a `moebius:app-intent` message like any other; handle it to show what is
+waiting. An app that ignores it just opens, as every app does for an unread
+count.
 
 Report from wherever the count actually changes. If items can arrive while the
 app is closed, report from the app's service or job (with its `APP_TOKEN`), not

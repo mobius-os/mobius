@@ -504,19 +504,23 @@ def _save_notice(db, row, item_key, notice) -> None:
   reviews.save_effect_outcome(db, row, TAKEOVER_NOTICE_KEY, lambda current: {**current, item_key: notice})
 
 
+def _notice_unconfirmed(notice) -> bool:
+  """GitHub may have this takeover comment: it was neither confirmed nor refused before dispatch."""
+  return notice.get("state") not in {"posted", "not_dispatched"}
+
+
 def _require_takeover_announced(row) -> None:
   """A takeover starts only once GitHub confirmed its comment; a lost answer is never resent."""
   for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values():
     if notice.get("state") == "not_dispatched":
       raise HTTPException(409, f"The takeover comment was not posted, so nothing was started. {notice.get('summary', '')}".strip())
-    if notice.get("state") != "posted":
+    if _notice_unconfirmed(notice):
       raise HTTPException(502, TAKEOVER_NOTICE_UNCONFIRMED)
 
 
 def _takeover_unconfirmed(row) -> bool:
   """A takeover comment is still on its way or GitHub's answer to it was lost: it may be posted."""
-  return any(notice.get("state") in {"posting", "unknown"}
-             for notice in ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values())
+  return any(map(_notice_unconfirmed, ((row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY) or {}).values()))
 
 
 def _takeover_refusal(db, row, actor) -> str | None:
@@ -749,9 +753,23 @@ def _reported_outcome(previous, body, row, principal):
   """Build private review evidence once; callers add only transition facts."""
   return {**previous, "state": body.state, "summary": body.summary, "scope": body.scope,
     "tests": body.tests, "tests_passed": body.tests_passed,
-    "reviewed_base_sha": body.reviewed_base_sha, "head_sha": body.head_sha, "blocking": body.blocking,
-    "blocked": body.blocked,
+    "reviewed_base_sha": body.reviewed_base_sha, "independent_receipt_id": body.independent_receipt_id,
+    "head_sha": body.head_sha, "blocking": body.blocking, "blocked": body.blocked,
     "review_chat_id": row.chat_id, "review_run_id": principal.run_id}
+
+
+async def _name_receipt_later(db, row, item_key, body, principal):
+  """A Review that reported all clear without its independent receipt, or before a newer one, may still name it.
+
+  Its judgment stays as recorded; `_all_clear_receipt` checks the receipt in full whenever it is used."""
+  async with chat_queue.get_transition_lock(f"review-admission:{row.id}"):
+    _parent(db, row, principal)  # Refresh before considering any private evidence.
+    current = (row.outcomes_json or {}).get(item_key, {})
+    named = body.independent_receipt_id
+    if (row.mode == "review" and current.get("state") == body.state == "all_clear"
+        and named != current.get("independent_receipt_id")
+        and any(receipt.get("id") == named for receipt in current.get("independent_reviews", []))):
+      reviews.save_outcome(db, row, item_key, {**current, "independent_receipt_id": named})
 
 
 async def _record_failed_live_read(db, row, item_key, body, principal, error):
@@ -862,12 +880,14 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
       raise HTTPException(409, "This head was not in the approved selection.")
     previous = row.outcomes_json.get(item_key, {})
     if public.require_same_evidence(previous, body.model_dump()) and not _merge_continues(row, previous):
+      await _name_receipt_later(db, row, item_key, body, principal)
       return {"run": _run_view(db, row)}
     attempted = _merge_attempted(previous)
     if previous.get("state") == "merged":
       return {"run": _run_view(db, row)}
     if row.mode == "review" and previous.get("state") == "all_clear":
       if not (row.options_json or {}).get("post_review"):
+        await _name_receipt_later(db, row, item_key, body, principal)
         return {"run": _run_view(db, row)}
       # Failed-live-read reporting also writes evidence without arming a post.
       # Preserve this precheck as well as the concurrent writer-fenced check.
@@ -904,8 +924,7 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
               "not_posted": held.not_posted_reply(str(exc.detail), target["head_sha"],
                                                   await held.current_head(_gh, cwd, target),
                                                   core=row.app_id is None and _proposes_verdict(row))}
-    outcome = {**_reported_outcome(previous, body, row, principal),
-               "independent_receipt_id": body.independent_receipt_id}
+    outcome = _reported_outcome(previous, body, row, principal)
     if attempted:
       reviews.settle_merge_observation(db, row, item_key, previous,
                                        await _observe_merge(previous, target, pull, cwd))
@@ -1978,17 +1997,24 @@ class ChatStatusIntent(BaseModel):
     return self
 
 
-def _chat_status_actor(db, principal):
+APP_CHAT_ONLY_MERGES = ("An app created this conversation, so it can merge a pull request but do nothing else here. "
+                        "Use an ordinary chat or Contribute. Nothing was sent.")
+
+
+def _chat_status_actor(db, principal, action):
   require_account_owner(principal)
   if (principal.scope != "owner" or principal.app_id is not None or principal.via_agent_chat is not None
       or principal.delegation_id is not None or not principal.chat_id or not principal.run_id):
     raise HTTPException(403, "Only the originating top-level owner conversation can use this approval.")
-  live = db.query(models.ChatRun.id).join(models.Chat).filter(
+  live = db.query(models.ChatRun.id, models.Chat.created_by_app_id).join(models.Chat).filter(
     models.ChatRun.id == principal.run_id, models.ChatRun.chat_id == principal.chat_id,
-    models.ChatRun.status == "running", models.Chat.deleted_at.is_(None),
-    models.Chat.created_by_app_id.is_(None)).first()
+    models.ChatRun.status == "running", models.Chat.deleted_at.is_(None)).first()
   if not live:
     raise HTTPException(409, "The originating conversation is no longer live.")
+  # An app may show this chat in its own frame, so its yes to a merge is taken only from the owner's own shell:
+  # a tick there (``owner_input_requests.stage_owner_answers``) or a message typed there (``owner_typed_messages``).
+  if live.created_by_app_id is not None and action != "merge":
+    raise HTTPException(403, APP_CHAT_ONLY_MERGES)
 
 
 def _chat_status_payload(intent):
@@ -2328,7 +2354,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   answered by it, with a visible record in the chat and no card; the same
   one-use apply spends it (github-workflows, "Chat-approved actions").
   """
-  _chat_status_actor(db, principal)
+  _chat_status_actor(db, principal, intent.action)
   body = _chat_status_payload(intent)
   # The same live reads that build the owner-tap sheet.
   sheet = await _chat_action_sheet(db, principal, intent.action, body)
@@ -2344,7 +2370,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   # supplies this text from the guarded sheet, including a 1000-char note.
   from app.agent_work_claims import claim_work
   async with chat_queue.get_transition_lock(f"pr-status-ask:{binding}"):
-    _chat_status_actor(db, principal)
+    _chat_status_actor(db, principal, intent.action)
     cited = (owner_typed_messages.verify(db, principal, intent.owner_message)
              if intent.owner_message is not None else None)
     if cited is not None:
@@ -2413,19 +2439,24 @@ def _recheck_owner_message(db, principal, cited) -> None:
     raise HTTPException(403, owner_typed_messages.NOT_OWNER_TYPED)
 
 
+def chat_status_pr_job(db, owner_id, repo, number) -> dict | None:
+  """The agent job a chat-approved merge or status change asks about.
+
+  A standalone chat acts outside any single app, so Respond jobs count
+  regardless of which Contribute installation owns their chat. Only an agent
+  asks for a chat status approval, so the job names its holder.
+  """
+  review = _pr_job(db, owner_id, repo, number, name_holder=True)
+  if review and review["state"] != "stalled":
+    return review
+  respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
+  return _named_respond({"kind": "respond", **respond}) if respond else review
+
+
 @asynccontextmanager
 async def _chat_status_job(db, owner_id, repo, number):
-  # A standalone chat acts outside any single app. Include Respond jobs
-  # regardless of which Contribute installation owns their chat.
-  # Only an agent asks for a chat status approval, so the refusal names the holder.
-  async with _pr_job_held(db, owner_id, repo, number, name_holder=True) as review_job:
-    def job():
-      review = review_job()
-      if review and review["state"] != "stalled":
-        return review
-      respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
-      return _named_respond({"kind": "respond", **respond}) if respond else review
-    yield job
+  async with _pr_job_held(db, owner_id, repo, number, name_holder=True):
+    yield lambda: chat_status_pr_job(db, owner_id, repo, number)
 
 
 @router.post("/api/github/pulls/status-approval/{approval_id}/apply",
@@ -2440,13 +2471,11 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   the same action twice. A request GitHub received stays spent, even one it
   refused.
   """
-  _chat_status_actor(db, principal)
+  _chat_status_actor(db, principal, intent.action)
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
   row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
-  if (row is None or row.status != "answered" or row.answered_by not in owner_input_requests.OWNER_APPROVERS
-      or row.answered_revision != row.revision or (row.spec_json or {}).get("platform_status") != binding
-      or (row.answer_json or {}).get("selected") != ["0"]):
+  if row is None or not status_approval_answered(row, binding):
     raise HTTPException(403, "The owner has not approved this exact status change.")
   cited = None
   if row.answered_by == owner_input_requests.OWNER_MESSAGE_ANSWER:
@@ -2460,31 +2489,21 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
 
   # A released or transferred claim cannot carry consent into another acquisition.
   def authorize():
-    _chat_status_actor(db, principal)
+    _chat_status_actor(db, principal, intent.action)
     if cited is not None:
       # A deleted or rewritten message withdraws the approval it gave.
       _recheck_owner_message(db, principal, cited)
       if evidence and _run_evidence(db, principal, body) != evidence:
         raise HTTPException(409, "The review evidence changed. Nothing was sent.")
-    newest = db.query(models.OwnerInputRequest.id).filter_by(
-      chat_id=principal.chat_id, key=row.key).order_by(
-        models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
-    if not newest or newest.id != approval_id:
-      raise HTTPException(409, "A later request superseded this approval.")
-    if not db.query(models.AgentWorkClaim.id).filter_by(
-        owner_id=principal.owner.id, owner_chat_id=principal.chat_id,
-        work_key=row.spec_json["work_key"], acquisition_id=row.spec_json["acquisition"],
-        released_at=None, completed_at=None).first():
-      raise HTTPException(409, "This status approval's work is no longer held by this chat.")
+    released = status_approval_released(db, principal.owner.id, row)
+    if released:
+      raise HTTPException(409, released)
   authorize()
   # Spent before the action, so a concurrent or lost-response apply can never
   # start a second write; only this call may hand it back, below.
-  burned = db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
-    models.OwnerInputRequest.outcome_json.is_(None)).update(
-      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False)
+  burned = owner_input_requests.stage_approval_spent(db, row)
   db.commit()
-  if burned != 1:
+  if not burned:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
   merge_guard = (_cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
@@ -2508,6 +2527,25 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   if intent.action == "repair-push" and _hand_back(db, row, intent.action, body, watch, authorize):
     result = {**result, "approval": "unspent"}
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
+
+
+def status_approval_answered(row, binding: str) -> bool:
+  """Whether a status card holds the owner's current yes to exactly the request ``binding`` names."""
+  return owner_input_requests.owner_approved(row) and (row.spec_json or {}).get("platform_status") == binding
+
+
+def status_approval_released(db, owner_id, row) -> str | None:
+  """Why a status card no longer carries its chat's consent: a later request for the same action in that chat,
+  or the work claim it was asked under released, completed or held elsewhere; None while it does."""
+  newest = db.query(models.OwnerInputRequest.id).filter_by(chat_id=row.chat_id, key=row.key).order_by(
+    models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
+  if not newest or newest.id != row.id:
+    return "A later request superseded this approval."
+  if not db.query(models.AgentWorkClaim.id).filter_by(
+      owner_id=owner_id, owner_chat_id=row.chat_id, work_key=row.spec_json["work_key"],
+      acquisition_id=row.spec_json["acquisition"], released_at=None, completed_at=None).first():
+    return "This status approval's work is no longer held by this chat."
+  return None
 
 
 # True for every hand-back: a cause that clears lets the same approval through, while a pull

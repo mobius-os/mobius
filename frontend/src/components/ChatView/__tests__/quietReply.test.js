@@ -15,14 +15,7 @@ import MOMENTS from '../../../../../backend/tests/fixtures/reply_moments.json' w
 globalThis.location = { origin: 'http://localhost' }
 globalThis.window = { location: globalThis.location, innerHeight: 800 }
 
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [{
-    name: 'dompurify-ssr-stub', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-    load: id => id === '\0dompurify-stub' ? 'export default { sanitize: value => String(value) }' : null,
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: AssistantReply } = await vite.ssrLoadModule('/src/components/ChatView/AssistantReply.jsx')
 const { assistantReplyGroups } = await vite.ssrLoadModule('/src/components/ChatView/assistantReplies.js')
@@ -162,7 +155,7 @@ test('an answer never folds behind the closing up or the sign-off that follows i
   const goal = tool('g', 'mcp__mobius_control__update_goal', '{"complete":true}')
   const save = tool('m', 'mcp__mobius_control__memory_remember', 'x', { routine: true })
   for (const closing of [[goal], [save], [thinking('wrap up', 5), goal],
-    [tool('r', 'mcp__mobius_control__memory_remember', 'x')], [tool('f', 'mcp__mobius_control__reflection_log_friction', 'x')],
+    [tool('f', 'mcp__mobius_control__reflection_log_friction', 'x', { routine: true })],
     [{ type: 'activity', tool_count: 2, entries: [{ idx: 0, item: goal }, { idx: 1, item: save }] }],
     // As saved: one thought stands for all, and repeated steps are left out.
     [{ type: 'activity', tool_count: 4, thinking_count: 2, entries: [{ idx: 0, item: goal }, { idx: 1, item: thinking('', 5) }] }]]) {

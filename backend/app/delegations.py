@@ -735,7 +735,7 @@ async def retry_limit_park(
 ) -> bool:
   """Explicitly retry this exact delegated task after credits become usable.
 
-  Ordinary Subagents reattachment remains observational and never spends a
+  Ordinary reattachment remains observational and never spends a
   provider attempt. This boundary is reached only through the explicit retry
   action and accepts only the latest, still-owned usage-limit park; active,
   terminal, cancelled, or superseded child attempts remain idempotent no-ops.
@@ -1752,7 +1752,7 @@ def _delegation_status_batch(
       models.ChatRun.browser_grant_id,
     ))
   runs = db.query(models.ChatRun, _open_question_root()).join(
-    models.Delegation, models.ChatRun.id == _latest_child_run_id(),
+    models.Delegation, models.ChatRun.id == models.Delegation.latest_run_id,
   ).filter(
     models.Delegation.id.in_([row.id for row in rows]),
   ).options(load_only(*run_columns, raiseload=True)).all()
@@ -2106,12 +2106,12 @@ def serialize_delegation_list(
 
   Same projection as `serialize_delegation(include_result=False)`, but child
   runs, parent titles, and lifecycle repair are each one batched read rather
-  than three queries per row (the Subagents app polls this list).
+  than three queries per row (lists of helpers are polled).
   """
   if not rows:
     return []
   runs = db.query(models.ChatRun).join(
-    models.Delegation, models.ChatRun.id == _latest_child_run_id(),
+    models.Delegation, models.ChatRun.id == models.Delegation.latest_run_id,
   ).filter(
     models.Delegation.id.in_([row.id for row in rows]),
   ).all()
@@ -2959,9 +2959,13 @@ def claim_inline_delegation_observation(
   return "parent_wake" if row.notify_parent_on_complete else "inline"
 
 
+# A parent whose latest run ended any other way takes no result by itself.
+WAITING_PARENT_RUN_STATUSES = ("completed", *models.NONTERMINAL_RUN_STATUSES)
+
+
 def parent_wake_blocker(
   db: Session, parent_chat_id: str, source_work_id: str,
-  root_run_id: str | None,
+  root_run_id: str | None = None,
 ) -> tuple[str | None, models.ChatRun | None]:
   """Why an idle parent's helper result cannot wake it, plus its source run.
 
@@ -2971,6 +2975,9 @@ def parent_wake_blocker(
   decides is the parent's last outcome and the helper's own source work: a
   closed Goal, or plain work whose latest run the owner stopped, stays quiet
   until the owner returns. So does a helper a parent's Stop still holds.
+
+  Without ``root_run_id`` it finds the run the result would continue itself,
+  and only once the parent's own state has not already answered.
   """
   from app.run_state import _recoverable_result_goal
 
@@ -2997,9 +3004,7 @@ def parent_wake_blocker(
   ).order_by(
     models.ChatRun.started_at.desc(), models.ChatRun.id.desc(),
   ).limit(1).scalar()
-  if latest_status not in (
-    None, "completed", *models.NONTERMINAL_RUN_STATUSES,
-  ):
+  if latest_status not in (None, *WAITING_PARENT_RUN_STATUSES):
     return "parent_not_waiting", None
   owned_goal = db.query(models.Delegation.id).filter(
     models.Delegation.parent_chat_id == parent_chat_id,
@@ -3013,6 +3018,8 @@ def parent_wake_blocker(
   ).first()
   if goal is not None and goal.status != "open":
     return "goal_closed", None
+  if root_run_id is None:
+    root_run_id = _parent_wake_continuation_root(db, parent_chat_id, source_work_id)
   source = db.query(models.ChatRun).filter(
     models.ChatRun.chat_id == parent_chat_id,
     or_(
@@ -3036,17 +3043,23 @@ def _self_resuming_helper_rows(
 ) -> list[tuple[models.Delegation, str]]:
   """Wake-enabled helper rows that still own a future parent continuation.
 
-  ``None`` reads every parent: the few live helper rows are cheaper to scan
-  than binding thousands of drawer chat ids.
+  ``None`` reads every parent: ``ix_delegations_owed_result`` holds just the
+  helpers with a result still owed, so finished ones cost nothing here.
   """
   if parent_chat_ids is not None and not parent_chat_ids:
     return []
   candidate_run_statuses = tuple(
     set(models.NONTERMINAL_RUN_STATUSES) | WAKE_ELIGIBLE_RUN_STATUSES
   )
+  # parent_wake_blocker's own check, made here so that results nobody will
+  # collect, which stay owed for good, are not examined one by one.
+  parent_run = aliased(models.ChatRun)
+  parent_status = select(parent_run.status).where(
+    parent_run.chat_id == models.Delegation.parent_chat_id,
+  ).order_by(parent_run.started_at.desc(), parent_run.id.desc()).limit(1).scalar_subquery()
   rows = (
     db.query(models.Delegation)
-    .outerjoin(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
+    .outerjoin(models.ChatRun, models.ChatRun.id == models.Delegation.latest_run_id)
     .filter(
       true() if parent_chat_ids is None
       else models.Delegation.parent_chat_id.in_(parent_chat_ids),
@@ -3062,6 +3075,7 @@ def _self_resuming_helper_rows(
           models.Delegation.startup_prompt.is_not(None),
         ),
       ),
+      func.coalesce(parent_status, "completed").in_(WAITING_PARENT_RUN_STATUSES),
     )
     .order_by(models.Delegation.created_at.asc(), models.Delegation.id.asc())
     .all()
@@ -3077,9 +3091,7 @@ def _self_resuming_helper_rows(
       continue
     key = (row.parent_chat_id, delegation_source_work_id(row))
     if key not in blocked:
-      blocked[key] = parent_wake_blocker(
-        db, *key, _parent_wake_continuation_root(db, *key),
-      )[0] is not None
+      blocked[key] = parent_wake_blocker(db, *key)[0] is not None
     if blocked[key] or held_at_stop_boundary(db, row):
       continue
     status, _run, _result = derived_status(db, row, load_result=False)
@@ -3281,19 +3293,6 @@ class DelegationWakeSweepResult:
   next_cursor: DelegationWakeCursor | None
 
 
-def _latest_child_run_id():
-  """Correlated scalar selecting one delegation child's authoritative run."""
-  candidate = aliased(models.ChatRun)
-  return (
-    select(candidate.id)
-    .where(candidate.chat_id == models.Delegation.child_chat_id)
-    .order_by(candidate.started_at.desc(), candidate.id.desc())
-    .limit(1)
-    .correlate(models.Delegation)
-    .scalar_subquery()
-  )
-
-
 # Result identity. A helper's result is its (Delegation, child ChatRun) pair:
 # a follow-up (message_agent) starts a new child run, so it owes a new result.
 # Every delivery record -- the Delegation's own marks, activity envelopes,
@@ -3310,7 +3309,7 @@ def current_result_undelivered():
   """SQL criterion: the helper's current result has not reached its parent."""
   return or_(
     models.Delegation.delivered_run_id.is_(None),
-    models.Delegation.delivered_run_id != _latest_child_run_id(),
+    models.Delegation.delivered_run_id != models.Delegation.latest_run_id,
   )
 
 
@@ -3335,7 +3334,7 @@ def not_held_at_stop_boundary():
   return or_(
     models.Delegation.stop_boundary_run_id.is_(None),
     models.Delegation.stop_boundary_run_id == STOP_BEFORE_FIRST_RUN,
-    models.Delegation.stop_boundary_run_id != _latest_child_run_id(),
+    models.Delegation.stop_boundary_run_id != models.Delegation.latest_run_id,
   )
 
 
@@ -3349,7 +3348,7 @@ def live_helper_parents(db: Session) -> set[str]:
   """
   latest = aliased(models.ChatRun)
   rows = db.query(models.Delegation.parent_chat_id).outerjoin(
-    latest, latest.id == _latest_child_run_id(),
+    latest, latest.id == models.Delegation.latest_run_id,
   ).filter(
     models.Delegation.cancelled_at.is_(None),
     models.Delegation.interrupted_at.is_(None),
@@ -3485,7 +3484,7 @@ def current_result_run_ids(db: Session, ids) -> dict[str, str]:
   return {
     delegation_id: run_id
     for delegation_id, run_id in db.query(
-      models.Delegation.id, _latest_child_run_id(),
+      models.Delegation.id, models.Delegation.latest_run_id,
     ).filter(models.Delegation.id.in_(ids)).all()
     if run_id is not None
   }
@@ -3503,7 +3502,7 @@ def settled_result_run_ids(db: Session, ids) -> dict[str, str]:
     return {}
   return dict(
     db.query(models.Delegation.id, models.ChatRun.id)
-    .join(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
+    .join(models.ChatRun, models.ChatRun.id == models.Delegation.latest_run_id)
     .filter(
       models.Delegation.id.in_(ids),
       models.ChatRun.status.in_(WAKE_ELIGIBLE_RUN_STATUSES),
@@ -3630,7 +3629,7 @@ def _wake_recovery_groups(
       source_key.label("source_work_id"),
     )
     .join(models.Chat, models.Chat.id == models.Delegation.parent_chat_id)
-    .join(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
+    .join(models.ChatRun, models.ChatRun.id == models.Delegation.latest_run_id)
     .filter(
       # Leave results owed during the recovery window, but do not poll deleted parents.
       models.Chat.deleted_at.is_(None),
@@ -3688,7 +3687,7 @@ def _wake_eligible_rows_for_parent(
     return []
   query = (
     db.query(models.Delegation)
-    .join(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
+    .join(models.ChatRun, models.ChatRun.id == models.Delegation.latest_run_id)
     .filter(
       models.Delegation.parent_chat_id == parent_chat_id,
       delegation_source_work_filter(source_work_id),
@@ -3794,7 +3793,7 @@ def available_delegation_results(
     return []
   query = (
     db.query(models.Delegation)
-    .join(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
+    .join(models.ChatRun, models.ChatRun.id == models.Delegation.latest_run_id)
     .filter(
       models.Delegation.parent_chat_id == parent_chat_id,
       models.Delegation.notify_parent_on_complete.is_(True),

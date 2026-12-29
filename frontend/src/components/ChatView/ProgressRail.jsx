@@ -98,8 +98,7 @@ export default function ProgressRail({
   const detailItem = items.find(item => item.expandable)
   const errorItem = items.find(item => item.clearError || item.actionError)
   return (
-    <div className="chat__progress-rail" role="group" aria-label={ariaLabel}
-      data-needs-owner={items.some(item => item.actionLabel) ? '' : undefined}>
+    <div className="chat__progress-rail" role="group" aria-label={ariaLabel}>
       {/* Above the step that opens it (FootRise). */}
       {detailItem && <FootRise key={`${resetKey}:${detailItem.key}`} open={detailsKey === detailItem.key}
         onTapAway={() => setDetailsKey(null)}

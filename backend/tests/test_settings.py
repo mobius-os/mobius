@@ -398,12 +398,14 @@ def test_unusable_saved_compact_window_reads_as_default(tmp_path, value):
 
 def test_get_settings_returns_background_agent_defaults(client, auth):
   """Background agents enable the resolved provider until explicitly set."""
+  from app import providers
+
   client.post("/api/settings", json={"provider": "codex"}, headers=auth)
   body = client.get("/api/settings", headers=auth).json()
   assert body["agent_settings"]["model"] is None
   assert body["agent_settings"]["effort"] == "medium"
   assert body["background_agents"]["primary"]["provider"] == "codex"
-  assert body["background_agents"]["primary"]["model"] == "gpt-5.6-terra"
+  assert body["background_agents"]["primary"]["model"] == providers.default_model("codex", background=True)
   assert body["background_agents"]["primary"]["effort"] == "medium"
   assert body["background_agents"]["fallback"] is None
 
@@ -419,7 +421,7 @@ def test_background_agent_defaults_do_not_inherit_chat_model_defaults(tmp_path):
   background = providers.background_agent_settings(str(tmp_path), "codex")
   assert background["primary"] == {
     "provider": "codex",
-    "model": providers.DEFAULT_BACKGROUND_MODELS["codex"],
+    "model": providers.default_model("codex", background=True),
     "effort": "medium",
   }
   assert background["fallback"] is None
@@ -818,12 +820,12 @@ def test_background_agent_settings_drops_cross_provider_models(tmp_path):
   background = providers.background_agent_settings(str(tmp_path), "claude")
   assert background["primary"] == {
     "provider": "claude",
-    "model": "claude-opus-4-8",
+    "model": providers.default_model("claude", background=True),
     "effort": "high",
   }
   assert background["fallback"] == {
     "provider": "codex",
-    "model": providers.DEFAULT_BACKGROUND_MODELS["codex"],
+    "model": providers.default_model("codex", background=True),
     "effort": "medium",
   }
 

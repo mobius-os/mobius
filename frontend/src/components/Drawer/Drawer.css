@@ -736,7 +736,8 @@
   background-clip: padding-box;
 }
 
-.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open])) .drawer__item {
+.drawer__row--project-owned.drawer__row--active .drawer__item,
+.drawer__row--project-owned .drawer__item[data-menu-open] {
   color: inherit;
   background: transparent;
 }

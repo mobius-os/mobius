@@ -1,13 +1,12 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, memo } from 'react'
-import DOMPurify from 'dompurify'
+import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import InlineContent from './InlineContent.jsx'
-import { copyPlainText } from '../messageCopy.js'
+import { copyPlainText, writeClipboard } from '../messageCopy.js'
+import { plainTextFromFragment } from '../markdownClipboard.js'
 import './codeColors.css'
 import { useMathHtml } from './math.js'
 import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight.js'
-import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
 import { visualFromToken } from './nativeVisual.js'
@@ -94,24 +93,40 @@ function useCodeHtml(code, lang, open) {
   return code.startsWith(latest.code) ? { html: latest.html, rest: code.slice(latest.code.length) } : null
 }
 
-function PlainCodeBlock({ token }) {
-  const lang = token.lang || ''
-  const code = token.text || ''
-  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
-
-  // Copy affordance: the raw token text goes to the clipboard (never the
-  // highlighted HTML), with a brief check-icon acknowledgement.
+/** The copy button in a block's lower-right corner, with a brief check-icon
+ *  acknowledgement. `copy(button)` resolves to whether anything was copied. */
+function BlockCopyButton({ label, copy }) {
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef(null)
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), [])
 
-  async function copyCode() {
-    if (!(await copyPlainText(code))) return
+  async function handleCopy(event) {
+    if (!(await copy(event.currentTarget))) return
     setCopied(true)
     clearTimeout(copyTimerRef.current)
     copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
   }
+
+  return (
+    <button
+      type="button"
+      className={`md-block-copy${copied ? ' md-block-copy--copied' : ''}`}
+      onClick={handleCopy}
+      aria-label={copied ? 'Copied' : label}
+      title={label}
+    >
+      {copied
+        ? <Check size={13} strokeWidth={2.3} aria-hidden="true" />
+        : <Copy size={13} strokeWidth={2} aria-hidden="true" />}
+    </button>
+  )
+}
+
+function PlainCodeBlock({ token }) {
+  const lang = token.lang || ''
+  const code = token.text || ''
+  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
 
   const codeClass = `md-code language-${lang}`
   let codeElement = <code className={codeClass}>{code}</code>
@@ -132,17 +147,8 @@ function PlainCodeBlock({ token }) {
         {lang && <span className="md-code-lang">{lang}</span>}
         {codeElement}
       </pre>
-      <button
-        type="button"
-        className={`md-code-copy${copied ? ' md-code-copy--copied' : ''}`}
-        onClick={copyCode}
-        aria-label={copied ? 'Copied' : 'Copy code'}
-        title="Copy code"
-      >
-        {copied
-          ? <Check size={13} strokeWidth={2.3} aria-hidden="true" />
-          : <Copy size={13} strokeWidth={2} aria-hidden="true" />}
-      </button>
+      {/* The raw token text, never the highlighted HTML. */}
+      <BlockCopyButton label="Copy code" copy={() => copyPlainText(code)} />
     </div>
   )
 }
@@ -276,18 +282,37 @@ export function Table({ token, onInternalNav, mediaDimensions }) {
   )
 }
 
+/** Copies what a quote says, without the quote markers: a quote in a reply is
+ *  usually a draft to send somewhere else. */
+function copyQuote(quote, markdown) {
+  const range = document.createRange()
+  range.selectNodeContents(quote)
+  return writeClipboard({ plainText: plainTextFromFragment(range.cloneContents()), markdown })
+}
+
+/** Set inside a quote: a quote in it is copied with it. */
+const InsideQuote = createContext(false)
+
 export function BlockQuote({ token, onInternalNav, mediaDimensions, allowAppBlocks = false }) {
+  // Only in the owner's assistant replies, like the other extras, and only
+  // once a quote still being written has something to copy.
+  const copyable = !useContext(InsideQuote) && allowAppBlocks && !!token.text?.trim()
   return (
     <blockquote className="md-blockquote">
-      {token.tokens?.map((child, i) => (
-        <BlockToken
-          key={i}
-          token={child}
-          onInternalNav={onInternalNav}
-          mediaDimensions={mediaDimensions}
-          allowAppBlocks={allowAppBlocks}
-        />
-      ))}
+      <InsideQuote.Provider value>
+        {token.tokens?.map((child, i) => (
+          <BlockToken
+            key={i}
+            token={child}
+            onInternalNav={onInternalNav}
+            mediaDimensions={mediaDimensions}
+            allowAppBlocks={allowAppBlocks}
+          />
+        ))}
+      </InsideQuote.Provider>
+      {copyable && (
+        <BlockCopyButton label="Copy text" copy={button => copyQuote(button.parentNode, token.text)} />
+      )}
     </blockquote>
   )
 }
@@ -328,33 +353,11 @@ export function ListBlock({ token, onInternalNav, mediaDimensions, allowAppBlock
   )
 }
 
-// KaTeX produces MathML elements — the same allow-list used in InlineContent.
-// Keep the two in sync when bumping KaTeX.
-const KATEX_PURIFY_CONFIG = {
-  ADD_TAGS: ['math', 'mrow', 'mn', 'mo', 'mi', 'mspace', 'msup', 'msub',
-             'msubsup', 'mfrac', 'msqrt', 'mroot', 'mtext', 'mstyle',
-             'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd',
-             'menclose', 'mpadded', 'mphantom', 'semantics', 'annotation',
-             'annotation-xml'],
-  ADD_ATTR: ['xmlns', 'display', 'encoding', 'columnalign', 'mathvariant',
-             'mathsize', 'stretchy', 'symmetric', 'lspace', 'rspace',
-             'rowalign', 'columnspacing', 'rowspacing', 'width', 'height',
-             'depth', 'voffset'],
-  FORCE_BODY: true,
-}
-
-// Sanitised display math by KaTeX output: remounting a saved answer, or the
-// renderer re-rendering around a streaming reply, reuses the clean HTML.
-const safeMathHtml = createRenderCache({ maxEntries: 256, maxChars: 1_000_000 })
-
 /** Display math. Memoised on its TeX, so a streaming reply's frames never
- *  re-render (or re-sanitise) the formulas above its growing tail. */
+ *  re-render the formulas above its growing tail. */
 export const MathBlock = memo(function MathBlock({ tex }) {
   const html = useMathHtml(tex, true)
-  if (html) {
-    const clean = safeMathHtml.read(html, () => DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG))
-    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: clean }} />
-  }
+  if (html) return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: html }} />
   return <div className="md-math-block">{tex}</div>
 })
 

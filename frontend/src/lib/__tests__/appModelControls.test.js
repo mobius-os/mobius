@@ -101,16 +101,18 @@ test('Settings lists the built-in providers and not an app\'s', () => {
 })
 
 test('Settings says when an app runs background tasks, and numbers its own rows around it', () => {
+  // Read as text around the app's name, which is a button.
   const settings = background => render(createElement(SettingsView, { active: true }), { background })
+    .replace(/<button type="button" class="settings-link">Fireworks<\/button>/g, '[Fireworks]')
   const between = settings(saved)
-  assert.match(between, /Fireworks also runs background tasks and is tried after Claude Code\. Change this in the app\./)
+  assert.match(between, /\[Fireworks\] also runs background tasks and is tried after Claude Code\. Change this in the app\. If you don’t see model settings there, update the app\./)
   assert.match(between, /aria-label="Claude Code background priority 1"/)
   assert.match(between, /aria-label="OpenAI Codex background priority 3"/)
   const first = settings([saved[1], saved[0], saved[2]])
-  assert.match(first, /Fireworks also runs background tasks and is tried first\./)
+  assert.match(first, /\[Fireworks\] also runs background tasks and is tried first\./)
   assert.match(first, /aria-label="Claude Code background priority 2"/)
   // With every listed provider set to None it is still named.
-  assert.match(settings([row('claude', false), saved[1], row('codex', false)]), /Fireworks also runs background tasks and is tried first\./)
+  assert.match(settings([row('claude', false), saved[1], row('codex', false)]), /\[Fireworks\] also runs background tasks and is tried first\./)
   // One that runs none is not in the order.
   const idle = settings([row('app-52', false), saved[0], saved[2]])
   assert.doesNotMatch(idle, /Fireworks/)

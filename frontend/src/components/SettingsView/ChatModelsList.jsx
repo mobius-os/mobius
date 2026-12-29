@@ -23,6 +23,9 @@ import { GEMINI_PAID_ONLY_MODELS } from '../ProviderAuth/GeminiConnection.jsx'
  * the page has its data and kept for the visit, so a switch never moves
  * away from the pointer or focus that just flipped it. Until then only the
  * first models show, so the list grows into place rather than shrinking.
+ *
+ * `queryOptions` go to its reads: AppModelControls, which waits for them before
+ * it shows the list, tries a failed one again itself.
  */
 const FIRST_MODELS = 5
 const FOLD_MIN = 3
@@ -33,10 +36,10 @@ export function foldedModelIds(models, hidden, backgroundModel) {
   return new Set(ids.length >= FOLD_MIN ? ids : [])
 }
 
-export default function ChatModelsList({ provider, backgroundModel = '' }) {
+export default function ChatModelsList({ provider, backgroundModel = '', queryOptions }) {
   const queryClient = useQueryClient()
-  const registryQuery = modelQueries.registry.useQuery()
-  const prefsQuery = modelQueries.prefs.useQuery()
+  const registryQuery = modelQueries.registry.useQuery(queryOptions)
+  const prefsQuery = modelQueries.prefs.useQuery(queryOptions)
   const [error, setError] = useState('')
   const [fold, setFold] = useState({ provider: null, ids: new Set(), open: false })
   const rows = catalogProviders(registryQuery.data)?.[provider]

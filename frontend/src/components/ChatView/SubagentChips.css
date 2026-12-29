@@ -1,8 +1,8 @@
 /* Live subagent helper rows — rendered inside an ActivityStretch when its
    Task/Agent tool block carries a `.subagent` map. Same low-contrast "metadata,
    not signal" voice as the activity line (.chat__activity): muted structure,
-   --danger only for a failed helper. Liveness is the label shimmer (the shared
-   chat-cadenced-mask sweep from ChatView.css), never a spinner.
+   --danger only for a failed helper. A running helper shows its current step and
+   its ticking time, under the activity line's own shimmer; never a spinner.
 
    FIXED-HEIGHT rows are load-bearing: .chat__scroll runs overflow-anchor:none
    with manual scroll anchoring (see the "Chat UX — non-negotiable constraints"
@@ -51,7 +51,7 @@
 
 .chat__subagent-dot--running {
   color: var(--muted);
-  background: var(--muted); /* CONTRACT: calm, in-progress — motion lives on the label, not here */
+  background: var(--muted); /* CONTRACT: calm, in-progress — motion lives on the activity line, not here */
 }
 .chat__subagent-dot--done {
   color: var(--m-dot-green, var(--green));
@@ -72,7 +72,6 @@
 }
 
 .chat__subagent-name {
-  position: relative;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -95,43 +94,6 @@
   font-family: var(--mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums; /* ticking seconds don't jitter the row width */
-}
-
-/* Liveness IS the label — a masked solid-text bright sweep over the base copy,
-   aligned exactly over it (position:absolute; inset:0; NO transform) with only
-   the mask position animating, reusing the activity line's chat-cadenced-mask
-   keyframes (ChatView.css). Nothing is transformed, so a drifting ghost is
-   impossible (the WebKit lesson the activity sweep already learned). Only
-   running helpers paint it. */
-.chat__subagent-name-sweep { display: none; }
-
-@media (prefers-reduced-motion: no-preference) {
-  @supports ((-webkit-mask-image: linear-gradient(#000, #000)) or (mask-image: linear-gradient(#000, #000))) {
-    .chat__subagent--running .chat__subagent-name-sweep {
-      display: block;
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      white-space: nowrap;
-      overflow: hidden;
-      /* Clip exactly like the base copy, or a long title shows a stray tail. */
-      text-overflow: ellipsis;
-      color: color-mix(in srgb, var(--text) 96%, var(--bg)); /* CONTRACT: the bright band colour over the base */
-      -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 32%, transparent 50%);
-      mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 32%, transparent 50%);
-      -webkit-mask-repeat: no-repeat;
-      mask-repeat: no-repeat;
-      -webkit-mask-size: 300% 100%;
-      mask-size: 300% 100%;
-      -webkit-mask-position: 120% 0;
-      mask-position: 120% 0;
-      animation: chat-cadenced-mask 2.4s steps(48, end) infinite;
-    }
-  }
-}
-
-@media (forced-colors: active) {
-  .chat__subagent--running .chat__subagent-name-sweep { display: none !important; }
 }
 
 /* An agent row opens its helper's own conversation. The button keeps the row's
