@@ -2716,10 +2716,11 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: authorize failed (${res.status})`);
 		const data = await res.json();
 		if (!data || typeof data.capability !== "string") throw new Error("window.mobius.chat: authorize failed (missing capability)");
+		embedUrls.granted?.(data);
 		return data.capability;
 	}
 	async function revokeEmbed(chatId, instanceId) {
-		if (!chatId || !instanceId) return;
+		if (!chatId || !instanceId || !embedUrls.sessions) return;
 		try {
 			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
@@ -3087,6 +3088,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 					if (guidance) msg.guidance = guidance;
 					if (desktopMedia) msg.desktop = desktopMedia.matches;
 					if (opts.focus === true) msg.focus = true;
+					if (typeof opts.viewerHandle === "string" && opts.viewerHandle) msg.viewerHandle = opts.viewerHandle;
 					targetFrame.contentWindow.postMessage(msg, "*");
 				},
 				onAttemptError: (error) => {

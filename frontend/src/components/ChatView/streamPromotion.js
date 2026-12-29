@@ -59,6 +59,7 @@ export function streamItemToBlock(item, { finalize = true } = {}) {
     }
   }
   if (item.type === 'secure_input') return { ...item }
+  if (item.type === 'work') return { type: 'work', ...(item.minor ? { minor: true } : {}) }
   if (item.type === 'error') {
     // Carry the whitelisted extras (resumable drives the one-tap Resume; the
     // single `pause` descriptor — {kind, resets_at?} — drives the calm "Paused"
@@ -160,7 +161,7 @@ function streamBlocksCoverMessageBlocks(msgBlocks, streamBlocks) {
     } else if (msgBlock.type === 'context_compaction') {
       if ((msgBlock.provider || '') !== (streamBlock.provider || '')) return false
       if ((msgBlock.trigger || '') !== (streamBlock.trigger || '')) return false
-    } else {
+    } else if (msgBlock.type !== 'work') {
       return false
     }
   }
@@ -188,7 +189,7 @@ function blockWeight(block) {
       + (block.answers ? 20 : 0)
   }
   if (block.type === 'error') return 40 + normalizeMirrorText(block.message).length
-  if (block.type === 'context_compaction') return 20
+  if (block.type === 'context_compaction' || block.type === 'work') return 20
   return 0
 }
 
@@ -221,6 +222,7 @@ function blocksLookLikeSameTurn(a, b) {
   if (a.type === 'tool') return !!(a.tool && a.tool === b.tool)
   if (a.type === 'question') return questionKey(a) === questionKey(b)
   if (a.type === 'error') return (a.message || '') === (b.message || '')
+  if (a.type === 'work') return true
   if (a.type === 'context_compaction') {
     return (a.provider || '') === (b.provider || '')
       && (a.trigger || '') === (b.trigger || '')
@@ -289,7 +291,7 @@ export function messageCoversAssistantStream(msg, items) {
       return (msgBlock.provider || '') === (block.provider || '')
         && (msgBlock.trigger || '') === (block.trigger || '')
     }
-    return false
+    return block.type === 'work'
   })
 }
 

@@ -1,0 +1,25 @@
+/* A public read-only chat: a title bar, then the transcript in the chat's own
+   reading column and bubbles (ChatView.css). Theme tokens only. */
+.public-chat {
+  height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr);
+  color: var(--text); background: var(--bg); font-family: var(--font);
+}
+.public-chat--center { grid-template-rows: 1fr; place-items: center; padding: 24px; box-sizing: border-box; }
+.public-chat__head {
+  min-height: 48px; display: flex; align-items: center; gap: 12px;
+  padding: 8px 16px; box-sizing: border-box; border-bottom: 1px solid var(--border-light, var(--border));
+}
+.public-chat__head h1 {
+  flex: 1 1 auto; min-width: 0; margin: 0; overflow: hidden;
+  font-size: 14px; font-weight: 600; line-height: 20px; text-overflow: ellipsis; white-space: nowrap;
+}
+.public-chat__head span { flex: none; color: var(--muted); font-size: 13px; line-height: 20px; }
+.public-chat__scroll { min-height: 0; overflow-y: auto; }
+.public-chat__list {
+  max-width: 768px; margin: 0 auto; padding: 16px 16px 48px; box-sizing: border-box;
+  list-style: none; display: flex; flex-direction: column; gap: 16px;
+}
+.public-chat__list .chat__msg { display: flex; flex-direction: column; }
+.public-chat__notice { width: min(440px, 100%); display: grid; gap: 8px; padding: 28px; box-sizing: border-box; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
+.public-chat__notice h1 { margin: 0; font-size: 22px; font-weight: 600; line-height: 1.25; }
+.public-chat__notice p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.55; }

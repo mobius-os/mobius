@@ -179,6 +179,11 @@ test('a push for the Projects list opens the Projects list', () => {
   assert.equal(safeTarget('/shell/?projects=0'), '/shell/')
 })
 
+test('a push about an invitation to a chat opens the Shared list', () => {
+  assert.equal(safeTarget('/shell/?drawer=shared'), '/shell/?drawer=shared')
+  assert.equal(safeTarget('/shell/?drawer=other'), '/shell/')
+})
+
 test('tapping a push about a project opens that project, in an open window or a new one', async () => {
   const data = { target: '/shell/?project=0b1c-2d' }
   const closed = loadPushWorker()

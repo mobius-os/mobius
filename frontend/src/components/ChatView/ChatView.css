@@ -476,6 +476,25 @@
 .chat__msg:focus { outline: none; }
 
 .chat__msg--user { align-items: flex-end; }
+/* A shared chat with more than one person: each person's message names its
+   author above the bubble, and someone else's sits on the left in an outlined
+   bubble (the reply side), so it never reads as one's own. */
+.chat__author {
+  max-width: min(85%, 75ch);
+  overflow: hidden;
+  padding: 0 4px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat__msg--user.chat__msg--others { align-items: flex-start; }
+.chat__msg--others .chat__text--user {
+  border-radius: 18px 18px 18px 5px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
 /* "Sending…" under a steered message. It takes no room, so the row keeps its
    height when the agent takes the message. */
 .chat__steer-status {
@@ -5912,6 +5931,22 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex: 1;
   min-width: 0;
 }
+/* Someone else's queued message in a shared chat names them first. */
+.queued__summary:has(.queued__author) {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+.queued__author {
+  flex: 0 1 auto;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queued__summary:has(.queued__author) .queued__text { flex: 1; min-width: 0; }
 /* A steered message's row has the text alone (SteerSending). */
 .queued--sending .queued__text { flex: 1; min-width: 0; }
 

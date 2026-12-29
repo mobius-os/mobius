@@ -41,6 +41,7 @@ import {
   Code,
   FileDocument,
   InfoCircle,
+  Members,
   Paperclip,
 } from '@openai/apps-sdk-ui/components/Icon'
 import ChatAgentNetwork from './ChatAgentNetwork.jsx'
@@ -114,6 +115,7 @@ export default function ComposerPopover({
   modelSelectionRequest = 0,
   onOpenInspector,
   onOpenSummary,
+  onOpenSharing,
   onOpenUsage,
   onOpenNetwork,
   onOpenChanges,
@@ -559,6 +561,23 @@ export default function ComposerPopover({
             </div>
           )}
           {!embedded && chatId && <ChatAgentNetwork chatId={chatId} enabled={chatReady} onOpen={() => { setOpen(false); onOpenNetwork?.() }} />}
+          {onOpenSharing && (
+            <div className="composer-popover__section">
+              <button
+                type="button"
+                className="composer-popover__row"
+                onClick={() => { setOpen(false); onOpenSharing() }}
+              >
+                <span className="composer-popover__row-icon" aria-hidden="true">
+                  <Members width={19} height={19} />
+                </span>
+                <span className="composer-popover__row-main">
+                  <span className="composer-popover__row-title">Share</span>
+                  <span className="composer-popover__row-sub">People and public link</span>
+                </span>
+              </button>
+            </div>
+          )}
           {(onOpenUsage || onOpenSummary || onOpenInspector) && (
           <div className="composer-popover__section composer-popover__section--context">
             {onOpenUsage && (

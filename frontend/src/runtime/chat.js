@@ -294,7 +294,8 @@ const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 // embedded chat: a project member's page mints its grants from the project
 // (``routes/project_guest_chats``). Defaults to the app's own chat routes.
 // An optional `apiRoot(chatId)` resolves where the frame sends its calls
-// instead of `/api`, for a chat that lives on another Möbius.
+// instead of `/api`, for a chat that lives on another Möbius, and an optional
+// `granted(answer)` sees each grant's whole answer.
 const APP_EMBED_URLS = {
   capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
   sessions: (chatId, instanceId) => (
@@ -439,11 +440,14 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
     if (!data || typeof data.capability !== 'string') {
       throw new Error('window.mobius.chat: authorize failed (missing capability)')
     }
+    embedUrls.granted?.(data)
     return data.capability
   }
 
   async function revokeEmbed(chatId, instanceId) {
-    if (!chatId || !instanceId) return
+    // A host whose grants simply expire (a shared chat's guest) names no
+    // sessions route to revoke one early.
+    if (!chatId || !instanceId || !embedUrls.sessions) return
     try {
       await appChatFetch(
         embedUrls.sessions(chatId, instanceId),
@@ -939,6 +943,9 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
           if (guidance) msg.guidance = guidance
           if (desktopMedia) msg.desktop = desktopMedia.matches
           if (opts.focus === true) msg.focus = true
+          // A shared chat's guest names their own @handle, so the frame knows
+          // which bubbles are theirs. Display only; the session is the authority.
+          if (typeof opts.viewerHandle === 'string' && opts.viewerHandle) msg.viewerHandle = opts.viewerHandle
           targetFrame.contentWindow.postMessage(msg, '*')
         },
         onAttemptError: (error) => {

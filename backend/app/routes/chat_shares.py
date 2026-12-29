@@ -1,0 +1,247 @@
+"""Share one of the owner's chats with people: the owner's sheet and the guest's pass.
+
+Owner (her own signed-in session only, never an agent, app, helper, embedded
+session or shared-browser guest, so nothing is shared as a side effect):
+
+- ``GET  /api/chat-shares/{chat_id}``: the sheet (people and link).
+- ``POST /api/chat-shares/{chat_id}/people``: invite an @handle. The
+  invitation goes to their Möbius; when it cannot be delivered, the answer
+  carries a one-use join link for the owner to send herself.
+- ``POST /api/chat-shares/{chat_id}/people/{member_id}/join-link``: a fresh
+  one-use join link for someone not joined yet, who joined by link, or whose
+  access ended.
+- ``DELETE /api/chat-shares/{chat_id}/people/{member_id}``: remove; their
+  sessions and open streams end at once.
+
+Guest (``chat_shares``):
+
+- ``POST /api/chat-guests/join``: spend an invitation secret (from a join
+  link or the invitee's Möbius) for a chat-only guest pass. Rate limited.
+- ``POST /api/chat-guests/embed-capability``: with the pass, a one-use grant
+  for that chat's embedded session (``routes/chat_embed``) and a fresh pass,
+  so access lasts while the person keeps coming back.
+"""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from slowapi import Limiter
+from sqlalchemy.orm import Session
+
+from app import auth, chat_shares, models, settled
+from app.database import SessionLocal, get_db
+from app.net_utils import rate_limit_client
+from app.deps import (
+  Principal, _oauth2, _resolve_owner, get_principal, is_owner_typed_principal, reject_cross_site,
+)
+from app.routes.chat_embed import EmbedInstanceBody, mint_grant
+
+router = APIRouter(tags=["chat-shares"])
+owner_router = APIRouter(prefix="/api/chat-shares")
+guest_router = APIRouter(prefix="/api/chat-guests")
+
+# Join attempts arrive from anyone holding a link; one bucket caps guessing.
+# Per visitor (the platform's proxy-aware address, never a raw header), and a
+# larger cap for everyone together, so no one visitor can lock invitees out.
+# One Limiter for both: slowapi checks only the first Limiter on a request.
+# The visitor's own limit is written last because slowapi checks from the bottom
+# up and counts a request before refusing it: checked first, a refused request
+# takes nothing from everybody's allowance.
+join_limiter = Limiter(key_func=rate_limit_client)
+
+
+def _join_everyone(request) -> str:
+  return "chat-guest-join"
+
+
+class StrictBody(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+
+class PersonBody(StrictBody):
+  handle: str = Field(min_length=1, max_length=40)
+
+
+class LinkBody(StrictBody):
+  on: bool
+
+
+class JoinBody(StrictBody):
+  secret: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+  # Saved by the invitee's Möbius before its first try (``chat_shares.redeem``).
+  key: str | None = Field(default=None, min_length=16, max_length=128)
+
+
+def get_sharing_owner(principal: Principal = Depends(get_principal)) -> Principal:
+  """The owner in her own signed-in session: only she shares a chat."""
+  if not is_owner_typed_principal(principal):
+    raise HTTPException(403, "Only the owner can share a chat.")
+  return principal
+
+
+def _owner_chat(db: Session, chat_id: str) -> models.Chat:
+  chat = db.query(models.Chat).filter(
+    models.Chat.id == chat_id, models.Chat.deleted_at.is_(None),
+  ).first()
+  if chat is None or db.get(models.ProjectGuestChat, chat_id) is not None:
+    raise HTTPException(404, "Chat not found.")
+  return chat
+
+
+async def _owner_handle(db: Session, owner: models.Owner) -> str | None:
+  from app.routes.identity import owner_handle
+  return await owner_handle(db, owner)
+
+
+@owner_router.get("/{chat_id}")
+def read_sheet(chat_id: str, _: Principal = Depends(get_sharing_owner), db: Session = Depends(get_db)):
+  return chat_shares.sheet(db, _owner_chat(db, chat_id))
+
+
+def _record_invitation(chat_id: str, handle: str, sender: str) -> tuple[str, str]:
+  """Make the member and its invitation in a session of its own (off the
+  event loop); returns the member id and the secret."""
+  with SessionLocal() as db:
+    chat = _owner_chat(db, chat_id)
+    member, secret = chat_shares.invite(db, chat, handle, owner_handle=sender)
+    db.commit()
+    return member.id, secret
+
+
+@owner_router.post("/{chat_id}/people", dependencies=[Depends(reject_cross_site)])
+async def invite_person(
+  chat_id: str, body: PersonBody,
+  principal: Principal = Depends(get_sharing_owner), db: Session = Depends(get_db),
+):
+  chat_shares.require_shareable(db, _owner_chat(db, chat_id))
+  sender = await _owner_handle(db, principal.owner)
+  if not sender:
+    raise HTTPException(409, "Choose your @handle in Möbius · You before inviting people by handle.")
+  member_id, secret = await settled.run_settled(_record_invitation, chat_id, body.handle, sender)
+  db.expire_all()
+  member = db.get(models.ChatShareMember, member_id)
+  delivery = await chat_shares.deliver(db, principal.owner, member, secret, sender)
+  join_url = None
+  if delivery == "failed":
+    # Their Möbius could not take it: the owner sends a one-use link herself.
+    # It carries a fresh secret: whichever host the delivery reached may hold
+    # the first one, so that one is revoked here.
+    join_url = chat_shares.join_url(await settled.run_settled(_fresh_join_secret, member_id))
+    db.expire_all()
+  # Read after any join link, so the sheet lists them as invited by link.
+  result = {**chat_shares.sheet(db, _owner_chat(db, chat_id)), "invited": member_id, "delivery": delivery}
+  if join_url is not None:
+    result["join_url"] = join_url
+  return result
+
+
+def _fresh_join_secret(member_id: str) -> str:
+  with SessionLocal() as session:
+    member = session.get(models.ChatShareMember, member_id)
+    secret = chat_shares.issue_join_link(session, member)
+    session.commit()
+    return secret
+
+
+@owner_router.post("/{chat_id}/people/{member_id}/join-link", dependencies=[Depends(reject_cross_site)])
+def new_join_link(
+  chat_id: str, member_id: str,
+  _: Principal = Depends(get_sharing_owner), db: Session = Depends(get_db),
+):
+  chat = _owner_chat(db, chat_id)
+  chat_shares.require_shareable(db, chat)
+  member = db.get(models.ChatShareMember, member_id)
+  if member is None or member.chat_id != chat.id or member.removed_at is not None:
+    raise HTTPException(404, "That person isn't in this chat.")
+  secret = chat_shares.issue_join_link(db, member)
+  db.commit()
+  return {"join_url": chat_shares.join_url(secret)}
+
+
+@owner_router.delete("/{chat_id}/people/{member_id}", dependencies=[Depends(reject_cross_site)])
+def remove_person(
+  chat_id: str, member_id: str,
+  _: Principal = Depends(get_sharing_owner), db: Session = Depends(get_db),
+):
+  chat = _owner_chat(db, chat_id)
+  member = db.get(models.ChatShareMember, member_id)
+  if member is None or member.chat_id != chat.id:
+    raise HTTPException(404, "That person isn't in this chat.")
+  if member.left_at is not None:
+    member.left_at = None  # Already gone: this only clears the row.
+    db.commit()
+  else:
+    chat_shares.remove(db, member)
+  return chat_shares.sheet(db, chat)
+
+
+@owner_router.put("/{chat_id}/link", dependencies=[Depends(reject_cross_site)])
+async def turn_public_link(
+  chat_id: str, body: LinkBody,
+  principal: Principal = Depends(get_sharing_owner), db: Session = Depends(get_db),
+):
+  chat = _owner_chat(db, chat_id)
+  if body.on:
+    chat_shares.require_shareable(db, chat)
+  try:
+    sender = await _owner_handle(db, principal.owner) if body.on else None
+  except HTTPException:
+    sender = None  # The link works without her handle: her messages carry no name.
+  await settled.run_settled(_turn_link, chat_id, body.on, sender)
+  db.expire_all()
+  return chat_shares.sheet(db, _owner_chat(db, chat_id))
+
+
+def _turn_link(chat_id: str, on: bool, sender: str | None) -> None:
+  with SessionLocal() as db:
+    chat_shares.turn_link(db, _owner_chat(db, chat_id), on, sender)
+
+
+@guest_router.post("/join")
+@join_limiter.limit("300/minute", key_func=_join_everyone)
+@join_limiter.limit("20/minute")
+def join(request: Request, body: JoinBody, db: Session = Depends(get_db)):
+  owner = db.query(models.Owner).first()
+  if owner is None:
+    raise HTTPException(410, chat_shares.GONE)
+  member, guest_pass = chat_shares.redeem(db, owner, body.secret, body.key)
+  return {"pass": guest_pass, "chat_id": member.chat_id, "handle": member.handle}
+
+
+def _guest_member(token: str, db: Session) -> tuple[models.Owner, models.ChatShareMember, models.Chat]:
+  owner, payload = _resolve_owner(token, db)
+  if payload.get("scope") != auth.CHAT_GUEST_SCOPE:
+    raise HTTPException(403, "Token scope is not valid here.")
+  member = db.get(models.ChatShareMember, payload.get("chat_member"))
+  chat = db.get(models.Chat, payload.get("chat_id"))
+  if member is None or chat is None or member.chat_id != chat.id or not chat_shares.guest_may_enter(db, chat, member.id):
+    raise HTTPException(401, chat_shares.ACCESS_ENDED)
+  return owner, member, chat
+
+
+@guest_router.post("/embed-capability")
+def guest_embed_capability(body: EmbedInstanceBody, token: str = Depends(_oauth2), db: Session = Depends(get_db)):
+  owner, member, chat = _guest_member(token, db)
+  guest_pass = chat_shares.issue_pass(owner, member)  # committed with the grant
+  return {
+    "pass": guest_pass,
+    **mint_grant(
+      db, chat_id=chat.id, instance_id=body.instance_id,
+      owner_epoch=owner.token_epoch, role="guest", chat_share_member_id=member.id,
+    ),
+    "chat_id": chat.id,
+    "handle": member.handle,
+  }
+
+
+@guest_router.post("/leave", status_code=204)
+def guest_leave(token: str = Depends(_oauth2), db: Session = Depends(get_db)):
+  """The guest's own Möbius says they left: their pass ends now, and the
+  owner sees that they left."""
+  _, member, _ = _guest_member(token, db)
+  chat_shares.leave(db, member)
+  return Response(status_code=204)
+
+
+router.include_router(owner_router)
+router.include_router(guest_router)

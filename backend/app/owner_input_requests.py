@@ -2592,10 +2592,15 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
   return answer, kind not in _CHOICE_KINDS or bool(selected)
 
 
-def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
+def answers_message(reports: list[dict[str, Any]], *, owner: bool, by: dict | None = None) -> str:
   """The continuation's provider text: what was picked and what was typed,
-  apart, so typed text can never read as a choice."""
-  answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
+  apart, so typed text can never read as a choice. ``by`` names a shared
+  chat's guest who answered (chat_authors), never as the owner."""
+  from app.chat_authors import is_guest_author, name
+  if is_guest_author(by):
+    answerer = f"{name(by)}, a guest in this shared chat (not the owner),"
+  else:
+    answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
   lines = [f"{answerer} answered open requests:"]
   for report in reports:
     lines.append(f"- {report['key']} ({report['kind']}): {report['prompt']}")

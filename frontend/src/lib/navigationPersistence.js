@@ -118,6 +118,8 @@ export function parseShellDeepLink(location = globalThis.location) {
       }
       if (project) return { view: 'project', projectId: project }
       if (projects === '1') return { view: 'projects' }
+      // Home, with the sidebar open on its Shared list (Shell opens it).
+      if (params.get('drawer') === 'shared') return { view: 'chat', drawer: 'shared' }
       if (params.has('settings')) {
         const section = settingsSectionOrNull(params.get('settings'))
         return { view: 'settings', ...(section ? { section } : {}) }

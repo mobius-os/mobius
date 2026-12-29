@@ -1,4 +1,4 @@
-/* One person in a project or a shared app: picture, name, a line under it, and
+/* One person in a project, a shared app or a shared chat: picture, name, a line under it, and
    what they may do at the end. Every list of people is made of these. */
 import { formatProjectDate } from '../../lib/relativeTime.js'
 import './PersonRow.css'
@@ -21,7 +21,7 @@ export function PeopleList({ label, bare = false, children }) {
 
 // `mark` stands in for the initials of someone without a name yet; `actions`
 // come before `role`, and `children` go under the row.
-export default function PersonRow({ name, picture = null, mark = null, you = false, line = '', online = false, pending = false, role, actions = null, children = null }) {
+export default function PersonRow({ name, picture = null, mark = null, you = false, line = '', online = false, pending = false, role = '', actions = null, children = null }) {
   return <li className={pending ? 'is-pending' : undefined}>
     <span className={`share-avatar${pending ? ' share-avatar--pending' : ''}`}>{picture ? <img src={picture} alt="" /> : mark || initials(name)}</span>
     <span className="share-people__who">
@@ -30,7 +30,7 @@ export default function PersonRow({ name, picture = null, mark = null, you = fal
     </span>
     <span className="share-people__end">
       {actions}
-      <span className="share-people__role">{role}</span>
+      {role && <span className="share-people__role">{role}</span>}
     </span>
     {children && <div className="share-people__link">{children}</div>}
   </li>

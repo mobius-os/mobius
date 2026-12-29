@@ -58,6 +58,10 @@ export function sanitizeEmbedGuidance(value) {
 // then DESKTOP on every change) and the frame follows that, not its own width.
 export const PROJECT_CHAT_EMBED_ID = 'project-guest'
 
+// A shared chat opened by its guest in a browser (`/join-chat`), whose grants
+// come from the guest's chat-only pass (routes/chat_shares).
+export const CHAT_GUEST_EMBED_ID = 'chat-guest'
+
 export function isProjectChatInstance(instanceId) {
   return typeof instanceId === 'string' && instanceId.startsWith(`${PROJECT_CHAT_EMBED_ID}:`)
 }

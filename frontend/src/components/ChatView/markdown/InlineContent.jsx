@@ -5,6 +5,7 @@ import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
 import {
   getMediaChatId,
+  isPublicChatMedia,
   pictureReferenceForSrc,
   privateChatImageLink,
   previewSrcForChatMedia,
@@ -322,6 +323,8 @@ export function resolveStaticImageSrc(href) {
   let src = safeImageHref(href)
   if (!src) return null
   if (src.startsWith('/api/') || src.startsWith(BASE + '/api/')) {
+    const { pathname } = new URL(src, location.origin)
+    if (isPublicChatMedia(pathname)) return apiUrl(pathname)
     // Embedded-chat bearer material is memory-only and must never enter a URL,
     // browser history, proxy log or Referer. Authorized chat media follows the
     // dedicated short-lived media-token path below; other API images stay inert.
@@ -417,7 +420,10 @@ export function ExpandableImage({
       })
     } else {
       // Non-media API path or external URL: use owner token (or no token for external).
-      setResolvedSrc(resolveStaticImageSrc(rawSrc))
+      const src = resolveStaticImageSrc(rawSrc)
+      setResolvedSrc(src)
+      // No address may be used here, so no <img> will report the failure.
+      if (!src) setPreviewResult({ src: null, state: 'failed' })
     }
     return () => { cancelled = true }
   }, [rawSrc, mediaChatId, dimensionError])

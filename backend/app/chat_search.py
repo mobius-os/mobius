@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from sqlalchemy import text as sql
 from sqlalchemy.orm import Session
 
-from app import chat_visibility
+from app import chat_authors, chat_visibility
 from app.chat_message_content import strip_upload_augmentation
 
 # Private-use sentinels around snippet matches. The API converts them to a
@@ -223,11 +223,12 @@ def _chat_hit(chat, entries, patterns: list[re.Pattern[str]]) -> dict | None:
       best = (seq, ts, role, text, spans)
   if not matched:
     return None
-  snippet = anchor_key = None
+  snippet = anchor_key = author_at = None
   if best is not None:
     seq, ts, role, text, spans = best
     snippet = _snippet(text, spans)
     anchor_key = f"{role}-{ts if ts is not None else seq}"
+    author_at = seq if role == "user" else None
   return {
     "id": chat.id,
     "title": chat.title,
@@ -236,6 +237,8 @@ def _chat_hit(chat, entries, patterns: list[re.Pattern[str]]) -> dict | None:
     "last_active": _iso_timestamp(chat.last_active),
     # Archived chats stay findable; the shell labels them.
     "archived": bool(chat.archived),
+    # Resolved by the caller: who wrote a person's matching message.
+    "_author_at": author_at,
   }
 
 
@@ -255,4 +258,19 @@ def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:
     _chat_hit(chat, _entries(db, chat.id, chat.seqs), patterns)
     for chat in _matching_chats(db, _fts_query(tokens, raw_query))
   )
-  return list(islice((hit for hit in hits if hit is not None), limit))
+  newest = list(islice((hit for hit in hits if hit is not None), limit))
+  return [_with_author(db, hit) for hit in newest]
+
+
+def _with_author(db: Session, hit: dict) -> dict:
+  """Name the author of a matching message in a shared chat, so an agent
+  reading search never takes a guest's words for the owner's
+  (``chat_authors``). Other hits are unchanged."""
+  from app import transcript_rows
+  seq = hit.pop("_author_at", None)
+  if seq is None:
+    return hit
+  mark = chat_authors.of(transcript_rows.at(db, hit["id"], seq))
+  if mark is not None:
+    hit["author"] = {"role": mark["role"], "handle": mark["handle"]}
+  return hit

@@ -24,6 +24,7 @@ import {
   reconcileStreamItems,
   applyTaskEvent,
   applyCompactionEvent,
+  applyWorkEvent,
   appendTextItem,
   discardTextItem,
   replaceTextItem,
@@ -161,6 +162,10 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *                         block in place (see streamReducers.js).
  *   secure_input_request  Trusted one-use input card. Prompt labels and status
  *                         persist; submitted values never ride SSE or chat.
+ *   work                  Someone else's agent began a run of steps, which
+ *                         only its owner is sent (backend reply_view.py).
+ *                         { minor? }: true while it only thinks or keeps
+ *                         its own records. Stands in for all of them.
  *   context_compacting    Provider started condensing its native context
  *                         window. Appends a quiet, standalone timeline
  *                         marker, running; this is not tool activity or a
@@ -1350,6 +1355,9 @@ export default function useStreamConnection(chatId, {
                 prev, event.thinking_id, event.thinking_content,
               ),
             )
+          } else if (event.type === 'work') {
+            flushBuffer()
+            applyStreamItems(prev => applyWorkEvent(prev, event))
           } else if (event.type === 'context_compacting' || event.type === 'context_compacted') {
             // A first-class chronology boundary: flush prose so the marker
             // lands exactly where the provider compacted. MsgContent

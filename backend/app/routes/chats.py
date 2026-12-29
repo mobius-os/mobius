@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.context_budget import CLAIM_SUMMARY_CHARS, CLAIM_TEXT_CHARS
-from app import chat_writer, transcript_rows
+from app import chat_authors, chat_shares, chat_writer, transcript_rows
 from app.app_chat_scopes import (
   SCOPE_MAX, ScopedStartRefused, chat_scope, chat_scope_is,
 )
@@ -34,6 +34,7 @@ from app import (
   chat_failure_activity,
   chat_search,
   drawer_pins,
+  guest_responses,
   models,
   project_agent_access,
   project_guest_chats,
@@ -66,6 +67,7 @@ from app.chat import (
   _finish_run,
   _global_stop_targets,
   bump_run_generation,
+  guest_may_stop,
   is_chat_running,
   is_chat_busy,
   mark_chat_deleted,
@@ -109,9 +111,10 @@ from app.deps import (
   get_current_owner_for_full_access_control,
   get_chat_lifecycle_observer, get_chat_lifecycle_principal,
   get_chat_view_principal, get_owner_or_chat_embed_principal,
+  get_owner_chat_embed_or_guest_principal,
   get_current_owner, get_principal,
   reject_cross_site, require_nondelegated_owner_control,
-  require_chat_embed_operation, is_owner_input_principal,
+  require_chat_embed_operation, is_chat_guest, is_owner_input_principal,
 )
 from app.resource_access import (
   get_active_chat_for_principal,
@@ -559,9 +562,12 @@ def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
 _visible_in_owner_drawer = visible_in_owner_drawer
 
 
-def _owner_projection_fields(db: Session, chat) -> dict:
-  """Chat detail's and runtime's names for the one owner projection."""
+def _owner_projection_fields(db: Session, chat, *, guest: bool = False) -> dict:
+  """Chat detail's and runtime's names for the one owner projection; a shared
+  chat's guest gets its questions only."""
   projection = owner_projection(db, chat)
+  if guest:
+    projection = guest_responses.questions_only(projection)
   return {"owner_requests": projection["requests"],
           "owner_block_run_id": projection["block_run_id"],
           "owner_requests_version": projection["requests_version"]}
@@ -595,7 +601,7 @@ def _owner_waiting_kind(
 )
 def issue_media_token(
   chat_id: str,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Issues a short-lived media token scoped to one chat's uploads and media.
@@ -646,6 +652,7 @@ def _owner_chat_summary(
   transient_owner_input_kind: OwnerInputKind | None = None,
   unseen_failure_version: int | None = None,
   project_ref: dict | None = None,
+  shared: bool = False,
 ) -> dict:
   """Canonical owner-list shape for a Chat or its lightweight projection.
 
@@ -686,6 +693,8 @@ def _owner_chat_summary(
     ),
     "has_unseen_failure": unseen_failure_version is not None,
     "unseen_failure_version": unseen_failure_version,
+    # Listed under Shared rather than Chats (chat_shares.is_live).
+    "shared": shared,
   }
 
 
@@ -881,6 +890,7 @@ def _chat_detail_response(
   anchor_key: str | None = None,
   expose_session: bool = True,
   compact: bool = False,
+  guest: bool = False,
 ) -> dict:
   """Canonical paginated chat payload shared by create and detail reads."""
   from app.chat_transcript import (
@@ -1116,10 +1126,13 @@ def _chat_detail_response(
     "active_goal_objective": active_goal_objective,
     "goal": goal,
     "pending_question_id": _open_question_id_for(chat),
+    # Whether a guest's Stop would end the turn (one guests alone started);
+    # a guest's screen offers Stop only then.
+    "guest_may_stop": bool(running) and guest_may_stop(chat.id),
     # The open requests the owner has been shown, as the block draws them
     # (one versioned projection, `owner_projection`). They never lock the
     # composer or park a turn, unlike a barring card.
-    **_owner_projection_fields(db, chat),
+    **_owner_projection_fields(db, chat, guest=guest),
     "session_id": chat.session_id if expose_session else None,
     "provider": provider,
     "created_by_app_id": chat.created_by_app_id,
@@ -1342,13 +1355,14 @@ def _drawer_page(
   return [row.id for row in page], next_cursor
 
 
-def _always_listed_chat_ids(db: Session, attention: _DrawerAttention) -> set[str]:
-  """Chats the drawer shows wherever they sit: pins and anything needing note."""
+def _always_listed_chat_ids(db: Session, attention: _DrawerAttention, shared_ids: set[str]) -> set[str]:
+  """Chats the drawer shows wherever they sit: pins, shared chats (their own
+  tab) and anything needing note."""
   marked = db.query(models.Chat.id).filter(
     models.Chat.deleted_at.is_(None),
     models.Chat.pinned_at.is_not(None) | models.Chat.pending_question_id.is_not(None),
   ).all()
-  return {row[0] for row in marked} | attention.chat_ids()
+  return {row[0] for row in marked} | attention.chat_ids() | shared_ids
 
 
 def _drawer_handoffs(
@@ -1468,8 +1482,9 @@ def list_chats(
     db, None if first_drawer_read or scope is None else scope,
     request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
   )
+  shared_ids = chat_shares.live_shared_ids(db)
   if first_drawer_read:
-    scope = [*scope, *_always_listed_chat_ids(db, attention)]
+    scope = [*scope, *_always_listed_chat_ids(db, attention, shared_ids)]
 
   # Pinned chats sort first (newest pin at top of the pinned group),
   # then unpinned by owner-send recency. `activity_at` is the drawer
@@ -1570,6 +1585,7 @@ def list_chats(
     if (
       first_drawer_read and chat.id not in page_ids and chat.pinned_at is None
       and handoff["kind"] == "none" and unseen_failure is None
+      and chat.id not in shared_ids
     ):
       # Read as a possible attention row from a loose candidate set (a stopped
       # Goal without a hold, a park with no handoff), but quiet: it belongs at
@@ -1590,6 +1606,7 @@ def list_chats(
         }
         if chat.project_ref_id is not None else None
       ),
+      shared=chat.id in shared_ids,
     ))
   # Every row is already plain JSON (isoformat strings, dicts, lists), so skip
   # FastAPI's generic re-encoding walk: on a long list it cost about as much as
@@ -1869,7 +1886,7 @@ def create_chat(
     chat = chat_writer.create_chat(
       id=chat_id,
       title=body.title or "New chat",
-      messages=body.messages or [],
+      messages=[chat_authors.without_stamp(m) for m in (body.messages or [])],
       provider=provider,
       agent_settings_json=agent_settings,
       auto_resume_on_limit=(
@@ -2504,7 +2521,7 @@ def get_chat(
   after: int | None = None,
   anchor: str | None = Query(None, max_length=512),
   compact: bool = False,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Returns a chat with paginated messages and running status.
@@ -2553,6 +2570,7 @@ def get_chat(
     # Provider thread ids are backend continuity state, not part of the
     # embedded participant surface.
     expose_session=principal.scope != "chat_embed",
+    guest=is_chat_guest(principal),
   )
   record_memory_checkpoint_once(
     "chat_detail_first_response",
@@ -2560,13 +2578,13 @@ def get_chat(
     total_messages=response.get("total"),
     returned_messages=len(response.get("messages") or []),
   )
-  return response
+  return guest_responses.chat(response) if is_chat_guest(principal) else response
 
 
 @router.get("/{chat_id}/runtime")
 def get_chat_runtime(
   chat_id: str,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Return only the mutable runtime fields used by mounted chat controls."""
@@ -2609,10 +2627,13 @@ def get_chat_runtime(
     "pending_messages": list(chat.pending_messages or []),
     "pending_revision": chat.pending_revision,
     "pending_question_id": _open_question_id_for(chat),
+    # Whether a guest's Stop would end the turn (one guests alone started);
+    # a guest's screen offers Stop only then.
+    "guest_may_stop": bool(running) and guest_may_stop(chat.id),
     # The open requests the owner has been shown, as the block draws them
     # (one versioned projection, `owner_projection`). They never lock the
     # composer or park a turn, unlike a barring card.
-    **_owner_projection_fields(db, chat),
+    **_owner_projection_fields(db, chat, guest=is_chat_guest(principal)),
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "waits": [
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)
@@ -2632,7 +2653,7 @@ def get_chat_runtime(
     park=continuation_handoff_for_chat(db, chat.id),
     goal=response["goal"],
   )
-  return response
+  return guest_responses.chat(response) if is_chat_guest(principal) else response
 
 
 @router.get("/{chat_id}/message-sources")
