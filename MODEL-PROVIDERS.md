@@ -153,8 +153,8 @@ only model lists changed: pickers and Settings refresh, account usage stays.
 
 Settings › AI providers lists only the built-in providers. Under them it says
 which connected app providers also run background tasks and when each is tried,
-without controls. An app's models are managed in the app: the picker's provider mark opens it, and the app opens the
-owner's controls from its own screen:
+without controls. An app's models are managed in the app: the picker's provider
+mark opens it, and the app opens the owner's controls from its own screen:
 
 ```js
 if (typeof window.mobius.modelControls?.open === 'function') {
