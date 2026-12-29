@@ -410,6 +410,20 @@ def discard_plan(root: Path, paths: list[str], *, max_bytes: int) -> list[Discar
   return steps
 
 
+def in_last_commit(root: Path, paths: Sequence[str]) -> set[str]:
+  """Which of these project files the last commit holds, so that discarding
+  would bring that version back."""
+  context = _discover(root)
+  if context is None:
+    return set()
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+  code, output, _truncated = _run_git(
+    context.repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD", "--", *(prefix + path for path in paths),
+  )
+  held = {path.decode("utf-8", "surrogateescape") for path in output.split(b"\0")} if code == 0 else set()
+  return {path for path in paths if prefix + path in held}
+
+
 def _committed_file(context: _GitContext, path: str, max_bytes: int) -> tuple[bytes | None, bool]:
   """A file's content in HEAD and whether it is executable there; (None,
   False) when HEAD does not have it."""

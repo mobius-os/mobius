@@ -343,10 +343,25 @@ async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
   left = [outcome.path for outcome in outcomes if outcome.result in pm.NOT_MADE]
   started = [path for path in written if not book.texts.get(path) and path not in left]
   if own and started:
-    await asyncio.to_thread(project_knowledge.add_filed, data_dir, work.project_id, started)
+    await asyncio.to_thread(_remember_started, data_dir, work, started)
   await asyncio.to_thread(_announce, work.project_id, outcomes, set(files))
   if left:
     raise Unusable(f"could not write {left}")
+
+
+def _remember_started(data_dir: Path, work: _Work, paths: list[str]) -> None:
+  """Except a file that is only deleted here: the last commit still holds what
+  someone else wrote in it, and discarding the changes brings that back."""
+  from app import project_agent_access, project_git
+  with SessionLocal() as db:
+    project = db.get(models.Project, work.project_id)
+    if project is None:
+      return
+    confined, repository = project_agent_access.is_confined(db, project), project.github_repository
+  with project_git.untrusted_settings(confined, repository=repository):
+    committed = project_git.in_last_commit(work.root, paths)
+  if started := set(paths) - committed:
+    project_knowledge.add_filed(data_dir, work.project_id, started)
 
 
 def _announce(project_id: str, outcomes: list, paths: set[str]) -> None:
