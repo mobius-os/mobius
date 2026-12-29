@@ -382,3 +382,36 @@ test('Customization: Large text and Wide chat scale the existing lengths, never 
   assert.match(chatCss, /\.chat__list \{[^}]*max-width: calc\(768px \* var\(--m-chat-width-scale, 1\)\)/)
   assert.match(chatCss, /\.chat__form \{[^}]*max-width: calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
 })
+
+test('an armed ✓ lights up in the × footprint without a box, under a pointer too', () => {
+  const css = stripComments(chatCss)
+  const { gated } = splitFinePointerHover(css)
+  // Goal and Waiting rows: the × only changes colour under a pointer, and the
+  // ✓ it turns into is the same glyph slot in the text colour.
+  const armed = css.match(/\n\.chat__row-dismiss--armed \{([^}]*)\}/)?.[1] || ''
+  assert.match(armed, /color: var\(--text\);/)
+  assert.doesNotMatch(armed, /background/, 'the armed ✓ paints no tinted box')
+  assert.doesNotMatch(css, /\.chat__row-dismiss[^{]*\{[^}]*background: (?!transparent)/,
+    'no rest, armed or hover state gives the dismiss a fill')
+  assert.match(gated, /\.chat__row-dismiss:not\(:disabled\):hover \{\s*color: var\(--text\);\s*\}/)
+  // Queued messages: the armed Discard ✓ looks the same, whatever its hover does.
+  const queued = css.match(/\.queued__cancel\[data-armed\]:not\(:disabled\) \{([^}]*)\}/)?.[1] || ''
+  assert.match(queued, /color: var\(--text\);/)
+  assert.match(queued, /background: transparent;/)
+  // Stopping…, disabled and keyboard focus keep their own treatment.
+  assert.match(css, /\.chat__row-dismiss-text \{\s*padding: 0 4px;\s*\}/)
+  assert.match(css, /\.chat__row-dismiss:disabled \{\s*cursor: default;\s*opacity: 0\.6;\s*\}/)
+  assert.match(css, /\.chat__row-dismiss:focus-visible \{\s*outline: 2px solid var\(--accent\);\s*outline-offset: -2px;\s*\}/)
+})
+
+test('the Goal and Waiting cards and the queued messages share the composer panel', () => {
+  const css = stripComments(chatCss)
+  for (const selector of ['.chat__progress-rail', '.chat__wait-card', '.queued']) {
+    const body = [...css.matchAll(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`, 'g'))].map(m => m[1]).join('')
+    assert.match(body, /background: var\(--composer-panel\);/, `${selector}: the Brain menu's opaque panel`)
+    assert.match(body, /border: 1px solid color-mix\(in srgb, var\(--text\) 10%, transparent\);/, `${selector}: a faint text edge`)
+    assert.doesNotMatch(body, /backdrop-filter/, `${selector}: opaque, so nothing to blur`)
+  }
+  assert.doesNotMatch(css, /\.chat__progress-rail:has\([^)]*\) \{\s*background/, 'an open Goal keeps the same panel')
+  assert.doesNotMatch(css, /\.chat__handoffs \.chat__wait-card \{[^}]*background/, 'grouped waits keep the same panel')
+})

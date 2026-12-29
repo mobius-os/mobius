@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 // The production CSS minifier: Vite depends on it directly and minifies the
 // shell's CSS with it.
 import { transform } from 'lightningcss'
+import { scalePx } from '../../../../scripts/postcss-desktop-density.mjs'
 
 // CSS invariants the manual scroll model depends on (CLAUDE.md "Chat UX —
 // non-negotiable constraints"). These live in ChatView.css but were asserted
@@ -181,28 +182,24 @@ test('the field and Brain share one see-through glass and one finish whose rim a
   // its edges.
   const blur = Number(shared.match(/backdrop-filter: blur\((\d+(?:\.\d+)?)px\);/)?.[1])
   assert.ok(blur > 0 && blur <= 1, `composer blur ${blur}px hides the text behind the field`)
-  // Desktop pointers carry the tint only: under the shell zoom Chrome drew
-  // ghost copies of nearby buttons with a backdrop filter on.
-  const sharedAt = css.indexOf('\n.chat__pill,\n.chat__plus,\n.chat__question-nudge,')
-  const desktopAt = css.search(/@media \(min-width: 1024px\) \{\s*\.chat__pill,\s*\.chat__plus \{ backdrop-filter: none; \}\s*\}/)
-  assert.ok(sharedAt >= 0 && desktopAt > sharedAt, 'the desktop no-blur override follows the shared rule, so it wins')
+  // Desktop keeps the blur too: the old ghosting came from the 0.9 root zoom
+  // and the glyphs' SVG filters, both gone.
+  assert.doesNotMatch(css, /backdrop-filter: none; \}/, 'no width drops the field and Brain blur')
+  assert.doesNotMatch(css, /\.chat__action-glyph[^{]*\{[^}]*filter:/, 'the action glyphs carry no filter')
   assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
   // One finish: the rim is an inset shadow over a transparent border, and the
-  // shadows take the theme's pigment, so dark mode never glows and light mode
-  // is never smudged with black.
+  // lower edge and exterior shadow are black in both themes. The shadow's 6px
+  // blur stays 6px on desktop.
   assert.match(shared, /border-color: transparent;/)
   assert.match(shared, /--rim-strength: 13%;/)
   assert.match(shared, /inset 0 0 0 1px color-mix\(in srgb, var\(--text\) var\(--rim-strength\), transparent\)/)
-  assert.equal(shared.match(/var\(--lift-shadow-tone\)/g)?.length, 2, 'the lower edge and the exterior shadow')
-  assert.doesNotMatch(shared, /rgb\(0 0 0/, 'no hard-coded black shadow')
-  assert.match(indexCss, /:root \{[^}]*--lift-shadow-tone: rgb\(0 0 0\);/, 'dark mode casts a black shadow, never a glow')
-  assert.match(indexCss, /\[data-theme="light"\] \{[^}]*--lift-shadow-tone: color-mix\(in oklab, var\(--text\) 87%, var\(--bg\)\);/,
-    'light mode keeps its neutral grey shadow')
-  // Focus only brightens the rim, on the field or Brain, never both.
-  const brainOwnsFocus = String.raw`\.chat__plus:is\(\.chat__plus--active, :focus-visible\)`
-  assert.match(css, new RegExp(
-    String.raw`\.chat__input-row:not\(:has\(${brainOwnsFocus}\)\) \.chat__pill:focus-within,\s*${brainOwnsFocus} \{\s*--rim-strength: 21%;\s*\}`,
-  ))
+  assert.match(shared, /inset 0 -1px 2px rgb\(0 0 0 \/ 12%\),\s*0 2px calc\(6 \* 1px\) rgb\(0 0 0 \/ 16%\);/)
+  assert.equal(scalePx('0 2px calc(6 * 1px) rgb(0 0 0 / 16%)'), '0 2px calc(6 * 1px) rgb(0 0 0 / 16%)')
+  assert.doesNotMatch(indexCss, /--lift-shadow-tone/, 'no separate shadow pigment per theme')
+  // Focus brightens the rim of what is in use: the field holding the caret,
+  // Brain while its menu is open, both when the caret stays in the field.
+  assert.match(css, /\n\.chat__pill:focus-within,\n\.chat__plus--active \{\s*--rim-strength: 21%;\s*\}/)
+  assert.doesNotMatch(css, /:focus-visible[^{]*\{\s*--rim-strength/, 'keyboard focus shows the ring, not a brighter rim')
   assert.doesNotMatch(css, /\.chat__pill:focus-within \{[^}]*(border-color|box-shadow):/,
     'focus never adds a ring or recolours the border')
   assert.doesNotMatch(css, /\.chat__plus\.chat__plus--active \{[^}]*background/,
@@ -214,28 +211,34 @@ test('the field and Brain share one see-through glass and one finish whose rim a
 })
 
 test('the field and Brain are one size, and every composer control keeps a full touch target', () => {
-  // Written at phone scale; the desktop density step draws 36/32/20/30.
-  const tokens = css.match(/\n:root \{\s*--composer-height: 40px;[^}]*\}/)?.[0] || ''
-  assert.match(tokens, /--composer-slot: 36px;/)
-  assert.match(tokens, /--composer-icon: 22px;/)
-  assert.match(tokens, /--composer-brain: 33px;/)
-  assert.match(css, /@media \(max-width: 620px\) \{\s*:root \{\s*--composer-height: 44px;\s*--composer-brain: 34px;\s*\}\s*\}/)
+  // Wider than a phone: 36/32/20/30 with a 6px gap, at tablet and desktop
+  // widths alike, so the desktop density step must leave them alone.
+  const tokens = css.match(/\n:root \{\s*--composer-height: [^}]*\}/)?.[0] || ''
+  const wide = { height: 36, slot: 32, icon: 20, brain: 30, gap: 6 }
+  for (const [name, px] of Object.entries(wide)) {
+    const value = tokens.match(new RegExp(`--composer-${name}: ([^;]+);`))?.[1]
+    assert.equal(value, `calc(${px} * 1px)`, `--composer-${name}`)
+    assert.equal(scalePx(value, undefined, { custom: true }), value, `desktop density keeps --composer-${name}`)
+  }
+  assert.match(css, /@media \(max-width: 620px\) \{\s*:root \{\s*--composer-height: 44px;\s*--composer-slot: 36px;\s*--composer-icon: 22px;\s*--composer-brain: 34px;\s*\}\s*\}/)
   assert.match(ruleBody('.chat__pill'), /min-height: var\(--composer-height\);/)
   assert.match(ruleBody('.chat__plus'), /width: var\(--composer-height\);\s*height: var\(--composer-height\);/)
   assert.match(ruleBody('.chat__action'), /width: var\(--composer-slot\);\s*height: var\(--composer-slot\);/)
   // The drawn controls are smaller than a thumb; their invisible targets are not.
+  // Desktop keeps them whole: multiples of 1px pass the density step as written.
   const hit = ruleBody('.chat__action::after,\n.chat__plus::after')
   assert.match(hit, /position: absolute;/)
-  assert.match(hit, /width: 44px;\s*height: 44px;/)
-  assert.match(css, /\n\.chat__plus::after \{ width: 48px; height: 48px; \}/)
+  assert.match(hit, /width: calc\(44 \* 1px\);\s*height: calc\(44 \* 1px\);/)
+  assert.match(css, /\n\.chat__plus::after \{ width: calc\(48 \* 1px\); height: calc\(48 \* 1px\); \}/)
+  assert.equal(scalePx('calc(44 * 1px)', undefined, { even: true }), 'calc(44 * 1px)')
   assert.match(ruleBody('.chat__action'), /position: relative;/)
   assert.match(ruleBody('.chat__plus'), /position: relative;/)
 })
 
 test('on a phone every full-width foot row reaches as far past the column as the field', () => {
-  // The foot's own side padding gives way, so no row can be left 4px inside
-  // the field's edges, including rows added later.
-  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat:is\(:not\(\.chat-embed \*\), \.chat-embed--project \*\) \.chat__foot \{\s*--composer-outset: 4px;\s*padding-inline: calc\(12px - var\(--composer-outset\)\);\s*\}\s*\}/)
+  // The foot's own side padding gives way, so every row sits 4px from the
+  // screen edges with the field, including rows added later.
+  assert.match(css, /@media \(max-width: 620px\) \{\s*\.chat:is\(:not\(\.chat-embed \*\), \.chat-embed--project \*\) \.chat__foot \{\s*--composer-outset: 8px;\s*padding-inline: calc\(12px - var\(--composer-outset\)\);\s*\}\s*\}/)
   assert.doesNotMatch(css, /margin-inline: calc\(-1 \* var\(--composer-outset\)\)/,
     'no single row widens itself past the others')
   assert.doesNotMatch(ruleBody('.chat__photo-offer'), /composer-outset/,
@@ -339,9 +342,11 @@ test('inside the composer, cards, menu tiles and hovered subtitles stay distinct
 test('jump to latest keeps a 44px touch target around its smaller disc', () => {
   // The button is the target at every pointer; its ::before draws the disc.
   const button = ruleBody('.chat__jump-latest')
-  assert.match(button, /width: 44px;\s*height: 44px;/)
+  assert.match(button, /width: calc\(44 \* 1px\);\s*height: calc\(44 \* 1px\);/,
+    'a multiple of 1px, so desktop density keeps the whole 44px')
+  assert.match(button, /margin: calc\(\(var\(--composer-disc\) - 44 \* 1px\) \/ 2\) auto;/)
   assert.match(css, /\n\.chat__jump-latest::before \{[^}]*width: var\(--composer-disc\);\s*height: var\(--composer-disc\);/)
-  assert.doesNotMatch(css, /\.chat__jump-latest \{[^}]*width: (?!44px)\d+px/, 'no rule shrinks the target')
+  assert.doesNotMatch(css, /\.chat__jump-latest \{[^}]*width: \d+px/, 'no rule shrinks the target')
 })
 
 // Above the composer, an open long Goal or an open wait must never cover the
