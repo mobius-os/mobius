@@ -1,8 +1,9 @@
 /* Who wrote each person's message in a shared chat, as the chat view shows it.
 
    The server stamps a stored user row with `_author: { role, handle, member }`
-   from the signed-in session (routes/chat_shares; never from the client). Rows
-   written before the chat was shared carry no stamp and are the owner's.
+   from the signed-in session (routes/chat_shares; never from the client). A
+   row nobody in the chat wrote carries its own mark instead (`senderOf`).
+   Rows from before the chat was shared carry neither and are the owner's.
    `viewer` is who is looking: `{ role: 'owner' }` in the owner's own Möbius,
    `{ role: 'guest', handle }` in a guest's chat-only session. */
 
@@ -14,6 +15,16 @@ function stampOf(message) {
   const role = author.role === 'guest' ? 'guest' : author.role === 'owner' ? 'owner' : null
   if (!role) return null
   return { role, handle: typeof author.handle === 'string' ? author.handle : '' }
+}
+
+// Who sent a row that nobody in the chat wrote, named as on the public page
+// (chat_public_view.py), or ''.
+function senderOf(message) {
+  if (stampOf(message)) return ''
+  if (message?._agent_input) return 'Another agent'
+  if (message?._initiated_by_app_id != null) return 'An app'
+  if (message?._browser_grant_id != null) return 'A guest in a shared browser'
+  return ''
 }
 
 // One person's identity across rows: every owner row is one person, stamped
@@ -52,9 +63,12 @@ export function chatPeople(messages, isPersonRow) {
  * How one person's row reads for `viewer`: `{ own, label }`. `own` keeps it on
  * the right as one's own; anyone else's sits on the left. `label` is the
  * author's @handle (the owner's unstamped rows borrow the handle a stamped
- * owner row carries), or '' when there is nothing to name.
+ * owner row carries), the sender of a row nobody in the chat wrote, or ''
+ * when there is nothing to name.
  */
 export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = '') {
+  const sender = senderOf(message)
+  if (sender) return { own: false, label: sender }
   const stamp = stampOf(message)
   const role = stamp?.role || 'owner'
   const handle = stamp?.handle || (role === 'owner' ? ownerHandle : '')
@@ -65,9 +79,9 @@ export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = 
   return { own, label: handle }
 }
 
-/** Whether two rows were written by the same person, so they may share one bubble. */
+/** Whether two rows come from the same person or sender, so they may share one bubble. */
 export function samePerson(a, b) {
-  return personKey(stampOf(a)) === personKey(stampOf(b))
+  return senderOf(a) === senderOf(b) && personKey(stampOf(a)) === personKey(stampOf(b))
 }
 
 /**
@@ -82,6 +96,8 @@ export function samePerson(a, b) {
 export function queuedAuthorship(message, viewer = OWNER_VIEWER) {
   const stamp = stampOf(message)
   if (viewer?.role === 'guest') {
+    const sender = senderOf(message)
+    if (sender) return { label: sender, mayEdit: false, mayCancel: false }
     const own = !stamp || (stamp.role === 'guest' && !!stamp.handle
       && stamp.handle.toLowerCase() === String(viewer.handle || '').toLowerCase())
     return { label: own ? '' : stamp.handle, mayEdit: own, mayCancel: own }

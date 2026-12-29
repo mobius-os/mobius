@@ -38,6 +38,24 @@ test('a guest whose handle is unknown never claims another person’s message', 
   assert.equal(messageAuthorship(guest('x'), { role: 'guest', handle: '' }).own, false)
 })
 
+test('a message nobody in the chat wrote names its sender, never the owner', () => {
+  const alice = { role: 'guest', handle: '@alice' }
+  for (const [mark, label] of [
+    [{ _browser_grant_id: 'g1' }, 'A guest in a shared browser'],
+    [{ _initiated_by_app_id: 7 }, 'An app'],
+    [{ _agent_input: true }, 'Another agent'],
+  ]) {
+    const sent = { ...plain('x'), ...mark }
+    assert.deepEqual(messageAuthorship(sent, undefined, '@sam'), { own: false, label })
+    assert.deepEqual(messageAuthorship(sent, alice, '@sam'), { own: false, label })
+    assert.equal(samePerson(sent, owner('y')), false)
+    assert.equal(samePerson(sent, sent), true)
+    // In the queue it is not a guest's to change. The owner keeps both.
+    assert.deepEqual(queuedAuthorship(sent, alice), { label, mayEdit: false, mayCancel: false })
+    assert.deepEqual(queuedAuthorship(sent), { label: '', mayEdit: true, mayCancel: true })
+  }
+})
+
 test('one provider batch keeps each person in their own bubble', () => {
   const batch = (message, index) => ({ ...message, provider_batch: { id: 'b1', index, count: 2 } })
   const mixed = [batch(owner('one'), 0), batch(guest('two'), 1)]
