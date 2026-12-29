@@ -5151,9 +5151,13 @@ export default function ChatView({
     }
     if (chatIdStaleRef.current) return data
     // A waiting answer joins the transcript when its own turn starts; until
-    // then it is in the queue, as the next read lists it.
-    if (data.status === 'queued') for (const row of rows) pendingQueue.add({ ...row, queued: true, serverTs: true })
-    else if (rows.length) commitMessages(prev => appendMessageBatch(prev, rows))
+    // then it is in the queue, as the next read lists it. A slow response can
+    // come after that turn started: its row is in the transcript already.
+    if (data.status === 'queued') {
+      for (const row of rows) {
+        if (!messagesRef.current.some(message => message.cid === row.cid)) pendingQueue.add({ ...row, queued: true, serverTs: true })
+      }
+    } else if (rows.length) commitMessages(prev => appendMessageBatch(prev, rows))
     if (data.status === 'started') {
       onMessageStartRef.current?.()
       sendingRef.current = true
