@@ -101,8 +101,28 @@ let elsewhere = params.get('elsewhere') === '1' ? [
   { chat_id: 'site', title: 'Site clean-up', requests: [close] },
 ].filter(chat => !params.get('only') || chat.chat_id === params.get('only')) : []
 const elsewhereSent = window.elsewhereSent = []
+// `?pullset=1`: one set card listing made-up pull requests of the owner's own
+// (`&repos=2` across two repositories), its record's view and Stop
+// (`window.pullSetReads`, `window.pullSetStops`); `&pullsetEnd=done` has every
+// ticked one merged by the time the record reads it.
+const twoRepos = params.get('repos') === '2'
+const pullSet = { asking_run_id: 'a-ask', id: 'r-set', key: 'pull-set-notes', kind: 'approval', revision: 1, action_key: 'pull-set:notes',
+  prompt: 'Get these pull requests merged?',
+  context: 'Untick any you want to leave out.\nThis allows the agent to: ask for reviews; push reviewed fixes; merge each one once its review and checks pass.\nEnds when all are merged or closed, or after 7 days.',
+  options: [{ id: '0', label: 'Approve these pull requests' }, { id: '1', label: 'Not now' }],
+  pull_set: { rows: [
+    { id: 'p1', title: 'Group the changelog by area', repo: 'acme/notes', number: 3128, changes: { files: 16, added: 229, removed: 499 } },
+    { id: 'p2', title: 'Link every entry to its guide', repo: twoRepos ? 'acme/guides' : 'acme/notes', number: 3131, changes: { files: 2, added: 14, removed: 3 } },
+    { id: 'p3', title: 'Add the winter screenshots', repo: 'acme/notes', number: null, changes: { files: 4, added: 40, removed: 0 }, prepared: true },
+  ] } }
+let pullSetView = null
+window.pullSetReads = 0
+window.pullSetStops = 0
+const pullSetRows = ticked => pullSet.pull_set.rows.map(row => ({ ...row, ticked: ticked.includes(row.id),
+  state: !row.number ? 'not_open' : params.get('pullsetEnd') === 'done' && ticked.includes(row.id) ? 'merged' : 'open' }))
 let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
   : params.get('secret') === '1' ? [secret]
+  : params.get('pullset') === '1' ? [pullSet]
   : params.get('onlyPublish') === '1' ? [publish]
   : params.get('readable') === '1' ? [tone, publish, channels, note]
     : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
@@ -352,9 +372,17 @@ async function serve(path, options) {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, changes: request.changes, whole: request.whole, links: request.links, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, changes: request.changes, whole: request.whole, links: request.links, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id, pull_set: request.pull_set },
+        ...(item.rows ? { rows: item.rows, set_card: request.id } : {}),
       }
     })
+    const set = body.answers.find(item => item.request_id === pullSet.id && item.rows)
+    if (set) {
+      const done = params.get('pullsetEnd') === 'done'
+      pullSetView = { id: pullSet.id, live: !done, ended: done ? 'done' : null,
+        ended_text: done ? 'This set card ended: every pull request it covers is merged or closed.' : null,
+        rows: pullSetRows(set.rows) }
+    }
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
       ts: Date.now(), cid: body.cid, owner_answers: answers,
       owner_block_run_id: body.answer_site_run_id || blockRunId }
@@ -399,6 +427,17 @@ async function serve(path, options) {
       announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: runId })
     }
     return json({ stopped: true })
+  }
+  if (path === `/api/github/pulls/set-approval/${pullSet.id}`) {
+    window.pullSetReads += 1
+    return pullSetView ? json(pullSetView) : json({ detail: 'Not found' }, 404)
+  }
+  if (path === `/api/github/pulls/set-approval/${pullSet.id}/stop` && (options.method || '').toUpperCase() === 'POST') {
+    window.pullSetStops += 1
+    if (pullSetView?.live) {
+      pullSetView = { ...pullSetView, live: false, ended: 'stopped', ended_text: 'The owner pressed Stop on this set card.' }
+    }
+    return json(pullSetView)
   }
   if (path === '/api/events/system') return system.open()
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, ...(ownerSignal && chat.id === CHAT ? { owner_input_kind: ownerKind() } : {}) })))

@@ -574,3 +574,57 @@ test('a saved answer record is drawn once, after the last row, and only where it
   const older = [{ role: 'assistant', id: 'run-0' }]
   assert.equal(withSavedAnswerRecords(older, saved, { rootOf, hasUnloadedNewer: true }), older, 'not in a window of older history')
 })
+
+// The set card (PullSetCard): its own rows and buttons, outside the checklist
+// and the shared Submit; its Approve names the pull requests left ticked.
+const pullSet = {
+  id: 'r-set', key: 'pull-set-x', kind: 'approval', revision: 1, prompt: 'Get these pull requests merged?',
+  context: 'Untick any you want to leave out.\nThis allows the agent to: ask for reviews; push reviewed fixes; merge each one once its review and checks pass.\nEnds when all are merged or closed, or after 7 days.',
+  options: [{ id: '0', label: 'Approve these pull requests' }, { id: '1', label: 'Not now' }],
+  pull_set: { rows: [
+    { id: 'p1', title: 'Fix the widget', repo: 'acme/widgets', number: 17, changes: { files: 3, added: 20, removed: 4 } },
+    { id: 'p2', title: 'Speed up search', repo: 'acme/widgets', number: 18, changes: { files: 1, added: 2, removed: 0 } },
+  ] },
+}
+
+test('a set card stays out of the approvals checklist and the shared Submit', () => {
+  const shown = view([pullSet, publish, { ...publish, id: 'r-other' }], initialOwnerRequestsLocal())
+  assert.deepEqual(approvalChecklist(shown.entries).map(entry => entry.id), ['r-publish', 'r-other'])
+  assert.equal(shown.submit.total, 2)
+  const alone = view([pullSet], initialOwnerRequestsLocal())
+  assert.equal(alone.submit.visible, false, 'its own buttons answer it')
+})
+
+test('a set card keeps its ticks as its draft and its Approve sends exactly them', () => {
+  const local = run([{ type: 'rows', request: pullSet, rows: ['p2'] }])
+  const entry = entryOf([pullSet], local, pullSet.id)
+  assert.deepEqual(entry.answer.rows, ['p2'])
+  assert.deepEqual(answerItems([{ ...entry, answer: { selected: ['0'], rows: ['p2'] } }]),
+    [{ request_id: 'r-set', revision: 1, selected: ['0'], rows: ['p2'] }])
+  assert.deepEqual(answerItems([{ ...entry, answer: { selected: ['1'] } }]), [{ request_id: 'r-set', revision: 1, selected: ['1'] }])
+  // Rows never ride along with an ordinary approval's answer.
+  assert.deepEqual(answerItems([{ id: publish.id, request: publish, answer: { selected: ['0'], rows: ['p1'] } }]),
+    [{ request_id: 'r-publish', revision: 1, selected: ['0'] }])
+})
+
+test('a set card\'s record keeps its rows and the ones ticked', () => {
+  const { entries } = answeredBlockView([{ key: 'pull-set-x', kind: 'approval', prompt: pullSet.prompt, selected: ['Approve these pull requests'],
+    chosen: ['0'], rows: ['p1'], set_card: 'r-set', asked: { id: 'r-set', kind: 'approval', prompt: pullSet.prompt, context: pullSet.context,
+      options: pullSet.options, pull_set: pullSet.pull_set } }])
+  assert.deepEqual(entries[0].request.pull_set, pullSet.pull_set)
+  assert.deepEqual(entries[0].answer.rows, ['p1'])
+})
+
+test('the set card says what each row is and what Approve approves', async () => {
+  const { approveLabel, pullSetCopy, rowMeta, tickedRows } = await import('../PullSetCard.jsx')
+  assert.equal(approveLabel(3), 'Approve 3 pull requests')
+  assert.equal(approveLabel(1), 'Approve 1 pull request')
+  assert.equal(approveLabel(0), 'Pick at least one')
+  const [row] = pullSet.pull_set.rows
+  assert.equal(rowMeta(row, false), '#17 · 3 files · +20 −4')
+  assert.equal(rowMeta(row, true), 'acme/widgets#17 · 3 files · +20 −4')
+  assert.equal(rowMeta({ id: 'p3', title: 'New', repo: 'acme/widgets', number: null, prepared: true }, false), 'Prepared here, not open yet')
+  assert.deepEqual(pullSetCopy(pullSet).allows, ['ask for reviews', 'push reviewed fixes', 'merge each one once its review and checks pass'])
+  assert.deepEqual(tickedRows({ request: pullSet, answer: null }), ['p1', 'p2'])
+  assert.deepEqual(tickedRows({ request: pullSet, answer: { rows: [] } }), [])
+})

@@ -19,8 +19,10 @@ import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
-  isApproved, isEditable, isRestartPress, linkedPrompt, ownerRequestsView, rescuedDrafts, retriedCid, sentPart, shownOptionLabel, takesFiles,
+  isApproved, isEditable, isRestartPress, isSetCard, linkedPrompt, ownerRequestsView, rescuedDrafts, retriedCid, sentPart, shownOptionLabel,
+  takesFiles,
 } from './ownerRequests.js'
+import { PullSetEntry, PullSetRecord } from './PullSetCard.jsx'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
 
@@ -570,6 +572,12 @@ export default function OwnerRequestsPanel({
             data-scroll-anchor-key={`request:${entry.id}`}>
             {entry.request.kind === 'secret'
               ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
+              : isSetCard(entry.request)
+                // Its own ticks and buttons; an answer goes out alone, through the same send.
+                ? <PullSetEntry entry={{ ...entry, ...pressed[entry.id] }} textId={`${panelId}-${entry.index}`}
+                    locked={local.submitting} error={!showSubmit && local.error ? SUBMIT_ERRORS[local.error] : ''}
+                    onTick={rows => dispatch({ type: 'rows', request: entry.request, rows })}
+                    onAnswer={answer => void sendAnswers([{ ...entry, answer, files: [], replyAside: false }], [])} />
               : (checklist.includes(entry) ? checklistEntry : answerEntry)({
                   entry: { ...entry, ...pressed[entry.id] },
                   details,
@@ -1000,7 +1008,9 @@ export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments 
         {view.entries.flatMap(entry => [
           entry === checklist[0] && checklistHead({ checklist }),
           <div key={entry.id} className={entryClass(entry, checklist)} data-request-id={entry.id} data-state={SENT}>
-            {entry.request.kind === 'secret'
+            {isSetCard(entry.request)
+              ? <PullSetRecord entry={entry} textId={`${baseId}-${entry.index}`} />
+              : entry.request.kind === 'secret'
               ? (
                 <>
                   <div className="qcard__header owner-requests__secret-head">
@@ -1028,7 +1038,7 @@ export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments 
       </div>
       {/* The block's own foot as it was once sent, so the record is the
           block greyed, at the same size. */}
-      {!bare && (
+      {!bare && !view.entries.every(entry => isSetCard(entry.request)) && (
         <div className="owner-requests__foot">
           <button type="button" className="qcard__submit" disabled>Submitted</button>
         </div>
