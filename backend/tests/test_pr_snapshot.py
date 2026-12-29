@@ -423,6 +423,16 @@ def test_reviewed_live_head_with_an_applying_approval_points_at_the_guarded_merg
     assert value["review"]["matches_live_head"] is True and value["review"]["base_moved_since"] is True
     approval = next(item for item in value["approvals"] if item["source"] == "chat approval approval-1")
     assert approval["applies_to_live_head"] is True and approval["head_sha"] == HEAD
+    # The all-clear was made against an older base: a moved base needs a fresh review of the same head
+    # (observe_base_advance), so the policy asks for one even though the card would merge.
+    step = value["next_step"]
+    assert step.startswith(POLICY) and "guarded merge route may merge" in step
+    assert (f"made against base {OLD_BASE[:12]} and the base is now {BASE[:12]}, so the head needs a fresh "
+            "independent review against the new base") in step
+    assert step.endswith("grants no approval.")
+    # Reviewed on the live base: ready.
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "live.db", merge_approval_head=HEAD, review_base=BASE))
+    assert value["review"]["base_moved_since"] is False
     assert value["next_step"].startswith("Ready:") and "guarded merge route may merge" in value["next_step"]
     assert value["next_step"].endswith("grants no approval.")
 
@@ -587,7 +597,7 @@ def test_snapshot_writes_nothing_to_the_database(tmp_path):
 
 
 def test_text_output_is_dated_and_names_the_review_and_approvals(tmp_path):
-    db = make_db(tmp_path / "m.db", merge_approval_head=HEAD)
+    db = make_db(tmp_path / "m.db", merge_approval_head=HEAD, review_base=BASE)
     process, _, _ = run(tmp_path, db=db, json_out=False)
     lines = process.stdout.splitlines()
     assert lines[0].startswith("owner/repo#7 · open · as of 20")
@@ -634,13 +644,18 @@ def test_a_moved_base_blocks_a_run_that_pins_it_and_is_named_for_a_chat_approval
     # A takeover never merges, so its base may advance: the owner's own Merge decides.
     _, value, _ = run(tmp_path, db=make_db(tmp_path / "takeover.db", mode="review_fix_merge"))
     assert not value["next_step"].startswith("Blocked:") and "needs the owner's approval" in value["next_step"]
-    # A chat merge card asks no review of the exact base (merge_exact_pull).
+    # A chat merge card asks no review of the exact base (merge_exact_pull), so it still applies; Möbius
+    # development's policy asks for a fresh review against the moved base first.
     _, value, _ = run(tmp_path, db=make_db(tmp_path / "chat.db", merge_approval_head=HEAD, mode="review"))
+    assert value["next_step"].startswith(POLICY) and "against the new base" in value["next_step"]
+    assert "guarded merge route may merge" in value["next_step"]
+    _, value, _ = run(tmp_path, db=make_db(tmp_path / "chat-live.db", merge_approval_head=HEAD, mode="review",
+                                           review_base=BASE))
     assert value["next_step"].startswith("Ready:") and "guarded merge route may merge" in value["next_step"]
 
 
 def test_a_check_only_a_ruleset_requires_counts(tmp_path):
-    _, value, _ = run(tmp_path, pull(rules=(None, "security")))
+    _, value, _ = run(tmp_path, pull(rules=(None, "security")), db=make_db(tmp_path / "m.db", review_base=BASE))
     assert value["checks"]["required"]["not_reported"] == ["security"]
     assert value["next_step"].startswith(("Wait for checks (security)", "Blocked:"))
     _, value, _ = run(tmp_path, pull(rules=("security",), checks=[
@@ -1565,6 +1580,35 @@ def test_a_cited_merge_is_refused_in_the_chat_of_a_private_review_run_as_apply_r
     assert entry["applies_to_live_head"] is True and "cited_refusal" not in entry
     assert step.startswith("Ready:") and f"the guarded merge route may merge: chat approval {approval_id}" in step
     assert applied(approval_id) == "applied" and merged == [RUN_SHA]
+
+
+def test_a_quoted_message_card_waiting_only_on_checks_applies_once_they_pass(tmp_path):
+    # The platform refuses it only until every check passes, so the line names it rather than a second citation.
+    db = make_db(tmp_path / "m.db", merge_approval_head=HEAD, answered_by="owner_message", mode="review",
+                 review_base=BASE)
+    pending = pull(checks=[check("backend", status="IN_PROGRESS", conclusion=None), check("privacy")])
+    _, value, _ = run(tmp_path, pending, db=db)
+    card = next(item for item in value["approvals"] if item["source"] == "chat approval approval-1")
+    assert card["cited_waits_for_checks"] is True and card["applies_to_live_head"] is False
+    step = value["next_step"]
+    assert step.startswith("Wait for checks (backend)")
+    assert ("chat approval approval-1, approved by a quoted owner message, applies once every check on head "
+            f"{HEAD[:12]} has passed") in step and "do not cite another message" in step
+    assert "cite a message" not in step and "none recorded here applies" not in step
+    # A failing check is not a wait: the card stays refused and the line says why.
+    failing = pull(checks=[check("backend", conclusion="FAILURE"), check("privacy")])
+    _, value, _ = run(tmp_path, failing, db=db)
+    assert value["next_step"].startswith("Blocked:") and "applies once every check" not in value["next_step"]
+    assert "chat approval approval-1 was approved by a quoted owner message" in value["next_step"]
+
+
+def test_the_release_path_is_the_platforms_run_endpoint():
+    from types import SimpleNamespace
+    from app import contribution_review_runs as domain
+    script = load_script()
+    for app_id in (None, 80):
+        row = SimpleNamespace(id="run-1", app_id=app_id)
+        assert script.run_endpoint({"id": "run-1", "app_id": app_id}) == domain.run_endpoint(row)
 
 
 def test_a_quoted_message_card_needs_the_own_pull_and_green_checks_the_platform_checks():

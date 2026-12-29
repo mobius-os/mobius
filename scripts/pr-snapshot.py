@@ -824,17 +824,22 @@ def respond_jobs(con, repos, number):
   return jobs
 
 
+def run_endpoint(run):
+  """run_endpoint in app/contribution_review_runs.py (a test pins it): where a run's own routes live."""
+  prefix = f"/api/github/contributions/{run['app_id']}" if run["app_id"] is not None else "/api/github"
+  return f"{prefix}/review-runs/{run['id']}"
+
+
 def pr_jobs(con, runs, repos, number, now):
   """Every agent job that holds, or may hold, this pull request: review runs first, then Respond chats."""
   jobs = []
   for run, target, item in runs:
     job = run_job(con, run, target, item, now)
     if job:
-      prefix = f"/api/github/contributions/{run['app_id']}" if run["app_id"] is not None else "/api/github"
       jobs.append({"kind": "review_run", "source": f"review run {run['id']}", "chat_id": run["chat_id"],
                    "run_id": run["id"], **job,
                    "held_by": (f"Review run {run['id']} in chat {run['chat_id']} holds it. If that run can no "
-                               f"longer continue, ask its chat to release it (POST {prefix}/review-runs/{run['id']}/release).")})
+                               f"longer continue, ask its chat to release it (POST {run_endpoint(run)}/release).")})
   return jobs + respond_jobs(con, repos, number)
 
 
@@ -884,6 +889,11 @@ def cited_message_rules(runs, live_head, live_base, viewer_id):
   return rules
 
 
+# cited_card_refusal's words when a merge card's only refusal is the head's checks.
+CITED_CHECKS_REFUSAL = ("the platform refuses it when applied until every check on the head has passed (none "
+                        "registered is not enough)")
+
+
 def cited_card_refusal(approval, value):
   """(why, certain) the platform refuses a merge or ready card answered by a quoted owner message, or None.
 
@@ -906,8 +916,7 @@ def cited_card_refusal(approval, value):
     return ("the platform refuses it when applied: the connected GitHub account did not author this pull request, "
             "and a quoted message approves only its own"), True
   if approval["status_action"] == "merge" and not value.get("checks_green"):
-    return ("the platform refuses it when applied until every check on the head has passed (none registered is not "
-            "enough)"), True
+    return CITED_CHECKS_REFUSAL, True
   return None
 
 
@@ -1583,6 +1592,7 @@ def snapshot(repo, number, *, db=None, ledger_dir=None):
       if refusal:
         why, certain = refusal
         approval.update(status=f"approved by a quoted owner message, but {why}", cited_refusal=why,
+                        cited_waits_for_checks=why == CITED_CHECKS_REFUSAL,
                         applies_to_live_head=False if certain else None)
   value["unknown"] = value["read_failures"] + value["unknown"]
   value["next_step"] = next_step(value)
@@ -1738,8 +1748,12 @@ def cited_words(rules, head):
   return "; ".join(parts)
 
 
-def review_blocker(review, head, own=None):
-  """Why the newest independent review is not yet a review of the live head, or None."""
+def review_blocker(review, head, own=None, base=None):
+  """Why the newest independent review is not yet a review of the live head on the live base, or None.
+
+  A moved base needs a fresh independent review of the same head against it before any
+  merge (observe_base_advance in app/contribution_review_runs.py; github-workflows).
+  """
   if review is None:
     beside = (f"; {own['source']}'s own result for it ({own['state']}) is that run's own verdict, not an "
               "independent review" if own and own["head_sha"] == head else "")
@@ -1750,6 +1764,9 @@ def review_blocker(review, head, own=None):
             f"{short(head)}, so the live head needs a fresh review")
   if review["verdict"] != "all_clear":
     return f"the independent review of this head says {review['verdict']}, so address it and review again"
+  if review.get("base_moved_since"):
+    return (f"the independent all-clear of this head was made against base {short(review['base_sha'])} and the base "
+            f"is now {short(base)}, so the head needs a fresh independent review against the new base")
   if review["counts"]:
     return None
   if review.get("run_mode") == "review_fix_merge":
@@ -1869,7 +1886,7 @@ def next_step(value):
                       + resumable[-1]["blocker"])
     # The review Möbius development asks for before any other merge: an independent one of the live head.
     # That is the development skill's policy, not a refusal: the guarded routes merge with a card without it.
-    problem = review_blocker(review, head, value.get("run_result"))
+    problem = review_blocker(review, head, value.get("run_result"), base["sha"])
     if problem:
       policy = ("any other merge also needs an independent review: " if resumable else "") + problem
   elif run_route.get("waiting"):
@@ -1893,7 +1910,11 @@ def next_step(value):
   note = (f"; {stuck[-1]['source']} has not merged it: {stuck[-1]['blocker']}"
           if stuck and run_route is None and not card_ready else "")
   note += verdict_notes
-  refused = cited_refusals(approvals, head, "merge") if not card_ready and run_route is None else None
+  # A card a quoted message approved that the platform refuses only until the pending checks pass applies then.
+  checks_wait = [item for item in cards if item.get("cited_waits_for_checks") and item["head_sha"] == head]
+  checks_wait = checks_wait if waiting and not card_ready and run_route is None else []
+  refused = (cited_refusals(approvals, head, "merge")
+             if not card_ready and run_route is None and not checks_wait else None)
   note += f"; {refused}" if refused else ""
   pending = f"; checks are also still pending ({', '.join(waiting)})" if waiting else ""
   if blockers:
@@ -1912,6 +1933,10 @@ def next_step(value):
                 f"({str(run_route['chat_id'])[:8]}) can use it{resend}")
   elif card_ready:
     approval = "then the guarded merge route may merge: " + card_words
+  elif checks_wait:
+    approval = (f"then {checks_wait[-1]['source']}, approved by a quoted owner message, applies once every check on "
+                f"head {short(head)} has passed, and only its own chat ({str(checks_wait[-1]['chat_id'])[:8]}) can "
+                "use it, so do not cite another message")
   elif card_words:
     approval = "then " + card_words
   elif not own:
