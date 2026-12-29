@@ -1100,13 +1100,15 @@ def test_a_shared_projects_git_runs_its_programs_inside_a_room(tmp_path):
 def test_a_shared_projects_git_still_packs_its_objects(tmp_path):
   """Git's upkeep after a commit runs on by itself; it needs its own room."""
   repo = _repo(tmp_path / "p")
-  subprocess.run(["git", "-C", str(repo), "config", "gc.auto", "1"], check=True)
+  # When it is due: before and since Git's "geometric" upkeep.
+  for setting in ("gc.auto", "maintenance.geometric-repack.auto"):
+    subprocess.run(["git", "-C", str(repo), "config", setting, "1"], check=True)
   for number in range(1500):
     (repo / f"{number}.txt").write_text(f"{number}\n")
   with project_git.untrusted_settings(True):
     project_git.commit_project(repo, "many files")
   deadline = time.monotonic() + 30
-  while not list((repo / ".git/objects/pack").glob("*.pack")) or (repo / ".git/gc.pid").exists():
+  while not subprocess.check_output(["git", "-C", str(repo), "count-objects"]).startswith(b"0 objects"):
     assert time.monotonic() < deadline, "the objects were never packed"
     time.sleep(0.05)
   subprocess.run(["git", "-C", str(repo), "fsck", "--strict"], check=True)
