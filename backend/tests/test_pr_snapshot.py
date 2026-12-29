@@ -762,14 +762,12 @@ def _app_chat(desk):
   desk.db.commit()
 
 
-def test_an_app_created_chats_merge_card_is_judged_as_apply_judges_it(desk):
+def test_an_app_created_chats_cards_are_judged_as_apply_judges_them(desk):
   _app_chat(desk)
   card(desk, "card-1")
-  assert _refused(desk) == routes.APP_CHAT_NEEDS_OWNER_SESSION  # ticked in the app's own frame
-  desk.db.get(models.OwnerInputRequest, "card-1").answer_json = {
-    "selected": ["0"], routes.owner_input_requests.OWNER_SESSION_MARK: True}
-  desk.db.commit()
   assert desk.snap()["approvals"][0]["refusal"] is None
+  card(desk, "card-2", action="close")
+  assert {item["refusal"] for item in desk.snap()["approvals"]} == {None, routes.APP_CHAT_ONLY_MERGES}
 
 
 def test_an_app_created_chats_open_merge_card_waits_for_the_owner(desk):

@@ -406,7 +406,7 @@ A conversation an app created (its chat has `created_by_app_id`) can only
 merge, and only on the owner's yes from their own signed-in Möbius: their tick
 on the merge card there, or a message they typed there. The app may show that
 chat in its own frame, where an answer does not prove the owner's hand, so a
-tick given there is refused at step 3; ask again and say where to answer. For
+yes given there is refused and the card stays open: say where to answer. For
 every other action use an ordinary chat or Contribute.
 
 When the owner already approved any other action in this conversation,

@@ -1999,9 +1999,6 @@ class ChatStatusIntent(BaseModel):
 
 APP_CHAT_ONLY_MERGES = ("An app created this conversation, so it can merge a pull request but do nothing else here. "
                         "Use an ordinary chat or Contribute. Nothing was sent.")
-APP_CHAT_NEEDS_OWNER_SESSION = (
-  "An app created this conversation, so a merge needs the owner's yes from their own signed-in Möbius, not from "
-  "the app's screen: a tick on the card there, or a message they typed there. Nothing was sent.")
 
 
 def _chat_status_actor(db, principal, action):
@@ -2014,25 +2011,10 @@ def _chat_status_actor(db, principal, action):
     models.ChatRun.status == "running", models.Chat.deleted_at.is_(None)).first()
   if not live:
     raise HTTPException(409, "The originating conversation is no longer live.")
+  # An app may show this chat in its own frame, so its yes to a merge is taken only from the owner's own shell:
+  # a tick there (``owner_input_requests.stage_owner_answers``) or a message typed there (``owner_typed_messages``).
   if live.created_by_app_id is not None and action != "merge":
     raise HTTPException(403, APP_CHAT_ONLY_MERGES)
-
-
-def app_chat_refusal(chat, action, row) -> str | None:
-  """Why a status card cannot be applied in a conversation an app created; None where it can, or once answered could.
-
-  An app may show a conversation it created in its own frame, where an answer
-  does not prove the owner's hand. There, only a merge can be applied, and only
-  a yes from the owner's own signed-in shell counts: a marked tick, or a cited
-  message, whose stamp ``owner_typed_messages.verify`` checks."""
-  if chat.created_by_app_id is None:
-    return None
-  if action != "merge":
-    return APP_CHAT_ONLY_MERGES
-  if (row.status == "answered" and row.answered_by != owner_input_requests.OWNER_MESSAGE_ANSWER
-      and row.answer_json.get(owner_input_requests.OWNER_SESSION_MARK) is not True):
-    return APP_CHAT_NEEDS_OWNER_SESSION
-  return None
 
 
 def _chat_status_payload(intent):
@@ -2495,9 +2477,6 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
   if row is None or not status_approval_answered(row, binding):
     raise HTTPException(403, "The owner has not approved this exact status change.")
-  refusal = app_chat_refusal(db.get(models.Chat, principal.chat_id), intent.action, row)
-  if refusal:
-    raise HTTPException(403, refusal)
   cited = None
   if row.answered_by == owner_input_requests.OWNER_MESSAGE_ANSWER:
     cited = (row.answer_json or {}).get("owner_message")

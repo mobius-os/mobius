@@ -4,8 +4,10 @@ import ast
 import importlib
 import inspect
 import uuid
+from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from fastapi import HTTPException
 
 from app import models, owner_input_requests as requests, owner_typed_messages, transcript_rows
@@ -706,27 +708,47 @@ async def test_an_app_created_chat_merges_once_on_a_tick_in_the_owners_own_shell
   assert [merge["sha"] for merge in github.merges] == [SHA]
 
 
-@pytest.mark.asyncio
-async def test_a_tick_in_the_apps_own_frame_merges_nothing(client, owner_token, db, monkeypatch, no_wake):
+@pytest_asyncio.fixture
+async def framed_card(client, owner_token, db, monkeypatch, no_wake):
+  """An open merge card in a chat its app shows in its own frame."""
   from tests.test_chat_embed_capability import _embed_headers, _session
-  _, _, chat_id, _, framed = _session(client, owner_token)
+  app_id, _, chat_id, _, framed = _session(client, owner_token)
   github = StatusGitHub()
   monkeypatch.setattr(routes, "_gh", github)
   body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "method": "squash"}}
   approval_id = ask(client, inputs.start_run(db, chat_id, "framed"), body)
-  key = db.get(models.OwnerInputRequest, approval_id).key
   await inputs.complete_turn(chat_id, monkeypatch, "framed")
-  ticked = inputs.answer(client, _embed_headers(framed), chat_id, inputs.item(key, selected=["0"]))
-  assert ticked.status_code == 202, ticked.text
+  return SimpleNamespace(app_id=app_id, chat_id=chat_id, frame=_embed_headers(framed), github=github, body=body,
+                         approval_id=approval_id, key=db.get(models.OwnerInputRequest, approval_id).key)
+
+
+@pytest.mark.asyncio
+async def test_a_yes_in_the_apps_own_frame_never_merges_even_once_the_app_is_erased(client, auth, db, framed_card):
+  card = framed_card
+  refused = inputs.answer(client, card.frame, card.chat_id, inputs.item(card.key, selected=["0"]))
+  assert (refused.status_code, refused.json()["detail"]["code"]) == (403, "owner_session_required")
   db.expire_all()
-  row = db.get(models.OwnerInputRequest, approval_id)
-  assert (row.status, row.answered_by, row.answer_json) == ("answered", requests.OWNER_ANSWER, {"selected": ["0"]})
-  assert inputs.start_turn(chat_id, "framed-apply")
-  refused = apply(client, inputs.agent_auth(db, chat_id, "framed-apply"), approval_id, body)
-  assert (refused.status_code, refused.json()["detail"]) == (403, routes.APP_CHAT_NEEDS_OWNER_SESSION)
-  assert github.merges == []
+  row = db.get(models.OwnerInputRequest, card.approval_id)
+  assert (row.status, row.answer_json) == ("open", None)
+
+  assert client.delete(f"/api/apps/{card.app_id}", headers=auth).status_code == 204
+  assert client.delete(f"/api/apps/{card.app_id}/permanent", headers=auth).status_code == 204
   db.expire_all()
-  assert db.get(models.OwnerInputRequest, approval_id).outcome_json is None
+  assert db.get(models.Chat, card.chat_id).created_by_app_id is None
+  assert inputs.start_turn(card.chat_id, "after-erase")
+  agent = inputs.agent_auth(db, card.chat_id, "after-erase")
+  assert apply(client, agent, card.approval_id, card.body).status_code == 403
+  assert card.github.merges == []
+
+
+@pytest.mark.asyncio
+async def test_the_apps_own_frame_can_still_decline_a_merge(client, db, framed_card):
+  card = framed_card
+  declined = inputs.answer(client, card.frame, card.chat_id, inputs.item(card.key, selected=["1"]))
+  assert declined.status_code == 202, declined.text
+  db.expire_all()
+  row = db.get(models.OwnerInputRequest, card.approval_id)
+  assert (row.status, row.answer_json) == ("answered", {"selected": ["1"]})
 
 
 def test_an_app_created_chat_merges_on_a_message_the_owner_typed_and_on_no_other(app_chat, client, chat, db, monkeypatch):
@@ -761,13 +783,3 @@ def test_an_app_created_chat_can_ask_for_nothing_but_a_merge(app_chat, client, d
   assert (refused.status_code, refused.json()["detail"]) == (403, routes.APP_CHAT_ONLY_MERGES)
   assert github.writes_seen == []
   assert db.query(models.OwnerInputRequest).count() == 0
-
-
-def test_an_agents_own_approval_card_never_records_the_owners_session():
-  row = models.OwnerInputRequest(id="r", chat_id="c", key="k", revision=1, status="open", blocks_json={},
-                                 spec_json=requests.normalize_spec({
-                                   "kind": "approval", "prompt": "Merge?", "work_key": "publish:x",
-                                   "options": [{"label": "Yes"}, {"label": "No"}]}))
-  answer, settles = requests._owner_answer(
-    row, {"selected": ["0"]}, owner=True, guest=False, owner_session=True, files=[])
-  assert settles and answer == {"selected": ["0"]}

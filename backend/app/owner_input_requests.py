@@ -87,10 +87,6 @@ OWNER_ANSWER = "owner"
 # answer keeps the cited message's audit record under "owner_message".
 OWNER_MESSAGE_ANSWER = "owner_message"
 OWNER_APPROVERS = (OWNER_ANSWER, OWNER_MESSAGE_ANSWER)
-# Kept in a guarded pull-request card's answer when the owner chose it in their
-# own signed-in shell, not in an app's frame or a shared-browser guest's
-# session. Only `stage_owner_answers` sets it.
-OWNER_SESSION_MARK = "owner_session"
 
 
 class RequestError(ValueError):
@@ -2430,6 +2426,17 @@ class AnswerInvalid(RequestError):
   code = "answer_invalid"
 
 
+class OwnerSessionRequired(RequestError):
+  """A guarded yes from a session that does not prove the owner's hand."""
+
+  code = "owner_session_required"
+
+  def __init__(self):
+    super().__init__(
+      "An app created this conversation, so approve this in your own signed-in Möbius. Nothing was sent."
+    )
+
+
 MAX_ANSWER_CHARS = 20_000
 
 
@@ -2454,8 +2461,11 @@ def stage_owner_answers(
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
   secret takes none. ``owner_session`` says the submission is the owner's own
-  signed-in shell (``deps.is_owner_typed_principal``): a guarded pull-request
-  card chosen there records it (OWNER_SESSION_MARK).
+  signed-in shell (``deps.is_owner_typed_principal``). An app may show a
+  conversation it created in its own frame, so there a guarded pull-request
+  card takes a yes only from that shell (`OwnerSessionRequired`). It is refused
+  here, not when applied: erasing the app clears the chat's attribution, and a
+  stored yes would then pass for the owner's.
 
   Returns, per item, what the owner is reported to have answered (labels,
   text and file names, and the picked option ids as ``chosen``), in the
@@ -2477,9 +2487,12 @@ def stage_owner_answers(
   if changed:
     raise RequestChanged(changed)
   files = files or {}
-  answers = [_owner_answer(row, item, owner=owner, guest=guest, owner_session=owner_session,
-                           files=files.get(row.id) or [])
+  answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [])
              for row, item in zip(rows, items)]
+  if chat.created_by_app_id is not None and not owner_session and any(
+      row.spec_json.get("platform_status") and answer.get("selected") == ["0"]
+      for row, (answer, _settles) in zip(rows, answers)):
+    raise OwnerSessionRequired()
   reports = []
   for row, (answer, settles) in zip(rows, answers):
     field = (row.spec_json.get("fields") or [{}])[0]
@@ -2514,8 +2527,7 @@ def turns_on_edit_mode(reports: list[dict[str, Any]]) -> bool:
 
 
 def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
-                  owner: bool, guest: bool, owner_session: bool,
-                  files: list[str]) -> tuple[dict[str, Any], bool]:
+                  owner: bool, guest: bool, files: list[str]) -> tuple[dict[str, Any], bool]:
   """One item as the answer it records, and whether it settles the request."""
   kind = request_kind(row)
   selected, text = item.get("selected") or [], item.get("text")
@@ -2549,8 +2561,6 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
   answer = {
     **({"selected": selected} if selected else {}), **({"text": text} if text else {}),
     **({"files": files} if files else {}),
-    **({OWNER_SESSION_MARK: True}
-       if owner_session and selected and row.spec_json.get("platform_status") else {}),
   }
   # Typed text alone never approves: the approval stays open for its choice.
   return answer, kind not in _CHOICE_KINDS or bool(selected)
