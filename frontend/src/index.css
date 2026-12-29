@@ -690,6 +690,19 @@ textarea:focus-visible {
    chrome gets the lock.  buttons already get this via the rule above;
    these selectors cover labelled containers that aren't `<button>`. */
 
+/* While a touch hold keeps its finger down, the browser's own long press must
+   land on the held item's target (components/Shell/holdPulse.js), not on the
+   menu opening beside the finger or on an icon. */
+[data-hold-target] {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+:root[data-touch-hold] :is(.drawer__item-action-layer, .workspace__menu-layer, [role="menu"], [role="menu"] *, img) {
+  pointer-events: none !important;
+}
+
 /* Shell header (logo, wordmark, brand area, connection status). */
 .shell__bar,
 .shell__brand,
