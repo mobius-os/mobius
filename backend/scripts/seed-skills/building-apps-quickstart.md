@@ -153,6 +153,14 @@ What the kit has (props are in `/data/platform/frontend/src/appkit/README.md`):
   one that renders it), `Banner`, `Alert`, `Spinner`,
   `Skeleton`, `ProgressBar`, `EmptyState`, `ErrorState`, `LoadingState`.
 
+What a tap does decides which control it is:
+
+- it changes which items the list right below shows, or their order: a filter
+  bubble (`app-component-shapes.md` §8a; the kit has no part for it);
+- it opens another page or view of the app: a text tab (`Tabs`);
+- it does something: a compact button as wide as its label (`Button`);
+- it changes a setting: a `Switch`, `Select` or `SegmentedControl`.
+
 Use a kit part wherever one fits; do not rebuild a header, button, search
 field, list row, tab bar, sheet or toast by hand. Write your own markup and
 CSS only for what makes the app itself: the board, the chart, the game, the

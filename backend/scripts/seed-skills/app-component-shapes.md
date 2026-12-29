@@ -52,13 +52,7 @@ The blocks share one quiet default so the app's own composition can lead:
 - text and the control opposite it share one centre line, and controls in one
   list share a height, text size and outline.
 
-What a tap does decides which control it is, with the kit's part or a block here:
-
-- it changes which items the list right below shows, or their order: a filter
-  bubble (§8a);
-- it opens another page or view of the app: a text tab (`Tabs`);
-- it does something: a compact button as wide as its label (`Button`);
-- it changes a setting: a `Switch`, `Select` or `SegmentedControl`.
+The quickstart says which control fits what a tap does.
 
 ---
 
