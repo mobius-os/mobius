@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import AfterValidator, BaseModel, Field, field_validator
-from sqlalchemy import JSON, Text, and_, case, cast, func, or_, select
+from sqlalchemy import JSON, Text, and_, case, cast, func, or_, select, tuple_, type_coerce
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -25,7 +25,7 @@ from app import chat_writer, transcript_rows
 from app.app_chat_scopes import (
   SCOPE_MAX, ScopedStartRefused, chat_scope, chat_scope_is,
 )
-from app.chat_handoffs import project_handoff
+from app.chat_handoffs import project_handoff, read_page_handoff_facts
 from app import (
   activity,
   agent_relay,
@@ -1215,8 +1215,11 @@ class _DrawerAttention:
     parked = db.query(models.ChatRun.chat_id).filter(
       models.ChatRun.status.in_(("parked", "resume_pending")),
     )
-    if chat_ids is not None:
+    if chat_ids is None:
+      unseen, listed_unseen = chat_failure_activity.all_unseen(db)
+    else:
       parked = parked.filter(models.ChatRun.chat_id.in_(chat_ids))
+      unseen, listed_unseen = chat_failure_activity.unseen_versions(db, chat_ids), set()
     return cls(
       secure_input_chats=secure_input_chats,
       request_chat_ids=request_chat_ids,
@@ -1227,10 +1230,8 @@ class _DrawerAttention:
       # it is the one most worth scoping when the rows are already known.
       helper_chat_ids=background_helper_chat_ids(db, chat_ids),
       park_chat_ids={str(row[0]) for row in parked.distinct().all()},
-      unseen_failures=chat_failure_activity.unseen_versions(db, chat_ids),
-      listed_unseen_failures=(
-        chat_failure_activity.drawer_unseen_chat_ids(db) if chat_ids is None else set()
-      ),
+      unseen_failures=unseen,
+      listed_unseen_failures=listed_unseen,
       goal_chat_ids=goal_handoff_candidate_chat_ids(db),
     )
 
@@ -1252,9 +1253,9 @@ DRAWER_PAGE_SIZE = 60
 _MAX_DRAWER_PAGE_SIZE = 200
 # The position after a page's last row, or absent when nothing follows. Its
 # value is ``<sort stamp>|<chat id>``: the stamp is the row's stored sort time
-# (``activity_at`` falling back to ``updated_at`` in Recents, ``archived_at``
-# in Archived), which the shell compares to its rows to know which part of
-# the list a response covered. The response body stays a plain row list.
+# (``activity_at`` in Recents, ``archived_at`` in Archived), which the shell
+# compares to its rows to know which part of the list a response covered. The
+# response body stays a plain row list.
 CHAT_LIST_NEXT_CURSOR_HEADER = "X-Chat-List-Next-Cursor"
 
 
@@ -1269,7 +1270,8 @@ def _drawer_segment_order(archived: bool):
     return models.Chat.archived_at.is_not(None), cast(models.Chat.archived_at, Text)
   return (
     models.Chat.archived_at.is_(None) & models.Chat.pinned_at.is_(None),
-    cast(func.coalesce(models.Chat.activity_at, models.Chat.updated_at), Text),
+    # The bare column (its stored text), so ix_chats_recents holds the order.
+    type_coerce(models.Chat.activity_at, Text),
   )
 
 
@@ -1295,11 +1297,13 @@ def _drawer_page(
 ) -> tuple[list[str], str | None]:
   """One page of listed drawer rows after ``cursor``, and the cursor after it.
 
-  Reads only the ``ix_chats_drawer_v2`` covering index, in batches, keeping the
-  rows the drawer lists (``listed_in_owner_drawer``). Hidden app and helper
-  chats are most rows, so a page reads past them. A hidden chat that could be
-  waiting on its owner keeps its place in the page (``list_chats`` settles it
-  once running is known), so a later page never drops a surfaced row.
+  Reads only covering indexes, in batches, keeping the rows the drawer lists
+  (``listed_in_owner_drawer``). Recents comes from ``ix_chats_recents``, already
+  in this order, so a page reads its own stretch of the list and never sorts
+  every chat. Hidden app and helper chats are most rows, so a page reads past
+  them. A hidden chat that could be waiting on its owner keeps its place in the
+  page (``list_chats`` settles it once running is known), so a later page never
+  drops a surfaced row.
   """
   scope, sort_at = _drawer_segment_order(archived)
   base = db.query(
@@ -1321,9 +1325,7 @@ def _drawer_page(
   while len(listed) <= limit:
     query = base
     if after is not None:
-      query = query.filter(
-        (sort_at < after[0]) | ((sort_at == after[0]) & (models.Chat.id < after[1])),
-      )
+      query = query.filter(tuple_(sort_at, models.Chat.id) < after)
     rows = query.limit(batch).all()
     listed.extend(row for row in rows if listed_in_owner_drawer(
       row, waiting_on_owner=_owner_waiting_kind(
@@ -1347,6 +1349,67 @@ def _always_listed_chat_ids(db: Session, attention: _DrawerAttention) -> set[str
     models.Chat.pinned_at.is_not(None) | models.Chat.pending_question_id.is_not(None),
   ).all()
   return {row[0] for row in marked} | attention.chat_ids()
+
+
+def _drawer_handoffs(
+  db: Session,
+  chats: list,
+  attention: _DrawerAttention,
+  owner_kinds: dict[str, OwnerInputKind | None],
+) -> dict[str, dict]:
+  """Each drawer row's handoff, from facts read once for all of these rows
+  (``read_page_handoff_facts``): their Waits, parks and helpers, and the
+  lifecycle rows and resume carriers that classify them. The Goals the rows
+  present classify from those same facts. The classification itself is the
+  per-chat one; only its reads are shared.
+  """
+  goal_chats = [chat.id for chat in chats if chat.id in attention.goal_chat_ids]
+  page = read_page_handoff_facts(
+    db, [chat.id for chat in chats], wait_chat_ids=attention.wait_chat_ids,
+    park_chat_ids=attention.park_chat_ids, goal_chat_ids=attention.goal_chat_ids,
+  )
+  dependency_goals = presented_dependency_goals(db, goal_chats, page=page)
+  deferred_goals = presented_deferred_goals(db, goal_chats)
+  handoffs = {}
+  for chat in chats:
+    handoffs[chat.id] = project_handoff(
+      owner_input=bool(owner_kinds[chat.id]),
+      running=attention.running(chat.id),
+      waits=[page.wait_facts[row.id] for row in page.waits.get(chat.id, ())],
+      helper_count=1 if chat.id in attention.helper_chat_ids else 0,
+      park=page.parks.get(chat.id) or {"kind": "none", "reason": None},
+      goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
+    )
+  return handoffs
+
+
+def live_chat_states(db: Session, chats: list) -> dict[str, dict]:
+  """``running`` and ``waiting`` for these chats exactly as their drawer rows
+  show them, read for all of them at once. ``chats`` carry ``id`` and
+  ``pending_question_id``. Waiting is durable automatic work (a Wait, a
+  helper, a parked run), not waiting on the owner."""
+  if not chats:
+    return {}
+  chat_ids = [chat.id for chat in chats]
+  shows_requests = needs_owner_chat_ids(db, chat_ids)
+  secure_input_chats = secure_inputs.pending_chat_ids()
+  attention = _DrawerAttention.read(
+    db, chat_ids, request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
+  )
+  owner_kinds = {
+    chat.id: _owner_waiting_kind(
+      chat, shows_requests, secure_input_chats, running=attention.running(chat.id),
+    )
+    for chat in chats
+  }
+  handoffs = _drawer_handoffs(db, chats, attention, owner_kinds)
+  return {
+    chat.id: {
+      "running": attention.running(chat.id),
+      "waiting": handoffs[chat.id]["kind"] == "automatic",
+    }
+    for chat in chats
+  }
 
 
 @router.get("")
@@ -1415,11 +1478,10 @@ def list_chats(
   # a `desc()` on a nullable column would put NULL last under our
   # SQLite collation, but making the boolean explicit is clearer and
   # portable.
-  # Drawer projection only, served entirely by the ``ix_chats_drawer_v2``
-  # covering index (migration 0077, which replaces 0067's ``ix_chats_drawer``):
-  # a column read from the row itself would walk past the inline transcript.
-  # A new projected column needs a new migration that replaces the index
-  # under a new name (IF NOT EXISTS matches names only).
+  # Drawer projection only. ``ix_chats_drawer_v2`` (migration 0077) holds every
+  # column, so a long list never visits the chat rows. A new projected column
+  # needs a new migration that replaces the index under a new name (IF NOT
+  # EXISTS matches names only).
   # ``has_messages`` is recomputed from the transcript rows in the same commit
   # as every row change (transcript_rows), so this hot query never reads a
   # transcript.
@@ -1460,15 +1522,12 @@ def list_chats(
     ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
   )
   if scope is not None:
-    # Match the id as an expression, not the bare column: given an id list
-    # SQLite may otherwise choose the primary-key index, whose row reads walk
-    # each chat's inline transcript, instead of scanning the covering index.
-    q = q.filter(cast(models.Chat.id, Text).in_(scope))
+    q = q.filter(models.Chat.id.in_(scope))
   chats = (
     q.order_by(
       models.Chat.pinned_at.is_(None),
       models.Chat.pinned_at.desc(),
-      func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
+      models.Chat.activity_at.desc(),
     )
     .all()
   )
@@ -1502,27 +1561,11 @@ def list_chats(
       "shell_chat_list_first_response",
       chat_count=len(chats),
     )
-  dependency_goals = presented_dependency_goals(
-    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
-  )
-  deferred_goals = presented_deferred_goals(
-    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
-  )
+  handoffs = _drawer_handoffs(db, chats, attention, owner_kinds)
   result = []
   for chat in chats:
     owner_kind = owner_kinds[chat.id]
-    waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
-      if chat.id in attention.wait_chat_ids else []
-    park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \
-      else {"kind": "none", "reason": None}
-    handoff = project_handoff(
-      owner_input=bool(owner_kind),
-      running=attention.running(chat.id),
-      waits=waits,
-      helper_count=1 if chat.id in attention.helper_chat_ids else 0,
-      park=park,
-      goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
-    )
+    handoff = handoffs[chat.id]
     unseen_failure = attention.unseen_failures.get(chat.id)
     if (
       first_drawer_read and chat.id not in page_ids and chat.pinned_at is None
@@ -2169,7 +2212,7 @@ def _apply_chat_patch(
     provider = chat.provider or "claude"
     try:
       snapshot = providers.snapshot_chat_agent_settings(
-        data_dir, provider, fallback_model=providers.DEFAULT_MODELS.get(provider),
+        data_dir, provider, fallback_model=providers.default_model(provider),
       )
     except ValueError as exc:
       raise HTTPException(409, str(exc)) from exc
@@ -4442,7 +4485,7 @@ def _add_app_chat(
         provider,
         model=body.model,
         effort=body.effort,
-        fallback_model=providers.DEFAULT_MODELS.get(provider),
+        fallback_model=providers.default_model(provider),
       )
     )
   except ValueError as exc:
@@ -4887,7 +4930,7 @@ async def patch_app_chat(
           get_settings().data_dir,
           body.provider,
           model=body.model,
-          fallback_model=providers.DEFAULT_MODELS.get(body.provider),
+          fallback_model=providers.default_model(body.provider),
         )
         if selection is None:
           raise HTTPException(

@@ -12,6 +12,21 @@ function removeHistoryRows(queryClient, isRemoved) {
   })
 }
 
+// The bell keeps history current while the tray is closed, and each refresh
+// asks for every loaded page, so a closed tray keeps only the first one.
+async function keepFirstHistoryPage(queryClient) {
+  const { key } = notificationQueries.list
+  const loaded = queryClient.getQueryData(key)?.pages.length
+  if (!(loaded > 1 || queryClient.isFetching({ queryKey: key }))) return
+  // A fetch under way would write every page back.
+  await queryClient.cancelQueries({ queryKey: key })
+  queryClient.setQueryData(key, history => history && {
+    pages: history.pages.slice(0, 1),
+    pageParams: history.pageParams.slice(0, 1),
+  })
+  await notificationQueries.list.invalidate(queryClient)
+}
+
 // Owns the small amount of state behind the shell notification preview. Keeping
 // this out of Shell is deliberate: notifications can grow into an app later
 // without making navigation, workspace, or pane state aware of that product UI.
@@ -22,16 +37,16 @@ export default function useNotificationCenter(queryClient) {
   // can acknowledge notices, once its DOM is attached.
   const displayed = open && trayMounted
   const trayRef = useCallback(node => setTrayMounted(Boolean(node)), [])
-  const openRef = useRef(open)
   const rootRef = useRef(null)
   const bellRef = useRef(null)
-  openRef.current = open
 
   const unreadQuery = notificationQueries.unreadCount.useQuery()
   const newQuery = notificationQueries.newCount.useQuery()
-  // Read before the tray opens, so its approvals line is there from the first
-  // frame and never pushes the notifications down.
+  // Read before the tray opens and kept current while it is closed, so the
+  // approvals line and the newest notifications are there from the first frame
+  // and nothing pushes them down.
   notificationQueries.approvals.useQuery()
+  notificationQueries.list.useQuery()
   const session = useSessionNotices(displayed)
   const unreadCount = (unreadQuery.data ?? 0) + session.unreadCount
   const newCount = (newQuery.data ?? 0) + session.newCount
@@ -113,8 +128,9 @@ export default function useNotificationCenter(queryClient) {
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
+      void keepFirstHistoryPage(queryClient)
     }
-  }, [open])
+  }, [open, queryClient])
 
   useEffect(() => {
     if (displayed) void acknowledgeNew().catch(() => {})
@@ -125,7 +141,7 @@ export default function useNotificationCenter(queryClient) {
   const reconcile = useCallback(() => {
     notificationQueries.unreadCount.invalidate(queryClient)
     notificationQueries.newCount.invalidate(queryClient)
-    if (openRef.current) notificationQueries.list.invalidate(queryClient)
+    notificationQueries.list.invalidate(queryClient)
   }, [queryClient])
   const onCreated = useCallback(() => {
     notificationQueries.unreadCount.invalidate(queryClient)

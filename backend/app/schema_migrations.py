@@ -110,6 +110,61 @@ def _add_notification_progress(eng) -> None:
         conn.execute(text(f"ALTER TABLE notifications ADD COLUMN {name} {kind} NULL"))
 
 
+def _index_live_drawer_work(eng) -> None:
+  """Let the drawer's chat list read what is live instead of all history.
+
+  Adds each helper's newest run (``schema_baseline.HELPER_TRIGGERS`` maintains
+  it) and the indexes over the few rows such a list needs: Recents in its
+  order, a chat's newest run, and the results and waits still owed.
+  ``ix_chat_runs_latest`` starts with ``chat_id``, so it replaces that index.
+  Recents sorts by ``activity_at`` alone, so a chat without one gets the time
+  the list showed it under. Idempotent.
+  """
+  from sqlalchemy import inspect as sa_inspect
+
+  inspector = sa_inspect(eng)
+  if not {
+    "chats", "chat_runs", "delegations", "chat_goals", "chat_waits", "chat_failure_activity",
+  } <= set(inspector.get_table_names()):
+    return
+  newest_run = (
+    "UPDATE delegations SET latest_run_id = ("
+    "SELECT id FROM chat_runs WHERE chat_runs.chat_id = delegations.child_chat_id "
+    "ORDER BY started_at DESC, id DESC LIMIT 1)"
+  )
+  statements = [
+    "CREATE INDEX IF NOT EXISTS ix_chats_recents ON chats (deleted_at, archived_at, "
+    "pinned_at, activity_at, id, created_by_app_id, agent_settings_json, pending_question_id)",
+    "CREATE INDEX IF NOT EXISTS ix_chats_always_listed ON chats "
+    "(deleted_at, pinned_at, pending_question_id, id) "
+    "WHERE pinned_at IS NOT NULL OR pending_question_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS ix_chat_failure_activity_unseen ON chat_failure_activity "
+    "(chat_id, activity_version) WHERE unseen IS 1",
+    "CREATE INDEX IF NOT EXISTS ix_chat_runs_latest ON chat_runs (chat_id, started_at, id)",
+    "DROP INDEX IF EXISTS ix_chat_runs_chat_id",
+    "CREATE INDEX IF NOT EXISTS ix_delegations_owed_result ON delegations "
+    "(cancelled_at, source_work_id, parent_chat_id) WHERE notify_parent_on_complete IS 1 "
+    "AND (delivered_run_id IS NULL OR delivered_run_id != latest_run_id)",
+    "CREATE INDEX IF NOT EXISTS ix_chat_goals_status ON chat_goals (status)",
+    "CREATE INDEX IF NOT EXISTS ix_chat_waits_undelivered ON chat_waits "
+    "(resume_delivered_at, result_disposition, status)",
+    *(f"CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} BEGIN {newest_run} WHERE {rows}; END"
+      for name, event, rows in (
+        ("chat_runs_latest_ai", "INSERT ON chat_runs", "child_chat_id = NEW.chat_id"),
+        ("chat_runs_latest_au", "UPDATE OF started_at ON chat_runs", "child_chat_id = NEW.chat_id"),
+        ("chat_runs_latest_ad", "DELETE ON chat_runs", "child_chat_id = OLD.chat_id"),
+        ("delegations_latest_ai", "INSERT ON delegations", "id = NEW.id"),
+      )),
+    newest_run,
+    "UPDATE chats SET activity_at = coalesce(updated_at, created_at) WHERE activity_at IS NULL",
+  ]
+  if "latest_run_id" not in {c["name"] for c in inspector.get_columns("delegations")}:
+    statements.insert(0, "ALTER TABLE delegations ADD COLUMN latest_run_id VARCHAR(64)")
+  with eng.begin() as connection:
+    for statement in statements:
+      connection.exec_driver_sql(statement)
+
+
 def _end_shares_of_left_projects(eng) -> None:
   """Everyone had left these projects before leaving ended the owner's shares
   (``project_guest_chats.end_owner_sharing``)."""
@@ -131,6 +186,7 @@ _SCHEMA_MIGRATIONS = (
   ("0145_goal_room_texts", _add_goal_room_texts),
   ("0146_chat_run_room", _add_chat_run_room),
   ("0147_notification_progress", _add_notification_progress),
+  ("0149_live_drawer_work", _index_live_drawer_work),
   ("0148_end_shares_of_left_projects", _end_shares_of_left_projects),
 )
 

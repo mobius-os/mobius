@@ -67,7 +67,7 @@ export default function NotificationsView({
 }) {
   const queryClient = useQueryClient()
   const {
-    data, isLoading, isError, hasNextPage, fetchNextPage, isFetchingNextPage,
+    data, isLoading, isError, isFetching, hasNextPage, fetchNextPage, isFetchingNextPage,
     isFetchNextPageError,
   } = notificationQueries.list.useQuery({ enabled: active })
   const historyRows = data?.pages.flat() ?? []
@@ -101,8 +101,9 @@ export default function NotificationsView({
   }, [active])
 
   useEffect(() => {
+    // Paging during a refresh would cancel it and append to the old pages.
     if (
-      !active || !hasNextPage || isFetchingNextPage || isFetchNextPageError
+      !active || !hasNextPage || isFetching || isFetchNextPageError
       || !contentRef.current || !paginationRef.current
       || typeof IntersectionObserver === 'undefined'
     ) return undefined
@@ -111,7 +112,7 @@ export default function NotificationsView({
     }, { root: contentRef.current, rootMargin: '120px 0px', threshold: 0 })
     observer.observe(paginationRef.current)
     return () => observer.disconnect()
-  }, [active, fetchNextPage, hasNextPage, isFetchNextPageError, isFetchingNextPage])
+  }, [active, fetchNextPage, hasNextPage, isFetchNextPageError, isFetching])
 
   const handleClearAll = async () => {
     if (!rows.length || isClearing || !confirmClear) return

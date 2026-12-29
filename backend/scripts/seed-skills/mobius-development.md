@@ -177,7 +177,10 @@ reason to hide or skip validation. Inside Möbius:
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage. When the
   browser test dependencies are installed, `wt-npm.sh` uses the image's
-  managed Chromium unless you set `CHROME_BIN` yourself;
+  managed Chromium unless you set `CHROME_BIN` yourself, lends a worktree the
+  root `node_modules` that holds them, and makes a mounted browser test that
+  cannot start Chromium fail, naming the install it needs, instead of skip.
+  When no checkout has the package it only warns, and those tests skip;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
@@ -221,11 +224,15 @@ merging. To diagnose failed checks, run
 
 Before any public step on a pull request (update, ready, merge, re-review),
 run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
-instead of rebuilding its state by hand. It reads, never writes, and prints
-what GitHub and this Möbius record about the pull request, ending with a
-next-step line. That line is guidance only: it grants no approval, says
-unknown when a read failed, and the guarded routes still decide. When it
-blocks or names an approval, the lines above it show why.
+instead of rebuilding its state by hand. It asks this Möbius's read-only
+snapshot route (`GET /api/github/pulls/snapshot`), which answers with the
+guarded routes' own rules, and prints what GitHub and this Möbius record about
+the pull request, ending with a next-step line. That line is guidance only: it
+grants no approval, says unknown when a read failed, and the guarded routes
+still decide. When it blocks or names an approval, the lines above it show
+why. It exits 0 when it printed a snapshot, 1 when it could read none (a
+Möbius older than the route needs an update and restart), and 2 on a usage
+error.
 
 ## Preparing a change for upstream
 

@@ -6,6 +6,7 @@ never push it, and ``prepared`` is recorded only when the record proves it.
 """
 import hashlib
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from app.config import get_settings
 from app.routes import github as publication
 from app.routes.github import _limiter as _github_limiter
 from app.storage_io import atomic_write
+from app.timeutil import now_naive_utc
 from tests.publication_confirmation import post_confirmed
 from tests.test_contribution_direct_merge import NAME, NUMBER, desk  # noqa: F401  (fixture and constants)
 from tests.test_owner_grants import confirm, declare_owner_confirm
@@ -450,6 +452,32 @@ def test_the_outside_grant_protection_still_stops_a_push_after_the_branch_moves_
   assert response.json()["detail"]["published"] is False and pushes == []
 
 
+@pytest.mark.parametrize("end_round", ["lease_expired", "pause_resume"])
+def test_a_follow_up_can_push_after_a_pushed_round_expires_or_pauses(
+  desk, db, live_pull, monkeypatch, end_round,
+):
+  _write(desk.app_id, _sent_record())
+  assert _toggle(desk, FOLLOW).status_code == 200
+  run_id = _claim(db, desk.app_id)
+  assert autopilot.record_action(
+    db, desk.app_id, "rec1", run_id=run_id, action="pushed", head_sha=MOVED_HEAD,
+  )
+  live_pull["head_sha"] = MOVED_HEAD
+
+  if end_round == "lease_expired":
+    row = _row(db, desk.app_id)
+    row.lease_expires_at = now_naive_utc() - timedelta(minutes=1)
+    db.commit()
+    assert autopilot.sweep_expired_leases(db) == 1
+  else:
+    assert _toggle(desk, {"enabled": False}).status_code == 200
+    assert _toggle(desk, {"enabled": True}).status_code == 200
+
+  response, pushes = _follow_up_update(desk, db, monkeypatch)
+  assert response.status_code == 200, response.text
+  assert pushes == [MOVED_HEAD]
+
+
 def test_a_branch_that_moves_after_the_owner_looked_is_not_granted(desk, db, live_pull):
   _write(desk.app_id, _sent_record())
   declare_owner_confirm(db, "contribute")
@@ -630,7 +658,9 @@ def test_the_sheet_names_the_pull_request_and_what_each_mode_pushes(desk, db):
   _grant(db, desk.app_id, record, "ask")
   change = _preview(desk, {**FOLLOW, "push_mode": "auto"}).json()
   assert (change["headline"], change["verb"]) == (f"Change how {NAME}#{NUMBER} is followed", "Change")
-  assert "Version" not in {fact["label"] for fact in change["facts"]}  # the existing grant keeps its own head
+  # A mode change acts on the existing grant, so it names the version that grant already follows.
+  changed = {fact["label"]: fact["value"] for fact in change["facts"]}
+  assert changed["Version"] == f"{HEAD[:7]}, the version it already follows"
   assert _row(db, desk.app_id).push_mode == "ask"  # a preview changes nothing
 
 

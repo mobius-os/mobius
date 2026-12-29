@@ -334,6 +334,113 @@ def test_escalating_without_a_push_leaves_the_granted_head_unchanged(db):
   assert row.round_head_sha is None
 
 
+def test_sweeping_expired_lease_after_a_push_keeps_the_pushed_head_granted(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  v = autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k", event_at="2026-07-01T00:00:00Z",
+  )
+  assert autopilot.record_action(
+    db, 1, "rec", action="pushed", head_sha="f" * 40, run_id=v["run_id"],
+  )
+  row = autopilot.get_row(db, 1, "rec")
+  row.lease_expires_at = now_naive_utc() - timedelta(minutes=1)
+  db.commit()
+
+  assert autopilot.sweep_expired_leases(db) == 1
+  db.expire_all()
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "f" * 40
+  assert row.round_head_sha is None
+  assert row.rounds_json[-1]["head_sha"] == "f" * 40
+
+
+def test_reclaiming_expired_lease_on_claim_after_a_push_keeps_the_pushed_head_granted(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  v = autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k1", event_at="2026-07-01T00:00:00Z",
+  )
+  assert autopilot.record_action(
+    db, 1, "rec", action="pushed", head_sha="f" * 40, run_id=v["run_id"],
+  )
+  row = autopilot.get_row(db, 1, "rec")
+  row.lease_expires_at = now_naive_utc() - timedelta(minutes=1)
+  db.commit()
+
+  second = autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k2", event_at="2026-07-02T00:00:00Z",
+  )
+  assert second["status"] == "granted"
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "f" * 40
+  assert row.round_head_sha is None
+  assert row.rounds_json[-1]["head_sha"] == "f" * 40
+
+
+def test_reclaiming_expired_lease_without_a_push_leaves_the_granted_head_unchanged(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k", event_at="2026-07-01T00:00:00Z",
+  )
+  row = autopilot.get_row(db, 1, "rec")
+  row.lease_expires_at = now_naive_utc() - timedelta(minutes=1)
+  db.commit()
+
+  assert autopilot.sweep_expired_leases(db) == 1
+  db.expire_all()
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "abc"
+  assert row.round_head_sha is None
+  assert row.rounds_json[-1]["head_sha"] == "abc"
+
+
+def test_pausing_and_resuming_after_a_push_keeps_the_pushed_head_granted(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  v = autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k", event_at="2026-07-01T00:00:00Z",
+  )
+  assert autopilot.record_action(
+    db, 1, "rec", action="pushed", head_sha="f" * 40, run_id=v["run_id"],
+  )
+
+  autopilot.set_enabled(db, 1, "rec", False)
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "f" * 40
+  assert row.round_head_sha is None
+
+  autopilot.set_enabled(db, 1, "rec", True)
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "f" * 40
+  assert row.round_head_sha is None
+
+
+def test_reconfiguring_live_round_after_a_push_keeps_the_pushed_head_granted(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  v = autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k", event_at="2026-07-01T00:00:00Z",
+  )
+  assert autopilot.record_action(
+    db, 1, "rec", action="pushed", head_sha="f" * 40, run_id=v["run_id"],
+  )
+
+  autopilot.set_enabled(db, 1, "rec", True, push_mode="ask")
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "f" * 40
+  assert row.round_head_sha is None
+
+
+def test_pausing_and_resuming_without_a_push_leaves_the_granted_head_unchanged(db):
+  autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
+  autopilot.claim_for_round(
+    db, 1, "rec", attention_key="k", event_at="2026-07-01T00:00:00Z",
+  )
+
+  autopilot.set_enabled(db, 1, "rec", False)
+  autopilot.set_enabled(db, 1, "rec", True)
+  row = autopilot.get_row(db, 1, "rec")
+  assert row.granted_head_sha == "abc"
+  assert row.round_head_sha is None
+
+
 def test_stale_lease_reclaim_and_double_stale_escalate(db):
   autopilot.stamp_grant(db, 1, "rec", head_sha="abc")
   autopilot.claim_for_round(

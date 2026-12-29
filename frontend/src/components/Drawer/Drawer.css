@@ -689,6 +689,13 @@
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+/* A pill that opens its own page takes taps across the row's full height. */
+.drawer__badge[data-badge-intent] { position: relative; }
+.drawer__badge[data-badge-intent]::after {
+  content: "";
+  position: absolute;
+  inset: -10px -8px;
+}
 
 .drawer__app-icon {
   width: 28px;
@@ -729,7 +736,8 @@
   background-clip: padding-box;
 }
 
-.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open])) .drawer__item {
+.drawer__row--project-owned.drawer__row--active .drawer__item,
+.drawer__row--project-owned .drawer__item[data-menu-open] {
   color: inherit;
   background: transparent;
 }

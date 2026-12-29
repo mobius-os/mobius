@@ -136,19 +136,36 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   scroll-margin-inline-end: 34px;
 }
 
-/* Which tab is open in each pane reads from the strips' active tab — there is
-   NO ring, underline, or border around any pane's content (owner call, live
-   testing). The base `.shell__tab--active` (Shell.css) fills the active tab;
-   the focused pane keeps that fill, while an unfocused pane's active tab reads
-   as open but quiet: no fill, but a stronger --border outline than the
-   unselected tabs' hairline and the full text colour, so it still stands out. */
-.workspace__strip:not(.workspace__strip--focused) .shell__tab--active {
-  background: transparent;
-  border-color: var(--border);
+/* Every pane shows its open tab with the base `.shell__tab--active` fill
+   (Shell.css), selected or not, so it never looks as if nothing is open there.
+   The selected pane's open tab goes one step further: a brighter neutral fill,
+   an outline, and glyphs thickened by a stroke, which keeps every advance so
+   no letter moves. There is NO accent, ring, underline, or border around any
+   pane's content (owner call, live testing). */
+.workspace__strip--focused .shell__tab--active {
+  background: color-mix(in srgb, var(--surface-2), var(--text) 12%);
+  border-color: color-mix(in srgb, var(--text) 24%, transparent);
 }
-.workspace__strip:not(.workspace__strip--focused) .shell__tab--active
-  .shell__tab-open {
-  color: var(--text);
+.workspace__strip--focused .shell__tab--active .shell__tab-text {
+  -webkit-text-stroke: 0.4px currentColor;
+}
+
+/* The foot says the same: in a pane that is not selected, the composer and the
+   rows around it (Goal and build progress, helpers, waits, queued messages, the
+   jump arrow) dim what they hold, so the bright foot is where typing goes. Only
+   the contents dim: the cards behind them do not change. What asks for the owner
+   (a row marked data-needs-owner, an alert, question nudges, a lost connection,
+   prompts) keeps full strength, and so does a foot that holds focus.
+   A wait's line pins over its open details, so what it holds dims and its own
+   background stays solid.
+   The strength is inherited from the foot, so selecting a pane restyles its
+   foot and never its whole transcript. */
+@media (prefers-contrast: no-preference) {
+  [data-pane-unselected] .chat__foot:not(:focus-within) { --foot-content-opacity: 0.6; }
+  [data-needs-owner] { --foot-content-opacity: 1; }
+}
+:where(.chat__progress-rail, .chat__wait-card, .chat__wait-line, .queued, .chat__goal-draft, .chat__jump-latest, .chat__pill, .chat__plus) > :where(:not(.chat__wait-line, [role="alert"])) {
+  opacity: var(--foot-content-opacity, 1);
 }
 
 /* Keyboard-only pane-focus signal. The strips carry no default focus ring

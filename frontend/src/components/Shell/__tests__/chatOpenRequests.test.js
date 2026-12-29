@@ -152,14 +152,14 @@ test('the open drawer scrolls its list with nothing blended or moving around it'
   await openSettled('target')
   // The line a working chat draws (ActivityLineHeader.jsx).
   await evaluate(`document.querySelector('[data-chat-surface="painted"] .chat__scroll').insertAdjacentHTML('beforeend',
-    '<div class="chat__activity--running"><span class="chat__activity-label">Working<span class="chat__activity-label-sweep">Working</span></span></div>')`)
+    '<div class="chat__activity--running"><span class="chat__activity-label">Working<span class="chat__label-sweep"></span></span></div>')`)
   const costs = () => evaluate(`(() => {
     const seen = [...document.querySelectorAll('.shell__content *')].filter(node => node.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }))
     const list = document.querySelector('.drawer__scroll--navigation')
     const around = []
     for (let node = list; node; node = node.parentElement) around.push(node)
     return {
-      sweeps: document.getAnimations().filter(animation => animation.animationName === 'chat-cadenced-mask' && animation.playState === 'running').length,
+      sweeps: seen.filter(node => node.matches('.chat__label-sweep')).length,
       frosted: seen.filter(node => getComputedStyle(node).backdropFilter !== 'none').length,
       masked: around.filter(node => { const style = getComputedStyle(node); return style.maskImage !== 'none' || style.filter !== 'none' }).length,
     }

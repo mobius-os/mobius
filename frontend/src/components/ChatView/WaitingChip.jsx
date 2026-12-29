@@ -58,7 +58,7 @@ export function WaitCard({
       title={`${presentation.condition} — ${presentation.summary}`}
       text={presentation.condition}
       meta={presentation.summary}
-      stateLabel={waitNeedsOwner(wait) ? 'Needs you' : 'Waiting'}
+      needsYou={waitNeedsOwner(wait)}
       // Recovery needs the owner, so it stays on the collapsed line. Stopping
       // is the row's ×, which acts only on a second tap.
       action={recoveryAction}
@@ -126,9 +126,9 @@ function HandoffNotes({ unlistedHelpers, automatic }) {
 
 // Many handoffs fold into one line of calm counts; opening it lists every row
 // above it, grouped by who acts next, inside the foot's own scroll.
-function HandoffSummary({ label, open, onToggle }) {
+function HandoffSummary({ label, needsYou, open, onToggle }) {
   return (
-    <section className="chat__wait-card chat__handoff-summary" aria-label="In progress">
+    <section className="chat__wait-card chat__handoff-summary" data-needs-owner={needsYou ? '' : undefined} aria-label="In progress">
       <button type="button" className="chat__wait-summary" title={label}
         aria-expanded={open} aria-label={`${open ? 'Collapse' : 'Expand'} in-progress work: ${label}`}
         onPointerDown={event => event.preventDefault()}
@@ -148,7 +148,7 @@ function ResourceCard({ resourcePause, handoff, expanded, onToggle, onRevealReco
       onToggle={onToggle}
       ariaLabel="resource handoff details"
       action={presentation.manual && onRevealRecovery ? { label: 'View recovery', onClick: onRevealRecovery } : null}
-      stateLabel={presentation.manual ? 'Needs you' : 'Waiting'}
+      needsYou={presentation.manual}
       title={`${presentation.summary} — ${presentation.next}`}
       text={presentation.summary}
       meta={presentation.next}
@@ -277,6 +277,7 @@ export default memo(function WaitingChip({
           </FootRise>
           <HandoffSummary
             label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
+            needsYou={waits.some(waitNeedsOwner)}
             open={listOpen}
             onToggle={toggleList}
           />

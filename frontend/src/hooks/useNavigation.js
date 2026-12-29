@@ -30,6 +30,7 @@ import { drawerOpenBlockedByDrag } from '../lib/drawerLifecycle.js'
 import { shellReload } from '../lib/shellReloadState.js'
 import { isOwnerWorkspace, localStore, ownerStore } from '../lib/workspaceStorage.js'
 import { recordClientError } from '../lib/errorLog.js'
+import { noteChatOpening } from '../lib/chatOpenNotes.js'
 import * as tabModel from '../components/Shell/tabModel.js'
 import { openLinkedFile } from '../components/Shell/workspacePlacement.js'
 import * as paneModel from '../components/Shell/paneModel.js'
@@ -1182,6 +1183,7 @@ export default function useNavigation({
   // destination afterwards.
   function recordNavigation(previousRoute, nextRoute) {
     navigationEpochRef.current += 1
+    noteChatOpening('routeChanged', nextRoute)
     if (drawerPushedRef.current) {
       const closeTraversal = drawerCloseTraversalRef.current
       const recoveredClose = closeTraversal?.recovered
@@ -1339,6 +1341,8 @@ export default function useNavigation({
   const restoreRoute = useCallback((route) => {
     if (!isRestorableRoute(route)) return
     navigationEpochRef.current += 1
+    // Back and Forward open chats too.
+    noteChatOpening('routeChanged', route.homeSeed ? { ...route, chatId: lastChatIdRef.current } : route)
     if (route.view === 'settings') {
       // Same mode-conditional destination as a fresh nav: builder restores the
       // Settings tab into the route's pane hint (dedup follows a moved tab),
@@ -1609,6 +1613,13 @@ export default function useNavigation({
           navStackRef.current = [navRoute('chat', null, null, null, { homeSeed: true })]
         } catch { /* history unavailable — leave navStack empty */ }
       }
+
+      // The chats this page load put on screen open as part of it; any chat
+      // opened after this point is timed from its own navigation.
+      const bootWs = workspaceStateRef.current.ws
+      noteChatOpening('pageRestored', bootWs.viewMode === 'single'
+        ? [paneModel.singleScreenRoute(bootWs).chatId]
+        : [...paneModel.visibleChatIds(bootWs)])
     } else {
       // StrictMode re-runs effect setup. Do not replace the already-pushed deep
       // destination with another base entry.

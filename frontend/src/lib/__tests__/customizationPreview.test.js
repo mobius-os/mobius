@@ -23,27 +23,16 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm, access, constants } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { findChromium } from './chromium.mjs'
 
 const root = resolve(import.meta.dirname, '../../..')
 const FIXTURE = '/src/lib/__tests__/customizationPreview.fixture.jsx'
 let vite, http, browser, viteCache, origin
 
-async function findChromium() {
-  let chromium
-  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
-  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
-  try { await access(executablePath, constants.X_OK) } catch {
-    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
-    return null
-  }
-  return { chromium, executablePath }
-}
-const found = await findChromium()
-if (!found && process.env.CI) throw Error('Mounted Customization tests require Playwright Chromium in CI.')
-const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted Customization test.'
+const { skip, launch } = await findChromium('the mounted Customization test')
 
 before(async () => {
   if (skip) return
@@ -58,10 +47,7 @@ before(async () => {
   })
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
   origin = `http://127.0.0.1:${http.address().port}`
-  browser = await found.chromium.launch({
-    executablePath: found.executablePath,
-    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-  })
+  browser = await launch()
 })
 
 after(async () => {

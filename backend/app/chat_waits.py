@@ -35,6 +35,7 @@ import signal
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -51,10 +52,12 @@ from app.continuations import (
   PLATFORM_ACTIVATION_RESULT_MESSAGE_KIND,
   WAIT_RESULT_MESSAGE_KIND,
 )
+from app.settled import run_settled
 from app.timeutil import now_naive_utc
 from app.wait_checks import GitHubChecks, read_check_observation
 
 if TYPE_CHECKING:
+  from app.chat import ChatLifecycleFacts
   from app.restart_util import RestartSourceInvalid
 
 _LOG = logging.getLogger("moebius.chat_waits")
@@ -574,11 +577,17 @@ def _cancel_active_check(wait_id: str) -> None:
     _kill_process_group(pid)
 
 
-def wait_resume_blocker(db: Session, row: models.ChatWait) -> str | None:
+def wait_resume_blocker(
+  db: Session, row: models.ChatWait, *, facts: ChatLifecycleFacts | None = None,
+  carriers: dict[str, models.ChatRun] | None = None,
+) -> str | None:
   """Explain an owed result using the same owners that admit its wake.
 
   This is a read-only projection, never permission to release a safety hold.
   Check deadlines bound polling, not an owner action or provider recovery.
+  A page of Waits passes its chat's ``facts`` (``chat.read_chat_lifecycle_facts``)
+  and the page's ``carriers`` (``wait_resume_carriers``) instead of reading
+  them per Wait.
   """
   from app.chat import is_chat_running, programmatic_start_blocker
   from app.project_agent_access import holds_background_results
@@ -587,18 +596,43 @@ def wait_resume_blocker(db: Session, row: models.ChatWait) -> str | None:
   blocker = programmatic_start_blocker(
     db, row.chat_id,
     activation_wait_id=row.id if row.kind == "platform_activation" else None,
+    facts=facts,
   )
   if blocker:
     return blocker
   if is_chat_running(row.chat_id):
     return "live_turn"
   if row.kind != "platform_activation":
-    carrier_id, carrier = _selected_wait_carrier(db, row)
+    carrier_id, carrier = _selected_wait_carrier(db, row, carriers=carriers)
     if carrier is not None and not _wait_carrier_can_schedule(carrier):
       if carrier_id.endswith(_RESUME_RETRY) and carrier.status in {"failed", "interrupted"}:
         return "resume_failed"
       return "manual_resume"
   return None
+
+
+def wait_handoff_facts(
+  db: Session, row: models.ChatWait, *, facts: ChatLifecycleFacts | None = None,
+  carriers: dict[str, models.ChatRun] | None = None,
+) -> dict:
+  """The facts a handoff classifies a Wait by (``project_handoff``): whether
+  its result is still owed to a turn, and what holds that delivery back.
+  ``facts`` and ``carriers`` are as for ``wait_resume_blocker``."""
+  pending = wait_delivery_pending(row)
+  return {
+    "delivery_pending": pending,
+    "resume_blocker": (
+      wait_resume_blocker(db, row, facts=facts, carriers=carriers) if pending else None
+    ),
+  }
+
+
+def wait_delivery_pending(row: models.ChatWait) -> bool:
+  """Whether this Wait's result is still owed to a turn."""
+  return (
+    row.status in _OUTCOMES and row.resume_delivered_at is None
+    and row.result_disposition is None
+  )
 
 
 def serialize_wait(
@@ -622,16 +656,12 @@ def serialize_wait(
       and (withdrawal_outcome if withdrawal_outcome is not None
         else wait_withdrawal_outcome(db, row))["disposition"] in _WITHDRAWN_DISPOSITIONS
     ),
-    "delivery_pending": row.status in _OUTCOMES and row.resume_delivered_at is None and row.result_disposition is None,
+    **wait_handoff_facts(db, row),
     "result_disposition": row.result_disposition,
     "received_run_id": row.received_run_id,
     "result_disposed_at": row.result_disposed_at.isoformat() if row.result_disposed_at else None,
     "resume_delivered_at": (
       row.resume_delivered_at.isoformat() if row.resume_delivered_at else None
-    ),
-    "resume_blocker": (
-      wait_resume_blocker(db, row)
-      if row.status in _OUTCOMES and row.resume_delivered_at is None and row.result_disposition is None else None
     ),
     "interval_secs": row.interval_secs,
     "due_at": row.due_at.isoformat() if row.due_at else None,
@@ -908,15 +938,9 @@ async def _run_check(command: str, *, wait_id: str | None = None) -> tuple[int, 
   proc = None
   try:
     if wait_id is not None:
-      from app.database import SessionLocal
-
       # Register before reading durable state: an earlier cancellation is
       # visible in the row; a later one marks this active admission.
-      with SessionLocal() as db:
-        armed = db.query(models.ChatWait.id).filter(
-          models.ChatWait.id == wait_id,
-          models.ChatWait.status == "armed",
-        ).first()
+      armed = await asyncio.to_thread(_armed_wait, wait_id)
       with _ACTIVE_CHECKS_LOCK:
         if armed is None or wait_id in _CANCELLED_CHECK_IDS:
           return (-1, "check cancelled")
@@ -1124,11 +1148,21 @@ def _wait_carrier_can_retry(row: models.ChatWait, carrier: models.ChatRun) -> bo
   )
 
 
-def _selected_wait_carrier(db: Session, row: models.ChatWait) -> tuple[str, models.ChatRun | None]:
-  """The bounded carrier identity shared by delivery and recovery projection."""
+def _selected_wait_carrier(
+  db: Session, row: models.ChatWait, *,
+  carriers: dict[str, models.ChatRun] | None = None,
+) -> tuple[str, models.ChatRun | None]:
+  """The bounded carrier identity shared by delivery and recovery projection.
+
+  ``carriers`` (``wait_resume_carriers``, for a read-side projection only)
+  replaces the carrier reads.
+  """
   activation = row.kind == "platform_activation"
   run_id = f"activation-resume-{row.id}" if activation else f"wait-resume-{row.id}"
   def existing(identity):
+    if carriers is not None:
+      carrier = carriers.get(identity)
+      return carrier if carrier is not None and carrier.chat_id == row.chat_id else None
     return db.query(models.ChatRun).filter(
       models.ChatRun.id == identity, models.ChatRun.chat_id == row.chat_id,
     ).first()
@@ -1139,6 +1173,20 @@ def _selected_wait_carrier(db: Session, row: models.ChatWait) -> tuple[str, mode
     run_id += _RESUME_RETRY
     carrier = existing(run_id)
   return run_id, carrier
+
+
+def wait_resume_carriers(db: Session, rows) -> dict[str, models.ChatRun]:
+  """Every carrier ``_selected_wait_carrier`` could pick for these Waits, by
+  run id, in one read."""
+  identities = [
+    identity for row in rows if row.kind != "platform_activation"
+    for identity in (f"wait-resume-{row.id}", f"wait-resume-{row.id}{_RESUME_RETRY}")
+  ]
+  if not identities:
+    return {}
+  return {run.id: run for run in db.query(models.ChatRun).filter(
+    models.ChatRun.id.in_(identities),
+  )}
 
 
 def _wait_carrier_can_schedule(carrier: models.ChatRun) -> bool:
@@ -1435,96 +1483,122 @@ def _activation_verdict(row_id: str) -> tuple[str, str] | None:
     return None if current is None else activation_wait_verdict(db, current)
 
 
-async def _check_one(row_id: str) -> bool:
-  """Record one check durably; return whether its result is ready for delivery."""
+@dataclass(frozen=True)
+class _CheckResult:
+  """What one check of a wait found."""
+
+  met: bool
+  failed: bool = False
+  exit_code: int | None = None
+  output: str | None = None
+
+
+def _armed_wait(row_id: str) -> models.ChatWait | None:
   from app.database import SessionLocal
 
   with SessionLocal() as db:
-    row = db.query(models.ChatWait).filter(
+    return db.query(models.ChatWait).filter(
       models.ChatWait.id == row_id,
       models.ChatWait.status == "armed",
     ).first()
-    if row is None:
-      return False
-    kind = row.kind
-    command = row.command
-    condition = row.condition_json
-    due_at = row.due_at
-    deadline_at = row.deadline_at
-    interval = int(row.interval_secs or DEFAULT_INTERVAL_SECS)
 
-  now = now_naive_utc()
-  exit_code: int | None = None
-  output: str | None = None
-  if kind == "timer":
-    met = due_at is not None and now >= due_at
-    check_failed = False
-  elif kind == "platform_activation":
+
+async def _run_wait_check(wait: models.ChatWait) -> _CheckResult | None:
+  """Check one wait's condition; None when the wait is no longer armed."""
+  if wait.kind == "timer":
+    return _CheckResult(met=wait.due_at is not None and now_naive_utc() >= wait.due_at)
+  if wait.kind == "platform_activation":
     # A met verdict compares the served tree with git; keep it off the loop.
-    checked = await asyncio.to_thread(_activation_verdict, row_id)
+    checked = await asyncio.to_thread(_activation_verdict, wait.id)
     if checked is None:
-      return False
+      return None
     verdict, output = checked
-    met = verdict == "met"
-    check_failed = verdict == "failed"
-    exit_code = 0 if met else (2 if check_failed else 1)
-  elif kind == "github_checks":
+    exit_code = {"met": 0, "failed": 2}.get(verdict, 1)
+    return _CheckResult(verdict == "met", verdict == "failed", exit_code, output)
+  if wait.kind == "github_checks":
     exit_code, output = await _run_check(
-      GitHubChecks.model_validate(condition).command(), wait_id=row_id,
+      GitHubChecks.model_validate(wait.condition_json).command(), wait_id=wait.id,
     )
     observation = read_check_observation(exit_code, output)
-    met = observation.state == "met"
-    check_failed = observation.state == "failed"
-    output = observation.model_dump_json()
-  else:
-    exit_code, output = await _run_check(command or "false", wait_id=row_id)
-    met = exit_code == 0
-    # Command waits have a deliberate three-way contract. A normal unmet
-    # predicate is silent exit 1; output is reserved for diagnostics or a met
-    # result. This catches shell quoting, missing auth/environment, missing
-    # executables, timeouts, and provider errors without guessing from brittle
-    # message substrings. Only the typed GitHub checker reports progress.
-    check_failed = not met and not (
-      exit_code == 1 and not (output or "").strip()
+    return _CheckResult(
+      observation.state == "met", observation.state == "failed", exit_code,
+      observation.model_dump_json(),
     )
+  exit_code, output = await _run_check(wait.command or "false", wait_id=wait.id)
+  # Command waits have a deliberate three-way contract. A normal unmet
+  # predicate is silent exit 1; output is reserved for diagnostics or a met
+  # result. This catches shell quoting, missing auth/environment, missing
+  # executables, timeouts, and provider errors without guessing from brittle
+  # message substrings. Only the typed GitHub checker reports progress.
+  unmet = exit_code == 1 and not (output or "").strip()
+  return _CheckResult(exit_code == 0, exit_code != 0 and not unmet, exit_code, output)
 
+
+def _record_check(row_id: str, result: _CheckResult) -> tuple[str, bool] | None:
+  """Save one check: its chat and whether the wait is ready for delivery, or
+  None when the wait was cancelled while the check ran."""
+  from app.database import SessionLocal
+
+  now = now_naive_utc()
   with SessionLocal() as db:
-    row = db.query(models.ChatWait).filter(
+    # Written before the row is read: the write takes SQLite's one write lock,
+    # so nobody can cancel the wait between here and the commit.
+    armed = db.query(models.ChatWait).filter(
       models.ChatWait.id == row_id,
       models.ChatWait.status == "armed",
-    ).first()
-    if row is None:
-      return False  # cancelled while the check ran
-    now = now_naive_utc()
-    row.checks_count = int(row.checks_count or 0) + 1
-    row.last_checked_at = now
-    if exit_code is not None:
-      row.last_exit_code = exit_code
-      row.last_output = output
-    if met:
+    ).update({
+      models.ChatWait.checks_count: func.coalesce(models.ChatWait.checks_count, 0) + 1,
+      models.ChatWait.last_checked_at: now,
+    }, synchronize_session=False)
+    if not armed:
+      return None
+    row = db.get(models.ChatWait, row_id)
+    activation = row.kind == "platform_activation"
+    if result.exit_code is not None:
+      row.last_exit_code = result.exit_code
+      row.last_output = result.output
+    if result.met:
       row.status = "met"
       row.met_at = now
-    elif check_failed:
+    elif result.failed:
       row.status = "failed"
     # A Restart card is an owner decision, not a timed observation. Keep its
     # restart link open until the owner responds, Stop cancels it, or a later
     # ready boot settles it; an arbitrary seven-day deadline only turned a safe
     # pending action into an unexplained dead card.
-    elif kind != "platform_activation" and deadline_at is not None and now >= deadline_at:
+    elif not activation and row.deadline_at is not None and now >= row.deadline_at:
       row.status = "expired"
     else:
-      next_check = now + timedelta(seconds=interval)
-      if kind != "platform_activation" and deadline_at is not None:
-        next_check = min(next_check, deadline_at)
+      next_check = now + timedelta(seconds=int(row.interval_secs or DEFAULT_INTERVAL_SECS))
+      if not activation and row.deadline_at is not None:
+        next_check = min(next_check, row.deadline_at)
       row.next_check_at = next_check
-    if row.status in ("met", "failed") and kind == "platform_activation":
+    if row.status in ("met", "failed") and activation:
       # The restart a pressed request asked for happened (or the self-heal
       # gave up on confirming it): the press reads as restarted from now.
       from app.owner_input_requests import stage_activation_settled
       stage_activation_settled(db, row)
-    chat_id = row.chat_id
-    ready_to_deliver = row.status != "armed"
+    outcome = (row.chat_id, row.status != "armed")
     db.commit()
+  return outcome
+
+
+async def _check_one(row_id: str) -> bool:
+  """Record one check durably; return whether its result is ready for delivery.
+
+  Every database step runs in a worker thread: these checks run all day, and a
+  commit can wait seconds for the disk or for another writer.
+  """
+  wait = await asyncio.to_thread(_armed_wait, row_id)
+  if wait is None:
+    return False
+  result = await _run_wait_check(wait)
+  if result is None:
+    return False
+  recorded = await run_settled(_record_check, row_id, result)
+  if recorded is None:
+    return False
+  chat_id, ready_to_deliver = recorded
   # Check settlement and wake delivery are distinct transitions. A finished
   # check may queue behind an input card or recovery hold, so its UI update
   # must not depend on a provider turn starting. Unmet checks update activity
@@ -1582,6 +1656,21 @@ def outstanding_waits_for_chat(db: Session, chat_id: str) -> list[models.ChatWai
     models.ChatWait.chat_id == chat_id,
     (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
   ).order_by(models.ChatWait.created_at.asc()).all()
+
+
+def outstanding_waits_by_chat(
+  db: Session, chat_ids: list[str],
+) -> dict[str, list[models.ChatWait]]:
+  """``outstanding_waits_for_chat`` for each of these chats, in one read."""
+  waits: dict[str, list[models.ChatWait]] = {chat_id: [] for chat_id in chat_ids}
+  if not waits:
+    return waits
+  for row in db.query(models.ChatWait).filter(
+    models.ChatWait.chat_id.in_(list(waits)),
+    (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
+  ).order_by(models.ChatWait.created_at.asc()):
+    waits[row.chat_id].append(row)
+  return waits
 
 
 def _goal_waits(db: Session, chat_id: str, goal_id: str):

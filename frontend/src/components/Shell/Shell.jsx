@@ -73,7 +73,7 @@ import {
   settingsQueries,
   WaitingPaymentsPushedContext,
 } from '../../hooks/queries.js'
-import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopies.js'
+import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopyLink.js'
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
@@ -81,7 +81,7 @@ import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
-import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectLive.js'
+import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectRefresh.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
@@ -5518,7 +5518,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         onRetryChats={() => chatsQuery.refetch()}
         activeChatId={activeChatId}
         onChat={selectChat}
-        onApp={(id) => navTo('canvas', { appId: id })}
+        onApp={(id, { intent } = {}) => {
+          if (intent) void openAppWithIntent(id, intent)
+          else navTo('canvas', { appId: id })
+        }}
         onAddSourceToProjects={addSourceToProjects}
         onNewChat={startUserChat}
         onDeleteChat={deleteChat}
@@ -5725,8 +5728,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 covered={modalDrawerOpen || drawerOpening}
                 edgeSwipeBack={hostEdgeSwipeBack()}
                 // The owner's own shell: an app's key request waits over the app
-                // while the owner looks at it, and an app may show another
-                // chat's request for the owner to answer there.
+                // while the owner looks at it, an app may show another chat's
+                // request for the owner to answer there, and an app that
+                // provides models may open the owner's controls for them.
                 ownerShell={!isSharedBrowserAccess}
                 onChatDraftSaved={adoptSavedChatDraft}
                 version={versionForApp(id)}
@@ -5841,6 +5845,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               // actually interactive; browser contracts must not accidentally
               // target a retained hidden world or an in-flight handoff layer.
               data-chat-surface={surfaceVisible && role === 'active' ? 'painted' : undefined}
+              // Dims this chat's foot while another pane is selected (workspace.css).
+              data-pane-unselected={paned && layoutPaneId !== workspace.focusedPaneId ? '' : undefined}
               className={paned
                 ? `shell__view shell__view--paned shell__chat-view${handoffClass}`
                 : `shell__view shell__chat-view ${fullBleed ? 'shell__view--active' : ''}${handoffClass}`}
@@ -6361,6 +6367,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
                 onStartChat={draft => { void newChat({ draft, forceNew: true }) }}
+                onOpenApp={appId => navTo('canvas', { appId })}
                 focusTarget={settingsFocusTarget}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}

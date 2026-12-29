@@ -27,7 +27,7 @@ const TOPICS = {
   ]],
   crops: ['Crops', 'What grew, and what did not.', [
     ['tomatoes', 'Tomatoes go against the south wall', 'They ripened three weeks earlier there.', 'They follow the beans: [[bean-rotation]].'],
-    ['bean-rotation', 'Beans before tomatoes, never after', 'Yields halved the other way round.', 'Measured over two summers.'],
+    ['bean-rotation', 'Beans before tomatoes, never after', 'Yields halved the other way round.', 'Measured over two summers.\n\n| Year | Bed | Beans before | Yield in kilos | Weather | Verdict |\n|---|---|---|---|---|---|\n| 2025 | south wall | yes | 14 | dry | keep |'],
     ['no-kale', 'We stopped growing kale', 'Cabbage whites ate it three years in a row.', 'Netting helped but was not worth it.'],
   ]],
 }

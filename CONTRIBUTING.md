@@ -129,9 +129,10 @@ test suite.
 ## Stable releases
 
 `stable` is a protected branch that receives reviewed releases of `main`. A
-release is a version tag on it. New self-hosted installs follow Stable; the
-owner chooses Latest or Stable in Settings › Updates › Version. Instances on
-Railway follow `main`.
+release is a version tag on it. New installs follow Stable; a hosted one does
+when mobius.you starts it from the Stable image
+(`MOBIUS_NEW_INSTALL_CHANNEL=stable`). The owner chooses Latest or Stable in
+Settings › Updates › Version.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.
@@ -294,6 +295,12 @@ npm run test:coverage
 The two scripts can't be merged: `test:lib` rewrites `import.meta.env`; `test:hooks`
 aliases `react` to a hook-only shim (see `frontend/package.json` scripts).
 
+Some of these tests mount components in Chromium through the repository root's
+`@playwright/test`. Without that package or a Chromium they skip under a plain
+`npm test` and fail in CI. They also fail under `scripts/wt-npm.sh` and the
+pre-push hook once any checkout on the machine has the package. Run `npm ci` at
+the root, then set `CHROME_BIN` or run `npx playwright install chromium` there.
+
 Prefer behavioral assertions against the module that owns a transition.
 Source-text assertions are reserved for generated artifacts, packaging,
 security boundaries, and other build-time contracts that cannot execute as
@@ -364,7 +371,7 @@ backend. For a rare local reproduction, first commit the exact revision, then
 run the host-only disposable wrapper from a Docker-capable host:
 
 ```bash
-npm ci && npx playwright install --with-deps chrome
+npm ci && npx playwright install --with-deps chrome chromium
 scripts/playwright-local.sh --allow-local-e2e tests/navigation.spec.mjs
 ```
 

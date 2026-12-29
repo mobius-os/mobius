@@ -1,5 +1,4 @@
-import { useId } from 'react'
-import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import { lazy, Suspense, useId } from 'react'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import LifecycleIcon from './LifecycleIcon.jsx'
@@ -8,8 +7,19 @@ import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
 import { useMinuteNow } from './countdownClock.js'
 import { providerInfoFor } from './providerRegistry.jsx'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import Notice from '../ui/Notice.jsx'
+
+// Few chats ever wait for a retry, so its switch (and the library behind it)
+// downloads when one does. If it can't, the browser's own does the same.
+const Switch = lazy(() => import('@openai/apps-sdk-ui/components/Switch').then(
+  ({ Switch: SdkSwitch }) => ({ default: SdkSwitch }),
+  () => ({ default: PlainSwitch }),
+))
+function PlainSwitch({ onCheckedChange, ...props }) {
+  return <input type="checkbox" role="switch" onChange={onCheckedChange} {...props} />
+}
 
 // The single renderer for the error/pause/park card family. MsgContent consumes
 // both persisted blocks and the converted live stream, so source selection
@@ -75,10 +85,14 @@ export function errorCardViewModel(block) {
 }
 
 // Credits belong to the provider account, which may be a shared workspace
-// someone else manages, so name it and offer both routes to a refill.
-function creditsCopy(provider) {
+// someone else manages, so name it and offer both routes to a refill, or none
+// where Möbius may not point to buying credits.
+export function creditsCopy(provider, forSale = canBuyCredits()) {
   const where = provider ? `Your ${providerInfoFor(provider).label} workspace` : 'Your workspace'
-  return `${where} is out of credits. Your progress is saved. Add credits, or ask whoever manages that workspace, then Resume.`
+  const next = forSale
+    ? 'Add credits, or ask whoever manages that workspace, then Resume.'
+    : 'Resume once it has credits again.'
+  return `${where} is out of credits. Your progress is saved. ${next}`
 }
 
 // The refusal card names only the moves this viewer is actually offered: the
@@ -138,13 +152,15 @@ export function RetryNextRow({ retryAt, autoResumeControl }) {
           <label className="chat__retry-next-label" htmlFor={switchId}>
             {autoResumeControl.saving ? 'Saving…' : 'Auto-continue'}
           </label>
-          <Switch
-            className="chat-policy-switch"
-            id={switchId}
-            checked={!!autoResumeControl.enabled}
-            onCheckedChange={() => autoResumeControl.onToggle()}
-            disabled={!!autoResumeControl.saving}
-          />
+          <Suspense fallback={<span className="chat__retry-switch-space" />}>
+            <Switch
+              className="chat-policy-switch"
+              id={switchId}
+              checked={!!autoResumeControl.enabled}
+              onCheckedChange={() => autoResumeControl.onToggle()}
+              disabled={!!autoResumeControl.saving}
+            />
+          </Suspense>
         </div>
       )}
     </div>

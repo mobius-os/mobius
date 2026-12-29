@@ -16,6 +16,12 @@ function badgeAnnouncement(label, kind) {
   return `${label} ${label === '1' ? 'update' : 'updates'} available`
 }
 
+// What tapping the pill itself asks the app to open: the updates it counts.
+// An unread count has no page of its own, so it opens the app like its row.
+export function appBadgeIntent(item) {
+  return item?.badge_kind === 'updates' ? 'updates' : undefined
+}
+
 // What a drawer row shows for its count and new activity: the pill label and
 // its spoken form (app rows only), and whether the quieter activity dot
 // applies.
