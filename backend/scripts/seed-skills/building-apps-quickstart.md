@@ -188,9 +188,10 @@ labels readable in both modes:
 - Status text may use `--danger-text`, `--green-text` or `--warning-text`;
   each reads on `--bg`, `--surface` and `--surface-2`.
 - Purple marks a detail, never an area. A primary button uses `--btn-fill`
-  (hover `--btn-fill-hover`, edge `--btn-edge`) with a bold `--text` label; a
-  selected row, tab or chip uses `--sel-fill` plus weight or a check; a focused
-  field `--focus-edge`; a screen's one main action may be the inverted
+  (hover `--btn-fill-hover`, edge `--btn-edge`) with a semibold `--text` label; a
+  selected row or tab uses `--sel-fill` plus weight or a check, a selected
+  filter bubble is inverted (`app-component-shapes.md` §8a); a focused field
+  `--focus-edge`; a screen's one main action may be the inverted
   `--strong-fill`/`--strong-fg`. Give each a base fallback, such as
   `var(--btn-fill, var(--surface-2))` or `var(--strong-fill, var(--text))`.
 - A count badge uses `--accent-fill`; danger and success fills use

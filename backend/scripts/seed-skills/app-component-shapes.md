@@ -40,16 +40,25 @@ The blocks share one quiet default so the app's own composition can lead:
 - purple marks a detail, never an area: buttons, selection and washes use the
   neutral roles, each with a base fallback so the block reads on any theme —
   primary `var(--btn-fill, var(--surface-2))` with a `--btn-edge` hairline and
-  a bold `--text` label, selected `var(--sel-fill, var(--surface-2))` plus
+  a semibold `--text` label, selected `var(--sel-fill, var(--surface-2))` plus
   weight or a check (never colour alone), hover `--hover-wash`, a focused
   field `--focus-edge`, and a screen's one main action (Send, a New button)
   may be the inverted `var(--strong-fill, var(--text))` /
-  `var(--strong-fg, var(--bg))` circle; `--accent` stays for unread dots,
-  count badges, progress, spinners, focus rings and brand marks;
+  `var(--strong-fg, var(--bg))` circle, and a selected filter bubble (§8a) is
+  inverted too; `--accent` stays for unread dots, count badges, progress,
+  spinners, focus rings and brand marks;
 - every `:hover` sits inside `@media (hover: hover)`, so a tap never leaves a
   stuck hover state on touch;
 - text and the control opposite it share one centre line, and controls in one
   list share a height, text size and outline.
+
+What a tap does decides which control it is, with the kit's part or a block here:
+
+- it changes which items the list right below shows, or their order: a filter
+  bubble (§8a);
+- it opens another page or view of the app: a text tab (`Tabs`);
+- it does something: a compact button as wide as its label (`Button`);
+- it changes a setting: a `Switch`, `Select` or `SegmentedControl`.
 
 ---
 
@@ -337,7 +346,6 @@ async function uninstall() {
 .ma-sheet-title { margin: 0 0 12px; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
 .ma-sheet-body { margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: var(--muted); }
 .ma-sheet-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 24px; }
-.ma-sheet-actions .ma-btn { flex: 1; }
 .ma-sheet-error { margin: 12px 0 0; font-size: 13px; line-height: 1.5; color: var(--danger-text, var(--danger)); }
 /* /mobius-ui:Sheet */
 ```
@@ -475,23 +483,25 @@ generic "featured" or "latest" decoration.
 ```css
 /* mobius-ui:Button — app-owned (no sync owed). */
 .ma-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 44px; padding: 10px 16px; border-radius: 10px;
+  position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  width: fit-content; min-height: 36px; padding: 6px 16px; border-radius: 8px;
   border: 0; background: var(--surface-2, var(--surface)); color: var(--text);
   font-family: var(--font); font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap;
   transition: background 0.14s ease, transform 0.1s ease;
 }
+/* Drawn 36px tall with a 44px touch area: keep 8px between stacked buttons. */
+@media (any-pointer: coarse) { .ma-btn::after { content: ""; position: absolute; inset: -4px 0; } }
 .ma-btn:active { transform: scale(0.97); }
 .ma-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ma-btn:disabled { opacity: 0.5; cursor: default; transform: none; }
 .ma-btn-primary {
-  background: var(--btn-fill, var(--surface-2)); color: var(--text); font-weight: 700;
+  background: var(--btn-fill, var(--surface-2)); color: var(--text);
   box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
 }
 .ma-btn-secondary { background: transparent; box-shadow: inset 0 0 0 1px var(--border); font-weight: 500; }
 .ma-btn-ghost { background: transparent; color: var(--text); }
 .ma-btn-danger { background: var(--danger-fill, var(--danger)); color: var(--accent-fg); }
-.ma-btn-icon { width: 44px; padding: 0; border-radius: 8px; background: transparent; color: var(--muted); }   /* icon-only → needs aria-label */
+.ma-btn-icon { width: 44px; min-height: 44px; padding: 0; border-radius: 8px; background: transparent; color: var(--muted); }   /* icon-only → needs aria-label */
 @media (hover: hover) {
   .ma-btn-primary:hover:not(:disabled) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
   .ma-btn-secondary:hover:not(:disabled),
@@ -500,15 +510,15 @@ generic "featured" or "latest" decoration.
 /* /mobius-ui:Button */
 ```
 
-The highest-value shared shape. Primary is the neutral `--btn-fill` with a
-bold `--text` label and a faint edge; secondary is an outline at medium
-weight (500), so the pair differs without colour. Ghost or link text uses `--text`
-(links underlined), never an accent colour. Danger keeps `--danger-fill` with
+The highest-value shared shape, at the kit `Button`'s default size. A button is
+as wide as its label, not stretched across a form or in pairs. Primary is the
+neutral `--btn-fill` with a semibold `--text` label and a faint edge; secondary
+is an outline at medium weight (500), so the pair differs without colour. Ghost
+or link text uses `--text` (links underlined), never an accent colour. Danger keeps `--danger-fill` with
 `--accent-fg` as its label; never put `--accent-fg` on a base colour or use a
 base colour as small text. Theme the roles once at the token, not per app.
 Where a view has one clear main task, give that action the filled primary and
 keep repeated row actions secondary (outline) or ghost.
-A full-width form-submit adds `width: 100%` via a `.ma-btn-block` modifier.
 
 ---
 
@@ -542,16 +552,19 @@ are an example, not a default.
 
 ---
 
-## 8. Segmented control / tabs (`ma-seg`) — one shape, two active styles
+## 8. Segmented control (`ma-seg`) — one shape, two active styles
+
+For a pick-one setting or a small mode toggle. The app's own pages or views are
+text tabs: use the kit's `Tabs`.
 
 ```jsx
-<div className="ma-seg" role="tablist" aria-label="View mode">
-  <button role="tab" aria-selected={view === 'graph'}
-          className={`ma-seg-btn${view === 'graph' ? ' is-active' : ''}`}
-          onClick={() => setView('graph')}>Graph</button>
-  <button role="tab" aria-selected={view === 'list'}
-          className={`ma-seg-btn${view === 'list' ? ' is-active' : ''}`}
-          onClick={() => setView('list')}>List</button>
+<div className="ma-seg" role="group" aria-label="Units">
+  <button type="button" aria-pressed={units === 'metric'}
+          className={`ma-seg-btn${units === 'metric' ? ' is-active' : ''}`}
+          onClick={() => setUnits('metric')}>Metric</button>
+  <button type="button" aria-pressed={units === 'imperial'}
+          className={`ma-seg-btn${units === 'imperial' ? ' is-active' : ''}`}
+          onClick={() => setUnits('imperial')}>Imperial</button>
 </div>
 ```
 
@@ -576,9 +589,38 @@ are an example, not a default.
 Default active is the subtle raised chip (theme-safe on any accent); opt into
 `.ma-seg.is-tinted` for a flat ink tone instead. Selection is never purple and
 never the primary button's fill, or the current view reads as a button to
-press. Add
-`role="tablist"` + `aria-selected` when it switches views; `flex: 1` per
-button for a full-width tab bar.
+press.
+
+### 8a. Filter bubbles (`ma-bubble`) — changing what the list below shows
+
+```jsx
+<div className="ma-bubbles" role="group" aria-label="Filter by status">
+  {FILTERS.map((f) => (
+    <button key={f.id} type="button" className="ma-bubble" aria-pressed={filter === f.id}
+            onClick={() => setFilter(f.id)}>{f.label}</button>
+  ))}
+</div>
+```
+
+```css
+/* mobius-ui:Bubbles — app-owned (no sync owed). */
+.ma-bubbles { display: flex; gap: 8px; margin-inline: -4px; padding: 6px 4px; overflow: auto hidden; scrollbar-width: none; }   /* the padding keeps the focus ring and touch area unclipped */
+.ma-bubble {
+  position: relative; flex: none; min-height: 36px; padding: 0 14px;
+  border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--muted);
+  font: 600 14px/1 var(--font); white-space: nowrap; cursor: pointer;
+}
+.ma-bubble[aria-pressed="true"] { border-color: var(--text); background: var(--text); color: var(--bg); }
+.ma-bubble:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (any-pointer: coarse) { .ma-bubble::after { content: ""; position: absolute; inset: -5px 0; } }
+@media (hover: hover) { .ma-bubble:not([aria-pressed="true"]):hover { color: var(--text); } }
+/* /mobius-ui:Bubbles */
+```
+
+The row stays on one line and scrolls sideways. When there are too many choices
+for a row, one bubble opens the full list, then shows the choice with a cross to
+clear it. A sort choice beside a row of filter bubbles stays small text
+("Sort: Recent · A–Z"), so two rows do not compete.
 
 ### Image rail (`mobius-ui:ImageRail`)
 
