@@ -7,12 +7,13 @@ import { accountState, mobiusAccessRequest } from '../lib/mobiusAccount.js'
 import { inMemoryCopy } from '../lib/uploadFile.js'
 
 // Kept in memory only: ['identity', …] is not in queryClient.js's persisted
-// allowlist, so the private email, deployments and avatar address never reach
-// IndexedDB.
+// allowlist, so the private email, deployments, avatar address and credit
+// balance never reach IndexedDB.
 const rootKey = ['identity']
 const identityKey = [...rootKey, 'account']
 const agentKey = [...rootKey, 'agent']
 const railwayKey = [...rootKey, 'railway']
+const walletKey = [...rootKey, 'wallet']
 // Persisted (queryClient.js): only what the Accounts row paints. Its own root,
 // so account invalidations never try to fetch it.
 const summaryKey = ['identity-summary']
@@ -84,6 +85,14 @@ export const mobiusAccountQueries = {
   identity: { key: identityKey, useQuery: useIdentityQuery },
   agent: { key: agentKey, useQuery: useAgentQuery },
   railway: { key: railwayKey, useQuery: useRailwayQuery },
+  /** The credits wallet as last read (useWallet.js), only while it had a balance: a wallet that could not be read keeps no old amounts. */
+  wallet: {
+    last: queryClient => queryClient.getQueryData(walletKey) ?? null,
+    remember: (queryClient, summary) => {
+      if (summary.mode === 'customer' && summary.balance) queryClient.setQueryData(walletKey, summary)
+      else queryClient.removeQueries({ queryKey: walletKey })
+    },
+  },
   /**
    * Show the identity a sign-in just returned and re-read the rest of the
    * account, plus the provider status and model list the account changes, so
@@ -96,7 +105,7 @@ export const mobiusAccountQueries = {
     return queryClient.invalidateQueries({ queryKey: rootKey, predicate: query => query.queryKey[1] !== 'account' })
   },
   /**
-   * Forget the signed-out account's deployments and agent, then re-read the
+   * Forget the signed-out account's deployments, agent and wallet, then re-read the
    * rest. The saved summary turns signed-out at once, past any account read
    * still under way (as acceptIdentity does), so a reload whose read fails
    * never paints the old handle.
@@ -106,6 +115,7 @@ export const mobiusAccountQueries = {
     queryClient.setQueryData(summaryKey, accountSummary({ account_mode: 'signed_out' }))
     queryClient.removeQueries({ queryKey: railwayKey })
     queryClient.removeQueries({ queryKey: agentKey })
+    queryClient.removeQueries({ queryKey: walletKey })
     refreshProviders(queryClient)
     return queryClient.invalidateQueries({ queryKey: rootKey })
   },

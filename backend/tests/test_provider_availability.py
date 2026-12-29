@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from app import background_agents as bg
 from app import provider_availability as pa
+from app import providers
 from app.models import ProviderAvailability
 from app.timeutil import now_naive_utc
 
@@ -201,7 +202,7 @@ def test_background_chat_choice_uses_background_default_not_interactive_model(
   assert choice == {
     "provider": "codex",
     "agent_settings": {
-      "model": "gpt-5.6-terra",
+      "model": providers.default_model("codex", background=True),
       "effort": "high",
     },
   }

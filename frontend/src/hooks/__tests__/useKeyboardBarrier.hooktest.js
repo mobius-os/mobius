@@ -8,10 +8,12 @@ afterEach(() => {
   hook?.unmount()
   hook = null
   delete globalThis.window
+  delete globalThis.document
 })
 
 function page() {
   globalThis.window = new EventTarget()
+  globalThis.document = new EventTarget()
   const inside = { name: 'composer' }
   const behind = { inert: false, contains: node => node === inside }
   return {

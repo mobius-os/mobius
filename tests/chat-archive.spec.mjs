@@ -55,9 +55,9 @@ test('Archive, Archived, open-chat Restore and Undo keep the same transcript and
   const originalUrl = page.url()
   const toggle = page.getByRole('button', { name: 'Toggle navigation' })
   if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
-  const recents = page.getByRole('tab', { name: 'Recents' })
+  const chats = page.getByRole('tab', { name: 'Chats' })
   const archived = page.getByRole('tab', { name: 'Archived' })
-  await recents.click()
+  await chats.click()
   const row = page.locator(`[data-drawer-key="chat:${id}"]`)
   await expect(row).toBeVisible()
   await row.click({ button: 'right' })
@@ -65,7 +65,7 @@ test('Archive, Archived, open-chat Restore and Undo keep the same transcript and
   expect(await menu.locator('[role="menuitem"], [role="separator"]').evaluateAll(
     elements => elements.map(element => element.getAttribute('role') === 'separator'
       ? 'separator' : element.textContent.trim()),
-  )).toEqual(['Pin', 'Copy name', 'Rename', 'separator', 'Archive', 'Delete'])
+  )).toEqual(['Pin', 'Copy name', 'Rename', 'Share chat', 'separator', 'Archive', 'Delete'])
   await expect(menu.getByRole('menuitem', { name: 'Archive', exact: true }).locator('svg')).toHaveCount(0)
   await page.getByRole('menuitem', { name: 'Archive', exact: true }).click()
   await expect(surface.getByRole('region', { name: 'Archived chat' })).toBeVisible()
@@ -80,7 +80,7 @@ test('Archive, Archived, open-chat Restore and Undo keep the same transcript and
   await surface.getByRole('button', { name: 'Restore', exact: true }).click()
   await expect(surface.getByRole('region', { name: 'Archived chat' })).toHaveCount(0)
   await expect.poll(async () => (await readRow()).archived_at).toBeNull()
-  await recents.click()
+  await chats.click()
   await expect(row).toBeVisible()
   await history()
   expect(page.url()).toBe(originalUrl)

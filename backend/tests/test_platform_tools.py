@@ -108,15 +108,14 @@ def test_spawn_defaults_to_actual_calling_turn_and_no_app_owner(monkeypatch):
   }
 
 
-def test_explicit_app_preference_overrides_turn_without_routing_provider(monkeypatch):
+def test_the_owners_helper_choice_overrides_the_turn_without_routing_provider(monkeypatch):
   control = _control_module()
   monkeypatch.setenv("MOBIUS_AGENT_PROVIDER", "codex")
   monkeypatch.setenv("MOBIUS_AGENT_MODEL", "current")
   monkeypatch.setenv("MOBIUS_AGENT_EFFORT", "medium")
   monkeypatch.setattr(control, "_agent_api_call", lambda *args: {
     "connections": {"codex": {"configured": True}},
-    "config": {"providers": {"codex": {"enabled": True,
-               "default_model": "configured", "default_effort": "high"}}},
+    "helpers": {"codex": {"enabled": True, "model": "configured", "effort": "high"}},
     "models": {"codex": [{"id": "configured", "name": "Configured"}]},
   })
   assert control._helper_selection({}) == ("codex", "configured", "high")
@@ -124,7 +123,7 @@ def test_explicit_app_preference_overrides_turn_without_routing_provider(monkeyp
     "codex", "configured", "low")
 
 
-def test_paused_preference_refuses_implicit_calling_provider_but_explicit_override_works(monkeypatch):
+def test_turned_off_helpers_refuse_the_implicit_calling_provider_but_explicit_override_works(monkeypatch):
   control = _control_module()
   monkeypatch.setenv("MOBIUS_AGENT_EFFORT", "medium")
   monkeypatch.setenv("MOBIUS_AGENT_PROVIDER", "codex")
@@ -132,12 +131,12 @@ def test_paused_preference_refuses_implicit_calling_provider_but_explicit_overri
   monkeypatch.setattr(control, "_agent_api_call", lambda *args: {
     "connections": {"codex": {"configured": True},
                     "claude": {"configured": True}},
-    "config": {"providers": {"codex": {"enabled": False}}},
+    "helpers": {"codex": {"enabled": False, "model": None, "effort": None}},
     "models": {"codex": [{"id": "current"}],
                "claude": [{"id": "sonnet"}]},
     "defaults": {"claude": "sonnet"},
   })
-  with pytest.raises(RuntimeError, match="paused"):
+  with pytest.raises(RuntimeError, match="turned off in Settings"):
     control._helper_selection({})
   assert control._helper_selection({"provider": "codex"}) == (
     "codex", "current", "medium")
@@ -1877,30 +1876,10 @@ def test_restart_guidance_registers_each_chat_without_duplicating_the_executor()
   assert "not duplicate restart\n   executors" in maintenance
 
 
-def test_legacy_preference_and_alias_remain_explicit_overrides(monkeypatch):
-  control = _control_module()
-  monkeypatch.setenv("MOBIUS_AGENT_PROVIDER", "codex")
-  monkeypatch.setenv("MOBIUS_AGENT_MODEL", "caller")
-  monkeypatch.setenv("MOBIUS_AGENT_EFFORT", "medium")
-  capability = {
-    "connections": {"codex": {"configured": True}},
-    "config": {"enabled": True, "default": "configured"},
-    "models": {"codex": [{"id": "configured", "name": "Configured"}]},
-    "aliases": {"codex": {"configured": ["reviewer"]}},
-  }
-  monkeypatch.setattr(control, "_agent_api_call", lambda *a: capability)
-  assert control._helper_selection({}) == ("codex", "configured", "medium")
-  assert control._helper_selection({"model": "reviewer"}) == ("codex", "configured", "medium")
-  capability["config"]["enabled"] = False
-  with pytest.raises(RuntimeError, match="paused"):
-    control._helper_selection({})
-  assert control._helper_selection({"provider": "codex"}) == ("codex", "configured", "medium")
-
-
 def test_builtin_delegation_guidance_is_available_without_an_app():
   root = Path(__file__).resolve().parents[1] / "scripts/seed-skills"
   text = (root / "delegation.md").read_text()
-  assert "installing Subagents is optional" in text
+  assert "no app is needed" in text
   assert "calling turn" in text
   assert "Never poll" in text
   assert "provider CLI" in text
@@ -2313,7 +2292,7 @@ def test_engines_without_tool_search_reach_connections_for_tools_on_demand():
     "mobius_connector_4_gmail": {
       "url": "http://127.0.0.1:8000/api/connectors/4/broker",
       "bearer_token_env_var": "MOBIUS_CONNECTOR_CAPABILITY_4_GMAIL",
-      "startup_timeout_sec": 30, "tool_timeout_sec": 840,
+      "startup_timeout_sec": 30, "tool_timeout_sec": 1260,
     },
   }})
   searching = platform_tools.codex_turn_mcp_config(plan, control_enabled=False)

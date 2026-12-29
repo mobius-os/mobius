@@ -105,6 +105,8 @@ function answerWouldListRow(page, row) {
 export function chatRowClaimsAlwaysShown(row) {
   return Boolean(
     (row?.pinned_at && !row.archived_at)
+    // Shared chats have their own tab, so every first read lists them all.
+    || (row?.shared && !row.archived_at)
     || row?.running
     || row?.waiting
     || row?.owner_input_kind != null

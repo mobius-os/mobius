@@ -683,7 +683,7 @@ def test_app_token_can_only_submit_bounded_work_under_its_own_child(
     "/api/delegations/capabilities", headers=child_auth,
   )
   assert capabilities.status_code == 200, capabilities.text
-  assert capabilities.json()["app_id"] == app_id
+  assert capabilities.json()["helpers"] == {}
   assert capabilities.json()["models"]["codex"][0]["id"] == "gpt-5.6-sol"
   nested = client.post("/api/delegations", json={
     **body,

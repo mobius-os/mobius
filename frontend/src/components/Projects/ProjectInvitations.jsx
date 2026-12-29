@@ -114,11 +114,11 @@ export default function ProjectInvitations({ onOpenRemote }) {
 
       {shared.length > 0 && <section aria-labelledby="project-shared-heading">
         <h2 className="drawer__label drawer__label--section projects-directory__label" id="project-shared-heading">Shared with you</h2>
-        <div className="projects-collection--list">
+        <div className="projects-collection--rows">
           {shared.map(row => (
             <div className="projects-collection__row" key={row.id}>
               <button type="button" className="projects-collection__main" disabled={!!busy || row.access_expired} onClick={() => void open(row)}>
-                <ProjectIdentityIcon project={{ kind: row.project_type }} size={36} />
+                <ProjectIdentityIcon project={{ kind: row.project_type }} size={44} />
                 <span className="projects-collection__copy">
                   <strong className="settings-item__title">{row.project_name}</strong>
                   <small className="settings-item__sub">{row.access_expired ? `@${row.from_handle}’s project · access ended` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>

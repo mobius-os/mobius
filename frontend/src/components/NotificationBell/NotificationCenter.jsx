@@ -15,6 +15,7 @@ import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import GlobalSearchButton from '../GlobalSearch/GlobalSearchButton.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
+import { idleChunk, whenIdle } from '../../lib/idleChunk.js'
 import { keepTypingFocus } from '../../lib/softKeyboard.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 
@@ -24,7 +25,8 @@ import { useOverlayHost } from '../ui/PaneHost.jsx'
 // than inside this small header box.
 const GlobalSearch = lazy(() => import('../GlobalSearch/GlobalSearch.jsx'))
 // Only an open bell tray needs its history UI; the bell and counts stay eager.
-const NotificationsView = lazy(() => import('../NotificationsView/NotificationsView.jsx'))
+const tray = idleChunk(() => import('../NotificationsView/NotificationsView.jsx'))
+const NotificationsView = tray.Component
 // Never visible on first paint: fetch the shortcuts dialog only when opened.
 const KeyboardShortcutsDialog = lazy(() => import('../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'))
 
@@ -50,6 +52,9 @@ const NotificationCenter = forwardRef(function NotificationCenter(
     actions: { toggle, close, clearAll, dismiss, markRead, markAllRead, reconcile, onCreated, addNotice, runNoticeAction },
     meta: { rootRef, bellRef, trayRef },
   } = useNotificationCenter(queryClient)
+  // A failed download is tried again, and reported, when the bell is opened.
+  useEffect(() => { whenIdle(() => tray.load().catch(() => {})) }, [])
+
   const updateNoticeActive = updateAvailable && typeof onUpdateNow === 'function'
   const visibleNewCount = newCount + (
     updateNoticeActive && !updateNoticeSeen ? 1 : 0

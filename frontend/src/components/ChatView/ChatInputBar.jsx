@@ -188,7 +188,7 @@ export function PrimaryActionGlyphs({ action }) {
 export function PrimaryAction({
   sending, stopReady = true, listening, hasInput, hasUploading, showSteer, steerReady,
   submissionBlocked, questionBlocked, savesQueued = false, queuedEditBlocked = false, resendsHistory = false,
-  onSubmit, onStop, onSteer, onToggleVoice,
+  stopOffered = true, onSubmit, onStop, onSteer, onToggleVoice,
 }) {
   // A queued message open in the chat box is saved in place. That edits the
   // queue rather than sending, so a running turn, a waiting question card, and
@@ -219,7 +219,9 @@ export function PrimaryAction({
   }
   // A pending question is a protocol barrier, not queueable work. Keep the
   // draft editable, but let Stop outrank Send until the card is answered.
-  if (!holdsQueuedEdit && (questionBlocked || (sending && !hasInput))) {
+  // A shared chat's guest is offered Stop only for a turn guests alone
+  // started (`stopOffered`); otherwise the slot falls through to Send/mic.
+  if (stopOffered && !holdsQueuedEdit && (questionBlocked || (sending && !hasInput))) {
     return (
       <button
         key="primary"
@@ -307,6 +309,7 @@ export function PrimaryAction({
  *   onManualVoiceEdit  — rebases live dictation onto an owner-edited value
  *   onToggleVoice      — mic button handler
  *   onStop             — stop button handler
+ *   stopOffered        — false hides Stop (a guest, for a turn they may not stop)
  *   onSteer            — fast-forward handler (steer queued msgs into the
  *                        live turn). Shown in place of Stop while a turn
  *                        is streaming AND `showSteer` is true.
@@ -386,6 +389,7 @@ function ChatInputBar({
   onManualVoiceEdit,
   onToggleVoice,
   onStop,
+  stopOffered = true,
   onSteer,
   onSendQueue,
   canSteer,
@@ -1068,6 +1072,7 @@ function ChatInputBar({
               resendsHistory={composerHistory.browsing}
               onSubmit={handleSubmit}
               onStop={onStop}
+              stopOffered={stopOffered}
               onSteer={onSteer}
               onToggleVoice={onToggleVoice}
             />

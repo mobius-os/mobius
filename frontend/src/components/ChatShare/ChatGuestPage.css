@@ -1,0 +1,13 @@
+/* A guest's tab: a slim bar naming the chat and who they are, then the
+   ordinary embedded chat filling the rest. */
+.chat-guest {
+  height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr);
+  color: var(--text); background: var(--bg);
+}
+.chat-guest__head {
+  min-height: 48px; display: flex; align-items: center; gap: 12px;
+  padding: 8px 16px; box-sizing: border-box; border-bottom: 1px solid var(--border-light, var(--border));
+}
+.chat-guest__title { flex: 1 1 auto; min-width: 0; overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.chat-guest__who { flex: none; color: var(--muted); font-size: 13px; }
+.chat-guest__frame { position: relative; min-height: 0; overflow: hidden; }

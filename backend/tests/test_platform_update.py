@@ -1343,6 +1343,49 @@ def test_a_late_commit_that_conflicts_is_parked_after_boot_and_holds_resumes(
   _assert_restored_late_edits_finish_once_loaded(platform)
 
 
+def test_a_parked_flag_naming_another_folder_never_points_at_it(clone_env, tmp_path):
+  # Abandoning would otherwise remove a folder of only bytecode caches there.
+  _origin, platform = clone_env
+  elsewhere = tmp_path / "owners-folder" / "__pycache__"
+  elsewhere.mkdir(parents=True)
+  (elsewhere / "x.pyc").write_bytes(b"cache")
+  legacy = platform / ".git" / "mobius-overlay-candidate"
+  assert pu._parked_worktree(platform, {"worktree": str(legacy)}) == legacy
+  assert pu._parked_worktree(platform, {"worktree": str(elsewhere.parent)}) == pu._overlay_candidate_path(platform)
+  pu._write_conflict_flag("a" * 40, ["x"], overlay={"mode": "net", "worktree": str(elsewhere.parent)})
+  assert pu.abandon_platform_overlay_update(platform) == "abandoned"
+  assert (elsewhere / "x.pyc").read_bytes() == b"cache"
+
+
+def test_a_finish_that_installs_the_update_but_keeps_the_copy_says_why(
+  clone_env, monkeypatch, caplog,
+):
+  # As a prepared finish does: a checkout made in the copy while the checks
+  # run keeps the copy, and the installed update says so.
+  origin, platform = clone_env
+  _served, _target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LATE'"),
+  }, msg="late conflicting edit")
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert _finish_prepared(platform) == "conflict"
+  replay = Path(pu._read_conflict_flag()["overlay"]["worktree"])
+  (replay / "backend/app/main.py").write_text(
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED AND LATE'"),
+  )
+  _git(replay, "add", "backend/app/main.py")
+  kept = {}
+  _started, release, _calls = _gate_local_tests(
+    monkeypatch, during=lambda: kept.update(_make_checkout(replay / "experiments", committed=True)),
+  )
+  release.set()
+
+  with caplog.at_level(logging.WARNING, logger=pu.log.name):
+    assert pu.continue_platform_overlay_update(platform) == "updated"
+  assert f"resolver_nested_checkout: the update is installed, but the resolver's copy at {replay}" in caplog.text
+  assert _all_files(replay / "experiments") == kept
+
+
 @pytest.mark.parametrize("killed_before_record", [False, True])
 def test_a_resolved_late_edit_that_fails_to_start_is_set_aside_on_revert(
   clone_env, monkeypatch, killed_before_record,
@@ -2976,7 +3019,7 @@ def test_check_route_distinguishes_fetched_target_from_installed_release(
     _MAIN_PY.replace("LINE_C = 3", "LINE_C = 78")})
   original_check = pu.check_for_updates
   monkeypatch.setattr(
-    "app.routes.platform.platform_activation.deployment_kind",
+    "app.platform_activation.deployment_kind",
     lambda: "self_hosted",
   )
   monkeypatch.setattr(
@@ -3639,7 +3682,7 @@ def test_resolver_learns_browser_tests_fail_loudly_and_why_an_old_candidate_cann
 ):
   current = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
   assert "repository-root `node_modules`" in current
-  assert "when it would skip mounted browser tests (Chromium is missing, or another" in " ".join(current.split())
+  assert "cannot start Chromium fails and names the install it needs" in " ".join(current.split())
   assert "inside `.git`" not in current
 
   for parked in (parked_resolution, {
@@ -9825,6 +9868,26 @@ def test_image_revert_keeps_all_displaced_resolver_inputs_after_gc_and_death(
   assert not pu.RECONCILE_PRE_FLAG.exists()
 
 
+def test_resolver_snapshots_keep_ignored_work_but_not_installed_packages(clone_env):
+  origin, platform = clone_env
+  _, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  (platform / ".git/info/exclude").write_text("node_modules/\nresolver-only.bin\n")
+  for package in ("node_modules/pkg/index.js", "frontend/node_modules/pkg/index.js"):
+    (resolver / package).parent.mkdir(parents=True)
+    (resolver / package).write_text(f"// {package}\n")
+  installed = pu._candidate_state(resolver)
+  (resolver / "node_modules/pkg/index.js").write_text("// another version\n")
+  assert pu._candidate_state(resolver) == installed
+  (resolver / "resolver-only.bin").write_text("ignored work\n")
+  assert pu._candidate_state(resolver) != installed
+
+  work = pu._set_aside_resolver_work(platform, resolver)[0]
+
+  saved = _git(platform, "ls-tree", "-r", "--name-only", work).stdout.splitlines()
+  assert "resolver-only.bin" in saved
+  assert not [path for path in saved if "node_modules" in path]
+
+
 def test_failed_resolver_preservation_leaves_its_worktree_and_index_intact(clone_env, monkeypatch):
   origin, platform = clone_env
   record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
@@ -11105,9 +11168,7 @@ def test_a_folder_that_is_not_this_clones_copy_never_counts_as_progress(clone_en
 def test_the_synchronous_finish_logs_why_its_outcome_needs_attention(monkeypatch, caplog, tmp_path):
   # Agents read the cause from the backend-owned finish; a direct caller must
   # still learn that the resolver's copy was kept.
-  monkeypatch.setattr(pu, "_parked_answer", lambda repo: ({}, {}, "t"))
-  monkeypatch.setattr(pu, "_parked_worktree", lambda repo, parked: tmp_path)
-  monkeypatch.setattr(pu, "_candidate_state", lambda worktree: None)
+  monkeypatch.setattr(pu, "_parked_answer", lambda repo: ({}, {}, None, "t"))
   monkeypatch.setattr(pu, "_continue_parked_resolution",
                       lambda *args: ("prepared", "update_copy_path_taken: the copy was kept"))
   monkeypatch.setattr(pu, "_reconcile_flock", nullcontext)
@@ -11716,6 +11777,18 @@ async def test_overlay_finish_answers_on_admission_and_outlives_its_caller(
 
 
 @pytest.mark.asyncio
+async def test_finish_admission_walks_the_resolver_copy_once(finish_env, monkeypatch):
+  origin, platform = finish_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  walks, original = [], pu._nested_checkouts_under
+  monkeypatch.setattr(pu, "_nested_checkouts_under", lambda path: walks.append(path) or original(path))
+  monkeypatch.setattr(pu, "_continue_parked_resolution", lambda *args, **kwargs: ("prepared", None))
+  await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  assert (await _owned_finish())["result"] == "prepared"
+  assert len(walks) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_finish_that_must_keep_the_resolver_copy_says_why(finish_env, monkeypatch):
   # A checkout made in the copy while the finish's tests run keeps the copy.
   # The update is still prepared, so the finish completes, but it says why
@@ -11891,7 +11964,7 @@ async def test_a_retry_token_without_its_recorded_failure_is_refused(finish_env)
   origin, platform = finish_env
   _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
   with pu._reconcile_flock():
-    flag, parked, answer = pu._parked_answer(platform)
+    flag, parked, _candidate, answer = pu._parked_answer(platform)
   operation = pu._overlay_finish_id(flag, parked, answer)
 
   # The right id, but the record names no finish of it: no implicit run.
@@ -11917,7 +11990,7 @@ async def test_a_finish_an_older_boot_retired_is_still_this_operation(
   origin, platform = finish_env
   served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
   with pu._reconcile_flock():
-    flag, parked, answer = pu._parked_answer(platform)
+    flag, parked, _candidate, answer = pu._parked_answer(platform)
   operation = pu._overlay_finish_id(flag, parked, answer)
   pu._set_update_progress(
     pu.PlatformUpdatePhase.TESTING, plan_id=operation, target_sha=target,
@@ -12735,6 +12808,54 @@ def test_a_checkout_git_cannot_read_is_refused_by_the_check_not_the_wait(
 
   with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
     pu.wait_for_swappable_source(platform)
+
+
+class _Killed(BaseException):
+  """The process died: nothing after this point ran."""
+
+
+@pytest.mark.parametrize("left_behind", [
+  "index.lock", "HEAD.lock", "refs/heads/main.lock", "packed-refs.lock", "packed-refs.new",
+])
+def test_boot_finishes_a_swap_killed_while_git_held_a_lock(clone_env, monkeypatch, left_behind):
+  """SIGKILL gives Git no chance to remove its lock. Every later boot then
+  failed on it, and the start script serves nothing when this step fails."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  lock = platform / ".git" / left_behind
+  move_checkout = pu._checkout_transition
+
+  def killed(repo, before, target, *, dry_run=False):
+    if dry_run:
+      return move_checkout(repo, before, target, dry_run=True)
+    lock.write_text("half written")
+    raise _Killed
+
+  monkeypatch.setattr(pu, "_checkout_transition", killed)
+  with pytest.raises(_Killed):
+    pu.settle_prepared_update_for_this_image(platform)
+  monkeypatch.setattr(pu, "_checkout_transition", move_checkout)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+
+  assert not lock.exists()
+  kept = platform / ".git" / "mobius-dead-locks" / left_behind
+  assert kept.read_text() == "half written"
+  assert (platform / "backend/app/uses_new_package.py").exists()
+  assert (platform / "backend/app/local.py").read_text() == "LOCAL = 'in progress'\n"
+
+
+def test_boot_leaves_lock_files_that_are_not_gits_alone(clone_env):
+  _origin, platform = clone_env
+  own = platform / ".git" / "mobius-wt-npm.lock"
+  own.touch()
+  _leave_index_lock(platform)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+
+  assert own.exists()
+  assert not (platform / ".git" / "index.lock").exists()
 
 
 def test_the_check_that_decides_never_waits_for_git(clone_env, monkeypatch):

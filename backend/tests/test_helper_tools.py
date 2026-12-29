@@ -36,11 +36,10 @@ def _control(monkeypatch, **env):
 def _fake_capabilities(control, *, enabled=True):
   control._test_capabilities = {
     "connections": {name: {"configured": True} for name in ("claude", "codex", "mobius")},
-    "config": {"providers": {
-      "claude": {"enabled": enabled, "default_effort": "medium",
-                 "default_model": "claude-default"},
-      "codex": {"enabled": True, "default_effort": "low"},
-    }},
+    "helpers": {
+      "claude": {"enabled": enabled, "model": "claude-default", "effort": "medium"},
+      "codex": {"enabled": True, "model": None, "effort": "low"},
+    },
     "models": {"claude": [{"id": "claude-default"}],
                "mobius": [{"id": "spark"}]},
   }
@@ -71,7 +70,7 @@ def _row(**overrides):
   return row
 
 
-def test_spawn_starts_a_background_helper_with_subagents_defaults(monkeypatch):
+def test_spawn_starts_a_background_helper_with_the_owners_defaults(monkeypatch):
   control = _control(monkeypatch, CHAT_ID="parent-1", MOBIUS_AGENT_PROVIDER="claude")
   _fake_capabilities(control)
   calls = _capture_api(control, monkeypatch, {"/api/delegations": lambda body: _row(
@@ -97,12 +96,12 @@ def test_spawn_starts_a_background_helper_with_subagents_defaults(monkeypatch):
     })
 
 
-def test_spawn_honours_a_paused_provider_only_when_named(monkeypatch):
+def test_spawn_uses_a_turned_off_provider_only_when_named(monkeypatch):
   control = _control(monkeypatch, CHAT_ID="parent-1", MOBIUS_AGENT_PROVIDER="claude")
   _fake_capabilities(control, enabled=False)
   _capture_api(control, monkeypatch, {"/api/delegations": _row()})
 
-  with pytest.raises(RuntimeError, match="paused"):
+  with pytest.raises(RuntimeError, match="turned off in Settings"):
     control._call_spawn_agent({"name": "a", "task": "t"})
   assert control._call_spawn_agent({
     "name": "a", "task": "t", "provider": "claude",

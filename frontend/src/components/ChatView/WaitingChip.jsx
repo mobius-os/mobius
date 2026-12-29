@@ -58,7 +58,7 @@ export function WaitCard({
       title={`${presentation.condition} — ${presentation.summary}`}
       text={presentation.condition}
       meta={presentation.summary}
-      stateLabel={waitNeedsOwner(wait) ? 'Needs you' : 'Waiting'}
+      needsYou={waitNeedsOwner(wait)}
       // Recovery needs the owner, so it stays on the collapsed line. Stopping
       // is the row's ×, which acts only on a second tap.
       action={recoveryAction}
@@ -148,7 +148,7 @@ function ResourceCard({ resourcePause, handoff, expanded, onToggle, onRevealReco
       onToggle={onToggle}
       ariaLabel="resource handoff details"
       action={presentation.manual && onRevealRecovery ? { label: 'View recovery', onClick: onRevealRecovery } : null}
-      stateLabel={presentation.manual ? 'Needs you' : 'Waiting'}
+      needsYou={presentation.manual}
       title={`${presentation.summary} — ${presentation.next}`}
       text={presentation.summary}
       meta={presentation.next}

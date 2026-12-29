@@ -22,6 +22,8 @@ import { knowledgeFileQuery, readKnowledgeFile } from '../../lib/projectKnowledg
 import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import Button from '../ui/Button.jsx'
+import LoadError from './LoadError.jsx'
+import { errorText } from '../../lib/errorText.js'
 import Notice from '../ui/Notice.jsx'
 import ProjectNotes from './notes/ProjectNotes.jsx'
 import { isNotePath } from './notes/notesModel.js'
@@ -242,7 +244,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       const lost = (error.status == null && !error.code) || [502, 503, 504].includes(error.status)
       const message = lost ? UNCONFIRMED_MESSAGE
         : error.code === 'kept_changing' ? KEPT_CHANGING_MESSAGE
-          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : error.message
+          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : errorText(error, 'Could not save this file.')
       setDraft(current => draftAfterRefusal(current, saveId, message))
       // The file is gone: the refreshed read offers saving it as a new one.
       if (error.code === 'file_removed' || error.code === 'file_moved') void fileQuery.refetch()
@@ -254,7 +256,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // Only a file that never loaded blocks the editor: a failed refresh keeps
   // the text box, and with it any draft, and says so beside it.
   if (loaded == null) {
-    if (fileQuery.isError) return <div role="alert"><p className="projects-error">{fileQuery.error.message}</p><Button variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button></div>
+    if (fileQuery.isError) return <LoadError error={fileQuery.error} otherwise="Couldn’t load this file." onRetry={fileQuery.refetch} />
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   const refreshFailed = fileQuery.isError
@@ -271,7 +273,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     <div className={`knowledge__editor${isPage ? ' knowledge__editor--page' : ''}`}>
       {refreshFailed && (
         <div className="knowledge__refresh-error" role="alert">
-          <p className="projects-error">Couldn’t refresh this file: {fileQuery.error.message}</p>
+          <p className="projects-error">{errorText(fileQuery.error, 'Couldn’t refresh this file.')}</p>
           <Button size="sm" variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button>
         </div>
       )}
@@ -405,7 +407,7 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
       setName('')
       setOpen(path)
       onChanged()
-    } catch (err) { setError(err.status === 409 || err.status === 412 ? 'A skill with that name already exists.' : err.message) } finally { setBusy(false) }
+    } catch (err) { setError(err.status === 409 || err.status === 412 ? 'A skill with that name already exists.' : errorText(err, 'Could not create the skill.')) } finally { setBusy(false) }
   }
 
   return (
@@ -445,7 +447,7 @@ function MemoryPage({ projectId, isOwner, knowledge, kept, readOnly, shown, acti
   const drafts = useMemo(() => (draftPaths ? draftPaths.split('\n') : []), [draftPaths])
   if (query.data == null) {
     return query.isError
-      ? <div role="alert"><p className="projects-error">{query.error.message}</p><Button variant="outline" onClick={() => void query.refetch()}>Try again</Button></div>
+      ? <LoadError error={query.error} otherwise="Couldn’t load the project’s memory." onRetry={query.refetch} />
       : <p className="knowledge__muted" role="status">Loading…</p>
   }
   return (
@@ -519,14 +521,14 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
   // keeps the editors mounted, so their drafts and the leave warning survive,
   // and shows the error with Try again above them.
   if (knowledge == null) {
-    if (query.isError) return <div role="alert"><p className="projects-error">{query.error.message}</p><Button variant="outline" onClick={() => query.refetch()}>Try again</Button></div>
+    if (query.isError) return <LoadError error={query.error} otherwise="Couldn’t load what agents know." onRetry={query.refetch} />
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   return (
     <div className="knowledge knowledge__body">
       {query.isError && (
         <div className="knowledge__refresh-error" role="alert">
-          <p className="projects-error">Couldn’t refresh this: {query.error.message} Your unsaved text is kept.</p>
+          <p className="projects-error">{errorText(query.error, 'Couldn’t refresh this.')} Your unsaved text is kept.</p>
           <Button size="sm" variant="outline" onClick={() => void query.refetch()}>Try again</Button>
         </div>
       )}
@@ -537,7 +539,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
               : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</p>
           {isOwner && <Button size="sm" disabled={reviewBusy} onClick={async () => {
             setReviewBusy(true); setReviewError('')
-            try { setKnowledge(await jsonOrThrow(await projectKnowledge.review(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
+            try { setKnowledge(await jsonOrThrow(await projectKnowledge.review(projectId), 'Could not turn them on')) } catch (error) { setReviewError(errorText(error, 'Could not turn them on.')) } finally { setReviewBusy(false) }
           }}>Use them</Button>}
           {reviewError && <p className="settings-message settings-message--error" role="alert">{reviewError}</p>}
         </Notice>

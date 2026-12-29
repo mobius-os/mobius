@@ -22,7 +22,7 @@ const WAIVER = 'I want my credits straight away, and I understand that I lose my
   + 'to cancel once they have been delivered.'
 
 export default function WalletSection({
-  summary, terms, busy = false, notice = null, refusal = null,
+  summary, terms, busy = false, updating = false, notice = null, refusal = null,
   onBuy = () => {}, onReconnect = () => {}, earnings = {}, forSale = canBuyCredits(),
 }) {
   const [buying, setBuying] = useState(false)
@@ -62,7 +62,7 @@ export default function WalletSection({
                   : 'Balance unavailable'}
               </span>
               <span className="settings-item__sub settings-item__sub--wrap">
-                {balance
+                {updating ? 'Updating…' : balance
                   ? `Kept by ${summary.service_host}. Credits never expire.`
                   : summary?.error?.message
                     ? `Your balance could not be read just now: ${summary.error.message}`

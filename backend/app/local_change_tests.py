@@ -54,9 +54,8 @@ RUNNER = "scripts/wt-pytest.sh"
 # that changes them yields no frontend evidence rather than a false verdict.
 FRONTEND_RUNNER = "scripts/wt-npm.sh"
 # Tells that runner this comparison reports skipped tests itself (compare()
-# names them): a run whose mounted browser tests would skip goes ahead without
-# them instead of being refused, and the updater never borrows an install to
-# start Chromium.
+# names them): mounted browser tests that cannot start Chromium skip instead of
+# failing, and the updater never borrows an install to start it.
 FRONTEND_SKIPS_REPORTED = {"MOBIUS_TEST_SKIPS_REPORTED": "1"}
 # The npm scripts that define which files each frontend suite runs and with
 # which module loader. Reading them keeps package.json the one definition.

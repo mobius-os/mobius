@@ -5,6 +5,9 @@
  * every paid app run spends from it. So the figures are read again whenever
  * the owner comes back to the window, not only when Settings opens.
  *
+ * That read takes most of a second, so the last wallet read on this page load
+ * is `previous` until it lands: figures to look at, never to act on.
+ *
  * The purchase terms (currency, amounts, waiver) belong to the service this
  * Möbius is paired with. Pairing again can point it at another service, so
  * terms carry the `pairing` they were read under and are only shown, and only
@@ -99,6 +102,7 @@ export function useWallet({ queryClient, active }) {
     if (nextPairing) void restartHistory(queryClient, nextPairing)
     if (mine !== generation.current) return
     pairing.current = nextPairing
+    mobiusAccountQueries.wallet.remember(queryClient, next)
     // Another wallet, or this one's earnings read again, settles what this
     // screen knew about an unconfirmed withdrawal.
     const openedHere = Boolean(nextPairing) && unsettled.current === nextPairing
@@ -349,7 +353,7 @@ export function useWallet({ queryClient, active }) {
   }, [load])
 
   return {
-    summary, terms, busy, notice, refusal, buy, pairWithAccount,
+    summary, previous: summary ? null : mobiusAccountQueries.wallet.last(queryClient), terms, busy, notice, refusal, buy, pairWithAccount,
     funding: moved, fundModels,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
     checkWithdrawal,

@@ -846,6 +846,11 @@ def public_merge_blocker(row, item) -> str | None:
 
 OWNER_SUBMITS_NOTE = ("Only the owner submits or discards a proposal, in Contribute; tell "
   "them it is waiting there and end your turn. Do not ask for approval in chat or retry. ")
+# A run this chat started itself (no app) is submitted on the chat's own verdict card instead.
+CHAT_SUBMITS_NOTE = ("Only the owner submits a proposal. Ask once with its verdict card (github-workflows, "
+  "\"Chat-approved actions\": action verdict with this run's id and the proposal's id and head), which quotes its "
+  "exact words, then go on with other work. Never paste a Contribute card (a mobius-app block) in chat, and "
+  "never retry. ")
 AGENT_SUBMITS_NOTE = ("The owner chose, when starting this review, to let its verdict go out without another "
   "tap: right after you send publish:true the server submits that proposal itself (never on the owner's own PR). "
   "That choice is the owner's approval of this review's verdict, so send it without asking again in chat or "
@@ -888,7 +893,8 @@ def brief(row):
   publish_rule = (
     "The owner opted into verdict proposals for this run. When your result for a PR is a verdict (all_clear, or "
     "needs_you with findings), set publish:true in /outcomes: that only saves a proposal for the owner, and nothing "
-    "reaches GitHub until they submit it in Contribute. Findings that need changes are a REQUEST_CHANGES proposal, "
+    f"reaches GitHub until they submit it {'in Contribute' if row.app_id is not None else 'on its card'}. "
+    "Findings that need changes are a REQUEST_CHANGES proposal, "
     "never only a private note. " + NOTES_ONLY_RULE
     + "Owner questions and blocked work use publish:false (the default) with \"blocked\" and stay private. "
     + NOT_POSTED_RULE
@@ -908,8 +914,10 @@ def brief(row):
     + ("Verdict opt-in: publish:true saves a PROPOSED formal verdict instead of a comment (APPROVE for all_clear, "
        "REQUEST_CHANGES for needs_you; your summary is its wording). On the owner's own PRs nothing is proposed or "
        "posted: publish:true keeps your result private and the owner fixes it or sets it aside. "
-       + (AGENT_SUBMITS_NOTE if frozen.get("agent_submits_verdict") is True else OWNER_SUBMITS_NOTE)
-       + ("If the owner submits an APPROVE, this chat is resumed: re-send the identical outcome once to run "
+       + (AGENT_SUBMITS_NOTE if frozen.get("agent_submits_verdict") is True
+          else OWNER_SUBMITS_NOTE if row.app_id is not None else CHAT_SUBMITS_NOTE)
+       + ("If the owner submits an APPROVE, this chat is resumed (after a verdict card, its apply's next says "
+          "so instead): re-send the identical outcome once to run "
           "the guarded merge. " if row.mode == "review_merge" else "")
        + "\n" if verdict else "")
   ) if frozen.get("post_review") is True else "")
@@ -938,6 +946,8 @@ For EACH target submit POST {endpoint} with your run bearer {RUN_BEARER_NOTE} an
 {{"repo": "owner/repo", "number": 1, "head_sha": "exact selected SHA",
 {publish_field} "state": "all_clear" or "needs_you", "summary": "evidence or concrete question",
  "scope": ["correctness", "maintainability", "simplicity", "tests", "security_privacy", "technical_debt"], "tests": "checks run and exact evidence, or justified limitations"}}.
+When an independent review child reported this exact head all clear, add its receipt's
+"independent_receipt_id": without it, a message the owner types here to approve a merge is refused.
 Only report all_clear after thorough exact-head review. The guarded endpoint,
 not you, attempts a normal merge only if this batch explicitly granted it and
 GitHub clears its checks. Changed heads, ambiguous outcomes, unsafe changes and

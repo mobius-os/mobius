@@ -175,7 +175,7 @@ def test_legacy_job_migration_makes_execution_contract_explicit(db):
   assert runtime.runtime_root(row) == accepted
 
 
-def _app_with_pre_service_host_contract(db, *, service):
+def _app_with_pre_service_host_contract(db, *, service, **declared):
   source = Path(get_settings().data_dir) / "apps" / "service-contract-migration"
   source.mkdir(parents=True, exist_ok=True)
   manifest = {
@@ -186,6 +186,7 @@ def _app_with_pre_service_host_contract(db, *, service):
     "entry": "index.jsx",
     "source_files": ["service.py"],
     "service": service,
+    **declared,
   }
   (source / "mobius.json").write_text(json.dumps(manifest))
   row = models.App(
@@ -237,6 +238,32 @@ def test_service_contract_migration_uses_only_the_accepted_runtime(db, service_i
   }
   assert row.updated_at == previous_updated
   assert runtime.migrate_accepted_service_contracts(db) == (0, [])
+
+
+def test_creations_accepted_by_an_older_host_are_picked_up_from_the_accepted_runtime(db):
+  creations = {"version": 1, "records": "items", "open": "item"}
+  row, source = _app_with_pre_service_host_contract(db, service=None, contributes={"creations": creations})
+  previous_updated = row.updated_at
+  live_manifest = json.loads((source / "mobius.json").read_text())
+  live_manifest["contributes"]["creations"]["records"] = "unreviewed"
+  (source / "mobius.json").write_text(json.dumps(live_manifest))
+
+  assert runtime.adopt_accepted_creations(db) == (1, [])
+
+  assert row.capability_contract == {
+    "schema": 6, "reviewed": "older-host",
+    "contributes": {"actions": [], "components": [], "parts": [], "creations": creations},
+  }
+  assert row.updated_at == previous_updated
+  assert runtime.adopt_accepted_creations(db) == (0, [])
+
+
+def test_a_bad_accepted_creations_declaration_stays_inactive(db):
+  row, _source = _app_with_pre_service_host_contract(
+    db, service=None, contributes={"creations": {"version": 1, "records": "../items", "open": "item"}})
+  adopted, warnings = runtime.adopt_accepted_creations(db)
+  assert adopted == 0 and "one folder name" in warnings[0]
+  assert "contributes" not in row.capability_contract
 
 
 def test_invalid_accepted_service_contract_stays_inactive_and_retries(db):

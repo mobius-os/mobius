@@ -24,13 +24,9 @@ ask the partner which one.
 Read the summary or relevant transcript section before writing the coaching
 prompt. Gather the smallest useful evidence set: the outcome, the decision or
 friction worth discussing, and the owning source that can verify consequential
-claims. For a Memory or Reflection review, the dedicated Reflection evidence
-helper can consolidate that subsystem's run evidence:
-
-```bash
-python3 /data/platform/backend/scripts/reflection-evidence.py \
-  [--hours 72] [--limit 5] [--traces 12] [--memory-writer-packet] [CHAT_ID]
-```
+claims. When the agent's work ran through an installed app, that app's own
+skill may name an evidence helper that gathers its run evidence in one read;
+use it rather than reading the app's files one by one.
 
 Do not begin with an accusation. State the concrete outcome neutrally and keep
 observation, testimony, and inference separate.

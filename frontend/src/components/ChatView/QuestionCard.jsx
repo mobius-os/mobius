@@ -245,6 +245,9 @@ export default function QuestionCard({
   onPrepareAnswer,
   onCancelAnswer,
   disabled,
+  // Open, but only the chat's owner may answer it and a guest is looking: the
+  // card says so and offers no reply.
+  ownersToAnswer = false,
   // Callback ref that publishes this card's node to the "Möbius asked you
   // something — tap to answer" offscreen observer. Set only by the surface
   // rendering the answerable tail question, and only while the card is still
@@ -881,6 +884,9 @@ export default function QuestionCard({
         <summary>Related work<ChevronRight className="chat__panel-chevron" width={14} height={14} aria-hidden="true" /></summary>
         <DependencyBacklinks chats={neededBy} onInternalNav={onInternalNav} />
       </details>}
+      {ownersToAnswer && (
+        <div className="qcard__submit-hint">Only the chat’s owner can answer this</div>
+      )}
       {hasCardFiles && fileTray(cardLevel, 'Files for all answers')}
       {!choicesOnly && showsAnswerControls && (
         <input ref={fileInputRef} type="file" multiple className="qcard__file-input"

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import threading
+from types import SimpleNamespace
 import uuid
 import weakref
 
@@ -10,9 +11,6 @@ from app import chat_search, chat_writer, models, transcript_rows
 from sqlalchemy import text as sql
 from app.chat_visibility import visible_in_owner_drawer
 from app.timeutil import now_naive_utc
-import pytest
-
-
 import pytest
 
 
@@ -430,69 +428,139 @@ def test_long_matching_chat_cannot_crowd_other_chats_out_before_grouping(db):
   assert ids == {long_chat.id, short_a.id, short_b.id}
 
 
-def test_ranker_releases_completed_bodies_while_keeping_their_snippets():
+def test_search_reads_no_text_of_chats_older_than_the_last_result(db, monkeypatch):
+  # A short prefix matches nearly every stored message. Reading them all to
+  # keep the newest few chats made typing one letter take many seconds.
+  needle = f"boundedread{uuid.uuid4().hex}"
+  now = now_naive_utc()
+  chats = [
+    chat_writer.create_chat(
+      id=str(uuid.uuid4()),
+      title=f"Chat {age}",
+      messages=[{"role": "user", "content": needle, "ts": 1000}],
+      activity_at=now - timedelta(days=age),
+    )
+    for age in range(5)
+  ]
+  db.add_all(chats)
+  db.commit()
+  read = []
+  entries = chat_search._entries
+
+  def recording_entries(*args):
+    rows = list(entries(*args))
+    read.extend(text for _seq, _ts, _role, text in rows)
+    return iter(rows)
+
+  monkeypatch.setattr(chat_search, "_entries", recording_entries)
+
+  hits = chat_search.search(db, needle, limit=2)
+  assert [hit["id"] for hit in hits] == [chats[0].id, chats[1].id]
+  assert read == [needle, needle]
+
+
+def test_search_continues_past_chats_whose_words_do_not_really_match(db):
+  # The index folds accents and the exact comparison does not, so a newer
+  # chat can be a candidate without being a result.
+  suffix = uuid.uuid4().hex
+  now = now_naive_utc()
+  match, near_miss = (
+    chat_writer.create_chat(
+      id=str(uuid.uuid4()),
+      title="Accents",
+      messages=[{"role": "user", "content": f"{word}{suffix}", "ts": 1000}],
+      activity_at=now - timedelta(days=age),
+    )
+    for word, age in (("resume", 1), ("r\u00e9sum\u00e9", 0))
+  )
+  db.add_all([match, near_miss])
+  db.commit()
+
+  hits = chat_search.search(db, f"resume{suffix}", limit=1)
+  assert [hit["id"] for hit in hits] == [match.id]
+
+
+def test_message_rewritten_while_searching_keeps_its_chat_in_the_results(db, monkeypatch):
+  # Rewriting a message replaces its search entry, which then has a new id
+  # when another entry was added since. Only its position is stable.
+  from app.database import SessionLocal
+
+  needle = f"rewritten{uuid.uuid4().hex}"
+  c = _make_chat(db, "Streaming reply", [needle])
+  entries = chat_search._entries
+
+  def rewrite_then_read(*args):
+    with SessionLocal() as writer:
+      _make_chat(writer, "Another chat", ["unrelated"])
+      writer.execute(
+        sql(
+          "UPDATE chat_messages SET body = json_set(body, '$.content', :text) "
+          "WHERE chat_id = :c AND seq = 0"
+        ),
+        {"text": f"{needle} and more", "c": c.id},
+      )
+      writer.commit()
+    return entries(*args)
+
+  monkeypatch.setattr(chat_search, "_entries", rewrite_then_read)
+
+  hits = chat_search.search(db, needle)
+  assert [hit["id"] for hit in hits] == [c.id]
+  assert hits[0]["snippet"].endswith("and more")
+
+
+def test_best_message_has_the_most_matches_and_the_earliest_wins_a_tie(db):
+  needle = f"bestlynx{uuid.uuid4().hex}"
+  c = _make_chat(db, "Lynx", [
+    needle, f"first {needle} {needle}", f"second {needle} {needle}",
+  ])
+
+  hit = next(r for r in chat_search.search(db, needle) if r["id"] == c.id)
+  assert hit["anchor_key"] == "user-1001"
+  assert hit["snippet"].startswith("first ")
+
+
+def test_long_chat_keeps_only_its_best_message_in_memory():
   class Body(str):
     pass
 
-  def rows():
+  def entries():
     first = Body("lynx " * 2000)
     ref = weakref.ref(first)
-    yield ("a", 0, 1, "user", first, "A", "2026-08-03", False)
+    yield 0, 1, "user", first
     del first
-    yield ("b", 0, 2, "user", "lynx", "B", "2026-08-02", False)
-    # Both chats qualify. The heap needs the first excerpt, not its source.
+    yield 1, 2, "user", "lynx " * 2001
+    yield 2, 3, "user", "lynx"
     assert ref() is None
 
-  hits = chat_search._rank_results(rows(), ["lynx"], limit=2)
-  assert [hit["id"] for hit in hits] == ["a", "b"]
-  assert hits[0]["anchor_key"] == "user-1"
-  assert hits[0]["snippet"].startswith("\ue000lynx\ue001")
+  chat = SimpleNamespace(id="a", title="A", last_active="2026-08-03", archived=0)
+  hit = chat_search._chat_hit(chat, entries(), chat_search._token_patterns(["lynx"]))
+  assert hit["anchor_key"] == "user-2"
+  assert hit["snippet"].startswith("\ue000lynx\ue001")
 
 
-def test_visibility_only_holds_the_current_group():
-  class ChatId(str):
-    pass
+def test_recent_match_outranks_old_chat_that_repeats_the_query(db):
+  word = f"drawer{uuid.uuid4().hex}"
+  now = now_naive_utc()
+  recent = chat_writer.create_chat(
+    id=str(uuid.uuid4()),
+    title=f"Missing new chat in web {word}",
+    messages=[],
+    activity_at=now,
+  )
+  old_verbose = chat_writer.create_chat(
+    id=str(uuid.uuid4()),
+    title="Old verbose discussion",
+    messages=[{
+      "role": "user", "content": f"new chat {word} " * 3, "ts": 1000,
+    }],
+    activity_at=now - timedelta(days=27),
+  )
+  db.add_all([recent, old_verbose])
+  db.commit()
 
-  def rows():
-    first = ChatId("a")
-    ref = weakref.ref(first)
-    yield (first, 0, 1, "user", b"lynx", "A", "", False, None, None)
-    del first
-    yield ("b", 0, 2, "user", b"lynx", "B", "", False, None, None)
-    assert ref() is None
-
-  assert [row[4] for row in chat_search._visible_rows(rows())] == ["lynx", "lynx"]
-
-
-def test_streaming_ranker_keeps_complete_recent_top_k_when_newest_arrives_last():
-  rows = iter((
-    ("chat-a", 0, 1, "user", "one lynx", "A", "2026-08-01", False),
-    ("chat-b", 0, 2, "user", "lynx lynx lynx", "B", "2026-08-02", False),
-  ))
-
-  results = chat_search._rank_results(rows, ["lynx"], limit=1)
-
-  assert [result["id"] for result in results] == ["chat-b"]
-
-
-def test_recent_match_outranks_old_chat_that_repeats_the_query():
-  rows = iter((
-    (
-      "old-verbose", 0, 1, "user",
-      "new chat drawer new chat drawer new chat drawer",
-      "Old verbose discussion", "2026-08-01", False,
-    ),
-    (
-      "recent-report", -1, None, None, "Missing new chat in web drawer",
-      "Missing new chat in web drawer", "2026-08-28", False,
-    ),
-  ))
-
-  results = chat_search._rank_results(rows, ["new", "chat", "drawer"], limit=2)
-
-  assert [result["id"] for result in results] == [
-    "recent-report", "old-verbose",
-  ]
+  hits = chat_search.search(db, f"new chat {word}", limit=2)
+  assert [hit["id"] for hit in hits] == [recent.id, old_verbose.id]
 
 
 def test_overlapping_searches_share_one_document_generation(db):
