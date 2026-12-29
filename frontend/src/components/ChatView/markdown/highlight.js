@@ -7,25 +7,26 @@
  * language modules.
  *
  * settledCodeHtml() and liveCodeHtml() are what a code block renders: the
- * highlighted HTML already passed through DOMPurify. A finished block's HTML is
+ * highlighted HTML already passed through DOMPurify, which loads with the
+ * library because only highlighted HTML needs it. A finished block's HTML is
  * cached by (language, code), so re-rendering or remounting the same block
  * never highlights or sanitises it again; a block still streaming is
  * highlighted uncached, because each of its texts is seen only once.
  */
-import DOMPurify from 'dompurify'
 import { createRenderCache } from './renderCache.js'
 
+// Set together: a block is highlighted only once its sanitiser is here too.
 let hljs = null
+let purify = null
 let ready = null
 
 function loadHighlighter() {
   if (ready) return ready
   ready = (async () => {
     try {
-      const mod = await import('highlight.js/lib/core')
-      hljs = mod.default
-
-      const langs = await Promise.all([
+      const [{ default: core }, purifier, ...langs] = await Promise.all([
+        import('highlight.js/lib/core'),
+        import('dompurify'),
         import('highlight.js/lib/languages/javascript'),
         import('highlight.js/lib/languages/python'),
         import('highlight.js/lib/languages/bash'),
@@ -39,7 +40,9 @@ function loadHighlighter() {
         'javascript', 'python', 'bash', 'json',
         'css', 'xml', 'typescript', 'sql',
       ]
-      langs.forEach((lang, i) => hljs.registerLanguage(names[i], lang.default))
+      langs.forEach((lang, i) => core.registerLanguage(names[i], lang.default))
+      purify = purifier.default
+      hljs = core
       return hljs
     } catch {
       return null
@@ -106,7 +109,7 @@ const settledCode = createRenderCache({ maxEntries: 256, maxChars: 2_000_000 })
 
 function safeHighlight(code, language, options) {
   const html = highlightSync(code, language, options)
-  return html == null ? null : DOMPurify.sanitize(html)
+  return html == null ? null : purify.sanitize(html)
 }
 
 /** Sanitised highlighted HTML for a finished block, or null until the

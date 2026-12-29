@@ -16,14 +16,7 @@ globalThis.sessionStorage = {
   removeItem: key => values.delete(key),
 }
 
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [{
-    name: 'dompurify-ssr-passthrough', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-passthrough' : null,
-    load: id => id === '\0dompurify-passthrough' ? 'export default { sanitize: value => String(value) }' : null,
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { AnsweredBlock, AsideTrace, MessageApprovalRecord } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 const { isAnswerRecord, isMessageApproval, recordedSettlementIds } = await vite.ssrLoadModule('/src/components/ChatView/ownerRequests.js')

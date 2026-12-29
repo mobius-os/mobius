@@ -450,7 +450,6 @@ test('generated-file embeds take the media-scoped auth path and preview disposit
 describe('ExpandableImage media token lifetime', async () => {
   const hooksPath = '/src/components/ChatView/hooks/__tests__/react-hook-shim.mjs'
   const vite = await createSsrRenderServer({
-    noExternal: ['dompurify'],
     plugins: [{
       name: 'expandable-image-hooks', enforce: 'pre',
       transform(source, id) {
@@ -460,7 +459,6 @@ describe('ExpandableImage media token lifetime', async () => {
       },
       resolveId(id) {
         if (id === 'expandable-image-hooks') return '\0expandable-image-hooks'
-        if (id === 'dompurify') return '\0dompurify-stub'
       },
       load(id) {
         if (id === '\0expandable-image-hooks') {
@@ -468,7 +466,6 @@ describe('ExpandableImage media token lifetime', async () => {
             export const useContext = () => null;
             export const createContext = () => ({ Provider: () => null });`
         }
-        if (id === '\0dompurify-stub') return 'export default { sanitize: value => String(value) }'
       },
     }],
   })

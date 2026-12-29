@@ -10,22 +10,7 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 globalThis.location = { origin: 'http://localhost' }
 globalThis.window = { location: globalThis.location, innerHeight: 800 }
 
-// Node has no DOM for DOMPurify, so this double records every value the
-// renderer hands it and passes it through unchanged. The hostile-input test
-// below therefore proves the renderer's own guards (raw HTML dropped, link
-// protocol allowlist) and that each href still reaches the sanitizer; it does
-// not re-test DOMPurify's own parsing.
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [{
-    name: 'dompurify-ssr-recorder', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-recorder' : null,
-    load: id => id === '\0dompurify-recorder'
-      ? 'export const sanitized = []; export default { sanitize: value => { sanitized.push(String(value)); return String(value) } }'
-      : null,
-  }],
-})
-const { sanitized } = await vite.ssrLoadModule('\0dompurify-recorder')
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: MsgContent } = await vite.ssrLoadModule('/src/components/ChatView/MsgContent.jsx')
 const { renderedBlockEntries, upsertQuestionItem } = await vite.ssrLoadModule(
@@ -98,7 +83,6 @@ test('Copy reads the closing message as the reply’s prose', () => {
 })
 
 test('a hostile closing message gets the same guards as any reply prose', () => {
-  sanitized.length = 0
   const hostile = {
     ...message,
     blocks: [{
@@ -112,6 +96,8 @@ test('a hostile closing message gets the same guards as any reply prose', () => 
         '[run](javascript:alert(3)) [data](data:text/html,<b>x</b>) [docs](https://example.com/docs)',
         '',
         '![pixel](javascript:alert(4))',
+        '',
+        '[markup](https://example.com/<script>alert(5)</script>)',
       ].join('\n'),
     }],
   }
@@ -121,8 +107,6 @@ test('a hostile closing message gets the same guards as any reply prose', () => 
   assert.doesNotMatch(html, /src="javascript:/i)
   assert.match(html, /href="https:\/\/example\.com\/docs"/)
   assert.ok(html.indexOf('Before') < html.indexOf('Ship it today?'))
-  // Every link and image target went through the sanitizer.
-  for (const target of ['javascript:alert(3)', 'https://example.com/docs', 'javascript:alert(4)']) {
-    assert.ok(sanitized.includes(target), target)
-  }
+  // An allowed address holds no markup either.
+  assert.match(html, /href="https:\/\/example\.com\/%3Cscript&gt;alert\(5\)%3C\/script&gt;"/)
 })
