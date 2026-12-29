@@ -626,8 +626,7 @@ def update_model_prefs(
   # Two saves in flight (two Settings pages, the picker modal) must each apply
   # to the other's result. SQLite's BEGIN IMMEDIATE takes the write lock
   # before the read, so this read-modify-write cannot interleave; the commit
-  # ends the request's previous implicit transaction first, as in
-  # reviewer_automation.
+  # ends the request's previous implicit transaction first.
   db.commit()
   db.execute(text("BEGIN IMMEDIATE"))
   db.refresh(owner)

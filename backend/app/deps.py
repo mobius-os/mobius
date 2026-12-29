@@ -1566,12 +1566,9 @@ def require_account_owner_control(principal: Principal = Depends(get_principal))
 
   Linking the owner's Möbius account, and writes to GitHub or the Community
   Store under the owner's identity, require this: Contribute's PR sends,
-  updates, assignments, merges and replies,
-  project pushes, Reviewer grants and manual posts, and Store publishing,
-  reviews and install receipts. Reviewer's automatic posts under an existing
-  grant require only ``require_account_owner``, so a delegated helper may
-  still consume that grant. A guest's apps may read GitHub through the
-  owner's connection but never act on it as the owner."""
+  updates, assignments, merges and replies, project pushes, and Store
+  publishing, reviews and install receipts. A guest's apps may read GitHub
+  through the owner's connection but never act on it as the owner."""
   require_nondelegated_owner_control(principal)
   require_account_owner(principal)
 

@@ -134,7 +134,6 @@ from app.routes import (
   chat_waits_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
-  reviewer_router,
   identity_router,
   credits_router,
   turn_end_router,
@@ -1430,7 +1429,6 @@ app.include_router(owner_grants_router)
 app.include_router(pull_snapshot_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
-app.include_router(reviewer_router)
 app.include_router(identity_router)
 app.include_router(credits_router)
 app.include_router(push_router)
