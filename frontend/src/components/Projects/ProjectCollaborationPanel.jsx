@@ -166,7 +166,7 @@ function PeopleSection({ project, collaboration }) {
     setMadeLinks(made => ({ ...made, [link.id]: link.join_url }))
   })
   const trustAgain = async () => {
-    if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access, and Möbius runs Git with the settings in its .git folder, including any a collaborator’s agent wrote while it was shared.', confirmLabel: 'Trust again' }))) return
+    if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access to your Möbius. They follow the instructions, skills and Memory here as they are now, including what others wrote while it was shared, and Möbius runs Git with the settings in its .git folder. To see what others changed, cancel and open Files, then Changes.', confirmLabel: 'Trust again' }))) return
     void act('trust', 'Could not trust this project again.', async () => okOrThrow(await api.projects.trust(project.id), 'Trust failed:'))
   }
   const revokeInvite = inviteId => act(inviteId, 'Could not revoke that invitation.', async () => okOrThrow(await api.projects.revokeInvite(project.id, inviteId), 'Invitation removal failed:'))
@@ -183,7 +183,7 @@ function PeopleSection({ project, collaboration }) {
       : <p className="share-note">People you invite can see and edit everything here, including hidden files like .env, the instructions and Memory. Your own chats stay private unless you share them, but facts agents save from them to Memory don’t.</p>}
     {collaboration.data?.confined === false && <p className="share-note">{SHARING_CHANGES_AGENTS}</p>}
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
-      <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
+      <p><strong>Agents here still work locked down.</strong> While this project was shared, others could change the instructions, skills and Memory its agents follow, and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
       <Button variant="outline" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</Button>
     </div>}
     {linkedProjectAppId(project) && <p className="share-note">This shares the app’s source files. Only you can update the installed app; its data stays separate.</p>}
