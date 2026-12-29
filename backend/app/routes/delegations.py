@@ -277,9 +277,9 @@ async def submit_or_attach(
   selection = providers.snapshot_chat_agent_settings(
     get_settings().data_dir,
     body.provider,
-    model=body.model or providers.DEFAULT_MODELS.get(body.provider),
+    model=body.model or providers.default_model(body.provider),
     effort=body.effort or providers.DEFAULT_EFFORT,
-    fallback_model=providers.DEFAULT_MODELS.get(body.provider),
+    fallback_model=providers.default_model(body.provider),
   )
   if selection is None:
     raise HTTPException(
@@ -450,7 +450,10 @@ async def delegation_capabilities(
     ),
     "connections": connections,
     "models": models_by_provider,
-    "defaults": {**providers.DEFAULT_MODELS, "mobius": snapshot["default"]},
+    "defaults": {
+      **{pid: providers.default_model(pid) for pid in providers.DEFAULT_MODELS},
+      "mobius": snapshot["default"],
+    },
     "replacements": {"mobius": snapshot["replacements"]},
   }
 

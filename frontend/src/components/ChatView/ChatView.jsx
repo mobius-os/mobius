@@ -176,6 +176,7 @@ import {
 } from './questionAnswerHandoff.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
+import { noteChatOpening } from '../../lib/chatOpenNotes.js'
 import {
   focusComposerElement,
   placeCaretAtTextEnd,
@@ -6419,6 +6420,21 @@ export default function ChatView({
   useKeyboardBarrier(useCallback(
     () => (transcriptPaintable ? [] : [scrollRef.current]), [transcriptPaintable],
   ))
+  // What the owner sees of this chat, for the chat-opening timer
+  // (chatOpenTiming.js). Nothing is waited for on the empty screen, in a New
+  // Chat not created yet, or on a load error no retry is working on: a first
+  // message or a Retry later starts a new wait.
+  const onScreen = !embedded && !hidden
+  const openingStage = provisionalNewChat || showEmpty || (showLoadError && !activationRetrying)
+    ? 'settled'
+    : transcriptPaintable && !showLoadError ? 'shown' : 'waiting'
+  const openedFromSavedCopy = initialEntryPhase === 'cached' || initialEntryPhase === 'stream-catchup'
+  useEffect(() => {
+    if (onScreen) noteChatOpening('viewChanged', chatId, openingStage, openedFromSavedCopy)
+  }, [chatId, onScreen, openingStage, openedFromSavedCopy])
+  useEffect(() => (
+    onScreen ? () => noteChatOpening('viewChanged', chatId, null) : undefined
+  ), [chatId, onScreen])
 
   // Transcript geometry reads force a synchronous layout of the whole
   // transcript, so they follow its size (content, spacer, and viewport) rather

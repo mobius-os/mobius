@@ -82,6 +82,8 @@ KNOWN_MODELS = {
     "claude-haiku-4-5-20251001",
   ],
   "codex": [
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -112,6 +114,8 @@ MODEL_EFFORT_LEVELS: dict[str, list[str]] = {
   # Keep the failure fallback aligned with Codex's shipped catalog. Live
   # discovery below carries each model's own advertised scale, so future
   # changes do not require a platform release.
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+  "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-5.6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-5.6-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
@@ -134,6 +138,8 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
   "claude-sonnet-4-6": 1_000_000,
   "claude-sonnet-4-5-20250929": 200_000,
   "claude-haiku-4-5-20251001": 200_000,
+  "gpt-6.2-sol": 475_000,
+  "gpt-6.1-terra": 475_000,
   "gpt-5.6-sol": 258_400,
   "gpt-5.6-terra": 258_400,
   "gpt-5.6-luna": 258_400,
@@ -146,9 +152,10 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 # Runtime recovery defaults are intentionally independent of picker order.
 # Fable is presented first in the interactive picker, but a stale/mismatched
 # saved value must not silently opt an unattended retry into usage credits.
+# Read them through default_model(), which follows a family past a retirement.
 DEFAULT_MODELS = {
   "claude": "claude-opus-4-8",
-  "codex": "gpt-5.6-sol",
+  "codex": "gpt-6.2-sol",
 }
 
 # Curated first-run model visibility: the older models a new owner starts with
@@ -177,14 +184,65 @@ DEFAULT_HIDDEN_MODELS: dict[str, frozenset[str]] = {
 # independent of the first model shown in the interactive chat picker.
 DEFAULT_BACKGROUND_MODELS = {
   "claude": "claude-opus-4-8",
-  "codex": "gpt-5.6-terra",
+  "codex": "gpt-6.1-terra",
 }
+
+# Earlier built-in defaults that Settings saved as if the owner had picked them.
+PAST_BACKGROUND_DEFAULTS = {"codex": frozenset({"gpt-5.6-terra"})}
 
 # Initial effort when no global default exists. Aligns with the
 # picker's middle option so new chats always render the picker with
 # something selected — no error handling needed for "user sent without
 # picking anything".
 DEFAULT_EFFORT = "medium"
+
+
+def _model_family(model_id: str) -> tuple[str, ...]:
+  """A model id without its version: ``gpt-6.2-sol`` is ``("gpt", "sol")``."""
+  return tuple(part for part in model_id.split("-") if part.isalpha())
+
+
+def default_model(provider_id: str, *, background: bool = False) -> str | None:
+  """The model to use on this provider when nobody chose one.
+
+  Providers retire models without naming a successor. Once the catalog no
+  longer lists the built-in default, the newest listed model of its family
+  stands in (catalogs are ordered newest first). A family that is gone keeps
+  the built-in default, so the run fails visibly rather than moving to another
+  kind of model.
+  """
+  defaults = DEFAULT_BACKGROUND_MODELS if background else DEFAULT_MODELS
+  preferred = defaults.get(provider_id)
+  cached = _model_registry_cache.get(provider_id)
+  if (
+    preferred is None or cached is None
+    # These catalogues declare their own current default.
+    or isinstance(PROVIDERS.get(provider_id), (MobiusProvider, AppModelProvider))
+  ):
+    return preferred
+  listed = [entry["id"] for entry in cached[1]]
+  if preferred in listed:
+    return preferred
+  family = _model_family(preferred)
+  return next((mid for mid in listed if _model_family(mid) == family), preferred)
+
+
+def saved_background_model(provider_id: str, model: str | None) -> str | None:
+  """A saved background model, with a retired built-in default replaced.
+
+  Connecting a provider in Settings saves the default of that day, so such a
+  value is Möbius's pick, not the owner's, and follows the default once the
+  provider stops listing it. Any other model is the owner's and is returned as
+  it is.
+  """
+  ours = (
+    model == DEFAULT_BACKGROUND_MODELS.get(provider_id)
+    or model in PAST_BACKGROUND_DEFAULTS.get(provider_id, ())
+  )
+  cached = _model_registry_cache.get(provider_id)
+  if not ours or (cached and any(entry["id"] == model for entry in cached[1])):
+    return model
+  return default_model(provider_id, background=True)
 
 _AGENT_SETTINGS_LOCK = threading.RLock()
 
@@ -660,7 +718,7 @@ def snapshot_owner_chat_choice(
     return provider, _chat_settings_snapshot(model.strip(), snapshot)
   return provider, snapshot_chat_agent_settings(
     data_dir, provider,
-    fallback_model=None if allow_unselected or provider.startswith("app-") else DEFAULT_MODELS.get(provider),
+    fallback_model=None if allow_unselected or provider.startswith("app-") else default_model(provider),
     file_layer=settings,
   )
 
@@ -673,7 +731,7 @@ def _background_default_choice(
 ) -> dict:
   return {
     "provider": provider,
-    "model": model if model is not None else DEFAULT_BACKGROUND_MODELS.get(provider),
+    "model": model if model is not None else default_model(provider, background=True),
     "effort": DEFAULT_EFFORT,
     "enabled": enabled,
   }
@@ -697,10 +755,10 @@ def _clean_background_choice(
   if isinstance(raw_model, str) and raw_model.strip():
     model = raw_model.strip()
     if _model_belongs_to_other_provider(model, provider):
-      model = DEFAULT_BACKGROUND_MODELS.get(provider)
+      model = default_model(provider, background=True)
   else:
     model = None
-  out["model"] = model
+  out["model"] = saved_background_model(provider, model)
   effort = raw.get("effort")
   out["effort"] = effort.strip() if isinstance(effort, str) and effort.strip() else None
   if include_enabled:
@@ -825,7 +883,7 @@ def background_agent_settings(data_dir: str, default_provider: str | None = None
         _background_default_choice(
           provider_id,
           enabled=False,
-          model=DEFAULT_BACKGROUND_MODELS.get(provider_id),
+          model=default_model(provider_id, background=True),
         )
       )
 
@@ -3604,7 +3662,7 @@ async def model_registry_snapshot(
     current = _app_provider_sync_at != 0.0
     apps = [(pid, provider) for pid, provider in PROVIDERS.items()
             if isinstance(provider, AppModelProvider)]
-    defaults = DEFAULT_BACKGROUND_MODELS.copy()
+    defaults = {pid: default_model(pid, background=True) for pid in DEFAULT_BACKGROUND_MODELS}
     broker = PROVIDERS["mobius"].registry_snapshot() if "mobius" in models else None
 
   # Outside the catalog cache, so a changed limit shows at once.

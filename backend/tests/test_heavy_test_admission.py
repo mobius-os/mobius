@@ -299,6 +299,19 @@ def test_npm_exec_of_node_test_is_a_focused_test_run(no_override, held_heavy_loc
   assert not admission.npm_runs_tests(["exec", "--", "eslint", "--test"])
 
 
+@pytest.mark.parametrize(("command", "answer"), [
+  (["test"], "yes"), (["t"], "yes"), (["test", "--", "x.test.js"], "yes"),
+  (["run", "-s", "test:lib:file", "--", "x.test.js"], "yes"), (["run-script", "test:hooks"], "yes"),
+  (["exec", "--no", "--", "node", "--test", "x.test.js"], "yes"),
+  (["-s", "test"], "yes"), (["--silent", "run", "test:lib"], "yes"), (["-s", "run", "build"], "no"),
+  ([], "no"), (["install"], "no"), (["run", "build"], "no"), (["run", "testing"], "no"),
+  (["exec", "--", "node", "script.mjs"], "no"),
+])
+def test_wt_npm_can_ask_whether_a_command_runs_tests(capsys, command, answer):
+  assert admission.main(["npm-runs-tests", "--", *command]) == 0
+  assert capsys.readouterr().out == f"{answer}\n"
+
+
 def test_explicit_worker_override_starts_a_focused_run_without_measuring(
   monkeypatch, held_heavy_lock, backend,
 ):

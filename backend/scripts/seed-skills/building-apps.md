@@ -59,6 +59,22 @@ contract instead of rebuilding or replacing it. Keep the same scope declared
 in `mobius.json`, then verify the returned `chat_log_access`. This is an owner
 permission action, not a substitute for applying the source revision.
 
+With `summary` or higher, the app token reads `GET /api/chat-logs` (a
+redacted, paged list) and `GET /api/chat-logs/<chat-id>` (one chat's
+redacted messages). Each chat also carries its live state as the owner's
+chat list shows it: `running`, `waiting` (durable automatic work such as a
+Wait or a helper) and `open_requests`, a list of `{id, kind, revision}` for
+the saved requests the chat has shown its owner and not yet settled
+(`muted: true` when the owner muted it), plus a saved barring card of an
+older release as `{id, kind: "question_card", revision: null}`. It is not
+every prompt the owner can see: a secure-input card a running chat raises
+live is not saved and never appears here, so an empty list does not prove
+that no owner input is pending. A deleted chat always reads `running: false`,
+`waiting: false` and `open_requests: []`. These are identities only: no
+prompt, option, context, answer or secret label is returned. To refresh
+known chats cheaply, pass up to 100 `ids` (`?ids=<a>&ids=<b>`) for one
+unpaged answer; a named chat missing from it was deleted or is not readable.
+
 Other privileged grants (`github_access`, `manage_apps`, and the rest listed in
 `building-apps-quickstart.md`) have no such route: only a reviewed Store
 install can hold them, and a local app's manifest value is ignored.
@@ -241,6 +257,35 @@ of the app's source, so it is reviewed, versioned and published with the code:
   the owner that reason and lets them choose to update. Also delete the
   repository's old `mobius-release-*` branches that still hold the removed
   data, and treat a leaked secret as compromised: rotate it.
+
+### What the Store's review checks
+
+Every published version is reviewed by reading its code. A rejection names what
+to fix, and each fix needs another release, so check these before publishing:
+
+- **Promises match the code.** Compare every claim in the listing and on screen
+  ("stays private", "nothing is sent", "works offline") with what the app does,
+  its agents included. When personal data goes to an outside service people
+  wouldn't expect, say which service and what it gets.
+- **Outside content stays data.** Show names, messages, feeds and pasted or
+  downloaded content as text, or clean it. Never build a command, query, file
+  path or storage key from it unchecked.
+- **Agents that read outside content alone are locked in.** Web pages, feeds,
+  documents or messages that reach an agent in the background need a scope
+  below `admin`, for the whole app or for that chat with `agent_access` (see
+  "What the app's agents can reach"), and only the `allow_tools` they need:
+  `web` or `keys` next to private data is a way out. Telling the agent to ignore
+  instructions is not a boundary.
+- **The reviewed code is the code that runs.** Use exact versions or commits for
+  everything loaded or installed from outside Möbius, and no code whose purpose
+  can't be read. For what Möbius provides, keep the bare imports and the
+  unversioned `/vendor/katex/` path (see "Libraries").
+- **No keys in the source, and no unused access.** Say in the listing when
+  server code reads other apps, chats or Möbius itself.
+
+After a rejection, fix every point of the note in one version, then look for the
+same problem in the rest of the app. Make the change the note asks for rather
+than a bigger one: new machinery is new code to review.
 
 **Don't hand-bump a version constant in app source.** If an app carries its released version inline (e.g. `const APP_VERSION = '1.2.0'`), leave that line alone — the catalog/installer sets it per release, not your edits. Bumping it locally guarantees a merge conflict on the *next* update: your bump and the new release's bump land on the same line, so every update stops to ask the owner to reconcile a version number. Git already tracks your edits — you never need a version bump to record them. (This is the single most common avoidable update conflict.)
 
@@ -1358,7 +1403,7 @@ for `\cancel`, so check the formulas the app uses.
 
 Do not make an offline-capable app depend on an absolute CDN import. A dynamic `https://esm.sh/...` import bypasses the app bundle, fails cold offline, and can strand the entire render path. If a package is not in the supported list, it needs a deliberate platform change (see `mobius-development.md`); do not work around it with a CDN import in an offline-capable app. Keep the browser-level module under the parent broker's 8 MiB transfer cap.
 
-Online-only apps may still use an explicit `https://esm.sh/...` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
+Online-only apps may still use an explicit `https://esm.sh/<package>@<exact version>` dynamic import when the tradeoff is intentional, but it is never part of the offline guarantee and must have a visible failure state.
 
 ---
 
@@ -2296,6 +2341,11 @@ the count says nothing about other new activity. The default `kind` is
 ignores the field and shows the count as unread, and its answer has no
 `kind`, so an app can send `kind` without checking the version. A report's
 kind applies with its count: a stale report changes neither.
+
+Tapping an updates count opens the app with the intent `updates`, delivered as
+a `moebius:app-intent` message like any other; handle it to show what is
+waiting. An app that ignores it just opens, as every app does for an unread
+count.
 
 Report from wherever the count actually changes. If items can arrive while the
 app is closed, report from the app's service or job (with its `APP_TOKEN`), not

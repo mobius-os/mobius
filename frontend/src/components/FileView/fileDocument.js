@@ -36,6 +36,17 @@ export function headingSlug(text) {
   return text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-')
 }
 
+/** A table wider than a narrow pane scrolls on its own. */
+export function scrollWideTables(body) {
+  for (const table of body.querySelectorAll('table')) {
+    const scroller = body.ownerDocument.createElement('div')
+    scroller.className = 'file-document__table'
+    table.replaceWith(scroller)
+    scroller.append(table)
+    if (![...table.querySelectorAll('thead th')].some(cell => cell.textContent.trim())) table.tHead?.remove()
+  }
+}
+
 export async function fileDocumentHtml(text, path, files = WORKSPACE_FILES) {
   // DOMPurify builds this body in an inert document: nothing loads or runs
   // while links and pictures are being pointed at the right place.
@@ -83,13 +94,6 @@ export async function fileDocumentHtml(text, path, files = WORKSPACE_FILES) {
       link.setAttribute('rel', 'noopener noreferrer')
     }
   }
-  // A table wider than a narrow pane scrolls on its own.
-  for (const table of body.querySelectorAll('table')) {
-    const scroller = body.ownerDocument.createElement('div')
-    scroller.className = 'file-document__table'
-    table.replaceWith(scroller)
-    scroller.append(table)
-    if (![...table.querySelectorAll('thead th')].some(cell => cell.textContent.trim())) table.tHead?.remove()
-  }
+  scrollWideTables(body)
   return body.innerHTML
 }

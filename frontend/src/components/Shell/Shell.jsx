@@ -5518,7 +5518,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         onRetryChats={() => chatsQuery.refetch()}
         activeChatId={activeChatId}
         onChat={selectChat}
-        onApp={(id) => navTo('canvas', { appId: id })}
+        onApp={(id, { intent } = {}) => {
+          if (intent) void openAppWithIntent(id, intent)
+          else navTo('canvas', { appId: id })
+        }}
         onAddSourceToProjects={addSourceToProjects}
         onNewChat={startUserChat}
         onDeleteChat={deleteChat}
@@ -6364,6 +6367,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
                 onStartChat={draft => { void newChat({ draft, forceNew: true }) }}
+                onOpenApp={appId => navTo('canvas', { appId })}
                 focusTarget={settingsFocusTarget}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}

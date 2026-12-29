@@ -2413,19 +2413,24 @@ def _recheck_owner_message(db, principal, cited) -> None:
     raise HTTPException(403, owner_typed_messages.NOT_OWNER_TYPED)
 
 
+def chat_status_pr_job(db, owner_id, repo, number) -> dict | None:
+  """The agent job a chat-approved merge or status change asks about.
+
+  A standalone chat acts outside any single app, so Respond jobs count
+  regardless of which Contribute installation owns their chat. Only an agent
+  asks for a chat status approval, so the job names its holder.
+  """
+  review = _pr_job(db, owner_id, repo, number, name_holder=True)
+  if review and review["state"] != "stalled":
+    return review
+  respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
+  return _named_respond({"kind": "respond", **respond}) if respond else review
+
+
 @asynccontextmanager
 async def _chat_status_job(db, owner_id, repo, number):
-  # A standalone chat acts outside any single app. Include Respond jobs
-  # regardless of which Contribute installation owns their chat.
-  # Only an agent asks for a chat status approval, so the refusal names the holder.
-  async with _pr_job_held(db, owner_id, repo, number, name_holder=True) as review_job:
-    def job():
-      review = review_job()
-      if review and review["state"] != "stalled":
-        return review
-      respond = next(iter(_respond_chats(db, None, pull=(repo.lower(), number))), None)
-      return _named_respond({"kind": "respond", **respond}) if respond else review
-    yield job
+  async with _pr_job_held(db, owner_id, repo, number, name_holder=True):
+    yield lambda: chat_status_pr_job(db, owner_id, repo, number)
 
 
 @router.post("/api/github/pulls/status-approval/{approval_id}/apply",
@@ -2444,9 +2449,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
   row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
-  if (row is None or row.status != "answered" or row.answered_by not in owner_input_requests.OWNER_APPROVERS
-      or row.answered_revision != row.revision or (row.spec_json or {}).get("platform_status") != binding
-      or (row.answer_json or {}).get("selected") != ["0"]):
+  if row is None or not status_approval_answered(row, binding):
     raise HTTPException(403, "The owner has not approved this exact status change.")
   cited = None
   if row.answered_by == owner_input_requests.OWNER_MESSAGE_ANSWER:
@@ -2466,16 +2469,9 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
       _recheck_owner_message(db, principal, cited)
       if evidence and _run_evidence(db, principal, body) != evidence:
         raise HTTPException(409, "The review evidence changed. Nothing was sent.")
-    newest = db.query(models.OwnerInputRequest.id).filter_by(
-      chat_id=principal.chat_id, key=row.key).order_by(
-        models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
-    if not newest or newest.id != approval_id:
-      raise HTTPException(409, "A later request superseded this approval.")
-    if not db.query(models.AgentWorkClaim.id).filter_by(
-        owner_id=principal.owner.id, owner_chat_id=principal.chat_id,
-        work_key=row.spec_json["work_key"], acquisition_id=row.spec_json["acquisition"],
-        released_at=None, completed_at=None).first():
-      raise HTTPException(409, "This status approval's work is no longer held by this chat.")
+    released = status_approval_released(db, principal.owner.id, row)
+    if released:
+      raise HTTPException(409, released)
   authorize()
   # Spent before the action, so a concurrent or lost-response apply can never
   # start a second write; only this call may hand it back, below.
@@ -2508,6 +2504,27 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   if intent.action == "repair-push" and _hand_back(db, row, intent.action, body, watch, authorize):
     result = {**result, "approval": "unspent"}
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
+
+
+def status_approval_answered(row, binding: str) -> bool:
+  """Whether a status card holds the owner's current yes to exactly the request ``binding`` names."""
+  return (row.status == "answered" and row.answered_by in owner_input_requests.OWNER_APPROVERS
+          and row.answered_revision == row.revision and (row.spec_json or {}).get("platform_status") == binding
+          and (row.answer_json or {}).get("selected") == ["0"])
+
+
+def status_approval_released(db, owner_id, row) -> str | None:
+  """Why a status card no longer carries its chat's consent: a later request for the same action in that chat,
+  or the work claim it was asked under released, completed or held elsewhere; None while it does."""
+  newest = db.query(models.OwnerInputRequest.id).filter_by(chat_id=row.chat_id, key=row.key).order_by(
+    models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
+  if not newest or newest.id != row.id:
+    return "A later request superseded this approval."
+  if not db.query(models.AgentWorkClaim.id).filter_by(
+      owner_id=owner_id, owner_chat_id=row.chat_id, work_key=row.spec_json["work_key"],
+      acquisition_id=row.spec_json["acquisition"], released_at=None, completed_at=None).first():
+    return "This status approval's work is no longer held by this chat."
+  return None
 
 
 # True for every hand-back: a cause that clears lets the same approval through, while a pull
