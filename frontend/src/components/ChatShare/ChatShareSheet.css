@@ -1,6 +1,7 @@
 /* A chat's sharing sheet: the shell's dialog over its pane (or the window, from
-   the sidebar), with project People's rows, avatars and link field (share-*,
-   ProjectCollaborationPanel.css) inside. On a phone it rises from the bottom. */
+   the sidebar), with project People's rows (Projects/PersonRow.jsx) and link
+   field (share-*, ProjectCollaborationPanel.css) inside. On a phone it rises
+   from the bottom. */
 .chat-share-sheet {
   z-index: 60; display: flex; align-items: center; justify-content: center;
   padding: 20px; box-sizing: border-box; background: rgba(8, 9, 10, .55);
@@ -32,8 +33,6 @@
 .chat-share__outcome .share-link { margin-top: 0; }
 .chat-share__outcome--warning .share-note { color: var(--text); }
 .chat-share__refusal { margin: 8px 0 4px; color: var(--text); font-size: 14px; line-height: 1.55; }
-.chat-share__problem { display: grid; justify-items: start; gap: 10px; }
-.chat-share__problem p { margin: 0; color: var(--text); font-size: 14px; line-height: 1.5; }
 .chat-share-sheet .settings-message { margin: 10px 2px 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
 .chat-share-sheet .settings-message--error { color: var(--danger-text, var(--danger)); }
 
@@ -42,9 +41,8 @@
 .chat-share__switch-row {
   display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px 16px;
 }
-.chat-share__link-body { border-top: 0; padding: 0 16px 14px; }
+.chat-share__link-card > .chat-share__link-body { border-top: 0; padding: 0 16px 14px; }
 .chat-share__link-body .share-link { margin-top: 0; }
-.chat-share-sheet .share-people { margin-top: 12px; }
 
 @media (max-width: 480px) {
   .chat-share-sheet { align-items: flex-end; padding: 12px; }

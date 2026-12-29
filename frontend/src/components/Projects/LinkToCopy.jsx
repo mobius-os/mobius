@@ -1,18 +1,12 @@
-/* The parts every people-and-link sharing screen draws the same way: a person's
-   initials and a private link with its Copy button (project People, a chat's
-   sharing sheet). Styles: ProjectCollaborationPanel.css (`share-*`). */
+/* A link to send, with its Copy button: project People and a chat's sharing
+   sheet. Styles: ProjectCollaborationPanel.css (`share-link`). */
 import { useState } from 'react'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import Button from '../ui/Button.jsx'
 import './ProjectCollaborationPanel.css'
 
-export function initials(name) {
-  return String(name || '?').trim().replace(/^@/, '').split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() || '?'
-}
-
-// A private link to send, shown once: only its digest is kept.
-export function LinkToCopy({ url, label }) {
+export default function LinkToCopy({ url, label }) {
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
   async function copy() {

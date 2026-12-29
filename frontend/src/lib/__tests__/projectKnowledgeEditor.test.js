@@ -658,7 +658,7 @@ test('Knowledge that never loaded shows the error with Try again instead of edit
     await settle(); await settle()
     const all = elementsOf(view.result.current)
     assert.equal(all.some(element => element.type === FileEditor), false)
-    assert.ok(all.some(element => isButton(element) && element.props.children === 'Try again'))
+    assert.ok(all.some(element => element.type?.name === 'LoadError' && element.props.onRetry), 'with why, and Try again')
   } finally { view.unmount() }
 })
 

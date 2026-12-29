@@ -15,9 +15,12 @@ import { chatShares } from '../../api/chatSharing.js'
 import { chatListKey } from '../../hooks/chatListQuery.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
+import { errorText } from '../../lib/errorText.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import Button from '../ui/Button.jsx'
-import { initials, LinkToCopy } from '../Projects/SharePeopleParts.jsx'
+import LinkToCopy from '../Projects/LinkToCopy.jsx'
+import LoadError from '../Projects/LoadError.jsx'
+import PersonRow, { PeopleList } from '../Projects/PersonRow.jsx'
 import {
   chatShareKey, handleFromInput, invitationOutcome, LINK_OFF_NOTE, LINK_ON_NOTE,
   canGetJoinLink, PEOPLE_INTRO, personStateLabel, sheetView,
@@ -35,27 +38,24 @@ function useChatShareSheet(chatId) {
   })
 }
 
-function PersonRow({ person, busy, joinUrl, onRemove, onJoinLink }) {
-  const mayGetLink = canGetJoinLink(person)
-  return <li className={person.state === 'joined' ? undefined : 'is-pending'}>
-    <span className={`share-avatar${person.state === 'joined' ? '' : ' share-avatar--pending'}`}>{initials(person.handle)}</span>
-    <span className="share-people__who">
-      <strong>{person.handle}</strong>
-      <small>{personStateLabel(person)}</small>
-    </span>
-    <span className="share-people__end">
-      {mayGetLink && <button type="button" className="share-icon-button share-people__remove"
+function ChatPerson({ person, busy, joinUrl, onRemove, onJoinLink }) {
+  const left = person.state === 'left'
+  return <PersonRow
+    name={person.handle} pending={person.state !== 'joined'} line={personStateLabel(person)}
+    actions={<>
+      {canGetJoinLink(person) && <button type="button" className="share-icon-button share-people__remove"
         aria-label={`Make a join link for ${person.handle}`} title="Make a join link" disabled={busy} onClick={onJoinLink}>
         <Link2 size={15} aria-hidden="true" /></button>}
       <button type="button" className="share-icon-button share-people__remove"
-        aria-label={person.state === 'left' ? `Clear ${person.handle}` : `Remove ${person.handle}`}
-        title={person.state === 'left' ? 'Clear' : 'Remove'} disabled={busy} onClick={onRemove}><X size={15} aria-hidden="true" /></button>
-    </span>
-    {joinUrl && <div className="share-people__link">
+        aria-label={left ? `Clear ${person.handle}` : `Remove ${person.handle}`}
+        title={left ? 'Clear' : 'Remove'} disabled={busy} onClick={onRemove}><X size={15} aria-hidden="true" /></button>
+    </>}
+  >
+    {joinUrl && <>
       <LinkToCopy url={joinUrl} label={`Join link for ${person.handle}`} />
       <p className="share-note">Send this only to {person.handle}. It works once and opens this chat in their browser.</p>
-    </div>}
-  </li>
+    </>}
+  </PersonRow>
 }
 
 function PeopleSection({ chatId, view, act, busy }) {
@@ -111,10 +111,10 @@ function PeopleSection({ chatId, view, act, busy }) {
       </p>
       {outcome.joinUrl && <LinkToCopy url={outcome.joinUrl} label="Join link" />}
     </div>}
-    {view.people.length > 0 && <ul className="share-people share-card" aria-label="People in this chat">
-      {view.people.map(person => <PersonRow key={person.id} person={person} busy={busy === person.id}
+    {view.people.length > 0 && <PeopleList label="People in this chat">
+      {view.people.map(person => <ChatPerson key={person.id} person={person} busy={busy === person.id}
         joinUrl={joinUrls[person.id] || ''} onRemove={() => void remove(person)} onJoinLink={() => void makeJoinLink(person)} />)}
-    </ul>}
+    </PeopleList>}
   </section>
 }
 
@@ -167,7 +167,7 @@ export default function ChatShareSheet({ chatId, chatTitle = '', scope = 'pane',
         void queryClient.invalidateQueries({ queryKey: chatListKey })
       }
     } catch (cause) {
-      setError(cause?.message || failure)
+      setError(errorText(cause, failure))
     } finally { setBusy('') }
   }
 
@@ -187,10 +187,7 @@ export default function ChatShareSheet({ chatId, chatTitle = '', scope = 'pane',
           <X size={18} aria-hidden="true" /></button>
       </header>
       <div className="chat-share-sheet__body share-panel">
-        {sheet.isError ? <div className="chat-share__problem" role="alert">
-          <p>{sheet.error?.message || 'Couldn’t load sharing.'}</p>
-          <Button variant="outline" onClick={() => sheet.refetch()}>Retry</Button>
-        </div>
+        {sheet.isError ? <LoadError error={sheet.error} otherwise="Couldn’t load sharing." onRetry={sheet.refetch} />
           : sheet.isPending ? <p className="share-note" role="status">Loading…</p>
           : view.refusal ? <p className="chat-share__refusal" role="note">{view.refusal}</p>
           : <>
