@@ -126,7 +126,7 @@ def _snippet(
 def _matching_chats(db: Session, fts_query: str):
   """Yield the owner's chats with a candidate entry, most recently active first.
 
-  Each carries the ids of its candidate entries, never their text: a short
+  Each carries the positions of its candidate entries, never their text: a short
   prefix such as ``s`` matches nearly every message stored, and reading them
   all is what made search take many seconds. The unary ``+`` keeps SQLite from
   fetching every candidate's row by id to learn its chat; the (chat_id, seq)
@@ -137,7 +137,7 @@ def _matching_chats(db: Session, fts_query: str):
       "SELECT chat.id, chat.title, "
       "COALESCE(CAST(COALESCE(chat.activity_at, chat.updated_at) AS TEXT), '') AS last_active, "
       "chat.archived_at IS NOT NULL AS archived, chat.agent_settings_json, "
-      "chat.created_by_app_id, json_group_array(e.id) AS entry_ids "
+      "chat.created_by_app_id, json_group_array(e.seq) AS seqs "
       "FROM chats chat JOIN chat_search_entries e ON e.chat_id = chat.id "
       "WHERE chat.deleted_at IS NULL AND +e.id IN ("
       "SELECT rowid FROM chat_search_entries_fts "
@@ -163,16 +163,20 @@ def _in_owner_drawer(settings: str | None, app_id: int | None) -> bool:
   ))
 
 
-def _entries(db: Session, entry_ids: str):
-  """Stream ``(seq, ts, role, text)`` of one chat's candidate entries."""
+def _entries(db: Session, chat_id: str, seqs: str):
+  """Stream ``(seq, ts, role, text)`` of one chat's candidate entries.
+
+  By position, not entry id: a message rewritten since the chats were listed
+  has a new entry, whose id may differ, at the same position.
+  """
   rows = db.execute(
     sql(
       # Raw bytes: json_extract renders an escaped lone surrogate as bytes
       # that are not UTF-8, which the driver would refuse to decode.
       "SELECT seq, ts, role, CAST(text AS BLOB) FROM chat_search_entries "
-      "WHERE id IN (SELECT value FROM json_each(:entry_ids))"
+      "WHERE chat_id = :chat_id AND seq IN (SELECT value FROM json_each(:seqs))"
     ).execution_options(stream_results=True, max_row_buffer=16),
-    {"entry_ids": entry_ids},
+    {"chat_id": chat_id, "seqs": seqs},
   )
   for seq, ts, role, raw in rows:
     text = bytes(raw).decode("utf-8", "replace")
@@ -248,7 +252,7 @@ def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:
     return []
   patterns = _token_patterns(tokens)
   hits = (
-    _chat_hit(chat, _entries(db, chat.entry_ids), patterns)
+    _chat_hit(chat, _entries(db, chat.id, chat.seqs), patterns)
     for chat in _matching_chats(db, _fts_query(tokens, raw_query))
   )
   return list(islice((hit for hit in hits if hit is not None), limit))

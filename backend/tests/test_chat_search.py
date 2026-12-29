@@ -447,8 +447,8 @@ def test_search_reads_no_text_of_chats_older_than_the_last_result(db, monkeypatc
   read = []
   entries = chat_search._entries
 
-  def recording_entries(session, entry_ids):
-    rows = list(entries(session, entry_ids))
+  def recording_entries(*args):
+    rows = list(entries(*args))
     read.extend(text for _seq, _ts, _role, text in rows)
     return iter(rows)
 
@@ -478,6 +478,35 @@ def test_search_continues_past_chats_whose_words_do_not_really_match(db):
 
   hits = chat_search.search(db, f"resume{suffix}", limit=1)
   assert [hit["id"] for hit in hits] == [match.id]
+
+
+def test_message_rewritten_while_searching_keeps_its_chat_in_the_results(db, monkeypatch):
+  # Rewriting a message replaces its search entry, which then has a new id
+  # when another entry was added since. Only its position is stable.
+  from app.database import SessionLocal
+
+  needle = f"rewritten{uuid.uuid4().hex}"
+  c = _make_chat(db, "Streaming reply", [needle])
+  entries = chat_search._entries
+
+  def rewrite_then_read(*args):
+    with SessionLocal() as writer:
+      _make_chat(writer, "Another chat", ["unrelated"])
+      writer.execute(
+        sql(
+          "UPDATE chat_messages SET body = json_set(body, '$.content', :text) "
+          "WHERE chat_id = :c AND seq = 0"
+        ),
+        {"text": f"{needle} and more", "c": c.id},
+      )
+      writer.commit()
+    return entries(*args)
+
+  monkeypatch.setattr(chat_search, "_entries", rewrite_then_read)
+
+  hits = chat_search.search(db, needle)
+  assert [hit["id"] for hit in hits] == [c.id]
+  assert hits[0]["snippet"].endswith("and more")
 
 
 def test_best_message_has_the_most_matches_and_the_earliest_wins_a_tie(db):
