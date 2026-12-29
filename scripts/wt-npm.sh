@@ -372,8 +372,9 @@ npm_runs_tests() {
 # with files, only those that
 # reach @playwright/test through their relative imports. A plain `node
 # script` counts when its source runs `--test` (the lib shard runner); a
-# check script such as test:structure does not. Prints yes or no; anything
-# it cannot read counts as yes.
+# check script such as test:structure does not. Prints yes or no; a script
+# or command it cannot read counts as yes, and a test file that does not
+# exist counts as no (node --test fails on it anyway).
 read -r -d '' RUN_MOUNTS_PAGES_JS <<'JS'
 const { readFileSync } = await import('node:fs')
 const { dirname, resolve } = await import('node:path')

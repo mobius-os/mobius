@@ -6125,8 +6125,9 @@ def _continue_parked_resolution(
       }))
     CONFLICT_FLAG.unlink(missing_ok=True)
     # The update is prepared either way, so a copy that changed during the
-    # checks is reported with the outcome, not as a failure: the next update
-    # that must park refuses with this code until it is moved out.
+    # checks is reported with the outcome, not as a failure. While it stays,
+    # the next park goes inside .git, where mounted browser tests cannot load
+    # (_clear_for_new_candidate), and refuses only if that place is held too.
     return "prepared", kept and (
       f"{kept}: the update is prepared, but the resolver's copy at {worktree} "
       "was kept; move it out before the next update"

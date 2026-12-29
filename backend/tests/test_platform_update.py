@@ -11530,7 +11530,7 @@ async def test_overlay_finish_answers_on_admission_and_outlives_its_caller(
 async def test_a_finish_that_must_keep_the_resolver_copy_says_why(finish_env, monkeypatch):
   # A checkout made in the copy while the finish's tests run keeps the copy.
   # The update is still prepared, so the finish completes, but it says why
-  # the copy stayed: the next update that must park refuses until it moves.
+  # the copy stayed: while it does, the next park goes inside .git.
   origin, platform = finish_env
   _served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
   started, release, _calls = _gate_local_tests(monkeypatch)
