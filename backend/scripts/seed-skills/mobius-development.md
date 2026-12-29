@@ -177,7 +177,10 @@ reason to hide or skip validation. Inside Möbius:
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage. When the
   browser test dependencies are installed, `wt-npm.sh` uses the image's
-  managed Chromium unless you set `CHROME_BIN` yourself;
+  managed Chromium unless you set `CHROME_BIN` yourself, lends a worktree the
+  root `node_modules` that holds them, and exits 6 rather than let mounted
+  browser tests skip when Chromium is missing or another checkout holds the
+  package this one cannot use; it only warns when no checkout has it;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
