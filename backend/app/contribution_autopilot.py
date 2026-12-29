@@ -982,7 +982,7 @@ def ensure_followup_chat(
     provider,
     model=model,
     effort=effort,
-    fallback_model=providers.DEFAULT_BACKGROUND_MODELS.get(provider),
+    fallback_model=providers.default_model(provider, background=True),
   )
   if selection is None:
     raise RuntimeError("Autopilot resolved no explicit model for its follow-up chat")
