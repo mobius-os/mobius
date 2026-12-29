@@ -131,13 +131,14 @@ Diverge on padding, a desktop `max-width` cap (the `mobius-ui:Page` block below)
 **Reading column — `mobius-ui:Page` (cap CONTENT on wide viewports).** A mobile-first
 app looks right at 412px and then, at 1280px, its rows / cards / prose stretch
 edge-to-edge into ~180-char lines. The fix is a reading column: the scroll container
-stays full-bleed (its scrollbar hugs the device edge), and an inner `.ma-page` wrapper
+stays full-bleed (so it scrolls from anywhere on the screen), and an inner `.ma-page` wrapper
 caps the CONTENT — centered above a ~760px breakpoint, full-bleed below it so phones are
 untouched. Cap the CONTENT wrapper, never the scroll container itself — a `max-width` on
-the scroller strands its scrollbar in mid-screen.
+the scroller leaves the sides dead to the wheel. Style no scrollbars: the app frame
+hides them and scrolling still works.
 
 ```jsx
-<div className="ma-scroll">          {/* full-bleed; owns the scroll + scrollbar */}
+<div className="ma-scroll">          {/* full-bleed; owns the scroll */}
   <div className="ma-page">          {/* capped, centered reading column */}
     {/* search, list, cards, empty — the scrolling content */}
   </div>
@@ -147,8 +148,8 @@ the scroller strands its scrollbar in mid-screen.
 ```css
 /* mobius-ui:Page — app-owned (no sync owed).
    Reading column: full-bleed on phones, centered + capped on wide viewports.
-   Cap the CONTENT wrapper, never the scroll container (a capped scroller floats
-   its scrollbar mid-screen). */
+   Cap the CONTENT wrapper, never the scroll container (the sides of a capped
+   scroller do not scroll). */
 .ma-page { width: 100%; }
 @media (min-width: 760px) {
   .ma-page { max-width: 680px; margin-inline: auto; }
@@ -735,13 +736,6 @@ section for the one-call helper (`persist` + `onTurnDone`).
 }
 .ma-section-label { margin: 0; font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; }
 /* /mobius-ui:SectionHead */
-
-/* mobius-ui:Scrollskin — app-owned (no sync owed). Add the ma-scroll class to a scroller. */
-.ma-scroll::-webkit-scrollbar { width: 9px; height: 9px; }
-.ma-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
-@media (hover: hover) { .ma-scroll::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: padding-box; } }
-.ma-scroll::-webkit-scrollbar-track { background: transparent; }
-/* /mobius-ui:Scrollskin */
 ```
 
 ### SyncPill — SILENT WHEN HEALTHY

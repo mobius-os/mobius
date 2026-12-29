@@ -447,10 +447,9 @@ years.oninput = show; show()
   `--surface`, `--surface-2` and `--border` are the theme; buttons, inputs and
   tables are styled already. Set no page background, outer card or fixed width:
   phones are 360px wide, and height follows the content: size a canvas by its
-  width, never by the window's height. Scrollbars are hidden, so nothing shows
-  that wide content goes on past the side: wrap or stack it. A swipe up or down
-  must still scroll the chat, so give anything dragged `touch-action: pan-y`.
-  For 3D, `THREE` (with `THREE.OrbitControls`) is there.
+  width, never by the window's height. A swipe up or down must still scroll the
+  chat, so give anything dragged `touch-action: pan-y`. For 3D, `THREE` (with
+  `THREE.OrbitControls`) is there.
 - It loads nothing (no URLs, fetch, packages or storage) and starts over when
   reopened. `mobius.draft('text')`, called from a tap, puts text in the message
   box; only the partner sends it. Put links in your prose.

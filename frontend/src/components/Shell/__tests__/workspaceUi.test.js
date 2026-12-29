@@ -312,11 +312,9 @@ test('pane chrome carries no always-on focus ring or underline', () => {
   assert.doesNotMatch(chrome, /data-focus-ring/)
   assert.doesNotMatch(chrome, /workspace__focus-ring/)
   assert.doesNotMatch(css, /\.workspace__focus-ring\s*\{/)
-  // The active tab is a fill only: no accent edge, ring or shadow in any pane,
-  // and an unfocused pane's active tab drops even the fill.
-  assert.doesNotMatch(css, /\.shell__tab--active\s*\{[^}]*(box-shadow|border-color: color-mix)/)
+  // The active tab is neutral in every pane: no accent edge, ring or shadow.
+  assert.doesNotMatch(css, /\.shell__tab--active\s*\{[^}]*(box-shadow|var\(--accent)/)
   assert.doesNotMatch(shellCss, /\.shell__tab--active\s*\{[^}]*var\(--accent\)/)
-  assert.match(css, /\.workspace__strip:not\(\.workspace__strip--focused\) \.shell__tab--active\s*\{\s*background: transparent;/)
 })
 
 test('keyboard pane focus is visible but stays off for mouse and touch', () => {
@@ -812,7 +810,7 @@ test('tab hover and selection never change a tab\'s size or tint its text', () =
   assert.match(shellCss, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.shell__tab:not\(\.shell__tab--active\) \.shell__tab-close \{ opacity: 0; \}/)
 })
 
-test('tab hover is lighter than selection, pointer-only, and an unfocused pane keeps a selected cue', () => {
+test('tab hover is lighter than selection, pointer-only, and every pane keeps its open tab filled', () => {
   const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.shell__tab:not\(\.shell__tab--active\):hover \{([^}]*)\}/)
   assert.ok(hover, 'the hover fill only applies with a pointer')
   assert.match(hover[1], /color-mix\(in srgb, var\(--surface-2\) 50%, transparent\)/,
@@ -820,8 +818,22 @@ test('tab hover is lighter than selection, pointer-only, and an unfocused pane k
   assert.doesNotMatch(shellCss, /\n\.shell__tab:hover \{/, 'no unconditional hover fill')
   assert.doesNotMatch(shellCss, /\.shell__tab:hover \{/,
     'hover must exclude the selected tab (:not(.shell__tab--active)), or it would lighten it')
-  const quiet = css.match(/\.workspace__strip:not\(\.workspace__strip--focused\) \.shell__tab--active \{([^}]*)\}/)
-  assert.match(quiet[1], /border-color: var\(--border\);/)
+  assert.doesNotMatch(css, /:not\(\.workspace__strip--focused\) \.shell__tab--active/,
+    'a pane that is not selected keeps the base fill, so its open tab stays visible')
+})
+
+test('selecting a pane restyles its foot, never the transcript above it', () => {
+  // A rule reaching past the foot from the pane's attribute (`… > *`) would make
+  // the browser recheck every message in both panes on each switch.
+  const subjects = [...css.matchAll(/\[data-pane-unselected\]([^{]*)\{/g)].map(([, subject]) => subject.trim())
+  assert.deepEqual(subjects, ['.chat__foot:not(:focus-within)'])
+  assert.match(css, /\[data-needs-owner\] \{ --foot-content-opacity: 1; \}/)
+  assert.match(css, /@media \(prefers-contrast: no-preference\) \{\s*\[data-pane-unselected\]/)
+  const [, rows, spared] = css.match(/:where\(([^)]*)\) > :where\(:not\(([^)]*)\)\) \{\s*opacity: var\(--foot-content-opacity, 1\);/)
+  assert.deepEqual(rows.split(', '), ['.chat__progress-rail', '.chat__wait-card', '.chat__wait-line', '.queued',
+    '.chat__goal-draft', '.chat__jump-latest', '.chat__pill', '.chat__plus'])
+  // The pinned line of an open wait covers the details that scroll under it.
+  assert.deepEqual(spared.split(', '), ['.chat__wait-line', '[role="alert"]'])
 })
 
 test('the pane focus action uses one unambiguous accessible state contract', () => {
@@ -1422,9 +1434,10 @@ test('the builder preview cannot outlive its drag session past one visibility bo
 })
 
 test('workspace focus, drag label, and cancel visuals remain coherent', () => {
-  // The focused pane's active tab is the base fill: no workspace override that
-  // could restore an accent border or the old persistent underline.
-  assert.doesNotMatch(css, /\.workspace__strip--focused \.shell__tab--active \{/)
+  // The focused pane's active tab is a stronger neutral fill, never an accent
+  // border or the old persistent underline, and it never changes the tab's size.
+  const selected = css.match(/\.workspace__strip--focused \.shell__tab--active \{([^}]*)\}/)
+  assert.doesNotMatch(selected[1], /--accent|box-shadow|border-bottom|width|padding|font-weight/)
   // Fixed drag chrome remains clamped inside the viewport edge.
   assert.match(dragBinding, /const viewportWidth = viewport\.width \|\| window\.innerWidth/)
   assert.match(dragBinding, /const maxLeft = Math\.max\(margin, viewportWidth - chipWidth - margin\)/)
