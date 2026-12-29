@@ -8,9 +8,9 @@ DOCKERFILE = Path(__file__).resolve().parents[2] / "Dockerfile"
 
 
 def test_codex_tools_off_list_was_traced_on_the_pinned_codex():
-  # Codex silently ignores a feature switch it does not know, so a version
-  # bump can turn a tools-off switch into a no-op. Re-trace the list on the
-  # new Codex (see CODEX_TOOLS_OFF in app/providers.py), then update
+  # A version bump can add a tool no switch here covers, or stop honouring a
+  # switch it still accepts. Re-trace the list on the new Codex (see
+  # CODEX_TOOLS_OFF in app/providers.py), then update
   # CODEX_TOOLS_OFF_VERIFIED_FOR.
   pinned = re.search(
     r"^ARG CODEX_VERSION=(\S+)$", DOCKERFILE.read_text(encoding="utf-8"), re.M,

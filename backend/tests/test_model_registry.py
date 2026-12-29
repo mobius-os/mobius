@@ -50,6 +50,7 @@ def test_known_models_fallback_lists_current_claude_and_codex():
   for model_id in (
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
@@ -62,9 +63,10 @@ def test_known_models_fallback_lists_current_claude_and_codex():
     "claude-haiku-4-5-20251001",
   ):
     assert model_id in claude, f"{model_id} missing from KNOWN_MODELS[claude]"
-  assert claude[:5] == [
+  assert claude[:6] == [
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
@@ -83,6 +85,9 @@ def test_known_models_fallback_lists_current_claude_and_codex():
   ):
     assert model_id in codex, f"{model_id} missing from KNOWN_MODELS[codex]"
   assert codex[0] == providers.DEFAULT_MODELS["codex"]
+  # A default outside the offline list would not resolve before the first read.
+  for defaults in (providers.DEFAULT_MODELS, providers.DEFAULT_BACKGROUND_MODELS):
+    assert defaults["claude"] in claude and defaults["codex"] in codex
 
 
 def _list_codex(monkeypatch, *model_ids):

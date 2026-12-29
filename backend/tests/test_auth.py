@@ -993,7 +993,7 @@ def test_providers_models_returns_known_models_on_missing_creds(
   claude_ids = [m["id"] for m in body["claude"]]
   assert claude_ids == [
     "claude-fable-5-1",
-    "claude-fable-5", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5",
+    "claude-fable-5", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5",
     "claude-opus-4-8", "claude-sonnet-4-6",
   ]
   codex_ids = [m["id"] for m in body["codex"]]

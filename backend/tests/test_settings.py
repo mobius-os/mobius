@@ -820,7 +820,7 @@ def test_background_agent_settings_drops_cross_provider_models(tmp_path):
   background = providers.background_agent_settings(str(tmp_path), "claude")
   assert background["primary"] == {
     "provider": "claude",
-    "model": "claude-opus-4-8",
+    "model": providers.default_model("claude", background=True),
     "effort": "high",
   }
   assert background["fallback"] == {

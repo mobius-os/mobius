@@ -129,8 +129,7 @@ the exception:** it places the caret at the end on focus and keeps a persisted
 draft, so `fill` appends to the existing text and an empty `fill` does not
 clear it. Drive the composer with `click @eN`, then `press Control+a`, then
 `type` the new text (or `press Backspace` to clear). When a test needs a pause,
-a bare leading `sleep N` is refused in this environment — use
-`python3 -c "import time; time.sleep(N)"`. Batch independent operations
+use `sleep N`. Batch independent operations
 with stable selectors, then take one verification snapshot. A sequence of
 React toggles is not independent when each click changes labels, disabled
 states, or the rendered control tree: keep it in one shell tool call, but
