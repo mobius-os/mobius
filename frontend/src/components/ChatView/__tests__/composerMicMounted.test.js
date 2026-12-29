@@ -1,0 +1,144 @@
+// The same dictation control follows the active action in the real composer.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mountedShell } from './mountedShellHarness.js'
+
+const shell = await mountedShell(() => 'markdownComposer.fixture.jsx', 'dictation beside composer actions')
+const { skip } = shell
+
+function draftAtMic(editor) {
+  return editor.evaluate(content => {
+    const line = content.querySelector('.cm-line')
+    const glyph = content.closest('.chat__input-line').querySelector('.chat__mic svg')
+    const range = document.createRange()
+    range.selectNodeContents(line)
+    const letter = range.getBoundingClientRect()
+    const count = Math.ceil((glyph.getBoundingClientRect().left - letter.left) / letter.width) + 1
+    return 'l'.repeat(count)
+  })
+}
+
+for (const { width, reducedMotion } of [
+  { width: 1280, reducedMotion: 'no-preference' },
+  { width: 390, reducedMotion: 'reduce' },
+]) {
+  test(`typing slides the mic without resizing or refocusing the editor (${width}px, ${reducedMotion})`, { skip }, async () => {
+    const page = await shell.browser.newPage({ viewport: { width, height: 860 }, reducedMotion })
+    try {
+      await page.goto(`${shell.origin}/shell/?shell=1`)
+      const mic = page.getByRole('button', { name: 'Voice input', exact: true })
+      const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+      const send = page.locator('.chat__input-actions .chat__send')
+      await mic.waitFor({ timeout: 60000 })
+      await page.locator('.chat__markdown-input .cm-content:visible').first().waitFor({ timeout: 60000 })
+      const form = page.locator('.chat__form:visible')
+      const lane = await form.evaluate(el => ({
+        width: el.getBoundingClientRect().width, pane: el.parentElement.getBoundingClientRect().width,
+      }))
+      assert.ok(Math.abs(lane.width - Math.min(lane.pane, width >= 1024 ? 749 : 832)) < 1,
+        'the composer uses the wider ceiling when there is room and fits narrow panes')
+      const before = await mic.boundingBox()
+      const idleText = await editor.boundingBox()
+      const original = await mic.elementHandle()
+      await editor.pressSequentially('Hello')
+      await send.waitFor()
+      await mic.evaluate(el => Promise.all(el.getAnimations().map(anim => anim.finished.catch(() => {}))))
+      const after = await mic.boundingBox()
+      const next = await send.boundingBox()
+      assert.equal(await mic.evaluate((el, original) => el === original, original), true)
+      assert.equal(await editor.evaluate(el => document.activeElement === el), true)
+      assert.equal(after.y, before.y)
+      assert.equal(next.y, before.y)
+      assert.equal(next.x, before.x, 'Send takes the slot that the mic vacated')
+      assert.equal(after.x + after.width + 2, next.x, 'the mic moves one slot left')
+      const transitions = await mic.evaluate(el => getComputedStyle(el).transitionProperty)
+      for (const property of ['translate', 'opacity', 'visibility']) {
+        assert.equal(transitions.split(', ').includes(property), reducedMotion === 'no-preference')
+      }
+
+      await editor.press('Shift+Enter')
+      assert.equal(await page.evaluate(() => window.composerFixture.text()), 'Hello\n')
+      const rowHeights = await editor.locator('.cm-line').evaluateAll(lines =>
+        lines.map(line => line.getBoundingClientRect().height))
+      assert.equal(rowHeights.length, 2, 'Shift+Enter creates exactly one new row')
+      assert.equal(rowHeights[1], rowHeights[0], 'the empty row keeps the ordinary line height')
+      await editor.press('ArrowUp')
+      await editor.press('ArrowDown')
+      await editor.pressSequentially('Bottom')
+      assert.equal(await page.evaluate(() => window.composerFixture.text()), 'Hello\nBottom')
+      const textBox = await editor.boundingBox()
+      assert.equal(textBox.x, idleText.x)
+      assert.equal(textBox.width, idleText.width, 'the draft keeps its full idle width')
+      assert.ok(textBox.x + textBox.width > after.x, 'the mic can overlay the editor bounds')
+      assert.ok(textBox.x + textBox.width <= next.x, 'Send keeps its own reserved slot')
+      assert.ok(await mic.evaluate(button => {
+        const { x, y, width, height } = button.getBoundingClientRect()
+        return document.elementFromPoint(x + width / 2, y + height / 2)?.closest('button') === button
+      }), 'the overlaid mic remains clickable')
+
+      // Find a real text run that reaches the mic's glyph but still fits in
+      // the original single row. Then move the same run to the row above.
+      await editor.fill('l')
+      const run = await draftAtMic(editor)
+      const beforeOverlap = await editor.boundingBox()
+      await editor.fill(run)
+      await page.waitForFunction(() => document.querySelector('.chat__input-actions').hasAttribute('data-mic-covered'))
+      const button = page.locator('.chat__mic')
+      await button.waitFor({ state: 'hidden' })
+      assert.equal(await button.evaluate(el => el.getBoundingClientRect().x), next.x,
+        'the mic leaves by sliding behind Send')
+      assert.equal((await editor.boundingBox()).height, beforeOverlap.height, 'hiding does not add a row')
+      assert.equal((await editor.boundingBox()).width, idleText.width, 'hiding does not resize the draft')
+      assert.equal(await editor.evaluate(el => document.activeElement === el), true)
+
+      await editor.press('End')
+      await editor.press('Shift+Enter')
+      await button.waitFor({ state: 'visible' })
+      assert.equal(await page.evaluate(() => window.composerFixture.text()), run + '\n',
+        'a long line above an empty bottom line leaves the mic visible')
+      await editor.fill(run)
+      await button.waitFor({ state: 'hidden' })
+      await editor.fill('short')
+      await button.waitFor({ state: 'visible' })
+      await button.evaluate(el => Promise.all(el.getAnimations().map(anim => anim.finished.catch(() => {}))))
+      assert.equal((await button.boundingBox()).x, after.x, 'and slides back out from behind Send')
+
+      // No dead strip: an unbroken run wraps only once the next letter would
+      // no longer fit beside the visible Send disc.
+      await editor.fill('l'.repeat(400))
+      const room = await editor.evaluate(content => {
+        const range = document.createRange()
+        range.selectNodeContents(content.querySelector('.cm-line'))
+        const letters = Array.from(range.getClientRects())
+        const disc = document.querySelector('.chat__send')
+        return disc.getBoundingClientRect().left + parseFloat(getComputedStyle(disc).borderLeftWidth)
+          - Math.max(...letters.map(rect => rect.right))
+      })
+      assert.ok(room >= 2 && room < 10, `text runs up to Send without touching it (${room}px)`)
+    } finally { await page.close() }
+  })
+}
+
+test('the mic and Stop coexist while a reply is running', { skip }, async () => {
+  const page = await shell.browser.newPage({ viewport: { width: 390, height: 860 } })
+  try {
+    await page.goto(`${shell.origin}/shell/?shell=1&sending=1&question=1`)
+    const stop = page.locator('.chat__input-actions .chat__stop')
+    const mic = page.getByRole('button', { name: 'Voice input', exact: true })
+    await stop.waitFor({ timeout: 60000 })
+    assert.equal(await mic.isEnabled(), true)
+    assert.ok((await mic.boundingBox()).x < (await stop.boundingBox()).x)
+    await mic.click()
+    const activeMic = page.getByRole('button', { name: 'Stop recording', exact: true })
+    await activeMic.waitFor()
+    const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+    await page.locator('.chat__markdown-input .cm-content:visible').first().waitFor({ timeout: 60000 })
+    await editor.fill('l')
+    await activeMic.evaluate(el => Promise.all(el.getAnimations()
+      .filter(anim => anim.playState === 'running' && anim.effect.getTiming().iterations !== Infinity)
+      .map(anim => anim.finished.catch(() => {}))))
+    await editor.fill(await draftAtMic(editor))
+    await page.waitForFunction(() => document.querySelector('.chat__input-actions').hasAttribute('data-mic-covered'))
+    assert.equal(await activeMic.isVisible(), true, 'the owner can always stop a recording')
+  } finally { await page.close() }
+})

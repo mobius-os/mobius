@@ -28,7 +28,7 @@
   overflow-wrap: anywhere;
   -webkit-tap-highlight-color: transparent;
 }
-.chat__markdown-input .cm-line { padding: 0 8px 0 12px; }
+.chat__markdown-input .cm-line { padding: 0 1px 0 12px; }
 .chat__markdown-input .cm-placeholder { color: var(--muted); }
 /* Pair both selection colors: the shell's accent foreground is too dim on
    the composer's dark highlight. An opaque fill also avoids layered tints. */

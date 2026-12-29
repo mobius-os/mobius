@@ -71,6 +71,19 @@ function primaryButton(props) {
   }))
 }
 
+test('dictation stays reachable beside Send, Stop and Steer', () => {
+  for (const [label, props] of [
+    ['Send', {}],
+    ['Stop', { sending: true, hasInput: false }],
+    ['Send queued message now', { sending: true, hasInput: false, showSteer: true }],
+  ]) {
+    const html = primaryButton(props)
+    assert.match(html, /aria-label="Voice input"/)
+    assert.ok(html.includes(`aria-label="${label}"`), label)
+  }
+  assert.match(primaryButton({ sending: true, hasInput: false, listening: true }), /aria-label="Stop recording"/)
+})
+
 test('an open queued message can be saved while a question waits or the draft uploads', () => {
   const save = /<button[^>]*aria-label="Save queued message"[^>]*>/
   for (const blocked of [
