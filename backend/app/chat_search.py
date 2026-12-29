@@ -8,10 +8,10 @@ Which rows are prose is decided by transcript_rows.attributes. Drawer
 visibility is applied here, at query time, from the chat's current columns.
 """
 
-import heapq
 import json
 import re
 import unicodedata
+from itertools import islice
 from types import SimpleNamespace
 
 from sqlalchemy import text as sql
@@ -32,7 +32,7 @@ def _fts_query(tokens: list[str], raw_query: str) -> str:
   The index keeps each document's stored spelling. ``unicode61
   remove_diacritics 2`` already folds a composed and a decomposed Latin
   spelling of ``Réunion`` to one token, so Latin text needs only
-  the NFC comparison in ``_rank_results``. The per-word ``OR "<NFD>"`` and the
+  the NFC comparison in ``_chat_hit``. The per-word ``OR "<NFD>"`` and the
   mixed-spelling branch exist for scripts whose decomposed form the tokenizer
   does not fold, such as Hangul syllables versus their jamo. Keep them: they
   find those documents without reindexing every stored transcript.
@@ -53,7 +53,7 @@ def _fts_query(tokens: list[str], raw_query: str) -> str:
   # pasted from mixed sources) matches a document stored with that same
   # mixture only through its own spelling. A wholly NFC or NFD query is
   # already covered above; ``\w+`` would also split a decomposed Latin query
-  # at its combining marks, which only adds candidates that ranking discards.
+  # at its combining marks, which only adds candidates that comparison discards.
   if raw_query not in (
     unicodedata.normalize("NFC", raw_query),
     unicodedata.normalize("NFD", raw_query),
@@ -123,24 +123,35 @@ def _snippet(
   return "".join(pieces)
 
 
-def _candidate_rows(db: Session, fts_query: str):
-  """Stream FTS candidates of live chats, grouped by chat and position."""
-  return db.execute(
+def _matching_chats(db: Session, fts_query: str):
+  """Yield the owner's chats with a candidate entry, most recently active first.
+
+  Each carries the ids of its candidate entries, never their text: a short
+  prefix such as ``s`` matches nearly every message stored, and reading them
+  all is what made search take many seconds. The unary ``+`` keeps SQLite from
+  fetching every candidate's row by id to learn its chat; the (chat_id, seq)
+  index answers that alone, with far less disk reading.
+  """
+  chats = db.execute(
     sql(
-      # Raw bytes: json_extract renders an escaped lone surrogate as bytes
-      # that are not UTF-8, which the driver would refuse to decode.
-      "SELECT e.chat_id, e.seq, e.ts, e.role, CAST(e.text AS BLOB), chat.title, "
-      "CAST(COALESCE(chat.activity_at, chat.updated_at) AS TEXT), "
-      "chat.archived_at IS NOT NULL, chat.agent_settings_json, chat.created_by_app_id "
-      "FROM chat_search_entries_fts "
-      "JOIN chat_search_entries e ON e.id = chat_search_entries_fts.rowid "
-      "JOIN chats chat ON chat.id = e.chat_id "
-      "WHERE chat.deleted_at IS NULL AND chat_search_entries_fts MATCH :query "
+      "SELECT chat.id, chat.title, "
+      "COALESCE(CAST(COALESCE(chat.activity_at, chat.updated_at) AS TEXT), '') AS last_active, "
+      "chat.archived_at IS NOT NULL AS archived, chat.agent_settings_json, "
+      "chat.created_by_app_id, json_group_array(e.id) AS entry_ids "
+      "FROM chats chat JOIN chat_search_entries e ON e.chat_id = chat.id "
+      "WHERE chat.deleted_at IS NULL AND +e.id IN ("
+      "SELECT rowid FROM chat_search_entries_fts "
+      "WHERE chat_search_entries_fts MATCH :query) "
       # A project member's own chats are theirs alone (project_guest_chats).
       "AND chat.id NOT IN (SELECT chat_id FROM project_guest_chats) "
-      "ORDER BY e.chat_id, e.seq"
+      "GROUP BY chat.id ORDER BY last_active DESC, chat.id DESC"
     ).execution_options(stream_results=True, max_row_buffer=256),
     {"query": fts_query},
+  )
+  # Hidden app and helper chats never match.
+  return (
+    chat for chat in chats
+    if _in_owner_drawer(chat.agent_settings_json, chat.created_by_app_id)
   )
 
 
@@ -152,24 +163,24 @@ def _in_owner_drawer(settings: str | None, app_id: int | None) -> bool:
   ))
 
 
-def _visible_rows(rows):
-  """Only chats in the owner's drawer; hidden app and helper chats never match."""
-  # _candidate_rows orders by chat and sequence. A finished chat will
-  # never be revisited, even when the query matches the entire drawer.
-  previous_id = None
-  visible = False
-  for row in rows:
-    chat_id, seq, ts, role, raw, title, active, archived, settings, app_id = row
-    if chat_id != previous_id:
-      previous_id = chat_id
-      visible = _in_owner_drawer(settings, app_id)
-    if visible:
-      text = bytes(raw).decode("utf-8", "replace")
-      if role == "user":
-        # The index still holds the hidden upload manifest; never match or
-        # show it. A chat matched only there gets no spans and is dropped.
-        text = strip_upload_augmentation(text)
-      yield (chat_id, seq, ts, role, text, title, active, archived)
+def _entries(db: Session, entry_ids: str):
+  """Stream ``(seq, ts, role, text)`` of one chat's candidate entries."""
+  rows = db.execute(
+    sql(
+      # Raw bytes: json_extract renders an escaped lone surrogate as bytes
+      # that are not UTF-8, which the driver would refuse to decode.
+      "SELECT seq, ts, role, CAST(text AS BLOB) FROM chat_search_entries "
+      "WHERE id IN (SELECT value FROM json_each(:entry_ids))"
+    ).execution_options(stream_results=True, max_row_buffer=16),
+    {"entry_ids": entry_ids},
+  )
+  for seq, ts, role, raw in rows:
+    text = bytes(raw).decode("utf-8", "replace")
+    if role == "user":
+      # The index still holds the hidden upload manifest; never match or
+      # show it. A chat matched only there gets no spans and is dropped.
+      text = strip_upload_augmentation(text)
+    yield seq, ts, role, text
 
 
 def _iso_timestamp(stored: str) -> str | None:
@@ -185,88 +196,59 @@ def _iso_timestamp(stored: str) -> str | None:
   return stored.replace(" ", "T", 1)
 
 
-def _rank_results(rows, tokens: list[str], limit: int) -> list[dict]:
-  """Return matching chats recent-first with memory bounded by ``limit``.
+def _chat_hit(chat, entries, patterns: list[re.Pattern[str]]) -> dict | None:
+  """Describe one chat by its best matching message, or None without a match.
 
-  Candidate selection already requires every query token to occur in one
-  visible title/message document. Counting the same words across a long chat
-  therefore measures transcript length, not match quality, and used to let old
-  verbose conversations crowd recent exact reports out of the result window.
-  Recency owns ordering once that full-query relevance boundary is crossed.
+  The best message has the most matching words, the earliest winning a tie.
+  A chat matched only by its title has no snippet or jump target.
   """
-  patterns = _token_patterns(tokens)
-  top_results = []
-  current = None
-
-  def finish(result) -> None:
-    if result is None or result["match_count"] == 0:
-      return
-    rank = (result["last_active"], result["id"])
-    if len(top_results) == limit and rank <= top_results[0][0]:
-      return
-    # Keep only the excerpt and jump target in the heap, not the winning
-    # message body and every matching word position for each retained chat.
-    best = result["best_prose"]
-    if best is None:
-      snippet = None
-      anchor_key = None
-    else:
-      _count, negative_index, timestamp, role, doc_text, spans = best
-      msg_idx = -negative_index
-      snippet = _snippet(doc_text, spans)
-      anchor_key = (
-        f"{role}-{timestamp}" if timestamp is not None else f"{role}-{msg_idx}"
-      )
-    heapq.heappush(top_results, (rank, {
-      "id": result["id"],
-      "title": result["title"],
-      "snippet": snippet,
-      "anchor_key": anchor_key,
-      "last_active": _iso_timestamp(result["last_active"]),
-      # Archived chats stay findable; the shell labels them.
-      "archived": result["archived"],
-    }))
-    if len(top_results) > limit:
-      heapq.heappop(top_results)
-
-  for (
-    chat_id, msg_idx, timestamp, role, doc_text, title, active_text, archived,
-  ) in rows:
-    if current is None or current["id"] != chat_id:
-      finish(current)
-      current = {
-        "id": chat_id,
-        "title": title,
-        "archived": bool(archived),
-        "last_active": active_text or "",
-        "match_count": 0,
-        "best_prose": None,
-      }
+  matched = False
+  best = None
+  for seq, ts, role, text in entries:
     # FTS already admits equivalent spellings. Use the same Unicode form
     # for the exact comparison and the displayed snippet, without changing
     # the original transcript or its reveal anchor.
-    doc_text = unicodedata.normalize("NFC", doc_text)
-    spans = _match_spans(doc_text, patterns)
+    text = unicodedata.normalize("NFC", text)
+    spans = _match_spans(text, patterns)
     if not spans:
       continue
-    current["match_count"] += 1
-    if msg_idx < 0:
+    matched = True
+    if seq < 0:
       continue
-    candidate = (len(spans), -msg_idx, timestamp, role, doc_text, spans)
-    if (
-      current["best_prose"] is None
-      or candidate[:2] > current["best_prose"][:2]
-    ):
-      current["best_prose"] = candidate
-  finish(current)
-
-  return [hit for _, hit in sorted(top_results, reverse=True)]
+    if best is None or (len(spans), -seq) > (len(best[4]), -best[0]):
+      best = (seq, ts, role, text, spans)
+  if not matched:
+    return None
+  snippet = anchor_key = None
+  if best is not None:
+    seq, ts, role, text, spans = best
+    snippet = _snippet(text, spans)
+    anchor_key = f"{role}-{ts if ts is not None else seq}"
+  return {
+    "id": chat.id,
+    "title": chat.title,
+    "snippet": snippet,
+    "anchor_key": anchor_key,
+    "last_active": _iso_timestamp(chat.last_active),
+    # Archived chats stay findable; the shell labels them.
+    "archived": bool(chat.archived),
+  }
 
 
 def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:
-  """Return ranked chat hits with only the fields consumed by the shell."""
+  """Return the ``limit`` most recently active matching chats, newest first.
+
+  Every hit already contains all the query's words, so recency alone orders
+  them: counting words would let old verbose chats crowd out recent exact
+  ones. It also means the search can stop at ``limit`` hits without reading
+  the text of any older chat.
+  """
   tokens = _query_tokens(unicodedata.normalize("NFC", raw_query))
   if not tokens or limit <= 0:
     return []
-  fts_query = _fts_query(tokens, raw_query)
-  return _rank_results(_visible_rows(_candidate_rows(db, fts_query)), tokens, limit)
+  patterns = _token_patterns(tokens)
+  hits = (
+    _chat_hit(chat, _entries(db, chat.entry_ids), patterns)
+    for chat in _matching_chats(db, _fts_query(tokens, raw_query))
+  )
+  return list(islice((hit for hit in hits if hit is not None), limit))
