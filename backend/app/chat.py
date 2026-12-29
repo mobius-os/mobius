@@ -2409,10 +2409,11 @@ def _claim_limit_auto_resume_slot(now: float | None = None) -> bool:
 async def _limit_usage_reading(provider_id: str) -> dict:
   """Read the provider's usage; a failure is a reading that proves nothing."""
   from app import provider_usage
+  data_dir = get_settings().data_dir
+  # A longer-held reading could delay a retry whose allowance is already back.
+  provider_usage.provider_usage_due(provider_id, data_dir)
   try:
-    return await provider_usage.read_provider_usage(
-      provider_id, get_settings().data_dir,
-    )
+    return await provider_usage.read_provider_usage(provider_id, data_dir)
   except Exception:
     _get_logger().warning(
       "limit-park usage probe failed provider=%s", provider_id, exc_info=True,

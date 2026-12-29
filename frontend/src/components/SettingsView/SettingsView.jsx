@@ -1015,7 +1015,7 @@ export default function SettingsView({
               loading={usageQuery.isPending}
               failed={usageQuery.isError}
               refreshing={usageQuery.isFetching}
-              onRefresh={() => usageQuery.refetch()}
+              onRefresh={() => settingsQueries.providerUsage.refresh(queryClient, selectedProvider)}
               {...usageExtras}
             />
           ) : null}

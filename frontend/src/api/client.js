@@ -1836,8 +1836,8 @@ export const api = {
   },
   settings: {
     get: () => apiFetch('/settings'),
-    providerUsage: (provider) => apiFetch(
-      `/settings/provider-usage/${encodeURIComponent(provider)}`,
+    providerUsage: (provider, { refresh = false } = {}) => apiFetch(
+      `/settings/provider-usage/${encodeURIComponent(provider)}${refresh ? '?refresh=true' : ''}`,
     ),
     setClaudeExtraUsage: (enabled, expectedEnabled) => apiFetch(
       '/settings/provider-usage/claude/extra-usage',
