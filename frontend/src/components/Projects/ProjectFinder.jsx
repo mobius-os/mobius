@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import DOMPurify from 'dompurify'
-import { Marked } from 'marked'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
@@ -61,6 +60,7 @@ import {
   PROJECT_CHANGES_ACTIVE_MS,
   nextProjectChangesDelay,
 } from '../../lib/projectChangeCadence.js'
+import ProjectMarkdown from './ProjectMarkdown.jsx'
 import ProjectPdfPreview, { PdfPages, usePdfView } from './ProjectPdfPreview.jsx'
 import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.jsx'
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
@@ -87,7 +87,6 @@ const AFTER_SAVE_MS = 2_500
 // Highlighting/rendering the whole of a very large file janks the tab; window it
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
-const PROJECT_MARKDOWN = new Marked({ gfm: true, breaks: false })
 
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
@@ -746,10 +745,6 @@ export default function ProjectFinder({
   const htmlLike = selected && ['html', 'htm'].includes(extensionOf(selected))
   const markdownLike = selected && ['md', 'markdown'].includes(extensionOf(selected))
   const csvLike = selected && extensionOf(selected) === 'csv'
-  const markdownPreview = useMemo(() => {
-    if (fileKind !== 'text' || !markdownLike) return ''
-    return DOMPurify.sanitize(String(PROJECT_MARKDOWN.parse(content) || ''))
-  }, [content, fileKind, markdownLike])
   const csvRows = useMemo(
     () => (fileKind === 'text' && csvLike && !windowed ? parseProjectCsv(content) : []),
     [content, csvLike, fileKind, windowed],
@@ -1886,11 +1881,11 @@ export default function ProjectFinder({
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live reading preview">
                         <span>Reading view</span>
-                        <article className="project-markdown" dangerouslySetInnerHTML={{ __html: markdownPreview }} />
+                        <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                       </section>
                     </div>
                   ) : markdownLike && fileView === 'preview' ? (
-                    <div className="project-markdown__scroll"><article className="project-markdown" dangerouslySetInnerHTML={{ __html: markdownPreview }} /></div>
+                    <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
                   ) : htmlLike && fileView === 'preview' && editing && !windowed ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">

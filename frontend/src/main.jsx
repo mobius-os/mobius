@@ -11,6 +11,7 @@ import ReactDOM from 'react-dom/client'
 import './components/ui/Button.css'
 import App from './App.jsx'
 import { installGlobalErrorHandlers } from './lib/errorLog.js'
+import { reportBootFailure } from './lib/bootFailure.js'
 import { installFocusRings } from './lib/focusRings.js'
 import { SHELL_BUILD } from './lib/buildInfo.js'
 import {
@@ -24,6 +25,7 @@ import './index.css'
 // unhandled promise rejections) so no failure white-screens or vanishes
 // without a trace.
 installGlobalErrorHandlers()
+reportBootFailure()
 installFocusRings()
 
 // Surface the shell build marker once at startup. This also keeps

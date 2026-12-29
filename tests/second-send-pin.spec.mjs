@@ -297,7 +297,7 @@ test('Second send pins and HOLDS through a thinking pause when the server ts dif
   await page.setViewportSize({ width: 412, height: 915 })
 
   // Echo the sent content with a server ts. The echoed content keeps the SAME
-  // last message across the replace-optimistic commit, so sameMessageList skips
+  // last message across the replace-optimistic commit, so keepUnchangedMessages skips
   // the re-render — no layout effect runs to restore a collapsed spacer (the
   // load-bearing detail the bug depended on).
   let serverTsCounter = 0

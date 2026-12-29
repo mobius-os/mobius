@@ -240,6 +240,8 @@ def test_control_server_configs_share_one_script_and_no_secret_arguments():
     "MOBIUS_DELEGATION_ID",
     # Non-secret list of the providers spawn_agent offers.
     "MOBIUS_HELPER_PROVIDERS",
+    # Non-secret id of the chat's project: whether its memory tool is offered.
+    "PROJECT_ID",
     # Non-secret menu of a confined app agent's declared tools.
     "MOBIUS_AGENT_TOOLS", "MOBIUS_AGENT_APP_TOOLS",
     # Non-secret capture context for the screenshot tool.

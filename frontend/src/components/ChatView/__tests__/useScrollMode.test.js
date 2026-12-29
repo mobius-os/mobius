@@ -2297,7 +2297,7 @@ test('R5: the active viewport keeps the pin exactly reachable', () => {
 // F1 — the 2nd-and-later direct send must keep pinning through the thinking
 // pause. The ts-swap retarget used to collapse the spacer to 0px; that shrinks
 // scrollHeight below the viewport and the browser CLAMPS scrollTop to 0. On a
-// same-last-message commit sameMessageList skips the re-render, so no layout
+// same-last-message commit keepUnchangedMessages skips the re-render, so no layout
 // effect runs to restore the spacer, and the message strands at the top-of-
 // content offset instead of the pin. Two invariants below:
 //   (a) the fix (never collapse): a settled pin HOLDS through the pause; and

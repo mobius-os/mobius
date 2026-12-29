@@ -2032,6 +2032,19 @@ activation read reconciles beneath it as for any reopened chat. A chat that
 goes off screen closes its panels, options menu, helper preview and picture: a
 modal panel left open there would keep the header and the drawer inert.
 
+A kept chat is hidden with `content-visibility: hidden` and an empty clip, and
+the page behind the open drawer is kept out of reach by the drawer's scrim,
+`aria-hidden` and `useKeyboardBarrier`. A transcript still finding its place has
+the clip, `aria-hidden` and the barrier, because it must keep its layout. None
+of them is a property its elements inherit (`visibility`, `pointer-events`,
+`user-select`, `inert`): toggling one of those on the page or a transcript
+restyles every element of every open chat in the first frame of the very gesture
+it serves. The barrier sets `inert` only once Tab is pressed. The browser skips
+the contents of a chat hidden this way, so observers in it report everything as
+out of view: code that acts on such a report ignores it while
+`ChatSurfaceHiddenContext` is true and measures again on return
+(`useViewReports`, `useOffscreenNudge`).
+
 A chat open in both Standard and Builder has a `ChatView` mounted in each, and
 the hidden one is not updated. On a switch the copy leaving hands over what only
 it knows (its live frame, running state and queue) in layout cleanups, and the
@@ -2172,7 +2185,12 @@ row rather than a previous partial while its authoritative GET revalidates, unle
 the write misses the deadline below. Both this write and the throttled one use
 `shouldPersistQuery`, which skips a query still on its first fetch: TanStack would
 dehydrate its in-flight Promise, IndexedDB cannot clone that, and one such entry
-would fail the whole write. The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
+would fail the whole write. Both go through `lib/queryCacheStore.js`, which keeps one
+IndexedDB record per query and, in one transaction, writes only those that changed.
+A sign-out erases them and counts itself in that transaction. A page that began its
+restore before it writes nothing more, so a tab left open cannot bring the erased chats
+back. One that begins later finds no saved chats.
+The wait is bounded by `awaitCacheFlushBeforeReload()`: IndexedDB can be
 blocked by another browser lifecycle transaction, and a best-effort cache write must
 never strand an owner-requested refresh. The write may still finish after the deadline.
 
@@ -2238,17 +2256,17 @@ mobius.you handle: account grants pin a verified issuer and subject. The feature
 requires the configured HTTPS origin.
 
 Link invitations (`kind="invitation"`: an owner-labelled grant plus a hashed,
-one-use, one-day link) are retired: nothing creates or re-issues them.
-Existing link grants still list, keep their sessions and revoke like account
-grants, and a link issued before the upgrade can still be redeemed until it
-expires. Recipients are re-invited by handle.
+one-use, one-day link) are retired: nothing creates, re-issues or redeems
+them, so a link still unused when an installation upgrades stops working.
+Existing link grants still list, keep the sessions they already opened and
+revoke like account grants. Recipients are re-invited by handle.
 
 `routes/browser_access.py` owns grant listing, account invitations, revocation
 and the same-origin cookie exchange. A 15-minute bearer stays in memory; the
 renewal credential is HttpOnly/Secure/SameSite=Strict and path-confined to the
 session routes. Signing in atomically retires the previous session presented by
 its cookie.
-Only a sign-in (invite redemption or account finalization) writes that cookie,
+Only a sign-in (account finalization) writes that cookie,
 with a long fixed lifetime; renewal returns a bearer and never rewrites it, so a
 late renewal response cannot overwrite a newer sign-in. The server-side idle
 expiry is the authority. When two tabs sign this browser in, the last one wins

@@ -156,6 +156,7 @@ from app.routes import (
   project_copies_router,
   project_handle_invites_router,
   project_clashes_router,
+  project_facts_router,
   project_agent_router,
   project_agent_relay_router,
   project_member_access_router,
@@ -1351,6 +1352,7 @@ app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
+app.include_router(project_facts_router)
 app.include_router(project_agent_router)
 app.include_router(project_agent_relay_router)
 app.include_router(project_member_access_router)
@@ -1888,10 +1890,10 @@ _SERVICE_WORKER_SCRIPTS = frozenset({"sw.js", "sw-push.js"})
 # stable URLs, so each load must revalidate instead of retaining old executable
 # bytes under HTTP heuristic freshness. Dedicated workers also run under the
 # Content-Security-Policy of their OWN response: a stale response is how
-# on-device Pocket TTS stayed WebAssembly-blocked after shell_csp restored the
+# on-device speech stayed WebAssembly-blocked after shell_csp restored the
 # 'wasm-unsafe-eval' source.
 _UNPRECACHED_WORKER_SCRIPTS = frozenset({
-  "speech/pocket-tts-worker.js",
+  "speech/phonon-tts-worker.js",
   "speech/soundtouch-processor.js",
 })
 

@@ -148,7 +148,7 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
   // reopens them.
   const listed = chats.filter(chat => chat.has_messages !== false || pins.has(String(chat.id)))
   const ordered = pinnedFirst(listed, pins)
-  const { menuChat, openMenu, menuProps } = useChatRowMenu(chats)
+  const { menuChat, openMenu, dismissMenu, menuProps } = useChatRowMenu(chats)
 
   async function change(chat, patch) {
     try {
@@ -186,6 +186,7 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
         status={chat => (chat.mine ? (chat.shared ? 'Shared' : null) : chat.author)}
         onOpenChat={onOpenChat}
         onOpenMenu={openMenu}
+        onDismissMenu={dismissMenu}
         onRename={(chat, title) => {
           setRenamingId(null)
           if (title.trim() && title.trim() !== chat.title) void change(chat, { title: title.trim() })

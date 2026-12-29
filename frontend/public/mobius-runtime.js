@@ -4092,11 +4092,108 @@ var init_speechDocument = __esmMin((() => {
 }));
 
 // src/lib/speech/speechWorkerAsset.js
-var SPEECH_WORKER_PATH, SPEECH_WORKER_URL, SPEECH_WASM_URL;
+/**
+* The runtime a load manifest names. An app keeps the speech code it was
+* compiled with, so its manifest can come from a shell of another generation;
+* one naming any other runtime is refused rather than run on the wrong engine.
+*/
+function speechRuntime(id) {
+	if (id !== SPEECH_RUNTIME.id) throw new Error("This speech model needs a newer version of Möbius.");
+	return SPEECH_RUNTIME;
+}
+var SPEECH_WORKER_PATH, SPEECH_WORKER_PATHS, SPEECH_RUNTIME, RELAXED_SIMD_PROBE;
 var init_speechWorkerAsset = __esmMin((() => {
-	SPEECH_WORKER_PATH = "speech/pocket-tts-worker.js";
-	SPEECH_WORKER_URL = `/${SPEECH_WORKER_PATH}`;
-	SPEECH_WASM_URL = "/speech/pocket-tts-xn.wasm";
+	SPEECH_WORKER_PATH = "speech/phonon-tts-worker.js";
+	SPEECH_WORKER_PATHS = Object.freeze([SPEECH_WORKER_PATH]);
+	SPEECH_RUNTIME = Object.freeze({
+		id: "phonon",
+		worker: `/${SPEECH_WORKER_PATH}`,
+		wasm: "/speech/phonon-tts-simd.wasm"
+	});
+	RELAXED_SIMD_PROBE = new Uint8Array([
+		0,
+		97,
+		115,
+		109,
+		1,
+		0,
+		0,
+		0,
+		1,
+		5,
+		1,
+		96,
+		0,
+		1,
+		123,
+		3,
+		2,
+		1,
+		0,
+		10,
+		61,
+		1,
+		59,
+		0,
+		253,
+		12,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		253,
+		12,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		253,
+		12,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		253,
+		133,
+		2,
+		11
+	]);
 }));
 
 // src/runtime/speech.js
@@ -4140,27 +4237,17 @@ function parkEngine(engine) {
 	idleEngine = engine;
 	idleTimer = setTimeout(releaseSpeechEngine, IDLE_RELEASE_MS);
 }
-function sameVoice(left, right) {
-	if (left === right) return true;
-	if (!left || !right || left.length !== right.length) return false;
-	for (let index = 0; index < left.length; index += 1) if (left[index] !== right[index]) return false;
-	return true;
-}
-function engineKey(input, manifest) {
-	const voice = input?.clonedVoiceSamples || manifest.clonedVoiceSamples;
-	return {
-		model: JSON.stringify([
-			input?.modelId || "",
-			input?.engineId || "",
-			manifest.temperature ?? null,
-			manifest.assetBytes
-		]),
-		voice: voice instanceof Float32Array ? voice.slice() : null
-	};
+function engineKey(input, manifest, runtime) {
+	return JSON.stringify([
+		runtime.id,
+		manifest.modelId || input?.modelId || "",
+		manifest.temperature ?? null,
+		manifest.assetBytes
+	]);
 }
 function takeIdleEngine(key) {
 	const engine = idleEngine;
-	if (engine && engine.key.model === key.model && sameVoice(engine.key.voice, key.voice)) return unparkEngine();
+	if (engine && engine.key === key) return unparkEngine();
 	releaseSpeechEngine();
 	return null;
 }
@@ -4304,17 +4391,18 @@ function synthesizeInFrame({ input, channel, openModelStream, maxTextChars }) {
 	};
 	const bindEngine = (value) => {
 		engine = value;
-		engine.worker.onerror = (event) => fail(speechError("engine_blocked", event?.message || `The speech engine could not start: ${"/speech/pocket-tts-worker.js"} did not load.`));
+		engine.worker.onerror = (event) => fail(speechError("engine_blocked", event?.message || `The speech engine could not start: ${value.runtime.worker} did not load.`));
 		engine.worker.onmessage = ({ data }) => onWorkerMessage(data);
 	};
-	const startEngine = async (key) => {
-		const response = await fetch(SPEECH_WORKER_URL, { credentials: "same-origin" });
+	const startEngine = async (key, runtime) => {
+		const response = await fetch(runtime.worker, { credentials: "same-origin" });
 		if (!response.ok) throw speechError("engine_missing", `The speech engine script returned ${response.status}.`);
 		const source = await response.text();
 		if (finished) return;
 		const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
 		bindEngine({
 			key,
+			runtime,
 			worker: new Worker(blobUrl),
 			blobUrl
 		});
@@ -4326,11 +4414,17 @@ function synthesizeInFrame({ input, channel, openModelStream, maxTextChars }) {
 	});
 	stream = openModelStream({
 		modelId: input?.modelId,
-		engineId: input?.engineId,
 		onManifest: (value) => {
 			armStartupTimeout();
 			if (finished) return;
-			const key = engineKey(input, value);
+			let runtime;
+			try {
+				runtime = speechRuntime(value.runtime?.id);
+			} catch (error) {
+				fail(speechError("engine_missing", error.message));
+				return;
+			}
+			const key = engineKey(input, value, runtime);
 			const warm = takeIdleEngine(key);
 			if (warm) {
 				bindEngine(warm);
@@ -4338,14 +4432,13 @@ function synthesizeInFrame({ input, channel, openModelStream, maxTextChars }) {
 				startGenerating();
 				return;
 			}
-			ready = startEngine(key);
+			ready = startEngine(key, runtime);
 			ready.catch(fail);
 			send({
 				type: "load-start",
-				wasmUrl: new URL(SPEECH_WASM_URL, globalThis.location.href).href,
+				wasmUrl: new URL(runtime.wasm, globalThis.location.href).href,
 				assetBytes: value.assetBytes,
-				temperature: value.temperature,
-				clonedVoiceSamples: input?.clonedVoiceSamples || value.clonedVoiceSamples || void 0
+				temperature: value.temperature
 			});
 		},
 		onChunk: (value) => {
@@ -4606,11 +4699,10 @@ function makeCapabilities({ declarations = {}, hostWindow, selfWindow, visibilit
 				input,
 				maxTextChars: Number(declaration?.limits?.max_text_chars) || 5e4,
 				channel: { event: emit },
-				openModelStream({ modelId, engineId, onManifest, onChunk, onProgress, onComplete, onError }) {
+				openModelStream({ modelId, onManifest, onChunk, onProgress, onComplete, onError }) {
 					const stream = openBridge(SPEECH_CAPABILITY, {
 						operation: "model-stream",
-						modelId,
-						engineId
+						modelId
 					});
 					stream.on("manifest", onManifest);
 					stream.on("chunk", onChunk);
@@ -4837,13 +4929,13 @@ function execCopy(value) {
 		ta.value = value;
 		ta.setAttribute("aria-hidden", "true");
 		ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;margin:0;opacity:0;font-size:16px;";
-		document.body.appendChild(ta);
+		(previousActive?.closest?.("dialog[open]") || [...document.querySelectorAll("dialog[open]")].pop() || document.body).appendChild(ta);
 		let copied = false;
 		try {
 			ta.focus();
 			ta.select();
 			if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, value.length);
-			copied = Boolean(document.execCommand("copy"));
+			copied = document.activeElement === ta && Boolean(document.execCommand("copy"));
 		} catch {
 			copied = false;
 		}

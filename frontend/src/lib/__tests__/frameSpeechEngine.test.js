@@ -5,20 +5,21 @@ import {
 } from '../../runtime/speech.js'
 import { makeCapabilities } from '../../runtime/capabilities.js'
 import { synthesizeSpeech } from '../speech/speechProviderRuntime.js'
-import { browserSpeechEngine, releaseBrowserSpeechEngine } from '../speech/pocketTtsEngine.js'
+import { browserSpeechEngine, releaseBrowserSpeechEngine } from '../speech/speechWorkerEngine.js'
 import {
   DEFAULT_SPEECH_MODEL_ID, speechModel, speechModelPackages,
 } from '../speech/speechModels.js'
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const MANIFEST = Object.freeze({
-  assetBytes: { tokenizer: 4, model: 4, voice: 4 },
+  runtime: { id: 'phonon', worker: '/speech/phonon-tts-worker.js', wasm: '/speech/phonon-tts-simd.wasm' },
+  assetBytes: { tokenizer: 4, config: 4, model: 4, voice: 4 },
   temperature: 0.3,
-  clonedVoiceSamples: null,
 })
 
 let workers
 let fetches
+let fetchedUrls
 let saved
 
 // The speech worker's protocol, answered at once. A `generate` whose text is
@@ -96,10 +97,12 @@ async function until(condition) {
 beforeEach(() => {
   workers = []
   fetches = 0
+  fetchedUrls = []
   saved = { Worker: globalThis.Worker, fetch: globalThis.fetch, location: globalThis.location }
   globalThis.Worker = FakeWorker
-  globalThis.fetch = async () => {
+  globalThis.fetch = async (url) => {
     fetches += 1
+    fetchedUrls.push(String(url))
     return { ok: true, async text() { return '// speech worker' } }
   }
   globalThis.location = { href: 'https://app.mobius.test/' }
@@ -130,19 +133,13 @@ test('a second session for the same model reuses the loaded engine', async () =>
   assert.deepEqual(second.events.boundary, [{ segmentIndex: 0, kind: 'paragraph', pauseAfterMs: 0 }])
 })
 
-test('a different model or a re-recorded voice replaces the idle engine', async () => {
+test('a different model replaces the idle engine', async () => {
   await speak({ text: 'One.', modelId: 'alba' }).session.result
   await speak({ text: 'Two.', modelId: 'other' }).session.result
   assert.equal(workers.length, 2)
   assert.equal(workers[0].terminated, true, 'the previous model is freed')
-
-  const voice = (value) => ({ ...MANIFEST, clonedVoiceSamples: new Float32Array([value, value]) })
-  await speak({ text: 'Mine.', modelId: 'clone' }, { manifest: voice(0.5) }).session.result
-  await speak({ text: 'Mine.', modelId: 'clone' }, { manifest: voice(0.5) }).session.result
-  assert.equal(workers.length, 3, 'the same recording reuses its engine')
-  await speak({ text: 'Mine.', modelId: 'clone' }, { manifest: voice(0.25) }).session.result
-  assert.equal(workers.length, 4)
-  assert.equal(workers[2].terminated, true)
+  const start = workers[1].messages.find(({ type }) => type === 'load-start')
+  assert.equal('clonedVoiceSamples' in start, false, 'no recorded voice reaches the worker')
 })
 
 test('a parked engine is released after an idle delay unless reused', async (t) => {
@@ -431,4 +428,30 @@ test('an app that stops declaring speech keeps no engine, even one still speakin
   assert.equal(workers.length, 4)
   assert.equal(workers[3].terminated, false)
   host.capabilities._destroy()
+})
+
+test('a model starts the speech worker with its own binary', async () => {
+  await speak({ text: 'One.', modelId: 'pocket-tts-english-george' }).session.result
+  assert.deepEqual(fetchedUrls, ['/speech/phonon-tts-worker.js'])
+  const start = workers[0].messages.find(({ type }) => type === 'load-start')
+  assert.equal(start.wasmUrl, 'https://app.mobius.test/speech/phonon-tts-simd.wasm')
+  assert.deepEqual(start.assetBytes, MANIFEST.assetBytes)
+})
+
+test('cancelling a sentence stops generation and keeps the engine for the next one', async () => {
+  const first = speak({ text: 'hold', modelId: 'pocket-tts-english-george' })
+  await until(() => workers[0]?.held)
+  first.session.cancel()
+  await assert.rejects(first.session.result, { name: 'AbortError' })
+  assert.equal(workers[0].messages.at(-1).type, 'cancel-generate')
+  await speak({ text: 'Next.', modelId: 'pocket-tts-english-george' }).session.result
+  assert.equal(workers.length, 1)
+})
+
+test('a model naming an engine this frame does not know fails without starting a worker', async () => {
+  const unknown = { ...MANIFEST, runtime: { id: 'future-engine' } }
+  const { session } = speak({ text: 'One.', modelId: 'future' }, { manifest: unknown })
+  await assert.rejects(session.result, (error) => error.code === 'engine_missing')
+  assert.equal(workers.length, 0)
+  assert.equal(fetches, 0)
 })

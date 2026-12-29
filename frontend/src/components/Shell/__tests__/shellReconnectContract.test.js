@@ -57,6 +57,19 @@ test('an aborted reconnect cannot commit late list data over a newer projection'
   } finally { client.clear() }
 })
 
+for (const kind of ['chats', 'apps']) {
+  test(`${kind}: a reconnect reads the list without AbortSignal.any, which iOS has only from 17.4`, async t => {
+    const { any } = AbortSignal
+    t.after(() => { AbortSignal.any = any })
+    AbortSignal.any = undefined
+    const client = new QueryClient()
+    t.after(() => client.clear())
+    const fresh = freshReader(t, client, async () => [{ id: 1 }], kind)
+    await fresh({ signal: new AbortController().signal })
+    assert.deepEqual(client.getQueryData([kind]).map(row => row.id), [1])
+  })
+}
+
 test('abort during query cancellation cannot start an obsolete replacement read', async t => {
   const controller = new AbortController()
   let finishCancel, fetches = 0

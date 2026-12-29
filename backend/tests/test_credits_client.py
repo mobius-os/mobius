@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from app import app_consent, credits_client, credits_confirmations, deps, models
 from app.auth import create_access_token, create_agent_token, create_app_token
-from app.browser_access import BrowserLineage, redeem_invitation
+from app.browser_access import BrowserLineage, renew_session
 from app.config import get_settings
 from tests.browser_access_fixtures import link_grant
 
@@ -1271,8 +1271,8 @@ OWNER_PRIVATE_ROUTES = [
 
 def _guest_lineage(db):
   owner = db.query(models.Owner).first()
-  grant, invitation = link_grant(db, owner, "Guest")
-  _secret, session, _grant, _owner = redeem_invitation(db, invitation)
+  grant, secret = link_grant(db, owner, "Guest")
+  _grant, session, _owner = renew_session(db, secret)
   return BrowserLineage(grant.id, session.id)
 
 

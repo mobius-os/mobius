@@ -597,6 +597,25 @@ export function createDeviceAssetCacheProvider({
   }
 }
 
+/**
+ * Free what a shared partition holds beyond `keepKeys`: packages no longer in
+ * its owner's catalogue, which nothing can read or remove any more.
+ */
+export async function retainDeviceAssetPackages(partitionId, keepKeys, {
+  cacheStorage = globalThis.caches, origin = globalThis.location?.origin,
+} = {}) {
+  const name = cacheName(partitionId)
+  if (!origin || !cacheStorage?.keys || !(await cacheStorage.keys()).includes(name)) return 0
+  const cache = await cacheStorage.open(name)
+  const keep = [...keepKeys].map((key) => packagePrefix(origin, partitionId, { key }))
+  const root = `${origin}/.mobius/device-assets/${pathSegment(partitionId)}/`
+  const retired = (await cache.keys()).filter(({ url }) => (
+    url.startsWith(root) && !keep.some((prefix) => url.startsWith(prefix))
+  ))
+  await Promise.all(retired.map((request) => cache.delete(request)))
+  return retired.length
+}
+
 export async function purgeDeviceAssetCache(appId, cacheStorage = globalThis.caches) {
   if (!Number.isSafeInteger(Number(appId)) || Number(appId) < 1 || !cacheStorage?.delete) {
     return false

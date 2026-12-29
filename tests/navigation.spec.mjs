@@ -410,10 +410,7 @@ async function dispatchDrawerPointerGesture(page, {
 /** Close the modal drawer via the SCRIM — its canonical pointerdown-dismiss
  *  (Drawer.handleOverlayPointerDown → onClose). The drawer has no dedicated close
  *  control by owner decision; the exits are the scrim tap, the brand toggle, and
- *  Back. CONTRACT: the brand toggle cannot close a MODAL drawer from a test — Shell
- *  renders the header `inert` while the modal drawer is open
- *  (`inert={modalDrawerOpen}` in Shell.jsx), so a real click on the toggle never
- *  lands (it times out). That inert bar is exactly why the removed ✕ button existed.
+ *  Back.
  *  The scrim stays hit-testable while open, so close through it (matches test 22).
  *  Do NOT rewire this back to a toggle click. */
 async function closeDrawerButton(page) {
@@ -824,7 +821,7 @@ test.describe('Touch navigation', () => {
       .toBe(NAV_CHATS[1].id)
     await expect(drawer).not.toHaveClass(/drawer--open/)
     await expect(drawer).not.toHaveClass(/drawer--locked/)
-    await expect(page.locator('.shell__content')).not.toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__content')).not.toHaveAttribute('aria-hidden', 'true')
     await expect.poll(() => page.evaluate(() => ({
       held: document.querySelector('.shell__chat-view--held')?.dataset.chatId,
       staging: document.querySelector('.shell__chat-view--staging')?.dataset.chatId,
@@ -1424,11 +1421,11 @@ test.describe('Touch navigation', () => {
     // The old chat may already be parked rather than held after first paint;
     // neither state may accept a late focus callback.
     const coveredOldChat = page.locator(`.shell__chat-view[data-chat-id="${oldId}"]`)
-    await expect(coveredOldChat).toHaveAttribute('inert', '')
     await expect(coveredOldChat).toHaveAttribute('aria-hidden', 'true')
     // Model a focus callback that was queued by the outgoing ChatView before
-    // the presentation committed. Native inertness must reject it even if the
-    // callback itself has escaped React's request cleanup.
+    // the presentation committed. The browser must reject it, since the covered
+    // chat's contents are skipped, even if the callback itself has escaped
+    // React's request cleanup.
     await coveredOldChat.locator('.chat__editor-content')
       .evaluate(textarea => textarea.focus({ preventScroll: true }))
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => (
@@ -2003,7 +2000,7 @@ test.describe('Desktop sidebar navigation', () => {
     await expect(toggle).toHaveAttribute('aria-expanded', 'true')
     await expect(sidebar).toBeVisible()
     await expect(page.locator('.drawer-overlay')).toHaveCount(0)
-    await expect(page.locator('.shell__content')).not.toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__content')).not.toHaveAttribute('aria-hidden', 'true')
 
     const geometry = await page.evaluate(() => {
       const drawerElement = document.querySelector('#navigation-drawer')
@@ -2088,7 +2085,7 @@ test.describe('Desktop sidebar navigation', () => {
     await page.setViewportSize({ width: 1280, height: 800 })
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')
     await expect(page.locator('.drawer-overlay')).toHaveCount(0)
-    await expect(page.locator('.shell__content')).not.toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__content')).not.toHaveAttribute('aria-hidden', 'true')
     await expect.poll(() => page.evaluate(() => history.state?.kind)).not.toBe('drawer')
   })
 
@@ -2118,12 +2115,12 @@ test.describe('Desktop sidebar navigation', () => {
     // Desktop mode is requested, but the still-open mobile sentinel retains its
     // complete modal boundary until the traversal is allowed to finish.
     await expect(page.locator('.drawer-overlay')).toBeVisible()
-    await expect(page.locator('.shell__content')).toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__content')).toHaveAttribute('aria-hidden', 'true')
 
     await page.evaluate(() => window.__releaseBreakpointBack())
     await expect(page.locator('.drawer.drawer--persistent')).toBeVisible()
     await expect(page.locator('.drawer-overlay')).toHaveCount(0)
-    await expect(page.locator('.shell__content')).not.toHaveAttribute('inert', '')
+    await expect(page.locator('.shell__content')).not.toHaveAttribute('aria-hidden', 'true')
     await expect.poll(() => page.evaluate(() => history.state?.__mobiusNav)).toBe(true)
 
     // Scope to the sidebar landmark: builder mode (the default view-mode) opens
@@ -2213,7 +2210,7 @@ test.describe('Drawer touch lifecycle', () => {
     const drawer = page.locator('#navigation-drawer')
     await expect(drawer).toHaveClass(/drawer--persistent/)
     await expect(drawer).not.toHaveClass(/drawer--locked/)
-    await expect(drawer).not.toHaveAttribute('inert', '')
+    await expect(drawer).toHaveAttribute('aria-hidden', 'false')
 
     const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
     const beta = navigation.getByRole('button', { name: NAV_CHATS[1].title, exact: true })
@@ -2853,14 +2850,21 @@ test.describe('Drawer close paths converge through handleBack', () => {
     const contract = await page.evaluate(() => {
       const overlay = getComputedStyle(document.querySelector('.drawer-overlay'))
       const drawer = getComputedStyle(document.querySelector('.drawer'))
-      const content = getComputedStyle(document.querySelector('.shell__content'))
+      const page = document.querySelector('.shell__content')
+      // Stands in for an open app: the frame is what a touch must not reach.
+      const app = page.appendChild(document.createElement('iframe'))
+      const frame = getComputedStyle(app)
+      const { pointerEvents: framePointerEvents, touchAction: frameTouchAction } = frame
+      app.remove()
       return {
         overlayTouchAction: overlay.touchAction,
         overlayOverscroll: overlay.overscrollBehavior,
         drawerTouchAction: drawer.touchAction,
         drawerOverscroll: drawer.overscrollBehavior,
-        contentPointerEvents: content.pointerEvents,
-        contentTouchAction: content.touchAction,
+        contentOverscroll: getComputedStyle(page).overscrollBehavior,
+        outsideTarget: document.elementFromPoint(400, 300)?.classList.contains('drawer-overlay'),
+        framePointerEvents,
+        frameTouchAction,
       }
     })
     expect(contract).toEqual({
@@ -2868,8 +2872,10 @@ test.describe('Drawer close paths converge through handleBack', () => {
       overlayOverscroll: 'none',
       drawerTouchAction: 'pan-y pinch-zoom',
       drawerOverscroll: 'contain',
-      contentPointerEvents: 'none',
-      contentTouchAction: 'none',
+      contentOverscroll: 'none',
+      outsideTarget: true,
+      framePointerEvents: 'none',
+      frameTouchAction: 'none',
     })
   })
 
@@ -2943,8 +2949,8 @@ test.describe('Drawer close paths converge through handleBack', () => {
       .toHaveAttribute('aria-expanded', 'false')
     expect(await page.locator('.drawer').evaluate((drawer) => ({
       inlineTransform: drawer.style.transform,
-      inert: drawer.inert,
-    }))).toEqual({ inlineTransform: '', inert: true })
+      hidden: drawer.ariaHidden,
+    }))).toEqual({ inlineTransform: '', hidden: 'true' })
   })
 
   test('22d. Interrupted drawer swipe cannot strand an inert panel onscreen', async ({ page }) => {
@@ -2969,8 +2975,8 @@ test.describe('Drawer close paths converge through handleBack', () => {
       .toHaveAttribute('aria-expanded', 'false')
     expect(await page.locator('.drawer').evaluate((drawer) => ({
       inlineTransform: drawer.style.transform,
-      inert: drawer.inert,
-    }))).toEqual({ inlineTransform: '', inert: true })
+      hidden: drawer.ariaHidden,
+    }))).toEqual({ inlineTransform: '', hidden: 'true' })
     await expect.poll(() => page.locator('.drawer').evaluate(
       (drawer) => new DOMMatrixReadOnly(getComputedStyle(drawer).transform).m41,
     )).toBeLessThanOrEqual(-359)
@@ -3009,6 +3015,8 @@ test.describe('Drawer close paths converge through handleBack', () => {
         shieldPointerEvents: getComputedStyle(shield).pointerEvents,
         shieldRect: shield.getBoundingClientRect().toJSON(),
         uncoveredTarget: document.elementFromPoint(400, 300)?.className || null,
+        // A quick second tap where a row still shows must not press it.
+        panelTarget: document.elementFromPoint(10, 300)?.className || null,
       }
     })
     expect(closing.overlayPointerEvents).toBe('none')
@@ -3017,6 +3025,7 @@ test.describe('Drawer close paths converge through handleBack', () => {
       expect(closing.shieldRect.right).toBeLessThanOrEqual(360)
       expect(closing.uncoveredTarget).not.toContain('drawer-overlay')
       expect(closing.uncoveredTarget).not.toContain('drawer-close-shield')
+      if (closing.shieldRect.right > 20) expect(closing.panelTarget).toContain('drawer-close-shield')
     }
     await expect.poll(() => page.locator('.drawer').evaluate(
       (drawer) => new DOMMatrixReadOnly(getComputedStyle(drawer).transform).m41,
