@@ -1,21 +1,23 @@
 /* Settings → Shared folders as one row, like an AI provider: a count and what needs you; the row opens the page. */
 import { Folder } from '@openai/apps-sdk-ui/components/Icon'
 import { isSharedBrowserAuth } from '../../api/client.js'
+import useSavedRow from '../../hooks/useSavedRow.js'
 import useSharedFolders from '../../hooks/useSharedFolders.js'
 import useOtherDeviceFolders from './useOtherDeviceFolders.js'
 import { folderCount, needsYouCount } from './sharedFolderLabels.js'
 import './SharedFoldersSection.css'
 
-function summaryOf(state, devices) {
-  if (state.status === 'restart') {
-    return { title: 'Shared folders are off', detail: 'Restart Möbius to turn them on' }
+function summaryOf({ here, elsewhere, devices }) {
+  if (elsewhere === null) {
+    return {
+      title: here ? `${folderCount(here)} on this browser` : 'No folders on this browser',
+      detail: 'Other browsers couldn’t be checked',
+    }
   }
-  const here = state.folders.length
-  const elsewhere = devices.reduce((total, device) => total + device.folders.length, 0)
   if (here + elsewhere === 0) {
     return { title: 'No folders shared', detail: 'Let agents use files on your devices' }
   }
-  const browsers = devices.length + (here ? 1 : 0)
+  const browsers = devices + (here ? 1 : 0)
   return {
     title: `${folderCount(here + elsewhere)} on ${browsers} browser${browsers === 1 ? '' : 's'}`,
     detail: `${here} on this browser · ${elsewhere} on other browsers`,
@@ -51,12 +53,27 @@ export default function SharedFoldersSummary({ onOpen }) {
 
 function Summary({ onOpen }) {
   const state = useSharedFolders()
-  const { devices, loaded } = useOtherDeviceFolders(state.folders)
-  const needsYou = needsYouCount(state.folders)
-  // The counts come from this browser and from the server; say nothing until
-  // both have answered, so the text appears once, final, instead of recounting.
-  if (state.status === 'loading' || !loaded) return <SummarySkeleton />
-  const { title, detail } = summaryOf(state, devices)
+  const { devices, loaded, answered } = useOtherDeviceFolders(state.folders)
+  // The counts come from this browser and from the server; until both have
+  // settled the row keeps what it last said, or says nothing, so the text
+  // never recounts from a half answer. A failed server read keeps the saved
+  // figures for the other browsers, or says they could not be checked.
+  const off = state.status === 'restart'
+  const live = state.status === 'loading' || !loaded || off ? null : {
+    here: state.folders.length,
+    elsewhere: devices.reduce((total, device) => total + device.folders.length, 0),
+    devices: devices.length,
+    needsYou: needsYouCount(state.folders),
+  }
+  const saved = useSavedRow('shared-folders', answered ? live : null)
+  const row = live && !answered
+    ? { ...live, elsewhere: saved?.elsewhere ?? null, devices: saved?.devices }
+    : live || saved
+  if (!off && !row) return <SummarySkeleton />
+  const { title, detail } = off
+    ? { title: 'Shared folders are off', detail: 'Restart Möbius to turn them on' }
+    : summaryOf(row)
+  const needsYou = off ? needsYouCount(state.folders) : row.needsYou
   return (
     <section className="settings-group shared-folders-summary" aria-labelledby="settings-shared-folders-title">
       <div className="settings-group__head">
