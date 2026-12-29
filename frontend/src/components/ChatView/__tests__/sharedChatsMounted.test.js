@@ -327,11 +327,14 @@ test('the sidebar row menu opens the same sheet over the window', { skip }, asyn
 })
 
 // Each queued row: whose it is and which controls it offers this viewer.
-const queuedRows = page => page.locator('.queued__row').evaluateAll(rows => rows.map(row => ({
-  author: row.querySelector('.queued__author')?.textContent || '',
-  edit: !!row.querySelector('[aria-label="Edit queued message"]'),
-  cancel: !!row.querySelector('[aria-label="Cancel queued message"]'),
-})))
+const queuedRows = async page => {
+  await page.locator('.queued__hdr').click()
+  return page.locator('.queued__row').evaluateAll(rows => rows.map(row => ({
+    author: row.querySelector('.queued__author')?.textContent || '',
+    edit: !!row.querySelector('[aria-label="Edit queued message"]'),
+    cancel: !!row.querySelector('[aria-label="Cancel queued message"]'),
+  })))
+}
 
 const bubbles = page => page.evaluate(() => [...document.querySelectorAll('[data-chat-id="trip"] .chat__msg--user, .chat-embed .chat__msg--user')].map(row => ({
   author: row.querySelector('.chat__author')?.textContent || '',
