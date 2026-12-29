@@ -7938,7 +7938,7 @@ export default function ChatView({
                   {resumeNudgeShown && (
                     <button
                       type="button"
-                      className="chat__resume-nudge"
+                      className="chat__question-nudge chat__resume-nudge"
                       {...composerAdjacentActionProps(revealConversationTail, {
                         activateOnTouchEnd: true,
                       })}

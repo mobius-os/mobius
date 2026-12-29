@@ -209,20 +209,20 @@ test('ChatView routes both offscreen attention nudges through the controller', (
     'the question nudge reveals the card from its top through the scroll controller',
   )
   assert.match(
-    openingTagWithClass(chatView, 'chat__resume-nudge'),
+    openingTagWithClass(chatView, 'chat__question-nudge chat__resume-nudge'),
     /revealConversationTail/,
     'the resume nudge routes through the scroll controller',
   )
   assert.doesNotMatch(chatView, /scrollIntoView/,
     'nearest-element scrolling can strand either primary action behind the composer')
-  assert.match(css, /\.chat__resume-nudge/,
-    'the resume nudge reuses the question-nudge visual style')
+  assert.doesNotMatch(css, /\.chat__resume-nudge[^{}]*\{/,
+    'the resume nudge is drawn as the question nudge, with no look of its own')
 })
 
 test('floating composer controls share the keyboard-safe activation contract', () => {
   const controls = [
     ['chat__question-nudge', /revealPendingQuestion\(pendingQuestionEl\)/],
-    ['chat__resume-nudge', /revealConversationTail/],
+    ['chat__question-nudge chat__resume-nudge', /revealConversationTail/],
     ['chat__jump-latest', /followLatest/],
   ]
   for (const [className, action] of controls) {
@@ -240,7 +240,7 @@ test('viewport-derived nudges never participate in footer geometry', () => {
   const layer = sliceElement(chatView, '<div className="chat__offscreen-nudges">')
   assert.match(layer, /className="chat__question-nudge"/,
     'the question cue belongs to the geometry-neutral layer')
-  assert.match(layer, /className="chat__resume-nudge"/,
+  assert.match(layer, /className="chat__question-nudge chat__resume-nudge"/,
     'the resume cue shares the same geometry owner')
 
   const layerCss = css.match(/\.chat__offscreen-nudges\s*\{[\s\S]*?\}/)?.[0] ?? ''
@@ -261,7 +261,7 @@ test('viewport-derived nudges never participate in footer geometry', () => {
   )
 
   const nudgeCss = css.match(
-    /\.chat__question-nudge,\s*\n\.chat__resume-nudge\s*\{[\s\S]*?\}/,
+    /\n\.chat__question-nudge\s*\{[\s\S]*?\}/,
   )?.[0] ?? ''
   assert.match(nudgeCss, /margin:\s*0 auto/,
     'the absolute lane, not a flow margin, owns nudge placement')
