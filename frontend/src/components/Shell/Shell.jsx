@@ -5841,6 +5841,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               // actually interactive; browser contracts must not accidentally
               // target a retained hidden world or an in-flight handoff layer.
               data-chat-surface={surfaceVisible && role === 'active' ? 'painted' : undefined}
+              // Dims this chat's foot while another pane is selected (workspace.css).
+              data-pane-unselected={paned && paneId !== workspace.focusedPaneId ? '' : undefined}
               className={paned
                 ? `shell__view shell__view--paned shell__chat-view${handoffClass}`
                 : `shell__view shell__chat-view ${fullBleed ? 'shell__view--active' : ''}${handoffClass}`}

@@ -795,6 +795,45 @@ test.describe('Workspace panes (PR2 gate)', () => {
     await expect(otherStrip).toHaveClass(/workspace__strip--focused/)
   })
 
+  test('every pane shows its open tab, and only the selected chat keeps a bright composer', async ({ page }) => {
+    await boot(page, WIDE)
+    const a = await createTaggedChat(page, 'wpFocusA')
+    const b = await createTaggedChat(page, 'wpFocusB')
+    await mockApps(page, [])
+    await seedWorkspace(page, twoChatPanes(a.id, b.id))
+    await page.goto(`${BASE}/shell/?chat=${a.id}`, { waitUntil: 'domcontentloaded' })
+    await waitTiled(page)
+
+    const look = () => page.evaluate(([chatA, chatB]) => {
+      const pane = (paneId, chatId) => {
+        const tab = document.querySelector(`[data-pane-strip="${paneId}"] .shell__tab--active`)
+        const line = document.querySelector(`[data-tab-key="chat:${chatId}"] .chat__input-line`)
+        return {
+          fill: getComputedStyle(tab).backgroundColor,
+          width: tab.getBoundingClientRect().width,
+          composer: Number(getComputedStyle(line).opacity),
+        }
+      }
+      return { p0: pane('p0', chatA), p1: pane('p1', chatB) }
+    }, [a.id, b.id])
+    await expect(page.locator(`[data-tab-key="chat:${b.id}"] .chat__input-line`)).toBeVisible()
+
+    const first = await look()
+    expect(first.p1.fill, 'the other pane still shows which tab is open').not.toBe('rgba(0, 0, 0, 0)')
+    expect(first.p0.fill, 'the selected pane stands out').not.toBe(first.p1.fill)
+    expect(first.p0.composer).toBe(1)
+    expect(first.p1.composer).toBeLessThan(1)
+
+    await page.locator('[data-pane-strip="p1"] .shell__tab--active .shell__tab-open').click()
+    await expect.poll(async () => (await look()).p1.composer).toBe(1)
+    const second = await look()
+    expect(second.p0.composer).toBeLessThan(1)
+    expect(second.p1.fill).toBe(first.p0.fill)
+    expect(second.p0.fill).toBe(first.p1.fill)
+    expect(second.p0.width, 'selection never resizes a tab').toBe(first.p0.width)
+    expect(second.p1.width).toBe(first.p1.width)
+  })
+
 })
 
 /**
