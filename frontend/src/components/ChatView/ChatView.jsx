@@ -177,7 +177,8 @@ import {
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import {
-  noteChatTranscriptGone, noteChatTranscriptShown, noteChatViewStarted, noteChatViewStopped,
+  noteChatOpeningSettled, noteChatTranscriptGone, noteChatTranscriptShown, noteChatViewStarted,
+  noteChatViewStopped,
 } from '../../lib/chatOpenTiming.js'
 import {
   focusComposerElement,
@@ -6407,12 +6408,17 @@ export default function ChatView({
   // screen and a load error no retry is working on end that wait without a
   // transcript: the first message typed later, or a Retry, starts a new one.
   const timedView = !embedded && !hidden && !provisionalNewChat
-  const awaitingTranscript = timedView && !showEmpty && !(showLoadError && !activationRetrying)
+  const settledWithoutTranscript = timedView
+    && (showEmpty || (showLoadError && !activationRetrying))
+  const awaitingTranscript = timedView && !settledWithoutTranscript
   useEffect(() => {
     if (!awaitingTranscript) return undefined
     noteChatViewStarted(chatId)
     return () => noteChatViewStopped(chatId)
   }, [chatId, awaitingTranscript])
+  useEffect(() => {
+    if (settledWithoutTranscript) noteChatOpeningSettled(chatId)
+  }, [chatId, settledWithoutTranscript])
   // An empty chat or a load error replaces the transcript even while the
   // entry gate is open; neither is an opening that finished.
   const transcriptOnScreen = timedView && transcriptPaintable && !showEmpty && !showLoadError

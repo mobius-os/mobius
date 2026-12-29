@@ -218,6 +218,19 @@ export function createChatOpenTimer({
     },
 
     /**
+     * `chatId` settled on a screen that is not its transcript (the empty
+     * screen, or a load error no retry is working on), possibly without its
+     * view ever starting (a saved blank chat shows at once). Whatever was
+     * waiting to open it is over: a message or a Retry later starts afresh.
+     */
+    openingSettled(chatId) {
+      const id = String(chatId)
+      takeIntent(id)
+      bootChats.delete(id)
+      openings.delete(id)
+    },
+
+    /**
      * The view made `chatId`'s transcript visible. Measures to the end of the
      * frame that paints it, then reports the opening if it was slow.
      */
@@ -381,6 +394,10 @@ export function noteChatViewStarted(chatId) {
 
 export function noteChatViewStopped(chatId) {
   withTimer(timer => timer.viewStopped(chatId))
+}
+
+export function noteChatOpeningSettled(chatId) {
+  withTimer(timer => timer.openingSettled(chatId))
 }
 
 export function noteChatTranscriptShown(chatId, details) {

@@ -396,6 +396,7 @@ test('a chat that opens empty is not timed until its first message', () => {
   h.timer.viewStarted('blank')
   h.at(1300)
   h.timer.viewStopped('blank')
+  h.timer.openingSettled('blank')
   // The first message, sent 12 seconds later, shows at once.
   h.at(13_300)
   h.timer.viewStarted('blank')
@@ -409,6 +410,7 @@ test('a chat that opens empty is not timed until its first message', () => {
   restored.timer.viewStarted('empty')
   restored.at(800)
   restored.timer.viewStopped('empty')
+  restored.timer.openingSettled('empty')
   restored.at(20_000)
   restored.timer.viewStarted('empty')
   restored.timer.transcriptShown('empty')
@@ -494,4 +496,44 @@ test('a page hidden while it loaded does not report its restored chats', () => {
     h.paint(9500)
     assert.deepEqual(h.sent, [])
   }
+})
+
+test('a chat that shows its empty or error screen at once drops what was waiting to open it', () => {
+  // A saved blank chat paints its empty screen in the first frame, so its view
+  // never starts loading: the click that opened it must not time the first
+  // message sent later.
+  const h = booted()
+  h.at(1000)
+  h.timer.routeChanged('p1', 'blank')
+  h.timer.openingSettled('blank')
+  h.at(15_000)
+  h.timer.viewStarted('blank')
+  h.timer.transcriptShown('blank')
+  h.paint(15_016)
+  assert.deepEqual(h.sent, [])
+
+  // The same for a chat the page load restored onto its empty screen.
+  const restored = harness({ restored: ['blank'] })
+  restored.at(400)
+  restored.timer.openingSettled('blank')
+  restored.at(9000)
+  restored.timer.viewStarted('blank')
+  restored.timer.transcriptShown('blank')
+  restored.paint(9016)
+  assert.deepEqual(restored.sent, [])
+
+  // A load error ends the opening too; a slow Retry is timed from the Retry.
+  const failed = booted()
+  failed.at(1000)
+  failed.timer.routeChanged('p1', 'broken')
+  failed.timer.viewStarted('broken')
+  failed.at(1800)
+  failed.timer.viewStopped('broken')
+  failed.timer.openingSettled('broken')
+  failed.at(30_000)
+  failed.timer.viewStarted('broken')
+  failed.at(32_400)
+  failed.timer.transcriptShown('broken')
+  failed.paint(32_500)
+  assert.deepEqual(failed.sent.map(r => [r.chat_id, r.opened_by, r.shown_ms]), [['broken', 'pane', 2500]])
 })
