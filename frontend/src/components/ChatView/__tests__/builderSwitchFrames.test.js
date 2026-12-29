@@ -49,7 +49,7 @@ async function flip(page, world) {
         const last = [...painted.querySelectorAll('.chat__list .chat__msg')].at(-1)
         const state = JSON.stringify({
           rows: [...painted.querySelectorAll('.chat__foot-row, .chat__progress-rail, .queued')].map(row => row.textContent.trim()),
-          shown: painted.querySelector('.chat__scroll').checkVisibility({ checkVisibilityCSS: true }),
+          shown: painted.querySelector('.chat__scroll:not([aria-hidden="true"])')?.checkVisibility({ checkVisibilityCSS: true }) === true,
           stop: !!painted.querySelector('.chat__stop'),
           answerable: !!painted.querySelector('.qcard__submit:enabled'),
           last: last?.textContent,

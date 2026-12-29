@@ -2,7 +2,7 @@
 import { apiFetch } from '../api/client.js'
 import { fileExtension } from './workspaceFile.js'
 
-const RASTER_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'])
+export const RASTER_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'])
 const TOO_LARGE = 'This file is too large to open here. Ask the agent to work with it instead.'
 
 export async function readFileResponse(url, signal) {

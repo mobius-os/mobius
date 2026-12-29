@@ -10,8 +10,15 @@
 // recorded as the server projects it (`project_restart_records`): in the
 // record of the answers sent just before it, or, pressed alone, in its own. `?lose=1`: an answer is saved
 // but its response is lost, as a restart's drain loses it (`&withdrawn=1`:
-// not saved, its question withdrawn meanwhile). All content is
-// invented.
+// not saved, its question withdrawn meanwhile). An answer given while a turn
+// runs waits in the chat's queue, as on the server, until that turn ends and
+// its own starts. `?approval=1`: the reply asked for an approval instead;
+// `?waiting=1`: the chat is opened with that approval already given and
+// waiting. `window.server.changed()` announces that something else about the
+// chat changed (every reader reads it again), and `window.server.readDelay` is
+// how long a read of the chat takes, returning the chat as it was when asked;
+// `answerDelay` is how long after an answer's commit its response arrives.
+// All content is invented.
 // The turn's end and the answer's commit publish in the server's recorded
 // order (ownerFakeServer.js).
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
@@ -21,11 +28,17 @@ const CHAT = 'restart'
 const now = Date.now()
 const chat = { id: CHAT, title: 'Release notes', created_at: new Date(now - 3600000).toISOString(),
   updated_at: new Date(now - 60000).toISOString(), running: false, has_messages: true, provider: 'claude', model: null }
+// Another chat to go to and come back from.
+const other = { id: 'other', title: 'Other chat', created_at: chat.created_at, updated_at: new Date(now - 120000).toISOString(),
+  running: false, has_messages: true, provider: 'claude', model: null }
 const para = 'The changelog lists every merged change since the winter release, grouped by area, in short sentences. '
 const tone = { asking_run_id: 'a-ask', id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly' }, { id: '1', label: 'Formal' }] }
 const restartRequest = { asking_run_id: 'a-ask', id: 'r-restart', key: 'restart', kind: 'restart', revision: 1,
   prompt: 'Restart Möbius now to load the change?', options: [] }
+const publish = { asking_run_id: 'a-ask', id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+  prompt: 'Publish the release notes to the public site?', options: [
+    { id: '0', label: 'Publish', description: 'Post them now.' }, { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
 const messages = []
 for (let i = 0; i < 6; i += 1) {
   messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
@@ -35,7 +48,7 @@ messages.push({ role: 'user', id: 'u-ask', cid: 'c-ask', ts: now - 600000, conte
 messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: now - 580000, blocks: [
   { type: 'text', content: 'The notes are drafted. One thing is yours, below.' }] })
 
-const state = { open: params.get('restart') === '1' ? [tone, restartRequest] : [tone], site: 'a-ask', version: 1,
+const state = { open: params.get('approval') === '1' ? [publish] : params.get('restart') === '1' ? [tone, restartRequest] : [tone], queued: [], site: 'a-ask', version: 1,
   running: false, runId: null, reply: '', asked: [], down: false, pressed: null }
 const lose = params.get('lose') === '1'
 // `withdrawn=1` (with `lose`): the answers never commit; meanwhile the agent
@@ -83,13 +96,28 @@ window.turn = {
     state.reply += words
     send({ type: 'text', content: words, text_item_id: `t-${state.runId}` })
   },
+  // Whether this tab follows the running turn's stream.
+  attached: () => Boolean(live),
   ask(request) { state.asked.push({ ...request, asking_run_id: state.runId }) },
   // The turn ends in the server's order: the show step of what it asked,
-  // then its close, then done.
+  // then its close, then done. With an answer waiting, the close starts the
+  // answer's own turn (`a-answer`) in the same commit, and says so.
   end() {
     const stream = live
     live = null
     const runId = state.runId
+    if (state.queued.length) {
+      const [row] = state.queued
+      const { run_ended_ts: endedTs } = close()
+      state.queued = []
+      messages.push(row)
+      begin('a-answer')
+      system.send({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT })
+      stream?.enqueue(encode({ assistant_message_id: runId, type: 'queued_turn_starting', ts: row.ts, message: row }))
+      stream?.enqueue(encode({ assistant_message_id: runId, type: 'done', run_ended_ts: endedTs }))
+      stream?.close()
+      return
+    }
     if (state.reply) stream?.enqueue(encode({ assistant_message_id: runId, type: 'text_final', content: state.reply, text_item_id: `t-${runId}` }))
     let endedAt = Date.now()
     return replayTurnEnd({
@@ -107,6 +135,15 @@ window.turn = {
   },
 }
 
+if (params.get('waiting') === '1') {
+  begin('later-1')
+  state.open = []
+  state.version += 1
+  state.queued = [{ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '', ts: Date.now(),
+    cid: 'answered-before', owner_block_run_id: 'a-ask', owner_answers: [{ key: publish.key, kind: publish.kind, prompt: publish.prompt,
+      selected: ['Publish'], chosen: ['0'], asked: { id: publish.id, kind: publish.kind, prompt: publish.prompt, options: publish.options, asking_run_id: 'a-ask' } }] }]
+}
+
 window.server = {
   state,
   // The restart's drain: the running turn parks (its reply is final), and
@@ -119,6 +156,11 @@ window.server = {
     live = null
     system.drop()
   },
+  readDelay: 0,
+  answerDelay: 0,
+  // The chat changed: a saved copy of it no longer proves its own rows.
+  touch() { chat.updated_at = new Date().toISOString(); state.version += 1 },
+  changed: () => system.send({ type: 'chat_wait_changed', chatId: CHAT, chat_id: CHAT, source: 'timer' }),
   // How long a press takes to commit (ms): it is a request of its own.
   pressDelay: 0,
   up(resumeId = null) {
@@ -146,7 +188,7 @@ window.fetch = async (input, options = {}) => {
   return respond(async () => {
     if (state.down) throw new TypeError('Failed to fetch')
     return serve(path, method, options)
-  })
+  }, 20 + (path === `/api/chats/${CHAT}` ? window.server.readDelay : path.endsWith('/input-requests/answers') ? window.server.answerDelay : 0))
 }
 
 async function serve(path, method, options) {
@@ -179,8 +221,15 @@ async function serve(path, method, options) {
     if (state.open.length) {
       row.owner_unanswered = state.open.map(({ id, kind, prompt, options, asking_run_id }) => ({ id, kind, prompt, options, asking_run_id }))
     }
-    messages.push(row)
     state.version += 1
+    if (state.running) {
+      state.queued = [row]
+      system.send({ type: 'chat_owner_input_changed', chatId: CHAT, inputKind: null })
+      system.send({ type: 'chat_wait_changed', chatId: CHAT, chat_id: CHAT, source: 'owner_requests' })
+      return json({ status: 'queued', answer_turn: 'queued', message: row, requests: state.open,
+        block_run_id: state.site, requests_version: state.version }, 202)
+    }
+    messages.push(row)
     begin('a-answer')
     if (lose) {
       // Saved, and the turn started; the restart's drain cuts what the commit
@@ -212,12 +261,19 @@ async function serve(path, method, options) {
     ...chat, messages: served(), offset: 0, total: messages.length,
     run_id: state.running ? state.runId : null, run_status: state.running ? 'running' : null,
     runtime_revision: 10 + state.version * 2 + (state.running ? 0 : 1),
-    active_assistant_message_id: state.running ? state.runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+    active_assistant_message_id: state.running ? state.runId : null, goal: null, handoff: null, pending_messages: state.queued, pending_question_id: null,
     waits: [], background_helpers: [], owner_requests: state.open, owner_block_run_id: state.site,
     owner_requests_version: state.version,
   })
   if (path === '/api/events/system') return system.open()
-  if (path === '/api/chats') return json([chat])
+  if (path === '/api/chats') return json([chat, other])
+  if (path === '/api/chats/other' || path === '/api/chats/other/runtime') {
+    const messages = [{ role: 'user', id: 'o-u', cid: 'o-c', ts: now - 130000, content: 'Another question.' },
+      { role: 'assistant', id: 'o-a', ts: now - 125000, run_ended_ts: now - 120000, blocks: [{ type: 'text', content: 'Another reply.' }] }]
+    return json({ ...other, ...(path.endsWith('runtime') ? {} : { messages, offset: 0, total: 2 }), runtime_revision: 3, run_id: null, run_status: null,
+      active_assistant_message_id: null, goal: null, handoff: null, pending_messages: [], pending_question_id: null, waits: [], background_helpers: [],
+      owner_requests: [], owner_block_run_id: 'o-a', owner_requests_version: 1 })
+  }
   if (path === `/api/chats/${CHAT}`) return json(detail())
   if (path === `/api/chats/${CHAT}/runtime`) {
     const { messages: _m, offset: _o, total: _t, ...runtime } = detail()

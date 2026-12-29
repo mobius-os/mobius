@@ -831,6 +831,20 @@ _PREPARED_REPLACE = {"stage": "finish", "action": "replace", "target_sha": "2" *
 _IMAGE_PREVIEW = {"required_actions": ["image_rebuild"], "level": "image_rebuild"}
 
 
+@pytest.mark.parametrize("channel, named", [("main", True), ("stable", False)])
+def test_a_hosted_schedule_asks_the_account_service_only_on_main(monkeypatch, channel, named):
+  async def newest_main_image():
+    return {"build_sha": "a" * 40, "image_digest": "sha256:" + "b" * 64}
+
+  monkeypatch.setattr(runner.platform_activation, "deployment_kind", lambda: "railway")
+  monkeypatch.setattr(runner.platform_update, "followed_channel", lambda: channel)
+  monkeypatch.setattr(runner.deployment_control, "latest_official_release", newest_main_image)
+
+  target = asyncio.run(runner._release_target())
+
+  assert target == (("a" * 40, "sha256:" + "b" * 64) if named else (None, None))
+
+
 @pytest.mark.parametrize("failure", ["release", "preview"])
 @pytest.mark.parametrize("expired", [False, True])
 def test_prepared_agent_read_failures_respect_the_original_wait(world, monkeypatch, failure, expired):

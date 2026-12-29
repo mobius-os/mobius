@@ -1,6 +1,6 @@
 /* The chat's open owner requests as one block in the conversation, and the read-only record of it an answer leaves where it was asked. */
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUpRight, ChevronDown, Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
@@ -969,9 +969,10 @@ export function SecretEntry({ chatId, entry, onDone }) {
  * marked, the typed reply in its box, the files under it). The rest of the
  * block is not drawn here; each unanswered question keeps its one trace at the
  * reply that first asked it. `answers` and `attachments` are a hidden request
- * continuation's `owner_answers` and `attachments`.
+ * continuation's `owner_answers` and `attachments`. Memoized: a chat with many
+ * answers holds many of these, and the chat renders on every written word.
  */
-export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav }) {
+export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav }) {
   const baseId = useId()
   const selectionRef = useRef(null)
   const details = useChecklistDetails(chatId)
@@ -1024,7 +1025,7 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
       )}
     </section>
   )
-}
+})
 
 const TRACE_KIND_NAMES = { approval: 'Approval', restart: 'Restart', secret: 'Secure input' }
 
@@ -1059,6 +1060,10 @@ export function MessageApprovalRecord({ chatId, rowKey, answers }) {
   )
 }
 
+// The chat collects these per render; only what they say counts.
+const sameAsked = (a, b) => a === b || (a?.length === b?.length
+  && a.every((item, i) => item.id === b[i].id && item.kind === b[i].kind && item.prompt === b[i].prompt))
+
 /**
  * The quiet, read-only mark a question leaves at the reply that first asked
  * it, once its open block is no longer drawn there: one short line per prompt
@@ -1068,7 +1073,7 @@ export function MessageApprovalRecord({ chatId, rowKey, answers }) {
  * `asked` is a list of askedItem values; `rowKey` keys it among the
  * transcript's rows.
  */
-export function AsideTrace({ chatId, rowKey, asked }) {
+export const AsideTrace = memo(function AsideTrace({ chatId, rowKey, asked }) {
   const [open, setOpen] = useDisclosureState(chatId, rowKey)
   const detailId = useId()
   if (!asked?.length) return null
@@ -1095,4 +1100,5 @@ export function AsideTrace({ chatId, rowKey, asked }) {
       </div>
     </li>
   )
-}
+}, (before, after) => before.chatId === after.chatId && before.rowKey === after.rowKey
+  && sameAsked(before.asked, after.asked))

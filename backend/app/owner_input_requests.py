@@ -248,7 +248,11 @@ def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
 
 # What a GitHub approval says it will send or allow, in the platform's own
 # labels (routes/contribution_owner_grants), whenever it was asked.
-_SENDS_RE = re.compile(r"^(Asking|Note, exactly as posted|Test files added): ", re.MULTILINE)
+_SENDS_RE = re.compile(
+  r"^(Asking|Note, exactly as posted|Review, exactly as posted|Test files added|Screenshots added|Commits pushed"
+  r"|(?:Comment|Reply in review thread \d+|Description), (?:exactly as posted|as posted with screenshot links)"
+  r"|Title, exactly as posted): ",
+  re.MULTILINE)
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:

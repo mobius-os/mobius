@@ -229,6 +229,8 @@
   outline-offset: 2px;
 }
 
+.apps-directory__card-main[data-menu-open] { background: var(--surface); }
+
 .apps-directory__card-main:active {
   transform: scale(0.96);
 }

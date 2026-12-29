@@ -967,6 +967,58 @@ def test_deadline_runs_a_final_check_and_preserves_its_actual_outcome(
   assert db.get(models.ChatWait, row.id).status == expected
 
 
+@pytest.mark.parametrize('kind', ['command', 'timer'])
+def test_a_check_never_uses_the_database_on_the_event_loop(
+  client, owner_token, db, monkeypatch, kind,
+):
+  """Checks run all day. Their commits waited for the disk or for another
+  writer on the event loop, which froze every open page for seconds."""
+  from sqlalchemy import event
+
+  from app.database import engine
+
+  row = _command_wait(db, chat_id=_owner_chat(client, owner_token), description='check', command='echo ready')
+  row.kind = kind
+  row.due_at = now_naive_utc()
+  db.commit()
+  on_loop = []
+
+  def record(_conn, _cursor, statement, *_rest):
+    try:
+      asyncio.get_running_loop()
+    except RuntimeError:
+      return
+    on_loop.append(statement)
+
+  monkeypatch.setattr(chat_waits_mod, '_broadcast_changed', lambda _chat_id: None)
+  event.listen(engine, 'before_cursor_execute', record)
+  try:
+    assert asyncio.run(chat_waits_mod._check_one(row.id)) is True
+  finally:
+    event.remove(engine, 'before_cursor_execute', record)
+
+  assert on_loop == []
+  db.expire_all()
+  assert db.get(models.ChatWait, row.id).status == 'met'
+
+
+def test_a_wait_cancelled_while_its_check_runs_stays_cancelled(
+  client, owner_token, db, monkeypatch,
+):
+  row = _command_wait(db, chat_id=_owner_chat(client, owner_token), description='check', command='probe')
+
+  async def cancelled_meanwhile(_command, *, wait_id=None):
+    db.get(models.ChatWait, row.id).status = 'cancelled'
+    db.commit()
+    return 0, 'ready'
+
+  monkeypatch.setattr(chat_waits_mod, '_run_check', cancelled_meanwhile)
+
+  assert asyncio.run(chat_waits_mod._check_one(row.id)) is False
+  db.expire_all()
+  assert (db.get(models.ChatWait, row.id).status, row.checks_count or 0) == ('cancelled', 0)
+
+
 def test_broken_command_wait_wakes_with_diagnostic_instead_of_rotting(
   client, owner_token, db, monkeypatch,
 ):

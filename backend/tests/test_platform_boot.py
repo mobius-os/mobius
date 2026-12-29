@@ -307,14 +307,42 @@ def test_a_broken_identity_broker_is_never_blamed_on_the_commit(tmp_path):
   ) == ("baked", ["admit"])
 
 
-def test_entrypoint_reports_ready_only_for_the_served_platform():
+def _boot_reports_ready(tmp_path, *, answers, use_platform=1) -> bool:
+  """Run the entrypoint's real health probe against a server that answers only
+  ``answers``; whether it told the boot record that this start succeeded."""
   script = (
     Path(__file__).resolve().parents[1] / "scripts" / "entrypoint.sh"
   ).read_text(encoding="utf-8")
   probe = script[script.index('_health_url="http://127.0.0.1'):]
-  probe = probe[:probe.index(") &\n")]
-  assert probe.index('until curl -sf "$_health_url"') < probe.index("_platform_boot ready")
-  assert 'if [ "$_use_platform" -eq 1 ]; then\n    _platform_boot ready' in probe
+  probe = probe[:probe.index("\n) &\n") + 3]
+  polls = tmp_path / "polls"
+  harness = f"""
+curl() {{ for _url in "$@"; do :; done; case "$_url" in {answers}) true ;; *) false ;; esac; }}
+cron() {{ :; }}
+# Stands in for waiting: a server that is still not ready after 20 polls never is.
+sleep() {{ echo >> '{polls}'; [ "$(wc -l < '{polls}')" -lt 20 ] || exit 0; }}
+_platform_boot() {{ echo "$1" >> '{tmp_path}/calls'; }}
+_public_port=1
+_use_platform={use_platform}
+{probe}
+"""
+  subprocess.run(["sh", "-c", harness], capture_output=True, text=True, check=True)
+  calls = tmp_path / "calls"
+  return calls.exists() and calls.read_text().split() == ["ready"]
+
+
+def test_a_start_counts_as_good_only_once_chats_can_run(tmp_path):
+  """/api/health still answers after a failed database update. Taking that for
+  a good start forgot every failed one, so boot never went back a version."""
+  assert not _boot_reports_ready(tmp_path, answers="*/api/health")
+
+
+def test_entrypoint_reports_ready_only_for_the_served_platform(tmp_path):
+  (tmp_path / "platform").mkdir()
+  (tmp_path / "built-in").mkdir()
+  both = "*/api/health|*/api/ready"
+  assert _boot_reports_ready(tmp_path / "platform", answers=both)
+  assert not _boot_reports_ready(tmp_path / "built-in", answers=both, use_platform=0)
 
 
 def test_entrypoint_counts_the_boot_once_its_serve_choice_is_final():

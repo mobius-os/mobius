@@ -2032,6 +2032,19 @@ activation read reconciles beneath it as for any reopened chat. A chat that
 goes off screen closes its panels, options menu, helper preview and picture: a
 modal panel left open there would keep the header and the drawer inert.
 
+A kept chat is hidden with `content-visibility: hidden` and an empty clip, and
+the page behind the open drawer is kept out of reach by the drawer's scrim,
+`aria-hidden` and `useKeyboardBarrier`. A transcript still finding its place has
+the clip, `aria-hidden` and the barrier, because it must keep its layout. None
+of them is a property its elements inherit (`visibility`, `pointer-events`,
+`user-select`, `inert`): toggling one of those on the page or a transcript
+restyles every element of every open chat in the first frame of the very gesture
+it serves. The barrier sets `inert` only once Tab is pressed. The browser skips
+the contents of a chat hidden this way, so observers in it report everything as
+out of view: code that acts on such a report ignores it while
+`ChatSurfaceHiddenContext` is true and measures again on return
+(`useViewReports`, `useOffscreenNudge`).
+
 A chat open in both Standard and Builder has a `ChatView` mounted in each, and
 the hidden one is not updated. On a switch the copy leaving hands over what only
 it knows (its live frame, running state and queue) in layout cleanups, and the

@@ -17,8 +17,13 @@ export function connectedProvidersFirst(rows, configuredProviders) {
   return [...connected, ...disconnected]
 }
 
+/** The providers that run background tasks, in the order they are tried. */
+export function activeBackgroundOrder(rows, configuredProviders) {
+  return rows.filter(row => configuredProviders.has(row.provider) && row.enabled !== false).map(row => row.provider)
+}
+
 export function hasActiveConnectedProvider(rows, configuredProviders) {
-  return rows.some(row => configuredProviders.has(row.provider) && row.enabled !== false)
+  return activeBackgroundOrder(rows, configuredProviders).length > 0
 }
 
 /**

@@ -202,7 +202,7 @@ def _start_restart(session_factory, attempt: PendingStep) -> None:
 # ── one scheduled run ─────────────────────────────────────────────────────
 
 async def _release_target() -> tuple[str | None, str | None]:
-  if platform_activation.deployment_kind() != "railway":
+  if not platform_update.account_service_names_release():
     return None, None
   release = await deployment_control.latest_official_release()
   return release["build_sha"], release["image_digest"]

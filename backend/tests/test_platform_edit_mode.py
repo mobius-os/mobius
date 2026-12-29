@@ -650,6 +650,7 @@ def test_the_guard_never_blocks_git_or_paths_outside_the_platform_tree(chat, tmp
   data = Path(get_settings().data_dir)
   for allowed in (
     _platform(".git", "mobius-overlay-candidate", "backend", "app", "main.py"),
+    str(Path(_platform()).parent / "platform-update-candidate" / "backend" / "app" / "main.py"),
     _platform(".git"),
     str(data / "apps" / "notes" / "index.jsx"),
     str(data / "shared" / "skills" / "notes.md"),
