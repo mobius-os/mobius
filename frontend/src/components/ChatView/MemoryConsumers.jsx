@@ -5,6 +5,7 @@
    its leftover processes; the chat and its transcript stay. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client.js'
+import Button from '../ui/Button.jsx'
 import useTwoTapConfirm from './hooks/useTwoTapConfirm.js'
 import './MemoryConsumers.css'
 
@@ -41,9 +42,9 @@ function StopButton({ chatId, title, onStop }) {
   const label = stopping ? 'Stopping…' : armed ? 'Tap to confirm' : 'Stop'
   return (
     <span className="memory-consumers__action">
-      <button
-        type="button"
-        className={`memory-consumers__stop${armed ? ' memory-consumers__stop--armed' : ''}`}
+      <Button
+        size="sm"
+        color={armed ? 'danger' : undefined}
         data-armed={armed || undefined}
         disabled={stopping}
         aria-busy={stopping || undefined}
@@ -54,7 +55,7 @@ function StopButton({ chatId, title, onStop }) {
         onBlur={onBlur}
       >
         {label}
-      </button>
+      </Button>
       <span className="chat__sr-only" role="status" aria-live="polite">
         {armed ? 'Press again to stop this chat.' : state === 'failed' ? 'Could not stop it. Try again.' : ''}
       </span>
