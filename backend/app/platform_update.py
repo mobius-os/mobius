@@ -1436,8 +1436,14 @@ def _overlay_candidate_locations(repo: Path) -> tuple[Path, Path]:
 
 
 def _parked_worktree(repo: Path, parked: dict) -> Path:
-  """The parked merge's own candidate, wherever the updater that parked it put it."""
-  return Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
+  """The parked merge's own candidate, at whichever candidate location the
+  updater that parked it recorded. Any other recorded path is ignored, so
+  work is never read from, or a folder removed at, a path that is not the
+  updater's."""
+  recorded = parked.get("worktree")
+  return next((path for path in _overlay_candidate_locations(repo)
+               if recorded and os.path.abspath(str(recorded)) == os.path.abspath(path)),
+              _overlay_candidate_path(repo))
 
 
 def _parked_overlay_for(repo: Path, tip: str) -> dict | None:
@@ -3659,6 +3665,7 @@ def _resolver_copy_kept_reason(repo: Path, worktree: Path) -> str | None:
     return None
   if not _is_worktree_of(repo, worktree):
     if _holds_only_bytecode_caches(worktree) or _is_unlinked_copy_inside_git(repo, worktree):
+      log.info("platform: %s is not linked by Git and holds nothing to keep", worktree)
       return None
     log.warning("platform: kept %s; it is not certainly an update copy", worktree)
     return "update_copy_path_taken"
@@ -3692,8 +3699,6 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> str | None:
   if reason := _resolver_copy_kept_reason(repo, worktree):
     return reason
   if os.path.lexists(worktree):
-    if not _is_worktree_of(repo, worktree):
-      log.info("platform: removing %s; Git no longer links it and it holds nothing to keep", worktree)
     try:
       os.rename(worktree, repo / ".git" / _REMOVED_CANDIDATE_DIRNAME)
     except OSError as exc:  # Another filesystem, or an undeletable leftover there: remove it in place.
@@ -3708,24 +3713,23 @@ def _kept_copy_boot_error(reason: str) -> BootTransactionError:
   return BootTransactionError(f"Kept the resolver's copy ({reason}); recovery marker retained")
 
 
-def _remove_resolver_copies(repo: Path) -> str | None:
+def _remove_resolver_copies(repo: Path) -> list[tuple[Path, str | None]]:
   """Clear every default candidate location before a new park or after the
   candidate's update finished, so one an older updater parked inside ``.git``
-  never outlives its update. Why the first kept one was kept, else None."""
-  reasons = [_remove_resolver_copy(repo, path) for path in _overlay_candidate_locations(repo)]
-  return next((reason for reason in reasons if reason), None)
+  never outlives its update: each location with why it was kept, or None
+  once it is free."""
+  return [(path, _remove_resolver_copy(repo, path)) for path in _overlay_candidate_locations(repo)]
 
 
 def _clear_for_new_candidate(repo: Path) -> Path:
   """The path for a new candidate: every earlier one removed, then the first
   location left free, so a folder kept at the sibling path sends the park
   inside ``.git`` instead of refusing it. Refused only when both are kept."""
-  locations = _overlay_candidate_locations(repo)
-  reasons = [_remove_resolver_copy(repo, path) for path in locations]
-  for path, reason in zip(locations, reasons):
-    if not reason:
-      return path
-  raise PlatformUpdateError(reasons[0])
+  cleared = _remove_resolver_copies(repo)
+  free = next((path for path, reason in cleared if not reason), None)
+  if free is None:
+    raise PlatformUpdateError(cleared[0][1])
+  return free
 
 
 def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
@@ -6146,8 +6150,7 @@ def continue_platform_overlay_update(repo: Path = PLATFORM_REPO) -> str:
   ``finish_platform_overlay_update``, which the backend owns past a turn.
   """
   with _reconcile_flock():
-    flag, parked, answer = _parked_answer(repo)
-    candidate = _candidate_state(_parked_worktree(repo, parked))
+    flag, parked, candidate, answer = _parked_answer(repo)
     outcome, cause = _continue_parked_resolution(repo, flag, parked, answer, candidate)
   if cause:
     log.warning("platform: update %s: %s", outcome, cause)
@@ -6162,8 +6165,9 @@ def _refuse_kept_resolver_copy(repo: Path, worktree: Path) -> None:
     raise PlatformUpdateError(reason)
 
 
-def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
-  """The parked net merge and its resolver's staged answer tree.
+def _parked_answer(repo: Path) -> tuple[dict, dict, str | None, str]:
+  """The parked net merge, its candidate's state before the answer is read
+  (``_candidate_state``), and its resolver's staged answer tree.
 
   Refuses an incomplete park or a stale/unstaged answer; the caller holds the
   reconcile lock.
@@ -6179,7 +6183,8 @@ def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
     or not (worktree / ".git").exists()
   ):
     raise PlatformUpdateError("The parked net merge is incomplete.")
-  return flag, parked, _resolved_tree(parked, worktree)
+  candidate = _candidate_state(worktree)
+  return flag, parked, candidate, _resolved_tree(parked, worktree)
 
 
 def _continue_parked_resolution(
@@ -6229,17 +6234,7 @@ def _continue_parked_resolution(
         "target": target, "chat_id": flag["chat_id"],
       }))
     CONFLICT_FLAG.unlink(missing_ok=True)
-    # The update is prepared either way, so a copy that changed during the
-    # checks is reported with the outcome, not as a failure. While it stays,
-    # the next park goes inside .git, where mounted browser tests cannot load
-    # (_clear_for_new_candidate), and refuses only if that place is held too.
-    return "prepared", kept and (
-      f"{kept}: the update is prepared, but the resolver's copy at {worktree} was kept; "
-      + {
-        "resolver_nested_checkout": "move the Git checkout inside it out",
-        "resolver_copy_unreadable": "make the folder inside it that cannot be read readable, or move it out",
-      }.get(kept, "move it out") + " before the next update"
-    )
+    return "prepared", _kept_copy_cause(kept, worktree, "prepared")
   # Late edits were parked against the booted update; live edits made since
   # that boot merge with the answer from there, and are unwound again below.
   live = str(parked.get("live") or source)
@@ -6313,6 +6308,8 @@ def _continue_parked_resolution(
     _restore_working_edits(repo, local)
   if result.status != "updated":
     return result.status, result.error
+  # _finalize_update removed the copy unless it had to be kept.
+  cause = _kept_copy_cause(_resolver_copy_kept_reason(repo, worktree), worktree, "installed")
   # A late-edit merge's ``target`` is local; the swap recorded the release.
   release = recorded_upstream_sha(repo) if parked.get("replay") else target
   if flag.get("chat_id"):
@@ -6323,7 +6320,7 @@ def _continue_parked_resolution(
   head = _rev(repo, local)
   _record_update_activation(repo, head, release)
   if not parked.get("replay"):
-    return result.status, None
+    return result.status, cause
   # The server booted before these edits returned, so it still owes the
   # restart that loads them. The swap stays until a later boot serves them
   # (``confirm_platform_swap_loaded``) or its bound replacement confirms it,
@@ -6334,7 +6331,24 @@ def _continue_parked_resolution(
       **record, "replayed": head,
       "replayed_boot": _current_boot_id(),
     }))
-  return result.status, None
+  return result.status, cause
+
+
+def _kept_copy_cause(kept: str | None, worktree: Path, outcome: str) -> str | None:
+  """A finish's cause when its update went through but the resolver's copy
+  was kept, so it is reported with the outcome rather than as a failure.
+  While it stays, the next park goes inside .git, where mounted browser
+  tests cannot load (_clear_for_new_candidate), and refuses only if that
+  place is held too."""
+  if not kept:
+    return None
+  return (
+    f"{kept}: the update is {outcome}, but the resolver's copy at {worktree} was kept; "
+    + {
+      "resolver_nested_checkout": "move the Git checkout inside it out",
+      "resolver_copy_unreadable": "make the folder inside it that cannot be read readable, or move it out",
+    }.get(kept, "move it out") + " before the next update"
+  )
 
 
 def _parked_left(parked: dict) -> str:
@@ -6399,8 +6413,9 @@ def abandon_platform_overlay_update(repo: Path = PLATFORM_REPO) -> str:
 
 
 def _drop_parked_resolution(repo: Path) -> None:
-  """Remove the parked merge and its frozen copy; the caller holds the lock.
-  Refused, and still parked, while that copy holds a Git checkout."""
+  """Remove the parked merge and the resolver's copy; the caller holds the
+  lock. Refused, and still parked, while that copy must be kept
+  (``_resolver_copy_kept_reason``)."""
   flag = _read_conflict_flag() or {}
   parked = flag.get("overlay") or {}
   worktree = _parked_worktree(repo, parked)
@@ -8052,9 +8067,7 @@ def _finish_overlay_operation_sync(
         # It already ended and cleared its park (a lost reply): report it.
         return latest
       raise PlatformUpdateError("No parked net-tree platform resolution.")
-    _refuse_kept_resolver_copy(repo, _parked_worktree(repo, parked))
-    candidate = _candidate_state(_parked_worktree(repo, parked))
-    flag, parked, answer = _parked_answer(repo)
+    flag, parked, candidate, answer = _parked_answer(repo)
     if parked.get("target") != target_sha:
       raise PlatformUpdateError(
         "The parked resolution belongs to another release. Read "
