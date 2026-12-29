@@ -35,8 +35,8 @@ from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from app import (
-  auth, deployment_control, launcher_side, models, platform_activation,
-  platform_auto_update, platform_edit_mode, platform_update, platform_version,
+  auth, deployment_control, launcher_side, models, platform_auto_update,
+  platform_edit_mode, platform_update, platform_version,
 )
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
@@ -120,13 +120,22 @@ _PLAN_ERROR_MESSAGES = {
   "channel_switch_busy": (
     "Möbius is busy with an update task. Wait a moment, then choose the channel again."
   ),
-  "stable_channel_not_hosted": (
-    "Stable releases are not available on hosted Möbius yet."
-  ),
   "resolver_nested_checkout": (
     "A Git folder was made inside the copy where the conflict is resolved, "
     "and finishing or cancelling would delete that copy. Move the folder out, "
     "then try again; nothing was changed."
+  ),
+  "resolver_copy_unreadable": (
+    "A folder inside the copy where the conflict is resolved cannot be read, "
+    "so Möbius cannot tell whether finishing or cancelling would delete "
+    "something in it. Make it readable or move it out, then try again; "
+    "nothing was changed."
+  ),
+  "update_copy_path_taken": (
+    "A folder where an update keeps its merge copy holds something Möbius "
+    "cannot safely remove: platform-update-candidate beside Möbius's own "
+    "source, or mobius-overlay-candidate inside its .git folder. Move or "
+    "rename that folder, then try again; nothing was changed."
   ),
 }
 
@@ -195,7 +204,7 @@ async def get_platform_status(
   reconcile clears it. Clearing on ancestry alone would drop it in the SAME stale
   process the moment the on-disk tree looks reconciled."""
   try:
-    if platform_activation.deployment_kind() == "railway":
+    if platform_update.account_service_names_release():
       release = await deployment_control.recent_official_release()
       return await _owner_status(
         platform_update.platform_status, target_sha=release["build_sha"],
@@ -228,7 +237,7 @@ async def check_platform_updates(
   cannot mistake stale tracking data for an authoritative "No updates found"
   result."""
   try:
-    if platform_activation.deployment_kind() == "railway":
+    if platform_update.account_service_names_release():
       release = await deployment_control.latest_official_release()
       return await _owner_status(
         platform_update.check_for_updates, stall=False,
@@ -267,7 +276,7 @@ async def get_platform_update_preview(
         return prepared
       target_sha = await asyncio.to_thread(deployment_control.applied_release_sha)
       image_digest = None
-      if platform_activation.deployment_kind() == "railway":
+      if platform_update.account_service_names_release():
         image_digest = await deployment_control.applied_release_digest(target_sha)
       preview = await asyncio.to_thread(
         platform_update.platform_update_preview,
@@ -279,7 +288,7 @@ async def get_platform_update_preview(
       if preview["available"]:
         raise platform_update.PlatformUpdateError("update_plan_stale")
       return preview
-    if platform_activation.deployment_kind() == "railway":
+    if platform_update.account_service_names_release():
       release = await deployment_control.latest_official_release()
       return await asyncio.to_thread(
         platform_update.platform_update_preview,

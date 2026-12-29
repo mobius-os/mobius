@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { sameMessageList } from '../chatMessageList.js'
+import { keepUnchangedEntries, keepUnchangedMessages } from '../chatMessageList.js'
 
 test('an earlier assistant completion is not hidden by an unchanged newer user row', () => {
   const prior = [
@@ -31,11 +31,11 @@ test('an earlier assistant completion is not hidden by an unchanged newer user r
     prior[2],
   ]
 
-  assert.equal(
-    sameMessageList(prior, completed),
-    false,
-    'the mounted transcript must accept completed blocks before the latest row',
-  )
+  const kept = keepUnchangedMessages(prior, structuredClone(completed))
+  assert.deepEqual(kept, completed, 'the mounted transcript must accept completed blocks before the latest row')
+  assert.notEqual(kept, prior)
+  assert.equal(kept[0], prior[0], 'the rows around it keep their objects')
+  assert.equal(kept[2], prior[2])
 })
 
 test('identical rendered chat windows remain equal', () => {
@@ -47,8 +47,8 @@ test('identical rendered chat windows remain equal', () => {
       blocks: [{ type: 'text', content: 'hi' }],
     },
   ]
-  assert.equal(sameMessageList(rows, rows), true)
-  assert.equal(sameMessageList(rows, rows.map(row => ({ ...row }))), true)
+  assert.equal(keepUnchangedMessages(rows, rows), rows)
+  assert.equal(keepUnchangedMessages(rows, structuredClone(rows)), rows)
 })
 
 test('earlier message metadata that changes rendering is not treated as equal', () => {
@@ -66,5 +66,41 @@ test('earlier message metadata that changes rendering is not treated as equal', 
     },
     base[1],
   ]
-  assert.equal(sameMessageList(base, resumable), false)
+  const kept = keepUnchangedMessages(base, structuredClone(resumable))
+  assert.equal(kept[0].blocks[0].resumable, true)
+  assert.equal(kept[1], base[1])
+})
+
+test('a refreshed page keeps each unchanged reply as the same object, wherever it moved', () => {
+  const rows = [
+    { id: 'a', role: 'user', content: 'first' },
+    { id: 'b', role: 'assistant', content: 'answer' },
+    { role: 'assistant', content: 'an older row without an id' },
+  ]
+  const older = { id: 'z', role: 'user', content: 'earlier' }
+  const kept = keepUnchangedMessages(rows, structuredClone([older, ...rows]))
+  assert.deepEqual(kept, [older, ...rows])
+  assert.deepEqual(kept.slice(1).map((row, index) => row === rows[index]), [true, true, true])
+})
+
+test('removing, reordering and replacing rows are still changes', () => {
+  const rows = [{ id: 'a', content: '1' }, { id: 'b', content: '2' }]
+  assert.deepEqual(keepUnchangedMessages(rows, structuredClone(rows.slice(1))), [rows[1]])
+  assert.deepEqual(keepUnchangedMessages(rows, [{ ...rows[1] }, { ...rows[0] }]), [rows[1], rows[0]])
+  assert.deepEqual(keepUnchangedMessages(rows, []), [])
+})
+
+test('a refreshed map keeps equal values, and an equal map is the earlier one', () => {
+  const prior = new Map([[1, [{ id: 'a', body: 'one' }]], [4, [{ id: 'b', body: 'two' }]]])
+  assert.equal(keepUnchangedEntries(prior, structuredClone(prior)), prior)
+
+  const edited = structuredClone(prior).set(4, [{ id: 'b', body: 'edited' }])
+  const kept = keepUnchangedEntries(prior, edited)
+  assert.deepEqual([...kept], [...edited])
+  assert.equal(kept.get(1), prior.get(1))
+
+  assert.deepEqual([...keepUnchangedEntries(prior, new Map([[1, prior.get(1)]])).keys()], [1],
+    'a removed entry leaves with the refresh')
+  const moved = new Map([[2, structuredClone(prior.get(1))], [4, prior.get(4)]])
+  assert.deepEqual([...keepUnchangedEntries(prior, moved)], [...moved], 'a moved entry sits at its new place')
 })

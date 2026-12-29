@@ -409,7 +409,7 @@ test('main-pane diff failures and binary changes have honest states', async () =
   const { ProjectFileDiff } = await vite.ssrLoadModule('/src/components/Projects/ProjectChangeDiff.jsx')
   const render = props => renderToStaticMarkup(React.createElement(ProjectFileDiff, props))
   assert.match(render({ query: {}, changed: false }), /No saved changes against HEAD/)
-  assert.match(render({ query: { isError: true }, changed: true }), /Retry diff/)
+  assert.match(render({ query: { isError: true }, changed: true }), /Try again/)
   assert.match(render({ query: { data: { binary: true } }, changed: true }), /Binary file changed/)
 })
 

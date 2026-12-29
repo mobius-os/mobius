@@ -886,6 +886,46 @@ export default function useStreamConnection(chatId, {
   // `done` (the answer is durable in the promoted message by then).
   const answerReceiptsByQuestionKeyRef = useRef(new Map())
 
+  // Patch the `answers` field on the matching question item in streamItems.
+  // Used by doSendSilent's optimistic update when the question is still live
+  // in streamItems (not yet promoted to messages) — without this, the
+  // answered state only lands on messages[-1] (which may be the user message,
+  // not the assistant), so the card never visually transitions to answered.
+  // Stable: it reaches every reply through the submit handler, and a new
+  // identity per render redraws each of them.
+  const patchQuestionAnswers = useCallback((questionId, answers, disposition) => {
+    const key = questionId ? `question_id:${questionId}` : null
+    // Record the answer keyed by stable identity BEFORE touching streamItems,
+    // so a later reconnect's catch-up replay (which wipes streamItems first)
+    // can re-arm the replayed question event instead of reverting the card to
+    // pending. When the questionId is known we record under that key directly;
+    // an id-less (text-keyed) question is recorded from the matched item below.
+    if (key) answerReceiptsByQuestionKeyRef.current.set(key, questionAnswerPatch(answers, disposition))
+    const baselineItems = latestItemsRef.current.length > 0
+      ? latestItemsRef.current
+      : lastGoodItemsRef.current
+    // For an id-less (text-keyed) answer, key on the LAST question item so this
+    // matches ChatView's submitted questionKey and the catch-up path (all three
+    // route through lastQuestionKey). Keying on the first would diverge for a
+    // turn with two or more live cards, dropping the response-activity handoff.
+    let matchedKey = key || lastQuestionKey(baselineItems)
+    if (matchedKey) armQuestionResponse(matchedKey, baselineItems, disposition)
+    setStreamItems(prev => {
+      return prev.map(it => {
+        if (it.type !== 'question') return it
+        // When we have a questionId, match by id; otherwise patch every
+        // question item and let the last one win the arming key above.
+        const itKey = questionKey(it)
+        if (key ? itKey === key : true) {
+          if (!matchedKey) matchedKey = itKey
+          if (!key) answerReceiptsByQuestionKeyRef.current.set(itKey, questionAnswerPatch(answers, disposition))
+          return { ...it, ...questionAnswerPatch(answers, disposition) }
+        }
+        return it
+      })
+    })
+  }, [armQuestionResponse, setStreamItems])
+
   const connectToStream = useCallback(async (resetState = false) => {
     if (!transportActiveRef.current) return
     if (abortRef.current && !connectionStaleRef.current
@@ -1720,6 +1760,7 @@ export default function useStreamConnection(chatId, {
     disconnect,
     finishTextReveal,
     flushBuffer,
+    patchQuestionAnswers,
     setStreamAssistantMessageId,
     setStreamItems,
     startDraining,
@@ -2028,7 +2069,7 @@ export default function useStreamConnection(chatId, {
       if (!hidden && !forceSteer && !answers && !selected_options
         && continuation !== 'manual' && continuation !== 'queue'
         && (data.status === 'started' || data.started === true)) {
-        onOwnerSendAccepted?.()
+        onOwnerSendAcceptedRef.current?.()
       }
       // Any parsed 2xx response is authoritative acceptance (including
       // duplicate/queued/answer-delivered). A lost response instead leaves the
@@ -2182,7 +2223,6 @@ export default function useStreamConnection(chatId, {
     clearQuestionResponseTracking,
     clearSharedStreamSnapshot,
     disconnect,
-    onOwnerSendAccepted,
     resetForStartedTurn,
     setStreamAssistantMessageId,
     setStreamItems,
@@ -2274,34 +2314,7 @@ export default function useStreamConnection(chatId, {
     }
   }, [persistLatestStreamSnapshot])
 
-  // Exposed so ChatView's promoteStreamToMessages can wipe the live
-  // streamItems right after copying them into `messages`. Without this,
-  // the conditional `<li>` rendering `streamItems` (gated on `sending`,
-  // which stays true through a queued continuation) double-renders the
-  // just-promoted content for ~150ms until reconnect calls
-  // setStreamItems([]) — the user sees a duplicate of the assistant
-  // message that flashes and disappears.
-  function clearStreamItems() {
-    clearSharedStreamSnapshot()
-    frameAuthoritativeRef.current = transportActiveRef.current
-    resetStreamFrame()
-  }
-
-  // Retire a frame ChatView proved stale from this owner's frame alone (a
-  // restored prefix lacking the durable question). That proof speaks for the
-  // shared cache only while this frame is the one the cache mirrors. A newly
-  // painted twin still shows the frame it parked with, older than the frame
-  // its predecessor just handed off, so it retires locally: no eviction, and
-  // no write authority until its own catch-up.
-  function retireStaleStreamFrame() {
-    if (frameAuthoritativeRef.current) {
-      clearStreamItems()
-      return
-    }
-    resetStreamFrame()
-  }
-
-  function resetStreamFrame() {
+  const resetStreamFrame = useCallback(() => {
     streamTurnOwnerRef.current = newStreamTurnOwner()
     // Semantic boundary: ChatView just copied the stream into `messages`
     // or retired the turn. Do not keep the last-good fallback alive, or a
@@ -2313,45 +2326,34 @@ export default function useStreamConnection(chatId, {
     textBufferRef.current = ''
     textBufferItemIdRef.current = null
     forceNewTextBlockRef.current = false
-  }
+  }, [setStreamAssistantMessageId, setStreamItems])
 
-  // Patch the `answers` field on the matching question item in streamItems.
-  // Used by doSendSilent's optimistic update when the question is still live
-  // in streamItems (not yet promoted to messages) — without this, the
-  // answered state only lands on messages[-1] (which may be the user message,
-  // not the assistant), so the card never visually transitions to answered.
-  function patchQuestionAnswers(questionId, answers, disposition) {
-    const key = questionId ? `question_id:${questionId}` : null
-    // Record the answer keyed by stable identity BEFORE touching streamItems,
-    // so a later reconnect's catch-up replay (which wipes streamItems first)
-    // can re-arm the replayed question event instead of reverting the card to
-    // pending. When the questionId is known we record under that key directly;
-    // an id-less (text-keyed) question is recorded from the matched item below.
-    if (key) answerReceiptsByQuestionKeyRef.current.set(key, questionAnswerPatch(answers, disposition))
-    const baselineItems = latestItemsRef.current.length > 0
-      ? latestItemsRef.current
-      : lastGoodItemsRef.current
-    // For an id-less (text-keyed) answer, key on the LAST question item so this
-    // matches ChatView's submitted questionKey and the catch-up path (all three
-    // route through lastQuestionKey). Keying on the first would diverge for a
-    // turn with two or more live cards, dropping the response-activity handoff.
-    let matchedKey = key || lastQuestionKey(baselineItems)
-    if (matchedKey) armQuestionResponse(matchedKey, baselineItems, disposition)
-    setStreamItems(prev => {
-      return prev.map(it => {
-        if (it.type !== 'question') return it
-        // When we have a questionId, match by id; otherwise patch every
-        // question item and let the last one win the arming key above.
-        const itKey = questionKey(it)
-        if (key ? itKey === key : true) {
-          if (!matchedKey) matchedKey = itKey
-          if (!key) answerReceiptsByQuestionKeyRef.current.set(itKey, questionAnswerPatch(answers, disposition))
-          return { ...it, ...questionAnswerPatch(answers, disposition) }
-        }
-        return it
-      })
-    })
-  }
+  // Exposed so ChatView's promoteStreamToMessages can wipe the live
+  // streamItems right after copying them into `messages`. Without this,
+  // the conditional `<li>` rendering `streamItems` (gated on `sending`,
+  // which stays true through a queued continuation) double-renders the
+  // just-promoted content for ~150ms until reconnect calls
+  // setStreamItems([]) — the user sees a duplicate of the assistant
+  // message that flashes and disappears.
+  const clearStreamItems = useCallback(() => {
+    clearSharedStreamSnapshot()
+    frameAuthoritativeRef.current = transportActiveRef.current
+    resetStreamFrame()
+  }, [clearSharedStreamSnapshot, resetStreamFrame])
+
+  // Retire a frame ChatView proved stale from this owner's frame alone (a
+  // restored prefix lacking the durable question). That proof speaks for the
+  // shared cache only while this frame is the one the cache mirrors. A newly
+  // painted twin still shows the frame it parked with, older than the frame
+  // its predecessor just handed off, so it retires locally: no eviction, and
+  // no write authority until its own catch-up.
+  const retireStaleStreamFrame = useCallback(() => {
+    if (frameAuthoritativeRef.current) {
+      clearStreamItems()
+      return
+    }
+    resetStreamFrame()
+  }, [clearStreamItems, resetStreamFrame])
 
   return {
     streamItems,

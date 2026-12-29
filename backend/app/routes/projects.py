@@ -3845,12 +3845,28 @@ def push_project_git_remote(
     }
 
 
-def _knowledge_view(project: models.Project) -> dict[str, Any]:
-  from app import project_knowledge
+class ProjectGeneralMemory(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  enabled: bool
+
+
+def _knowledge_view(
+  db: Session, project: models.Project, *, for_owner: bool,
+) -> dict[str, Any]:
+  from app import general_memory, project_agent_access, project_knowledge
   knowledge = project_knowledge.read(
     Path(get_settings().data_dir), project, _project_root(project),
   )
-  return project_knowledge.view(knowledge)
+  view = project_knowledge.view(knowledge)
+  if for_owner:
+    # What the owner's memory may be used for is theirs to see and set. A
+    # locked-down project's agents never get it, whatever is chosen here.
+    view["general_memory"] = {
+      "enabled": general_memory.chosen(project.id),
+      "locked": project_agent_access.is_confined(db, project),
+    }
+  return view
 
 
 @router.get("/{project_id}/knowledge")
@@ -3863,7 +3879,34 @@ def get_project_knowledge(
   (``project_knowledge``). Content edits use the ordinary file endpoints;
   only the owner's review of an outside project is knowledge-specific."""
   project = _project_for(db, project_id, principal, "viewer")
-  return _knowledge_view(project)
+  return _knowledge_view(db, project, for_owner=principal.is_owner)
+
+
+@router.get("/{project_id}/knowledge/notes")
+def get_project_notes(
+  project_id: str,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """The project's shared memory as linked notes (``project_notes``), and the
+  facts agents saved that are not filed into them yet. The notes' text is read
+  and edited as ordinary project files. Facts left out of the notes are the
+  owner's to see only: one may have been left out for being private."""
+  from app import project_facts, project_filing, project_knowledge
+  project = _project_for(db, project_id, principal, "viewer")
+  waiting = project_facts.waiting(db, project.id)
+  return {
+    **project_knowledge.notes_view(project_knowledge.read(
+      Path(get_settings().data_dir), project, _project_root(project),
+    )),
+    "waiting": [{"id": fact.id, "text": fact.text} for fact in waiting],
+    "left_out": [
+      {"id": fact.id, "text": fact.text, "why": fact.why}
+      for fact in (project_facts.left_out(db, project.id) if principal.is_owner else ())
+    ],
+    "filing": project_filing.running(project.id),
+    "filing_failed": project_filing.failed(db, project.id),
+  }
 
 
 @router.post(
@@ -3881,7 +3924,27 @@ def review_project_knowledge(
   from app import project_knowledge
   project = _live_project(db, project_id)
   project_knowledge.mark_reviewed(Path(get_settings().data_dir), project.id)
-  return _knowledge_view(project)
+  return _knowledge_view(db, project, for_owner=True)
+
+
+@router.put(
+  "/{project_id}/knowledge/general-memory", dependencies=[Depends(reject_cross_site)],
+)
+def set_project_general_memory(
+  project_id: str,
+  body: ProjectGeneralMemory,
+  _: models.Owner = Depends(get_current_owner_for_owner_input),
+  db: Session = Depends(get_db),
+):
+  """The owner lets this project's agents use what Möbius knows from outside
+  it, or not (``general_memory``). Their own input only: an agent told to work
+  without it must not turn it back on."""
+  from app import project_knowledge
+  project = _live_project(db, project_id)
+  project_knowledge.set_general_memory(
+    Path(get_settings().data_dir), project.id, body.enabled,
+  )
+  return _knowledge_view(db, project, for_owner=True)
 
 
 @router.put(

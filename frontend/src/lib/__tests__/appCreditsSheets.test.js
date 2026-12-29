@@ -81,6 +81,19 @@ test('a payment the balance cannot cover offers credits instead of Pay', () => {
   assert.doesNotMatch(button(enough, 'Pay £0.40 in credits'), / disabled=""/)
 })
 
+test('in the iPhone app a payment the balance cannot cover never points to buying credits', () => {
+  for (const onAddCredits of [noop, undefined]) {
+    const html = render(createElement(AppCreditsPaymentDialog, {
+      appId: 1, appName: 'Market', payment: PAYMENT, busy: false, error: '',
+      onCancel: noop, onPay: noop, onClose: noop, onAddCredits, forSale: false,
+    }), { currency: 'gbp', available_micro: 100_000, available: '0.10' })
+    assert.match(html, /You have £0\.10\. You need £0\.30 more\./)
+    assert.match(html, />Nothing has been paid\.</)
+    assert.match(button(html, 'Pay £0.40 in credits'), / disabled=""/)
+    assert.doesNotMatch(html, /Add credits/)
+  }
+})
+
 test('a listing-bound payment names the credits wallet, not a creator handle', () => {
   const html = render(createElement(AppCreditsPaymentDialog, {
     appId: 1, appName: 'Market', payment: { ...PAYMENT, listing_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
@@ -126,6 +139,13 @@ test('the account page Credits row reads its figure like the wallet', () => {
   assert.match(owed, /balance-figure">£1\.25<\/span><span class="mobius-account__balance-unit">owed in credits</)
   // Never a bare unit after a currency figure, as in "£2.25 credits".
   for (const html of [held, owed]) assert.doesNotMatch(html, /\d credits|>credits( owed)?</)
+})
+
+test('the account page Credits row mentions buying only where credits are sold', () => {
+  const summary = { mode: 'customer', balance: { available: '2.25', currency: 'gbp' } }
+  const row = forSale => render(createElement(CreditsLink, { summary, onOpen: noop, forSale }))
+  assert.match(row(true), />Buy credits, see activity and withdraw earnings</)
+  assert.match(row(false), />See activity and withdraw earnings</)
 })
 
 test('a superseded question says nothing about settlement, even with an older server', () => {

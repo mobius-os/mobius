@@ -100,6 +100,7 @@
   text-align: left;
 }
 button.settings-item,
+summary.settings-item,
 a.settings-item {
   cursor: pointer;
   text-decoration: none;
@@ -107,14 +108,17 @@ a.settings-item {
 }
 @media (hover: hover) and (pointer: fine) {
   button.settings-item:hover:not(:disabled),
+  summary.settings-item:hover,
   a.settings-item:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 }
 button.settings-item:focus-visible,
+summary.settings-item:focus-visible,
 a.settings-item:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 button.settings-item:disabled { cursor: default; opacity: 0.6; }
+summary.settings-item::-webkit-details-marker { display: none; }
 
 .settings-item--block {
   display: block;
@@ -188,6 +192,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   color: var(--muted);
   transition: transform 0.18s var(--ease-out-soft, ease);
 }
+details[open] > summary > .settings-item__chevron,
 [aria-expanded="true"] > .settings-item__chevron,
 [aria-expanded="true"] .settings-item__chevron { transform: rotate(180deg); }
 
@@ -264,7 +269,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-size: 13px;
   cursor: pointer;
 }
-.settings-github__check input { flex: 0 0 auto; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--text); }
+.settings-github__check input[type="checkbox"] { margin-top: 1px; }
 .settings-github__check small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .settings-github__permission-guide {
   display: grid;
@@ -685,6 +690,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   line-height: 1.45;
 }
 .settings-message--error { color: var(--danger-text, var(--danger)); }
+/* What did not load, and Try again under it (LoadError.jsx). */
+.load-error { display: grid; justify-items: start; gap: 10px; margin-top: 10px; }
+.load-error .settings-message { margin: 0; }
 .gemini-foot-link { display: inline-flex; align-items: center; gap: 4px; font-size: inherit; }
 
 @container settings (max-width: 400px) {

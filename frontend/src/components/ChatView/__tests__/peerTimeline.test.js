@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   activityEventsFromPages,
   carrierMessages,
+  keepUnchangedTimeline,
   mergeProjectedActivity,
   peerRecordTool,
   peerTime,
@@ -167,4 +168,21 @@ test('an empty activity read keeps the no-activity identity so it is not a trans
   assert.equal(activityEventsFromPages([{ events: [], next_before: null }]), unloaded)
   const one = note('one', 1500)
   assert.deepEqual(activityEventsFromPages([{ events: [one] }, { events: [one] }]), [one])
+})
+
+test('projecting the same history again returns the same timeline', () => {
+  const input = [{ id: 'q', role: 'user', ts: 1000 }, carrier([note('one', 1500)]), { id: 'a', role: 'assistant', ts: 3000 }]
+  const events = []
+  const project = rows => ({ messages: rows, ...projectPeerTimeline(rows, events, 'chat'), activityEvents: events })
+  const before = project(input)
+  assert.equal(keepUnchangedTimeline(null, before), before)
+  assert.equal(keepUnchangedTimeline(before, project(input)), before)
+
+  const grown = keepUnchangedTimeline(before, project([...input, { id: 'q2', role: 'user', ts: 4000 }]))
+  assert.equal(grown.messages.length, 4)
+  assert.equal(grown.slots.get(1), before.slots.get(1), 'the note beside an unchanged reply keeps its object')
+
+  const refreshed = keepUnchangedTimeline(before, { ...project(input), activityEvents: [] })
+  assert.notEqual(refreshed, before, 'a new activity page is still announced to the scroll handover')
+  assert.equal(refreshed.slots, before.slots)
 })

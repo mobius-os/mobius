@@ -744,7 +744,11 @@ def list_received_invites(
   # The list answers at once with what is known here; if a sender says
   # otherwise, open screens are told to read it again.
   background.add_task(_ask_senders)
-  return [{**_view(row, now), **_remote_view(row)} for row in rows]
+  listed = [{**_view(row, now), **_remote_view(row)} for row in rows]
+  # Background tasks run before FastAPI closes ``db``: the connection goes back
+  # to the pool now, not once every sender has answered.
+  db.close()
+  return listed
 
 
 # When each listed invitation's sender was last asked about it (monotonic).

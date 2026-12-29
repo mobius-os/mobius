@@ -120,6 +120,21 @@ def accept_app_consent(client, headers, app_id):
     assert accepted.status_code == 200, accepted.text
 
 
+def mint_app_token(app_id: int, **claims) -> str:
+  """An app token for ``app_id`` as ``/api/auth/app-token`` mints it: the
+  owner's epoch, the app's nonce and its current acceptance."""
+  from app import app_consent, auth, models
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).one()
+    app = db.get(models.App, app_id)
+    return auth.create_app_token(
+      app_id, owner.username, owner.token_epoch, app.token_nonce,
+      consent=app_consent.session_id(app), **claims,
+    )
+
+
 def release_before_asset_sites(monkeypatch):
   """Act as the previous release reading stored contracts: its asset capability
   takes no `origins`, and a local metadata edit rebuilds the runtime grants

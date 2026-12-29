@@ -56,3 +56,13 @@ export async function paintedScrollGeometry(page, { timeout = 5000 } = {}) {
     schedule()
   }), timeout)
 }
+
+/**
+ * The painted chat's transcript (or the one in `surface`) once it is shown.
+ * While a chat finds its place its transcript is only clipped away, which
+ * Playwright still counts as visible: a test that waits for `.chat__scroll`
+ * alone can act before the scroll position and the spacer are set.
+ */
+export function shownTranscript(page, surface = page.locator('[data-chat-surface="painted"]')) {
+  return surface.locator('.chat__scroll:not([aria-hidden="true"])')
+}

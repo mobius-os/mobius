@@ -1,6 +1,7 @@
-/* @mobius/ui content: Card, List, ListRow, AppIcon, Badge, StatusIndicator. */
+/* @mobius/ui content: Card, List, ListRow, Avatar, AppIcon, Badge,
+   StatusIndicator, Divider, Table, CodeBlock, FilePreview. */
 import { Children, forwardRef, useState } from 'react'
-import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
+import { Check, ChevronRight, Copy, FileDocument } from '@openai/apps-sdk-ui/components/Icon'
 import { cx } from './internal.js'
 
 /* A card is a quiet surface. With onClick it is one button (whole card is
@@ -74,12 +75,26 @@ function initials(name) {
   return String(name ?? '').trim().split(/\s+/).slice(0, 2).map((w) => firstLetter(w).toUpperCase()).join('')
 }
 
-/* An icon that does not load falls back to the app's initials. */
-export function AppIcon({ src, name, size = 40, className, style, ...rest }) {
+/* A picture that does not load gives way to what stands in for it. */
+function usePicture(src) {
   const [broken, setBroken] = useState(null)
+  return src && broken !== src ? <img src={src} alt="" onError={() => setBroken(src)} /> : null
+}
+
+export function Avatar({ name, src, size = 32, className, style, ...rest }) {
+  const picture = usePicture(src)
+  return (
+    <span className={cx('m-avatar', className)} style={{ '--m-avatar': `${size}px`, ...style }} role="img" aria-label={name} {...rest}>
+      {picture || initials(name)}
+    </span>
+  )
+}
+
+export function AppIcon({ src, name, size = 40, className, style, ...rest }) {
+  const picture = usePicture(src)
   return (
     <span className={cx('m-app-icon', className)} style={{ '--m-app-icon': `${size}px`, ...style }} aria-hidden={!name} role={name ? 'img' : undefined} aria-label={name} {...rest}>
-      {src && broken !== src ? <img src={src} alt="" onError={() => setBroken(src)} /> : initials(name)}
+      {picture || initials(name)}
     </span>
   )
 }
@@ -98,5 +113,84 @@ export function StatusIndicator({ state = 'idle', label, className, ...rest }) {
       <span className="m-status__dot" aria-hidden="true" />
       <span>{label ?? STATE_LABEL[state] ?? state}</span>
     </span>
+  )
+}
+
+export function Divider({ orientation = 'horizontal', className, ...rest }) {
+  return orientation === 'vertical'
+    ? <span role="separator" aria-orientation="vertical" className={cx('m-divider', className)} data-orientation="vertical" {...rest} />
+    : <hr className={cx('m-divider', className)} {...rest} />
+}
+
+/* columns: [{ key, label, numeric, render(row) }], rows: [{ id, …}] */
+export function Table({ columns, rows, caption, empty = 'Nothing here yet.', className, ...rest }) {
+  return (
+    <div className={cx('m-table-wrap', className)} tabIndex={0} role="region" aria-label={caption || 'Table'} {...rest}>
+      <table className="m-table">
+        {caption ? <caption className="m-visually-hidden">{caption}</caption> : null}
+        <thead><tr>{columns.map((c) => <th key={c.key} scope="col" data-numeric={c.numeric ? '' : undefined}>{c.label}</th>)}</tr></thead>
+        <tbody>
+          {rows.length ? rows.map((row, i) => (
+            <tr key={row.id ?? i}>
+              {columns.map((c) => <td key={c.key} data-numeric={c.numeric ? '' : undefined}>{c.render ? c.render(row) : row[c.key]}</td>)}
+            </tr>
+          )) : <tr><td colSpan={columns.length} style={{ color: 'var(--muted)' }}>{empty}</td></tr>}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+export function CodeBlock({ code, language, title, copy = true, className, ...rest }) {
+  const [copied, setCopied] = useState(false)
+  const doCopy = async () => {
+    // The app's frame may not write to the clipboard itself: the shell does it.
+    const shell = window.mobius?.clipboard
+    let done = false
+    try { done = shell ? await shell.writeText(code) : (await navigator.clipboard.writeText(code), true) } catch { done = false }
+    if (!done) return
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1600)
+  }
+  return (
+    <figure className={cx('m-code', className)} {...rest}>
+      {title || language || copy ? (
+        <figcaption className="m-code__head">
+          <span>{title || language}</span>
+          {copy ? (
+            <button type="button" className="m-btn" data-variant="ghost" data-size="sm" onClick={doCopy} aria-live="polite">
+              {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}{copied ? 'Copied' : 'Copy'}
+            </button>
+          ) : null}
+        </figcaption>
+      ) : null}
+      <pre tabIndex={0}><code data-language={language}>{code}</code></pre>
+    </figure>
+  )
+}
+
+function formatSize(bytes) {
+  if (bytes == null) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+/* A file as one row: thumbnail (image), its extension or a plain file mark,
+   name, size and an action slot (Open, Download, Remove) that takes a line of
+   its own when the row is narrow. */
+export function FilePreview({ name, size, src, meta, actions, className, ...rest }) {
+  const ext = /[^.]\.([^.\s]+)$/.exec(name || '')?.[1].slice(0, 4)
+  const isImage = /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(name || '')
+  const picture = usePicture(isImage ? src : null)
+  return (
+    <div className={cx('m-file', className)} {...rest}>
+      <span className="m-file__thumb" aria-hidden="true">{picture || ext || <FileDocument />}</span>
+      <span className="m-file__text">
+        <span className="m-file__name" title={name}>{name}</span>
+        <span className="m-file__meta">{[formatSize(size), meta].filter(Boolean).join(' · ')}</span>
+      </span>
+      {actions ? <span className="m-file__actions">{actions}</span> : null}
+    </div>
   )
 }

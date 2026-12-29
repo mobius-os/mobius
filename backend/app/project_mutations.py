@@ -30,9 +30,11 @@ A folder delete (``remove_folder``) is a changeset of its files' removals,
 so each is kept and recorded like a single delete.
 
 A change goes to its own path, unless the file it was made on was moved
-since: then it follows the file (``project_files.follow``), even when a new
+since: then it follows the file (``project_files.now_at``), even when a new
 file has taken the old name. A strict change (below) is refused instead,
-naming where the file went. Two changes that need the same name (a move's
+naming where the file went. A move of a file deleted since (even one whose
+old name a new file took) brings it back at the new name, unless that name
+is taken (``MoveBlocked``). Two changes that need the same name (a move's
 old or new name, or a file where another puts a folder) land nothing
 (``PathReused``): each was decided against the same files.
 
@@ -59,8 +61,11 @@ import shutil
 import stat
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from sqlalchemy.orm import Session
 
 from app import (
   file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files,
@@ -122,11 +127,14 @@ class Change:
 
 class MoveBlocked(Exception):
   """A change moves a file to a path another file holds: nothing of the
-  changeset lands, so the writer decides (the name was taken meanwhile)."""
+  changeset lands, so the writer decides (the name was taken meanwhile).
+  ``source_gone``: the file being moved was also removed meanwhile, so
+  there is no file left to move apart from the one at the name, and the
+  change must not be retried as an edit of that one."""
 
-  def __init__(self, path: str):
+  def __init__(self, path: str, *, source_gone: bool = False):
     super().__init__(f"{path} is already taken")
-    self.path = path
+    self.path, self.source_gone = path, source_gone
 
 
 class PathReused(Exception):
@@ -198,6 +206,7 @@ class Outcome:
 def apply_changes(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, builds: bool = True, check_names: bool = False, agents_turn: bool = False,
+  recheck: Callable[[Session], None] | None = None,
 ) -> tuple[str, list[Outcome]]:
   """Decide and land one changeset (see the module docstring). The caller
   holds the project's source lock. Returns the transaction id and one
@@ -208,7 +217,8 @@ def apply_changes(
   its change really goes to and beside everything else the changeset adds.
   ``agents_turn``: what an agent's own copy publishes. Before anything is
   removed, the project's history keeps what it holds
-  (``project_history.before_delete``)."""
+  (``project_history.before_delete``). ``recheck``: see
+  ``project_writes.land_many``."""
   from app import edit_clashes, project_history, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
@@ -216,18 +226,24 @@ def apply_changes(
   moved: dict[int, str] = {}
   for change in changes:
     moving = None
+    missing_source = False
     if change.from_path is not None:
       if change.content is None:
         raise ValueError("a move carries the file's content")
       # The file being moved, wherever it is now: it goes on from there.
+      # One deleted since is missing, even when another file took its name.
       source = _now_at(project_id, root, replace(change, path=change.from_path))
-      if source != change.path and _exists(root, source):
-        moving = source
+      if source != change.path:
+        if source is not None and _exists(root, source):
+          moving = source
+        else:
+          missing_source = True
       change = replace(change, from_path=None)
     else:
       # The file the change was made on, wherever it is now. A strict change
       # never follows a move: its writer is told where the file went.
-      now_at = _now_at(project_id, root, change)
+      # A file deleted since simply comes back at its own path.
+      now_at = _now_at(project_id, root, change) or change.path
       if now_at != change.path and change.check_expected:
         current = workspace_files.file_revision(workspace_files.resolve_path(
           root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES,
@@ -277,6 +293,11 @@ def apply_changes(
     if current == revision and not moving and executable == current_executable:
       plans.append((change, UNCHANGED, None))
       continue
+    # A missing source can come back at a free name. Unless this was a
+    # no-op retry above, a file or folder already there is not the one
+    # being moved.
+    if missing_source and _exists(root, change.path):
+      raise MoveBlocked(change.path, source_gone=True)
     # The file moved on from what the change was made from (or both sides
     # created it): combine. A file removed since simply comes back.
     if current is not None and current != base and current != revision:
@@ -327,7 +348,7 @@ def apply_changes(
   try:
     with project_member_storage.counted(project_id, root, actor_key, landing) as count:
       landed_by_write = dict(zip(order, count.report(project_writes.land_many(
-        landing, txn_id, builds=builds, check_names=check_names,
+        landing, txn_id, builds=builds, check_names=check_names, recheck=recheck,
       ))))
   except project_writes.DestinationTaken as taken:
     # Taken directly after the check above: the same answer, and the same
@@ -615,10 +636,11 @@ def _exists(root: Path, path: str) -> bool:
   return workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES).exists()
 
 
-def _now_at(project_id: str, root: Path, change: Change) -> str:
+def _now_at(project_id: str, root: Path, change: Change) -> str | None:
   """The path a change goes to: its own, unless the file it was made on has
-  moved since (``project_files.follow``). Only asked when the path no longer
-  holds the version the change was made on."""
+  moved since (``project_files.now_at``), or None when that file was deleted
+  since (another file may hold its name now). Only asked when the path no
+  longer holds the version the change was made on."""
   revisions = [change.base_revision, change.opened_revision, change.expected_revision]
   if not any(revisions):
     return change.path
@@ -628,8 +650,10 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
   from app import project_files
   from app.database import SessionLocal
   with SessionLocal() as db:
-    moved = project_files.follow(db, project_id, change.path, revisions)
-  return moved if moved and _exists(root, moved) else change.path
+    now = project_files.now_at(db, project_id, change.path, revisions)
+  if now is None:
+    return None
+  return now if _exists(root, now) else change.path
 
 
 def already_landed(
@@ -659,7 +683,7 @@ def already_landed(
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,
-  check_names: bool = False, agents_turn: bool = False,
+  check_names: bool = False, agents_turn: bool = False, recheck: Callable[[Session], None] | None = None,
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock, once its author is
   confirmed to still be allowed to edit (``AuthorMayNotWrite``). A co-editing
@@ -671,5 +695,5 @@ async def apply_changeset(
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id, builds=builds,
-      check_names=check_names, agents_turn=agents_turn,
+      check_names=check_names, agents_turn=agents_turn, recheck=recheck,
     )

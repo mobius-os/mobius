@@ -142,6 +142,8 @@
   position: relative;
   overflow: visible;
 }
+/* When an app's provider, which has no row, is tried for background tasks. */
+.settings-bg-note { margin: 8px 0 0; }
 
 .settings-bg-row {
   position: relative;

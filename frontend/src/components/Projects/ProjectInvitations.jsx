@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
 import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
@@ -43,6 +43,7 @@ async function openInNewTab(loadUrl) {
 export default function ProjectInvitations({ onOpenRemote }) {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const queryClient = useQueryClient()
   const query = useQuery({
     ...receivedInvitesQuery,
     refetchInterval: 60_000,
@@ -79,10 +80,12 @@ export default function ProjectInvitations({ onOpenRemote }) {
       await jsonOrThrow(await api.projects.openReceivedProject(row.id), 'Open failed:')
     ).url))
   const decline = row => act(row, 'decline', async () => {
-    await jsonOrThrow(await api.projects.declineReceivedInvite(row.id), 'Decline failed:')
+    const response = await api.projects.declineReceivedInvite(row.id)
+    // Its sender withdrew it meanwhile.
+    if (!response.ok && response.status !== 404) await jsonOrThrow(response, 'Decline failed:')
   })
-  const remove = row => act(row, 'remove', () => removeReceivedInvite(row))
-  const leave = row => act(row, 'leave', () => leaveReceivedProject(row))
+  const remove = row => act(row, 'remove', () => removeReceivedInvite(queryClient, row))
+  const leave = row => act(row, 'leave', () => leaveReceivedProject(queryClient, row))
 
   return (
     <div className="project-invitations projects-collection">

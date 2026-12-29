@@ -1,0 +1,13 @@
+/* Checkbox: the shell's one tick box, for every checkbox in it.
+
+   The SDK's base styles strip native controls, which leaves a checkbox an
+   invisible 0x0 box, so it is drawn here. A screen only places it (margin); a
+   choice with a warning may also name its own accent-color. */
+input[type="checkbox"] {
+  appearance: auto;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--text);
+}

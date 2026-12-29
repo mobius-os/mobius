@@ -1,9 +1,8 @@
-/* Consent and memory-only session gate for trusted shared-browser access. */
+/* Memory-only session gate and status screens for trusted shared-browser access. */
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   clearSharedBrowserSession,
-  redeemSharedBrowserInvite,
   finalizeSharedBrowserAccount,
   renewSharedBrowserSession,
   leaveSharedBrowserSession,
@@ -15,7 +14,6 @@ import './SharedBrowserAccess.css'
 const Shell = lazy(() => import('../Shell/Shell.jsx'))
 
 function entryStatus(entry) {
-  if (entry?.kind === 'invite') return 'invited'
   if (entry?.kind === 'leave') return 'leave-confirm'
   if (entry?.kind === 'left') return 'left'
   if (entry?.kind === 'invalid') return 'ended'
@@ -32,7 +30,7 @@ export default function SharedBrowserAccess({ initialEntry = null }) {
 
   useEffect(() => watchSharedBrowserEntries(window, nextEntry => {
     // A same-document hash navigation must be stripped before any UI update.
-    // Never keep the previous grant's token or cached results under new consent.
+    // Never keep the previous grant's token or cached results under a new admission.
     admissionVersionRef.current += 1
     clearSharedBrowserSession()
     queryClient.clear()
@@ -43,7 +41,7 @@ export default function SharedBrowserAccess({ initialEntry = null }) {
   }), [queryClient])
 
   useEffect(() => {
-    if (['invite', 'invalid', 'leave', 'left'].includes(entry?.kind)) return undefined
+    if (['invalid', 'leave', 'left'].includes(entry?.kind)) return undefined
     let live = true
     const admissionVersion = admissionVersionRef.current
     const admission = entry?.kind === 'account'
@@ -63,22 +61,6 @@ export default function SharedBrowserAccess({ initialEntry = null }) {
     window.addEventListener('mobius:shared-browser-auth-ended', ended)
     return () => window.removeEventListener('mobius:shared-browser-auth-ended', ended)
   }, [])
-
-  async function accept() {
-    if (entry?.kind !== 'invite' || !entry.value) return
-    const admissionVersion = admissionVersionRef.current
-    setStatus('working')
-    const secret = entry.value
-    setEntry({ kind: 'invite', value: '' })
-    try {
-      const data = await redeemSharedBrowserInvite(secret)
-      if (admissionVersion !== admissionVersionRef.current) return
-      setGrant(data.grant)
-      setStatus('active')
-    } catch {
-      if (admissionVersion === admissionVersionRef.current) setStatus('ended')
-    }
-  }
 
   async function leave() {
     setGrant(null)
@@ -100,9 +82,8 @@ export default function SharedBrowserAccess({ initialEntry = null }) {
       <Shell sharedBrowserAccess={{ grant, onLeave: leave }} onInitialVisualReady={() => document.getElementById('splash')?.remove()} />
     </Suspense>
   }
-  const settled = ['invited', 'ended', 'leave-confirm', 'left'].includes(status)
+  const settled = ['ended', 'leave-confirm', 'left'].includes(status)
   const title = {
-    invited: 'Trusted access to this Möbius',
     ended: 'Shared access ended',
     'leave-confirm': 'Leave this shared Möbius?',
     left: 'You left this shared Möbius',
@@ -119,13 +100,6 @@ export default function SharedBrowserAccess({ initialEntry = null }) {
         </form>
       </>}
       {status === 'left' && <p>Your access to this Möbius has ended. You can close this tab.</p>}
-      {status === 'invited' && <>
-        <p>This invitation grants access to the same chats, apps, data, and actions on this Möbius instance. It is not a private workspace or a limited preview.</p>
-        <p>Accept only if you trust the person who shared it and are comfortable acting in their instance.</p>
-        <p>Accepting this invitation replaces any other shared-access sign-in in this browser. Your owner sign-in is not changed.</p>
-        <button type="button" onClick={accept}>Accept shared access</button>
-      </>}
-      {status === 'working' && <p role="status">Opening shared access…</p>}
       {status === 'ended' && <>
         <p>{logoutFailed
           ? 'Access is closed in this tab, but server sign-out could not be confirmed. Reloading may restore access.'

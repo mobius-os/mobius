@@ -181,6 +181,12 @@ function ignoredElement(node) {
   )
 }
 
+// An interactive block (a native chat visual) names the readable text it
+// stands for; its controls and drawing would copy as run-together labels.
+function plainTextProjection(node) {
+  return node.getAttribute?.('data-plain-text') ?? null
+}
+
 function texFrom(node) {
   const annotations = node?.querySelectorAll?.('annotation') || []
   for (const annotation of annotations) {
@@ -262,6 +268,8 @@ function markdownNode(node, linePrefix = '') {
   if (node.nodeType === TEXT_NODE) return escapeMarkdownText(node.nodeValue ?? node.textContent, linePrefix)
   if (node.nodeType === DOCUMENT_FRAGMENT_NODE) return markdownChildren(node)
   if (node.nodeType !== ELEMENT_NODE || ignoredElement(node)) return ''
+  const projection = plainTextProjection(node)
+  if (projection != null) return `${escapeMarkdownText(projection)}\n\n`
 
   const tag = tagOf(node)
   const childMarkdown = () => markdownChildren(node)
@@ -294,6 +302,9 @@ function markdownNode(node, linePrefix = '') {
     return `${fence}${language}\n${value.replace(/\n$/, '')}\n${fence}\n\n`
   }
   if (tag === 'a') {
+    // A file chip shows a short name; what it stands for is the full path.
+    const file = node.getAttribute?.('data-file-path')
+    if (file) return inlineCode(file)
     const label = childMarkdown()
     const href = node.getAttribute?.('href') || ''
     if (!href) return label
@@ -340,6 +351,8 @@ function plainNode(node) {
   if (node.nodeType === TEXT_NODE) return String(node.nodeValue ?? node.textContent ?? '')
   if (node.nodeType === DOCUMENT_FRAGMENT_NODE) return plainChildren(node)
   if (node.nodeType !== ELEMENT_NODE || ignoredElement(node)) return ''
+  const projection = plainTextProjection(node)
+  if (projection != null) return `${projection}\n\n`
 
   const tag = tagOf(node)
   const children = () => plainChildren(node)
@@ -356,6 +369,7 @@ function plainNode(node) {
     return `${code?.textContent ?? node.textContent ?? ''}\n\n`
   }
   if (tag === 'img') return node.getAttribute?.('alt') || ''
+  if (tag === 'a' && node.getAttribute?.('data-file-path')) return node.getAttribute('data-file-path')
   if (tag === 'blockquote') {
     return `${children().trim().split('\n').map(line => `> ${line}`).join('\n')}\n\n`
   }
@@ -413,6 +427,31 @@ function cloneRangeWithContext(range, block) {
   return selected
 }
 
+/** A visual's projection (plainTextProjection) is the text of all of it. The
+ * clone of one the selection only cuts through, or lies inside, keeps that
+ * attribute but not that content, so it drops the attribute and copies just
+ * the text selected, as any other block does. Whether the selection covers a
+ * visual is decided on that visual's own range: another visual's text can
+ * equal what was selected of this one. The clone holds exactly the visuals
+ * the range intersects (Range.cloneContents plus the rebuilt ancestors), in
+ * document order, so the n-th projection in the clone is the n-th visual the
+ * range intersects. */
+function keepWholeProjections(clone, range, block) {
+  const covered = Array.from(block.querySelectorAll?.('[data-plain-text]') || [])
+    .filter(node => rangeIntersectsNode(range, node))
+    .map(node => {
+      const whole = node.ownerDocument.createRange()
+      whole.selectNodeContents(node)
+      return rangeInsideNode(range, node)?.toString() === whole.toString()
+    })
+  const copies = [clone, ...Array.from(clone.querySelectorAll?.('[data-plain-text]') || [])]
+    .filter(copy => plainTextProjection(copy) != null)
+  copies.forEach((copy, i) => {
+    if (copies.length !== covered.length || !covered[i]) copy.removeAttribute('data-plain-text')
+  })
+  return clone
+}
+
 function selectedMarkdownPayload(root, selection, markdownForBlock) {
   if (!root || !selection || selection.rangeCount !== 1 || selection.isCollapsed) return null
   const range = selection.getRangeAt(0)
@@ -436,7 +475,7 @@ function selectedMarkdownPayload(root, selection, markdownForBlock) {
     const fullRange = block.ownerDocument.createRange()
     fullRange.selectNodeContents(block)
     const selectedAllRenderedText = overlap.toString() === fullRange.toString()
-    const clone = cloneRangeWithContext(overlap, block)
+    const clone = keepWholeProjections(cloneRangeWithContext(overlap, block), overlap, block)
     // Only a selection wholly inside one block is "just this item's text"; a
     // selection reaching another block keeps the list or table it cuts through.
     const fragment = overlaps.length === 1 && !selectedAllRenderedText

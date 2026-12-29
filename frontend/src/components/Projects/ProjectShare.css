@@ -26,7 +26,7 @@
 .project-share__unsaved-item { display: grid; gap: 6px; }
 .project-share__unsaved-item label { font-size: 13px; font-weight: 600; }
 .project-share__unsaved-item code { font-weight: 400; color: var(--muted); }
-.project-share__unsaved textarea { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: 13px/1.5 var(--font-mono, ui-monospace, monospace); resize: vertical; }
+.project-share__unsaved textarea { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: 13px/1.5 var(--mono); resize: vertical; }
 .project-share__unsaved .m-btn { justify-self: start; }
 
 /* The end screen can hold copyable text taller than a phone: it scrolls

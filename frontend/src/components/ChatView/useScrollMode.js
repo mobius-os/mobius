@@ -76,7 +76,8 @@
 
 
 import { dpx } from '../../lib/desktopDensity.js'
-import { useState, useRef, useLayoutEffect, useCallback } from 'react'
+import { useState, useRef, useLayoutEffect, useCallback, useMemo } from 'react'
+import { flushSync } from 'react-dom'
 import { softKeyboardShowing } from '../../lib/softKeyboard.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
@@ -351,6 +352,45 @@ export default function useScrollMode({
   const readerScrollElRef = useRef(null)
   const gestureSequenceRef = useRef(0)
   const resumeLayoutAfterGestureRef = useRef(null)
+  // Transcript-source handoffs share the observer's guarded geometry pass;
+  // sizing the reservation and applying its mode must happen before paint.
+  const committedLayoutRunRef = useRef(null)
+  // Synchronize each transcript-source handoff before
+  // paint, including reservation consumption and an armed PIN -> FOLLOW
+  // transition. The same effect-owned pass handles reader-gesture deferral
+  // and conditional anchor/pin repair; no second scroll authority is created.
+  // ResizeObserver owns live reveal and intrinsic media/markdown growth.
+  const reapplyActiveMode = useCallback(() => {
+    if (!revealedRef.current || !readingPositionOwnerRef.current) return
+    committedLayoutRunRef.current?.({
+      forceApply: modeRef.current.kind === 'FOLLOW_BOTTOM',
+    })
+  }, [])
+  // Content that would change its own size waits here while the reader scrolls
+  // or presses. The change and the hold that keeps the text in place then happen
+  // in one task: a frame later the reader's next input could own the scroll.
+  const waitingForYieldRef = useRef(new Set())
+  const runWaitingForYield = useCallback(() => {
+    if (!layoutMayOwnScroll(gestureWindowUntilRef.current, performance.now(), touchContactCountRef.current > 0)) return
+    const runs = [...waitingForYieldRef.current]
+    if (!runs.length) return
+    waitingForYieldRef.current.clear()
+    flushSync(() => runs.forEach(run => run()))
+    // Repairs a hold only where the change moved it: a hold older than the
+    // reader's last scroll must not be written again.
+    reapplyActiveMode()
+  }, [reapplyActiveMode])
+  const frameInputRef = useRef(null)
+  // What a frame in a reply needs of the reader (chatReaderContext.js).
+  const reader = useMemo(() => ({
+    whenYields(run) {
+      waitingForYieldRef.current.add(run)
+      // Not from here: this may be called while React is committing.
+      queueMicrotask(runWaitingForYield)
+      return () => waitingForYieldRef.current.delete(run)
+    },
+    frameInput: input => frameInputRef.current?.(input),
+  }), [runWaitingForYield])
   const settlePendingReaderGestureRef = useRef(null)
   // A newer semantic action (Send, attention nudge) supersedes any reader
   // settlement still waiting on the quiet edge. The effect publishes its
@@ -456,9 +496,6 @@ export default function useScrollMode({
   // paneResized() forwards to it (null when no scroll DOM is mounted). Mirrors
   // the forceRevealRef / resumeLayoutAfterGestureRef effect-bridge pattern.
   const paneResizeRunRef = useRef(null)
-  // Transcript-source handoffs share the observer's guarded geometry pass;
-  // sizing the reservation and applying its mode must happen before paint.
-  const committedLayoutRunRef = useRef(null)
   // Footer height changes are scroll geometry: the controller observes the
   // footer and publishes its list clearance in the same guarded transaction.
   // Controlled composer edits must publish their draft before a PIN -> FOLLOW
@@ -796,6 +833,9 @@ export default function useScrollMode({
   const captureSendIntent = useCallback((options = {}) => {
     transientSearchRevealRef.current = false
     const intent = readSendIntent(options)
+    // A send that does not pin holds the place just scrolled to, not the one
+    // held before that scroll.
+    if (!intent.willPin) settlePendingReaderGestureRef.current?.()
     supersedePendingReaderGesture()
     return intent
   }, [readSendIntent, supersedePendingReaderGesture])
@@ -1478,6 +1518,7 @@ export default function useScrollMode({
       const resumeReveal = revealAfterReaderYields
       revealAfterReaderYields = null
       resumeReveal?.()
+      queueMicrotask(runWaitingForYield)
     }
     resumeLayoutAfterGestureRef.current = resumeLayoutAfterGesture
 
@@ -2526,6 +2567,16 @@ export default function useScrollMode({
       touchContactCountRef.current = 0
       settleReaderScroll()
     }
+    // The browser gives a frame in a reply the wheel, keys and touches over it,
+    // then scrolls the transcript with them. The frame says so, and they own the
+    // scroll like any other input: unheard, a layout pass would put the reader
+    // back where the scroll began.
+    const onFrameInput = ({ type, touches, ...input }) => {
+      if (type !== 'touch') { onUserInput({ ...input, type, target: scrollEl }); return }
+      if (touches > touchContactCountRef.current) onUserInput({ type: 'pointerdown', pointerType: 'touch', target: scrollEl })
+      onTouchContactChange({ touches: { length: touches } })
+    }
+    frameInputRef.current = onFrameInput
     const runComposerTailIntent = (event) => {
       if (!composerTailIntentRequestsFollow(event, scrollEl)) return
       // A pinned prompt can be at the physical tail solely because its
@@ -2722,6 +2773,7 @@ export default function useScrollMode({
       window.removeEventListener('touchcancel', onWindowTouchContactEnd)
       document.removeEventListener('visibilitychange', onVisibilityHiddenClearContact)
       chatEl?.removeEventListener('pointerdown', onComposerPointerDown)
+      if (frameInputRef.current === onFrameInput) frameInputRef.current = null
       if (composerEditRunRef.current === runComposerTailIntent) {
         composerEditRunRef.current = null
       }
@@ -2744,18 +2796,6 @@ export default function useScrollMode({
     chatRef,
     footRef,
   ])
-
-  // Synchronize each transcript-source handoff before
-  // paint, including reservation consumption and an armed PIN -> FOLLOW
-  // transition. The same effect-owned pass handles reader-gesture deferral
-  // and conditional anchor/pin repair; no second scroll authority is created.
-  // ResizeObserver owns live reveal and intrinsic media/markdown growth.
-  const reapplyActiveMode = useCallback(() => {
-    if (!revealedRef.current || !readingPositionOwnerRef.current) return
-    committedLayoutRunRef.current?.({
-      forceApply: modeRef.current.kind === 'FOLLOW_BOTTOM',
-    })
-  }, [])
 
   // Terminal stream promotion and final buffered text can land in separate
   // React/browser phases. Observe committed geometry until two consecutive
@@ -2958,5 +2998,6 @@ export default function useScrollMode({
     settleStreamingPin,
     composerEdited,
     paneResized,
+    reader,
   }
 }

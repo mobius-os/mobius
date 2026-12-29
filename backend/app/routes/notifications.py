@@ -124,6 +124,9 @@ def send_notification(
     source_type, source_id = "app", str(principal.app_id)
   else:
     source_type, source_id = body.source_type, body.source_id
+    if source_type == "agent" and not source_id:
+      # Which agent it was, so chats that pick the same tag stay apart.
+      source_id = principal.chat_id
   notification_id = None
   if body.idempotency_key:
     # A retry with the same key names the same row, so the primary key admits
@@ -147,6 +150,7 @@ def send_notification(
       target=body.target,
       actions=actions_list,
       tag=body.tag,
+      progress=body.progress.model_dump() if body.progress else None,
       notification_id=notification_id,
       raise_unsaved=True,
     )

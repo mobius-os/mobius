@@ -1,6 +1,6 @@
 {
- "revision": 7,
- "digest": "3637f21d4bbe6cee81e2d0c1f2958c3c3d8cca28626d55cc8825b6b906782a02",
+ "revision": 9,
+ "digest": "be612cb3631b9c64bff9d640efb73325ff32225dd77a52de5051ead0edb737aa",
  "tools": [
   {
    "name": "spawn_agent",
@@ -562,6 +562,23 @@
    }
   },
   {
+   "name": "remember_for_project",
+   "description": "Save one fact that later work in this project will need, so nobody has to say it again; Möbius files it into the project's shared notes. Call it in the same turn the fact comes up, once per fact: a decision or rule and its reason, a change to an earlier one and what it replaces, what something in the project means or how it must be read or counted, how people here want things done, a lesson learned, a question left open. Doing the task does not save the reason behind it. Lead with the fact, then why, in words that make sense on their own months from now. Keep names, amounts and dates exact, with absolute dates. Record what people said or decided, not what you proposed. Everyone on the project can read it, so leave out private facts about a person, and any key, token or password. Not for progress reports, small fixes, or what the files already say.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "fact": {
+      "type": "string",
+      "description": "One fact that stands alone, with its reason, e.g. \"The report quotes prices without tax, because its readers are all companies.\""
+     }
+    },
+    "required": [
+     "fact"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
    "name": "notify_owner",
    "description": "Send the owner a push notification for a meaningful event: a finished long task, an error that needs them outside a card, or when they asked to be told. Not for routine confirmations, and not for anything recorded with owner_input: showing it sends its own notification. target defaults to this chat's in-app link; use /shell/?app=ID for an app or /shell/?settings=SECTION for a Settings section. tag groups pushes about one thing so a newer one replaces the older. The push is skipped while the owner is viewing this chat. Never fire one from a script under test.",
    "inputSchema": {
@@ -619,7 +636,7 @@
   },
   {
    "name": "open_item",
-   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, customization (colors and layout, and whether the agent may change Möbius itself), github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page) or mobius-models (Möbius credit and models) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
+   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, customization (colors and layout, and whether the agent may change Möbius itself), github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page), mobius-models (Möbius credit and models) or updates (Möbius's own updates) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -1293,6 +1310,28 @@
    "screenshot",
    "read_more",
    "send_agent_message"
+  ],
+  "owner_in_project": [
+   "spawn_agent",
+   "message_agent",
+   "stop_agent",
+   "list_agents",
+   "promote_goal",
+   "update_goal",
+   "read_goal",
+   "declare_wait",
+   "owner_input",
+   "request_key",
+   "claim_agent_work",
+   "finish_agent_work",
+   "notify_owner",
+   "open_item",
+   "list_apps",
+   "apply_app",
+   "screenshot",
+   "read_more",
+   "send_agent_message",
+   "remember_for_project"
   ],
   "owner_without_coordination": [
    "spawn_agent",

@@ -5,13 +5,15 @@
 // for `?down=<ms>`, then comes back on a new boot with the interrupted reply
 // saved (ending in that marker) and, `?resumeAfter=<ms>` later, the resumed
 // run streaming as its own reply (the server's auto-retry row, whose `ts`
-// precedes the interrupted reply's end, as it does on the server). All
-// content is invented.
+// precedes the interrupted reply's end, as it does on the server). With
+// `?helper=1` the reply's last step launches a helper that the same restart
+// interrupts, and the resumed run starts after both. All content is invented.
 import { json, encode, eventStream, respond, respondStream, shellRead, systemStream } from './fakeShellServer.js'
 
 const params = new URLSearchParams(location.search)
 const downMs = Number(params.get('down') || 1500)
 const resumeAfter = Number(params.get('resumeAfter') || 0)
+const withHelper = params.get('helper') === '1'
 const CHAT = 'restart'
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
@@ -35,7 +37,7 @@ const OLD_ID = 'rt-old'
 const NEW_ID = 'auto-retry-new'
 const oldStart = now - 110000
 
-let phase = 'running' // running | down | back | resumed
+let phase = 'running' // running | down | back | resumed | finished
 let oldItems = [] // what the interrupted run has streamed so far
 let newSent = []
 let live = null
@@ -44,11 +46,23 @@ const system = systemStream()
 const oldBlocks = () => oldItems.filter(event => event.type === 'text').map(event => ({ type: 'text', content: event.content }))
 const pauseBlock = { type: 'error', message: 'Paused for a platform update.', resumable: true, pause: { kind: 'restart' } }
 let oldEndedAt = 0
+let helperStartedAt = 0
+let resumedAt = 0
+let newEndedAt = 0
+// The helper is drawn after everything the interrupted reply had streamed.
+const activity = () => ({ next_before: null, events: !helperStartedAt ? [] : [{
+  id: 'helper:nests', type: 'helper_result', title: 'Check the nesting notes', delegation_id: 'nests', child_chat_id: 'nests-chat',
+  provider: 'claude', model: null, activity: null, created_at: new Date(helperStartedAt).toISOString(), started_at: new Date(helperStartedAt).toISOString(),
+  ...(phase === 'running' ? { status: 'running', duration_ms: null }
+    : { status: 'interrupted', duration_ms: 42000, restart_interrupted_at: new Date(oldEndedAt).toISOString() }),
+  display_position: { assistant_message_id: OLD_ID, block_index: oldBlocks().length },
+}] })
 const saved = () => {
   if (phase === 'running') return [...messages, { role: 'assistant', id: OLD_ID, ts: oldStart, blocks: oldBlocks() }]
-  const rows = [...messages, { role: 'assistant', id: OLD_ID, ts: oldStart, run_ended_ts: oldEndedAt, blocks: [...oldBlocks(), pauseBlock] }]
-  if (phase === 'resumed' && newSent.length) {
-    rows.push({ role: 'assistant', id: NEW_ID, ts: oldEndedAt - 300, continuation_reason: 'restart',
+  const rows = [...messages, { role: 'assistant', id: OLD_ID, ts: oldStart, run_ended_ts: oldEndedAt, restart_paused_ts: oldEndedAt, blocks: [...oldBlocks(), pauseBlock] }]
+  if (['resumed', 'finished'].includes(phase) && newSent.length) {
+    rows.push({ role: 'assistant', id: NEW_ID, ts: withHelper ? resumedAt : oldEndedAt - 300, continuation_reason: 'restart',
+      ...(phase === 'finished' ? { run_ended_ts: newEndedAt } : {}),
       blocks: newSent.filter(event => event.type === 'text').map(event => ({ type: 'text', content: event.content })) })
   }
   return rows
@@ -57,7 +71,7 @@ const runningNow = () => phase === 'running' || phase === 'resumed'
 const activeId = () => (phase === 'running' ? OLD_ID : phase === 'resumed' ? NEW_ID : null)
 const detail = () => ({
   ...chats[0], messages: saved(), offset: 0, total: saved().length, running: runningNow(),
-  run_id: activeId(), run_status: runningNow() ? 'running' : 'completed', runtime_revision: { running: 3, down: 3, back: 4, resumed: 5 }[phase],
+  run_id: activeId(), run_status: runningNow() ? 'running' : 'completed', runtime_revision: { running: 3, down: 3, back: 4, resumed: 5, finished: 6 }[phase],
   active_assistant_message_id: activeId(), goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: [], owner_block_run_id: null, owner_requests_version: 1,
 })
@@ -84,6 +98,7 @@ window.streamOld = () => {
   send({ type: 'tool_end', tool_use_id: 'ot1', output: 'notes.md' }, oldItems)
   send({ type: 'text', content: OLD[1], text_item_id: 'o2' }, oldItems)
   send({ type: 'text', content: OLD[2], text_item_id: 'o3' }, oldItems)
+  if (withHelper) helperStartedAt = Date.now()
 }
 
 window.restart = async () => {
@@ -100,10 +115,20 @@ window.restart = async () => {
   bootId = 'boot-2'
   await new Promise(resolve => setTimeout(resolve, resumeAfter))
   phase = 'resumed'
+  resumedAt = Date.now()
   system.send({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT, run_id: NEW_ID })
 }
 window.streamNew = () => {
   send({ type: 'text', content: 'Picking up after the restart with the next rare bird. ', text_item_id: 'n1', assistant_message_id: NEW_ID }, newSent)
+}
+// The resumed run finishes, so its saved reply replaces the live one.
+window.finishNew = () => {
+  newEndedAt = Date.now()
+  phase = 'finished'
+  live?.enqueue(encode({ type: 'done', run_ended_ts: newEndedAt }))
+  live?.close()
+  live = null
+  system.send({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: NEW_ID })
 }
 
 let bootId = 'boot-1'
@@ -134,6 +159,7 @@ function serve(path) {
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, running: runningNow() })))
   if (path === `/api/chats/${CHAT}`) return json(detail())
   if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
+  if (path === `/api/chats/${CHAT}/activity`) return json(activity())
   return shellRead(path) || json({})
 }
 

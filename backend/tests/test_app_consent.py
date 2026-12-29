@@ -9,11 +9,10 @@ import time
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
 from app import app_consent, app_jobs, auth, models
 from app.config import get_settings
-from app.schema_migrations import _add_app_accepted_consent
 from tests.test_apps_install import _stub_resolver_run_chat, bypass_url_validation  # noqa: F401
 
 STORE_URL = "https://example.test/store-app/mobius.json"
@@ -175,21 +174,6 @@ def test_notes_name_other_holders_and_pairing(db):
   assert "Also held by Reader" in notes["chat_log_access"] and "hold only" in notes["chat_log_access"]
   assert "Sharer" in notes["cross_app_access"]
   assert "Reader could read it" in notes["share_with_apps"]
-
-
-def test_migration_grandfathers_existing_apps_and_is_idempotent():
-  engine = create_engine("sqlite://")
-  contract = _contract(github_access=True)
-  with engine.begin() as conn:
-    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY, capability_contract JSON, project_templates_json JSON)"))
-    conn.execute(text("INSERT INTO apps (id, capability_contract, project_templates_json) VALUES (1, :c, NULL), (2, NULL, NULL)"), {"c": json.dumps(contract)})
-  _add_app_accepted_consent(engine)
-  _add_app_accepted_consent(engine)
-  with engine.connect() as conn:
-    rows = dict(conn.execute(text("SELECT id, accepted_consent FROM apps")).fetchall())
-  record = json.loads(rows[1])
-  assert record["via"] == "migration" and record["contract"] == contract
-  assert rows[2] is None
 
 
 def test_every_contract_permission_has_a_row():

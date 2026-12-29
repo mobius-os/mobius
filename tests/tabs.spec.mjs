@@ -20,6 +20,7 @@ import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { settledBox } from './_geometry.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { seedWorkspace } from './_workspaceSeed.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const APP_ID = 990001
@@ -263,8 +264,7 @@ test.describe('Tabs', () => {
 
     // Tap the chat tab (the one that is NOT the app) — back to the chat.
     await page.getByRole('button', { name: chat.title, exact: true }).click()
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll'))
-      .toBeVisible({ timeout: 3000 })
+    await expect(shownTranscript(page)).toBeVisible({ timeout: 3000 })
 
     // Close the app tab — one fewer tab, and the strip STAYS: builder shows its
     // chrome even at a single tab (owner: "builder strip always visible").
@@ -282,8 +282,7 @@ test.describe('Tabs', () => {
       key => JSON.parse(localStorage.getItem(key))?.viewMode,
       paneModel.STORAGE_KEY,
     ), { timeout: 3000 }).toBe('single')
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll'))
-      .toBeVisible({ timeout: 3000 })
+    await expect(shownTranscript(page)).toBeVisible({ timeout: 3000 })
     await expect(page.locator('[data-chat-surface="painted"] .chat__msg--user'))
       .toContainText(prompt)
   })

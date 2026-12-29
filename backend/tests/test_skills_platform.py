@@ -47,7 +47,7 @@ def seed_names(monkeypatch, tmp_path):
 def _app_token(db, *, manage_skills):
   """A registered app + an app-scoped JWT with/without manage_skills."""
   from app import models
-  from app.auth import create_access_token
+  from test_app_fixtures import mint_app_token
 
   suffix = "manage" if manage_skills else "read-only"
   app_row = models.App(
@@ -62,9 +62,7 @@ def _app_token(db, *, manage_skills):
   db.add(app_row)
   db.commit()
   db.refresh(app_row)
-  token = create_access_token(
-    {"sub": "test", "scope": "app", "app_id": app_row.id},
-  )
+  token = mint_app_token(app_row.id)
   return {"Authorization": f"Bearer {token}"}
 
 
