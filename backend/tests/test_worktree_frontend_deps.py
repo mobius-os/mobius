@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -12,6 +16,7 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "frontend-deps.sh"
 WT_NPM_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "wt-npm.sh"
+REAL_FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
 
 
 def test_wt_npm_is_executable():
@@ -665,6 +670,8 @@ def _browser_test_fixture(
     " else echo no-package; fi\n"
     "  exit 0\n"
     "fi\n"
+    # The install check (check-frontend-deps.mjs DIR) fails for a marked tree.
+    "if [ -e \"$2/node_modules/.not-from-lock\" ]; then printf 'lock-mismatch\\n'; exit 3; fi\n"
     "printf 'ready\\n'\n"
   )
   (primary / "package-lock.json").write_text('{"lockfileVersion": 3}\n')
@@ -784,3 +791,154 @@ def test_wt_npm_runs_a_caller_that_reports_skips_without_borrowing_or_refusing(t
   assert "this caller reports skipped tests itself" in result.stderr
   assert "borrowing the browser-test package" not in result.stderr
   assert not os.path.lexists(review / "node_modules")
+
+
+def test_wt_npm_lends_the_root_install_only_when_it_is_built_from_its_lock(tmp_path: Path):
+  # The same proof as a frontend loan: an identical lock is not enough when
+  # the donor's install does not match it.
+  primary, review, env = _browser_test_fixture(tmp_path)
+  (primary / "node_modules" / ".not-from-lock").write_text("")
+
+  refused = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "test"],
+    cwd=review, env=env, text=True, capture_output=True, check=False,
+  )
+
+  assert refused.returncode == 6, refused.stderr
+  assert f"it is installed in {primary}" in refused.stderr
+  assert "borrowing the browser-test package" not in refused.stderr
+  assert not (tmp_path / "observed").exists()
+  assert not os.path.lexists(review / "node_modules")
+
+
+def test_wt_npm_rejects_root_dependency_proof_drift(tmp_path: Path):
+  primary, review, env = _browser_test_fixture(tmp_path)
+  (Path(env["PATH"].split(":")[0]) / "npm").write_text(
+    "#!/bin/sh\nprintf '\\n' >> \"$WT_NPM_PRIMARY_ROOT_LOCK\"\n"
+  )
+
+  result = subprocess.run(
+    ["bash", str(WT_NPM_SCRIPT), "test"],
+    cwd=review, env={**env, "WT_NPM_PRIMARY_ROOT_LOCK": str(primary / "package-lock.json")},
+    text=True, capture_output=True, check=False,
+  )
+
+  assert result.returncode == 5, result.stderr
+  assert "borrowing the browser-test package" in result.stderr
+  assert "dependency proof changed" in result.stderr
+  assert not os.path.lexists(review / "node_modules")
+
+
+def _wt_npm_bash_function(name: str) -> str:
+  text = WT_NPM_SCRIPT.read_text()
+  start = text.index(f"\n{name}() {{\n") + 1
+  return text[start:text.index("\n}\n", start) + 3]
+
+
+_NPM_COMMANDS = [
+  [], ["install"], ["test"], ["t"], ["tst"], ["test", "--", "x.test.js"],
+  ["run", "test"], ["run", "-s", "test:lib:file", "--", "x.test.js"], ["run", "-s", "--", "test"],
+  ["run-script", "test:hooks"], ["rum", "test:x"], ["urn", "build"], ["run", "build"],
+  ["run", "testing"], ["run", "lint", "test"], ["run", "-s"], ["run"],
+  ["exec", "--", "node", "--test", "x.test.js"], ["x", "node", "--test"],
+  ["exec", "--no", "--", "node", "--test", "a.test.js"], ["exec", "--no", "node", "--test"],
+  ["exec", "--", "vite"], ["exec", "--", "node", "script.mjs"], ["exec", "node", "--", "--test"],
+]
+
+
+def test_wt_npm_and_heavy_run_admission_agree_on_what_runs_tests():
+  # wt-npm.sh has its own copy of heavy_test_admission.npm_runs_tests; this
+  # keeps the two in step.
+  script = Path(__file__).resolve().parents[1] / "scripts" / "heavy_test_admission.py"
+  spec = importlib.util.spec_from_file_location("heavy_test_admission_for_wt_npm", script)
+  admission = importlib.util.module_from_spec(spec)
+  sys.modules[spec.name] = admission
+  spec.loader.exec_module(admission)
+  function = _wt_npm_bash_function("npm_runs_tests")
+  for command in _NPM_COMMANDS:
+    in_bash = subprocess.run(
+      ["bash", "-c", function + 'npm_runs_tests "$@"', "bash", *command],
+      text=True, capture_output=True, check=False,
+    ).returncode == 0
+    assert in_bash == admission.npm_runs_tests(command), command
+
+
+def _mounts_pages(*npm_args: str, frontend: Path = REAL_FRONTEND) -> str:
+  """wt-npm's answer to whether a run loads a mounted browser test, asked of
+  the real frontend's package.json and test files."""
+  source = re.search(
+    r"^read -r -d '' RUN_MOUNTS_PAGES_JS <<'JS'\n(.*?)^JS$", WT_NPM_SCRIPT.read_text(), re.S | re.M,
+  ).group(1)
+  return subprocess.run(
+    ["node", "--input-type=module", "-e", source, *npm_args],
+    cwd=frontend, text=True, capture_output=True, check=True,
+  ).stdout.strip()
+
+
+_BROWSER_TEST = "src/lib/__tests__/customizationPreview.test.js"  # imports @playwright/test
+_HARNESS_TEST = "src/components/ChatView/__tests__/ownerBlockSelect.test.js"  # through a harness
+_PLAIN_TEST = "src/lib/__tests__/accountLinkBroker.test.js"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+@pytest.mark.parametrize(("npm_args", "expected"), [
+  (["test"], "yes"),
+  (["run", "-s", "test:lib"], "yes"),
+  (["run", "-s", "test:hooks"], "yes"),
+  (["run", "test:coverage"], "yes"),
+  (["run", "-s", "test:lib:shard", "--", "--shard=1/4"], "yes"),
+  (["run", "-s", "test:lib:file", "--", _BROWSER_TEST], "yes"),
+  (["run", "-s", "test:lib:file", "--", _PLAIN_TEST, _HARNESS_TEST], "yes"),
+  (["exec", "--no", "--", "node", "--test", _BROWSER_TEST], "yes"),
+  (["run", "-s", "test:structure"], "no"),
+  (["run", "test:overlays"], "no"),
+  (["run", "-s", "test:frame-tokens"], "no"),
+  (["run", "-s", "test:lib:file", "--", _PLAIN_TEST], "no"),
+  (["exec", "--no", "--", "node", "--test", _PLAIN_TEST], "no"),
+])
+def test_wt_npm_reads_which_runs_load_mounted_browser_tests_from_package_json(npm_args, expected):
+  for path in (_BROWSER_TEST, _HARNESS_TEST, _PLAIN_TEST):
+    assert (REAL_FRONTEND / path).is_file(), path
+  assert "@playwright/test" in (REAL_FRONTEND / _BROWSER_TEST).read_text()
+  assert "@playwright/test" not in (REAL_FRONTEND / _HARNESS_TEST).read_text()
+  assert _mounts_pages(*npm_args) == expected
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_wt_npm_refuses_only_runs_that_would_load_mounted_browser_tests(tmp_path: Path):
+  # With another checkout holding the package on a different root lock, only
+  # a run that would load a mounted browser test is refused: check scripts
+  # and unit tests that open no page still run.
+  _, review, env = _browser_test_fixture(tmp_path, same_root_lock=False)
+  frontend = review / "frontend"
+  manifest = json.loads((frontend / "package.json").read_text())
+  manifest["scripts"] = json.loads((REAL_FRONTEND / "package.json").read_text())["scripts"]
+  (frontend / "package.json").write_text(json.dumps(manifest))
+  (frontend / "scripts").mkdir()
+  for name in ("check-structural-test-allowlist.mjs", "check-pane-overlays.mjs"):
+    shutil.copy(REAL_FRONTEND / "scripts" / name, frontend / "scripts" / name)
+  (frontend / "src" / "lib").mkdir(parents=True)
+  (frontend / "src" / "lib" / "pure.test.js").write_text("import { test } from 'node:test'\n")
+  (frontend / "src" / "lib" / "mounted.test.js").write_text("import { chromium } from '@playwright/test'\n")
+  fake_node = Path(env["PATH"].split(":")[0]) / "node"
+  fake_node.write_text(
+    "#!/bin/sh\n"
+    f"case \"$3\" in *scriptRuns*) exec {shutil.which('node')} \"$@\" ;; esac\n"
+    + fake_node.read_text().removeprefix("#!/bin/sh\n")
+  )
+
+  def run(*npm_args):
+    return subprocess.run(
+      ["bash", str(WT_NPM_SCRIPT), *npm_args], cwd=review, env=env, text=True, capture_output=True, check=False,
+    )
+
+  for npm_args in (
+    ["run", "-s", "test:lib:file", "--", "src/lib/pure.test.js"], ["run", "test:structure"], ["run", "test:overlays"],
+  ):
+    allowed = run(*npm_args)
+    assert allowed.returncode == 0, (npm_args, allowed.stderr)
+    assert "browser tests" not in allowed.stderr
+  for npm_args in (["run", "-s", "test:lib:file", "--", "src/lib/mounted.test.js"], ["run", "-s", "test:lib"]):
+    refused = run(*npm_args)
+    assert refused.returncode == 6, (npm_args, refused.stderr)
+    assert "mounted browser tests would be skipped" in refused.stderr

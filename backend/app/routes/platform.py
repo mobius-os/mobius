@@ -131,9 +131,8 @@ _PLAN_ERROR_MESSAGES = {
   "update_copy_path_taken": (
     "A folder where an update keeps its merge copy holds something Möbius "
     "cannot safely remove: platform-update-candidate beside Möbius's own "
-    "source, or, from an older update, mobius-overlay-candidate inside its "
-    ".git folder. Move or rename that folder, then try again; nothing was "
-    "changed."
+    "source, or mobius-overlay-candidate inside its .git folder. Move or "
+    "rename that folder, then try again; nothing was changed."
   ),
 }
 

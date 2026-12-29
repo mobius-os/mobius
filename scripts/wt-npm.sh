@@ -80,6 +80,8 @@ root_borrowed_modules=""
 root_borrowed_temp=""
 root_borrowed_owner=""
 root_borrowed_link_identity=""
+borrowed_proof=""
+root_borrowed_proof=""
 npm_pid=""
 pending_signal_name=""
 pending_signal_status=""
@@ -208,34 +210,73 @@ trap 'forward_signal HUP 129' HUP
 trap 'forward_signal INT 130' INT
 trap 'forward_signal TERM 143' TERM
 
-status="$(mobius_frontend_deps_status "$FRONTEND")"
-if [ "$status" = "missing" ]; then
-  # Git's registered worktrees are the bounded candidate set, primary first.
-  # Reviews on a different lock can reuse a sibling's proven install instead
-  # of each allocating another ~500 MiB. Never discover candidates by walking
-  # the data volume or borrow a semver-only match. The normal loan lifetime
-  # and before/after proof below remain identical for every candidate.
-  shared_modules=""
+# find_exact_lock_install DIR [PACKAGE]: borrow candidates for DIR (this
+# checkout's frontend/ or its root) are the same path in Git's registered
+# worktrees, primary first. Sets exact_lock_install to the canonical
+# node_modules of the first whose package-lock.json is byte-identical to DIR's
+# and whose install is proven built from it (mobius_frontend_deps_status), and
+# install_seen_in to the first that has PACKAGE (default: any node_modules).
+# Reviews on a different lock can reuse a sibling's proven install instead of
+# each allocating another ~500 MiB. Never discover candidates by walking the
+# data volume or borrow a semver-only match. Every loan gets the same
+# before/after proof (record_dependency_proof).
+find_exact_lock_install() {
+  local dir="$1" package="${2:-}" sub field other
+  sub="${dir#"$ROOT"}"
+  exact_lock_install=""
+  install_seen_in=""
   while IFS= read -r -d '' field; do
     case "$field" in
-      "worktree "*) shared_frontend="${field#worktree }/frontend" ;;
+      "worktree "*) other="${field#worktree }$sub" ;;
       *) continue ;;
     esac
-    [ "$shared_frontend" != "$FRONTEND" ] || continue
-    [ -f "$FRONTEND/package-lock.json" ] || break
-    [ -f "$shared_frontend/package-lock.json" ] || continue
-    cmp -s "$FRONTEND/package-lock.json" \
-      "$shared_frontend/package-lock.json" || continue
-    [ "$(mobius_frontend_deps_status "$shared_frontend")" = "ready" ] || continue
-    shared_modules="$(readlink -f "$shared_frontend/node_modules" 2>/dev/null || true)"
-    [ -n "$shared_modules" ] && break
+    [ "$other" != "$dir" ] || continue
+    [ -e "$other/node_modules${package:+/$package}" ] \
+      && install_seen_in="${install_seen_in:-${field#worktree }}"
+    [ -f "$dir/package-lock.json" ] || break
+    [ -f "$other/package-lock.json" ] || continue
+    cmp -s "$dir/package-lock.json" "$other/package-lock.json" || continue
+    [ "$(mobius_frontend_deps_status "$other")" = "ready" ] || continue
+    exact_lock_install="$(readlink -f "$other/node_modules" 2>/dev/null || true)"
+    [ -n "$exact_lock_install" ] && return 0
   done < <(git worktree list --porcelain -z)
-  if [ -n "$shared_modules" ]; then
-    if lend_modules borrowed "$FRONTEND/node_modules" "$shared_modules"; then
-      echo "wt-npm: borrowing exact-lock dependencies for this command" >&2
-    fi
-    status="$(mobius_frontend_deps_status "$FRONTEND")"
+  return 1
+}
+
+# dependency_proof DIR: what a linked install's validation rests on: the
+# canonical tree and its inode, both locks, and the install check. If any of
+# it changes while npm runs, a successful command is not a trustworthy
+# validation of this checkout.
+dependency_proof() {
+  local dir="$1" modules
+  modules="$(readlink -f "$dir/node_modules" 2>/dev/null || true)"
+  printf '%s|%s|%s|%s|%s\n' "$modules" \
+    "$(stat -Lc '%d:%i' "$modules" 2>/dev/null || true)" \
+    "$(sha256sum "$dir/package-lock.json" 2>/dev/null | awk '{print $1}')" \
+    "$(sha256sum "$(dirname "$modules")/package-lock.json" 2>/dev/null | awk '{print $1}')" \
+    "$(mobius_frontend_deps_status "$dir")"
+}
+
+# record_dependency_proof PREFIX DIR: keep DIR's proof in <PREFIX>_proof when
+# its node_modules is a link (lent, or linked by hand), for
+# dependency_proof_held after the command.
+record_dependency_proof() {
+  local proof=""
+  [ -L "$2/node_modules" ] && proof="$(dependency_proof "$2")"
+  printf -v "${1}_proof" '%s' "$proof"
+}
+
+dependency_proof_held() {
+  local proof_var="${1}_proof"
+  [ -z "${!proof_var}" ] || [ "$(dependency_proof "$2")" = "${!proof_var}" ]
+}
+
+status="$(mobius_frontend_deps_status "$FRONTEND")"
+if [ "$status" = "missing" ] && find_exact_lock_install "$FRONTEND"; then
+  if lend_modules borrowed "$FRONTEND/node_modules" "$exact_lock_install"; then
+    echo "wt-npm: borrowing exact-lock dependencies for this command" >&2
   fi
+  status="$(mobius_frontend_deps_status "$FRONTEND")"
 fi
 
 case "$status" in
@@ -262,20 +303,7 @@ case "$status" in
     ;;
 esac
 
-# Record the proof used by a linked dependency tree. If the canonical install
-# or either lock changes while npm is running, a successful command is not a
-# trustworthy validation of this checkout.
-proof_modules=""
-proof_modules_identity=""
-proof_review_lock=""
-proof_source_lock=""
-if [ -L "$FRONTEND/node_modules" ]; then
-  proof_modules="$(readlink -f "$FRONTEND/node_modules" 2>/dev/null || true)"
-  proof_source_frontend="$(dirname "$proof_modules")"
-  proof_modules_identity="$(stat -Lc '%d:%i' "$proof_modules" 2>/dev/null || true)"
-  proof_review_lock="$(sha256sum "$FRONTEND/package-lock.json" | awk '{print $1}')"
-  proof_source_lock="$(sha256sum "$proof_source_frontend/package-lock.json" | awk '{print $1}')"
-fi
+record_dependency_proof borrowed "$FRONTEND"
 
 command_scratch="$(mktemp -d /tmp/mobius-wt-npm.XXXXXX)" || {
   echo "wt-npm: could not create command scratch under /tmp" >&2
@@ -300,9 +328,9 @@ if [ -z "${CHROME_BIN:-}" ] && [ -r /app/agent-browser-config.json ]; then
   fi
 fi
 
-# Whether a test run here would mount pages in Chromium. Mirrors
-# heavy_test_admission.npm_runs_tests: a test script, or exec/x running
-# `node --test` directly (the platform update's local change tests).
+# Whether this command runs tests: a test script, or exec/x running
+# `node --test` directly (the platform update's local change tests). The same
+# rule as heavy_test_admission.npm_runs_tests; a test runs both on one list.
 npm_runs_tests() {
   local arg
   case "${1:-}" in
@@ -337,6 +365,68 @@ npm_runs_tests() {
   return 1
 }
 
+# Whether a test run would load a mounted browser test, read from what it
+# runs: frontend/package.json's scripts (with their pre/post scripts and the
+# scripts they `npm run`), and the test files given. A `node --test` with a
+# `$(...)` listing or no files may load any test; with files, only those that
+# reach @playwright/test through their relative imports. A plain `node
+# script` counts when its source runs `--test` (the lib shard runner); a
+# check script such as test:structure does not. Prints yes or no; anything
+# it cannot read counts as yes.
+read -r -d '' RUN_MOUNTS_PAGES_JS <<'JS'
+const { readFileSync } = await import('node:fs')
+const { dirname, resolve } = await import('node:path')
+const read = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
+const scripts = JSON.parse(read('package.json') || '{}').scripts || {}
+const reachesBrowser = (file, seen = new Set()) => {
+  for (const path of [file, `${file}.js`, `${file}.mjs`, `${file}/index.js`]) {
+    const source = read(path)
+    if (source === null) continue
+    if (seen.has(resolve(path))) return false
+    seen.add(resolve(path))
+    for (const [, spec] of source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*['"]([^'"]+)['"]/g)) {
+      if (spec === '@playwright/test') return true
+      if (spec.startsWith('.') && reachesBrowser(resolve(dirname(path), spec), seen)) return true
+    }
+    return false
+  }
+  return false
+}
+const nodeRun = (words, extra) => {
+  const operands = [...words.slice(1), ...extra].filter(word => word && !word.startsWith('-'))
+  if (!words.includes('--test')) return /--test\b/.test(read(operands[0] || '') || '')
+  if (words.some(word => word.startsWith('$(')) || !operands.length) return true
+  return operands.some(file => reachesBrowser(resolve(file)))
+}
+const scriptRuns = (name, extra, depth = 0) => {
+  const command = scripts[name]
+  if (typeof command !== 'string' || depth > 20) return true
+  if ([`pre${name}`, `post${name}`].some(hook => hook in scripts && scriptRuns(hook, [], depth + 1))) return true
+  return command.split(/&&|\|\||[;|]/).some(segment => {
+    const words = segment.trim().split(/\s+/).filter(word => word && !/^\w+=/.test(word))
+    if (!words.length) return false
+    if (words[0] === 'node') return nodeRun(words, extra)
+    if (words[0] === 'npm' && ['run', 'run-script'].includes(words[1])) {
+      const target = words.slice(2).find(word => !word.startsWith('-'))
+      return !target || scriptRuns(target, [], depth + 1)
+    }
+    return true
+  })
+}
+const [verb, ...rest] = process.argv.slice(1)
+const named = rest.findIndex(word => !word.startsWith('-'))
+const command = rest.includes('--') ? rest.slice(rest.indexOf('--') + 1) : rest
+const mounts = ['test', 't', 'tst'].includes(verb) ? scriptRuns('test', [])
+  : ['exec', 'x'].includes(verb) ? command[0] !== 'node' || nodeRun(command, [])
+  : named < 0 || scriptRuns(rest[named], rest.slice(named + 1))
+console.log(mounts ? 'yes' : 'no')
+JS
+run_mounts_pages() {
+  local answer
+  answer="$(cd "$FRONTEND" && node --input-type=module -e "$RUN_MOUNTS_PAGES_JS" "$@" 2>/dev/null)" || answer=yes
+  [ "$answer" != no ]
+}
+
 # Mounted browser tests import @playwright/test from frontend/, which Node
 # resolves up to the repository root's node_modules; when the package or its
 # Chromium is missing they skip and the suite still reports ok. Prints ready,
@@ -351,7 +441,7 @@ browser_test_status() {
   ' 2>/dev/null) || echo "no-package"
 }
 
-if npm_runs_tests "$@"; then
+if npm_runs_tests "$@" && run_mounts_pages "$@"; then
   browser_status="$(browser_test_status)"
   # A caller that reports skipped tests itself (the updater's local change
   # comparison sets MOBIUS_TEST_SKIPS_REPORTED=1) runs as it is: it is never
@@ -359,27 +449,16 @@ if npm_runs_tests "$@"; then
   skips_reported=""
   [ "${MOBIUS_TEST_SKIPS_REPORTED:-}" = 1 ] && skips_reported=1
   # A checkout outside the main one (a worktree, the update's merge copy)
-  # borrows the root install of a registered worktree on the same root lock,
-  # the way frontend/node_modules is borrowed above.
+  # borrows the root install the way frontend/node_modules is borrowed above:
+  # same lock, proven install, same before/after proof.
   browser_installed_in=""
   if [ "$browser_status" = no-package ] && [ -z "$skips_reported" ]; then
-    root_modules=""
-    while IFS= read -r -d '' field; do
-      case "$field" in
-        "worktree "*) donor="${field#worktree }" ;;
-        *) continue ;;
-      esac
-      [ "$donor" != "$ROOT" ] || continue
-      [ -f "$donor/node_modules/@playwright/test/package.json" ] || continue
-      browser_installed_in="${browser_installed_in:-$donor}"
-      [ -f "$ROOT/package-lock.json" ] && [ -f "$donor/package-lock.json" ] || continue
-      cmp -s "$ROOT/package-lock.json" "$donor/package-lock.json" || continue
-      root_modules="$(readlink -f "$donor/node_modules" 2>/dev/null || true)"
-      [ -n "$root_modules" ] && break
-    done < <(git worktree list --porcelain -z)
-    if [ -n "$root_modules" ] && [ ! -e "$ROOT/node_modules" ] && [ ! -L "$ROOT/node_modules" ] \
-        && lend_modules root_borrowed "$ROOT/node_modules" "$root_modules"; then
-      echo "wt-npm: borrowing the browser-test package from $(dirname "$root_modules")" >&2
+    find_exact_lock_install "$ROOT" @playwright/test
+    browser_installed_in="$install_seen_in"
+    if [ -n "$exact_lock_install" ] && [ ! -e "$ROOT/node_modules" ] && [ ! -L "$ROOT/node_modules" ] \
+        && lend_modules root_borrowed "$ROOT/node_modules" "$exact_lock_install"; then
+      echo "wt-npm: borrowing the browser-test package from $(dirname "$exact_lock_install")" >&2
+      record_dependency_proof root_borrowed "$ROOT"
       browser_status="$(browser_test_status)"
     fi
   fi
@@ -396,8 +475,9 @@ if npm_runs_tests "$@"; then
       *)
         if [ -n "$browser_installed_in" ]; then
           echo "wt-npm: mounted browser tests would be skipped: this checkout cannot use @playwright/test" >&2
-          echo "  it is installed in $browser_installed_in, but $ROOT/node_modules is in the way or" >&2
-          echo "  package-lock.json differs there; install it here with: (cd \"$ROOT\" && npm ci)" >&2
+          echo "  it is installed in $browser_installed_in, but $ROOT/node_modules is in the way, or no" >&2
+          echo "  checkout has an install built from this package-lock.json; install it here with:" >&2
+          echo "  (cd \"$ROOT\" && npm ci)" >&2
           exit 6
         fi
         # Not installed in any checkout (the image does not ship it): nothing
@@ -438,20 +518,10 @@ if [ -n "$pending_signal_status" ]; then
 fi
 npm_pid=""
 
-if [ "$npm_status" -eq 0 ] && [ -n "$proof_modules" ]; then
-  current_modules="$(readlink -f "$FRONTEND/node_modules" 2>/dev/null || true)"
-  current_modules_identity="$(stat -Lc '%d:%i' "$current_modules" 2>/dev/null || true)"
-  current_review_lock="$(sha256sum "$FRONTEND/package-lock.json" 2>/dev/null | awk '{print $1}')"
-  current_source_lock="$(sha256sum "$(dirname "$current_modules")/package-lock.json" 2>/dev/null | awk '{print $1}')"
-  current_status="$(mobius_frontend_deps_status "$FRONTEND")"
-  if [ "$current_modules" != "$proof_modules" ] \
-      || [ "$current_modules_identity" != "$proof_modules_identity" ] \
-      || [ "$current_review_lock" != "$proof_review_lock" ] \
-      || [ "$current_source_lock" != "$proof_source_lock" ] \
-      || [ "$current_status" != "ready" ]; then
-    echo "wt-npm: dependency proof changed while the command was running" >&2
-    exit 5
-  fi
+if [ "$npm_status" -eq 0 ] \
+    && ! { dependency_proof_held borrowed "$FRONTEND" && dependency_proof_held root_borrowed "$ROOT"; }; then
+  echo "wt-npm: dependency proof changed while the command was running" >&2
+  exit 5
 fi
 
 exit "$npm_status"

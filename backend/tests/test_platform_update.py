@@ -23,6 +23,7 @@ left untouched with an explicit normalization error.
 import ast
 import asyncio
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -729,12 +730,14 @@ def test_an_owners_folder_with_the_candidates_name_is_never_deleted(clone_env):
   _local_commit(platform, edits={"backend/app/foo.py": "VALUE = 'LOCAL'\n"})
   local = _served_sha(platform)
   _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'UPSTREAM'\n"})
-  refused = pu.reconcile_clone(platform)
+  parked = pu.reconcile_clone(platform)
 
-  assert refused.status == "error" and "update_copy_path_taken" in refused.error
+  # The park goes inside .git rather than refusing (at boot that would stop
+  # the server from starting).
+  assert parked.status == "conflict"
+  assert Path(parked.overlay["worktree"]) == platform / ".git" / "mobius-overlay-candidate"
   assert (folder / "notes" / "mine.txt").read_text() == "keep me\n"
   assert _served_sha(platform) == local != served
-  assert not pu.CONFLICT_FLAG.exists()
 
 
 @pytest.mark.parametrize("fake", ["copied link", "stale registration", "symlink", "other clone"])
@@ -765,6 +768,9 @@ def test_only_a_folder_git_links_both_ways_counts_as_the_update_copy(clone_env, 
   (candidate / "mine.txt").write_text("keep me\n")
 
   assert not pu._is_worktree_of(platform, candidate)
+  # Finishing checks the folder before it runs Git there to read the answer.
+  with pytest.raises(pu.PlatformUpdateError, match="^update_copy_path_taken$"):
+    pu.continue_platform_overlay_update(platform)
   with pytest.raises(pu.PlatformUpdateError, match="^update_copy_path_taken$"):
     pu.abandon_platform_overlay_update(platform)
   assert (candidate / "mine.txt").read_text() == "keep me\n"
@@ -777,12 +783,57 @@ def test_only_a_folder_git_links_both_ways_counts_as_the_update_copy(clone_env, 
   assert pu.abandon_platform_overlay_update(platform) == "abandoned"
 
 
-def test_a_copy_that_cannot_be_removed_refuses_a_new_park(clone_env, monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["update_copy_path_taken", "resolver_nested_checkout"])
+async def test_apply_tells_the_owner_why_a_kept_update_copy_stops_it(clone_env, monkeypatch, held):
+  # Apply reaches the kept copy inside the reconcile pass. The owner must get
+  # the message for it (move the folder), not "could not be verified, refresh",
+  # which retrying never fixes.
+  from fastapi import HTTPException
+  from app.routes import platform as platform_routes
+  # Only when both places a copy can go are held: one held folder sends the
+  # park to the other.
+  origin, platform = clone_env
+  folders = pu._overlay_candidate_locations(platform)
+  for folder in folders:
+    if held == "update_copy_path_taken":
+      (folder / "notes").mkdir(parents=True)
+      (folder / "notes" / "mine.txt").write_text("keep me\n")
+    else:
+      _git(platform, "worktree", "add", "--detach", "-q", str(folder), "HEAD")
+      _make_checkout(folder / "experiments", committed=True)
+  kept = [_all_files(folder) for folder in folders]
+  local = _local_commit(platform, edits={"backend/app/foo.py": "VALUE = 'LOCAL'\n"})
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'UPSTREAM'\n"})
+  pu._fetch(platform)
+  monkeypatch.setattr(pu, "apply_platform_update", functools.partial(pu.apply_platform_update, repo=platform))
+  plan = {key: value for key, value in _apply_plan(local, target, platform).items() if key != "repo"}
+
+  with pytest.raises(HTTPException) as refused:
+    await platform_routes.apply_platform_update(
+      platform_routes.PlatformApplyIn(**plan), db=SimpleNamespace(), _=SimpleNamespace(),
+    )
+
+  assert refused.value.status_code == 409
+  assert refused.value.detail == {"code": held, "message": platform_routes._PLAN_ERROR_MESSAGES[held]}
+  assert [_all_files(folder) for folder in folders] == kept
+  assert _served_sha(platform) == local
+  assert not pu.CONFLICT_FLAG.exists()
+
+
+def test_a_copy_that_cannot_be_removed_sends_a_new_park_to_the_other_location(clone_env, monkeypatch):
   origin, platform = clone_env
   candidate = _park_foo_conflict(origin, platform)
+  real_rename = os.rename
+
+  def no_rename(source, target):
+    if Path(source) == candidate:
+      raise OSError(errno.EXDEV, "another filesystem")
+    return real_rename(source, target)
+
+  monkeypatch.setattr(pu.os, "rename", no_rename)
   monkeypatch.setattr(pu.app_git, "remove_overlay_worktree", lambda *_args: None)
-  with pytest.raises(pu.PlatformUpdateError, match="^update_copy_path_taken$"):
-    pu._clear_for_new_candidate(platform)
+  assert pu._clear_for_new_candidate(platform) == platform / ".git" / "mobius-overlay-candidate"
   assert candidate.exists()
 
 
@@ -7733,6 +7784,118 @@ def test_an_image_not_kept_during_a_late_edit_conflict_keeps_the_resolver_s_work
   assert kept, "the resolver's in-progress answer was lost"
 
 
+def _kill_the_first_copy_removal(monkeypatch, platform: Path) -> list[Path]:
+  """Stop the first removal of an update copy partway, the way a process
+  killed during ``git worktree remove`` leaves it: the copy's .git link gone
+  and about half its files with it. Later removals run normally."""
+  names = {pu._overlay_candidate_path(platform).name, "mobius-overlay-candidate", "mobius-removed-candidate"}
+  fired: list[Path] = []
+  real_remove, real_rmtree = app_git.remove_overlay_worktree, shutil.rmtree
+
+  def half_remove(path) -> None:
+    path = Path(path)
+    if fired or path.name not in names or path.is_symlink() or not path.is_dir():
+      return
+    fired.append(path)
+    if (path / ".git").is_file():
+      (path / ".git").unlink()
+    files = sorted(found for found in path.rglob("*") if found.is_file())
+    for found in files[: len(files) // 2]:
+      found.unlink()
+    raise _Killed(f"removing {path}")
+
+  def remove(repo, worktree):
+    half_remove(worktree)
+    return real_remove(repo, worktree)
+
+  def rmtree(path, *args, **kwargs):
+    half_remove(path)
+    return real_rmtree(path, *args, **kwargs)
+
+  monkeypatch.setattr(app_git, "remove_overlay_worktree", remove)
+  monkeypatch.setattr(shutil, "rmtree", rmtree)
+  return fired
+
+
+def _no_copy_left(platform: Path, copy: Path) -> bool:
+  return (
+    not os.path.lexists(copy) and copy not in _registered_worktrees(platform)
+    and not os.path.lexists(platform / ".git" / "mobius-removed-candidate")
+  )
+
+
+def test_an_image_revert_killed_while_removing_the_resolver_copy_recovers_next_boot(clone_env, monkeypatch):
+  # A half-removed copy has no .git link, so it can never be proven ours
+  # again; it must never be left at the copy's path.
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  (resolver / "backend/requirements.lock").write_text("half resolved\n")
+  _boot_image(record["snapshot"])
+  fired = _kill_the_first_copy_removal(monkeypatch, platform)
+
+  with pytest.raises(_Killed):
+    pu.settle_prepared_update_for_this_image(platform)
+  assert fired
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
+  assert _no_copy_left(platform, resolver)
+  assert not pu.CONFLICT_FLAG.exists()
+  assert "half resolved\n" in _set_aside_files(platform, "backend/requirements.lock")
+
+
+def test_an_abandon_killed_while_removing_the_copy_can_be_repeated(clone_env, monkeypatch):
+  origin, platform = clone_env
+  candidate = _park_foo_conflict(origin, platform)
+  fired = _kill_the_first_copy_removal(monkeypatch, platform)
+
+  with pytest.raises(_Killed):
+    pu.abandon_platform_overlay_update(platform)
+  assert fired
+
+  assert pu.abandon_platform_overlay_update(platform) == "abandoned"
+  assert _no_copy_left(platform, candidate)
+  assert not pu.CONFLICT_FLAG.exists()
+
+
+def test_a_park_killed_while_clearing_an_earlier_copy_parks_there_next_time(clone_env, monkeypatch):
+  origin, platform = clone_env
+  earlier = pu._overlay_candidate_path(platform)
+  _git(platform, "worktree", "add", "--detach", "-q", str(earlier), "HEAD")
+  _local_commit(platform, edits={"backend/app/foo.py": "VALUE = 'LOCAL'\n"})
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'UPSTREAM'\n"})
+  fired = _kill_the_first_copy_removal(monkeypatch, platform)
+
+  with pytest.raises(_Killed):
+    pu.reconcile_clone(platform)
+  assert fired
+
+  parked = pu.reconcile_clone(platform)
+  assert parked.status == "conflict"
+  assert Path(parked.overlay["worktree"]) == earlier
+  assert not os.path.lexists(platform / ".git" / "mobius-removed-candidate")
+
+
+def test_boot_parks_a_late_edit_conflict_beside_a_folder_it_cannot_remove(clone_env, monkeypatch):
+  # Refusing to park here made `platform_boot activate` exit 1, and the
+  # container refuses to start on that: the server stayed down.
+  origin, platform = clone_env
+  folder = pu._overlay_candidate_path(platform)
+  (folder / "notes").mkdir(parents=True)
+  (folder / "notes" / "mine.txt").write_text("keep me\n")
+  record = _prepare_package_update(platform, origin)
+  _local_commit(platform, edits={"backend/requirements.lock": "late-local-package==1\n"})
+  pu.bind_update_operation(record["target"], {"controller": "host", "id": "d" * 32}, repo=platform)
+  _boot_image(record["target"])
+  monkeypatch.setattr(pu, "PLATFORM_REPO", platform)
+
+  assert platform_boot.main(["platform_boot", "activate"]) == 0
+
+  parked = Path(pu._read_conflict_flag()["overlay"]["worktree"])
+  assert parked == platform / ".git" / "mobius-overlay-candidate"
+  assert (parked / "backend/requirements.lock").exists()
+  assert (folder / "notes" / "mine.txt").read_text() == "keep me\n"
+
+
 def test_a_bound_late_edit_conflict_cannot_be_abandoned(clone_env):
   origin, platform = clone_env
   _bound_late_conflict(platform, origin, uncommitted=False)
@@ -11324,6 +11487,29 @@ async def test_overlay_finish_answers_on_admission_and_outlives_its_caller(
 
 
 @pytest.mark.asyncio
+async def test_a_finish_that_must_keep_the_resolver_copy_says_why(finish_env, monkeypatch):
+  # A checkout made in the copy while the finish's tests run keeps the copy.
+  # The update is still prepared, so the finish completes, but it says why
+  # the copy stayed: the next update that must park refuses until it moves.
+  origin, platform = finish_env
+  _served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  started, release, _calls = _gate_local_tests(monkeypatch)
+  try:
+    await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+    assert await asyncio.to_thread(started.wait, 30)
+    kept = _make_checkout(worktree / "experiments", committed=True)
+  finally:
+    release.set()
+  final = await _owned_finish()
+
+  assert final["phase"] == "complete" and final["result"] == "prepared"
+  assert final["error"].startswith("resolver_nested_checkout: ")
+  assert pu.read_prepared_update()["target"] == target
+  assert _all_files(worktree / "experiments") == kept
+  assert not pu.CONFLICT_FLAG.exists()
+
+
+@pytest.mark.asyncio
 async def test_an_untouched_candidate_is_removed_without_a_recovery_ref(
   finish_env,
 ):
@@ -12448,18 +12634,43 @@ def test_an_image_revert_stops_rather_than_remove_a_checkout_in_the_resolver_cop
   assert _all_files(tmp_path / "experiments") == kept
 
 
-def test_an_image_revert_that_keeps_the_resolver_copy_for_another_reason_says_why(clone_env, monkeypatch):
-  # Kept with no checkout inside: boot must not blame a checkout the owner cannot find.
+def test_an_image_revert_whose_resolver_copy_cannot_be_removed_still_boots(clone_env, monkeypatch):
+  # Its work is saved first; a copy that will not go then stays where it is
+  # rather than stopping every boot.
   origin, platform = clone_env
   record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  (resolver / "backend/requirements.lock").write_text("half resolved\n")
   _boot_image(record["snapshot"])
-  monkeypatch.setattr(pu, "_remove_resolver_copy", lambda *_args: False)
+  monkeypatch.setattr(pu, "_remove_resolver_copy", lambda *_args: "update_copy_path_taken")
 
-  with pytest.raises(pu.BootTransactionError, match="not certainly this clone's update copy") as stopped:
-    pu.settle_prepared_update_for_this_image(platform)
+  assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
 
-  assert "Git checkout" not in str(stopped.value)
-  assert pu.CONFLICT_FLAG.exists() and pu.RECONCILE_PRE_FLAG.exists()
+  assert resolver.exists() and not pu.CONFLICT_FLAG.exists()
+  assert "half resolved\n" in _set_aside_files(platform, "backend/requirements.lock")
+
+
+def test_an_image_revert_checks_the_resolver_copy_is_ours_before_running_git_in_it(
+  clone_env, tmp_path, monkeypatch,
+):
+  # Saving the resolver's work runs Git in the folder, which follows whatever
+  # its .git names. A folder with a copied link is not ours: it is neither
+  # read nor deleted, and boot goes on.
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  link = (resolver / ".git").read_text()
+  _git(platform, "worktree", "move", str(resolver), str(tmp_path / "moved"))
+  resolver.mkdir()
+  (resolver / ".git").write_text(link)
+  (resolver / "mine.txt").write_text("keep me\n")
+  _boot_image(record["snapshot"])
+  ran = []
+  monkeypatch.setattr(pu, "_set_aside_resolver_work", lambda *args: ran.append(args) or [])
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
+
+  assert ran == []
+  assert (resolver / "mine.txt").read_text() == "keep me\n"
+  assert not pu.CONFLICT_FLAG.exists()
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
