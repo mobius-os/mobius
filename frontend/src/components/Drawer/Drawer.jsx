@@ -83,7 +83,7 @@ import useKeyboardBarrier from '../../hooks/useKeyboardBarrier.js'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
-import { drawerRowUnread } from './appBadge.js'
+import { appBadgeIntent, drawerRowUnread } from './appBadge.js'
 import './Drawer.css'
 
 // The Apps pane and the install and share sheets open on request, so their code
@@ -542,11 +542,11 @@ function Drawer({
   // while memoized rows can bail out when an unrelated row or drawer state changes.
   const rowActionInputsRef = useRef(null)
   const rowActions = useMemo(() => ({
-    select(kind, id) {
+    select(kind, id, { intent } = {}) {
       const current = rowActionInputsRef.current
       current.resetAppsSurfaceUi({ restoreFocus: false })
       if (kind === 'chat') current.onChat(id)
-      else current.onApp(id)
+      else current.onApp(id, { intent })
     },
     // A project chat's chip, or an app's "Open project" action, opens the
     // owning project.
@@ -1899,7 +1899,8 @@ const DrawerRow = memo(function DrawerRow({
         )}
         trailing={badgeLabel && (
           // The app's own count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}
+            data-badge-intent={appBadgeIntent(item)}>
             {badgeLabel}
           </span>
         )}
@@ -1917,12 +1918,15 @@ const DrawerRow = memo(function DrawerRow({
         data-drag-key={`${kind}:${id}`}
         data-pinned-key={pinned ? `${kind}:${id}` : undefined}
         onPointerDown={onRowPointerDown}
-        onClick={() => {
+        onClick={event => {
           if (suppressRowClickRef.current) {
             suppressRowClickRef.current = false
             return
           }
-          actions.select(kind, id)
+          // The pill sits inside the row's button (buttons cannot nest), so
+          // the row reads whether the tap landed on it.
+          const badge = event.target.closest('[data-badge-intent]')
+          actions.select(kind, id, { intent: badge?.dataset.badgeIntent })
         }}
         onDoubleClick={event => {
           event.preventDefault()

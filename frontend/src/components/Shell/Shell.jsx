@@ -73,7 +73,7 @@ import {
   settingsQueries,
   WaitingPaymentsPushedContext,
 } from '../../hooks/queries.js'
-import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopies.js'
+import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopyLink.js'
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
@@ -81,7 +81,7 @@ import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
-import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectLive.js'
+import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectRefresh.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
@@ -5518,7 +5518,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         onRetryChats={() => chatsQuery.refetch()}
         activeChatId={activeChatId}
         onChat={selectChat}
-        onApp={(id) => navTo('canvas', { appId: id })}
+        onApp={(id, { intent } = {}) => {
+          if (intent) void openAppWithIntent(id, intent)
+          else navTo('canvas', { appId: id })
+        }}
         onAddSourceToProjects={addSourceToProjects}
         onNewChat={startUserChat}
         onDeleteChat={deleteChat}
