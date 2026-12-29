@@ -253,18 +253,27 @@ def classify_pytest(args: list[str], backend_dir: Path) -> PytestRun:
 _CHAINED_SCRIPT = re.compile(r"npm run(?:-script)?(?:\s+-\w+)*\s+([\w:.-]+)")
 
 
+_NPM_TEST = ("test", "t", "tst")
+_NPM_RUN = ("run", "run-script", "rum", "urn")
+_NPM_EXEC = ("exec", "x")
+
+
 def _npm_command(args: list[str]) -> list[str]:
-  """The npm command without options before it, as in ``npm -s test``."""
-  return list(dropwhile(lambda arg: arg.startswith("-"), args))
+  """The npm command without options before it, as in ``npm -s test`` or
+  ``npm --loglevel error run build``. An option's value cannot be told from a
+  command, so after an option the first command known here counts."""
+  if not args or not args[0].startswith("-"):
+    return args
+  return list(dropwhile(lambda arg: arg not in (*_NPM_TEST, *_NPM_RUN, *_NPM_EXEC), args))
 
 
 def npm_script_name(args: list[str]) -> str | None:
   args = _npm_command(args)
   if not args:
     return None
-  if args[0] in ("test", "t", "tst"):
+  if args[0] in _NPM_TEST:
     return "test"
-  if args[0] in ("run", "run-script", "rum", "urn"):
+  if args[0] in _NPM_RUN:
     for arg in args[1:]:
       if not arg.startswith("-"):
         return arg
@@ -391,7 +400,7 @@ def npm_runs_tests(args: list[str]) -> bool:
   if name is not None:
     return name == "test" or name.startswith("test:")
   args = _npm_command(args)
-  if not args or args[0] not in ("exec", "x"):
+  if not args or args[0] not in _NPM_EXEC:
     return False
   command = args[args.index("--") + 1:] if "--" in args else args[1:]
   return bool(command) and command[0] == "node" and "--test" in command

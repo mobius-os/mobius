@@ -304,6 +304,9 @@ def test_npm_exec_of_node_test_is_a_focused_test_run(no_override, held_heavy_loc
   (["run", "-s", "test:lib:file", "--", "x.test.js"], "yes"), (["run-script", "test:hooks"], "yes"),
   (["exec", "--no", "--", "node", "--test", "x.test.js"], "yes"),
   (["-s", "test"], "yes"), (["--silent", "run", "test:lib"], "yes"), (["-s", "run", "build"], "no"),
+  (["--loglevel", "error", "run", "-s", "test:lib:file"], "yes"), (["--loglevel", "error", "test"], "yes"),
+  (["--loglevel", "error", "exec", "--", "node", "--test", "x.test.js"], "yes"),
+  (["--loglevel", "error", "run", "build"], "no"), (["--loglevel", "error", "install"], "no"),
   ([], "no"), (["install"], "no"), (["run", "build"], "no"), (["run", "testing"], "no"),
   (["exec", "--", "node", "script.mjs"], "no"),
 ])
