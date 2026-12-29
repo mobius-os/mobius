@@ -14,6 +14,7 @@ import { attachCleanup } from './_chatTracker.mjs'
 import { createChat, sendMessage, waitForChatShell } from './_chatSession.mjs'
 import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAcceptedMessages.mjs'
 import { mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { shownTranscript } from './_paintedGeometry.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -468,7 +469,7 @@ test.describe('Short responses', () => {
     // ChatView intentionally keeps a restored transcript hidden while its
     // quiet-layout pass sizes the reservation. Waiting only for DOM presence
     // races that pass and can sample the spacer's pre-reveal 0px bootstrap.
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page)).toBeVisible({ timeout: 15000 })
     await page.evaluate(() => new Promise(r =>
       requestAnimationFrame(() => requestAnimationFrame(r))
     ))
@@ -547,8 +548,7 @@ test.describe('Chat switching (the bug)', () => {
     await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chatId)}`, {
       waitUntil: 'domcontentloaded',
     })
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll'))
-      .toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page)).toBeVisible({ timeout: 15000 })
 
     // Exercise the reader-owned path rather than assigning scrollTop as test
     // setup. The pointer edge opens the controller's gesture window; the
@@ -598,8 +598,7 @@ test.describe('Chat switching (the bug)', () => {
     // worlds. An initially hidden owner has never painted and must not replace
     // the visible owner's durable coordinate while mounting or unloading.
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll'))
-      .toBeVisible({ timeout: 15000 })
+    await expect(shownTranscript(page)).toBeVisible({ timeout: 15000 })
     await page.waitForFunction((id) => (
       document.querySelector('[data-chat-surface="painted"]')?.dataset.chatId === id
       && document.querySelector('[data-chat-surface="painted"] .chat__scroll')

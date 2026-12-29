@@ -63,7 +63,12 @@
    through, and one quiet line below names it. */
 .md-live { margin: 4px 0; padding: 0 8px; }
 /* The page inside keeps 2px clear for focus rings. */
-.md-live__view { position: relative; margin: 0 -2px; overflow: hidden; transition: height .15s ease-out; }
+.md-live__view { position: relative; margin: 0 -2px; overflow: hidden; }
+/* Only a change the reader makes is shown happening. */
+.md-live--used .md-live__view { transition: height .15s ease-out; }
+/* In view so the browser lays it out, but never seen (LiveMeasure). */
+.md-live-measure { position: absolute; top: 0; left: 0; height: 160px; opacity: 0; pointer-events: none; }
+.md-live-measure iframe { display: block; width: 100%; height: 100%; border: 0; }
 .md-live__view iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
 .md-live__by {
   display: flex;
@@ -84,7 +89,7 @@
   cursor: pointer;
 }
 @media (pointer: coarse) { .md-live__by button { min-height: 44px; } }
-@media (prefers-reduced-motion: reduce) { .md-live__view { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .md-live--used .md-live__view { transition: none; } }
 .chat__text--assistant:has(.md-live) { align-self: stretch; width: 100%; }
 
 .md-code-copy {
@@ -134,9 +139,10 @@
   background: none;
   border: none;
   padding: 0;
-  color: var(--text);
+  color: var(--code-text);
   font-family: inherit;
   font-size: inherit;
+  font-variant-ligatures: none;
 }
 
 .md-inline-code {

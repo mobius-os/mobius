@@ -1,5 +1,5 @@
 import { normalizeSpeechInput, speechBoundaryAfter } from '../lib/speech/speechDocument.js'
-import { SPEECH_WORKER_URL, SPEECH_WASM_URL } from '../lib/speech/speechWorkerAsset.js'
+import { speechRuntime } from '../lib/speech/speechWorkerAsset.js'
 
 // Speech runs in the frame that asked for it, not in the shell.
 //
@@ -10,8 +10,9 @@ import { SPEECH_WORKER_URL, SPEECH_WASM_URL } from '../lib/speech/speechWorkerAs
 // in, which is the one policy the caller can be sure of.
 //
 // The shell still owns the model: it holds the download, and streams those
-// bytes over the same capability request. So there is one engine, one copy of
-// the model, and no app-side engine code.
+// bytes over the same capability request, naming the engine that reads
+// them. So there is one copy of the model, one engine loaded at a time, and no
+// app-side engine code.
 
 const LOAD_TIMEOUT_MS = 180_000
 
@@ -76,31 +77,17 @@ function parkEngine(engine) {
   idleTimer = setTimeout(releaseSpeechEngine, IDLE_RELEASE_MS)
 }
 
-function sameVoice(left, right) {
-  if (left === right) return true
-  if (!left || !right || left.length !== right.length) return false
-  for (let index = 0; index < left.length; index += 1) {
-    if (left[index] !== right[index]) return false
-  }
-  return true
-}
-
-// What a loaded worker holds: the model the shell streamed and the voice it
-// was cloned from. A re-recorded clone keeps its model id, so the voice
-// samples themselves are compared.
-function engineKey(input, manifest) {
-  const voice = input?.clonedVoiceSamples || manifest.clonedVoiceSamples
-  return {
-    model: JSON.stringify([
-      input?.modelId || '', input?.engineId || '', manifest.temperature ?? null, manifest.assetBytes,
-    ]),
-    voice: voice instanceof Float32Array ? voice.slice() : null,
-  }
+// What a loaded worker holds: the model the shell streamed, read by one engine.
+function engineKey(input, manifest, runtime) {
+  return JSON.stringify([
+    runtime.id, manifest.modelId || input?.modelId || '', manifest.temperature ?? null,
+    manifest.assetBytes,
+  ])
 }
 
 function takeIdleEngine(key) {
   const engine = idleEngine
-  if (engine && engine.key.model === key.model && sameVoice(engine.key.voice, key.voice)) {
+  if (engine && engine.key === key) {
     return unparkEngine()
   }
   // A different model: free the old one before the new one is allocated.
@@ -276,35 +263,41 @@ export function synthesizeInFrame({ input, channel, openModelStream, maxTextChar
     engine = value
     engine.worker.onerror = (event) => fail(speechError(
       'engine_blocked',
-      event?.message || `The speech engine could not start: ${SPEECH_WORKER_URL} did not load.`,
+      event?.message || `The speech engine could not start: ${value.runtime.worker} did not load.`,
     ))
     engine.worker.onmessage = ({ data }) => onWorkerMessage(data)
   }
 
-  const startEngine = async (key) => {
+  const startEngine = async (key, runtime) => {
     // An opaque app frame cannot construct a Worker from a URL — that URL is
     // never same-origin with an opaque document — so the script is fetched and
     // wrapped in a Blob, which the frame's policy permits. A blob: worker has
     // no base to resolve against, so the binary is passed as an absolute URL.
-    const response = await fetch(SPEECH_WORKER_URL, { credentials: 'same-origin' })
+    const response = await fetch(runtime.worker, { credentials: 'same-origin' })
     if (!response.ok) {
       throw speechError('engine_missing', `The speech engine script returned ${response.status}.`)
     }
     const source = await response.text()
     if (finished) return
     const blobUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
-    bindEngine({ key, worker: new Worker(blobUrl), blobUrl })
+    bindEngine({ key, runtime, worker: new Worker(blobUrl), blobUrl })
     armStartupTimeout()
   }
 
   channel.event('loading', { stage: 'starting', percent: 0 })
   stream = openModelStream({
     modelId: input?.modelId,
-    engineId: input?.engineId,
     onManifest: (value) => {
       armStartupTimeout()
       if (finished) return
-      const key = engineKey(input, value)
+      let runtime
+      try { runtime = speechRuntime(value.runtime?.id) } catch (error) {
+        fail(speechError('engine_missing', error.message))
+        return
+      }
+      const key = engineKey(input, value, runtime)
+      // Frees an idle engine holding anything else before this one allocates,
+      // so switching languages never holds two models.
       const warm = takeIdleEngine(key)
       if (warm) {
         bindEngine(warm)
@@ -312,14 +305,13 @@ export function synthesizeInFrame({ input, channel, openModelStream, maxTextChar
         startGenerating()
         return
       }
-      ready = startEngine(key)
+      ready = startEngine(key, runtime)
       ready.catch(fail)
       send({
         type: 'load-start',
-        wasmUrl: new URL(SPEECH_WASM_URL, globalThis.location.href).href,
+        wasmUrl: new URL(runtime.wasm, globalThis.location.href).href,
         assetBytes: value.assetBytes,
         temperature: value.temperature,
-        clonedVoiceSamples: input?.clonedVoiceSamples || value.clonedVoiceSamples || undefined,
       })
     },
     onChunk: (value) => {

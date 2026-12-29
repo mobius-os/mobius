@@ -114,12 +114,11 @@ test('structurally identical commits still publish but avoid replacing view stat
 
   assert.equal(result.current.messages, first)
   assert.equal(queryClient.writes, 1)
-  assert.notEqual(queryClient.value.messages, first)
+  assert.deepEqual(queryClient.value.messages, first)
 })
 
-test('an accepted equivalent snapshot remains the synchronous owner across rerenders', () => {
+test('an accepted snapshot remains the synchronous owner across rerenders', () => {
   const first = [{ role: 'user', content: 'same', ts: 1 }]
-  const equivalent = [{ ...first[0] }]
   const queryClient = queryClientWith({ messages: first, offset: 0 })
   const hookArgs = {
     cacheKey: ['chat-messages', 7],
@@ -128,16 +127,40 @@ test('an accepted equivalent snapshot remains the synchronous owner across reren
   }
   const { result, rerender } = renderHook(useTranscriptState, hookArgs)
 
-  result.current.applyMessagesToView(equivalent, 0)
-  assert.equal(result.current.messages, first)
-  assert.equal(result.current.messagesRef.current, equivalent)
+  result.current.applyMessagesToView([{ ...first[0] }], 0)
+  assert.equal(result.current.messages, first, 'an equal snapshot replaces nothing')
+  assert.equal(result.current.messagesRef.current, first)
 
   // Model an unrelated urgent render landing before an interruptible
-  // transcript transition. Rendered state is still the old equivalent array;
-  // the synchronous owner must not be rolled back to it.
+  // transcript transition. Rendered state is still the old array; the
+  // synchronous owner must not be rolled back to it.
+  const newer = [...first, { role: 'assistant', content: 'reply', ts: 2 }]
+  result.current.messagesRef.current = newer
   rerender(hookArgs)
   assert.equal(result.current.messages, first)
-  assert.equal(result.current.messagesRef.current, equivalent)
+  assert.equal(result.current.messagesRef.current, newer)
+})
+
+test('a refresh that finishes one reply keeps the others as the same objects', () => {
+  const rows = [
+    { id: 'q1', role: 'user', content: 'one' },
+    { id: 'a1', role: 'assistant', content: 'done' },
+    { id: 'a2', role: 'assistant', content: 'half' },
+  ]
+  const queryClient = queryClientWith({ messages: rows, offset: 0 })
+  const { result } = renderHook(useTranscriptState, {
+    cacheKey: ['chat-messages', 7], cached: queryClient.value, queryClient,
+  })
+
+  // The first refresh changes nothing; the next one must still compare against
+  // the mounted objects, not the first refresh's copies.
+  result.current.commitMessages(structuredClone(rows))
+  result.current.commitMessages([...structuredClone(rows.slice(0, 2)), { ...rows[2], content: 'whole' }])
+
+  assert.equal(result.current.messages[0], rows[0])
+  assert.equal(result.current.messages[1], rows[1])
+  assert.equal(result.current.messages[2].content, 'whole')
+  assert.equal(queryClient.value.messages, result.current.messages, 'the cache and the view share them')
 })
 
 test('a detached window attaches synchronously when a newer page reaches the total', () => {

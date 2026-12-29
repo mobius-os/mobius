@@ -29,8 +29,9 @@ async function open(page) {
   await page.goto(base)
   await expect(page.getByRole('heading', { name: 'Goal handoffs' })).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
-  await page.getByRole('button', { name: 'Expand: Waiting · Finish the blocked update' }).click()
+  await expandGoal(page)
 }
+const expandGoal = page => page.getByRole('button', { name: 'Expand: Waiting · Finish the blocked update' }).click()
 
 test('card backlink disclosures are keyboard accessible and navigate without answering', async ({ page }) => {
   await open(page)
@@ -118,6 +119,8 @@ for (const width of [390, 960]) test(`short and long receipts fill the real assi
   }
   // Exercise the same visible action for claimed work, not just decisions.
   await page.evaluate(() => window.mountFixture({ kind: 'claim_acquisition', comparisons: true }))
+  // Opening the receipts above tapped the transcript, which closes the row's details.
+  await expandGoal(page)
   const workLink = page.getByRole('region', { name: 'Dependent Goal' }).getByRole('link', { name: /^Open chat/ })
   await expect(workLink).toHaveCSS('text-decoration-line', 'underline')
   await workLink.focus(); await page.keyboard.press('Enter')

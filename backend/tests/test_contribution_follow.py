@@ -630,7 +630,9 @@ def test_the_sheet_names_the_pull_request_and_what_each_mode_pushes(desk, db):
   _grant(db, desk.app_id, record, "ask")
   change = _preview(desk, {**FOLLOW, "push_mode": "auto"}).json()
   assert (change["headline"], change["verb"]) == (f"Change how {NAME}#{NUMBER} is followed", "Change")
-  assert "Version" not in {fact["label"] for fact in change["facts"]}  # the existing grant keeps its own head
+  # A mode change acts on the existing grant, so it names the version that grant already follows.
+  changed = {fact["label"]: fact["value"] for fact in change["facts"]}
+  assert changed["Version"] == f"{HEAD[:7]}, the version it already follows"
   assert _row(db, desk.app_id).push_mode == "ask"  # a preview changes nothing
 
 

@@ -69,7 +69,7 @@
 .secure-card__field input:focus-visible { border-color: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 16%, transparent); }
 .secure-card--reveal .secure-card__field input:focus-visible { border-color: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 14%, transparent); }
 .secure-card__consent { display: flex; align-items: flex-start; gap: 9px; padding: 10px; border: 1px solid color-mix(in srgb, var(--danger) 25%, var(--border)); border-radius: 8px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
-.secure-card__consent input { flex: none; margin-top: 2px; accent-color: var(--danger); }
+.secure-card__consent input[type="checkbox"] { margin-top: 2px; accent-color: var(--danger); }
 .secure-card__error { margin: 0; padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--danger) 7%, var(--surface)); color: color-mix(in srgb, var(--danger) 82%, var(--text)); font-size: 12px; line-height: 1.4; }
 /* Card action size (index.css --card-action-*): Cancel and the sealed submit at the card's trailing edge. */
 .secure-card__submit { position: relative; min-height: var(--card-action-height); padding: 0 var(--card-action-pad); border: 0; border-radius: var(--card-action-radius); background: var(--green-fill, var(--green)); color: var(--green-fg, var(--status-fg, var(--accent-fg, #fff))); font-size: var(--card-action-font); font-weight: 650; cursor: pointer; }

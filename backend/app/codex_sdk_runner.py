@@ -1864,7 +1864,7 @@ async def _run_codex_sdk_turn(
   delegated = run_policy is not None
   restricted = delegated
   from app.app_tools import live_app_tools
-  from app.platform_tools import codex_turn_mcp_config
+  from app.platform_tools import PROJECT_ENV, codex_turn_mcp_config
   # A turn may bring its own provider settings (a Möbius models snapshot).
   provider_overrides = (
     provider_config_overrides if provider_config_overrides is not None
@@ -1893,6 +1893,7 @@ async def _run_codex_sdk_turn(
       control_enabled=True,
       top_level=not delegated,
       coordination_enabled=coordination_enabled,
+      in_project=PROJECT_ENV in env,
       app_tool_names=tuple(
         tool.exposed_name for tool in (live_app_tools(db) if db is not None else ())
       ),

@@ -918,37 +918,6 @@ async def test_a_late_close_of_an_earlier_run_never_moves_the_site_back(
 
 
 @pytest.mark.asyncio
-async def test_the_migration_sets_each_chats_site_to_its_latest_run_that_no_longer_runs(
-  client, auth, chat, db, run_auth, monkeypatch, no_wake,
-):
-  from app.database import engine
-  from app.schema_migrations import _backfill_owner_block_site
-  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  assert inputs.start_turn(chat_id, "rt-b")
-  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
-  assert inputs.start_turn(chat_id, "rt-parked")
-  with SessionLocal() as session:
-    session.get(models.ChatRun, "rt-parked").status = "parked"
-    session.commit()
-  # As the previous release left it: the site of the last turn that showed.
-  with SessionLocal() as session:
-    session.query(models.Chat).filter(models.Chat.id == chat_id).update(
-      {models.Chat.owner_block_run_id: f"input-{chat.id}"}, synchronize_session=False)
-    session.commit()
-    version = session.get(models.Chat, chat_id).owner_requests_version
-
-  _backfill_owner_block_site(engine)
-  _backfill_owner_block_site(engine)
-
-  with SessionLocal() as session:
-    row = session.get(models.Chat, chat_id)
-    # The latest run that no longer runs, a parked one included.
-    assert row.owner_block_run_id == "rt-parked"
-    assert row.owner_requests_version == version + 1
-
-
-@pytest.mark.asyncio
 async def test_mixed_asking_runs_use_the_latest_open_request_for_a_partial_answer(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):

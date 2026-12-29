@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { sameMessageList } from '../chatMessageList.js'
+import { keepUnchangedMessages } from '../chatMessageList.js'
 import { ownsRecoveryAction } from '../recoveryCard.js'
 
 // The one-tap Resume affordance (design §2.2): a turn paused by a drain-gated
@@ -268,11 +268,11 @@ test('both attention nudges observe a node published by the card, not a lookup',
     'neither nudge may locate its card by query')
   assert.match(chatView, /const \[pendingQuestionEl, pendingQuestionRef\] = useNudgeTargetRef\(\)/,
     'the pending question card publishes its node through a callback ref')
-  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, hasPendingQuestion, pendingQuestionEl,/,
+  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, !hidden && hasPendingQuestion, pendingQuestionEl,/,
     'the question nudge observes the published node')
   assert.match(chatView, /const \[resumeCardEl, resumeCardRef\] = useNudgeTargetRef\(\)/,
     'the resume card publishes its node the same way — no parallel mechanism')
-  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, hasPendingResume, resumeCardEl,/,
+  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, !hidden && hasPendingResume, resumeCardEl,/,
     'the resume nudge observes the published node')
 
   // BOTH render paths must publish through the SAME ref so the live→durable
@@ -336,7 +336,7 @@ test('message equality compares the error-card fields (stale-red-card guard)', (
       pause: { kind: 'rate_limit', resets_at: '2026-07-15T00:00:00Z' },
     }],
   }]
-  assert.equal(sameMessageList(oldRows, recoveredRows), false)
+  assert.equal(keepUnchangedMessages(oldRows, recoveredRows), recoveredRows)
 })
 
 

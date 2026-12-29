@@ -1,8 +1,4 @@
 import { api } from '../api/client.js'
-import {
-  createScreenControlClient,
-  requestCurrentTabCapture,
-} from './screenControlPage.js'
 
 export const SCREEN_CONTROL = 'workspace.screen-control'
 
@@ -55,12 +51,43 @@ function validatedChatId(value) {
   return chatId
 }
 
+// The page reader and command executor, which only a running session needs.
+const loadScreenControlClient = async () => (
+  (await import('./screenControlPage.js')).createScreenControlClient
+)
+
+async function requestCurrentTabCapture() {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    const error = new Error('Live screen sharing is not supported by this browser.')
+    error.name = 'NotSupportedError'
+    throw error
+  }
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { frameRate: { ideal: 2, max: 5 } },
+    audio: false,
+    preferCurrentTab: true,
+    selfBrowserSurface: 'include',
+    surfaceSwitching: 'exclude',
+    monitorTypeSurfaces: 'exclude',
+  })
+  const video = document.createElement('video')
+  video.muted = true
+  video.playsInline = true
+  video.srcObject = stream
+  await new Promise((resolve, reject) => {
+    video.onloadedmetadata = resolve
+    video.onerror = () => reject(new Error('The shared screen could not be read.'))
+  })
+  await video.play()
+  return { stream, video }
+}
+
 export function createScreenControlProvider({
   appId,
   requestCapture = requestCurrentTabCapture,
   startSession = (payload) => api.screenControl.start(payload),
   stopSession = (sessionId) => api.screenControl.stop(sessionId),
-  makeClient = createScreenControlClient,
+  loadClient = loadScreenControlClient,
 } = {}) {
   const boundAppId = Number(appId)
   return {
@@ -105,6 +132,10 @@ export function createScreenControlProvider({
       // This must be the first awaited browser operation. A click inside the
       // opaque app frame activates every ancestor Window, but getDisplayMedia
       // still rejects after that transient activation is consumed.
+      // The client loads meanwhile, so it is watching for the owner's own input
+      // before the first command arrives; a failed load is reported below.
+      const clientLoad = loadClient()
+      clientLoad.catch(() => {})
       const capture = await requestCapture()
       let session
       let client
@@ -133,6 +164,7 @@ export function createScreenControlProvider({
       current.finish = finish
 
       try {
+        const makeClient = await clientLoad
         const page = globalThis.location
         const view = globalThis.window
         session = await startSession({

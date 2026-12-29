@@ -44,6 +44,13 @@ for (const target of [document, window]) {
 const deliver = (target, type, event) => act(() => {
   for (const row of listeners.filter(r => r.target === target && r.type === type)) row.fn(event)
 })
+const outsidePress = (target, over = {}) => {
+  const seen = { stopped: false }
+  deliver(window, 'pointerdown', {
+    target, button: 0, pointerType: 'mouse', stopPropagation() { seen.stopped = true }, ...over,
+  })
+  return seen
+}
 const microtasks = () => act(async () => { await Promise.resolve() })
 // Query results reach React on a timer, not a microtask.
 const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 20)))
@@ -157,7 +164,7 @@ test('the keyboard menu key places the menu under the tab', () => {
   assert.equal(app.menu().style.props['--workspace-menu-x'], '128px')
   assert.equal(app.menu().style.props['--workspace-menu-y'], '38px')
   // A wide tab puts the menu near its start, not at its middle.
-  deliver(document, 'pointerdown', { target: app.tabButton('chat:c') })
+  outsidePress(app.tabButton('chat:c'))
   app.tabButton('chat:c').getBoundingClientRect = () => ({ left: 200, width: 160, bottom: 30 })
   app.rightClick('chat:c', { clientX: 0, clientY: 0 })
   assert.equal(app.menu().style.props['--workspace-menu-x'], '236px')
@@ -235,11 +242,11 @@ test('Escape anywhere closes the menu and returns focus; its listener goes with 
 test('a press outside, or focus entering an app frame, dismisses without taking focus back', async () => {
   const app = shell()
   app.rightClick('chat:a')
-  deliver(document, 'pointerdown', { target: app.item('Close tab') })
+  outsidePress(app.item('Close tab'))
   assert.ok(app.menu())
   const destination = app.tabButton('chat:c')
   document.activeElement = destination
-  deliver(document, 'pointerdown', { target: destination })
+  outsidePress(destination)
   assert.ok(!app.menu(), 'the menu is closed')
   await microtasks()
   assertFocus(destination)
@@ -252,6 +259,72 @@ test('a press outside, or focus entering an app frame, dismisses without taking 
   assert.ok(!app.menu(), 'the menu is closed')
   await microtasks()
   assertFocus(frame)
+})
+
+const cancelable = (over = {}) => {
+  const event = { prevented: false, stopped: false, ...over }
+  event.preventDefault = () => { event.prevented = true }
+  event.stopPropagation = () => { event.stopped = true }
+  return event
+}
+
+test('a mouse press beside the menu only closes it: neither the press nor its click gets through', () => {
+  const app = shell()
+  app.rightClick('chat:a')
+  assert.equal(outsidePress(app.tabButton('chat:c')).stopped, true)
+  assert.ok(!app.menu(), 'the menu is closed')
+  const keyboard = cancelable({ detail: 0 })
+  deliver(window, 'click', keyboard)
+  assert.equal(keyboard.prevented, false, 'a keyboard activation is not the press')
+  const click = cancelable({ detail: 1 })
+  deliver(window, 'click', click)
+  assert.ok(click.prevented && click.stopped)
+  const next = cancelable({ detail: 1 })
+  deliver(window, 'click', next)
+  assert.equal(next.prevented, false, 'the next click is an ordinary one')
+})
+
+test('a secondary press beside the menu goes on to open the next menu', () => {
+  const app = shell()
+  app.rightClick('chat:a')
+  assert.equal(outsidePress(app.tabButton('chat:c'), { button: 2 }).stopped, false)
+  assert.ok(!app.menu(), 'the menu is closed')
+})
+
+test('a tap beside the menu closes it as the finger lifts and never becomes a tap', () => {
+  const app = shell()
+  app.rightClick('chat:a')
+  const opener = cancelable({ type: 'touchend' })
+  deliver(window, 'touchend', opener)
+  assert.ok(app.menu(), 'lifting the finger that opened the menu leaves it open')
+  assert.equal(opener.prevented, false)
+  assert.equal(outsidePress(app.tabButton('chat:c'), { pointerType: 'touch' }).stopped, true)
+  deliver(window, 'touchstart', {})
+  deliver(window, 'pointerup', {})
+  assert.ok(app.menu(), 'the lift is settled by its touchend, which can still stop the tap')
+  const lift = cancelable({ type: 'touchend' })
+  deliver(window, 'touchend', lift)
+  assert.equal(lift.prevented, true)
+  assert.ok(!app.menu(), 'the menu is closed')
+})
+
+test('a pen that sends no touch events closes the menu as it lifts, and its click goes nowhere', () => {
+  const app = shell()
+  app.rightClick('chat:a')
+  assert.equal(outsidePress(app.tabButton('chat:c'), { pointerType: 'pen' }).stopped, true)
+  deliver(window, 'pointerup', {})
+  assert.ok(!app.menu(), 'the menu is closed')
+  const click = cancelable({ detail: 1 })
+  deliver(window, 'click', click)
+  assert.ok(click.prevented && click.stopped)
+})
+
+test('a swipe beside the menu closes it once the browser takes the finger to scroll', () => {
+  const app = shell()
+  app.rightClick('chat:a')
+  outsidePress(app.tabButton('chat:c'), { pointerType: 'touch' })
+  deliver(window, 'pointercancel', cancelable({ type: 'pointercancel' }))
+  assert.ok(!app.menu(), 'the menu is closed')
 })
 
 test('a touch hold opens the menu at its point and gives no focus back on close', async () => {
@@ -283,7 +356,7 @@ test('an app tab offers its linked project, and reads import sources only for ap
   await settle()
   assert.equal(importSourceReads, 0)
   // The press on the next tab dismisses the open menu before it opens its own.
-  deliver(document, 'pointerdown', { target: app.tabButton('app:7') })
+  outsidePress(app.tabButton('app:7'), { button: 2 })
   app.rightClick('app:7')
   assert.deepEqual(app.items()[0], 'Show in Projects')
   assertFocus(app.item('Show in Projects'))

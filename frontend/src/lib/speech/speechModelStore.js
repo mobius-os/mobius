@@ -1,30 +1,29 @@
-import { createDeviceAssetCacheProvider } from '../deviceAssetCache.js'
+import { createDeviceAssetCacheProvider, retainDeviceAssetPackages } from '../deviceAssetCache.js'
 import {
-  clonedSpeechLibraryStatus,
-  cloningSpeechEngines,
   DEFAULT_SPEECH_ENGINE_ID,
   DEFAULT_SPEECH_MODEL_ID,
-  hasUsableCloneSignal,
-  isClonedSpeechModelId,
   publicSpeechEngine,
   publicSpeechModel,
-  resetClonedSpeechProfiles,
+  RETIRED_CLONED_PROFILES_KEY,
   SPEECH_MODEL_ORIGINS,
   SPEECH_MODEL_PARTITION,
   SPEECH_MODEL_STORAGE_LIMITS,
+  VOICE_COPYING_PACKAGES,
+  replacementSpeechModel,
   speechEngine,
   speechEngines,
   speechModel,
   speechModelPackages,
   speechModels,
-  removeClonedSpeechProfile,
-  saveClonedSpeechProfile,
+  speechPackageKeys,
 } from './speechModels.js'
+import { copiedVoices, forgetCopiedVoice, roomForCopiedVoice, saveCopiedVoice } from './copiedVoices.js'
 import { SPEECH_PITCH_WORKLET_URL } from './speechPitchAsset.js'
+import { copiedVoiceFile, readVoicePrint, writeVoicePrint } from './voiceCopy/voicePrint.js'
+import { voicePrintInWorker } from './voiceCopy/voicePrintWorker.js'
+import { voicePrompt } from './voiceCopy/voicePrompt.js'
 
 const ACTIVE_MODEL_KEY = 'mobius:speech:active-model:v1'
-const CLONE_SECONDS = 8
-const MAX_CLONE_SAMPLE_RATE = 384_000
 
 function speechError(code, message, name = 'CapabilityError') {
   const error = new Error(message)
@@ -157,34 +156,33 @@ export async function speechEngineStatus(engineId = DEFAULT_SPEECH_ENGINE_ID, op
   return { ...publicSpeechEngine(engine), ...state }
 }
 
+// This device's copies of recordings that a retired model spoke from. Voice
+// holds the recordings themselves, so give this space back.
+function forgetClonedProfiles(storage = globalThis.localStorage) {
+  try { storage?.removeItem?.(RETIRED_CLONED_PROFILES_KEY) } catch {}
+}
+
 export async function speechModelCatalog(options = {}) {
   const storage = activeStorage(options.storage)
   const available = speechModels(options.storage)
+  forgetClonedProfiles(options.storage)
+  // Freeing a retired voice's download must never stop the others from
+  // speaking. This also frees every language download that newer files replaced.
+  await retainDeviceAssetPackages(SPEECH_MODEL_PARTITION, speechPackageKeys(), options.dependencies)
+    .catch(() => {})
   const engineStates = new Map()
-  for (const engine of new Set([...speechEngines(), ...cloningSpeechEngines()])) {
+  for (const engine of speechEngines()) {
     engineStates.set(engine.id, await statusPackage(engine.package, options))
   }
+  const { encoder, prompts } = VOICE_COPYING_PACKAGES
+  const promptsState = await statusPackage(prompts, options)
+  const copyingStates = [await statusPackage(encoder, options), promptsState]
   const values = []
   for (const model of available) {
-    if (model.cloned) {
-      const engineState = engineStates.get(model.engineId)
-      values.push({
-        ...publicSpeechModel(model),
-        ...combinedState([engineState]),
-        profileState: 'ready',
-        profileCachedBytes: model.profileBytes,
-        profileCachedChunks: 1,
-        profileTotalChunks: 1,
-        profilePersistence: 'persistent',
-      })
-      continue
-    }
-    const voiceState = await statusPackage(speechModelPackages(model)[1], options)
-    const state = combinedState([engineStates.get(model.engineId), voiceState])
-    if (model.retired && state.state !== 'ready') continue
+    const voiceState = model.copy ? promptsState : await statusPackage(speechModelPackages(model)[1], options)
     values.push({
       ...publicSpeechModel(model),
-      ...state,
+      ...combinedState([engineStates.get(model.engineId), voiceState]),
       profileState: voiceState.state,
       profileCachedBytes: voiceState.cachedBytes,
       profileCachedChunks: voiceState.cachedChunks,
@@ -192,16 +190,23 @@ export async function speechModelCatalog(options = {}) {
       profilePersistence: voiceState.persistence,
     })
   }
-  const requested = storage.get()
-  const active = values.find((model) => model.id === requested && model.state === 'ready')
-    || values.find((model) => model.state === 'ready')
-    || null
-  const withState = (engine) => ({ ...publicSpeechEngine(engine), ...engineStates.get(engine.id) })
+  // A retired voice becomes its closest replacement. Its device waits for that
+  // one instead of reading in another language it happens to hold.
+  const saved = storage.get()
+  const replacement = values.some((model) => model.id === saved) ? null : replacementSpeechModel(saved)
+  const requested = replacement?.id || saved
+  const ready = values.filter((model) => (
+    model.state === 'ready' && (!replacement || model.language === replacement.language)
+  ))
+  const active = ready.find((model) => model.id === requested) || ready[0] || null
   return {
     activeModelId: active?.id || requested,
-    cloneLibrary: { status: clonedSpeechLibraryStatus(options.storage) },
-    engines: speechEngines().map(withState),
-    cloningEngines: cloningSpeechEngines().map(withState),
+    engines: speechEngines().map((engine) => ({
+      ...publicSpeechEngine(engine),
+      ...engineStates.get(engine.id),
+    })),
+    // What recording a voice still has to download.
+    copying: { storedBytes: packageBytes(encoder) + packageBytes(prompts), ...combinedState(copyingStates) },
     models: values,
   }
 }
@@ -227,32 +232,6 @@ export async function speechPlaybackCatalog(options = {}) {
       workletUrl: SPEECH_PITCH_WORKLET_URL,
     },
   }
-}
-
-export function resetSpeechClones({ storage = globalThis.localStorage } = {}) {
-  let activeModelId
-  try {
-    activeModelId = storage?.getItem?.(ACTIVE_MODEL_KEY) || null
-  } catch (error) {
-    throw speechError(
-      'storage_unavailable',
-      'The saved voice library is unavailable.',
-      error?.name || 'NotAllowedError',
-    )
-  }
-  if (isClonedSpeechModelId(activeModelId)) {
-    try {
-      storage.removeItem(ACTIVE_MODEL_KEY)
-    } catch (error) {
-      throw speechError(
-        'storage_unavailable',
-        'The active cloned voice could not be cleared.',
-        error?.name || 'NotAllowedError',
-      )
-    }
-  }
-  resetClonedSpeechProfiles(storage)
-  return { cloneLibrary: { status: 'ready' } }
 }
 
 export async function installSpeechEngine(engineId = DEFAULT_SPEECH_ENGINE_ID, {
@@ -282,11 +261,6 @@ export async function installSpeechProfile(modelId, {
   ...options
 } = {}) {
   const model = requireModel(modelId, storage)
-  if (model.cloned) {
-    const status = await speechModelStatus(model.id, { ...options, storage })
-    if (status.state === 'ready') activeStorage(storage).set(model.id)
-    return status
-  }
   const [, profile] = speechModelPackages(model)
   await invokeAssetOperation({
     ...options,
@@ -353,11 +327,7 @@ export async function removeSpeechModel(modelId, {
   ...options
 } = {}) {
   const model = requireModel(modelId, storage)
-  if (model.cloned) {
-    removeClonedSpeechProfile(model, storage)
-    activeStorage(storage).clear(modelId)
-    return { ...publicSpeechModel(model), state: 'removed' }
-  }
+  if (model.copy) return removeCopiedVoice(model, { appId, declaration, storage, ...options })
   const [, voicePackage] = speechModelPackages(model)
   const value = await invokeAssetOperation({
     ...options,
@@ -386,111 +356,117 @@ export async function removeSpeechEngine(engineId, {
   })
   const active = activeStorage(storage)
   for (const model of speechModels(storage)) {
-    if (model.engineId !== engine.id) continue
-    active.clear(model.id)
-    // Without its engine a retired voice leaves the catalogue, so nothing
-    // could remove its file later.
-    if (model.retired) {
-      await invokeAssetOperation({
-        ...options, appId, declaration, pkg: speechModelPackages(model)[1], operation: 'remove',
-      })
-    }
+    if (model.engineId === engine.id) active.clear(model.id)
   }
   return { ...publicSpeechEngine(engine), ...value }
 }
 
-function resampleMono(samples, sourceRate, targetRate = 24_000) {
-  if (sourceRate === targetRate) return new Float32Array(samples)
-  const length = Math.max(1, Math.round(samples.length * targetRate / sourceRate))
-  const result = new Float32Array(length)
-  const ratio = sourceRate / targetRate
-  for (let index = 0; index < length; index += 1) {
-    const position = index * ratio
-    const left = Math.min(samples.length - 1, Math.floor(position))
-    const right = Math.min(samples.length - 1, left + 1)
-    const mix = position - left
-    result[index] = samples[left] * (1 - mix) + samples[right] * mix
+// A copied voice leaves every language at once, and the last one takes the
+// copying downloads with it.
+async function removeCopiedVoice(model, { appId, declaration, storage, ...options }) {
+  const active = activeStorage(storage)
+  for (const other of speechModels(storage)) {
+    if (other.copy?.id === model.copy.id) active.clear(other.id)
   }
-  return result
-}
-
-function base64Pcm16(samples) {
-  const pcm = new Int16Array(samples.length)
-  for (let index = 0; index < samples.length; index += 1) {
-    pcm[index] = Math.max(-32_768, Math.min(32_767, Math.round(samples[index] * 32_767)))
-  }
-  const bytes = new Uint8Array(pcm.buffer)
-  let binary = ''
-  for (let offset = 0; offset < bytes.length; offset += 32_768) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 32_768))
-  }
-  return globalThis.btoa(binary)
-}
-
-export function saveSpeechClone({ language, name, samples, sampleRate }, { storage } = {}) {
-  if (!(samples instanceof Float32Array)
-    || !Number.isSafeInteger(sampleRate)
-    || sampleRate < 8_000
-    || sampleRate > MAX_CLONE_SAMPLE_RATE) {
-    throw speechError('invalid_request', 'The voice recording is invalid.', 'TypeError')
-  }
-  const languageId = String(language || '').trim().toLowerCase()
-  const engine = cloningSpeechEngines().find((item) => item.languages[0].toLowerCase() === languageId)
-  if (!engine) throw speechError('invalid_request', 'Choose a supported language.', 'TypeError')
-  // Bound work at the untrusted capability boundary, before output allocation.
-  const boundedSamples = samples.subarray(0, sampleRate * CLONE_SECONDS)
-  const resampled = resampleMono(boundedSamples, sampleRate)
-  if (resampled.length < 24_000 * 3) {
-    throw speechError('invalid_request', 'Record at least three seconds of clear speech.', 'TypeError')
-  }
-  if (!hasUsableCloneSignal(resampled)) {
-    throw speechError(
-      'invalid_request',
-      'We could not hear clear speech in that recording. Check your microphone and record again.',
-      'TypeError',
-    )
-  }
-  const targetStorage = storage || globalThis.localStorage
-  let model
-  try {
-    model = saveClonedSpeechProfile({
-      languageId,
-      name: String(name || '').trim().slice(0, 40) || 'My voice',
-      pcm16Base64: base64Pcm16(resampled),
-    }, targetStorage)
-  } catch (error) {
-    if (error?.name === 'QuotaExceededError') {
-      throw speechError('storage_full', 'This device could not save another cloned voice.', error.name)
-    }
-    throw speechError(
-      error?.code === 'storage_corrupt' ? 'storage_corrupt' : 'storage_unavailable',
-      error?.code === 'storage_corrupt'
-        ? error.message
-        : 'This device could not safely save the cloned voice.',
-      error?.name || 'NotAllowedError',
-    )
-  }
-  activeStorage(targetStorage).set(model.id)
+  forgetCopiedVoice(model.copy.id, storage)
+  await removeUnusedCopying({ appId, declaration, storage, ...options })
   return publicSpeechModel(model)
+}
+
+async function removeUnusedCopying({ storage, ...options }) {
+  if (copiedVoices(storage).length > 0) return
+  for (const pkg of Object.values(VOICE_COPYING_PACKAGES)) {
+    await invokeAssetOperation({ ...options, pkg, operation: 'remove' })
+  }
+}
+
+/** The bytes of a small package this device holds, whole. */
+async function readPackage(pkg, options) {
+  const [asset] = pkg.assets
+  const bytes = new Uint8Array(asset.bytes)
+  await invokeAssetOperation({
+    ...options,
+    declaration: { limits: SPEECH_MODEL_STORAGE_LIMITS },
+    pkg,
+    operation: 'read',
+    onProgress: undefined,
+    onChunk: (chunk) => bytes.set(new Uint8Array(chunk.bytes), chunk.offset),
+  })
+  return bytes
+}
+
+/**
+ * Turns a recording (mono, 24 kHz) into a voice that speaks every language, and
+ * keeps it on this device. The result carries its print, so the caller can hand
+ * the same voice to another device, which then needs no recording.
+ *
+ * An interrupted download is kept to carry on from, like any other. Once it is
+ * whole, a failed copy takes it away again unless another copied voice needs it.
+ */
+export async function copyVoice({ id, name, samples }, {
+  appId, declaration, storage, onProgress, makePrint = voicePrintInWorker, ...options
+} = {}) {
+  roomForCopiedVoice({ id, name }, storage)
+  const prompt = voicePrompt(samples)
+  const packages = Object.values(VOICE_COPYING_PACKAGES)
+  const totalBytes = packages.reduce((total, pkg) => total + packageBytes(pkg), 0)
+  let completedBytes = 0
+  for (const pkg of packages) {
+    await invokeAssetOperation({
+      ...options,
+      appId,
+      declaration,
+      pkg,
+      operation: 'install',
+      onProgress: (value) => onProgress?.({
+        stage: 'downloading', downloadedBytes: completedBytes + value.downloadedBytes, totalBytes,
+      }),
+    })
+    completedBytes += packageBytes(pkg)
+  }
+  try {
+    const print = await makePrint({
+      encoder: await readPackage(VOICE_COPYING_PACKAGES.encoder, options),
+      samples: prompt,
+      signal: options.signal,
+      onProgress: (percent) => onProgress?.({ stage: 'copying', percent }),
+    })
+    const voice = saveCopiedVoice({ id, name, print: writeVoicePrint(print) }, storage)
+    return { id: voice.id, name: voice.name, print: voice.print }
+  } catch (error) {
+    await removeUnusedCopying({ ...options, appId, declaration, storage, signal: undefined }).catch(() => {})
+    throw error
+  }
+}
+
+/** Keeps a voice another device already copied. */
+export function addCopiedVoice({ id, name, print }, { storage } = {}) {
+  const voice = saveCopiedVoice({ id, name, print }, storage)
+  return { id: voice.id, name: voice.name }
 }
 
 export async function streamSpeechModel(snapshot, options = {}) {
   let transferred = 0
-  for (const pkg of snapshot.packages) {
+  const deliver = async (value) => {
+    transferred += value?.bytes?.byteLength || 0
+    options.onProgress?.(Math.max(1, Math.min(96, Math.round(transferred / snapshot.streamedBytes * 96))))
+    await options.onChunk?.(value)
+  }
+  const [engine, voice] = snapshot.packages
+  for (const pkg of snapshot.copy ? [engine] : [engine, voice]) {
     await invokeAssetOperation({
       ...options,
       declaration: { limits: SPEECH_MODEL_STORAGE_LIMITS },
       pkg,
       operation: 'read',
-      onChunk: async (value) => {
-        transferred += value?.bytes?.byteLength || 0
-        options.onProgress?.(Math.max(1, Math.min(
-          96,
-          Math.round(transferred / snapshot.storedBytes * 96),
-        )))
-        await options.onChunk?.(value)
-      },
+      onChunk: deliver,
     })
+  }
+  if (snapshot.copy) {
+    const { buffer } = copiedVoiceFile(
+      readVoicePrint(snapshot.copy.print), await readPackage(voice, options), snapshot.promptIndex,
+    )
+    await deliver({ assetId: 'voice', index: 0, offset: 0, totalBytes: buffer.byteLength, bytes: buffer })
   }
   return snapshot
 }

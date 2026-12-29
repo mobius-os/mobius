@@ -1,7 +1,8 @@
 /**
  * The credits service's wallet for app purchases, distinct from model credit,
- * on the Credits page. Buying opens under the balance from Add credits; the
- * history lives in ActivityWindow, last on the page.
+ * on the Credits page. Buying opens under the balance from Add credits, where
+ * credits are sold (`canBuyCredits`); the history lives in ActivityWindow, last
+ * on the page.
  *
  * Earnings, and the bank account they are withdrawn to, follow the wallet
  * in `EarningsPanel`.
@@ -10,6 +11,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsMoney, money } from '../../lib/creditsMoney.js'
 import { activityAmount, activityLabel, canReconnect } from '../../lib/creditsWallet.js'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import EarningsPanel from './EarningsPanel.jsx'
 import './WalletSection.css'
 
@@ -18,7 +20,7 @@ const WAIVER = 'I want my credits straight away, and I understand that I lose my
 
 export default function WalletSection({
   summary, terms, busy = false, notice = null, refusal = null,
-  onBuy = () => {}, onReconnect = () => {}, earnings = {},
+  onBuy = () => {}, onReconnect = () => {}, earnings = {}, forSale = canBuyCredits(),
 }) {
   const [buying, setBuying] = useState(false)
   const addButton = useRef(null)
@@ -27,7 +29,7 @@ export default function WalletSection({
   const balance = summary?.balance
   const owed = balance?.owed_micro > 0
   const held = balance?.held_micro > 0
-  const canBuy = Boolean(balance && terms?.amounts_cents?.length)
+  const canBuy = forSale && Boolean(balance && terms?.amounts_cents?.length)
   const notices = {
     checking: 'Checking your payment…',
     paid: 'Payment received. Your credits are in.',
@@ -153,7 +155,7 @@ export function ActivityRow({ entry, when, currency }) {
 }
 
 /** Credits for a Möbius launched from mobius.you that is not connected yet. */
-export function WalletConnect({ busy = false, refusal = null, onConnect = () => {} }) {
+export function WalletConnect({ busy = false, refusal = null, onConnect = () => {}, forSale = canBuyCredits() }) {
   return (
     <section className="settings-group" aria-labelledby="settings-credits-title">
       <div className="settings-group__head">
@@ -167,7 +169,7 @@ export function WalletConnect({ busy = false, refusal = null, onConnect = () => 
           <span className="settings-item__body">
             <span className="settings-item__title">Not connected</span>
             <span className="settings-item__sub settings-item__sub--wrap">
-              Connect this Möbius to your mobius.you credits to buy credits and use
+              Connect this Möbius to your mobius.you credits to {forSale && 'buy credits and '}use
               apps that charge per use.
             </span>
           </span>

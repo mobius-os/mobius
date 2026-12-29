@@ -91,9 +91,9 @@ _own_as_mobius() {
 if ! _own_as_mobius /data 2>/dev/null; then
   echo "WARNING: ownership repair of /data failed (likely a managed-volume platform like Railway)." >&2
   echo "WARNING: Falling back to chmod 1777 /data + 777 on subdirs so the mobius user can traverse" >&2
-  echo "WARNING: AND create files at the /data top level. .secret-key and service-token.txt get an" >&2
-  echo "WARNING: explicit 600 later in this script; cli-auth/ credential files (Claude + GitHub) are" >&2
-  echo "WARNING: written 0600 at write time by the backend (auth.py / github_auth.py os.open), so the" >&2
+  echo "WARNING: AND create files at the /data top level. .secret-key gets an explicit 600 later in" >&2
+  echo "WARNING: this script; service-token.txt and the cli-auth/ credential files (Claude + GitHub)" >&2
+  echo "WARNING: are written 0600 by the backend (auth.py / github_auth.py), so the" >&2
   echo "WARNING: wide perms don't expose secrets. chmod 700 here would lock the mobius user out of" >&2
   echo "WARNING: /data entirely (root-owned dir, mode 700, no read/exec for non-owner) and break" >&2
   echo "WARNING: boot. chmod 755 was the previous fallback but broke runtime writes to top-level" >&2
@@ -720,87 +720,9 @@ for _log in /data/cron-logs/*.log; do
   fi
 done
 
-# Generate (or refresh) a service token for cron scripts and sub-agents.
-# Stored outside /data/shared/ so it's not accessible via the storage API.
-# Token lifetime is 90 days; auto-regenerated when within 30 days of expiry.
-# Only runs after first-time setup (requires an owner to exist).
-_token=$(
-  cd "$_serve_workdir" || exit 1
-  $_env_scrub timeout 15 python3 -c "
-from app.auth import create_access_token, decode_access_token
-from app.database import SessionLocal
-from app import models
-from datetime import datetime, UTC, timedelta
-import os, sys, time
-
-owner = None
-queried = False
-last_error = None
-for attempt in range(3):
-    try:
-        with SessionLocal() as db:
-            owner = db.query(models.Owner).first()
-        queried = True
-        break
-    except Exception as exc:
-        last_error = exc
-        if attempt < 2:
-            time.sleep(1)
-if not queried:
-    detail = str(last_error)[:240] if last_error else 'unknown error'
-    print(
-        f'WARNING: service token refresh skipped after database errors: {detail}',
-        file=sys.stderr,
-    )
-    exit(0)
-if not owner:
-    exit(0)
-
-# Check if existing token is still valid with more than 30 days remaining
-# AND not revoked. A "sign out everywhere" bumps owner.token_epoch, which
-# strands the on-disk service token even though it hasn't expired — so we
-# re-mint when the stored token's epoch is behind the owner's current one.
-# This restart is the documented refresh path for the service token after
-# revocation (see routes/admin.py:sign_out_everywhere).
-token_file = '/data/service-token.txt'
-if os.path.exists(token_file):
-    try:
-        existing = open(token_file).read().strip()
-        payload = decode_access_token(existing)
-        exp = payload.get('exp', 0)
-        remaining = exp - datetime.now(UTC).timestamp()
-        fresh = remaining > 30 * 86400  # more than 30 days left
-        current_epoch = payload.get('epoch', 0) == owner.token_epoch
-        if fresh and current_epoch:
-            exit(0)
-    except Exception:
-        pass  # expired or invalid — fall through to regenerate
-
-token = create_access_token(
-    {'sub': owner.username},
-    expires_delta=timedelta(days=90),
-    token_epoch=owner.token_epoch,
-)
-print(token, end='')
-")
-_token_status=$?
-if [ "$_token_status" -ne 0 ]; then
-  echo "WARNING: service token refresh command failed (exit $_token_status)." >&2
-fi
-if [ -n "$_token" ]; then
-  # Atomic write: tmp + rename. A crash mid-write would otherwise leave
-  # an empty service-token.txt that cron jobs read as an empty token.
-  echo "$_token" > /data/service-token.txt.tmp
-  chown mobius:mobius /data/service-token.txt.tmp 2>/dev/null || true
-  chmod 600 /data/service-token.txt.tmp
-  mv /data/service-token.txt.tmp /data/service-token.txt
-  echo "Service token written/refreshed at /data/service-token.txt"
-fi
-
-# The python block above imports app.database, which opens the SQLite
-# engine as root and creates an empty /data/db/ultimate.db file owned
-# by root. That then breaks uvicorn running as mobius. Re-chown /data/db
-# here so the mobius user can always write.
+# A root-run Python step that imports app.database opens the SQLite engine as
+# root and can leave a root-owned /data/db/ultimate.db, which breaks uvicorn
+# running as mobius. Re-chown /data/db here so the mobius user can always write.
 #
 # /data/logs is included as defense in depth: any root-run step that
 # accidentally touches /data/logs/chat.log (initial logging
@@ -1071,6 +993,7 @@ _start_platform_restart_poller
 # similar — the probe waits on the outcome (/api/health 200), not on a
 # process name. See feedback_pgrep_self_match_in_monitor_loops.md.
 _health_url="http://127.0.0.1:${_public_port}/api/health"
+_ready_url="http://127.0.0.1:${_public_port}/api/ready"
 (
   _waited=0
   until curl -sf "$_health_url" > /dev/null 2>&1; do
@@ -1092,7 +1015,13 @@ _health_url="http://127.0.0.1:${_public_port}/api/health"
   fi
   echo "Platform health probe: /api/health OK."
   # The served commit started; forget its unready boots (see _platform_servable).
+  # /api/health answers even when the database update failed and no chat can
+  # run, so only /api/ready may say so. A server that never gets there stays
+  # counted, and the next boots can return to the version before it.
   if [ "$_use_platform" -eq 1 ]; then
+    until curl -sf "$_ready_url" > /dev/null 2>&1; do
+      sleep 5
+    done
     _platform_boot ready
   fi
 ) &

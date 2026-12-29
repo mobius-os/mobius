@@ -28,6 +28,19 @@ test('a held Goal uses the existing expandable panel with one continuation actio
   assert.equal(goalContinuationHandoff({ ...goal, resumable: false }), null)
 })
 
+test('rows that wait for the owner are marked, so a pane that is not selected keeps them bright', async () => {
+  const goalStep = { key: 'goal', label: 'Goal · 1/2', expandable: true }
+  assert.doesNotMatch(render(h(ProgressRail, { items: [goalStep] })), /data-needs-owner/)
+  assert.match(render(h(ProgressRail, { items: [{ ...goalStep, actionLabel: 'View question' }], onActionItem: () => {} })), /data-needs-owner/)
+
+  const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
+  const timers = [1, 2, 3, 4].map(i => ({ id: `t${i}`, kind: 'timer', description: `Deployment ${i}` }))
+  const held = { id: 'held', kind: 'timer', description: 'Release', delivery_pending: true, resume_blocker: 'owner_input' }
+  assert.doesNotMatch(render(h(WaitingChip, { waits: timers })), /data-needs-owner/)
+  assert.match(render(h(WaitingChip, { waits: [held] })), /data-needs-owner[^>]*>[\s\S]*Needs you · /)
+  assert.match(render(h(WaitingChip, { waits: [...timers, held] })), /chat__handoff-summary" data-needs-owner[^>]*>[\s\S]*1 needs you/)
+})
+
 test('details explain action scope without changing the action', () => {
   const html = render(h(WaitingCard, { ariaLabel: 'Waiting details', expanded: true,
     rows: [{ label: 'Scope', value: 'Continuing does not approve a declined action.' }],
@@ -165,6 +178,7 @@ test('helper, condition and resource handoffs all use the established bordered W
   ]) {
     const html = render(h(WaitingChip, props))
     assert.match(html, /class="chat__wait-card"/)
+    assert.equal(html.includes('data-needs-owner'), html.includes('Needs you'))
     assert.match(html, /class="chat__wait-summary"/)
     assert.match(html, /aria-expanded="false"/)
     assert.doesNotMatch(html, /class="chat__handoff|Next move and details/)
