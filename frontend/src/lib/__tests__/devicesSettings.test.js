@@ -115,10 +115,17 @@ test('Full access is given only once the owner confirms it', { skip }, async () 
 })
 
 // 412px is a common phone, and wider than the 400px rule that stacks buttons.
-test("a person's name keeps its width beside two controls on a 412px phone", { skip }, async () => {
+test('names keep their width beside two controls on a 412px phone', { skip }, async () => {
   const page = await open({ settings: 'shared-mobius' }, { viewport: { width: 412, height: 915 } })
-  const person = row(page, 'morgan-demo')
-  const body = await person.locator('.settings-item__body').boundingBox()
-  const controls = await person.locator('.settings-item__trail').boundingBox()
-  assert.ok(controls.y >= body.y + body.height, 'the controls sit under the name')
+  const under = async item => {
+    const body = await item.locator('.settings-item__body').boundingBox()
+    const controls = await item.locator('.settings-item__trail').boundingBox()
+    return controls.y >= body.y + body.height
+  }
+  await row(page, 'morgan-demo').waitFor()
+  assert.ok(await under(row(page, 'morgan-demo')), 'People with access')
+  const shared = page.locator('section', { has: page.getByRole('heading', { name: 'Shared with me' }) })
+  const instance = shared.locator('.settings-item', { has: page.locator('.settings-item__trail') }).first()
+  await instance.waitFor()
+  assert.ok(await under(instance), 'Shared with me')
 })

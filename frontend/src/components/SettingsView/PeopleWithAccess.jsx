@@ -47,7 +47,7 @@ function Person({ grant, locked, pending, onFullAccess, onInviteAgain, onRevoke 
   const name = grant.kind === 'account' ? grant.recipient_handle || 'Account recipient' : grant.label
   const revoking = pending.includes(`revoke:${grant.id}`)
   return (
-    <div className="settings-item settings-item--icon-row devices-access">
+    <div className="settings-item settings-item--icon-row devices-actions">
       <span className="settings-item__icon" aria-hidden="true"><Users width={18} height={18} /></span>
       <span className="settings-item__body">
         <span className="settings-item__title" title={name}>{name}</span>
@@ -141,7 +141,7 @@ export default function PeopleWithAccess({ grants, action, confirm }) {
   return (
     <section className="settings-group" aria-labelledby="shared-people-title">
       <div className="settings-group__head">
-        <div className="settings-group__heading">
+        <div className="settings-group__heading devices-heading">
           <h2 className="settings-group__title" id="shared-people-title">People with access</h2>
           <p className="settings-group__desc">They sign in to this Möbius with their mobius.you account.</p>
         </div>

@@ -51,7 +51,7 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
         {shared.items.map(instance => {
           const invited = instance.status === 'invited'
           return (
-            <div className="settings-item settings-item--icon-row" key={`${instance.origin}/${instance.grant_id}`}>
+            <div className="settings-item settings-item--icon-row devices-actions" key={`${instance.origin}/${instance.grant_id}`}>
               <span className="settings-item__icon" aria-hidden="true"><Globe width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title" title={instance.name}>{instance.name}</span>

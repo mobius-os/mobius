@@ -19,7 +19,7 @@ export default function ReceivedOffers({ offers, locked, pending, onAccept, onDe
           // Accepting and declining one offer are exclusive answers.
           const answering = accepting || pending.includes(`decline:${offer.id}`)
           return (
-            <div className="settings-item settings-item--icon-row" key={offer.id}>
+            <div className="settings-item settings-item--icon-row devices-actions" key={offer.id}>
               <span className="settings-item__icon" aria-hidden="true"><Desktop width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title">@{offer.from_handle}’s Möbius</span>
