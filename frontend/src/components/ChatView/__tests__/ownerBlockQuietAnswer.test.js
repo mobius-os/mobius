@@ -28,11 +28,10 @@ for (const [device, viewport, mobile] of SIZES) {
         await page.waitForFunction(queued => window.queuedMessages?.length === queued, count)
         await settled(page)
       }
-      await send('Also check the links.', 1)
-      assert.equal(await live(page).count(), 1, 'nothing runs, so the approval is still there')
-      await shot(page, `limit-queued-${device}.png`)
-      // A second one joins the queue; the approval never leaves.
+      // Nothing runs, so the approval never leaves, in any frame.
       await watchBlock(page)
+      await send('Also check the links.', 1)
+      await shot(page, `limit-queued-${device}.png`)
       await send('And the dates.', 2)
       await assertBlockStayed(page, 'r-publish')
       await page.locator('.owner-requests-row [data-request-id="r-publish"] [role="radio"]').first().click()

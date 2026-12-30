@@ -1366,6 +1366,7 @@ export default function ChatView({
   const getContextRef = useRef(getContext)
   getContextRef.current = getContext
 
+  const waitsForLimitResetRef = useRef(false)
   // Re-entry guard for handleStop: one Stop request at a time.
   const handlingStopRef = useRef(false)
   // Bumped by handleStop (and any future hard-clear of local state)
@@ -4186,8 +4187,10 @@ export default function ChatView({
       || isStreamingRef.current
       || serverRunningRef.current
       || pendingQueue.pendingMessagesRef.current.length > 0
+      || waitsForLimitResetRef.current
     )
     const directSteer = opts.directSteer === true && queuesBehindActiveTurn && !deliveryDeferred
+      && !waitsForLimitResetRef.current
     if (queuesBehindActiveTurn && !directSteer) {
       // Queueing changes the footer immediately (new chip, cleared composer)
       // but adds no transcript row yet. Freeze the exact visible message
@@ -6765,6 +6768,11 @@ export default function ChatView({
     onOpen: handleEmbeddedStreamOpen,
   })
   const limitResetElapsed = resetDeadlineState(pendingLimitCheckAt).elapsed
+  // This chat continues by itself after a provider limit, so the server queues
+  // a send until then (an app's send starts at once). Sent as a queued row,
+  // it never looks like a turn starting and then not.
+  waitsForLimitResetRef.current = Boolean(!embedded && autoResumeEnabled && pendingLimitPark
+    && pendingLimitCheckAt && !limitResetElapsed)
   const showAutoResumeControl = !!(
     !embedded
     && chatInfo !== null
