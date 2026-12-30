@@ -17,7 +17,9 @@ would let runs that start together all see the same free room. Every admitted
 run is therefore recorded with its estimate (``StartingRuns``), and what it has
 not used yet counts as taken while it starts. After that, or once the wrapper
 process that owns the run (``$MOBIUS_TEST_RUN_PID``) has ended, only measured
-memory decides.
+memory decides. npm runs in one worktree take turns, so such a run waits for its
+turn (the lock on descriptor ``$MOBIUS_TEST_TURN_FD``) before it is measured and
+recorded: one still queued uses nothing, and must hold no room.
 
 Every other run is heavy and must
 
@@ -96,6 +98,7 @@ from app.resource_pressure import background_memory_line_bytes  # noqa: E402
 WORKERS_OVERRIDE_ENV = "MOBIUS_TEST_WORKERS"
 WAIT_ENV = "MOBIUS_HEAVY_TEST_WAIT"
 RUN_PID_ENV = "MOBIUS_TEST_RUN_PID"
+TURN_FD_ENV = "MOBIUS_TEST_TURN_FD"
 # Long enough for a focused run ahead to finish, since a refusal costs an agent
 # another call, but short of the two minutes many agent shells give a command,
 # so a refusal still arrives with its reason.
@@ -291,10 +294,10 @@ def starting_runs_directory() -> Path:
   return Path(f"{lock}.runs")
 
 
-def _run_pid() -> int | None:
-  """The wrapper process this run belongs to; absent when a wrapper from an
-  older checkout, or a test, calls this tool."""
-  raw = os.environ.get(RUN_PID_ENV, "")
+def _from_wrapper(name: str) -> int | None:
+  """A number the wrapper passes; absent when one from an older checkout, or a
+  test, calls this tool."""
+  raw = os.environ.get(name, "")
   return int(raw) if raw.isdigit() else None
 
 
@@ -490,8 +493,9 @@ def admit_workers(
   requested: int | None, per_worker_bytes: int, *, measure, wait_seconds: float,
   clock=time.monotonic, sleep=time.sleep,
 ) -> WorkerPlan:
-  """Wait (bounded) until at least one worker fits, record the run as starting,
-  then return the plan."""
+  """Wait for the run's turn, then (bounded) until at least one worker fits;
+  record the run as starting and return the plan. The turn stays taken: like the
+  heavy lock, it belongs to the wrapper's open file."""
   override = os.environ.get(WORKERS_OVERRIDE_ENV, "").strip()
   if override:
     try:
@@ -499,9 +503,16 @@ def admit_workers(
     except ValueError:
       raise Refused(f"{WORKERS_OVERRIDE_ENV} must be a whole number, not {override!r}") from None
     return WorkerPlan(workers, f"{WORKERS_OVERRIDE_ENV}={workers} (memory not measured)")
+  starting = StartingRuns(starting_runs_directory())
+  run_pid, turn_fd = _from_wrapper(RUN_PID_ENV), _from_wrapper(TURN_FD_ENV)
+
+  def turn(operation: int) -> None:
+    if turn_fd is not None:
+      fcntl.flock(turn_fd, operation)
+
+  turn(fcntl.LOCK_EX)
   deadline = clock() + wait_seconds
   announced = False
-  starting, run_pid = StartingRuns(starting_runs_directory()), _run_pid()
   while True:
     with starting.exclusive():
       capacity = replace(measure(), owed_bytes=starting.owed_bytes())
@@ -524,7 +535,10 @@ def admit_workers(
         file=sys.stderr,
       )
       announced = True
+    # Waiting for room must not keep the worktree from a command that needs none.
+    turn(fcntl.LOCK_UN)
     sleep(min(POLL_SECONDS, max(0.0, deadline - clock())))
+    turn(fcntl.LOCK_EX)
 
 
 def _wait_seconds() -> float:
@@ -580,7 +594,7 @@ def main(argv: list[str], *, measure=measure_capacity) -> int:
     parser.error("pytest needs --backend-dir")
   if options.runner == "npm" and options.frontend_dir is None:
     parser.error("npm needs --frontend-dir")
-  run_pid = _run_pid()
+  run_pid = _from_wrapper(RUN_PID_ENV)
   scripts = npm_scripts(options.frontend_dir) if options.runner == "npm" else {}
   if run_pid is not None and (options.runner == "pytest" or npm_runs_tests(args, scripts)):
     limit_run_processes(run_pid)

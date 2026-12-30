@@ -19,6 +19,18 @@ if ! command -v flock >/dev/null 2>&1 \
   exit 1
 fi
 
+# A command owns the checkout's dependency path until it has finished and any
+# temporary loan has been released. This prevents two agents in the same
+# worktree from unlinking node_modules out from under each other.
+lock_path="$(git rev-parse --path-format=absolute --git-path mobius-wt-npm.lock)" || exit 1
+# Append mode never truncates a file if an abandoned or hostile symlink exists
+# at this predictable Git-admin path. flock owns coordination; it writes no
+# lock payload.
+exec 9>>"$lock_path" || {
+  echo "wt-npm: cannot open worktree dependency lock" >&2
+  exit 1
+}
+
 # Heavy-run admission, always on. A script that fans out over
 # MOBIUS_TEST_CONCURRENCY (the full and coverage suites) takes the
 # container-wide heavy-run lock shared with wt-pytest.sh and gets its
@@ -31,8 +43,9 @@ fi
 # The tool is found in a checkout, not beside this script: pre-push runs a copy
 # of this file from the Git hooks directory. The checkout under test comes
 # first, then the main checkout (for an older branch that predates the tool).
-# Admission runs before the worktree dependency lock below, so a heavy run
-# waiting here never blocks focused runs.
+# Admission takes the worktree dependency lock itself: after waiting for the
+# heavy-run lock, so a waiting heavy run never blocks focused runs, and before
+# reserving memory, so a run queued behind another one here reserves none.
 admission_tool="$ROOT/backend/scripts/heavy_test_admission.py"
 if [ ! -f "$admission_tool" ]; then
   main_checkout="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
@@ -46,7 +59,8 @@ if [ -f "$admission_tool" ]; then
   }
   # The run belongs to this wrapper: room held for its start is freed when it
   # exits, and all it starts inherits the per-process ceiling set on it.
-  test_concurrency="$(MOBIUS_TEST_RUN_PID=$$ python3 "$admission_tool" npm \
+  test_concurrency="$(MOBIUS_TEST_RUN_PID=$$ MOBIUS_TEST_TURN_FD=9 \
+    python3 "$admission_tool" npm \
     --lock-fd 8 --frontend-dir "$FRONTEND" -- "$@")" || exit $?
   if [ -n "$test_concurrency" ]; then
     # Held on descriptor 8 by this wrapper and npm until they exit.
@@ -58,17 +72,7 @@ else
   echo "wt-npm: heavy-run admission skipped (no heavy_test_admission.py in this or the main checkout)" >&2
 fi
 
-# A command owns the checkout's dependency path until it has finished and any
-# temporary loan has been released. This prevents two agents in the same
-# worktree from unlinking node_modules out from under each other.
-lock_path="$(git rev-parse --path-format=absolute --git-path mobius-wt-npm.lock)" || exit 1
-# Append mode never truncates a file if an abandoned or hostile symlink exists
-# at this predictable Git-admin path. flock owns coordination; it writes no
-# lock payload.
-exec 9>>"$lock_path" || {
-  echo "wt-npm: cannot open worktree dependency lock" >&2
-  exit 1
-}
+# Already held by an admitted test run; every other command takes it here.
 flock 9 || {
   echo "wt-npm: cannot acquire worktree dependency lock" >&2
   exit 1

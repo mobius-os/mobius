@@ -373,6 +373,33 @@ def test_a_run_past_its_start_leaves_the_room_it_never_used_to_others(tmp_path, 
     assert starting.owed_bytes() == 0
 
 
+def test_a_run_waiting_for_room_leaves_its_worktree_to_other_commands(
+  no_override, monkeypatch, tmp_path,
+):
+  """It waits its turn before it is measured, holds the turn once admitted, and
+  gives it up while there is no room."""
+  lock = tmp_path / "worktree.lock"
+  with open(lock, "a") as own, open(lock, "a") as other:
+    monkeypatch.setenv(admission.TURN_FD_ENV, str(own.fileno()))
+
+    def taken():
+      try:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except BlockingIOError:
+        return True
+      fcntl.flock(other, fcntl.LOCK_UN)
+      return False
+
+    seen, rooms = [], iter([_capacity(4, 2.6), _capacity(4, 1)])
+    admission.admit_workers(
+      1, PER_WORKER, wait_seconds=60,
+      measure=lambda: seen.append(("measured", taken())) or next(rooms),
+      sleep=lambda _seconds: seen.append(("waiting", taken())),
+    )
+    assert seen == [("measured", True), ("waiting", False), ("measured", True)]
+    assert taken()
+
+
 @pytest.mark.skipif(not hasattr(admission.resource, "prlimit"), reason="Linux only")
 @pytest.mark.parametrize(("command", "capped"), [
   ("run -s test:lib:file -- src/lib/x.test.js", True),
@@ -543,6 +570,63 @@ def test_installed_hook_runner_falls_back_to_the_main_checkouts_tool(hooked_chec
   result = _installed_wt_npm(older, "test", hooks=hooked_checkout / ".git" / "hooks")
   assert result.returncode == 0, result.stderr
   assert result.stdout.strip().endswith("concurrency=2")
+
+
+def _until(condition):
+  deadline = time.monotonic() + 60
+  while not condition():
+    assert time.monotonic() < deadline, "timed out"
+    time.sleep(0.02)
+
+
+def test_a_run_queued_behind_another_in_its_worktree_holds_no_room(hooked_checkout, tmp_path):
+  """npm runs in one worktree take turns. Only the one whose turn it is counts
+  as starting; the next is recorded when its own turn comes."""
+  package = hooked_checkout / "frontend" / "package.json"
+  package.write_text(json.dumps({
+    "name": "probe", "version": "1.0.0",
+    "scripts": {"test:hold": "touch \"$PROBE.started\"; until [ -e \"$PROBE.end\" ]; do sleep 0.05; done"},
+  }))
+  # The real tool, on a container that always has room; it says when it is asked.
+  tool = hooked_checkout / "backend" / "scripts" / "heavy_test_admission.py"
+  tool.parent.mkdir(parents=True)
+  tool.write_text(
+    f"import os, sys; sys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+    "import heavy_test_admission as real\n"
+    "room = lambda: real.Capacity(cpu_workers=8, limit_bytes=64 * real.GIB, working_set_bytes=0)\n"
+    "open(os.environ['PROBE'] + '.asked', 'a').close()\n"
+    "sys.exit(real.main(sys.argv[1:], measure=room))\n"
+  )
+
+  def start(name):
+    return subprocess.Popen(
+      ["bash", "scripts/wt-npm.sh", "run", "-s", "test:hold"], cwd=hooked_checkout,
+      env={**os.environ, "PROBE": str(tmp_path / name)},
+      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+  def recorded():
+    return {int(record.name.partition("-")[0]) for record in (tmp_path / "ledger.lock.runs").glob("*-*")}
+
+  first = start("first")
+  runs = [first]
+  try:
+    _until((tmp_path / "first.started").exists)
+    runs.append(second := start("second"))
+    _until((tmp_path / "second.asked").exists)
+    time.sleep(1)  # it is measured within milliseconds unless it waits its turn
+    assert recorded() == {first.pid}
+
+    (tmp_path / "first.end").touch()
+    _until((tmp_path / "second.started").exists)
+    assert second.pid in recorded()
+    (tmp_path / "second.end").touch()
+    assert [run.wait(timeout=60) for run in runs] == [0, 0]
+  finally:
+    for name in ("first", "second"):
+      (tmp_path / f"{name}.end").touch()
+    for run in runs:
+      run.wait(timeout=60)
 
 
 def test_both_wrappers_are_refused_while_another_run_holds_the_one_heavy_lock(tmp_path):
