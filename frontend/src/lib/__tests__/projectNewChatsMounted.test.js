@@ -287,11 +287,12 @@ for (const as of ['link', 'handle']) {
 
   test(`a member's (${as}) open chat stays while the owner's Möbius is out of reach`, { skip }, async () => {
     const page = await open({ as }, DESKTOP)
-    await page.evaluate(key => sessionStorage.setItem(key, JSON.stringify({ tabs: ['chat:a'], activeTab: 'chat:a' })),
-      `mobius:project-open:member:${as === 'handle' ? 'remote-garden' : 'garden'}`)
-    await page.addInitScript(() => {
+    // Saved as the reloaded page starts: a page still opening, with nothing in
+    // front yet, forgets the tabs saved for it.
+    await page.addInitScript(key => {
+      sessionStorage.setItem(key, JSON.stringify({ tabs: ['chat:a'], activeTab: 'chat:a' }))
       window.startWith = [{ id: 'a', title: 'Chat a', mine: true, author: 'Sam', shared: false, has_messages: true, title_locked: false }]
-    })
+    }, `mobius:project-open:member:${as === 'handle' ? 'remote-garden' : 'garden'}`)
     await page.reload()
     const frame = page.locator('.project-tabs__panel:not([hidden]) iframe')
     await frame.waitFor({ state: 'attached' })
