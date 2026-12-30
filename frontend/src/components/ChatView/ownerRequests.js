@@ -1,5 +1,7 @@
 /* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
 
+import { mayAnswer, OWNER_VIEWER } from './chatPeople.js'
+
 // The chat's open requests (`owner_requests`) are the server's projection;
 // `local` is this tab's part: drafts, the files attached to them (`files`,
 // the upload chips, each grouped by its request id), what it sent or pressed,
@@ -9,6 +11,7 @@ export const OFFERED = 'offered' // open, nothing typed or picked
 export const DRAFTED = 'drafted' // open, with an answer for this revision
 export const UPDATED = 'updated' // open, with a draft typed for an older revision
 export const CHANGED = 'changed' // the server refused an answer to this revision
+export const WAITING = 'waiting' // open, for someone else in this shared chat to answer
 export const SENDING = 'sending' // in a submission still in flight
 export const SENT = 'sent' // an answer's record (AnsweredBlock); the block never holds one
 export const SECRET_OPEN = 'secret_open'
@@ -206,9 +209,10 @@ export function workedEntryIds(rowEl, active = globalThis.document?.activeElemen
  * even after the projection drops it, until a record in the transcript shows
  * it (`recorded`, recordedSettlements: settled requests by id, and an answer
  * on its way by its own Submit's cid, since an earlier answer may have left
- * the same request open).
+ * the same request open). `viewer` (chatPeople.js) is who looks: a question
+ * for someone else is drawn, but holds nothing of theirs to edit or send.
  */
-export function ownerRequestsView(requests, local, recorded = EMPTY) {
+export function ownerRequestsView(requests, local, recorded = EMPTY, viewer = OWNER_VIEWER) {
   const open = (requests || []).filter(request => request?.id)
   const holds = held => holdsEntry(held, recorded)
   const recordedSend = id => recordedOnItsWay(local.held[id], recorded)
@@ -220,6 +224,7 @@ export function ownerRequestsView(requests, local, recorded = EMPTY) {
       shown.add(request.id)
       return { id: request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus }
     }
+    if (!mayAnswer(request.for, viewer)) return { id: request.id, request, state: WAITING, answer: null, files: [] }
     const entry = {
       id: request.id,
       request,
@@ -327,8 +332,9 @@ export function answerAttachments(entries) {
  * from the press on, what was sent is drawn as its record, in its place, and
  * the server's own row replaces it by `cid`. `sent` are the entries answered,
  * `left` those it leaves open, a restart pressed with it included
- * (withPressesInRecords). */
-export function sentRecord({ cid, sent, left }) {
+ * (withPressesInRecords). A guest `viewer`'s answers are theirs, as the
+ * server's record says. */
+export function sentRecord({ cid, sent, left, viewer = OWNER_VIEWER }) {
   const asked = ({ request }) => ({ ...request, prompt: request.prompt || request.secure_input?.title || '' })
   return {
     role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '', cid, ts: Date.now(), sending: true,
@@ -339,6 +345,7 @@ export function sentRecord({ cid, sent, left }) {
         chosen: answer?.selected || [], text: String(answer?.text || '').trim(),
         ...(Array.isArray(answer?.rows) ? { rows: answer.rows } : {}),
         files: files.filter(file => file.status === 'done').map(file => file.name),
+        ...(viewer.role === 'guest' ? { author: viewer.handle } : {}),
       }
     }),
     ...(left.length ? { owner_unanswered: left.map(asked) } : {}),
@@ -584,6 +591,7 @@ export function answeredBlockView(answers, attachments = []) {
       options,
       ...(asked?.multiple ? { multiple: true } : {}),
       ...(asked?.pull_set ? { pull_set: asked.pull_set } : {}),
+      ...(asked?.for ? { for: asked.for } : {}),
     }
     const names = Array.isArray(item.files) ? item.files : []
     // A Restart now press: its one option picked, and what it has come to.
@@ -593,6 +601,8 @@ export function answeredBlockView(answers, attachments = []) {
       index,
       request,
       state: SENT,
+      // Only a shared chat's record says who answered.
+      ...(asked?.for || item.author ? { answeredBy: { author: item.author, by: item.by } } : {}),
       ...(pressed ? { restartStatus: item.restart, restartReason: item.restart_reason } : {}),
       answer: {
         selected: pressed ? [RESTART_OPTION.id] : chosen, text: typeof item.text === 'string' ? item.text : '',

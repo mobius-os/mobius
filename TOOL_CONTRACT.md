@@ -119,3 +119,4 @@ as its tool set. `routine` is chat display only and is not part of a surface.
 | 8 | `open_item`'s settings sections add `updates`: Möbius's own updates. |
 | 9 | New `remember_for_project(fact)`, offered only to a chat in a project (its own role row, `owner_in_project`) and to a shared project's editing agents: saves one fact for the project's shared memory, which Möbius files into its notes. |
 | 10 | `open_item`'s settings sections add `devices` (paired devices and Möbius-to-Möbius access) and `shared-mobius` (people with access to this Möbius and Möbius shared with you). |
+| 11 | `owner_input` questions take `for`: in a shared chat, the one person who may answer (`"@handle"` or `"owner"`); left out, anyone may, as before. |

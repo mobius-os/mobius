@@ -146,7 +146,7 @@ import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
 import HelperPanelHost from './HelperPanelHost.jsx'
 import { useChatListRowFacts } from '../../hooks/chatListQuery.js'
-import { chatPeople, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
+import { chatPeople, mayAnswer, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
 import { embeddedSystemStreamWanted, runtimeReadMergesQueue } from './embeddedSystemStream.js'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply, { ReplyFooter } from './AssistantReply.jsx'
@@ -6845,8 +6845,9 @@ export default function ChatView({
     chatId, underway: turnUnderway, requests: shownOwnerRequests, held: ownerHeld, rowEl: ownerRequestEl,
     onStepAside: () => holdPlaceForQuestions({ bySubmit: ownerSending != null }),
   })
-  // Muted questions are still open but no longer ask for the owner's attention.
-  const ownerRequestsNeedOwner = shownOwnerRequests.some(request => !request?.muted) && !ownerRequestsHidden
+  // Muted questions, and those for someone else, are still open but do not
+  // ask for the viewer's attention.
+  const ownerRequestsNeedOwner = shownOwnerRequests.some(request => !request?.muted && mayAnswer(request?.for, viewer)) && !ownerRequestsHidden
   const ownerRequestOffscreen = useOffscreenNudge(
     scrollRef, !hidden && ownerRequestsNeedOwner, ownerRequestEl, footRef, QUESTION_PEEK_PX,
   )
@@ -7403,6 +7404,7 @@ export default function ChatView({
       attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
       rowNodeRef={ownerRequestRef}
       recorded={ownerRecordedSettlements}
+      viewer={viewer}
     />
   )
   // The nudge points at the block only where it draws open entries.
@@ -7470,7 +7472,7 @@ export default function ChatView({
   const answerRecordRow = (msg, i) => (
     <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--assistant owner-requests-record" data-key={messageKey(msg, offset + i)}>
       <AnsweredBlock answers={msg.owner_answers}
-        sending={!!msg.sending} attachments={msg.attachments} chatId={chatId} onInternalNav={internalNav} />
+        sending={!!msg.sending} attachments={msg.attachments} chatId={chatId} onInternalNav={internalNav} viewer={viewer} />
     </li>
   )
   const waitingRowsAt = place => waitingRecords.map((msg, i) => (

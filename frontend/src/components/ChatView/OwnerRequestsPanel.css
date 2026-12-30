@@ -78,6 +78,17 @@
   overflow-wrap: anywhere;
 }
 
+/* In a shared chat: who a question is for, then who answered. */
+.owner-requests__who {
+  font-size: 13px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+/* Someone else's question: the whole box greyed, but for who it is for. */
+.owner-requests__entry[data-state="waiting"] > :not(.qcard__header) {
+  opacity: .55;
+}
+
 /* "Updated" beside an entry's header. */
 .qcard__header:has(.owner-requests__tag) {
   display: flex;

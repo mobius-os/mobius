@@ -433,7 +433,7 @@ async def test_a_mute_response_never_pairs_older_rows_with_a_newer_version(
   tone_id = inputs.request_row("tone").id
   real_entry, raced = requests._entry, []
 
-  def entry_racing_a_concurrent_mute(row, receipt, wait):
+  def entry_racing_a_concurrent_mute(*args, **kwargs):
     if not raced:
       raced.append(True)
       with SessionLocal() as other:
@@ -441,7 +441,7 @@ async def test_a_mute_response_never_pairs_older_rows_with_a_newer_version(
         requests.bump_owner_requests_version(other, chat_id)
         other.commit()
         raced.append(other.get(models.Chat, chat_id).owner_requests_version)
-    return real_entry(row, receipt, wait)
+    return real_entry(*args, **kwargs)
 
   # Race the response's own read, not the push's.
   monkeypatch.setattr("app.chat.publish_owner_requests_changed", lambda chat_id: None)

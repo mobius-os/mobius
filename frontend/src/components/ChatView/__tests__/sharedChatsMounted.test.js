@@ -492,6 +492,61 @@ for (const [card, words, choice] of [['approval', 'Send “Trip dates”', 'Deny
   })
 }
 
+// Each entry of the open block: who it is for, and what can be pressed in it.
+const asked = page => page.locator('.owner-requests__entry').evaluateAll(entries => entries.map(entry => [
+  entry.querySelector('.owner-requests__who')?.textContent,
+  entry.querySelectorAll('.qcard__opt-choice[tabindex="0"], textarea:not(:disabled):not([readonly]), .qcard__attach:not([aria-disabled="true"])').length > 0,
+]))
+for (const { who, query, labels, theirs, others } of [
+  { who: 'the owner', query: 'chat=trip&asks=open', theirs: 'card', others: 'diet',
+    labels: [['For @alice', false], ['For you', true], ['For anyone', true]] },
+  { who: 'a guest', query: 'as=guest&asks=open', theirs: 'diet', others: 'card',
+    labels: [['For you', true], ['For @sam', false], ['For anyone', true]] },
+]) {
+  test(`${who} answers their own questions and anyone’s, and only sees another person’s`, { skip }, async () => {
+    const { context, page, errors } = await open(query)
+    const entry = id => page.locator(`[data-request-id="${id}"]`)
+    try {
+      await entry('train').waitFor({ timeout: 60000 })
+      await settled(page)
+      assert.deepEqual(await asked(page), labels)
+      assert.equal(await entry(others).locator('.qcard__text').evaluate(node => Number(getComputedStyle(node).opacity) < 1), true, 'greyed')
+      assert.equal(await entry(theirs).locator('.qcard__text').evaluate(node => getComputedStyle(node).opacity), '1')
+      await shot(page, `asks-426-${who === 'a guest' ? 'guest' : 'owner'}`)
+      // A press on the other person's question picks and sends nothing.
+      await page.evaluate(id => {
+        const node = document.querySelector(`[data-request-id="${id}"]`)
+        for (const part of [...node.querySelectorAll('.owner-requests__opt, .qcard__opt-choice, .qcard__attach'), node]) part.click()
+      }, others)
+      const submit = page.locator('.owner-requests .qcard__submit')
+      assert.equal(await submit.isDisabled(), true)
+      await entry('train').getByRole('radio', { name: '18:40' }).click()
+      assert.equal(await submit.innerText(), 'Submit 1 of 2 answers')
+      await submit.click()
+      await page.waitForFunction(() => window.answersSent.length === 1)
+      assert.deepEqual(await page.evaluate(() => window.answersSent[0].map(item => item.request_id)), ['train'])
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  })
+}
+
+test('an answer says who gave it, to everyone in the chat', { skip }, async () => {
+  for (const [query, name, expected] of [
+    ['chat=trip&asks=answered', 'owner', ['@alice answered', 'You answered']],
+    ['as=guest&asks=answered', 'guest', ['You answered', '@sam answered']],
+  ]) {
+    const { context, page, errors } = await open(query)
+    try {
+      await page.locator('.owner-requests--record').nth(1).waitFor({ timeout: 60000 })
+      await settled(page)
+      assert.deepEqual(await page.locator('.owner-requests--record .owner-requests__who').allInnerTexts(), expected)
+      assert.deepEqual(await page.locator('.owner-requests--record [aria-checked="true"]').allInnerTexts(), ['1\nNo fish', '2\n18:40'])
+      await shot(page, `answered-426-${name}`)
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  }
+})
+
 test('a join link whose answer was lost is tried again with the same key, also after a reload', { skip }, async () => {
   const { context, page, errors } = await open('page=join')
   try {

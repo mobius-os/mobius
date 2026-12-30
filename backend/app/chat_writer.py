@@ -8143,15 +8143,16 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
   # A saved answer belongs at the reply where its live block sat, not at the
   # aggregate asking anchor. Validate within this same transcript transaction.
   answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
+  guest = cmd.author if chat_authors.is_guest_author(cmd.author) else None
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input,
     guest=cmd.browser_grant_id is not None, owner_session=cmd.owner_session, files=files,
+    author=guest,
   )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
   # Each answer keeps what it answered, so the transcript can show the
   # block where it was asked; the history row names a participant other
   # than the owner as such.
-  guest = cmd.author if chat_authors.is_guest_author(cmd.author) else None
   answers = [{**report, "asked": shown[row.id],
               **({} if cmd.owner_input else {"by": "participant"}),
               **({"author": guest.get("handle")} if guest else {})}

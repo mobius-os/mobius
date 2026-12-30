@@ -6,6 +6,7 @@ import {
   answeredBlockView, isAnswerRecord, ownerBlockDraws, recordedSettlements, replyHostAt,
   rescuedDrafts, sentRecord, withPressesInRecords,
 } from '../ownerRequests.js'
+import { answeredLabel } from '../chatPeople.js'
 
 const rootOf = msg => msg.role === 'assistant' ? msg.id?.replace(/:assistant:[1-9]\d*$/, '') : null
 const reply = id => ({ id, role: 'assistant' })
@@ -37,6 +38,17 @@ test('an answer\'s record from the press on has the shape of the saved one', () 
   // A reply set aside by a pick is not in it.
   const aside = sentRecord({ cid: 'c2', left: [], sent: [{ id: 'tone', request: tone, replyAside: true, answer: { selected: ['1'], text: 'or this' }, files: [] }] })
   assert.equal(aside.owner_answers[0].text, '')
+})
+
+test('a shared chat\'s answer names who gave it from the press on', () => {
+  const asked = { ...ask('tone', 'ask'), for: { role: 'guest', handle: '@alice' } }
+  const saidBy = viewer => {
+    const row = sentRecord({ cid: 'c1', left: [], viewer, sent: [{ id: 'tone', request: asked, answer: { selected: [], text: 'Plain' }, files: [] }] })
+    return answeredLabel(answeredBlockView(row.owner_answers).entries[0].answeredBy, viewer)
+  }
+  const alice = { role: 'guest', handle: '@alice', ownerHandle: '@dana' }
+  assert.equal(saidBy(alice), 'You answered')
+  assert.equal(saidBy({ role: 'owner' }), 'You answered')
 })
 
 test('the block draws while a request is open or this tab still holds one, and never what a record shows', () => {

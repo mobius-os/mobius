@@ -332,9 +332,12 @@ def end_guest_sessions(db: Session, chat_id: str, member_ids: list[str] | None =
 
 def remove(db: Session, member: models.ChatShareMember) -> None:
   """Take a person out of the chat for good; commits and ends their
-  sessions at once. Their earlier messages stay, with their name."""
+  sessions at once. Their earlier messages stay, with their name; an open
+  question only they could answer closes."""
+  from app.owner_input_requests import stage_member_gone
   if member.removed_at is None:
     member.removed_at = now_naive_utc()
+    stage_member_gone(db, member)
   end_guest_sessions(db, member.chat_id, [member.id])
   db.commit()
   drop_queued(db, member)
