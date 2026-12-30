@@ -449,18 +449,20 @@ async def _pause_chats_for_host_stop() -> None:
 
   nonce = restart_ledger.new_nonce()
 
-  async def authorize() -> None:
-    if await chat.prepare_restart_intents(nonce):
+  async def authorize(stamping) -> None:
+    # Either stamp may be the only one that finds a turn: one still starting
+    # can commit its run after the first.
+    if await stamping:
       restart_ledger.request_host_stop_continuation(
         boot_id=restart_ledger.current_boot_id(), nonce=nonce,
       )
 
   results = await asyncio.gather(
-    authorize(),
-    chat.drain_all_for_restart(
+    authorize(chat.prepare_restart_intents(nonce)),
+    authorize(chat.drain_all_for_restart(
       restart_nonce=nonce, prepared_runs=[],
       message=chat.PAUSED_FOR_HOST_STOP_MESSAGE,
-    ),
+    )),
     return_exceptions=True,
   )
   for error in results:

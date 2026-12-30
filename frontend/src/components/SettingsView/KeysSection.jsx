@@ -20,6 +20,7 @@ import { keyFileDropProps } from '../../lib/keyFileDrop.js'
 import KeyRequest from './KeyRequest.jsx'
 import { KEYS_QUERY, RECOVERY_QUERY, useAppNames, useKeyUsage, useKeys, useVaultRecovery } from './keysQueries.js'
 import './KeysSection.css'
+import useSavedRow from '../../hooks/useSavedRow.js'
 import { settingsKeyRequests } from '../../lib/keyRequestPlaces.js'
 
 const DEFAULT_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
@@ -93,18 +94,25 @@ function QuietRow({ children }) {
 
 // -- overview row and the Keys page -----------------------------------------
 
+/** All the overview row shows of the key list; saved for the next visit, so counts and a time only. */
+function rowFacts(data) {
+  const keys = data.keys || []
+  return {
+    count: keys.length,
+    lastUsed: keys.map(key => key.last_used).filter(Boolean).sort().at(-1) || null,
+    waiting: settingsKeyRequests(data).length,
+  }
+}
+
 /**
- * The overview row's second line, from the key list (null while it loads).
+ * The overview row's second line, from its facts (null while nothing is known).
  * Key names stay on the Keys page: the overview row shows only a count, so
  * opening Settings never reveals which services the owner holds keys for.
  */
-function summaryOf(data) {
-  if (!data) return 'Checking…'
-  if (!data.available) return 'The key vault isn’t running. A restart usually brings it back.'
-  const keys = data.keys || []
-  if (keys.length === 0) return 'Apps borrow a key without ever seeing it'
-  const lastUsed = keys.map(key => key.last_used).filter(Boolean).sort().at(-1)
-  return `${keys.length} ${keys.length === 1 ? 'key' : 'keys'} · ${lastUsed ? `last used ${relativeTime(lastUsed)}` : 'not used yet'}`
+function summaryOf(row) {
+  if (!row) return 'Checking…'
+  if (row.count === 0) return 'Apps borrow a key without ever seeing it'
+  return `${row.count} ${row.count === 1 ? 'key' : 'keys'} · ${row.lastUsed ? `last used ${relativeTime(row.lastUsed)}` : 'not used yet'}`
 }
 
 /** The Keys row in Settings › Agents and apps; it opens the Keys page. */
@@ -112,7 +120,8 @@ export default function KeysSummary({ onOpen }) {
   const keysQuery = useKeys()
   const guest = isSharedBrowserAuth()
   const data = guest ? null : keysQuery.data
-  const waiting = settingsKeyRequests(data).length
+  const vaultDown = Boolean(data) && !data.available
+  const row = useSavedRow('keys', data?.available ? rowFacts(data) : null)
   if (guest) {
     return (
       <div className="settings-item">
@@ -124,7 +133,11 @@ export default function KeysSummary({ onOpen }) {
       </div>
     )
   }
-  const summary = keysQuery.error ? `Couldn't load. ${keysQuery.error.message}` : summaryOf(data)
+  const failed = Boolean(keysQuery.error)
+  const summary = failed ? `Couldn't load. ${keysQuery.error.message}`
+    : vaultDown ? 'The key vault isn’t running. A restart usually brings it back.'
+      : summaryOf(row)
+  const waiting = failed || vaultDown ? settingsKeyRequests(data).length : row?.waiting ?? 0
   return (
     // Opens its own page, so no arrow: arrows in Settings mean "expands here".
     <button type="button" className="settings-item" onClick={onOpen} aria-label={`Keys: ${summary}`}>
