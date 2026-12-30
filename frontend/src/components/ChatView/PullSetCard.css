@@ -57,6 +57,31 @@
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+/* The number opens the pull request; its reach is a finger's. */
+.pull-set__link {
+  position: relative;
+  color: var(--text);
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+}
+.pull-set__link::after {
+  content: "";
+  position: absolute;
+  inset: -4px -4px -10px;
+}
+.pull-set__link:hover { text-decoration-color: currentColor; }
+.pull-set__link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.pull-set__link svg {
+  display: inline-block;
+  margin-left: 2px;
+  vertical-align: -1px;
+}
+/* A row left out is quiet by colour alone: faded as well, it would be too faint to read. */
 .pull-set__row--out .pull-set__title { color: var(--muted); }
 /* A row's state in the record: a quiet word at its right. */
 .pull-set__state {
@@ -100,7 +125,6 @@
   .pull-set__row { padding: 8px 6px; }
 }
 /* An answered entry greys out; a set card's record still shows live states
-   and Stop, so only the rows left out are quiet. */
+   and Stop. */
 .owner-requests__entry[data-state="sent"]:has(> .pull-set--record) { opacity: 1; }
 .pull-set--record .qcard__text { color: var(--text); }
-.pull-set__row--out { opacity: .6; }

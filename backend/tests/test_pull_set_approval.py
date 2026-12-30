@@ -10,15 +10,19 @@ is fake here; storage, the owner's answer path and HTTP auth stay real.
 import asyncio
 import copy
 import hashlib
+import json
+import threading
 import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import event
 
 from app import models, owner_input_requests as requests, pull_set_approval as cards
 from app.chat_writer import create_chat
+from app.database import SessionLocal
 from app.deps import Principal, get_chat_view_principal_with_guests
 from app.routes import chats_stream
 from app.routes import contribution_owner_grants as sheets
@@ -29,7 +33,8 @@ from tests.owner_input_fixtures import no_wake  # noqa: F401
 from tests.publication_confirmation import post_confirmed
 from tests.test_github_routes import (
   _allow_synthetic_source_provenance, _app_token, _attempt_paths_exist, _forbid_publication_work,
-  _prepared_existing_pr_update, _prepared_standalone_pr, _record_bytes, _rewrite_record, _write_token,
+  _prepared_existing_pr_update, _prepared_standalone_pr, _record_bytes, _reviewed_live_target, _rewrite_record,
+  _write_token,
 )
 
 SHA, NEW = "a" * 40, "c" * 40
@@ -52,6 +57,9 @@ class FakeGitHub:
     self.checks = GREEN
     self.merges = []
     self.steps = []
+    self.merge_queue = False
+    self.queued = set()
+    self.state_reads = 0
     for number, title in ((17, "Fix the widget"), (18, "Speed up search"), (19, "Tidy the docs")):
       self.add(number, title)
 
@@ -70,6 +78,15 @@ class FakeGitHub:
       raise HTTPException(404, "not found")
     return copy.deepcopy(pull)
 
+  def states(self, pulls):
+    self.state_reads += 1
+    found = {}
+    for row_id, (repo, number) in pulls.items():
+      pull = next(p for (r, n), p in self.pulls.items() if (r.lower(), n) == (repo, number))
+      found[row_id] = ("merged" if pull["merged"] else "closed" if pull["state"] == "closed"
+                       else "queued" if number in self.queued else "open")
+    return found
+
   def facts(self, _gh, _cwd, body, action):
     pull = self.read(f"repos/{body.repo}/pulls/{body.number}")
     if pull["head"]["sha"] != body.head_sha:
@@ -85,6 +102,8 @@ class FakeGitHub:
 def github(monkeypatch, client, chat, db):
   gh = FakeGitHub()
   monkeypatch.setattr(cards, "_read", gh.read)
+  gh.real_states = cards._states_now
+  monkeypatch.setattr(cards, "_states_now", gh.states)
   monkeypatch.setattr(cards, "review_opinions", lambda *_a: [dict(o) for o in gh.opinions])
   monkeypatch.setattr(routes, "_read_cited_facts", gh.facts)
   monkeypatch.setattr(routes, "_run_evidence", lambda *_a: None)
@@ -107,6 +126,9 @@ def github(monkeypatch, client, chat, db):
         await checked
     authorize()
     gh.merges.append((body.number, body.head_sha))
+    if gh.merge_queue:
+      gh.queued.add(body.number)
+      return {"state": "queued", "repo": body.repo, "number": body.number, "head_sha": body.head_sha}
     gh.pulls[(body.repo, body.number)]["merged"] = True
     return {"state": "merged", "repo": body.repo, "number": body.number, "head_sha": body.head_sha}
 
@@ -458,14 +480,11 @@ def test_the_card_ends_when_every_ticked_pull_request_is_merged_or_closed(github
   assert [r["ticked"] for r in view["rows"]] == [True, False]
 
 
-def test_a_view_reads_github_at_most_once_a_minute(github, auth, monkeypatch):
+def test_a_view_reads_github_at_most_once_a_minute(github, auth):
   card_id = approved(github, 17)
-  reads = []
-  real = github.gh.read
-  monkeypatch.setattr(cards, "_read", lambda endpoint: reads.append(endpoint) or real(endpoint))
   for _ in range(3):
     assert github.client.get(f"/api/github/pulls/set-approval/{card_id}", headers=auth).status_code == 200
-  assert reads == [f"repos/{REPO}/pulls/17"]
+  assert github.gh.state_reads == 1
   # This conversation's agent reads it; another conversation's agent does not.
   assert github.client.get(f"/api/github/pulls/set-approval/{card_id}", headers=github.auth).status_code == 200
   other = create_chat(id=str(uuid.uuid4()), title="Other", messages=[],
@@ -474,6 +493,87 @@ def test_a_view_reads_github_at_most_once_a_minute(github, auth, monkeypatch):
   github.db.commit()
   other_auth = inputs.start_run(github.db, other.id, f"set-{other.id}")
   assert github.client.get(f"/api/github/pulls/set-approval/{card_id}", headers=other_auth).status_code == 404
+
+
+def test_a_pull_request_in_the_merge_queue_is_shown_even_after_stop(github, auth):
+  """GitHub merges a queued pull request by itself, so a stopped card must not say that nothing more happens."""
+  card_id = approved(github, 17, 18)
+  github.gh.approve()
+  github.gh.merge_queue = True
+  url = f"/api/github/pulls/set-approval/{card_id}"
+  assert step(github, "merge", 17, card_id).json()["state"] == "queued"
+  states = lambda response: [row["state"] for row in response.json()["rows"]]
+  # GitHub's own confirmation says it, before any read of the states.
+  card = github.db.get(models.OwnerInputRequest, card_id, populate_existing=True)
+  assert card.outcome_json["states"] == {"p1": "queued"} and github.gh.state_reads == 0
+  # One the owner queued themselves is found by Stop's own read.
+  github.gh.queued.add(18)
+  stopped = github.client.post(f"{url}/stop", headers=auth)
+  assert stopped.json()["ended"] == "stopped" and states(stopped) == ["queued", "queued"]
+  # It is followed until it leaves the queue, though the card has ended.
+  github.gh.pulls[(REPO, 17)]["merged"] = True
+  github.gh.queued.clear()
+  _states_are_old(github, card_id)
+  assert states(github.client.get(url, headers=auth)) == ["merged", "open"]
+  _states_are_old(github, card_id)
+  reads = github.gh.state_reads
+  assert github.client.get(url, headers=auth).json()["ended"] == "stopped" and github.gh.state_reads == reads
+
+
+def _states_are_old(env, card_id):
+  card = env.db.get(models.OwnerInputRequest, card_id, populate_existing=True)
+  card.outcome_json = {**card.outcome_json, "states_read_at": "2026-01-01T00:00:00Z"}
+  env.db.commit()
+
+
+def test_the_states_of_every_row_are_one_github_read(github, monkeypatch):
+  asked = []
+
+  def gh(_cwd, *args, check=True):
+    asked.append(args[-1])
+    return SimpleNamespace(stdout=json.dumps({"data": {
+      "p1": {"pullRequest": {"state": "OPEN", "mergeQueueEntry": {"id": "Q"}}},
+      "p2": {"pullRequest": {"state": "OPEN", "mergeQueueEntry": None}},
+      "p3": {"pullRequest": {"state": "MERGED", "mergeQueueEntry": None}},
+      "p4": None}, "errors": [{"path": ["p4"]}]}))
+
+  monkeypatch.setattr(routes, "_gh", gh)
+  pulls = {f"p{n}": ("acme/widgets", 16 + n) for n in range(1, 5)}
+  assert github.gh.real_states(pulls) == {"p1": "queued", "p2": "open", "p3": "merged"}
+  assert len(asked) == 1 and 'p1:repository(owner:"acme",name:"widgets"){pullRequest(number:17)' in asked[0]
+  monkeypatch.setattr(routes, "_gh", lambda *_a, **_k: SimpleNamespace(stdout="rate limited"))
+  assert github.gh.real_states(pulls) == {}
+
+
+@pytest.mark.parametrize("save", ["states", "merge", "opened"])
+def test_a_stop_saved_beside_another_change_is_never_lost(github, prepared, save):
+  """Stop is saved on another thread after the other change read the card and right before its own write."""
+  pressed = []
+
+  def press_stop():
+    with SessionLocal() as db:
+      cards.stop(db, prepared.card_id)
+
+  def stop_first(_conn, _cursor, statement, *_rest):
+    if statement.startswith("UPDATE owner_input_requests") and not pressed:
+      pressed.append(True)
+      thread = threading.Thread(target=press_stop)
+      thread.start()
+      thread.join()
+
+  event.listen(github.db.get_bind(), "before_cursor_execute", stop_first)
+  try:
+    if save == "states":
+      asyncio.run(cards.read_view(github.db, prepared.card_id))
+    elif save == "merge":
+      cards.note_merge(github.db, prepared.card_id, REPO, 17, "queued")
+    else:
+      cards.bind_opened(github.db, prepared.app_id, "set-new", "https://github.com/mobius-os/app-demo/pull/77", 77)
+  finally:
+    event.remove(github.db.get_bind(), "before_cursor_execute", stop_first)
+  card = github.db.get(models.OwnerInputRequest, prepared.card_id, populate_existing=True)
+  assert pressed and cards.ended(card) == "stopped"
+  assert card.outcome_json["bound" if save == "opened" else "states"], "the other change is kept too"
 
 
 # ---- Merging under a card -----------------------------------------------------------
@@ -665,6 +765,64 @@ def test_a_push_under_a_set_card_is_limited_to_a_new_branch(github, prepared, mo
     "https://github.com/mobius-os/app-demo/pull/77", 77, {}))
   assert submit(github, prepared).status_code == 200
   assert asked == [True]
+
+
+@pytest.mark.parametrize("ending", ["stop", "newer Not now", "expiry"])
+def test_a_push_asks_the_card_again_right_before_it_is_sent(github, prepared, monkeypatch, ending):
+  """The push waits for locks, GitHub reads and its own checks after the card was read once."""
+  _allow_synthetic_source_provenance(monkeypatch)
+  monkeypatch.setattr(github_routes, "_assert_personal_publication_source", lambda *_a, **_k: None)
+  sent = []
+
+  def push(*_args, before_write, **_kwargs):
+    before_write()  # the card still stands here
+    if ending == "stop":
+      cards.stop(github.db, prepared.card_id)
+    elif ending == "expiry":
+      card = github.db.get(models.OwnerInputRequest, prepared.card_id, populate_existing=True)
+      card.answered_at -= cards.LIFETIME
+      github.db.commit()
+    else:
+      answer(github, ask_card(github, {"record_id": "set-new"}), choice=cards.NOT_NOW)
+    before_write()
+    sent.append("pushed")
+
+  monkeypatch.setattr(github_routes, "_submit_prepared_pr", push)
+  if ending == "newer Not now":
+    newer = ask_card(github, {"record_id": "set-new"})  # listed while the record is still prepared
+    monkeypatch.setitem(globals(), "ask_card", lambda *_a: newer)
+  response = submit(github, prepared)
+  assert response.status_code == 403, response.text
+  assert sent == []
+  assert {"stop": cards.ENDED["stopped"], "expiry": cards.ENDED["expired"]}.get(ending, "newer set card") in str(detail(response))
+  # Nothing was sent, so nothing holds the record: another approval may send it.
+  assert _attempt_paths_exist(prepared.app_id, ["set-new"]) == [False]
+
+
+def test_an_update_asks_the_card_again_right_before_it_is_sent(github, owner_token, monkeypatch):
+  _write_token(login="owner", user_id=42)
+  _allow_synthetic_source_provenance(monkeypatch)
+  app_id, _token = _app_token(github.client, owner_token, github_access=True)
+  _prepared_existing_pr_update(app_id, "set-update-late")
+  record = _rewrite_record(app_id, "set-update-late", _review_names_the_diff)
+  github.gh.add(58, repo="mobius-os/app-demo")
+  card_id = approved_rows(github, {"repo": "mobius-os/app-demo", "number": 58})
+  monkeypatch.setattr(github_routes, "_autopilot_live_target", lambda *_a: _reviewed_live_target(
+    record, head_sha="9" * 40, base_branch="release"))
+  monkeypatch.setattr(github_routes, "_assert_reviewed_update_contains_live_head", lambda *_a: None)
+  sent = []
+
+  def push(*_args, before_write, **_kwargs):
+    before_write()  # the card still stands here
+    cards.stop(github.db, card_id)
+    before_write()
+    sent.append("pushed")
+
+  monkeypatch.setattr(github_routes, "_submit_prepared_pr", push)
+  response = post_confirmed(github.client, f"/api/github/contributions/{app_id}/set-update-late/update-existing",
+                            headers=github.auth, json={"set_card": card_id})
+  assert response.status_code == 403 and cards.ENDED["stopped"] in str(detail(response)), response.text
+  assert sent == []
 
 
 def test_a_set_card_never_switches_on_following(github, prepared, monkeypatch):

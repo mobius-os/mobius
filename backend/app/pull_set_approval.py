@@ -25,7 +25,9 @@ already answered and spent once by the ordinary apply, which re-checks the
 card inside its ``authorize`` (`require_step`), so a Stop between ask and
 apply wins. A push names the card on Contribute's submit or update-existing
 and is checked by `require_push_approved`, the one function a second caller
-uses to accept the card as an approval for a push.
+uses to accept the card as an approval for a push; `push_recheck` asks the
+card again right before each public write, so a Stop during the push's own
+waits wins too.
 
 A newer card the owner answered in the same chat, Not now included, decides
 for each pull request it lists, ticked or not (`deciding_card`); it never
@@ -34,7 +36,6 @@ extends or ends an older card's other rows.
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
 import re
@@ -44,9 +45,11 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import String, func, type_coerce, update
 from sqlalchemy.orm import Session
 
 from app import models, owner_input_requests
+from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 
 SPEC_FIELD = "pull_set"
@@ -542,12 +545,13 @@ def merge_guard(evidence: dict, body, actor_id):
   return guard
 
 
-def note_merged(db: Session, card_id: str, repo: str, number: int) -> None:
-  """A merge this card covered was confirmed: its row reads Merged without another read."""
+def note_merge(db: Session, card_id: str, repo: str, number: int, state: str) -> None:
+  """GitHub confirmed a merge this card covered (``merged``), or took it into its merge queue (``queued``):
+  the row says so without another read."""
   card = db.get(models.OwnerInputRequest, card_id, populate_existing=True)
   row = _row_for_pull(card, repo, number) if card is not None and is_set_card(card.spec_json) else None
   if row is not None:
-    _change_outcome(db, card, lambda outcome: outcome.setdefault("states", {}).__setitem__(row["id"], "merged"))
+    _merge_outcome(db, card, {"states": {row["id"]: state}})
 
 
 # ---- Pushing -------------------------------------------------------------------
@@ -560,6 +564,49 @@ def _require_reviewed_record(record: dict) -> None:
           and re.fullmatch(r"[0-9a-f]{64}", diff) and review.get("state") == "all_clear"
           and review.get("reviewed_head_sha") == head and review.get("reviewed_diff_sha256") == diff):
     raise HTTPException(403, REVIEW_MISSING)
+
+
+def _cover_push(db: Session, card, app_id: int, record_id: str, record: dict) -> tuple[dict, tuple[str, int] | None]:
+  """The card's cover for sending this record, and the open pull request it updates (None for a new one).
+  Reads only the database; 403 or 409 when the card does not cover it now."""
+  from app.contribution_errors import ContributionSubmitError
+  from app.routes import github as publication
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  if plan.get("action") == "pr":
+    row = _row_for_record(card, app_id, record_id)
+    if row is not None and _pull_of(card, row) is not None and ended(card) is None:
+      raise HTTPException(409, f"This prepared pull request is already open as {row['repo']}#{_pull_of(card, row)[1]}. "
+                               "Nothing was sent.")
+    return _require_covered(db, card, row, lambda other: _row_for_record(other, app_id, record_id) is not None,
+                            f"Contribute record {record_id}"), None
+  try:
+    repo, number, _head_repository, _branch = publication._prepared_existing_pr_target(record)
+  except ContributionSubmitError as exc:
+    raise HTTPException(409, exc.message) from exc
+  return _require_covered(db, card, _row_for_pull(card, repo, number),
+                          lambda other: _row_for_pull(other, repo, number) is not None, f"{repo}#{number}"), (repo, number)
+
+
+def push_recheck(chat_id: str, card_id: str, *, app_id: int, record_id: str, record: dict):
+  """The card asked again right before each public write of a push `require_push_approved` accepted.
+
+  Between that check and the write lie waits for locks, GitHub reads and the
+  pre-push checks: a Stop, a newer card's answer or the seventh day's end
+  meanwhile refuses the write. It reads only the database, in a session of
+  its own, because the push runs on a worker thread. A pull request already
+  opened by this push is not asked about again.
+  """
+  from app.contribution_errors import ContributionSubmitError
+
+  def check() -> None:
+    with SessionLocal() as db:
+      try:
+        _cover_push(db, _card(db, chat_id, card_id), app_id, record_id, record)
+      except HTTPException as exc:
+        # An earlier write may be public by now, so the reason alone is said here.
+        raise ContributionSubmitError(str(exc.detail).removesuffix(" Nothing was sent."), exc.status_code,
+                                      code="set_card_ended") from exc
+  return check
 
 
 async def require_push_approved(db: Session, principal, card_id: str, *, app_id: int, record_id: str,
@@ -579,35 +626,17 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
   """
   from app.routes import contribution_reviews as routes
   from app.contribution_errors import ContributionSubmitError
-  from app.routes import github as publication
   routes._chat_status_actor(db, principal, "set-card")
   card = _card(db, principal.chat_id, card_id)
   _require_reviewed_record(record)
-  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
-  if plan.get("action") == "pr":
-    row = _row_for_record(card, app_id, record_id)
-    if row is not None and _pull_of(card, row) is not None and ended(card) is None:
-      raise HTTPException(409, f"This prepared pull request is already open as {row['repo']}#{_pull_of(card, row)[1]}. "
-                               "Nothing was sent.")
-    covered = _require_covered(db, card, row, lambda other: _row_for_record(other, app_id, record_id) is not None,
-                               f"Contribute record {record_id}")
-    try:
-      changed = _approved_shape(record) != row["shape"]
-    except ContributionSubmitError as exc:
-      raise HTTPException(409, f"{exc.message} Nothing was sent.") from exc
-    if changed:
+  covered, pull = _cover_push(db, card, app_id, record_id, record)
+  try:
+    if pull is not None:
+      _require_code_only(record, await asyncio.to_thread(_read, "repos/{}/pulls/{}".format(*pull)))
+    elif _approved_shape(record) != _row_for_record(card, app_id, record_id)["shape"]:
       raise HTTPException(403, SHAPE_CHANGED)
-  else:
-    try:
-      repo, number, _head_repository, _branch = publication._prepared_existing_pr_target(record)
-    except ContributionSubmitError as exc:
-      raise HTTPException(409, exc.message) from exc
-    covered = _require_covered(db, card, _row_for_pull(card, repo, number),
-                               lambda other: _row_for_pull(other, repo, number) is not None, f"{repo}#{number}")
-    try:
-      _require_code_only(record, await asyncio.to_thread(_read, f"repos/{repo}/pulls/{number}"))
-    except ContributionSubmitError as exc:
-      raise HTTPException(409, exc.message) from exc
+  except ContributionSubmitError as exc:
+    raise HTTPException(409, f"{exc.message} Nothing was sent.") from exc
   actor = await connected_actor()
   if str(actor.get("id") or "") != card.spec_json[SPEC_FIELD].get("actor_id"):
     raise HTTPException(403, ACCOUNT_CHANGED)
@@ -636,29 +665,33 @@ def bind_opened(db: Session, app_id: int, record_id: str, url: str, number: int)
     row = _row_for_record(card, app_id, record_id) if is_set_card(card.spec_json) else None
     if row is None or row["repo"].lower() != repo or row["id"] in _bound(card):
       continue
-    _change_outcome(db, card, lambda outcome, row=row: outcome.setdefault("bound", {}).setdefault(
-      row["id"], int(number)))
+    _merge_outcome(db, card, {"bound": {row["id"]: number}})
 
 
 # ---- Stop and the owner's view --------------------------------------------------
 
-def _change_outcome(db: Session, card, change) -> None:
-  """Read, change and write the card's outcome with no await between them (one worker serves Möbius)."""
-  db.refresh(card)
-  outcome = copy.deepcopy(_outcome(card))
-  change(outcome)
-  card.outcome_json = outcome
+def _merge_outcome(db: Session, card, patch: dict) -> None:
+  """Merge ``patch`` into the card's outcome in one database statement.
+
+  Stop, a read of the states and a merge's result can be saved at the same
+  moment, from different threads. None of them reads the outcome and writes
+  it back whole, so none can undo another's, a Stop least of all.
+  """
+  column = models.OwnerInputRequest.outcome_json
+  db.execute(update(models.OwnerInputRequest).where(models.OwnerInputRequest.id == card.id).values(
+    outcome_json=func.json_patch(func.coalesce(type_coerce(column, String), "{}"), json.dumps(patch))),
+    execution_options={"synchronize_session": False})
   db.commit()
+  db.refresh(card)
 
 
-def stop(db: Session, card_id: str) -> dict:
+def stop(db: Session, card_id: str) -> None:
   """The owner's Stop: idempotent, and every later check of the card refuses."""
   card = db.get(models.OwnerInputRequest, card_id, populate_existing=True)
   if card is None or not is_set_card(card.spec_json):
     raise HTTPException(404, NO_CARD)
   if ended(card) is None:
-    _change_outcome(db, card, lambda outcome: outcome.setdefault("stopped_at", now_naive_utc().isoformat() + "Z"))
-  return view(card)
+    _merge_outcome(db, card, {"stopped_at": now_naive_utc().isoformat() + "Z"})
 
 
 def _row_state(card, row: dict) -> str:
@@ -678,30 +711,44 @@ def view(card) -> dict:
 
 
 def _states_now(pulls: dict[str, tuple[str, int]]) -> dict[str, str]:
-  states = {}
+  """Each pull request's state now, in one GitHub read; one GitHub did not answer for is left out."""
+  from app.routes import contribution_reviews as routes
+  asked = []
   for row_id, (repo, number) in pulls.items():
-    try:
-      pull = _read(f"repos/{repo}/pulls/{number}")
-    except HTTPException:
-      continue
-    states[row_id] = "merged" if pull.get("merged") else "closed" if pull.get("state") == "closed" else "open"
+    owner, name = repo.split("/", 1)
+    asked.append(f"{row_id}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)})"
+                 f"{{pullRequest(number:{int(number)}){{state mergeQueueEntry{{id}}}}}}")
+  try:
+    answer = json.loads(routes._gh(_platform(), "api", "graphql", "-f", f"query={{{' '.join(asked)}}}",
+                                   check=False).stdout or "{}")
+  except Exception:  # any failure is an unread state
+    return {}
+  data = answer.get("data") if isinstance(answer, dict) else None
+  states = {}
+  for row_id in pulls:
+    pull = ((data or {}).get(row_id) or {}).get("pullRequest") or {}
+    if pull.get("state") in ("OPEN", "CLOSED", "MERGED"):
+      states[row_id] = "queued" if pull["state"] == "OPEN" and pull.get("mergeQueueEntry") else pull["state"].lower()
   return states
 
 
-async def read_view(db: Session, card_id: str, *, chat_id: str | None = None) -> dict:
-  """The card's view, reading its open rows from GitHub once when its last read is older than `STATES_FRESH`;
-  an ended card shows what was last read. An agent (``chat_id``) reads only its own conversation's cards."""
+async def read_view(db: Session, card_id: str, *, chat_id: str | None = None, fresh: bool = False) -> dict:
+  """The card's view, reading its open rows from GitHub once when its last read is older than `STATES_FRESH`.
+
+  An ended card shows what was last read, except while a ticked pull request
+  is in GitHub's merge queue: that one can still merge. ``fresh`` reads at
+  once: Stop's answer says which ones those are. An agent (``chat_id``) reads
+  only its own conversation's cards.
+  """
   card = db.get(models.OwnerInputRequest, card_id, populate_existing=True)
   if card is None or not is_set_card(card.spec_json) or (chat_id is not None and card.chat_id != chat_id):
     raise HTTPException(404, NO_CARD)
-  read_at = _outcome(card).get("states_read_at")
+  outcome = _outcome(card)
+  read_at = outcome.get("states_read_at")
   stale = not read_at or now_naive_utc() - datetime.fromisoformat(read_at.removesuffix("Z")) >= STATES_FRESH
-  if ended(card) is None and stale:
-    pulls = {row["id"]: _pull_of(card, row) for row in _rows(card) if _pull_of(card, row)}
+  queued = any((outcome.get("states") or {}).get(row_id) == "queued" for row_id in ticked(card))
+  pulls = {row["id"]: _pull_of(card, row) for row in _rows(card) if _pull_of(card, row)}
+  if pulls and (fresh or stale and (ended(card) is None or queued)):
     states = await asyncio.to_thread(_states_now, pulls)
-
-    def save(outcome):
-      outcome["states"] = {**(outcome.get("states") or {}), **states}
-      outcome["states_read_at"] = now_naive_utc().isoformat() + "Z"
-    _change_outcome(db, card, save)
+    _merge_outcome(db, card, {"states": states, "states_read_at": now_naive_utc().isoformat() + "Z"})
   return view(card)

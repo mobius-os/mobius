@@ -2564,8 +2564,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     raise HTTPException(exc.status_code, detail, headers=exc.headers) from exc
   if intent.action == "repair-push" and _hand_back(db, row, intent.action, body, watch, authorize):
     result = {**result, "approval": "unspent"}
-  if set_card is not None and isinstance(result, dict) and result.get("state") == "merged":
-    pull_set_approval.note_merged(db, set_card["id"], body.repo, body.number)
+  if set_card is not None and isinstance(result, dict) and result.get("state") in ("merged", "queued"):
+    pull_set_approval.note_merge(db, set_card["id"], body.repo, body.number, result["state"])
   return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
 
 
@@ -2607,12 +2607,14 @@ async def read_pull_set_approval(card_id: str, db: Session = Depends(get_db),
 
 
 @router.post("/api/github/pulls/set-approval/{card_id}/stop", dependencies=[Depends(reject_cross_site)])
-def stop_pull_set_approval(card_id: str, db: Session = Depends(get_db),
-                           principal: Principal = Depends(get_principal)):
-  """The owner's Stop on a set card: nothing more is allowed under it. Idempotent; only their own session."""
+async def stop_pull_set_approval(card_id: str, db: Session = Depends(get_db),
+                                 principal: Principal = Depends(get_principal)):
+  """The owner's Stop on a set card: nothing more is allowed under it. Idempotent; only their own session.
+  Its answer reads the states again: one already in GitHub's merge queue can still merge."""
   if not is_owner_typed_principal(principal):
     raise HTTPException(403, "Only you can stop a set card, from your own Möbius session.")
-  return pull_set_approval.stop(db, card_id)
+  pull_set_approval.stop(db, card_id)
+  return await pull_set_approval.read_view(db, card_id, fresh=True)
 
 
 # True for every hand-back: a cause that clears lets the same approval through, while a pull

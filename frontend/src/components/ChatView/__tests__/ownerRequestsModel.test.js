@@ -4,7 +4,7 @@ import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds, recordedSettlements,
   closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts, pickOrReply, replySetAside, takesFiles,
-  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, pressOutcomes, withPressesInRecords, savedAnswerRecords, withSavedAnswerRecords, recordPlaces,
+  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, pressOutcomes, withPressesInRecords, savedAnswerRecords, withSavedAnswerRecords, recordPlaces, retriedCid,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -607,6 +607,16 @@ test('a set card keeps its ticks as its draft and its Approve sends exactly them
     [{ request_id: 'r-publish', revision: 1, selected: ['0'] }])
 })
 
+test('after a lost response, another answer to a set card is a new submission', () => {
+  const entry = entryOf([pullSet], initialOwnerRequestsLocal(), pullSet.id)
+  const approve = { ...entry, answer: { selected: ['0'], rows: ['p1', 'p2'] } }
+  let local = reduce(initialOwnerRequestsLocal(), { type: 'submit', cid: 'cid-1', entries: [approve] })
+  local = reduce(local, { type: 'submit_refused', code: 'failed' })
+  assert.equal(retriedCid(local, [approve]), 'cid-1', 'the same answer again is a retry')
+  assert.equal(retriedCid(local, [{ ...entry, answer: { selected: ['1'] } }]), null, 'Not now is not the Approve it follows')
+  assert.equal(retriedCid(local, [{ ...entry, answer: { selected: ['0'], rows: ['p1'] } }]), null)
+})
+
 test('a set card\'s record keeps its rows and the ones ticked', () => {
   const { entries } = answeredBlockView([{ key: 'pull-set-x', kind: 'approval', prompt: pullSet.prompt, selected: ['Approve these pull requests'],
     chosen: ['0'], rows: ['p1'], set_card: 'r-set', asked: { id: 'r-set', kind: 'approval', prompt: pullSet.prompt, context: pullSet.context,
@@ -616,14 +626,17 @@ test('a set card\'s record keeps its rows and the ones ticked', () => {
 })
 
 test('the set card says what each row is and what Approve approves', async () => {
-  const { approveLabel, pullSetCopy, rowMeta, tickedRows } = await import('../PullSetCard.jsx')
+  const { approveLabel, endedNote, pullSetCopy, tickedRows } = await import('../PullSetCard.jsx')
   assert.equal(approveLabel(3), 'Approve 3 pull requests')
   assert.equal(approveLabel(1), 'Approve 1 pull request')
   assert.equal(approveLabel(0), 'Pick at least one')
-  const [row] = pullSet.pull_set.rows
-  assert.equal(rowMeta(row, false), '#17 · 3 files · +20 −4')
-  assert.equal(rowMeta(row, true), 'acme/widgets#17 · 3 files · +20 −4')
-  assert.equal(rowMeta({ id: 'p3', title: 'New', repo: 'acme/widgets', number: null, prepared: true }, false), 'Prepared here, not open yet')
+  // Stopped, it says which of its pull requests can still merge.
+  const queued = { ended: 'stopped', rows: pullSet.pull_set.rows.map(row => ({ ...row, ticked: true, state: 'queued' })) }
+  assert.match(endedNote(queued, false), /#17 and #18 were already in the merge queue and can still merge\.$/)
+  queued.rows[1].ticked = false
+  assert.match(endedNote(queued, true), / acme\/widgets#17 was already in the merge queue and can still merge\.$/)
+  queued.rows[0].state = 'merged'
+  assert.doesNotMatch(endedNote(queued, false), /queue/)
   assert.deepEqual(pullSetCopy(pullSet).allows, ['ask for reviews', 'push reviewed fixes', 'merge each one once its review and checks pass'])
   assert.deepEqual(tickedRows({ request: pullSet, answer: null }), ['p1', 'p2'])
   assert.deepEqual(tickedRows({ request: pullSet, answer: { rows: [] } }), [])

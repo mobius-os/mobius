@@ -9891,7 +9891,7 @@ def _submittable_to_own_repository(tmp_path, monkeypatch, upstream_repo, public_
   pushes = []
   monkeypatch.setattr(
     "app.github_contributions._push_branch",
-    lambda _repo, remote, pushed_branch, source, _expected_remote_sha: (
+    lambda _repo, remote, pushed_branch, source, _expected_remote_sha, before_send=None: (
       pushes.append((remote, pushed_branch, source)) or None
     ),
   )
@@ -9973,6 +9973,45 @@ def test_a_new_branch_only_push_never_moves_an_existing_branch(tmp_path, monkeyp
     _submit_prepared_pr(record, diff_path, new_branch_only=True)
   assert refused.value.code == "branch_exists"
   assert pushes == [] and not any(call[:2] == ("pr", "create") for call in gh_calls)
+
+
+@pytest.mark.parametrize("ends_during", ["the reads", "the pre-push checks", "the push", None])
+def test_an_approval_ended_while_sending_stops_the_next_public_write(tmp_path, monkeypatch, ends_during):
+  """The checks before a push can take minutes; the approval is asked again after them and before each write."""
+  from app import github_contribution_git as git_ops
+  from app.routes.github import _submit_prepared_pr
+
+  real_push = github_contributions._push_branch
+  record, diff_path, _pushes, gh_calls = _submittable_to_own_repository(tmp_path, monkeypatch, "octocat/app-demo")
+  monkeypatch.setattr(github_contributions, "_push_branch", real_push)
+  ended, sent, phases = [ends_during == "the reads"], [], []
+
+  def during(step):
+    if ends_during == step:
+      ended[0] = True
+
+  monkeypatch.setattr(git_ops, "_pre_push_gate", lambda *_args: during("the pre-push checks"))
+  monkeypatch.setattr(git_ops, "_send_push", lambda *_args: sent.append("push") or during("the push") or _cp(""))
+
+  def before_write():
+    if ended[0]:
+      raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+
+  def submit():
+    return _submit_prepared_pr(record, diff_path, before_write=before_write,
+                               attempt_event=lambda phase, *_rest: phases.append(phase))
+
+  if ends_during is None:
+    assert submit()[1] == 74 and sent == ["push"]
+    return
+  with pytest.raises(ContributionSubmitError) as refused:
+    submit()
+  assert refused.value.code == "set_card_ended" and refused.value.status_code == 403
+  assert refused.value.message.startswith("The owner pressed Stop.")
+  assert not any(call[:2] == ("pr", "create") for call in gh_calls)
+  assert sent == (["push"] if ends_during == "the push" else [])
+  # Nothing left the instance: its receipt says so, and the record can be sent again under another approval.
+  assert phases[-1:] == {"the reads": [], "the pre-push checks": ["armed"], "the push": ["branch_published"]}[ends_during]
 
 
 def _reviewed_metadata_update() -> dict:
@@ -13501,6 +13540,7 @@ def test_existing_pr_update_uses_owner_approved_exact_target(
     prior_attempt_phase=None,
     prior_attempt_receipt=None,
     source_preflight=None,
+    before_write=None,
   ):
     calls.append((
       "submit",

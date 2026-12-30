@@ -3630,6 +3630,7 @@ async def submit_contribution(
     [body.expected_record]
     if body is not None and body.expected_record is not None else None,
   )
+  before_write = None
   if body is not None and body.set_card is not None:
     if body.autopilot:
       # Following lets agents answer reviews in the owner's name, which no set card allows.
@@ -3637,6 +3638,9 @@ async def submit_contribution(
     # Checked on the frozen record the claim is bound to, before anything is sent.
     await pull_set_approval.require_push_approved(
       db, principal, body.set_card, app_id=app_id, record_id=record_id, record=confirmed[record_id],
+    )
+    before_write = pull_set_approval.push_recheck(
+      principal.chat_id, body.set_card, app_id=app_id, record_id=record_id, record=confirmed[record_id],
     )
   # Never wait for the storage lock while retaining the authorization query's
   # connection. The nonce is rechecked inside the lock before the claim.
@@ -3711,6 +3715,7 @@ async def submit_contribution(
         ),
         # A set card names no branch, so its push may only create one.
         new_branch_only=body is not None and body.set_card is not None,
+        before_write=before_write,
         attempt_event=attempt_owner.event,
         prior_attempt_phase=attempt_owner.replay_phase(),
         prior_attempt_receipt=attempt_owner.receipt(),
@@ -4105,10 +4110,14 @@ async def update_existing_contribution(
     [body.expected_record]
     if body is not None and body.expected_record is not None else None,
   )
+  before_write = None
   if body is not None and body.set_card is not None:
     # Checked on the frozen record the claim is bound to, before anything is sent.
     await pull_set_approval.require_push_approved(
       db, principal, body.set_card, app_id=app_id, record_id=record_id, record=confirmed[record_id],
+    )
+    before_write = pull_set_approval.push_recheck(
+      principal.chat_id, body.set_card, app_id=app_id, record_id=record_id, record=confirmed[record_id],
     )
   submitter = (
     body.submitter if body is not None else "contribute-update-button"
@@ -4297,6 +4306,7 @@ async def update_existing_contribution(
           attempt_event=attempt_owner.event,
           prior_attempt_phase=attempt_owner.replay_phase(),
           prior_attempt_receipt=attempt_owner.receipt(),
+          before_write=before_write,
           source_preflight=lambda candidate: _assert_personal_publication_source(
             candidate,
             attempt_owner,

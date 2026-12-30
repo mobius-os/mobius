@@ -4047,18 +4047,21 @@ def _push_branch(
   branch: str,
   commit: str,
   expected_remote_sha: str | None = None,
+  *,
+  before_send: Callable[[], None] | None = None,
 ) -> str | None:
   """Push the exact reviewed commit behind the remote tip observed before the intent.
 
   A transport failure is ambiguous: retrying before an authoritative read can
   turn an accepted first request into a misleading lease rejection. The
   caller probes GitHub and resumes from its signed intent instead. A refusing
-  pre-push gate raises ``PushGateRefused``: nothing left the instance.
+  pre-push gate or ``before_send`` raises ``PushWithheld``: nothing left the instance.
   """
   if expected_remote_sha is not None:
     _git_ops._canonical_reviewed_oid(expected_remote_sha, "remote branch head")
   proc = _git_ops.push(
     repo, remote, commit, f"refs/heads/{branch}", lease=expected_remote_sha or "",
+    before_send=before_send,
   )
   if proc.returncode == 0:
     return None
@@ -4071,7 +4074,7 @@ def _push_refusal(
   """The rejection for a push that did not land: the gate's own, or GitHub's."""
   if refused_locally is not None:
     return ContributionSubmitError(
-      refused_locally.message, code=refused_locally.code,
+      refused_locally.message, refused_locally.status_code, code=refused_locally.code,
       detail=refused_locally.detail, record_patch=record_patch,
     )
   return push_rejected(detail, record_patch=record_patch)
@@ -4084,6 +4087,7 @@ def _push_topic_branch(
   expected_remote_sha: str | None = None,
   *,
   fork_slug: str,
+  before_send: Callable[[], None] | None = None,
 ) -> str | None:
   """Push a reviewed topic to the owner's verified fork.
 
@@ -4092,6 +4096,7 @@ def _push_topic_branch(
   """
   return _push_branch(
     repo, f"https://github.com/{fork_slug}.git", branch, commit, expected_remote_sha,
+    before_send=before_send,
   )
 
 
@@ -4466,7 +4471,15 @@ def _submit_prepared_pr(
   prior_attempt_receipt: dict | None = None,
   source_preflight: Callable[[dict], str] | None = None,
   new_branch_only: bool = False,
+  before_write: Callable[[], None] | None = None,
 ) -> tuple[str, int | None, dict]:
+  """Publish one reviewed record: its screenshots, its branch, then its pull request.
+
+  ``before_write`` is for an approval the owner can end while this runs. It
+  raises ContributionSubmitError when the approval no longer stands, and is
+  called right before each of those writes; a write already on GitHub still
+  settles.
+  """
   if not shutil.which("git") or not shutil.which("gh"):
     raise ContributionSubmitError(
       "This platform needs git and gh installed before it can submit PRs.",
@@ -4915,6 +4928,13 @@ def _submit_prepared_pr(
       except ContributionSubmitError as exc:
         raise _git_ops._merge_error_patch(exc, record_patch) from exc
 
+    if before_write is not None:
+      # Before a fork or a screenshot upload; the push and the create ask again.
+      try:
+        before_write()
+      except ContributionSubmitError as exc:
+        raise _git_ops._merge_error_patch(exc, record_patch) from exc
+
     screenshot_repo = None
     native_screenshots = None
     screenshots = contribution_screenshots.plan_entries(plan)
@@ -4986,8 +5006,9 @@ def _submit_prepared_pr(
           else:
             last_push_error = _push_branch(
               repo, push_remote, branch, push_source_sha, remote_before_push,
+              before_send=before_write,
             )
-        except _git_ops.PushGateRefused as exc:
+        except _git_ops.PushWithheld as exc:
           last_push_error, refused_locally = exc.detail or exc.message, exc
         except (subprocess.TimeoutExpired, OSError) as exc:
           ambiguous_patch = _git_ops._record_patch_with(record_patch, {
@@ -5102,8 +5123,9 @@ def _submit_prepared_pr(
           else:
             last_push_error = _push_topic_branch(
               repo, branch, push_source_sha, remote_before_push, fork_slug=fork_slug,
+              before_send=before_write,
             )
-        except _git_ops.PushGateRefused as exc:
+        except _git_ops.PushWithheld as exc:
           last_push_error, refused_locally = exc.detail or exc.message, exc
         except (subprocess.TimeoutExpired, OSError) as exc:
           ambiguous_patch = _git_ops._record_patch_with(record_patch, {
@@ -5299,6 +5321,8 @@ def _submit_prepared_pr(
             "publication_stage": publication_stage,
             "labels": _reviewed_pr_labels(plan),
           }
+          if before_write is not None:
+            before_write()
           if attempt_event is not None:
             attempt_event("branch_published", create_request, pushed_patch)
           pr = _git_ops._gh(repo, *create_args, check=False)

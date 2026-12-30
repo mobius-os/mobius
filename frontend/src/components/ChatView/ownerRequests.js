@@ -304,16 +304,17 @@ function edited(state, request, change) {
 }
 
 // The answers a Submit of `entries` carries, as what its cid stands for:
-// request id -> revision (a changed answer drops the cid itself, `edited`).
-const cidCovers = entries => Object.fromEntries(entries.filter(entry => !isRestartPress(entry))
-  .map(({ request }) => [request.id, request.revision]))
+// request id -> the item sent. A typed or picked change drops the cid itself
+// (`edited`), but a set card's Approve and Not now never pass through its draft.
+const cidCovers = entries => Object.fromEntries(answerItems(entries.filter(entry => !isRestartPress(entry)))
+  .map(item => [item.request_id, JSON.stringify(item)]))
 
 /** The cid kept from a Submit that got no verdict, when `entries` are all
  * answers it carried; else null, and they need a cid of their own. The server
  * takes a cid it knows for a repeat and never looks at the answers, and the
  * record is shared: what an app's sheet sent is not what the block sends next. */
 export function retriedCid(state, entries) {
-  const covered = Object.entries(cidCovers(entries)).every(([id, revision]) => state.cidFor[id] === revision)
+  const covered = Object.entries(cidCovers(entries)).every(([id, item]) => state.cidFor[id] === item)
   return covered ? state.cid : null
 }
 

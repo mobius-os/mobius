@@ -105,7 +105,8 @@ const elsewhereSent = window.elsewhereSent = []
 // (`&repos=2` across two repositories), its record's view and Stop
 // (`window.pullSetReads`, `window.pullSetStops`); `&pullsetRead=fails` or
 // `refused` answers the read with an error; `&pullsetEnd=done` has every
-// ticked one merged by the time the record reads it.
+// ticked one merged by the time the record reads it, and `=queued` has the
+// first in GitHub's merge queue.
 const twoRepos = params.get('repos') === '2'
 const pullSet = { asking_run_id: 'a-ask', id: 'r-set', key: 'pull-set-notes', kind: 'approval', revision: 1, action_key: 'pull-set:notes',
   prompt: 'Get these pull requests merged?',
@@ -120,7 +121,7 @@ let pullSetView = null
 window.pullSetReads = 0
 window.pullSetStops = 0
 const pullSetRows = ticked => pullSet.pull_set.rows.map(row => ({ ...row, ticked: ticked.includes(row.id),
-  state: !row.number ? 'not_open' : params.get('pullsetEnd') === 'done' && ticked.includes(row.id) ? 'merged' : 'open' }))
+  state: !row.number ? 'not_open' : params.get('pullsetEnd') === 'done' && ticked.includes(row.id) ? 'merged' : params.get('pullsetEnd') === 'queued' && row.id === 'p1' ? 'queued' : 'open' }))
 let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
   : params.get('secret') === '1' ? [secret]
   : params.get('pullset') === '1' ? [pullSet]

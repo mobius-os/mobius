@@ -54,6 +54,24 @@ const noSpill = page => page.evaluate(() => {
   return [...block.querySelectorAll('*')].filter(node => node.getBoundingClientRect().right > window.innerWidth + 0.5).length
 })
 
+// The lowest contrast of any word in the record, its parents' opacity included.
+const faintest = page => page.evaluate(() => {
+  const rgba = value => { const [r, g, b, a = 1] = value.match(/[\d.]+/g).map(Number); return [r, g, b, a] }
+  const over = (top, under) => [0, 1, 2].map(i => top[i] * top[3] + under[i] * (1 - top[3]))
+  const light = colour => colour.map(v => v / 255).map(v => (v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4))
+    .reduce((sum, v, i) => sum + v * [.2126, .7152, .0722][i], 0)
+  const block = [...document.querySelectorAll('.owner-requests--record .pull-set')].find(node => node.checkVisibility())
+  return Math.min(...[...block.querySelectorAll('.pull-set__title, .pull-set__meta, .pull-set__link, .pull-set__state')].filter(node => node.innerText).map(node => {
+    const parents = []
+    for (let at = node; at; at = at.parentElement) parents.push(getComputedStyle(at))
+    const behind = parents.reverse().reduce((under, style) => over(rgba(style.backgroundColor), under), [255, 255, 255])
+    const fade = parents.reduce((product, style) => product * Number(style.opacity), 1)
+    const text = rgba(getComputedStyle(node).color)
+    const [a, b] = [light(over([...text.slice(0, 3), text[3] * fade], behind)), light(behind)].sort((x, y) => y - x)
+    return (a + .05) / (b + .05)
+  }))
+})
+
 const DEVICES = [
   ['phone', { width: 390, height: 844 }, true],
   ['desktop', { width: 1440, height: 900 }, false],
@@ -73,7 +91,11 @@ for (const [device, viewport, mobile] of DEVICES) {
         assert.match(text, /Untick any you want to leave out\./)
         assert.match(text, /#3128 · 16 files · \+229 −499/)
         assert.match(text, /Add the winter screenshots\s+Prepared here, not open yet/)
-        assert.doesNotMatch(text, /acme\/notes/, 'one repository: its name is not repeated on each row')
+        assert.equal(text.match(/acme\/notes/g).length, 1, 'one repository: named once, above the rows')
+        const links = card(page).getByRole('link')
+        assert.deepEqual(await links.evaluateAll(list => list.map(link => [link.innerText, link.href])), [
+          ['#3128', 'https://github.com/acme/notes/pull/3128'], ['#3131', 'https://github.com/acme/notes/pull/3131'],
+        ], 'each open one links to GitHub; one not open yet has no page')
         assert.match(text, /This allows the agent to:\s+ask for reviews\s+push reviewed fixes\s+merge each one once its review and checks pass/)
         assert.match(text, /Ends when all are merged or closed, or after 7 days\./)
         assert.equal(await approve(page).innerText(), 'Approve 3 pull requests')
@@ -100,7 +122,8 @@ for (const [device, viewport, mobile] of DEVICES) {
         await press(mobile, record(page).getByRole('button', { name: 'Stop' }))
         await page.waitForSelector('.owner-requests--record .pull-set__ended', { timeout: 10000 })
         await settled(page)
-        assert.match(await record(page).innerText(), /Stopped\. Nothing more happens under this approval\./)
+        assert.match(await record(page).innerText(), /Stopped\. The agent can do nothing more under this approval\.$/m)
+        assert.ok(await faintest(page) >= 4.5, 'every word stays readable, on a row left out too')
         assert.doesNotMatch(await record(page).innerText(), /This allows|Ends when/, 'an ended card allows nothing')
         assert.equal(await record(page).getByRole('button', { name: 'Stop' }).count(), 0)
         assert.equal(await page.evaluate(() => [window.pullSetStops, window.pullSetReads]).then(String), '1,1')
@@ -150,7 +173,7 @@ test('Stop works even when the state of the card cannot be read', { skip }, asyn
     await stop.waitFor({ timeout: 10000 })
     await press(true, stop)
     await page.waitForSelector('.owner-requests--record .pull-set__ended', { timeout: 10000 })
-    assert.match(await record(page).innerText(), /Stopped\. Nothing more happens under this approval\./)
+    assert.match(await record(page).innerText(), /Stopped\. The agent can do nothing more under this approval\./)
   })
 })
 
@@ -160,6 +183,19 @@ test('someone who may not read the card is offered no Stop', { skip }, async () 
     await page.waitForFunction(() => window.pullSetReads === 1, null, { timeout: 10000 })
     await settled(page)
     assert.equal(await record(page).getByRole('button', { name: 'Stop' }).count(), 0)
+  })
+})
+
+test('a pull request already in the merge queue is shown as such, and Stop says it can still merge', { skip }, async () => {
+  await withPage({ viewport: { width: 390, height: 844 }, mobile: true, query: '&pullsetEnd=queued' }, async page => {
+    await press(true, approve(page))
+    await record(page).getByText('In merge queue').waitFor({ timeout: 10000 })
+    assert.equal(await noSpill(page), 0, 'nothing is wider than the screen')
+    await press(true, record(page).getByRole('button', { name: 'Stop' }))
+    await page.waitForSelector('.owner-requests--record .pull-set__ended', { timeout: 10000 })
+    assert.match(await record(page).innerText(), /#3128 was already in the merge queue and can still merge\./)
+    await settled(page)
+    await shot(page, 'set-card-phone-light-queued.png')
   })
 })
 
