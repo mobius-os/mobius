@@ -116,6 +116,10 @@ class Principal:
   embed_instance_id: str | None = None
   embed_session_id: str | None = None
   embed_role: str | None = None
+  # Whose eyes a project chat is embedded for: ``owner`` or ``member:<id>``
+  # (``agent_coordination.person_of``). None in an app's embed and for a
+  # shared chat's guest, whose reads have their own allow-list (``chat_guest``).
+  embed_reader: str | None = None
   operations: frozenset[str] = frozenset()
   delegation_id: str | None = None
   # Restrictive provenance, not the chat/run identity of an app caller.
@@ -744,6 +748,10 @@ def _enforce_chat_embed_scope(
     "instance_id": instance_id,
     "session_id": session_id,
     "role": role,
+    "reader": (
+      f"member:{grant.project_member_id}" if grant.project_member_id is not None
+      else "owner" if chat_embed_owner_reader(grant) else None
+    ),
     "operations": frozenset(operations),
     "delegation_id": grant.delegation_id,
     "delegation_chat": grant.delegation_chat,
@@ -1219,6 +1227,7 @@ def _chat_view_principal(
     embed_instance_id=embed["instance_id"],
     embed_session_id=embed["session_id"],
     embed_role=embed["role"],
+    embed_reader=embed["reader"],
     operations=embed["operations"],
     delegation_id=embed["delegation_id"],
     delegation_chat=embed["delegation_chat"],

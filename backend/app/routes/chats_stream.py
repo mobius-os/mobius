@@ -2511,11 +2511,17 @@ async def stream_chat(
   embed_session_id = (
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )
+  from app.agent_coordination import read_by_another
+  from app.peer_message import event_without_notes
   guest_stream = guest_responses.Stream() if is_chat_guest(principal) else None
+  another = await run_settled(read_by_another, db, chat_id, principal.embed_reader)
+  calls: set[str] = set()
 
   def shown(event: dict) -> dict | None:
     """The event as this reader is sent it, or None if it isn't a guest's."""
-    return guest_stream.event(event) if guest_stream is not None else event
+    if guest_stream is not None:
+      return guest_stream.event(event)
+    return event_without_notes(event, calls) if another else event
 
   # Release the DB connection before the stream loop. Like the shell SSE
   # in notify.py, this StreamingResponse would otherwise pin a pooled

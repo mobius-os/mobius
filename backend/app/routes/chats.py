@@ -781,6 +781,16 @@ def _question_anchor_index(messages, anchor_key):
   return found[0] if found is not None else None
 
 
+def _as_read_by(principal: Principal, db: Session, chat_id: str, response: dict) -> dict:
+  """A read of the transcript: a shared chat's guest gets the guest's own, and
+  another project member's reader gets it without the author's notes."""
+  if is_chat_guest(principal):
+    return guest_responses.chat(response)
+  from app.agent_coordination import read_by_another
+  from app.peer_message import without_notes
+  return without_notes(response) if read_by_another(db, chat_id, principal.embed_reader) else response
+
+
 def _chat_detail_window(
   messages: list,
   *,
@@ -2585,7 +2595,7 @@ def get_chat(
     total_messages=response.get("total"),
     returned_messages=len(response.get("messages") or []),
   )
-  return guest_responses.chat(response) if is_chat_guest(principal) else response
+  return _as_read_by(principal, db, chat_id, response)
 
 
 @router.get("/{chat_id}/runtime")
@@ -2660,7 +2670,7 @@ def get_chat_runtime(
     park=continuation_handoff_for_chat(db, chat.id),
     goal=response["goal"],
   )
-  return guest_responses.chat(response) if is_chat_guest(principal) else response
+  return _as_read_by(principal, db, chat_id, response)
 
 
 @router.get("/{chat_id}/message-sources")
@@ -2704,7 +2714,7 @@ def get_chat_activity(
   require_chat_embed_operation(principal, "chat:read")
   get_active_chat_for_principal(db, chat_id, principal)
   try:
-    return chat_activity_page(db, chat_id, before=before, limit=limit)
+    return chat_activity_page(db, chat_id, before=before, limit=limit, reader=principal.embed_reader)
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2726,7 +2736,7 @@ def get_chat_helper_conversation(
     raise HTTPException(
       status_code=404, detail="This helper's conversation is not available.",
     )
-  return conversation
+  return _as_read_by(principal, db, chat_id, conversation)
 
 
 @router.get("/{chat_id}/activity-detail")
@@ -2804,12 +2814,27 @@ def get_chat_activity_detail(
   )
   from app.owner_input_activity import with_resolution_prompts
   projected = with_resolution_prompts(projected, db=db, chat_id=chat.id)[0]["blocks"]
-  return {
+  return _as_read_by(principal, db, chat_id, {
     "entries": [
       {"item": block, "idx": raw_index}
       for (raw_index, _), block in zip(selected, projected, strict=True)
     ],
-  }
+  })
+
+
+def _is_about_other_chats(
+  principal: Principal, db: Session, chat_id: str, tool_use_id: str,
+) -> bool:
+  """Whether a stored result is one ``without_notes`` leaves out for this reader."""
+  from app.agent_coordination import read_by_another
+  from app.chat_event_sink import get_active_sink
+  from app.chat_transcript import materialized_messages
+  from app.peer_message import calls_about_other_chats
+  if not read_by_another(db, chat_id, principal.embed_reader):
+    return False
+  sink = get_active_sink(chat_id)
+  saved = list(materialized_messages(get_active_chat_for_principal(db, chat_id, principal)))
+  return tool_use_id in calls_about_other_chats([*saved, *(sink.assistant_blocks if sink else ())])
 
 
 @router.get("/{chat_id}/tool-output/{tool_use_id}", response_class=PlainTextResponse)
@@ -2846,6 +2871,8 @@ def get_tool_output_by_id(
   # The barrier refreshes the request transaction. Recheck the chat so a
   # concurrent soft-delete cannot expose a sidecar after its parent vanished.
   require_active_chat_access(db, chat_id, principal)
+  if _is_about_other_chats(principal, db, chat_id, tool_use_id):
+    raise HTTPException(status_code=404, detail="tool output not found")
   query = db.query(models.ToolOutput).filter(
     models.ToolOutput.chat_id == chat_id,
     models.ToolOutput.tool_use_id == tool_use_id,
