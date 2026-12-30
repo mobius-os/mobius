@@ -4224,10 +4224,9 @@ def _submit_prepared_pr(
       # own base branch tip, all in the upstream repository.
       try:
         default_branch = str(record_patch.get("last_submit_upstream_branch") or "")
-        public = (expected_existing_head_sha, str(record_patch.get("last_submit_upstream_sha") or ""),
-                  *([_git_ops.fetch_upstream_head(repo, upstream_repo, submit_base)] if submit_base != default_branch else []))
-        with _git_ops.reviewed_copy(repo, expected_base, expected_base, public) as copy:
-          _git_ops.assert_base_published(copy, expected_base, public)
+        _git_ops.assert_base_published(repo, expected_base, (
+          expected_existing_head_sha, str(record_patch.get("last_submit_upstream_sha") or ""),
+          *([_git_ops.fetch_upstream_head(repo, upstream_repo, submit_base)] if submit_base != default_branch else [])))
       except ContributionSubmitError as exc:
         raise _git_ops._merge_error_patch(exc, record_patch) from exc
 

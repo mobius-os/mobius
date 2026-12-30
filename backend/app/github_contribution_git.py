@@ -17,7 +17,7 @@ import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import IO, Callable, Iterable, Iterator
 from urllib.parse import quote
 
 from app import app_git, github_auth
@@ -1189,10 +1189,11 @@ _BINARY_PROBE = 8000
 _NULL_OID = "0" * 40
 
 
-def _read_git(repo: Path, *args: str | bytes, stdin: bytes = b"") -> bytes:
+def _read_git(repo: Path, *args: str | bytes, stdin: bytes | IO = b"", stdout: int | IO = subprocess.PIPE) -> bytes:
   """One local, credential-free Git command's raw output; a failure refuses in the route's words."""
+  given = {"input": stdin} if isinstance(stdin, bytes) else {"stdin": stdin}
   try:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, input=stdin,
+    proc = subprocess.run(["git", "-C", str(repo), *args], stdout=stdout, stderr=subprocess.PIPE, **given,
                           timeout=_SUBMIT_TIMEOUT, check=False, env=app_git._git_env(repo, read_only=True))
   except (OSError, subprocess.SubprocessError) as exc:
     raise ContributionSubmitError("Git could not read the reviewed changes.") from exc
@@ -1204,8 +1205,13 @@ def _read_git(repo: Path, *args: str | bytes, stdin: bytes = b"") -> bytes:
 def _copy_objects(checkout: Path, copy: ServerRepo, oids: Iterable[bytes]) -> None:
   """Copy exactly these objects. The copy names each by its content, so one the checkout altered is simply missing."""
   listed = b"".join(oid + b"\n" for oid in oids)
-  if listed:
-    _read_git(copy, "index-pack", "--stdin", stdin=_read_git(checkout, "pack-objects", "--stdout", "-q", stdin=listed))
+  if not listed:
+    return
+  # Through a file, so a large change is never held in memory.
+  with tempfile.TemporaryFile(dir=copy) as pack:
+    _read_git(checkout, "pack-objects", "--stdout", "-q", stdin=listed, stdout=pack)
+    pack.seek(0)
+    _read_git(copy, "index-pack", "--stdin", stdin=pack)
 
 
 @contextmanager
