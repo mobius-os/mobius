@@ -59,6 +59,11 @@ for (const [draft, heard, expected] of [
   ['First line\n', 'login page', 'First line\nlogin page'],
   ['First line\n', ' login page', 'First line\nlogin page'],
   ['- item one\n- ', 'login page', '- item one\n- login page'],
+  ['1. item one\n   ', 'login page', '1. item one\n   login page'],
+  ['今日は', '晴れです', '今日は晴れです'],
+  ['今日は。', '晴れです', '今日は。晴れです'],
+  ['Meeting', '今日は', 'Meeting 今日は'],
+  ['今\n日 ok', 'fine', '今\n日 ok fine'],
   ['', 'login page', 'login page'],
 ]) {
   test(`dictation joins ${JSON.stringify(heard)} to the draft ${JSON.stringify(draft)}`, t => {

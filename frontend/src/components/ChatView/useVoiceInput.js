@@ -43,12 +43,16 @@ function speechRecognition() {
   return window.SpeechRecognition || window.webkitSpeechRecognition
 }
 
+// Chinese and Japanese put no space between words or sentences.
+const unspaced = character => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff00-\uffef]/u.test(character)
+
 // Speech services may or may not start a transcript with a space, so what was
 // heard joins the draft with exactly the whitespace already there, or one space.
 function joinSpeech(draft, heard) {
   if (!draft || !heard) return draft + heard
   if (/\s$/.test(draft)) return draft + heard.trimStart()
-  return /^\s/.test(heard) ? draft + heard : `${draft} ${heard}`
+  if (/^\s/.test(heard) || (unspaced([...draft].at(-1)) && unspaced([...heard][0]))) return draft + heard
+  return `${draft} ${heard}`
 }
 
 /**
@@ -230,7 +234,7 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
 
     listeningRef.current = true
     setListening(true)
-    voiceFinalRef.current = editorText(inputRef.current).replace(/ +$/, ' ')
+    voiceFinalRef.current = editorText(inputRef.current).replace(/(\S) +$/, '$1 ')
     startVoiceSession()
   }
 
