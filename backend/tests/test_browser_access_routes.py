@@ -191,8 +191,7 @@ def test_guest_cannot_act_on_github_as_the_owner_whatever_access_they_hold(
   base = f"/api/github/contributions/{contribute.id}"
   relay = f"/api/contribution-relay/{contribute.id}"
   pull = {"repo": "mobius-os/mobius", "number": 1}
-  writes = [f"{base}/assign-review", f"{base}/update-stack", f"{base}/submit-stack",
-            f"{base}/land-stack", f"{base}/review-runs", "/api/github/review-runs",
+  writes = [f"{base}/assign-review", f"{base}/review-runs", "/api/github/review-runs",
             f"{relay}/rec_probe/submit", f"{relay}/rec_probe/withdraw",
             "/api/projects/project_probe/git/push"]
   writes += [f"{base}/rec_probe/{action}" for action in (

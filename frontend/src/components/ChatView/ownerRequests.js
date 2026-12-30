@@ -109,13 +109,17 @@ export function linkedPrompt({ prompt = '', links = [] }) {
  * tick can answer, once there are at least two. One alone is an ordinary
  * entry. */
 export function approvalChecklist(entries) {
-  const list = entries.filter(entry => approvingOption(entry.request))
+  const list = entries.filter(entry => approvingOption(entry.request) && !isSetCard(entry.request))
   return list.length > 1 ? list : []
 }
 
 /** What the entry's picks stand for now: none that were made for an older
  * wording or that the server refused. */
 const standingPicks = entry => (entry.state === UPDATED || entry.state === CHANGED ? [] : entry.answer?.selected || [])
+
+/** Whether a request is a set card (PullSetCard): its own rows and buttons,
+ * never in the checklist or the shared Submit. */
+export const isSetCard = request => Boolean(request?.pull_set)
 
 /** Whether the entry's answer, as it would be sent now, is its approval. */
 export const isApproved = entry => standingPicks(entry).includes(approvingOption(entry.request)?.id)
@@ -215,7 +219,8 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, sending = E
     entries.splice(0, entries.length, ...rest.slice(0, at), ...checklist, ...rest.slice(at))
   }
   entries.forEach((entry, index) => { entry.index = index })
-  const answerable = entries.filter(entry => entry.request.kind !== 'secret' && ANSWERABLE.has(entry.state))
+  const answerable = entries.filter(entry => entry.request.kind !== 'secret' && !isSetCard(entry.request)
+    && ANSWERABLE.has(entry.state))
   const drafted = answerable.filter(entry => entry.state === DRAFTED)
   const count = drafted.length
   const total = answerable.length
@@ -275,6 +280,8 @@ export function answerItems(entries) {
       revision: request.revision,
       ...(selected.length ? { selected } : {}),
       ...(text.trim() ? { text } : {}),
+      // A set card's Approve names the pull requests left ticked.
+      ...(isSetCard(request) && selected.length && Array.isArray(answer?.rows) ? { rows: answer.rows } : {}),
     }
   })
 }
@@ -297,16 +304,17 @@ function edited(state, request, change) {
 }
 
 // The answers a Submit of `entries` carries, as what its cid stands for:
-// request id -> revision (a changed answer drops the cid itself, `edited`).
-const cidCovers = entries => Object.fromEntries(entries.filter(entry => !isRestartPress(entry))
-  .map(({ request }) => [request.id, request.revision]))
+// request id -> the item sent. A typed or picked change drops the cid itself
+// (`edited`), but a set card's Approve and Not now never pass through its draft.
+const cidCovers = entries => Object.fromEntries(answerItems(entries.filter(entry => !isRestartPress(entry)))
+  .map(item => [item.request_id, JSON.stringify(item)]))
 
 /** The cid kept from a Submit that got no verdict, when `entries` are all
  * answers it carried; else null, and they need a cid of their own. The server
  * takes a cid it knows for a repeat and never looks at the answers, and the
  * record is shared: what an app's sheet sent is not what the block sends next. */
 export function retriedCid(state, entries) {
-  const covered = Object.entries(cidCovers(entries)).every(([id, revision]) => state.cidFor[id] === revision)
+  const covered = Object.entries(cidCovers(entries)).every(([id, item]) => state.cidFor[id] === item)
   return covered ? state.cid : null
 }
 
@@ -352,6 +360,9 @@ export function ownerRequestsReducer(state, action) {
       // The checklist: each request's approving option, picked or cleared.
       return action.requests.reduce((next, request) => edited(next, request, () => (
         { selected: action.on ? [approvingOption(request).id] : [] })), state)
+    case 'rows':
+      // A set card's ticks: the pull requests its Approve names.
+      return edited(state, action.request, () => ({ rows: action.rows }))
     case 'type':
       // Typing a reply makes it the answer: it clears an excluding pick.
       return edited(state, action.request, () => ({
@@ -522,6 +533,7 @@ export function answeredBlockView(answers, attachments = []) {
       ...(Array.isArray(asked?.links) ? { links: asked.links } : {}),
       options,
       ...(asked?.multiple ? { multiple: true } : {}),
+      ...(asked?.pull_set ? { pull_set: asked.pull_set } : {}),
     }
     const names = Array.isArray(item.files) ? item.files : []
     // A Restart now press: its one option picked, and what it has come to.
@@ -532,7 +544,10 @@ export function answeredBlockView(answers, attachments = []) {
       request,
       state: SENT,
       ...(pressed ? { restartStatus: item.restart, restartReason: item.restart_reason } : {}),
-      answer: { selected: pressed ? [RESTART_OPTION.id] : chosen, text: typeof item.text === 'string' ? item.text : '' },
+      answer: {
+        selected: pressed ? [RESTART_OPTION.id] : chosen, text: typeof item.text === 'string' ? item.text : '',
+        ...(Array.isArray(item.rows) ? { rows: item.rows } : {}),
+      },
       // A file names the request it answers; older records only its name.
       files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)
         && (!file.request_id || !asked?.id || file.request_id === asked.id)),

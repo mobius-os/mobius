@@ -272,6 +272,9 @@ def _run_process(repo: Path, argv: list[str], runtime: Path, deadline: float,
     return "local tests had no time left in the check's budget"
   env = {key: value for key, value in os.environ.items() if key not in _SCRUBBED_ENV}
   env.update(extra_env or {})
+  # A run waiting for RAM spends this check's budget, which the other suites
+  # share, so it waits less than an agent's own run would.
+  env.setdefault("MOBIUS_HEAVY_TEST_WAIT", "30")
   # Contain the runner's runtime directories too: SIGKILL cannot run its trap.
   env["TMPDIR"] = str(runtime)
   marker = _PROCESS_MARKER.get()

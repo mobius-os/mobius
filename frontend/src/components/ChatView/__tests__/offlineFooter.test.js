@@ -243,7 +243,7 @@ test('the chat footer stays quiet through transient trouble and shows only an ac
   assert.match(chatView, /\.catch\(failPage\)/,
     'network failures use the same quiet retry owner as the progressive page')
   assert.match(historyFailure,
-    /retry\.timer = setTimeout\([\s\S]{0,400}olderHistoryShouldLoad\(scrollEl, \{ userDriven: true \}\)[\s\S]{0,120}loadOlderMessages\(before, \{ readerDriven \}\)[\s\S]{0,80}olderHistoryRetryDelayMs\(retry\.attempts\)/,
+    /retry\.timer = setTimeout\([\s\S]{0,400}olderHistoryShouldLoad\(scrollEl, \{ userDriven: true \}\)[\s\S]{0,120}loadOlderMessages\(\{ readerDriven \}\)[\s\S]{0,80}olderHistoryRetryDelayMs\(retry\.attempts\)/,
     'a failed older page retries quietly while the reader still waits near the top')
   assert.match(chatView,
     /function loadOlderMessages\([^)]*\) \{[\s\S]{0,300}if \(olderHistoryRetryRef\.current\.timer\) return/,
@@ -268,12 +268,12 @@ test('connection failure preserves the local queue and disables composer steerin
 test('connection status matches the composer column while send failures stay compact', () => {
   assert.match(
     chatCss,
-    /\.connection-status\s*\{[\s\S]*?width:\s*100%;[\s\S]*?max-width:\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\);/,
+    /\.connection-status\s*\{[\s\S]*?width:\s*100%;[\s\S]*?max-width:\s*var\(--chat-footer-width\);/,
     'connection status should fill the bounded composer column',
   )
   assert.match(
     chatCss,
-    /\.chat__form\s*\{[\s\S]*?max-width:\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\);/,
+    /\.chat__form\s*\{[\s\S]*?max-width:\s*var\(--chat-footer-width\);/,
     'connection status and composer must share the same maximum width',
   )
   assert.match(

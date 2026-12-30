@@ -185,3 +185,13 @@ test('two types with one name are told apart by their app and what they make', {
     assert.equal(await type.getAttribute('aria-checked'), 'true')
   }
 })
+
+let earlier
+test('a page is open during its test', { skip }, async () => {
+  earlier = await openPage()
+  assert.equal(earlier.isClosed(), false)
+})
+
+test('and closed after it: the pages of this whole file took about 1 GB', { skip }, () => {
+  assert.equal(earlier?.isClosed(), true, 'the page of the test before this one is closed')
+})

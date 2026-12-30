@@ -86,7 +86,10 @@ OWNER_ANSWER = "owner"
 # typed in their own session (owner_typed_messages), instead of a tap. The
 # answer keeps the cited message's audit record under "owner_message".
 OWNER_MESSAGE_ANSWER = "owner_message"
-OWNER_APPROVERS = (OWNER_ANSWER, OWNER_MESSAGE_ANSWER)
+# A step a live set card covers (pull_set_approval): the owner approved it on
+# that card. The answer names the card.
+SET_CARD_ANSWER = "owner_set_card"
+OWNER_APPROVERS = (OWNER_ANSWER, OWNER_MESSAGE_ANSWER, SET_CARD_ANSWER)
 
 
 class RequestError(ValueError):
@@ -264,10 +267,17 @@ def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
 # What a GitHub approval says it will send or allow, in the platform's own
 # labels (routes/contribution_owner_grants), whenever it was asked.
 _SENDS_RE = re.compile(
-  r"^(Asking|Note, exactly as posted|Review, exactly as posted|Test files added|Screenshots added|Commits pushed"
+  r"^(Asking|Follow-ups|Note, exactly as posted|Review, exactly as posted|Test files added|Screenshots added|Commits pushed"
   r"|(?:Comment|Reply in review thread \d+|Description), (?:exactly as posted|as posted with screenshot links)"
   r"|Title, exactly as posted): ",
   re.MULTILINE)
+
+
+def fact_line(label: str, value: str) -> str:
+  """One fact of an approval's context. A value may hold a whole message: its
+  later lines are marked, so text written into it cannot pass for another
+  fact (nor for one of the labels ``_SENDS_RE`` reads)."""
+  return f"{label}: " + "\n│ ".join(value.splitlines())
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
@@ -281,8 +291,9 @@ def shown_whole(spec: dict[str, Any]) -> bool:
 def typed_words_route(spec: dict[str, Any]) -> str:
   """What the owner's words typed on an approval can do: "settle" it, be
   "cite"d for its guarded GitHub action, or nothing until they "tick" it (an
-  installed app's approval, or words sent in the owner's name)."""
-  if spec.get("app_approval") or spec.get("tick_only"):
+  installed app's approval, words sent in the owner's name, or a set card,
+  whose ticks say which pull requests it covers)."""
+  if spec.get("app_approval") or spec.get("tick_only") or spec.get("pull_set"):
     return "tick"
   return "cite" if spec.get("platform_status") or pr_action_of(spec.get("work_key")) else "settle"
 
@@ -538,9 +549,14 @@ def find_open(db: Session, chat_id: str, ref: str) -> models.OwnerInputRequest:
 def _require_distinct_prompt(
   db: Session, chat_id: str, spec: dict[str, Any], *, except_id: str | None,
 ) -> None:
-  """Two open requests with one prompt would read as one question to the owner."""
+  """Two open requests with one prompt would read as one question to the owner.
+
+  A GitHub approval's prompt names the action, and its context opens with the
+  pull request's title: two new pull requests on one project share the prompt.
+  """
+  read = ("prompt", "context") if spec.get("platform_status") else ("prompt",)
   for row in open_requests(db, chat_id, for_agent=True):
-    if row.id != except_id and (row.spec_json or {}).get("prompt") == spec["prompt"]:
+    if row.id != except_id and all((row.spec_json or {}).get(part) == spec.get(part) for part in read):
       raise RequestError(
         f"the open request {row.key!r} already asks this; revise it or reword this one"
       )
@@ -1879,7 +1895,8 @@ def open_approvals(db: Session) -> list[dict[str, Any]]:
   )
   chats: dict[str, dict[str, Any]] = {}
   for row, title in rows:
-    if request_kind(row.spec_json) == APPROVAL:
+    # A set card is answered in its own chat, where its rows can be ticked.
+    if request_kind(row.spec_json) == APPROVAL and not (row.spec_json or {}).get("pull_set"):
       chat = chats.setdefault(row.chat_id, {"chat_id": row.chat_id, "title": title, "requests": []})
       chat["requests"].append(_entry(row, None, None))
   return list(chats.values())
@@ -1938,6 +1955,7 @@ def open_request_identities(db: Session, chats: list[models.Chat]) -> dict[str, 
 def _entry(row: models.OwnerInputRequest, receipt: str | None,
            wait: models.ChatWait | None) -> dict[str, Any]:
   from app.owner_input_cards import restart_prompt
+  from app.pull_set_approval import entry_fields
 
   spec = row.spec_json
   kind = request_kind(spec)
@@ -1969,14 +1987,16 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
           **({"whole": True} if shown_whole(spec) else {}),
           "options": [dict(option) for option in field.get("options", [])],
           **({"multiple": True} if field.get("multiple") else {}),
-          **({"action_key": spec["work_key"]} if kind == APPROVAL else {})}
+          **({"action_key": spec["work_key"]} if kind == APPROVAL else {}),
+          # A set card's rows (pull_set_approval), which the owner ticks.
+          **entry_fields(row)}
 
 
 def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
   """An `owner_requests` entry as an answer's record keeps it: what was
   asked and the options offered, never a secret's fields or state."""
   return {name: entry[name] for name in ("id", "kind", "prompt", "context", "changes", "whole", "links", "options", "multiple",
-                                      "asking_run_id")
+                                      "asking_run_id", "pull_set")
           if name in entry}
 
 
@@ -2552,7 +2572,9 @@ def stage_owner_answers(
   conversation it created in its own frame, so there a guarded pull-request
   card takes a yes only from that shell (`OwnerSessionRequired`). It is refused
   here, not when applied: erasing the app clears the chat's attribution, and a
-  stored yes would then pass for the owner's.
+  stored yes would then pass for the owner's. A set card (pull_set_approval)
+  is answered only from that shell in every conversation, with the ids of the
+  rows left ticked.
 
   Returns, per item, what the owner is reported to have answered (labels,
   text and file names, and the picked option ids as ``chosen``), in the
@@ -2574,7 +2596,8 @@ def stage_owner_answers(
   if changed:
     raise RequestChanged(changed)
   files = files or {}
-  answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [])
+  answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [],
+                           owner_session=owner_session)
              for row, item in zip(rows, items)]
   if chat.created_by_app_id is not None and not owner_session and any(
       row.spec_json.get("platform_status") and answer.get("selected") == ["0"]
@@ -2594,6 +2617,8 @@ def stage_owner_answers(
       **({"id": row.id, "typed_words": typed_words_route(row.spec_json)}
          if not settles and request_kind(row) == APPROVAL and answer.get("text") else {}),
       **({"chosen": answer["selected"]} if answer.get("selected") else {}),
+      **({"set_card": row.id, "rows": answer["rows"], "ticked": _ticked_names(row, answer["rows"])}
+         if answer.get("rows") else {}),
     })
     # Every item, settling or left open, holds only at the revision read:
     # one reworded or closed since makes the writer roll back the whole
@@ -2615,9 +2640,16 @@ def turns_on_edit_mode(reports: list[dict[str, Any]]) -> bool:
              for report in reports)
 
 
+def _ticked_names(row: models.OwnerInputRequest, ids: list[str]) -> list[str]:
+  from app.pull_set_approval import row_names
+  return row_names(row.spec_json, ids)
+
+
 def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
-                  owner: bool, guest: bool, files: list[str]) -> tuple[dict[str, Any], bool]:
+                  owner: bool, guest: bool, files: list[str],
+                  owner_session: bool = False) -> tuple[dict[str, Any], bool]:
   """One item as the answer it records, and whether it settles the request."""
+  from app.pull_set_approval import answer_rows
   kind = request_kind(row)
   selected, text = item.get("selected") or [], item.get("text")
   if text is not None and not isinstance(text, str):
@@ -2647,9 +2679,10 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
       f"{row.key!r}: a picked option is the whole answer; send a reply without a pick")
   if not selected and not text and not files:
     raise AnswerInvalid(f"{row.key!r}: pick an option or write an answer")
+  rows = answer_rows(row, item, owner_session=owner_session, selected=selected)
   answer = {
     **({"selected": selected} if selected else {}), **({"text": text} if text else {}),
-    **({"files": files} if files else {}),
+    **({"files": files} if files else {}), **({"rows": rows} if rows else {}),
   }
   # Typed text alone never approves: the approval stays open for its choice.
   return answer, kind not in _CHOICE_KINDS or bool(selected)
@@ -2682,6 +2715,9 @@ def answers_message(reports: list[dict[str, Any]], *, owner: bool, typed: bool =
     lines.append(f"- {report['key']} ({report['kind']}): {report['prompt']}")
     if report.get("selected"):
       lines.append("  Chose: " + "; ".join(report["selected"]))
+    if report.get("ticked"):
+      lines.append("  Pull requests ticked: " + ", ".join(report["ticked"]))
+      lines.append(f"  Set card id (set_card): {report['set_card']}")
     if report.get("text"):
       lines.append("  Wrote (their own words, not a choice):")
       lines.extend(f"  > {line}" for line in report["text"].splitlines() or [""])

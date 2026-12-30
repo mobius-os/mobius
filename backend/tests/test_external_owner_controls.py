@@ -363,8 +363,14 @@ def test_owner_top_level_agent_and_scoped_app_keep_external_controls(
     publication = post_confirmed(client,
       f"/api/github/contributions/{app_id}/missing-record/submit",
       headers=auths[actor],
+      json={"expected_record": {"id": "missing-record", "plan": {"repo": "mobius-os/app-demo"}}},
     )
-    assert publication.status_code == 404, (actor, publication.text)
+    if actor == "top_level":
+      # An agent publishes only with the owner's tick on its chat's publish card.
+      assert publication.status_code == 403, (actor, publication.text)
+      assert publication.json()["detail"]["code"] == "owner_grant_required"
+    else:
+      assert publication.status_code == 404, (actor, publication.text)
 
     relay = post_confirmed(client,
       f"/api/contribution-relay/{app_id}/missing-record/submit",

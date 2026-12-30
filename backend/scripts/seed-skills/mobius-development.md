@@ -189,7 +189,8 @@ reason to hide or skip validation. Inside Möbius:
   Build the shell only through `npm run build` (it caps the heap and takes the
   build lock); never call `vite` directly. Run focused tests first; a full or
   multi-worker suite is fine whenever the runner admits it. `wt-pytest.sh` and
-  `wt-npm.sh` measure the free memory, keep a reserve for the owner, choose the
+  `wt-npm.sh` measure the free memory, count what runs still starting may grow
+  by, keep a reserve for the owner (waiting up to 90 seconds for room), choose the
   worker count themselves (`-n auto` or `-n N` is capped, not passed through)
   and run one heavy suite at a time across all chats, so never set
   `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
@@ -197,10 +198,12 @@ reason to hide or skip validation. Inside Möbius:
   report, not retry harder; never detach a run with `nohup` or `setsid` to
   outlive a stop. Stop only processes you started, by exact PID: a broad
   `pkill -f` pattern such as `pytest`, `node` or `vite` also kills other
-  chats' runs in the same container. A component test that
-  renders through Vite creates its server with `createSsrRenderServer` from
-  `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
-  directly;
+  chats' runs in the same container. One process of a test run may hold about
+  3 GB; `allocation failed` means that test ran away, so fix the test. A
+  component test that renders through Vite creates its server with
+  `createSsrRenderServer` from `frontend/src/lib/__tests__/ssrRenderServer.mjs`,
+  and one that loads the app in Chromium with `createPageTestServer` from
+  `pageTestServer.mjs` beside it, never with `createServer` directly;
 - if the worktree runner says the checkout lock differs from the image runtime,
   treat those results as useful but not dependency-authoritative and use a
   lock-matched environment or hosted checks for that contract. When it refuses

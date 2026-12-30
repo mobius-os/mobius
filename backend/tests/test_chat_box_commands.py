@@ -309,6 +309,27 @@ def test_a_side_question_that_runs_too_long_is_stopped_and_reported(db, chat, fa
   assert chat.id not in side_questions._ANSWERING
 
 
+def test_a_side_question_counts_as_spending_while_it_runs(db, chat, fake_fork, tmp_path):
+  from app import provider_usage
+
+  fake_fork('time.sleep(0.5); print(json.dumps({"answer": "done"}))')
+  _with_session(db, chat)
+  plan = side_questions.plan_side_question(db, chat, "what runs?", tmp_path)
+  key = provider_usage._cache_key(plan.provider, "/tmp")
+
+  async def ask():
+    task = asyncio.create_task(side_questions.answer_side_question(plan, "/tmp"))
+    seen = set()
+    while not task.done():
+      seen.add(provider_usage._provider_allowance_spenders.get(key, 0))
+      await asyncio.sleep(0.05)
+    await task
+    return seen
+
+  assert 1 in asyncio.run(ask())
+  assert provider_usage._provider_allowance_spenders[key] == 0
+
+
 def test_a_closed_card_cancels_the_fork_and_frees_the_chat(db, chat, fake_fork, tmp_path, monkeypatch):
   """An ASGI disconnect does not cancel a handler by itself: the /btw route
   watches for it and cancels the fork, so closing the card frees the chat's

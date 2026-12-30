@@ -13,7 +13,7 @@
  *     ...
  *   />
  *
- * The primary action (Send / Stop / Mic) auto-resolves from props —
+ * The primary action (Send / Steer / Stop) auto-resolves from props —
  * it's part of the bar's identity, not a slot. The bar itself owns
  * the resolution so callers don't have to think about it.
  *
@@ -46,7 +46,7 @@
  * ║                                                                  ║
  * ║   4. ICONS COME FROM THE APPS-SDK-UI PACKAGE                     ║
  * ║      Primary action: `ArrowRight` (24) for send, filtered SDK    ║
- * ║      `Mic` (22) for idle, and `Stop` (28) while streaming.       ║
+ * ║      `Stop` (28) while streaming; `Mic` (22) stays available.    ║
  * ║      The package ships these — don't substitute hand-rolled      ║
  * ║      paths.                                                       ║
  * ║                                                                  ║
@@ -104,6 +104,7 @@ import {
 } from './composerShortcuts.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
+import { watchComposerMic } from './composerMicVisibility.js'
 import SlashMenu from './SlashMenu.jsx'
 import ComposerExtras, { composerItem } from '../AppExtras/ComposerExtras.jsx'
 import { useAppExtras } from '../AppExtras/appExtrasContext.js'
@@ -159,8 +160,8 @@ function draftLeadsWithCommand(text) {
   ))
 }
 
-/** The primary action button — Steer / Send / Stop / Mic —
- *  auto-resolved from the bar's input/sending/listening/uploading state.
+/** The primary action — Steer / Send / Stop — resolves independently of
+ *  the microphone, which stays mounted and slides beside it.
  *
  *  When queued work exists (`showSteer`), the Stop square is swapped for a
  *  fast-forward button immediately — including the brief persistence
@@ -174,7 +175,7 @@ function draftLeadsWithCommand(text) {
  *  deliberately share the `primary` key so React preserves the action
  *  target. Its glyph stack stays mounted so CSS can finish the directional
  *  glyph before Stop appears, without timing state in React. Send → Steer
- *  remains immediate. Mic stays distinct as the idle input affordance. */
+ *  remains immediate. */
 export function PrimaryActionGlyphs({ action }) {
   return (
     <span className={`chat__action-glyphs chat__action-glyphs--${action}`} aria-hidden="true">
@@ -185,10 +186,10 @@ export function PrimaryActionGlyphs({ action }) {
   )
 }
 
-export function PrimaryAction({
+function TurnAction({
   sending, stopReady = true, listening, hasInput, hasUploading, showSteer, steerReady,
   submissionBlocked, questionBlocked, savesQueued = false, queuedEditBlocked = false, resendsHistory = false,
-  stopOffered = true, onSubmit, onStop, onSteer, onToggleVoice,
+  stopOffered = true, onSubmit, onStop, onSteer,
 }) {
   // A queued message open in the chat box is saved in place. That edits the
   // queue rather than sending, so a running turn, a waiting question card, and
@@ -220,7 +221,7 @@ export function PrimaryAction({
   // A pending question is a protocol barrier, not queueable work. Keep the
   // draft editable, but let Stop outrank Send until the card is answered.
   // A shared chat's guest is offered Stop only for a turn guests alone
-  // started (`stopOffered`); otherwise the slot falls through to Send/mic.
+  // started (`stopOffered`); otherwise the slot falls through to Send or is left empty.
   if (stopOffered && !holdsQueuedEdit && (questionBlocked || (sending && !hasInput))) {
     return (
       <button
@@ -265,18 +266,27 @@ export function PrimaryAction({
       </button>
     )
   }
+  return null
+}
+
+export function PrimaryAction({ listening, submissionBlocked, onToggleVoice, ...turnProps }) {
+  const groupRef = useRef(null)
+  useLayoutEffect(() => watchComposerMic(groupRef.current), [])
   return (
-    <button
-      key="mic"
-      className={`chat__action chat__mic ${listening ? 'chat__mic--active' : ''}`}
-      type="button"
-      onTouchEnd={(e) => { e.preventDefault(); onToggleVoice() }}
-      onClick={onToggleVoice}
-      aria-label={listening ? 'Stop recording' : 'Voice input'}
-      disabled={submissionBlocked && !listening}
-    >
-      <ComposerMicIcon />
-    </button>
+    <div className="chat__input-actions" ref={groupRef}>
+      <button
+        className={`chat__action chat__mic ${listening ? 'chat__mic--active' : ''}`}
+        type="button"
+        onPointerDown={(e) => e.preventDefault()}
+        onTouchEnd={(e) => { e.preventDefault(); onToggleVoice() }}
+        onClick={onToggleVoice}
+        aria-label={listening ? 'Stop recording' : 'Voice input'}
+        disabled={submissionBlocked && !listening}
+      >
+        <ComposerMicIcon />
+      </button>
+      <TurnAction {...turnProps} listening={listening} submissionBlocked={submissionBlocked} />
+    </div>
   )
 }
 
@@ -287,7 +297,7 @@ export function PrimaryAction({
  *   • Left-slot buttons (file attach by default; future "/" picker)
  *   • Textarea (autosizes, Enter-to-send on desktop)
  *   • Right-slot buttons (none by default; reserved for future use)
- *   • Primary action (Send / Stop / Mic — auto-resolved)
+ *   • Microphone and primary action (Send / Steer / Stop — auto-resolved)
  *
  * Props:
  *   input              — current textarea value
@@ -306,7 +316,6 @@ export function PrimaryAction({
  *                        keeps its place but does not act yet
  *   listening          — voice input active
  *   listeningRef       — synchronous mirror of voice input state
- *   onManualVoiceEdit  — rebases live dictation onto an owner-edited value
  *   onToggleVoice      — mic button handler
  *   onStop             — stop button handler
  *   stopOffered        — false hides Stop (a guest, for a turn they may not stop)
@@ -371,7 +380,7 @@ export function PrimaryAction({
  *                        provider-specific commands stay hidden while unknown.
  *
  * The bar does NOT own send state — ChatView's doSend handles that.
- * The bar's only job: composition + the Send/Stop/Mic resolution.
+ * The bar's only job: composition + the Send/Steer/Stop resolution and dictation control.
  */
 function ChatInputBar({
   chatId,
@@ -386,7 +395,6 @@ function ChatInputBar({
   stopReady = true,
   listening,
   listeningRef,
-  onManualVoiceEdit,
   onToggleVoice,
   onStop,
   stopOffered = true,
@@ -504,7 +512,6 @@ function ChatInputBar({
     if (!file || !mention) return
     const next = applyFileMention(input, mention, mentionAgentPath(projectRef?.root_path, file.path))
     noteComposerEdit()
-    if (listeningRef?.current) onManualVoiceEdit?.(next)
     onInputChange(next)
     focusComposerElement(inputRef?.current)
     requestAnimationFrame(() => placeCaretAtTextEnd(inputRef?.current))
@@ -544,13 +551,10 @@ function ChatInputBar({
   }
 
   // History moves, queued saves, and the returning draft all put text in the
-  // box through this one path, with the same voice rebase and controlled
-  // caret handoff as other programmatic edits.
+  // box through this one path, with the same controlled caret handoff as
+  // other programmatic edits.
   function showComposerValue(value) {
     pendingComposerCaretRef.current = { value, caret: value.length }
-    if (listeningRef?.current) {
-      onManualVoiceEdit?.(value)
-    }
     onInputChange(value)
     // Moving between entries can resolve to the value already shown, so React
     // may not commit a render for the caret layout effect below.
@@ -678,7 +682,6 @@ function ChatInputBar({
   composerChangeRef.current = handleComposerChange
   function handleComposerChange(value) {
     noteComposerEdit()
-    if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
   }
 
@@ -721,7 +724,6 @@ function ChatInputBar({
       )
       noteComposerEdit()
       pendingComposerCaretRef.current = next
-      if (listeningRef?.current) onManualVoiceEdit?.(next.value)
       onInputChange(next.value)
       onInputIntent?.(pasteEvent)
     }
@@ -749,7 +751,6 @@ function ChatInputBar({
         anchor: edit.selectionStart,
         caret: edit.selectionEnd,
       }
-      if (listeningRef?.current) onManualVoiceEdit?.(edit.value)
       onInputChange(edit.value)
     }
     if (queueClipboardTextUndoably(
@@ -780,7 +781,6 @@ function ChatInputBar({
     }
     const value = slashCommandValue(command)
     noteComposerEdit()
-    if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
     // The textarea never lost focus (rows suppress pointerdown), but a click
     // accept still needs the caret put back after the controlled update.
@@ -919,6 +919,9 @@ function ChatInputBar({
       return
     }
     const fromHistory = composerHistory.browsing
+    // A send stops dictation itself. A queued save never reaches it, and the
+    // next words would land in the draft that comes back.
+    if (savesQueued && listeningRef?.current) onToggleVoice()
     if (composerHistory.submit(editingFiles) === 'handled') {
       e?.preventDefault?.()
       return

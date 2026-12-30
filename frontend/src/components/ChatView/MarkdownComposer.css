@@ -28,8 +28,27 @@
   overflow-wrap: anywhere;
   -webkit-tap-highlight-color: transparent;
 }
-.chat__markdown-input .cm-line { padding: 0 8px 0 12px; }
-.chat__markdown-input .cm-placeholder { color: var(--muted); }
+.chat__markdown-input .cm-line { padding: 0 1px 0 12px; }
+/* The empty editor shows a caret as tall as the letters, centred on them,
+   rather than one spanning the full leading. The caret takes the line box's
+   height, so the empty line is 1.1em tall with the rest of the leading as
+   padding (the field keeps its height). The placeholder keeps the full
+   leading and lends it back through negative margins, so its text sits
+   exactly where it did and its box never makes the line taller. Everything
+   stays in the line's flow: an absolutely positioned widget buffer also
+   shortens the caret, but a multi-line insert into the empty editor then
+   gained a stray blank line, and an absolutely positioned placeholder no
+   longer gives the field its width. */
+.chat__markdown-input .cm-line:has(> .cm-placeholder) {
+  line-height: 1.1;
+  padding-block: calc((var(--reading-leading, 1.45) - 1.1) * 0.5em);
+}
+.chat__markdown-input .cm-placeholder {
+  margin-block: calc((1.1 - var(--reading-leading, 1.45)) * 0.5em);
+  line-height: var(--reading-leading, 1.45);
+  color: var(--muted);
+}
+.chat__markdown-input .cm-widgetBuffer:has(+ .cm-placeholder) { vertical-align: top; }
 /* Pair both selection colors: the shell's accent foreground is too dim on
    the composer's dark highlight. An opaque fill also avoids layered tints. */
 .chat__markdown-input .cm-content::selection,

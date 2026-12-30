@@ -1,0 +1,126 @@
+/* The changed files of a publication (LazyPublishChanges, PublishChanges) in
+   the shell's confirm sheet: rows between hairlines, the diff viewers' colours,
+   and patches that scroll only sideways, so the page around them keeps its own
+   vertical scroll. */
+.publish-changes {
+  min-width: 0;
+  margin-top: 12px;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.45;
+  text-align: left;
+}
+.publish-changes__totals { margin: 0; color: var(--text); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.publish-changes__added { color: var(--green-text, var(--green)); }
+.publish-changes__removed { color: var(--danger-text, var(--danger)); }
+
+.publish-changes .publish-changes__note {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+.publish-changes .publish-changes__note--warn { color: var(--warning-text, var(--warning)); font-weight: 600; }
+.publish-changes .publish-changes__note--error { color: var(--danger-text, var(--danger)); }
+
+.publish-changes__files {
+  margin: 8px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+/* Paths only earlier commits touch, set apart from the changed files below them. */
+.publish-changes__files--earlier { margin-bottom: 16px; }
+.publish-changes__file {
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+}
+.publish-changes__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 0;
+  box-sizing: border-box;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+.publish-changes__row--open {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  margin: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+}
+.publish-changes__row--open > :not(.publish-changes__chevron) { grid-column: 1; }
+.publish-changes__chevron { grid-column: 2; grid-row: 1 / span 2; color: var(--muted); }
+.publish-changes__row[aria-expanded="true"] .publish-changes__chevron { transform: rotate(180deg); }
+.publish-changes__row--open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  .publish-changes__row--open:hover .publish-changes__path { text-decoration: underline; text-underline-offset: 3px; }
+}
+.publish-changes__path {
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.publish-changes__meta {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.publish-changes__patch-box { padding: 0 0 10px; }
+.publish-changes__patch {
+  margin: 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+  tab-size: 4;
+}
+.publish-changes__patch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.publish-changes__line--added { color: var(--green-text, var(--green)); }
+.publish-changes__line--removed { color: var(--danger-text, var(--danger)); }
+.publish-changes__line--hunk { color: var(--muted); }
+.publish-changes__patch-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+}
+
+/* Text-style actions, as a card's Details and Select all are drawn. */
+.publish-changes .publish-changes__link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  margin: 0 0 0 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.publish-changes__patch-foot .publish-changes__link,
+.publish-changes .publish-changes__more { margin-left: 0; }
+.publish-changes .publish-changes__link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+@media (any-pointer: coarse) {
+  .publish-changes .publish-changes__link { position: relative; }
+  .publish-changes .publish-changes__link::after { content: ""; position: absolute; inset: -4px; }
+}

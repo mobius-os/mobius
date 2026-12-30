@@ -2,13 +2,12 @@
 // one of the in-page fake backends (*.fixture.jsx), in Chromium.
 import { before, after } from 'node:test'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 
-const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURES = '/src/components/ChatView/__tests__'
 
 /** Serve /shell/ with the fixture `fixtureFor(url)` names, for this file's
@@ -21,8 +20,7 @@ export async function mountedShell(fixtureFor, purpose) {
   before(async () => {
     if (skip) return
     viteCache = await mkdtemp(join(tmpdir(), 'mounted-shell-vite-'))
-    vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'), configLoader: 'runner',
-      server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+    vite = await createPageTestServer(viteCache)
     http = createHttpServer(async (req, res) => {
       if (req.url.startsWith('/shell/')) {
         res.writeHead(200, { 'Content-Type': 'text/html' })

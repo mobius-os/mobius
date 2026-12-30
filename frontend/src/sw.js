@@ -46,7 +46,7 @@ import {
   addPlugins,
 } from 'workbox-precaching'
 import { registerRoute, setCatchHandler } from 'workbox-routing'
-import { LiveShellList } from './sw-shell-lists.js'
+import { LiveShellList, reuseUnchangedList } from './sw-shell-lists.js'
 import { pinnedProxyImageStrategy, trimCachePlugin } from './sw-cache-strategies.js'
 import {
   CacheFirst, StaleWhileRevalidate, NetworkFirst, NetworkOnly,
@@ -603,7 +603,7 @@ registerRoute(
 // ordinary offline list. Keep this before the fallback-capable viewing route.
 registerRoute(
   ({ url, request }) => url.origin === self.location.origin && !isSharedBrowserRequest(request) && requiresLiveShellList(request),
-  new LiveShellList({ cacheName: SHELL_DATA_CACHE }),
+  new LiveShellList({ cacheName: SHELL_DATA_CACHE, plugins: [reuseUnchangedList(SHELL_DATA_CACHE)] }),
 )
 
 // `/api/chats` — same cache bucket as above (one logical
@@ -645,6 +645,7 @@ registerRoute(
     // so there's no load-speed reason to shorten this; the correctness risk
     // wins.
     networkTimeoutSeconds: 5,
+    plugins: [reuseUnchangedList(SHELL_DATA_CACHE)],
   }),
 )
 

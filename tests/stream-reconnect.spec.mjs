@@ -292,7 +292,7 @@ test.describe('Stream reconnection', () => {
     expect(streamRequestCount).toBe(1)
   })
 
-  test('3. Stream completes and the Voice button returns', async ({ page }) => {
+  test('3. Stream completes and Stop goes away', async ({ page }) => {
     await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route => {
       route.fulfill({
         status: 200,
@@ -311,6 +311,7 @@ test.describe('Stream reconnection', () => {
     await send(page, 'hi')
 
     await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toContainText('hello back')
+    await expect(page.locator('[data-chat-surface="painted"] button[aria-label="Stop"]')).toHaveCount(0)
     await expect(page.locator('[data-chat-surface="painted"] button[aria-label="Voice input"]')).toHaveCount(1)
   })
 

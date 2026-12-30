@@ -22,13 +22,12 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from './pageTestServer.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { findChromium } from './chromium.mjs'
 
-const root = resolve(import.meta.dirname, '../../..')
 const FIXTURE = '/src/lib/__tests__/customizationPreview.fixture.jsx'
 let vite, http, browser, viteCache, origin
 
@@ -37,8 +36,7 @@ const { skip, launch } = await findChromium('the mounted Customization test')
 before(async () => {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'customization-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+  vite = await createPageTestServer(viteCache)
   http = createHttpServer(async (req, res) => {
     if (req.url.startsWith('/shell/')) {
       res.writeHead(200, { 'Content-Type': 'text/html' })

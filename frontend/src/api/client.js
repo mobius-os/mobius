@@ -1804,6 +1804,9 @@ export const api = {
   // apps only read status through their own github_connect grant.
   github: {
     status: (options = {}) => apiFetch('/github/status', options),
+    // A set card in a chat (PullSetCard): its record's view, and the owner's Stop.
+    pullSet: id => apiFetch(`/github/pulls/set-approval/${encodeURIComponent(id)}`),
+    stopPullSet: id => apiFetch(`/github/pulls/set-approval/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
     connectStart: (privateRepos, options = {}) => apiFetch('/github/connect/start', {
       ...options, method: 'POST', body: JSON.stringify({ private_repos: !!privateRepos }),
     }),
@@ -1836,8 +1839,8 @@ export const api = {
   },
   settings: {
     get: () => apiFetch('/settings'),
-    providerUsage: (provider) => apiFetch(
-      `/settings/provider-usage/${encodeURIComponent(provider)}`,
+    providerUsage: (provider, { refresh = false } = {}) => apiFetch(
+      `/settings/provider-usage/${encodeURIComponent(provider)}${refresh ? '?refresh=true' : ''}`,
     ),
     setClaudeExtraUsage: (enabled, expectedEnabled) => apiFetch(
       '/settings/provider-usage/claude/extra-usage',
@@ -1975,6 +1978,15 @@ export const api = {
         ...options, method: 'POST', body: JSON.stringify(payload),
       }),
       'Could not confirm this request',
+    ),
+    // One page of one changed file's patch in a publication, read from Git
+    // for the owner alone; 409 owner_grant_changed once the record
+    // the sheet or card pins has changed.
+    publishChanges: async (payload, options = {}) => jsonOrThrow(
+      await apiFetch('/owner-grants/publish-changes', {
+        ...options, method: 'POST', body: JSON.stringify(payload),
+      }),
+      'Could not load the changes',
     ),
   },
   sharedFolders: {

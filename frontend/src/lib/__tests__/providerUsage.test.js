@@ -173,7 +173,7 @@ test('usage freshness renders a verified reading time, stale state, and refresh 
   }))
   assert.match(unavailable, /Could not refresh/)
   assert.doesNotMatch(unavailable, /Time unavailable/)
-  assert.match(settingsView, /onRefresh=\{\(\) => usageQuery\.refetch\(\)\}/)
+  assert.match(settingsView, /onRefresh=\{\(\) => settingsQueries\.providerUsage\.refresh\(queryClient, selectedProvider\)\}/)
   assert.match(settingsView, /const usageQueries = \{ claude: claudeUsageQuery, codex: codexUsageQuery, mobius: mobiusUsageQuery \}/)
 })
 

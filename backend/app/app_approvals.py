@@ -168,10 +168,8 @@ def _spec(app: models.App, binding: str, asked: Any) -> dict[str, Any]:
       isinstance(fact, dict) and set(fact) == {"label", "value"} and isinstance(fact["value"], str)
       for fact in facts):
     raise ApprovalError(f"facts must be at most {MAX_FACTS} objects of a label and a text value")
-  # A value may hold a whole message. Its later lines are marked, so text an
-  # agent wrote into it cannot pass for another fact.
   context = "\n".join([f"Asked by the installed app {app.name} ({app.slug})", *(
-    f"{_line(fact['label'], 'a fact label', MAX_LABEL_CHARS)}: " + "\n│ ".join(fact["value"].splitlines())
+    requests.fact_line(_line(fact['label'], 'a fact label', MAX_LABEL_CHARS), fact["value"])
     for fact in facts)])
   if len(context) > MAX_CONTEXT_CHARS:
     raise ApprovalError(f"facts must be at most {MAX_CONTEXT_CHARS} characters together")

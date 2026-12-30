@@ -12,14 +12,13 @@ import pytest
 from fastapi import HTTPException
 
 from app import contribution_lifecycle as lifecycle
-from app import contribution_lifecycle_engine as engine
 from app import contribution_lifecycle_moves as moves
 from app import github_contributions as gc
 from app.contribution_records import read_record, write_record
 
 NOW = "2026-11-18T10:00:00Z"
 URL = "https://github.com/o/r/pull/7"
-HEAD, OLD = "a" * 40, "b" * 40
+HEAD = "a" * 40
 SHADOW_MODES = [None, "shadow"]
 
 
@@ -336,139 +335,6 @@ def test_an_engine_released_ready_that_github_confirmed_as_draft_goes_back_to_dr
     path, target, gc.ContributionSubmitError("Still a draft.", code="ready_not_applied"), confirmed_draft=True,
   )
   assert done["status"] == "draft" and _states(done)["publication"] == "DRAFT"
-
-
-# Land-stack (legacy, kept working)
-
-
-def _stack_rows(ledger, *statuses):
-  rows = []
-  for index, status in enumerate(statuses):
-    record = _new_pr(status, id=f"s{index}", url=URL, number=7 + index)
-    rows.append({"record": record, "record_path": ledger.put(record)})
-  return rows
-
-
-@pytest.mark.parametrize("mode", SHADOW_MODES)
-def test_a_failed_landing_writes_open_again_and_a_settled_one_writes_merged(ledger, mode):
-  ledger.mode(mode)
-  rows = _stack_rows(ledger, "landing", "landing")
-  failed = gc._mark_stack_land_failure(rows, "Moved.")
-  assert [row["status"] for row in failed] == ["open", "open"]
-  assert failed[0] == {**rows[0]["record"], "status": "open", "last_land_error": "Moved.", "updated_at": NOW}
-  rows = _stack_rows(ledger, "landing", "landing")
-  merged = gc._mark_stack_land_success(rows, target_branch="main", landed_sha=HEAD)
-  assert merged[1] == {**rows[1]["record"], "status": "merged", "merged_at": NOW, "landed_at": NOW,
-                       "last_land_mode": "atomic-fast-forward", "last_land_target_branch": "main",
-                       "last_land_head_sha": HEAD, "updated_at": NOW}
-  assert all("lifecycle" not in row for row in merged + failed)
-
-
-def test_an_engine_landing_keeps_its_own_word_and_ends_merged(ledger):
-  ledger.mode("engine")
-  rows = _stack_rows(ledger, "landing", "landing")
-  failed = gc._mark_stack_land_failure(rows, "Moved.")
-  assert [row["status"] for row in failed] == ["open", "open"]
-  assert _states(failed[0])["publication"] == "OPEN"
-  rows = _stack_rows(ledger, "landing", "landing")
-  merged = gc._mark_stack_land_success(rows, target_branch="main", landed_sha=HEAD)
-  assert [row["status"] for row in merged] == ["merged", "merged"]
-  assert _states(merged[0])["publication"] == "MERGED"
-
-
-def test_a_settled_landing_does_not_claim_its_base_is_the_default_branch(ledger):
-  """The move is built from a journal that names a branch, not from a read of the default one. An unknown
-  base ends MERGED all the same (the tables read it as the default), and the next GitHub read corrects it."""
-  assert moves.land_settled().events[0]["data"] == {"base_is_default": None}
-  ledger.mode("engine")
-  rows = _stack_rows(ledger, "landing", "landing")
-  merged = gc._mark_stack_land_success(rows, target_branch="stack-parent", landed_sha=HEAD)
-  assert [row["status"] for row in merged] == ["merged", "merged"]
-  assert _states(merged[0])["publication"] == "MERGED"
-  read = {"pr": "MERGED", "is_draft": False, "queued": None, "base_is_default": False}
-  seen = engine.observe(lifecycle.TABLES, merged[0]["lifecycle"], read, 1_763_460_000)
-  assert seen["vector"]["regions"]["publication"]["state"] == "MERGED_ELSEWHERE"  # the read that knows says so
-
-
-@pytest.fixture
-def landing(ledger, monkeypatch):
-  monkeypatch.setattr(gc, "_record_paths", ledger.paths)
-  monkeypatch.setattr(gc, "_recheck_submit_app", lambda *args, **kwargs: None)
-
-  def claim(*records: dict):
-    for record in records:
-      ledger.put(record)
-    monkeypatch.setattr(gc, "_validate_stack_records", lambda rows: [
-      {"record": row, "stack": {"base_branch": "main"}} for row in rows])
-    return gc._claim_stack_landing(app_id=7, record_ids=[r["id"] for r in records], db=None, expected_nonce=None)
-
-  return claim
-
-
-def _open(index: int) -> dict:
-  plan = {"action": "pr", "head_sha": HEAD, "base_sha": OLD}
-  return _new_pr("open", id=f"s{index}", url=URL, number=7 + index, plan=plan)
-
-
-@pytest.mark.parametrize("mode", SHADOW_MODES)
-def test_a_landing_claim_writes_landing_with_its_journal_exactly_as_it_always_did(ledger, landing, mode):
-  ledger.mode(mode)
-  rows, how = landing(_open(0), _open(1))
-  assert how == "new"
-  for index, row in enumerate(rows):
-    expected = {**_open(index), "status": "landing", "land_started_at": NOW, "land_target_branch": "main",
-                "land_expected_base_sha": OLD, "land_head_sha": HEAD, "updated_at": NOW}
-    assert row["record"] == expected == read_record(row["record_path"])
-
-
-def test_an_engine_landing_claim_keeps_the_landing_word_over_an_open_publication(ledger, landing):
-  ledger.mode("engine")
-  rows, _ = landing(_open(0), _open(1))
-  assert [row["record"]["status"] for row in rows] == ["landing", "landing"]
-  assert _states(rows[0]["record"])["publication"] == "OPEN"
-
-
-# The stack claim
-
-
-@pytest.fixture
-def stack_claiming(ledger, monkeypatch):
-  monkeypatch.setattr(gc, "_record_paths", ledger.paths)
-  for name in ("_recheck_submit_app", "_assert_publication_approval", "_require_all_clear_review"):
-    monkeypatch.setattr(gc, name, lambda *args, **kwargs: None)
-
-  def claim(*records: dict):
-    for record in records:
-      ledger.put(record)
-    monkeypatch.setattr(gc, "_validate_stack_records", lambda rows, **kwargs: [
-      {"record": row, "stack": {"base_branch": "main"}} for row in rows])
-    return gc._claim_stack_records(app_id=7, record_ids=[r["id"] for r in records], db=None, expected_nonce=None,
-                                   confirmed={r["id"]: r for r in records})
-
-  return claim
-
-
-@pytest.mark.parametrize("mode", SHADOW_MODES)
-def test_a_stack_claim_writes_submitting_for_every_layer_exactly_as_it_always_did(ledger, stack_claiming, mode):
-  ledger.mode(mode)
-  records = [_new_pr(id="s0"), _new_pr(id="s1")]
-  rows = stack_claiming(*records)
-  for row, record in zip(rows, records):
-    expected = {**record, "status": "submitting", "submitter": "contribute-stack-button",
-                "submit_started_at": NOW, "updated_at": NOW}
-    expected["personal_submit_input_sha256"] = gc._personal_publication_input_sha256(expected)
-    assert row["record"] == expected == read_record(row["record_path"])
-
-
-def test_an_engine_stack_claim_that_refuses_one_layer_writes_none(ledger, stack_claiming):
-  ledger.mode("engine")
-  records = [_new_pr(id="s0"), _new_pr(id="s1", last_submit_stage="push_pending")]
-  paths = [ledger.put(record) for record in records]
-  before = [path.read_bytes() for path in paths]
-  with pytest.raises(HTTPException) as raised:
-    stack_claiming(*records)
-  assert raised.value.status_code == 409 and "cannot be sent right now" in raised.value.detail
-  assert [path.read_bytes() for path in paths] == before
 
 
 # The moves of resume, observe and stage, on their own

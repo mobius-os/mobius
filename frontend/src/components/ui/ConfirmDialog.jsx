@@ -3,8 +3,10 @@
    optionally listing in plain words what the action allows (`points`) or
    showing what it would do (`details`). It replaces the browser's confirm box,
    so a confirmation looks like the rest of Möbius. Call it through
-   `confirmDialog` or `chooseDialog` (lib/confirmDialog.js); this file only
-   draws it. Cancel answers undefined. */
+   `confirmDialog` or `chooseDialog` (lib/confirmDialog.js), or, for a question
+   that belongs to one pane, through `usePaneConfirm` (SettingsView), which
+   passes the pane's `layer` from useOverlayHost; this file only draws it.
+   Cancel answers undefined. */
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import Button from './Button.jsx'
@@ -32,7 +34,7 @@ function useKeyboardScrollStop() {
   return { ref, tabIndex: overflows ? 0 : undefined }
 }
 
-export default function ConfirmDialog({ title, message, points, details, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone, choices, onAnswer }) {
+export default function ConfirmDialog({ title, message, points, details, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone, choices, layer = null, onAnswer }) {
   const actions = choices || [{ value: true, label: confirmLabel, tone }]
   const cardRef = useRef(null)
   const cancelRef = useRef(null)
@@ -40,11 +42,11 @@ export default function ConfirmDialog({ title, message, points, details, confirm
   const messageId = useId()
   const bodyScroll = useKeyboardScrollStop()
   const detailsScroll = useKeyboardScrollStop()
-  useDialogFocus({ containerRef: cardRef, initialFocusRef: cancelRef, onClose: () => onAnswer(undefined) })
+  useDialogFocus({ containerRef: cardRef, initialFocusRef: cancelRef, onClose: () => onAnswer(undefined), ...layer?.focus })
   return (
     // A press here is the question's alone: what opened it (the notification
     // tray, say) must not take it as a press outside itself and close.
-    <div className="confirm-dialog__overlay" onPointerDown={event => {
+    <div className={`confirm-dialog__overlay${layer ? ` ${layer.layerClass}` : ''}`} onPointerDown={event => {
       event.stopPropagation()
       if (event.target === event.currentTarget) onAnswer(undefined)
     }}>
