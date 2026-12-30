@@ -1410,7 +1410,7 @@ export default function useNavigation({
     if (single) {
       // The single world's home is an explicit-null slot.
       dispatchWorkspace({ type: 'SET_SINGLE_SCREEN', item: null })
-    } else {
+    } else if (!ws.project) { // Out of a project, the tabs beneath it stay as they are.
       // Builder: FOCUS alone would leave an app active in the pane, so
       // focusedContentRoute keeps projecting canvas and Back is a no-op — the
       // "can't get out of the restored app" trap. Close the active APP tab so the
@@ -1597,7 +1597,7 @@ export default function useNavigation({
       const initialRoute = snapshotRoute()
       const seedHome = initialRoute.view !== 'chat'
       const baseRoute = seedHome
-        ? navRoute('chat', lastChatIdRef.current, null, bootPaneId)
+        ? navRoute('chat', lastChatIdRef.current, null, bootPaneId, { homeSeed: true })
         : initialRoute
       // A reload stays on the same physical shell entry. Replacing it with a
       // fresh base erases its position (and Forward branch) while the browser

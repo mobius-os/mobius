@@ -3,6 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import * as paneModel from '../paneModel.js'
+import * as tabModel from '../tabModel.js'
 import { mountedShell } from '../../ChatView/__tests__/mountedShellHarness.js'
 
 const shell = await mountedShell(() => '../../Shell/__tests__/chatOpen.fixture.jsx', 'the mounted project test')
@@ -144,17 +145,36 @@ test('search opens a chat that joined a project after the project was last open'
   await chatOnScreen(page, 'other')
 })
 
-for (const viewMode of ['single', 'panes']) {
-  test(`Back from a project that Möbius started again in reaches the owner’s own screen (${viewMode})`, { skip }, async t => {
-    const page = await open(t, '&chat=garden-a', { ...SIDE_BY_SIDE, viewMode, layout: 'pA', panes: { pA: { id: 'pA', tabs: [chat('previous')], activeTabKey: 'chat:previous' } } })
+const APP = { kind: 'app', id: '7' }
+const LEFT_WITH = {
+  'Standard': { viewMode: 'single', tabs: [chat('previous')] },
+  'Builder, a chat in front': { viewMode: 'panes', tabs: [chat('previous')] },
+  'Builder, an app in front': { viewMode: 'panes', tabs: [chat('previous'), APP] },
+  'Builder, Projects in front': { viewMode: 'panes', tabs: [chat('previous'), tabModel.projectsTab()] },
+}
+for (const [where, { viewMode, tabs }] of Object.entries(LEFT_WITH)) for (const reloaded of [false, true]) {
+  test(`Back from a project that Möbius started again in${reloaded ? ', then reloaded,' : ''} reaches the owner’s own screen as it was (${where})`, { skip }, async t => {
+    const saved = { pA: { id: 'pA', tabs, activeTabKey: tabModel.tabKey(tabs.at(-1)) } }
+    const page = await open(t, '&app-installed&chat=garden-a', { ...SIDE_BY_SIDE, viewMode, layout: 'pA', panes: saved })
     await chatOnScreen(page, 'garden-a')
     const again = await page.context().newPage()
-    await again.goto(`${shell.origin}/shell/?in-projects`)
+    await again.goto(`${shell.origin}/shell/?in-projects&app-installed`)
     await openProject(again).waitFor({ timeout: 60000 })
+    if (reloaded) {
+      // The address says what the fake backend has; Möbius shortens it.
+      await again.evaluate(() => history.replaceState(history.state, '', '/shell/?in-projects&app-installed'))
+      await again.reload()
+      await openProject(again).waitFor({ timeout: 60000 })
+    }
     await again.goBack()
     await openProject(again).waitFor({ state: 'detached' })
     await again.waitForTimeout(500)
     assert.equal(await openProject(again).count(), 0)
-    if (viewMode === 'panes') await chatOnScreen(again, 'previous')
+    if (viewMode === 'panes') {
+      const left = await again.evaluate(key => JSON.parse(localStorage.getItem(key)), paneModel.STORAGE_KEY)
+      const { tabs: still, activeTabKey } = left.panes.pA
+      assert.deepEqual([left.viewMode, still, activeTabKey], [viewMode, tabs, saved.pA.activeTabKey])
+    }
+    if (tabs.length === 1 && viewMode === 'panes') await chatOnScreen(again, 'previous')
   })
 }
