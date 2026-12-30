@@ -48,7 +48,8 @@ import httpx
 
 from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError
-from app.github_contribution_git import _gh, _git, _git_env, _run_cmd, _server_scratch
+from app.github_contribution_git import _gh, _git
+from app.server_git import _git_env, _run_cmd, _server_scratch
 from app.manifest_identity import RAW_GITHUB_HOST
 from app.storage_io import atomic_write
 
@@ -440,6 +441,7 @@ def publish(
   private: bool = False,
   read_public: PublicReader = _read_public,
   read_tree: TreeReader = _read_tree,
+  before_write: Callable[[], None] | None = None,
 ) -> str:
   """Upload the approved images to ``assets_repo`` and return the commit
   that holds them, proved for a public repository by its anonymous raw URLs.
@@ -448,7 +450,8 @@ def publish(
   it is used again when it still holds the same bytes, so a retried Send
   links the same URLs. Otherwise the images are added on top of the current
   ``ASSETS_BRANCH`` tip (a commit is made only when a file is new or
-  different) and pushed behind that tip.
+  different) and pushed behind that tip. ``before_write`` raises to stop
+  each push the owner's approval no longer covers.
   """
   payloads = [(entry, approved_bytes(record_path, entry)) for entry in entries]
   # The reused commit comes from the app-writable record: only a bare commit
@@ -467,6 +470,7 @@ def publish(
       commit = _publish_from(
         repo, Path(scratch), payloads, assets_repo=assets_repo, branch=branch,
         author=author, remote=remote_url or f"https://github.com/{assets_repo}.git",
+        before_write=before_write,
       )
   except (subprocess.TimeoutExpired, OSError) as exc:
     raise ContributionSubmitError(
@@ -493,6 +497,7 @@ def publish(
 def _publish_from(
   repo: Path, scratch: Path, payloads: list[tuple[dict, bytes]], *,
   assets_repo: str, branch: str, author: tuple[str, str], remote: str,
+  before_write: Callable[[], None] | None = None,
 ) -> str:
   for _ in range(2):
     tip = _remote_tip(repo, remote, assets_repo)
@@ -503,6 +508,8 @@ def _publish_from(
     if commit == tip:
       return commit
     ref = f"refs/heads/{ASSETS_BRANCH}"
+    if before_write is not None:
+      before_write()
     pushed = _git(repo, "push", f"--force-with-lease={ref}:{tip or ''}", remote,
                   f"{commit}:{ref}", check=False)
     if pushed.returncode == 0:

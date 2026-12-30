@@ -220,31 +220,29 @@ test('a glyph larger than its box cannot push the primary action icons off centr
   assert.match(rule, /place-items:\s*center/)
 })
 
-test('transitions into Stop are sequential while Send to Steer stays immediate', () => {
+test('the primary action changes in sequence, and Send to Steer stays an immediate swap', () => {
   const css = stripComments(chatCss)
-  const glyphStackRule = css.match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
-  const staticDirectionalRule = css.match(
-    /\.chat__action-glyphs--send \.chat__action-glyph--send,\s*\.chat__action-glyphs--steer \.chat__action-glyph--steer\s*\{[^}]*\}/,
-  )?.[0] || ''
-  const outgoingStopRule = css.match(
-    /\.chat__action-glyphs--stop :is\(\.chat__action-glyph--send, \.chat__action-glyph--steer\)\s*\{[^}]*\}/,
-  )?.[0] || ''
-  const visibleStopRule = css.match(
+  const motion = css.match(/@media \(prefers-reduced-motion: no-preference\) \{\s*\.chat__action-disc \{[\s\S]*?\n\}/)?.[0] || ''
+  const still = css.replace(motion, '')
+  const visibleStopRule = motion.match(
     /\.chat__action-glyphs--stop \.chat__action-glyph--stop\s*\{[^}]*\}/,
   )?.[0] || ''
+  const visibleDiscRule = motion.match(
+    /:is\(\.chat__action-glyphs--send, \.chat__action-glyphs--steer\) \.chat__action-disc\s*\{[^}]*\}/,
+  )?.[0] || ''
 
-  assert.match(glyphStackRule, /--stop-handoff:\s*0\.1s/,
-    'one timing value should own both halves of the sequential handoff')
-  assert.doesNotMatch(staticDirectionalRule, /transition:/,
-    'Send to Steer should retain its existing immediate icon swap')
-  assert.match(outgoingStopRule, /opacity var\(--stop-handoff\) ease-in/,
-    'the directional glyph should leave before Stop appears')
+  assert.match(motion, /\.chat__action-disc \{[^}]*opacity var\(--stop-handoff\) ease-in,/,
+    'the disc and its glyph leave together')
   assert.match(visibleStopRule, /opacity 0\.12s ease-out var\(--stop-handoff\)/,
-    'Stop should wait for the directional glyph to finish before appearing')
-  assert.match(visibleStopRule, /opacity:\s*1/)
-  assert.match(css,
-    /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.chat__action-glyphs--stop \.chat__action-glyph\s*\{\s*transition:\s*none/,
-    'reduced-motion users should skip the staged handoff')
+    'Stop waits for the disc to finish before appearing')
+  assert.match(motion, /\.chat__action-glyph--stop \{[^}]*opacity var\(--send-handoff\) ease-in,/)
+  assert.match(visibleDiscRule, /opacity 0\.12s ease-out var\(--send-handoff\)/,
+    'Send waits for Stop to finish before appearing')
+  assert.match(still, /\.chat__action-glyphs--steer \.chat__action-glyph--send \{ opacity: 0; \}/)
+  assert.doesNotMatch(motion, /glyphs--steer \.chat__action-glyph/,
+    'Send to Steer swaps the glyph at once inside the shared disc')
+  assert.doesNotMatch(still, /handoff\)/,
+    'reduced-motion users skip the staged handoff')
 })
 
 test('queued row actions are compact and evenly spaced in send · edit · cancel order', () => {
@@ -256,8 +254,8 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   const focusRule = css.match(/\.queued__action:focus-visible\s*\{[^}]*\}/)?.[0] || ''
 
   assert.match(trayRule, /width:\s*100%/,
-    'the flex-item tray must shrink with the composer instead of resolving to its 720px maximum')
-  assert.match(trayRule, /max-width:\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
+    'the flex-item tray must shrink with the composer instead of forcing its maximum width')
+  assert.match(trayRule, /max-width:\s*var\(--chat-footer-width\)/)
   assert.match(rowRule, /gap:\s*0/,
     'even action spacing is owned by the actions, not a row gap')
   assert.match(toggleRule, /margin-right:\s*4px/,
@@ -283,10 +281,12 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(focusRule, /outline:\s*2px solid var\(--accent\)/,
     'keyboard focus rings the hit area')
   assert.match(focusRule, /outline-offset:\s*-2px/, 'inside the clipped card')
-  assert.match(css, /\.queued__steer:not\(:disabled\):hover/,
-    'fast-forward reveals accent emphasis only on interaction')
-  assert.match(css, /\.queued__cancel:not\(:disabled\):hover/,
-    'cancel reveals destructive emphasis only on interaction')
+  const { gated } = splitFinePointerHover(css)
+  const hover = gated.match(/\.queued__action:not\(:disabled\):hover[^{]*\{([^}]*)\}/)?.[1] || ''
+  assert.match(hover, /color:\s*var\(--text\)/)
+  assert.doesNotMatch(hover, /background/, 'the row supplies the hover surface')
+  assert.doesNotMatch(gated, /\.queued__(steer|edit|cancel):not\(:disabled\):hover/,
+    'the three icons share neutral hover feedback')
 
   // Icons present and ordered send (steer) · edit · cancel in the DOM.
   assert.match(queuedMessages, /className="queued__action queued__steer"/)
@@ -380,7 +380,8 @@ test('Customization: Large text and Wide chat scale the existing lengths, never 
   // The composer never drops under the 16px iOS no-zoom size: the scale only grows it.
   assert.match(chatCss, /\.chat__input \{[^}]*font-size: calc\(16px \* var\(--m-chat-text-scale, 1\)\)/)
   assert.match(chatCss, /\.chat__list \{[^}]*max-width: calc\(768px \* var\(--m-chat-width-scale, 1\)\)/)
-  assert.match(chatCss, /\.chat__form \{[^}]*max-width: calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
+  assert.match(chatCss, /--chat-footer-width: calc\(832px \* var\(--m-chat-width-scale, 1\)\)/)
+  assert.match(chatCss, /\.chat__form \{[^}]*max-width: var\(--chat-footer-width\)/)
 })
 
 test('an armed ✓ lights up in the × footprint without a box, under a pointer too', () => {

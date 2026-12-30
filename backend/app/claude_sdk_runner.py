@@ -19,10 +19,13 @@ Design choices:
 - Steering uses the CLI's native input queue. Root user replays acknowledge
   consumption; a ResultMessage may precede queued input, so the runner drains
   every admitted message before ending the Möbius turn. A person's message
-  goes in with priority `now` while Claude is only thinking or writing: the CLI
-  drops the unfinished block, ends that phase with an aborted result and reads
-  the message at once. It never cuts a running tool (`_ResponseProgress`);
-  everything else goes in with priority `next`, read at the next step.
+  goes in with priority `now` and a human origin, so the CLI reads it at once:
+  it drops a block Claude is still writing or a web call, and moves running
+  commands and app tools to the background, where they finish. It is held only
+  while something runs that the CLI would stop instead (`_ResponseProgress`).
+  The turn stays open until the moved work has reported back
+  (`NativeContinuationTracker.keep_moved_work`). Everything else goes in with
+  priority `next`, read at the next step.
   Only Stop and owner-card termination interrupt the connected client.
 - `system_prompt` is passed on EVERY turn, not just the first. The
   installed SDK transport
@@ -64,6 +67,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -74,7 +78,7 @@ import shutil
 import tempfile
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -97,12 +101,13 @@ from claude_agent_sdk.types import (
   ResultMessage,
   StreamEvent,
   SystemMessage,
+  TaskStartedMessage,
   ToolResultBlock,
   ToolUseBlock,
   UserMessage,
 )
 
-from app import activity, answer_check, claude_warm, generated_files, settled, tracing
+from app import activity, answer_check, chat_steering, claude_warm, generated_files, settled, tracing
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.claude_events import (
   NativeContinuationTracker,
@@ -223,7 +228,8 @@ Keep replies proportionate: lead with the result and skip preamble. Match length
 
 Bash background tasks are local to this running turn. Their native receipt's
 "You will be notified" promise does not survive ending this turn or a restart,
-and a running background command never keeps the turn open. Run work that
+and a command you started in the background never keeps the turn open (one that
+a person's message moved there does). Run work that
 finishes within the Bash timeout in the foreground. To join longer work in
 this turn, start it so it records its own exit
 (`cmd > "$TMPDIR/job.log" 2>&1; echo $? > "$TMPDIR/job.exit"`), then wait in
@@ -238,11 +244,15 @@ so never wait on them.
 
 # Interruptions in Möbius
 
-Messages arriving mid-turn join at the next model-response/tool boundary;
-they do not interrupt running work. A person's message can cut short what you
-were still thinking or writing: a tool call you had not finished writing never
-ran, so write it again if it is still needed. Stop and restart can
-interrupt work.
+A person's message reaches you at once. It cuts short what you were still
+thinking or writing: a tool call you had not finished writing never ran, so
+write it again if it is still needed. A web search or page fetch it stopped is
+safe to repeat. A running command or app tool instead moves to the background
+and keeps running: never start it again. Answer the message and carry on with
+work that does not need its result; this turn stays open and the result
+arrives here by itself, even if you have finished replying. Stop it only when
+the message makes it unwanted. Other messages join at your next step. Stop and
+restart can interrupt work.
 Follow the stated reason for an interruption rather than inferring that
 the owner rejected a particular tool call.
 """
@@ -725,7 +735,7 @@ def _sdk_hooks(callbacks, *, turn_identity: bool) -> dict[str, list[HookMatcher]
     hooks=[callbacks.before_card],
   ), HookMatcher(
     matcher=_PLATFORM_WRITE_TOOLS, hooks=[callbacks.before_platform_write],
-  ), HookMatcher(matcher="^mcp__.+$", hooks=[callbacks.before_app_tool])]
+  ), HookMatcher(matcher="^(Bash|mcp__.+)$", hooks=[callbacks.before_movable_tool])]
   if turn_identity:
     # Without its identity a call must not run at all, never as nobody.
     before_tool.insert(0, HookMatcher(
@@ -1053,44 +1063,104 @@ def fork_rejected(result: RunnerResult) -> bool:
   )
 
 
-# Tools whose half-written call a person's message may cut. Their input is what
-# takes long to write (a file, a script), and the CLI lets a command that has
-# just started finish. It cancels an app tool mid-call, its outcome unknown, so
-# every other call is protected from the moment it begins, and app tools also
-# ask before they start (`ActiveClaudeClient.admit_app_tool`).
-_CUTTABLE_DRAFT_TOOLS = frozenset({"Bash", "Edit", "NotebookEdit", "Write"})
+# A person's message stops these: they only read, and Claude can ask again.
+_CLAUDE_WEB_TOOLS = frozenset({"WebFetch", "WebSearch"})
 
 
-# How long an app tool waits for a message already on its way to Claude. Reading
-# it takes well under a second, and ends the response that asked for the tool.
+# How long a tool about to start waits for a message already on its way to
+# Claude. Reading it ends the response that asked for the tool.
 _STEER_BEFORE_TOOL_SECONDS = 3.0
+
+
+def _user_message(text: str, **extra: Any) -> dict[str, Any]:
+  """A message whose text Claude Code delivers exactly as written.
+
+  Chat text is data, not a Claude Code command line, so native @file and
+  /command shortcuts are deliberately unavailable in Möbius chats.
+  """
+  return {
+    "type": "user",
+    "message": {"role": "user", "content": text},
+    "parent_tool_use_id": None,
+    "client_composed": True,
+    **extra,
+  }
+
+
+def _names_claude_code_mention(mention: str, cwd: str) -> bool:
+  """Whether the CLI would act on ``@mention``: attach a file or folder that
+  exists, or read it as a quoted name, an agent or a `server:resource`.
+
+  The CLI drops a line range (`#L2`) and the punctuation around a path, so
+  every shorter name that leaves counts too. One that would take many lookups
+  counts without them: this runs on the event loop."""
+  if mention.startswith(('"', "agent-")) or ":" in mention or len(mention) > 4096:
+    return True
+  whole = mention.replace("\\ ", " ")
+  for name in {whole, whole.split("#", 1)[0]}:
+    for _ in range(16):
+      if not name:
+        break
+      if os.path.exists(os.path.join(cwd, os.path.expanduser(name))):
+        return True
+      if name[-1].isalnum() or name[-1] == "_":
+        break
+      name = name[:-1]
+    else:
+      return True
+  return False
+
+
+def _person_message(text: str, *, cwd: str, **extra: Any) -> dict[str, Any]:
+  """A person's message that moves running work to the background.
+
+  The CLI does that only for a human origin, and stops the work instead when
+  the message is marked `client_composed`. Without that mark it would act on
+  @file and a leading /command, so an invisible word joiner keeps both plain.
+  Any other @ (`npm install @types/node`) stays untouched: the agent could copy
+  the joiner into a command. Past 100 of them, none is looked up.
+  """
+  seen = itertools.count(1)
+  literal = re.sub(
+    r"(?<!\S)@((?:[^\s\\]|\\ )+)|\A/",
+    lambda found: (
+      "\u2060" if found[1] is None or next(seen) > 100
+      or _names_claude_code_mention(found[1], cwd) else ""
+    ) + found[0],
+    text,
+  )
+  message = _user_message(literal, origin={"kind": "human"}, **extra)
+  del message["client_composed"]
+  return message
+
+
+async def _one_message(message: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+  """The SDK's streamed form, the only one that carries a message's own fields."""
+  yield message
 
 
 class _ResponseProgress:
   """What Claude is doing now, read from the root messages it streams.
 
-  Decides how a person's message goes in: `now` cuts the current response,
-  `next` waits for the running tools, and None means neither is right yet
-  (tools run while the same response is still being written, so `next` would
-  wait for all of it, or the context is being compacted).
+  Decides when a person's message may go in with priority `now`. The CLI then
+  moves running work to the background, with two exceptions it stops instead:
+  a command it has not yet registered as a task (about its first five
+  seconds), and its own quick file tools. A message waits for those to finish
+  or become movable. It also waits for a compaction, and for a tool whose
+  result ends the turn.
   """
 
   def __init__(self) -> None:
-    self._streaming = False
-    self._protected_draft = False
-    self._running_tools: set[str] = set()
-    # App tools admitted by their PreToolUse hook. It arrives ahead of messages
+    self._running_tools: dict[str, ToolUseBlock] = {}
+    # Tools admitted by their PreToolUse hook. It arrives ahead of messages
     # still buffered, so only the tool's own result clears one.
-    self._started_app_tools: set[str] = set()
-    # Those whose call has not been read yet: the stream is being read late, so
-    # whether the response is still being written is unknown.
-    self._unread_app_tools: set[str] = set()
+    self._started_tools: dict[str, ToolUseBlock] = {}
+    # Commands the CLI has registered as tasks, so it can move them.
+    self._movable_commands: set[str] = set()
     self._compacting = False
 
-  def app_tool_started(self, tool_use_id: str) -> None:
-    self._started_app_tools.add(tool_use_id)
-    if tool_use_id not in self._running_tools:
-      self._unread_app_tools.add(tool_use_id)
+  def tool_started(self, call: ToolUseBlock) -> None:
+    self._started_tools[call.id] = call
 
   def compaction_started(self) -> None:
     self._compacting = True
@@ -1099,53 +1169,50 @@ class _ResponseProgress:
     if not is_root_conversation_message(message):
       return
     if isinstance(message, StreamEvent):
-      event = message.event
-      kind = event.get("type")
-      if kind == "message_start":
+      if message.event.get("type") == "message_start":
         self._compacting = False
-        self._streaming = True
-        self._protected_draft = False
-      elif kind == "message_stop":
-        self._streaming = False
-        self._protected_draft = False
-      elif kind == "content_block_start":
-        block = event.get("content_block") or {}
-        self._protected_draft = (
-          block.get("type") == "tool_use"
-          and block.get("name") not in _CUTTABLE_DRAFT_TOOLS
-        )
-      elif kind == "content_block_stop":
-        # The finished call arrived just before this, as an AssistantMessage.
-        self._protected_draft = False
     elif isinstance(message, AssistantMessage):
-      calls = {
-        block.id for block in message.content if isinstance(block, ToolUseBlock)
-      }
-      self._running_tools |= calls
-      self._unread_app_tools -= calls
+      for block in message.content:
+        if isinstance(block, ToolUseBlock):
+          self._running_tools[block.id] = block
+    elif isinstance(message, TaskStartedMessage):
+      if message.tool_use_id:
+        self._movable_commands.add(message.tool_use_id)
     elif isinstance(message, UserMessage):
       if isinstance(message.content, list):
-        finished = {
-          block.tool_use_id for block in message.content
-          if isinstance(block, ToolResultBlock)
-        }
-        self._running_tools -= finished
-        self._started_app_tools -= finished
-        self._unread_app_tools -= finished
+        for block in message.content:
+          if isinstance(block, ToolResultBlock):
+            self._running_tools.pop(block.tool_use_id, None)
+            self._started_tools.pop(block.tool_use_id, None)
+            self._movable_commands.discard(block.tool_use_id)
     elif isinstance(message, ResultMessage):
-      self._streaming = self._protected_draft = self._compacting = False
+      self._compacting = False
       self._running_tools.clear()
-      # A held message always goes in after a result, so none is stranded.
-      self._unread_app_tools.clear()
+      self._started_tools.clear()
+      self._movable_commands.clear()
     elif getattr(message, "subtype", None) == "compact_boundary":
       self._compacting = False
 
-  def person_priority(self) -> Literal["now", "next"] | None:
-    if self._compacting or self._protected_draft or self._unread_app_tools:
-      return None
-    if not self._running_tools and not self._started_app_tools:
-      return "now"
-    return None if self._streaming else "next"
+  def running_tools(self) -> dict[str, ToolUseBlock]:
+    return {**self._running_tools, **self._started_tools}
+
+  def takes_person_message(self) -> bool:
+    """Whether a `now` message would stop nothing that is running."""
+    return not self._compacting and all(
+      self._steps_aside(call) for call in self.running_tools().values()
+    )
+
+  def _steps_aside(self, call: ToolUseBlock) -> bool:
+    if call.name == "Bash":
+      # One started in the background returns at once, and must not hold the
+      # turn open as moved work does.
+      return (
+        call.id in self._movable_commands
+        and not (call.input or {}).get("run_in_background")
+      )
+    if call.name in _CLAUDE_TURN_END_TOOLS:
+      return False
+    return call.name.startswith("mcp__") or call.name in _CLAUDE_WEB_TOOLS
 
 
 @dataclass
@@ -1185,8 +1252,10 @@ class ActiveClaudeClient:
   def __init__(
     self, client: ClaudeSDKClient, chat_id: str, run_marker: str | None = None,
     *, sink=None, run_generation: int | None = None, model: str | None = None,
+    cwd: str = "",
   ):
     self.chat_id = chat_id
+    self._cwd = cwd
     self.model = model
     self.kind = RunnerKind.CLAUDE_SDK
     self._client = client
@@ -1211,6 +1280,8 @@ class ActiveClaudeClient:
     self._steers: dict[str, _ClaudeSteer] = {}
     self._steer_cids: set[str] = set()
     self.progress = _ResponseProgress()
+    # Set by the runner once the turn's prompt is on the wire.
+    self.native_work: NativeContinuationTracker | None = None
     self._send_lock = asyncio.Lock()
     self._send_tasks: set[asyncio.Task] = set()
     self._finished: asyncio.Future[None] = (
@@ -1239,6 +1310,9 @@ class ActiveClaudeClient:
     """The initial query is on the wire; steers can no longer overtake it."""
     self._ready = True
 
+  def offer_waiting_answers(self) -> None:
+    self._send_tasks.add(asyncio.create_task(chat_steering.offer_waiting_answers(self.chat_id)))
+
   async def steer(
     self,
     text: str,
@@ -1250,7 +1324,7 @@ class ActiveClaudeClient:
     Writing stdin is not a consumption receipt. The durable rows remain in
     the pending queue until Claude replays this UUID into its root context.
     No interrupt, duplicate requery, or inferred delivery at a terminal.
-    A person's message may be held until it can go in without cutting a tool.
+    A person's message may be held until it can go in without stopping a tool.
     """
     if not self.is_steerable:
       return False
@@ -1265,7 +1339,7 @@ class ActiveClaudeClient:
       # replaying accepted text. Leave the whole new admission queued.
       return False
     self._steer_cids.update(cids)
-    from_person = any(not row.get("hidden") for row in rows)
+    from_person = chat_steering.from_person(rows)
     attempt = _ClaudeSteer(
       uuid=str(uuid4()),
       text=_steer_redirect_message([text], from_person=from_person),
@@ -1285,16 +1359,15 @@ class ActiveClaudeClient:
     self._send_tasks.add(asyncio.create_task(self._send_steer(attempt)))
 
   def _send_held_steers(self) -> None:
-    priority = self.progress.person_priority()
-    if priority is None:
+    if not self.progress.takes_person_message():
       return
     for attempt in self._steers.values():
       if attempt.priority is None:
-        attempt.priority = priority
+        attempt.priority = "now"
         self._start_send(attempt)
 
   def observe(self, message: Any) -> None:
-    """Follow Claude's progress; send held messages once that cuts no tool."""
+    """Follow Claude's progress; send held messages once that stops no tool."""
     self.progress.observe(message)
     self._send_held_steers()
 
@@ -1313,12 +1386,19 @@ class ActiveClaudeClient:
       )
     )
 
-  async def admit_app_tool(self, tool_use_id: str) -> bool:
-    """Whether an app tool may start; asked just before it would.
+  def follow_folder(self, hook_input: dict[str, Any]) -> None:
+    """Note where the CLI is now: it looks there for a file a message names,
+    and its commands can move it, also before a reused process's next turn."""
+    if not hook_input.get("agent_id"):
+      self._cwd = hook_input.get("cwd") or self._cwd
+
+  async def admit_tool(self, call: ToolUseBlock) -> bool:
+    """Whether a command or app tool may start; asked just before it would.
 
     What Claude streams can be read late, so this is what guarantees that a
-    `now` message never cancels an app tool mid-call: the tool either counts as
-    running before such a message is sent, or has not started when one arrives.
+    `now` message never stops a command that has just begun: it either counts
+    as running before such a message is sent, or has not started when one
+    arrives.
     """
     try:
       async with asyncio.timeout(_STEER_BEFORE_TOOL_SECONDS):
@@ -1329,7 +1409,7 @@ class ActiveClaudeClient:
           await on_its_way[0].settled.wait()
     except TimeoutError:
       return False
-    self.progress.app_tool_started(tool_use_id)
+    self.progress.tool_started(call)
     return True
 
   def _reject_steer(self, attempt: _ClaudeSteer) -> None:
@@ -1355,15 +1435,6 @@ class ActiveClaudeClient:
 
   async def _send_steer(self, attempt: _ClaudeSteer) -> None:
     write_started = False
-    async def prompt():
-      yield {
-        "type": "user",
-        "uuid": attempt.uuid,
-        "priority": attempt.priority,
-        "message": {"role": "user", "content": attempt.text},
-        "parent_tool_use_id": None,
-      }
-
     try:
       async with self._send_lock:
         if not self.is_steerable:
@@ -1371,11 +1442,18 @@ class ActiveClaudeClient:
           return
         if attempt.from_person:
           # A tool may have started since it was admitted: hold it again.
-          attempt.priority = self.progress.person_priority()
-          if attempt.priority is None:
+          if not self.progress.takes_person_message():
+            attempt.priority = None
             return
+          attempt.priority = "now"
+          if self.native_work is not None:
+            self.native_work.keep_moved_work(self.progress.running_tools())
         write_started = attempt.sent = True
-        await self._client.query(prompt())
+        fields = {"uuid": attempt.uuid, "priority": attempt.priority}
+        await self._client.query(_one_message(
+          _person_message(attempt.text, cwd=self._cwd, **fields)
+          if attempt.from_person else _user_message(attempt.text, **fields)
+        ))
     except asyncio.CancelledError:
       self._native_queue_needs_cancel |= write_started
       self._reject_steer(attempt)
@@ -2434,7 +2512,7 @@ async def run_claude_sdk_turn(
       _answer_check_forget_card_hold()
     return {"continue_": True}
 
-  async def message_before_app_tool_hook(
+  async def message_before_tool_hook(
     hook_input: dict[str, Any],
     tool_use_id: str | None,
     context: dict[str, Any],
@@ -2443,7 +2521,9 @@ async def run_claude_sdk_turn(
     tool_use_id = hook_input.get("tool_use_id") or tool_use_id
     if (
       active_client is None or not tool_use_id or hook_input.get("agent_id")
-      or await active_client.admit_app_tool(tool_use_id)
+      or await active_client.admit_tool(ToolUseBlock(
+        tool_use_id, hook_input.get("tool_name") or "", hook_input.get("tool_input") or {},
+      ))
     ):
       return {"continue_": True}
     return {"continue_": True, "hookSpecificOutput": {
@@ -2501,6 +2581,8 @@ async def run_claude_sdk_turn(
     context: dict[str, Any],
   ) -> dict[str, Any]:
     tool_name = hook_input.get("tool_name")
+    if active_client is not None:
+      active_client.follow_folder(hook_input)
     if run_policy is None:
       # Skill files load by Read (see `observe_skill_file_read`).
       observe_skill_file_read(
@@ -2524,9 +2606,11 @@ async def run_claude_sdk_turn(
 
   async def queued_prompt_hook(hook_input, tool_use_id, context):
     """A queued prompt cannot start new work after Stop or a turn-ending receipt."""
-    del hook_input, tool_use_id, context
-    if active_client is not None and not active_client.accepts_native_prompt:
-      return {"continue_": False, "stopReason": "This Möbius turn has ended."}
+    del tool_use_id, context
+    if active_client is not None:
+      active_client.follow_folder(hook_input)
+      if not active_client.accepts_native_prompt:
+        return {"continue_": False, "stopReason": "This Möbius turn has ended."}
     return {"continue_": True}
 
   async def _run_once(turn_files: ExitStack, *, allow_reuse: bool) -> RunnerResult:
@@ -2558,7 +2642,7 @@ async def run_claude_sdk_turn(
       user_prompt_submit=queued_prompt_hook,
       before_card=visible_answer_before_card_hook,
       before_platform_write=platform_write_hook(chat_id),
-      before_app_tool=message_before_app_tool_hook,
+      before_movable_tool=message_before_tool_hook,
       after_tool=after_tool_hook,
       after_card_failure=card_call_failed_hook,
       precompact=precompact_hook,
@@ -2607,11 +2691,6 @@ async def run_claude_sdk_turn(
       "setting_sources": claude_setting_sources(skills_enabled and app_room is None),
       "include_partial_messages": True,
       "max_buffer_size": _CLAUDE_SDK_MAX_BUFFER_SIZE,
-      # Chat text is data, not a Claude Code command line: the SDK marks each
-      # outgoing user message client-composed, including resumed turns and
-      # internally queued steering. Native @file and /command shortcuts are
-      # deliberately unavailable in Möbius chats.
-      "verbatim_prompts": True,
       # can_use_tool owns permission decisions. Pin the mode: newer bundled
       # CLIs start in auto mode when none is given, whose classifier then
       # judges (and can block) tool calls before this callback runs.
@@ -2790,7 +2869,7 @@ async def run_claude_sdk_turn(
     active_client = ActiveClaudeClient(
       client, chat_id=chat_id, run_marker=base_env.get(RUN_MARKER_ENV), sink=bc,
       run_generation=run_generation,
-      model=_model,
+      model=_model, cwd=cwd,
     )
     if reused:
       # Known already: a Stop during the control-tools check can end it.
@@ -2912,8 +2991,10 @@ async def run_claude_sdk_turn(
         # normal teardown, without a model request.
         log.info("Claude turn superseded before its prompt chat_id=%s", chat_id)
         return prompt_not_sent_result(current_session_id)
-      await client.query(turn_message)
+      await client.query(_one_message(_user_message(turn_message)))
       active_client.mark_ready()
+      # Answers given while this turn was starting.
+      active_client.offer_waiting_answers()
       # Startup timing: from the query to Claude's first message of any kind,
       # and to its first model output (stream or assistant message).
       first_message_span = tracing.start_span("claude.wait_first_message")
@@ -2924,6 +3005,7 @@ async def run_claude_sdk_turn(
       # continuation boundary across provider responses so neither ordering is
       # reaped before Claude's parent reacts.
       native_work = NativeContinuationTracker()
+      active_client.native_work = native_work
       # Root AssistantMessage usage is per model call, unlike the terminal
       # ResultMessage aggregate. Keep the latest call across retries, steers,
       # and native background follow-ups so context occupancy stays exact.

@@ -191,7 +191,7 @@ export function useRecentsByDate(entries, activeChatId, key = COLLAPSED_RECENTS_
     if (!grouped) return
     const chatId = activeChatId == null ? null : String(activeChatId)
     const group = chatId && recentsDateGroupContaining(entries, recentAt, ({ kind, item }) => (
-      kind === 'chat' && String(item.id) === chatId
+      kind !== 'app' && String(item.id) === chatId
     ), localDay)
     if (!group) {
       // No chat of this list is open, so opening one is a new arrival.

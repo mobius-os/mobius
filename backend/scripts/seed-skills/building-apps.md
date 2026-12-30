@@ -1583,9 +1583,19 @@ await publicWrite(...) // the same request as always
 
 The action ids are `merge`, `open_for_review`, `back_to_draft`, `close`,
 `ask_rereview`, `ask_approval`, `verdict` and `repair` (scope `{run_id}`),
-`follow` (scope `{record_id}`), `respond_post`, and `connection` (body
-`{connection}`, for an optional connection; always required, with or
-without `owner_confirm`). The shell draws its own sheet outside your frame, and the server
+`follow` (scope `{record_id}`), `respond_post`, `publish` (scope
+`{record_id}`: a send, Ready or update of a pull request under the owner's
+account), `assign_review`, `connection` (body `{connection}`, for an
+optional connection), and `store` (publishing in the Store and every
+private-share change, for an app holding `manage_apps` and `github_access`;
+always required, and advertised as `capabilities.store_confirm` in
+`GET /api/community/github-status`). A `store` body is `{operation, ...}`
+with exactly that operation's fields: `publish` `{app_id, repository_name}`,
+`list` `{revision}` (the whole body the listing request sends), `withdraw`
+`{listing_id}` (the listing's Store id), `share` `{app_id}` and optionally
+`repository_name` and `login` (the person it also invites), `invite` and
+`remove` `{app_id, login}`, `stop` `{app_id}`, `accept` and `decline`
+`{invite_id}`, and `leave` `{repository}`. The shell draws its own sheet outside your frame, and the server
 writes its words from what it knows, so pass identifiers, never text for the
 owner to read. The promise resolves `true` once the owner tapped Confirm,
 `false` if they cancelled or the frame was hidden, and rejects with the
@@ -1601,19 +1611,16 @@ to your app and that exact request, and one request spends it: send the request
 as you normally would. A request the route then refuses has already spent it,
 so the owner confirms again.
 
-Enforcement is your choice, per app. An app that declares
-`"owner_confirm": true` in `mobius.json` (a top-level boolean, beside
-`embeds_agent`) is refused `403 owner_grant_required` at the guarded routes
-unless a matching grant exists: Merge, the five status changes, a verdict
-decision and a repair decision. An app without it is not refused. The platform
-reads the declaration from the installed manifest, so it changes only when the
-owner installs or updates a version of your app that carries it. Declaring it
-adds no permission row to the owner's first-open consent and cannot make an
-installed app wait for approval when it updates. Declare it only in a version
-that asks the shell before every one of those taps. No manifest permission is
-needed to ask. For GitHub review and merge flows the platform advertises
-support as `owner_confirm: true` in the `capabilities` of the review-presets
-response; use the sheet when both that key and the function above are present.
+Every app token is refused `403 owner_grant_required` at a guarded route unless
+a matching grant exists, whatever its manifest declares; only the owner's own
+session needs none. No manifest permission is needed to ask, and asking adds no
+permission row to the owner's first-open consent. For GitHub review and merge
+flows the platform advertises support as `owner_confirm: true` in the
+`capabilities` of the review-presets response, and `publish_confirm: true` once
+sending, Ready, updating and assigning need the sheet; use the sheet when that
+key and the function above are present. An app version that cannot work without
+publishing confirmation can list `publish_confirm` in its manifest's `requires`,
+so an older Möbius refuses it instead of installing it.
 
 ## Using one of the owner's devices — `permissions.use_devices`
 

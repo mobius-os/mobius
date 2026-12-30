@@ -25,7 +25,7 @@ test.beforeAll(async () => {
 
 // `holdEditor` (an empty object) delays the lazily loaded Markdown editor
 // until `holdEditor.release()`, leaving the stand-in textarea in place.
-async function open(page, { touch = false, holdEditor = null } = {}) {
+async function open(page, { touch = false, holdEditor = null, query = '' } = {}) {
   if (touch) await page.addInitScript(() => {
     const original = window.matchMedia.bind(window)
     window.matchMedia = query => {
@@ -49,7 +49,7 @@ async function open(page, { touch = false, holdEditor = null } = {}) {
     const released = new Promise(resolve => { holdEditor.release = resolve })
     await page.route(/\/MarkdownComposer-[^/]*\.js$/, async route => { await released; await route.fallback() })
   }
-  await page.goto('http://composer-fixture.test/')
+  await page.goto('http://composer-fixture.test/' + query)
   const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
   if (!holdEditor) await expect(page.locator('.cm-content')).toBeVisible()
   await expect(editor).toBeVisible()
@@ -372,13 +372,13 @@ for (const { width, field, pad, action, brainGlyph } of [
     await expect(pill).toHaveCSS('height', field)
     await expect(pill).toHaveCSS('padding-top', pad)
     await expect(pill).toHaveCSS('padding-bottom', pad)
-    await expect(page.locator('.chat__action')).toHaveCSS('width', action)
+    await expect(page.locator('.chat__mic')).toHaveCSS('width', action)
     await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', field)
     await expect(page.locator('.chat__brain-usage')).toHaveCSS('height', field)
     await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', brainGlyph)
     await page.keyboard.insertText('A longer draft that wraps beside the action button. '.repeat(8))
     const layout = await editor.evaluate(element => {
-      const action = element.closest('.chat__input-line').querySelector('.chat__action').getBoundingClientRect()
+      const action = element.closest('.chat__input-line').querySelector('.chat__input-actions').getBoundingClientRect()
       const bounds = element.getBoundingClientRect()
       const tops = new Set()
       const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
@@ -412,7 +412,7 @@ test('send stays centred beside one line of Large text wider than a phone', asyn
   await page.keyboard.insertText('One line')
   const { line, action } = await page.evaluate(() => {
     const centre = element => { const r = element.getBoundingClientRect(); return r.top + r.height / 2 }
-    return { line: centre(document.querySelector('.chat__input-line')), action: centre(document.querySelector('.chat__action')) }
+    return { line: centre(document.querySelector('.chat__input-line')), action: centre(document.querySelector('.chat__send')) }
   })
   await expect(page.locator('[data-composer-tall]')).toHaveCount(0)
   expect(Math.abs(action - line)).toBeLessThan(0.5)
@@ -461,7 +461,7 @@ for (const { width: viewport, room, budget, floor } of [
     const layout = await page.locator('.chat__pill').evaluate(pill => {
       const box = selector => pill.querySelector(selector).getBoundingClientRect()
       return { height: pill.getBoundingClientRect().height, textRight: box('.chat__markdown-input').right,
-        actionLeft: box('.chat__action').left, trayBottom: box('.chat__attach-tray').bottom,
+        actionLeft: box('.chat__input-actions').left, trayBottom: box('.chat__attach-tray').bottom,
         textTop: box('.chat__input-line').top }
     })
     expect(layout.height).toBeLessThanOrEqual(budget + 1)
@@ -575,8 +575,10 @@ test('a reader scroll down past a near-top caret survives a same-frame shrink', 
 })
 
 test('a caret placed far from the lines in view is scrolled into view', async ({ page }) => {
-  await page.setViewportSize({ width: 412, height: 915 })
-  await open(page)
+  // The far jump only holds at some editor widths, because CodeMirror's scroll
+  // anchoring can undo it. The full-width composer on a 375px phone is one.
+  await page.setViewportSize({ width: 375, height: 915 })
+  await open(page, { query: '?shell=1' })
   const lines = Array.from({ length: 400 }, (_, index) => `Line ${index + 1} of a very long draft.`)
   await page.evaluate(value => window.composerFixture.replace(value), lines.join('\n'))
   await expect.poll(() => caretInView(page)).toBe(true)

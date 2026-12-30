@@ -393,3 +393,33 @@ async def test_a_delivery_that_never_finishes_ends_and_may_have_landed(monkeypat
   assert asked == ["slow.example", "slow.example", "old.example"]
   assert sent.delivered_to is None and sent.in_flight is None
   assert sent.unconfirmed == "slow.example" and sent.may_have_landed
+
+
+# -- Where a received chat sits in the owner's own list ----------------------
+
+def test_a_chat_received_before_the_column_keeps_its_place(tmp_path):
+  from sqlalchemy import create_engine, inspect, text
+
+  from app.schema_migrations import _add_received_chat_last_wrote
+  eng = create_engine(f"sqlite:///{tmp_path}/old.db")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE received_chat_invites (id VARCHAR(64) PRIMARY KEY, responded_at DATETIME)"))
+    conn.execute(text("INSERT INTO received_chat_invites VALUES ('i-1', '2026-12-01 10:00:00')"))
+  _add_received_chat_last_wrote(eng)
+  _add_received_chat_last_wrote(eng)
+  assert "last_wrote_at" in {c["name"] for c in inspect(eng).get_columns("received_chat_invites")}
+  with eng.connect() as conn:
+    assert conn.execute(text("SELECT id, last_wrote_at FROM received_chat_invites")).all() == [("i-1", None)]
+
+
+@pytest.mark.parametrize("path,status,moves", [
+  (f"chats/{CHAT}/messages", 202, True),
+  (f"chats/{CHAT}/input-requests/answers", 202, True),
+  (f"chats/{CHAT}/messages", 409, False),
+  (f"chats/{CHAT}/uploads", 200, False),
+])
+def test_only_what_the_owner_sent_moves_a_received_chat(client, root, host, db, path, status, moves):
+  host["status"] = status
+  assert client.post(f"{root}/{path}", json={"content": "hi"}).status_code == status
+  db.expire_all()
+  assert (db.query(models.ReceivedChatInvite).one().last_wrote_at is not None) is moves

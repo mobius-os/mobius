@@ -1,6 +1,6 @@
 // Mounted contract for a submitted approval that waits: given while another
-// turn runs, it is only in the chat's queue until its own turn starts, which
-// can take many minutes. From Submit's press until that turn runs it is one
+// turn runs, it is only in the chat's queue until that turn takes it, or until
+// its own turn starts, which can take many minutes. From Submit's press on it is one
 // card, at one place and one size, whatever is read again meanwhile. The real
 // App runs against ownerBlockRestart.fixture.jsx, and every frame is read.
 import { test } from 'node:test'
@@ -68,6 +68,9 @@ test('an approval that is waiting is still there after going to another chat and
     await pick(page)
     await page.evaluate(() => { window.turn.start('later-1') })
     await settled(page)
+    await page.evaluate(() => window.turn.text('Checking the links meanwhile. '))
+    await has(page, 'Checking the links meanwhile')
+    await settled(page)
     await watch(page)
     await submit(page)
     await page.waitForFunction(() => window.server.state.queued.length === 1)
@@ -121,8 +124,58 @@ for (const size of SIZES) {
   })
 }
 
+for (const size of SIZES) {
+  test(`what a running turn writes after taking an approval goes below it (${size[0]})`, { skip }, async () => {
+    await withPage(size, 'approval=1', async page => {
+      await pick(page)
+      await page.evaluate(() => { window.turn.start('later-1') })
+      await settled(page)
+      await page.evaluate(() => window.turn.text('Checking the links meanwhile. '))
+      await has(page, 'Checking the links meanwhile')
+      await settled(page)
+      await watch(page)
+      await submit(page)
+      await page.waitForFunction(() => window.server.state.queued.length === 1)
+      await settled(page)
+      await page.evaluate(() => window.turn.take())
+      await page.evaluate(() => window.turn.text('Published the notes. '))
+      await has(page, 'Published the notes')
+      await changed(page)
+      await shot(page, `waits-${size[0]}-taken.png`)
+      await oneStillCard(page)
+      const order = await page.evaluate(() => {
+        const card = [...document.querySelectorAll('[data-request-id="r-publish"]')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
+        const list = card.closest('.chat__list')
+        return ['Checking the links meanwhile', card.textContent.slice(0, 30), 'Published the notes'].map(words => list.textContent.lastIndexOf(words))
+      })
+      assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], `reply, approval, what follows: ${order}`)
+    })
+  })
+}
+
+for (const size of SIZES) {
+  test(`an approval given before the turn has written anything stays put as it is taken (${size[0]})`, { skip }, async () => {
+    await withPage(size, 'approval=1', async page => {
+      await pick(page)
+      await page.evaluate(() => { window.turn.start('later-1') })
+      await settled(page)
+      await submit(page)
+      await page.waitForFunction(() => window.server.state.queued.length === 1)
+      await settled(page)
+      await watch(page)
+      await page.evaluate(() => window.turn.take())
+      await page.evaluate(() => window.turn.text('Published the notes. '))
+      await has(page, 'Published the notes')
+      await changed(page)
+      await oneStillCard(page)
+    })
+  })
+}
+
 test('an answer that is waiting shows when the chat is opened, and stays as its turn starts', { skip }, async () => {
   await withPage(SIZES[1], 'approval=1&waiting=1', async page => {
+    await has(page, 'Checking the links meanwhile')
+    await settled(page)
     await watch(page)
     await changed(page)
     await page.evaluate(() => window.turn.end())

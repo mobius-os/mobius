@@ -28,7 +28,7 @@
   overflow-wrap: anywhere;
   -webkit-tap-highlight-color: transparent;
 }
-.chat__markdown-input .cm-line { padding: 0 8px 0 12px; }
+.chat__markdown-input .cm-line { padding: 0 1px 0 12px; }
 /* The empty editor shows a caret as tall as the letters, centred on them,
    rather than one spanning the full leading. The caret takes the line box's
    height, so the empty line is 1.1em tall with the rest of the leading as

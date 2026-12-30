@@ -1974,6 +1974,8 @@ class ReceivedChatInvite(Base):
   responded_at = Column(DateTime, nullable=True)
   remote_chat_id = Column(String(64), nullable=True)
   pass_sealed = Column(Text, nullable=True)
+  # When this owner last wrote in the chat, which places it among her chats.
+  last_wrote_at = Column(DateTime, nullable=True)
 
 
 class AgentRelayGrant(Base):

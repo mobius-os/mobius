@@ -170,19 +170,39 @@ test('a failed action says so in its own row, on screen', { skip }, async () => 
   const build = row(page, 'Build box')
   await refuse(page, 'POST /connect/outbound/o_2/reconnect')
   await build.getByRole('button', { name: 'Reconnect' }).click()
-  await build.getByRole('alert').getByText(/Couldn’t reconnect Build box/).waitFor()
+  await build.getByRole('alert').getByText(/Couldn’t confirm that Build box is reconnecting/).waitFor()
   await rivera.getByRole('alert').waitFor()
 
   // The next action on a row replaces what it said, and one that works clears it.
   await refuse(page, 'PATCH /connect/outbound/o_1')
   await rivera.getByRole('switch').click()
   await confirmed('Give full access')
-  await rivera.getByText('Couldn’t change full access.').waitFor()
+  await rivera.getByText(/Couldn’t confirm the Full access change/).waitFor()
   assert.equal(await rivera.getByRole('alert').count(), 1)
   await refuse(page, null)
   await rivera.getByRole('button', { name: 'Revoke' }).click()
   await confirmed('Revoke')
   await rivera.getByRole('alert').waitFor({ state: 'detached' })
+
+  // The reconnect had gone through: the row says so, and the doubt goes.
+  await page.evaluate(() => {
+    const { outbound } = window.__fixture
+    window.__fixture.outbound = { ...outbound, connections: outbound.connections.map(item => ({ ...item, online: true, status: 'active' })) }
+  })
+  await build.getByRole('button', { name: 'Reconnect' }).waitFor({ state: 'detached' })
+  assert.equal(await build.getByRole('alert').count(), 0)
+})
+
+test('access given by command says it is in doubt when its answer is lost', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  await page.getByRole('button', { name: 'Give access' }).click()
+  const form = page.locator('form')
+  await form.getByRole('button', { name: 'Paste command' }).click()
+  await form.getByLabel('Name', { exact: true }).fill('Kim’s Möbius')
+  await form.getByLabel('Their connect command').fill('demo command')
+  await refuse(page, 'POST /connect/outbound')
+  await form.getByRole('button', { name: 'Give access' }).click()
+  await failedIn(page, form, /Couldn’t confirm that access was given. Check the list/)
 })
 
 test("a device's failed action shows beside its button, and on its row once closed", { skip }, async () => {
@@ -195,11 +215,49 @@ test("a device's failed action shows beside its button, and on its row once clos
   await commands.click()
   await device.getByRole('button', { name: 'Stop', exact: true }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Stop', exact: true }).click()
-  await failedIn(page, device, /Couldn’t stop this command/)
+  await failedIn(page, device, /Couldn’t confirm that this command was stopped/)
   await commands.click()
-  await failedIn(page, device, /Couldn’t stop this command/)
+  await failedIn(page, device, /Couldn’t confirm that this command was stopped/)
   await toggle.click()
-  await failedIn(page, device, /Couldn’t stop this command/)
+  await failedIn(page, device, /Couldn’t confirm that this command was stopped/)
+
+  // The request had arrived: the command is stopping, so nothing is in doubt.
+  await page.evaluate(() => {
+    const [first, ...rest] = window.__fixture.hosts
+    window.__fixture.hosts = [{ ...first, active_commands: first.active_commands.map(command => ({ ...command, state: 'canceling' })) }, ...rest]
+  })
+  await device.getByRole('alert').waitFor({ state: 'detached' })
+})
+
+test('a device added or renamed says it is in doubt when the answer is lost', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  await refuse(page, 'POST /connect/hosts')
+  await page.getByRole('button', { name: 'Add device' }).click()
+  const form = page.locator('form')
+  await form.getByRole('button', { name: 'Continue' }).click()
+  await failedIn(page, form, /Couldn’t confirm that the device was added. Check the list/)
+  await form.getByRole('button', { name: 'Cancel' }).click()
+
+  const device = page.locator('.devices-row', { hasText: 'Travel laptop' })
+  await refuse(page, 'PATCH /connect/hosts/h_0000000000000002')
+  await device.locator('button.settings-item').click()
+  await device.getByRole('button', { name: 'Rename' }).click()
+  await device.getByRole('textbox').fill('Old laptop')
+  await device.getByRole('button', { name: 'Save' }).click()
+  await failedIn(page, device, /Couldn’t confirm the new name/)
+})
+
+test('a runner update whose answer was lost is settled by the runner itself', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  await page.evaluate(() => { window.__fixture.hosts = window.__fixture.hosts.map(host => host.runner_update_available ? { ...host, online: true } : host) })
+  const device = page.locator('.devices-row', { hasText: 'Lab cluster login node' })
+  await refuse(page, 'POST /connect/hosts/h_0000000000000003/exec')
+  await device.locator('button.settings-item').click()
+  await device.getByRole('button', { name: 'Update', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Update', exact: true }).click()
+  await device.getByText(/result wasn’t reported/).waitFor()
+  await page.evaluate(() => { window.__fixture.hosts = window.__fixture.hosts.map(host => ({ ...host, runner_update_available: false })) })
+  await device.getByText(/Runner updated and reconnected/).waitFor()
 })
 
 test('a failed Revoke or answer on Shared Möbius shows in its own row', { skip }, async () => {
@@ -214,6 +272,33 @@ test('a failed Revoke or answer on Shared Möbius shows in its own row', { skip 
   await refuse(page, 'POST /connect/browser-access/shared/respond')
   await robin.getByRole('button', { name: 'Accept' }).click()
   await robin.getByRole('alert').getByText('Couldn’t confirm your answer. Try again.').waitFor()
+
+  // The answer had arrived after all: the row says so, and the doubt goes.
+  await page.evaluate(() => {
+    const [first, ...rest] = window.__fixture.shared
+    window.__fixture.shared = [{ ...first, status: 'accepted', unread: false }, ...rest]
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await robin.getByRole('link', { name: 'Open' }).waitFor()
+  assert.equal(await robin.getByRole('alert').count(), 0)
+})
+
+test('a lost Not now is in doubt only until the invitation shows as read', { skip }, async () => {
+  const page = await open({ settings: 'shared-mobius' }, PHONE)
+  const robin = row(page, 'Robin’s Möbius')
+  await refuse(page, 'POST /connect/browser-access/shared/respond')
+  await robin.getByRole('button', { name: 'Not now' }).click()
+  await failedIn(page, robin, /Couldn’t confirm your answer/)
+  await page.evaluate(() => {
+    const [first, ...rest] = window.__fixture.shared
+    window.__fixture.shared = [{ ...first, unread: false }, ...rest]
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await robin.getByRole('button', { name: 'Not now' }).waitFor({ state: 'detached' })
+  await robin.getByRole('button', { name: 'Accept' }).waitFor()
+  assert.equal(await robin.getByRole('alert').count(), 0)
 })
 
 test('Invite again shows its own failure over an older one, and one that works clears the row', { skip }, async () => {
@@ -260,6 +345,11 @@ test('an offer whose answer was lost still explains itself once its row is gone'
   await page.evaluate(() => { window.__fixture.offers = { ...window.__fixture.offers, received: [] } })
   await page.getByRole('heading', { name: 'Offered to you' }).waitFor({ state: 'detached' })
   await page.getByRole('alert').getByText(/Check Devices you control before answering it again/).waitFor()
+
+  // With no row left to act on, the next action anywhere on the page clears it.
+  await refuse(page, 'DELETE /connect/offers/sent/s_1')
+  await row(page, '@casey-demo').getByRole('button', { name: 'Withdraw' }).click()
+  await failedIn(page, row(page, '@casey-demo'), /withdrawing doesn’t remove their access/)
 })
 
 test('a pairing command that failed to load or lapsed can be asked for again', { skip }, async () => {
@@ -273,7 +363,7 @@ test('a pairing command that failed to load or lapsed can be asked for again', {
   await refuse(page, 'DELETE /connect/hosts/h_0000000000000004')
   await device.getByRole('button', { name: 'Remove' }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Remove' }).click()
-  await failedIn(page, device, /Couldn’t remove this device/)
+  await failedIn(page, device, /Couldn’t confirm that this device was removed/)
   await device.getByText('Its pairing command didn’t load.').waitFor()
 
   await refuse(page, null)
@@ -284,4 +374,9 @@ test('a pairing command that failed to load or lapsed can be asked for again', {
   await page.evaluate(() => { window.__fixture.pairingSeconds = 86400 })
   await device.getByRole('button', { name: 'Try again' }).click()
   await device.getByText('Run this on the device').waitFor()
+
+  // The old command may have stopped working, so it is never shown as if it had not.
+  await refuse(page, 'POST /connect/hosts/h_0000000000000004/pairing')
+  await device.getByRole('button', { name: 'Make a new command' }).click()
+  await failedIn(page, device, /may or may not still work/)
 })

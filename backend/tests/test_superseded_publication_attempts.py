@@ -170,43 +170,22 @@ def app_token(client, owner_token):
 
 
 ROUTES = {
-  "submit": ("{app_id}/one/submit", False, "pr"),
-  "update": ("{app_id}/one/update-existing", False, "pr_update"),
-  "submit-stack": ("{app_id}/submit-stack", True, "pr"),
-  "update-stack": ("{app_id}/update-stack", True, "pr_update"),
+  "submit": ("{app_id}/one/submit", "pr"),
+  "update": ("{app_id}/one/update-existing", "pr_update"),
 }
-CHILD_HEAD = "f" * 40
 
 
 def write_sendable(app_id, route):
-  """Records the route can claim, the first with a superseded push receipt."""
-  _path, stack, action = ROUTES[route]
-  if not stack:
-    records = [write_record("one", app_id=app_id, action=action)]
-  else:
-    layer = {"id": "s1", "total": 2, "base_branch": "main"}
-    records = [
-      write_record("one", app_id=app_id, action=action, plan={
-        "branch": "stack/s1/one", "stack": {**layer, "position": 1},
-      }),
-      write_record("two", head=CHILD_HEAD, app_id=app_id, action=action, plan={
-        "branch": "stack/s1/two", "base_sha": NEW_HEAD,
-        "stack": {**layer, "position": 2, "base_branch": "stack/s1/one",
-                  "parent_record_id": "one"},
-      }),
-    ]
+  """A record the route can claim, with a superseded push receipt."""
+  _path, action = ROUTES[route]
+  records = [write_record("one", app_id=app_id, action=action)]
   return records, sign("one", records[0], "push_ambiguous", app_id=app_id)
 
 
-def send(client, token, app_id, route, record_ids=("one", "two"), confirmed=None):
+def send(client, token, app_id, route, confirmed=None):
   """Send ``confirmed``, or by default what the ledger holds right now."""
-  path, stack, _action = ROUTES[route]
-  if stack:
-    body = {"record_ids": list(record_ids)}
-    if confirmed is not None:
-      body["expected_records"] = confirmed
-  else:
-    body = {} if confirmed is None else {"expected_record": confirmed[0]}
+  path, _action = ROUTES[route]
+  body = {} if confirmed is None else {"expected_record": confirmed[0]}
   return post_confirmed(
     client, f"/api/github/contributions/{path.format(app_id=app_id)}",
     headers={"Authorization": f"Bearer {token}"}, json=body,
@@ -255,25 +234,19 @@ def test_a_send_without_a_confirmation_retires_nothing(
   app_id, token = app_token(client, owner_token)
   _records, receipt = write_sendable(app_id, route)
   reads = remote_tip(monkeypatch, None)
-  path, stack, _action = ROUTES[route]
+  path, _action = ROUTES[route]
   response = client.post(
     f"/api/github/contributions/{path.format(app_id=app_id)}",
     headers={"Authorization": f"Bearer {token}"},
-    json={"record_ids": ["one", "two"]} if stack else {},
+    json={},
   )
   assert response.status_code == 400, response.text
   assert response.json()["detail"]["code"] == "confirmation_required"
   assert reads == [] and receipt.exists()
 
 
-REFUSALS = [
-  (route, refusal)
-  for route, (_path, stack, _action) in ROUTES.items()
-  for refusal in ("nonce", "review", *(("size",) if stack else ()))
-]
-
-
-@pytest.mark.parametrize(("route", "refusal"), REFUSALS)
+@pytest.mark.parametrize("refusal", ["nonce", "review"])
+@pytest.mark.parametrize("route", ROUTES)
 def test_a_refused_confirmed_send_retires_nothing(
   client, owner_token, monkeypatch, route, refusal,
 ):
@@ -282,8 +255,7 @@ def test_a_refused_confirmed_send_retires_nothing(
   app_id, token = app_token(client, owner_token)
   records, receipt = write_sendable(app_id, route)
   reads = remote_tip(monkeypatch, None)
-  record_ids = ("one", "two")
-  status = {"nonce": 404, "review": 409, "size": 400}[refusal]
+  status = {"nonce": 404, "review": 409}[refusal]
   if refusal == "nonce":
     def rotated(*_args):
       raise HTTPException(status_code=404, detail="App not found.")
@@ -291,9 +263,7 @@ def test_a_refused_confirmed_send_retires_nothing(
   elif refusal == "review":
     record_path, _ = github_routes._record_paths(app_id, "one")
     record_path.write_text(json.dumps({**records[0], "quality_review": None}))
-  else:
-    record_ids = ("one",)
-  response = send(client, token, app_id, route, record_ids=record_ids)
+  response = send(client, token, app_id, route)
   assert response.status_code == status, response.text
   assert reads == [] and receipt.exists()
 

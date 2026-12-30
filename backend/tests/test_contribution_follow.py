@@ -21,7 +21,7 @@ from app.storage_io import atomic_write
 from app.timeutil import now_naive_utc
 from tests.publication_confirmation import post_confirmed
 from tests.test_contribution_direct_merge import NAME, NUMBER, desk  # noqa: F401  (fixture and constants)
-from tests.test_owner_grants import confirm, declare_owner_confirm
+from tests.test_owner_grants import confirm
 
 _github_limiter.enabled = False
 
@@ -259,7 +259,7 @@ def test_an_ask_mode_round_cannot_restage_in_place(desk, db):
   assert json.loads(_record_path(desk.app_id).read_text()) == record
 
 
-# Publishing a prepared update under ask-before-push
+# Publishing a prepared update, whatever the follow-up mode
 
 def _update_existing(desk, headers):
   return post_confirmed(desk.client, f"/api/github/contributions/{desk.app_id}/rec1/update-existing", headers=headers)
@@ -267,23 +267,24 @@ def _update_existing(desk, headers):
 
 @pytest.fixture
 def prepared_update_is_never_started(monkeypatch):
-  """Fails the test if the route got as far as claiming a prepared update."""
-  monkeypatch.setattr(publication, "confirmed_publication_records",
+  """Fails the test if the route got as far as touching a prepared update's attempts or claim."""
+  monkeypatch.setattr(publication, "_retire_superseded_attempts",
                       lambda *_a, **_k: pytest.fail("publication work started"))
 
 
 @pytest.mark.parametrize("who", ["agent", "app_token_an_agent_minted"])
-@pytest.mark.parametrize("enabled", [True, False])
-def test_an_agent_cannot_publish_a_prepared_update_under_ask_mode(
-  desk, db, who, enabled, prepared_update_is_never_started,
+@pytest.mark.parametrize("grant", [None, "auto", "ask"])
+def test_an_agent_cannot_publish_a_prepared_update_without_the_owners_card(
+  desk, db, who, grant, prepared_update_is_never_started,
 ):
+  """The general rule replaced ask mode's own: no follow-up mode lets an agent publish unasked."""
   record = _sent_record()
   _write(desk.app_id, record)
-  _grant(db, desk.app_id, record, "ask")
-  autopilot.set_enabled(db, desk.app_id, "rec1", enabled)
+  if grant:
+    _grant(db, desk.app_id, record, grant)
   agent = _agent_headers(db) if who == "agent" else _agent_minted_app_headers(desk, db)
   refused = _update_existing(desk, agent)
-  assert refused.status_code == 403 and refused.json()["detail"] == autopilot.ASK_MODE_OWNER_ONLY
+  assert refused.status_code == 403 and refused.json()["detail"] == owner_grants.OWNER_GRANT_REQUIRED
   assert json.loads(_record_path(desk.app_id).read_text()) == record
 
 
@@ -293,19 +294,8 @@ def test_the_owners_own_press_still_publishes_a_prepared_update_under_ask_mode(d
   _write(desk.app_id, record)
   _grant(db, desk.app_id, record, "ask")
   headers = desk.owner if who == "owner" else _app_headers(db)
-  response = _update_existing(desk, headers)
+  response = _update_existing(desk, headers)  # Contribute's press carries the owner's sheet tap
   # Past the owner check: this sent record is no prepared update, which is the route's own refusal.
-  assert response.status_code != 403, response.text
-  assert response.json()["detail"] != autopilot.ASK_MODE_OWNER_ONLY
-
-
-@pytest.mark.parametrize("grant", [None, "auto"])
-def test_update_existing_keeps_its_callers_where_nothing_asks_the_owner(desk, db, grant):
-  record = _sent_record()
-  _write(desk.app_id, record)
-  if grant:
-    _grant(db, desk.app_id, record, grant)
-  response = _update_existing(desk, _agent_headers(db))
   assert response.status_code != 403, response.text
 
 
@@ -370,7 +360,7 @@ def _changed(change):
   (lambda r: r.update(type="issue"), 409, "only for an open pull request"),
   (lambda r: r.update(status="prepared"), 409, "only for an open pull request"),
   (lambda r: r.update(status="merged"), 409, "only for an open pull request"),
-  (lambda r: r["plan"].update(stack={"parent_record_id": "p"}), 409, "part of a stack"),
+  (lambda r: r["plan"].update(stack={"parent_record_id": "p"}), 409, "Möbius no longer sends"),
   (lambda r: r.update(number=None, url=""), 409, "does not record its pull request number"),
   (lambda r: r.pop("head_repository"), 409, "does not record its pull request number"),
   (lambda r: r["plan"].pop("branch"), 422, ""),
@@ -480,7 +470,6 @@ def test_a_follow_up_can_push_after_a_pushed_round_expires_or_pauses(
 
 def test_a_branch_that_moves_after_the_owner_looked_is_not_granted(desk, db, live_pull):
   _write(desk.app_id, _sent_record())
-  declare_owner_confirm(db, "contribute")
   ask = {"app_id": desk.app_id, "action": "follow", "scope": {"record_id": "rec1"}, "body": FOLLOW}
   sheet = desk.client.post("/api/owner-grants/preview", json=ask, headers=desk.owner).json()
   live_pull["head_sha"] = MOVED_HEAD
@@ -493,7 +482,6 @@ def test_a_branch_that_moves_after_the_owner_looked_is_not_granted(desk, db, liv
 def test_a_branch_that_moves_between_the_confirmation_and_the_request_is_not_granted(desk, db, live_pull, monkeypatch):
   # Preview and mint at HEAD, then an outside push, then the app's own Follow request.
   _write(desk.app_id, _sent_record())
-  declare_owner_confirm(db, "contribute")
   assert confirm(desk, "follow", FOLLOW, record_id="rec1").status_code == 200
   live_pull["head_sha"] = MOVED_HEAD
   refused = _toggle(desk, FOLLOW, _app_headers(db))
@@ -544,9 +532,8 @@ def test_a_missing_record_gets_no_grant(desk, db):
 
 # The owner's confirmation
 
-def test_an_app_that_declares_owner_confirm_starts_following_only_with_the_owners_grant(desk, db):
+def test_an_app_starts_following_only_with_the_owners_grant(desk, db):
   _write(desk.app_id, _sent_record())
-  declare_owner_confirm(db, "contribute")
   app = _app_headers(db)
   body = {**FOLLOW, "push_mode": "ask"}
   refused = _toggle(desk, body, app)
@@ -564,7 +551,7 @@ def test_an_app_that_declares_owner_confirm_starts_following_only_with_the_owner
 
 @pytest.mark.parametrize("who", ["agent", "app_token_an_agent_minted"])
 def test_an_agent_can_neither_start_following_nor_change_the_mode(desk, db, who):
-  # Contribute has not declared owner_confirm here: the route's own guard must refuse an agent.
+  # The route's own guard refuses an agent before any grant is looked at.
   record = _sent_record()
   _write(desk.app_id, record)
   agent = _agent_headers(db) if who == "agent" else _agent_minted_app_headers(desk, db)
@@ -591,7 +578,6 @@ def test_starting_to_follow_leaves_the_records_attention_alone_and_resume_clears
 def test_pause_and_resume_of_an_existing_grant_need_no_confirmation(desk, db):
   record = _sent_record()
   _write(desk.app_id, record)
-  declare_owner_confirm(db, "contribute")
   app = _app_headers(db)
   assert _toggle(desk, {"enabled": False}, app).status_code == 404  # no grant yet, as before
   _grant(db, desk.app_id, record, "ask")
@@ -607,7 +593,6 @@ def test_pause_and_resume_of_an_existing_grant_need_no_confirmation(desk, db):
 def test_changing_the_mode_of_an_existing_grant_needs_the_owners_grant(desk, db):
   record = _sent_record()
   _write(desk.app_id, record)
-  declare_owner_confirm(db, "contribute")
   app = _app_headers(db)
   _grant(db, desk.app_id, record, "ask")
   body = {**FOLLOW, "push_mode": "auto"}

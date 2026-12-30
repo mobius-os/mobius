@@ -7,9 +7,13 @@ grant is bound to the app, the action and the exact request, and is never
 given to an app: the app repeats its normal request and the route spends the
 matching grant through ``consume_owner_grant``.
 
-Enforcement is opt-in per app: an app token needs a grant at a guarded route
-only when the app's installed manifest declares ``"owner_confirm": true``
-(``declares_owner_confirm``). Every other app keeps working as before.
+Every app token needs a grant at a guarded route, whatever its manifest
+declares: each action a grant covers writes to GitHub under the owner's
+account or allows one of the owner's connections or devices. Only the owner's
+own session needs none (``is_owner_hands``). An app that has not added the
+confirm call yet is refused with ``OWNER_GRANT_REQUIRED``, which it already
+shows; it detects the call by its capability (``owner_confirm``,
+``publish_confirm`` for publishing, ``store_confirm`` for the Store's changes).
 
 Whatever did not match (no grant, another target, expired, already spent, an
 app that was reinstalled, a sign-out everywhere) is refused with the same
@@ -29,7 +33,6 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app import activity, models
-from app.applied_app_runtime import AppliedRuntimeUnavailable, runtime_root
 from app.deps import Principal, acts_for_guest, is_owner_input_principal
 from app.timeutil import now_naive_utc
 
@@ -38,12 +41,9 @@ ROUTE_TTL = timedelta(seconds=120)
 AGENT_TTL = timedelta(minutes=15)
 RETENTION = timedelta(days=1)
 # Actions spent by the agent run of the chat the grant names, not by an app's route:
-# Contribute's Post helper, and update-existing after the owner's chat card for an
-# ask-before-push update (routes/contribution_owner_grants.grant_chat_update).
-AGENT_SPENDS = frozenset({"respond_post", "ask_update"})
-# Actions an app token can never take without the owner's tap, whatever its
-# manifest declares: allowing one of the owner's connections or devices.
-ALWAYS_CONFIRMED = frozenset({"connection", "device"})
+# Contribute's Post helper, and a send, Ready or update of a pull request after the
+# owner ticked that chat's publish card (routes/contribution_owner_grants.grant_chat_publish).
+AGENT_SPENDS = frozenset({"respond_post", "chat_publish"})
 
 OWNER_GRANT_REQUIRED = {
   "code": "owner_grant_required",
@@ -132,45 +132,16 @@ def is_owner_hands(principal: Principal) -> bool:
   return principal.scope == "owner" and is_owner_input_principal(principal) and not acts_for_guest(principal)
 
 
-def declares_owner_confirm(db: Session, app_id: int) -> bool:
-  """Whether the app's installed manifest declares ``"owner_confirm": true``.
-
-  Read from the accepted manifest in the app's frozen runtime tree, never from
-  its editable source or anything the app sends, so only installing or
-  updating the app changes it. It is not part of the capability contract, so
-  declaring it adds no consent row and cannot make an installed app dormant.
-  An app whose accepted manifest cannot be read has declared nothing.
-  """
-  app = db.get(models.App, app_id)
-  if app is None:
-    return False
-  try:
-    manifest = json.loads((runtime_root(app) / "mobius.json").read_bytes())
-  except (AppliedRuntimeUnavailable, OSError, ValueError):
-    return False
-  return isinstance(manifest, dict) and manifest.get("owner_confirm") is True
-
-
 def _spender(principal: Principal, app_id: int, action: str) -> str | None:
   """Who may spend a grant for this action, as the audit names them; None when this caller may not."""
-  lineage = principal.chat_id or principal.run_id or principal.delegation_id
+  # An app token an agent or helper minted carries its chat: that agent's hand, not the owner's.
+  lineage = (principal.chat_id or principal.run_id or principal.delegation_id
+             or principal.via_agent_chat or principal.delegation_chat)
   if action in AGENT_SPENDS:
     agent_run = (principal.scope == "owner" and principal.app_id is None and principal.chat_id
                  and principal.run_id and principal.delegation_id is None)
     return f"agent:{principal.chat_id}:{principal.run_id}" if agent_run else None
   return f"app:{app_id}" if principal.app_id == app_id and principal.scope == "app" and not lineage else None
-
-
-def _needs_no_grant(db: Session, principal: Principal, action: str) -> bool:
-  """The owner's own session, and an app token of an app that has not declared
-  ``owner_confirm``, except for an ``ALWAYS_CONFIRMED`` action."""
-  if is_owner_hands(principal):
-    return True
-  return (
-    action not in ALWAYS_CONFIRMED
-    and principal.scope == "app" and principal.app_id is not None
-    and not declares_owner_confirm(db, principal.app_id)
-  )
 
 
 def consume_owner_grant(db: Session, principal: Principal, app_id: int | None, action: str,
@@ -185,13 +156,11 @@ def consume_owner_grant(db: Session, principal: Principal, app_id: int | None, a
   the owner confirms again.
 
   The owner's own session needs no grant for a route action: it is the session
-  that mints them. An app token needs one when its app declares
-  ``owner_confirm``, and always for an ``ALWAYS_CONFIRMED`` action; any other
-  app token is left to the route's own guards, as before. Every other caller
-  is refused. An agent spends only the actions in AGENT_SPENDS, and only for
-  its own chat, which ``body`` names.
+  that mints them. An app token always needs one, and only the app's own clean
+  token spends it. Every other caller is refused. An agent spends only the
+  actions in AGENT_SPENDS, and only for its own chat, which ``body`` names.
   """
-  if action not in AGENT_SPENDS and _needs_no_grant(db, principal, action):
+  if action not in AGENT_SPENDS and is_owner_hands(principal):
     return
   spender = _spender(principal, app_id, action)
   spent = spender is not None and _spend(

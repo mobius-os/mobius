@@ -12,6 +12,7 @@ import Attachments from './Attachments.jsx'
 import FootRise from './FootRise.jsx'
 import { stripAugmentation } from './msgText.js'
 import { cidOf } from './messageIdentity.js'
+import PersonPicture from '../ui/PersonPicture.jsx'
 import { queuedHint, queuedHintMatters } from './queuedHint.js'
 import { queuedFilesLabel, queuedPreview } from './queuedPreview.js'
 import { RowDismissButton } from './RowDismissButton.jsx'
@@ -90,7 +91,9 @@ function QueuedRow({
           {single && <span className="chat__sr-only">{hint}: </span>}
           {(!filesOnly || rejected) && (
             <span className="queued__summary">
-              {author && <span className="queued__author">{author}</span>}
+              {author && (author.startsWith('@')
+                ? <PersonPicture className="queued__author-picture" handle={author} chatId={chatId} />
+                : <span className="queued__author">{author}</span>)}
               {text && <span ref={textRef} className={`queued__text${open && moreText ? ' queued__text--repeated' : ''}`}>{preview}</span>}
               {rejected && <span className="queued__rejection" role="status">
                 Send rejected. Your message is kept here.

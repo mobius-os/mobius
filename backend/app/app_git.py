@@ -485,6 +485,12 @@ class SourceTreeChanged(RuntimeError):
   """The app source or accepted branch moved during an explicit apply."""
 
 
+# A checkout's replace refs and grafts change what local commands show for a
+# commit but not what a push sends, so a review or approval could show other
+# changes than the ones published. Every server Git command ignores them.
+REAL_OBJECTS_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": "/dev/null"}
+
+
 def _git_env(
   repo: Path | str, *, read_only: bool = False,
 ) -> dict:
@@ -506,6 +512,8 @@ def _git_env(
   ):
     env.pop(var, None)
   env["GIT_CEILING_DIRECTORIES"] = str(Path(repo).resolve().parent)
+  # Read the objects a push would send, never a local stand-in for them.
+  env.update(REAL_OBJECTS_ENV)
   # App installs, explicit applies, updates, and cron work are unattended. A
   # missing/private origin must fail within the subprocess timeout and fall back
   # through the caller's normal error path; it must never wait on an inherited

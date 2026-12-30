@@ -489,7 +489,10 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "risk": "device",
     "lifecycle": "active_frame",
     "default_limits": {"max_duration_ms": 30_000},
-    "hard_limits": {"max_duration_ms": (100, 60_000)},
+    # Above 60 seconds applies to live sound only: a finished recording ends
+    # there anyway (microphoneCapture.js). The app hears live sound as it
+    # arrives and can keep it, so the declared duration is the real limit.
+    "hard_limits": {"max_duration_ms": (100, 4 * 60 * 60_000)},
   },
   "media.camera.capture": {
     "version": 1,

@@ -6,6 +6,7 @@ import asyncio
 import base64
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+import functools
 import hashlib
 from pathlib import Path
 import re
@@ -56,6 +57,7 @@ from app.deps import (
   reject_cross_site, require_account_owner, require_account_owner_control,
 )
 from app.manifest_contract import STORE_CATEGORY
+from app import store_owner_grants as grants
 
 
 router = APIRouter(prefix="/api/community", tags=["community"])
@@ -66,6 +68,8 @@ _RETRYABLE_ADMISSION_CODES = {
   "request_in_progress",
   "rate_limited",
   "temporarily_unavailable",
+  # The owner can confirm it again with the account they approved.
+  grants.ACCOUNT_CHANGED["code"],
   # The same version is listed once its creator can be paid.
   "creator_market_disabled",
   "payouts_required",
@@ -594,8 +598,8 @@ async def community_identity(
 @router.get("/github-status", dependencies=[Depends(require_account_owner)])
 async def community_github_status(
   _: models.Owner = Depends(store_github_owner),
-) -> dict[str, str | bool]:
-  """Expose only the local GitHub identity needed by Store journeys.
+) -> dict[str, Any]:
+  """Expose only the local GitHub identity needed by Store journeys, and what Möbius confirms for the Store.
 
   Connection setup and credential details remain owned by Contribute. The
   Store inherits the already-reviewed local authority without receiving the
@@ -607,6 +611,8 @@ async def community_github_status(
   return {
     "connected": connected,
     "login": str(state.get("login") or "") if connected else "",
+    # store_confirm: publishing and private-share changes need the owner's sheet (store_owner_grants).
+    "capabilities": {"store_confirm": True},
   }
 
 
@@ -731,6 +737,7 @@ async def publish_local_app_to_github(
   db: Session = Depends(get_db),
   _: models.Owner = Depends(store_github_owner_control),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+  principal: Principal = Depends(get_principal),
 ) -> JSONResponse:
   """Publish one accepted local app revision through the inherited GitHub account.
 
@@ -739,16 +746,23 @@ async def publish_local_app_to_github(
   so a reload or retry can finish the listing without repeating publication.
   """
   _idempotency(idempotency_key)
+  approved = await grants.spend(db, principal, grants.StoreAsk(
+    operation="publish", app_id=body.app_id, repository_name=body.repository_name))
   app, token, issuer, subject = await _local_publisher(db, body.app_id)
+  token = approved.token if approved else token
   try:
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
+    if approved and accepted_commit != approved.approval.version:
+      raise HTTPException(409, {"code": "app_changed", "message": grants.VERSION_CHANGED})
     listed = await _listed_in_store(app, files)
     listing = await asyncio.to_thread(public_store_listing, files, listed=listed)
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
+
+  before_write = functools.partial(grants.still_connected, approved)
 
   async def require_store_accepts() -> None:
     # Asked right before the first GitHub write: an earlier answer may no longer
@@ -806,6 +820,7 @@ async def publish_local_app_to_github(
         accepted_commit=accepted_commit,
         files=files,
         before_first_write=require_store_accepts,
+        before_write=before_write,
       )
       journal = new_publication_journal(
         local_app_id=local_app_id,
@@ -836,11 +851,13 @@ async def publish_local_app_to_github(
         ),
         host_key,
         local_app_id=local_app_id,
+        approved=approved,
       )
       journal.admission_commit_sha = str(
         (admission_payload.get("github") or {}).get("commit_sha") or "",
       ).casefold()
       _record_source_public(journal)
+      before_write()
       response = await _request(
         "POST", f"{COMMUNITY_PREFIX}/apps",
         body={**admission_payload, "accepts_review": True},
@@ -978,14 +995,16 @@ async def _publish_local_source(
   accepted_commit: str,
   files: list[dict[str, str]],
   before_first_write: Callable[[], Awaitable[None]],
+  before_write: Callable[[], None] | None = None,
 ) -> tuple[str, str]:
   """Publish one accepted source tree, or reuse its managed GitHub commit.
 
   The caller holds the app's publication lock. A revision that is already on
   GitHub is found first; otherwise ``before_first_write`` decides whether
-  anything is sent (see ``push_accepted_source``).
+  anything is sent (see ``push_accepted_source``), and ``before_write`` runs
+  before every write.
   """
-  async with github_app_source.github_api_client(token) as github:
+  async with github_app_source.github_api_client(token, before_write=before_write) as github:
     user, _ = await github_app_source.github_json(github, "GET", "/user")
     pushed = await github_app_source.push_accepted_source(
       github,
@@ -1129,7 +1148,13 @@ async def _prepare_existing_github_revision(
   idempotency_key: str,
   *,
   local_app_id: str = "",
+  approved: grants.Approved | None = None,
 ) -> tuple[dict[str, Any], str]:
+  """The Store's admission request for one release on GitHub, after writing its release proof branch there.
+
+  ``approved``: the owner's tap an app spent (store_owner_grants); the proof is
+  written with that account's token, while it is still the connected one.
+  """
   key = _idempotency(idempotency_key)
   if body.contribution_id:
     return (
@@ -1149,7 +1174,7 @@ async def _prepare_existing_github_revision(
       400, "Inherited GitHub publication uses your public GitHub identity.",
     )
 
-  token = github_auth.get_token()
+  token = approved.token if approved else github_auth.get_token()
   if not token:
     raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
   try:
@@ -1163,7 +1188,9 @@ async def _prepare_existing_github_revision(
 
   requested_repo = body.repository
   parent_sha = body.commit_sha.lower()
-  async with github_app_source.github_api_client(token, timeout=20) as client:
+  async with github_app_source.github_api_client(
+    token, timeout=20, before_write=functools.partial(grants.still_connected, approved),
+  ) as client:
     user, _ = await github_app_source.github_json(client, "GET", "/user")
     encoded_repo = quote(requested_repo, safe="/")
     repo, _ = await github_app_source.github_json(client, "GET", f"/repos/{encoded_repo}")
@@ -1421,10 +1448,12 @@ async def _publish_existing_github_revision(
   idempotency_key: str,
   *,
   local_app_id: str = "",
+  approved: grants.Approved | None = None,
 ) -> JSONResponse:
   payload, key = await _prepare_existing_github_revision(
-    body, idempotency_key, local_app_id=local_app_id,
+    body, idempotency_key, local_app_id=local_app_id, approved=approved,
   )
+  grants.still_connected(approved)
   return await _request(
     "POST", f"{COMMUNITY_PREFIX}/apps",
     body={**payload, "accepts_review": True},
@@ -1438,10 +1467,15 @@ async def _publish_existing_github_revision(
 )
 async def publish_existing_github_revision(
   body: ExistingGitHubRevisionIn,
+  db: Session = Depends(get_db),
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(store_github_owner_control),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
-  return await _publish_existing_github_revision(body, _idempotency(idempotency_key))
+  """List a release already on GitHub in the Store; an app spends the owner's sheet for exactly this request."""
+  approved = await grants.spend(db, principal, grants.StoreAsk(operation="list", revision=body.model_dump(mode="json")))
+  db.close()
+  return await _publish_existing_github_revision(body, _idempotency(idempotency_key), approved=approved)
 
 
 @router.post(
@@ -1488,17 +1522,24 @@ async def set_community_review(
 )
 async def withdraw_community_app(
   app_id: str,
+  db: Session = Depends(get_db),
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(_store_owner_control),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   """Withdraw a community listing the caller's linked identity published.
 
   Authorization is enforced by the registry against the publisher identity;
-  the Store only surfaces this for a viewer's own publications.
+  the Store only surfaces this for a viewer's own publications. An app
+  spends the owner's sheet for exactly this listing.
   """
+  listing_id = _safe_public_id(app_id, "App id")
+  approved = await grants.spend(db, principal, grants.StoreAsk(operation="withdraw", listing_id=listing_id))
+  db.close()
+  grants.still_connected(approved)
   return await _request(
     "POST",
-    f"{COMMUNITY_PREFIX}/apps/{_safe_public_id(app_id, 'App id')}/withdraw",
+    f"{COMMUNITY_PREFIX}/apps/{listing_id}/withdraw",
     idempotency_key=_idempotency(idempotency_key),
   )
 

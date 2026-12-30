@@ -20,20 +20,26 @@ Guest (``chat_shares``):
 - ``POST /api/chat-guests/embed-capability``: with the pass, a one-use grant
   for that chat's embedded session (``routes/chat_embed``) and a fresh pass,
   so access lasts while the person keeps coming back.
+- ``GET /api/chats/{chat_id}/people/{handle}/picture``: the picture of
+  someone in the chat (``people_pictures``), for the owner and a guest alike.
+  A guest's own Möbius answers it itself (``routes/chat_invites``).
 """
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from slowapi import Limiter
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
-from app import auth, chat_shares, models, settled
+from app import auth, chat_authors, chat_shares, models, people_pictures, settled
 from app.database import SessionLocal, get_db
 from app.net_utils import rate_limit_client
 from app.deps import (
-  Principal, _oauth2, _resolve_owner, get_principal, is_owner_typed_principal, reject_cross_site,
+  Principal, _oauth2, _resolve_owner, get_owner_chat_embed_or_guest_principal, get_principal,
+  is_owner_typed_principal, reject_cross_site,
 )
+from app.resource_access import get_active_chat_for_principal
 from app.routes.chat_embed import EmbedInstanceBody, mint_grant
 
 router = APIRouter(tags=["chat-shares"])
@@ -241,6 +247,30 @@ def guest_leave(token: str = Depends(_oauth2), db: Session = Depends(get_db)):
   _, member, _ = _guest_member(token, db)
   chat_shares.leave(db, member)
   return Response(status_code=204)
+
+
+def _picture_owner(chat_id: str, handle: str, principal: Principal) -> int:
+  """The owner whose directory finds ``handle``, once they are in this chat:
+  a guest learns nothing about anyone else. Someone removed still counts,
+  since their messages stay."""
+  with SessionLocal() as db:
+    chat = get_active_chat_for_principal(db, chat_id, principal)
+    share = db.get(models.ChatShare, chat.id)
+    known = [row[0] for row in db.query(models.ChatShareMember.handle).filter_by(chat_id=chat.id)]
+    wanted = chat_authors.clean_handle(handle)
+    if share is None or not wanted or wanted not in {chat_authors.clean_handle(name) for name in (share.owner_handle, *known)}:
+      raise HTTPException(404, "No picture.")
+    return db.query(models.Owner.id).scalar()
+
+
+@router.get("/api/chats/{chat_id}/people/{handle}/picture")
+async def read_person_picture(
+  chat_id: str, handle: str, principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
+):
+  # Off the event loop, and this request holds no database connection while the
+  # picture is looked for.
+  owner_id = await run_in_threadpool(_picture_owner, chat_id, handle, principal)
+  return await people_pictures.picture_response(owner_id, handle)
 
 
 router.include_router(owner_router)

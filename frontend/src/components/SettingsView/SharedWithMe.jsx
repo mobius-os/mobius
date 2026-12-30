@@ -18,7 +18,7 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
   const ready = shared.status === 'ready'
   const locked = !ready || pending.length > 0
 
-  const respond = (instance, choice) => run(`respond:${instance.grant_id}`, async () => {
+  const respond = (instance, choice) => run(`${choice}:${instance.grant_id}`, async () => {
     const response = await apiFetch('/connect/browser-access/shared/respond', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ origin: instance.origin, grant_id: instance.grant_id, action: choice }),
@@ -51,16 +51,20 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
         {quiet && <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">{quiet}</span></div>}
         {shared.items.map(instance => {
           const invited = instance.status === 'invited'
+          const answering = choice => pending.includes(`${choice}:${instance.grant_id}`)
+          // A lost answer that did arrive shows as the row's new state, so the
+          // doubt about it shows only while that answer is still to be given.
+          const failure = invited && failureOf(`accept:${instance.grant_id}`, instance.unread && `later:${instance.grant_id}`)
           return (
             <div className="settings-item settings-item--icon-row devices-actions" key={`${instance.origin}/${instance.grant_id}`}>
               <span className="settings-item__icon" aria-hidden="true"><Globe width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title" title={instance.name}>{instance.name}</span>
                 <span className="settings-item__sub settings-item__sub--wrap">{invited ? 'Invitation from' : 'Shared by'} {instance.owner_handle} · {addressHost(instance.origin)}</span>
-                <ActionFailure place="row" message={failureOf(`respond:${instance.grant_id}`)} />
+                <ActionFailure place="row" message={failure} />
               </span>
               <span className="settings-item__trail">
-                {invited && instance.unread && <button type="button" className={BUTTON} disabled={locked} onClick={() => respond(instance, 'later')}>Not now</button>}
+                {invited && instance.unread && <button type="button" className={BUTTON} disabled={locked} onClick={() => respond(instance, 'later')}>{answering('later') ? 'Saving…' : 'Not now'}</button>}
                 {instance.leave_url && ready && (
                   <a className={BUTTON} href={instance.leave_url} target="_blank" rel="noopener noreferrer"
                     title={`Give up your access to ${instance.name}. You won’t need to wait for ${instance.owner_handle || 'its owner'}.`}>
@@ -69,7 +73,7 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
                 )}
                 {invited
                   ? <button type="button" className="settings__btn settings__btn--sm" disabled={locked} onClick={() => respond(instance, 'accept')}>
-                    {pending.includes(`respond:${instance.grant_id}`) ? 'Saving…' : 'Accept'}
+                    {answering('accept') ? 'Saving…' : 'Accept'}
                   </button>
                   : instance.status === 'accepted' && ready && <a className={BUTTON} href={instance.open_url} target="_blank" rel="noopener noreferrer">Open</a>}
               </span>

@@ -698,6 +698,20 @@ const result = await session.finish()
 session.cancel()
 ```
 
+For spoken conversation, open it with `stream: true`. Mono sound then arrives
+live as `samples` events (`Float32Array`, at the rate `ready` reports), with
+the device's own playback and steady noise removed, and the result's `samples`
+is empty. Removing playback puts Android in call mode, which can move the
+device's sound off a Bluetooth speaker; `keepEcho: true` avoids that, and the
+app then hears its own playback. Live sound may be declared for up to four
+hours and ends early when the app or Möbius itself is hidden, or the microphone
+is lost; a finished recording always ends within 60 seconds. The app can keep
+the live sound it receives, so the declared duration, shown to the owner at
+review, is what limits how much it hears per session. A visible app can hold a
+screen wake lock meanwhile (`navigator.wakeLock.request('screen')`); hiding the
+app releases it, and the app asks again when it is shown. Request it from the
+app's own page: Chrome and Edge refuse it to a page the app nests.
+
 Camera recording uses the same session API:
 
 ```js
@@ -800,10 +814,11 @@ power, so it must not cost the owner a consent row or make a Store app dormant;
 rules: the host binds it to the exact visible `contentWindow`, the app id is
 never taken from the payload, and the sheet's words come from the server. The
 shell acks a request it accepts, and the runtime rejects it after a short wait
-without an ack, so a tab whose shell predates the request fails fast. Enforcement
-is per app: only an app that declares `"owner_confirm": true` in its manifest is
-refused at the guarded routes without a grant. That key is not part of the
-capability contract, so it adds no consent row and cannot make an app dormant.
+without an ack, so a tab whose shell predates the request fails fast. Every app
+token is refused at the guarded routes without a grant, whatever its manifest
+declares, because each of them writes to GitHub under the owner's account or
+allows one of the owner's connections or devices. Asking adds no consent row and
+cannot make an app dormant.
 
 ## Provider contract
 
