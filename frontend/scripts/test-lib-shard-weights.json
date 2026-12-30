@@ -178,6 +178,7 @@
   "src/components/ChatView/__tests__/ownerBlockSubmitTurn.test.js": 80.0,
   "src/components/ChatView/__tests__/ownerMessageMarkdown.test.js": 6.9,
   "src/components/ChatView/__tests__/ownerProjectionEnvelope.test.js": 0.3,
+  "src/components/ChatView/__tests__/ownerPullSetCard.test.js": 95.0,
   "src/components/ChatView/__tests__/ownerRequestsHistory.test.js": 6.7,
   "src/components/ChatView/__tests__/ownerRequestsModel.test.js": 0.4,
   "src/components/ChatView/__tests__/ownerRequestsPanel.test.js": 6.3,

@@ -207,6 +207,20 @@ def test_signed_local_settlement_resumes_after_crash_without_remote_replay(clien
   assert not receipt_path(f).exists()
 
 
+def test_a_set_card_row_still_binds_after_its_first_binding_fails(client, observation, monkeypatch):
+  """The binding comes before the signed receipt is retired, so the next observation repeats it."""
+  f, bound = observation, []
+
+  def locked(*_args): raise OSError("database is locked")
+  monkeypatch.setattr(routes.pull_set_approval, "bind_opened", locked)
+  with pytest.raises(OSError, match="locked"): client.post(f["url"], headers=f["headers"])
+  assert receipt_path(f).exists()
+  monkeypatch.setattr(routes.pull_set_approval, "bind_opened", lambda _db, *args: bound.append(args))
+  assert client.post(f["url"], headers=f["headers"]).json()["outcome"] == "settled"
+  assert bound == [(f["app_id"], "observe-me", "https://github.com/owner/demo/pull/7", 7)]
+  assert not receipt_path(f).exists()
+
+
 def test_observation_body_cannot_nominate_an_action_or_target(client, observation):
   f = observation
   response = client.post(f["url"], headers=f["headers"], json={"action": "submit", "repo": "foreign/repo"})
