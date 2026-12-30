@@ -83,6 +83,27 @@
 .credits-pack__price { color: var(--muted); font-size: 14px; line-height: 1.4; }
 .credits-packs__text { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .credits-packs__text--hold { color: var(--text); font-weight: 500; }
+.credits-packs__tax { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.credits-packs__tax label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.credits-packs__tax select {
+  appearance: none;
+  max-width: 200px;
+  min-height: 44px;
+  padding: 0 32px 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: linear-gradient(45deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 17px center / 6px 6px no-repeat,
+    linear-gradient(135deg, transparent 43%, var(--muted) 43% 57%, transparent 57%) right 12px center / 6px 6px no-repeat,
+    var(--bg);
+  color: var(--text);
+  font: inherit;
+  text-overflow: ellipsis;
+}
+.credits-packs__tax select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.credits-packs__tax option { background: var(--surface); color: var(--text); }
+.credits-packs__text a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+/* A smaller figure makes iPhones zoom in on the menu. */
+@supports (-webkit-touch-callout: none) { .credits-packs__tax select { font-size: 16px; } }
 .credits-packs__foot { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.45; text-align: center; }
 
 .credits__waiver {
