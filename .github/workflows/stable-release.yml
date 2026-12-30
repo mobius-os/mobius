@@ -1,8 +1,12 @@
 name: Publish Stable release
 
 on:
+  # A tag made by hand.
   push:
     tags: ['v*']
+  # The tag main-image.yml gave a merged version branch: GitHub starts no
+  # workflow for a tag that a workflow's own token made.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -10,8 +14,9 @@ permissions:
 jobs:
   release:
     # Forks inherit workflow files. Never move this repository's image tags or
-    # publish its releases from anywhere else.
-    if: github.repository == 'mobius-os/mobius'
+    # publish its releases from anywhere else. Started by hand on a branch, it
+    # does nothing: only a version tag names a release.
+    if: github.repository == 'mobius-os/mobius' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:

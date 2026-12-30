@@ -393,6 +393,55 @@ def test_a_guests_own_attachment_is_rebuilt_from_the_stored_upload(client, chat,
   assert row["attachments"] == [{"name": "notes.txt", "size": 5, "mime_type": "text/plain"}]
 
 
+def _open_question(db, chat):
+  from app import owner_input_requests as requests
+  from tests.owner_input_fixtures import QUESTION
+  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None, key="tone", spec=dict(QUESTION))
+  row = db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id, key="tone").one()
+  row.shown_revision = row.revision
+  db.commit()
+  return row
+
+
+def _answer_with(client, chat, guest, row, name):
+  return client.post(f"/api/chats/{chat.id}/input-requests/answers", headers=guest["headers"], json={
+    "cid": _cid(), "answers": [{"request_id": row.id, "revision": row.revision, "text": "This is what I see"}],
+    "attachments": [{"name": name, "request_id": row.id, "path": "/data/.secret-key", "size": 1}],
+  })
+
+
+def test_a_guest_answers_with_a_file_they_uploaded(client, chat, db, guest, monkeypatch):
+  assert client.post(f"/api/chats/{chat.id}/uploads", headers=guest["headers"],
+                     files={"files": ("screen.png", PNG, "image/png")}).status_code == 200
+  row = _open_question(db, chat)
+  monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
+  res = _answer_with(client, chat, guest, row, "screen.png")
+  assert res.status_code == 202, res.text
+  db.expire_all()
+  settled = db.get(models.OwnerInputRequest, row.id)
+  assert settled.status == "answered"
+  queued = _pending(db, chat.id)[-1]
+  assert queued["_author"]["role"] == "guest"
+  assert queued["attachments"] == [
+    {"name": "screen.png", "size": len(PNG), "mime_type": "image/png", "request_id": row.id},
+  ]
+  assert "screen.png" in queued["content"] and "/data/.secret-key" not in queued["content"]
+  assert next(u for u in db.get(models.Chat, chat.id).uploads if u["name"] == "screen.png")["claimed"] is True
+
+
+def test_a_guest_cannot_answer_with_the_owners_file(client, auth, chat, db, guest, monkeypatch):
+  client.post(f"/api/chats/{chat.id}/uploads", headers=auth,
+              files={"files": ("payslip.pdf", b"%PDF owner only", "application/pdf")})
+  row = _open_question(db, chat)
+  monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
+  res = _answer_with(client, chat, guest, row, "payslip.pdf")
+  assert (res.status_code, res.json()["detail"]["code"]) == (409, "file_unavailable"), res.text
+  db.expire_all()
+  assert db.get(models.OwnerInputRequest, row.id).status == "open"
+  assert _pending(db, chat.id) == []
+  assert next(u for u in db.get(models.Chat, chat.id).uploads if u["name"] == "payslip.pdf")["claimed"] is False
+
+
 # -- A guest's words never name the chat -------------------------------------------------
 
 def test_a_guests_first_message_does_not_name_the_chat(client, chat, db, guest, monkeypatch):

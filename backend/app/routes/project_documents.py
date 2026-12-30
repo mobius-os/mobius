@@ -48,6 +48,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
@@ -88,13 +89,14 @@ class _Opening:
   by: str
   root: Path
   path: str
+  joined: datetime | None  # when this member joined; None for the owner
 
 
 def _open_access(token: str, project_id: str, path: str) -> _Opening:
   """Who may co-edit this file; raises HTTPException (refused) or
   ``SessionUnavailable`` (edited the ordinary way)."""
   from app import project_agent_access, project_files
-  from app.routes.projects import _change_actor, _project_for, _resolve_project_path
+  from app.routes.projects import _change_actor, _project_for, _resolve_project_path, joined_at
   # Agent keys never open a WebSocket (``AgentKeyScope``), but that
   # middleware reads only the header and ``?token=``, never this hello.
   if AgentKey.from_claims(auth.decode_access_token(token)) is not None:
@@ -115,7 +117,7 @@ def _open_access(token: str, project_id: str, path: str) -> _Opening:
         raise text_sessions.SessionUnavailable("This file was deleted.")
       root, target = _resolve_project_path(project, now_at)
       rel = target.relative_to(root).as_posix()
-    return _Opening(actor, by, root, rel)
+    return _Opening(actor, by, root, rel, joined_at(db, principal))
 
 
 def _access(token: str, project_id: str) -> None:
@@ -380,7 +382,7 @@ async def _receive(
     elif kind == "pull":
       version = message.get("version")
       if type(version) is int:
-        await websocket.send_text(json.dumps(await text_sessions.pull(session, version)))
+        await websocket.send_text(json.dumps(await text_sessions.pull(session, version, opening.joined)))
     elif kind == "cursor":
       fields = [message.get(name) for name in ("version", "anchor", "head")]
       if all(type(value) is int and value >= 0 for value in fields):

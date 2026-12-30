@@ -75,9 +75,8 @@ test('only the project’s own links open in it, and every link leads somewhere 
 
 test('a file cannot name elements of the page or pass a link off as the project’s', { skip }, async () => {
   const page = await openGuide()
-  const html = await page.evaluate(async () => {
-    const { fileDocumentHtml } = await import('/src/components/FileView/fileDocument.js')
-    return fileDocumentHtml('<a id="location" name="body" data-file-path="secret.md" href="https://example.com/">Away</a>', '/data/a.md')
+  const html = await page.evaluate(() => {
+    return window.fileDocumentHtml('<a id="location" name="body" data-file-path="secret.md" href="https://example.com/">Away</a>', '/data/a.md')
   })
   assert.doesNotMatch(html, / (?:id|name|data-file-path)=/)
   assert.match(html, /data-section="location"/)

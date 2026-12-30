@@ -7,6 +7,7 @@ database's own steps, which do not depend on the machine or its load.
 """
 import uuid
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event, insert, select
@@ -81,7 +82,7 @@ def _work(db, read):
 def _first_page(db):
   return list_chats(
     include_app_chats=False, ids=None, limit=60, cursor=None, archived=False,
-    _=None, db=db,
+    _=None, principal=SimpleNamespace(browser=None), db=db,
   )
 
 

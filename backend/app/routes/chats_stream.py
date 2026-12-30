@@ -78,7 +78,7 @@ from app.goal_commands import goal_clear_requested
 from app import connector_confirmations
 from app.owner_input import publish_owner_input_changed
 from app.upload_lifecycle import (
-  UPLOADED_BY, attachment_names, guest_attachments, is_draft, sweep_expired_uploads, upload_file,
+  UPLOADED_BY, attachment_names, file_unavailable, guest_attachments, is_draft, sweep_expired_uploads, upload_file,
 )
 from app.deps import (
   Principal, get_chat_view_principal,
@@ -661,10 +661,7 @@ def _canonical_question_attachments(
     label = name if isinstance(name, str) and name else "An attached file"
     entry = uploads.get(name) if isinstance(name, str) and name else None
     if not entry or upload_file(chat.id, name) is None:
-      raise HTTPException(
-        status_code=409,
-        detail=f"{label} is no longer available. Remove it and attach it again.",
-      )
+      raise file_unavailable(name)
     question = attachment.get(tag)
     if ((question is not None or request_ids is not None)
         and (not isinstance(question, str) or question not in asked)):
@@ -2190,8 +2187,12 @@ async def answer_owner_requests(
   restore = principal.scope == "owner" and owner
   chat = get_active_chat_for_principal(db, chat_id, principal)
   was_archived = bool(restore and chat.archived_at)
-  if body.attachments and not owner:
-    # As on a card: another participant answers, but attaches nothing.
+  if body.attachments and is_chat_guest(principal):
+    # A shared chat's guest attaches files they uploaded here themselves, as
+    # in a message; naming anyone else's is refused.
+    guest_attachments(chat, body.attachments, principal.chat_guest)
+  elif body.attachments and not owner:
+    # As on a card: any other participant answers, but attaches nothing.
     raise HTTPException(status_code=409, detail={
       "code": "answer_invalid", "message": "Only the owner attaches files to an answer.",
     })
@@ -2510,11 +2511,17 @@ async def stream_chat(
   embed_session_id = (
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )
+  from app.agent_coordination import read_by_another
+  from app.peer_message import event_without_notes
   guest_stream = guest_responses.Stream() if is_chat_guest(principal) else None
+  another = await run_settled(read_by_another, db, chat_id, principal.embed_reader)
+  calls: set[str] = set()
 
   def shown(event: dict) -> dict | None:
     """The event as this reader is sent it, or None if it isn't a guest's."""
-    return guest_stream.event(event) if guest_stream is not None else event
+    if guest_stream is not None:
+      return guest_stream.event(event)
+    return event_without_notes(event, calls) if another else event
 
   # Release the DB connection before the stream loop. Like the shell SSE
   # in notify.py, this StreamingResponse would otherwise pin a pooled

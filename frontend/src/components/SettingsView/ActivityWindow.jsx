@@ -1,7 +1,7 @@
 /**
  * Credits → Recent activity: the wallet's whole history in a fixed-height
  * window on the Credits page, newest first under day headings. History can
- * run to thousands of lines, so it is read 50 at a time and the next page
+ * run to thousands of lines, so it is read 200 at a time and the next page
  * loads as the owner scrolls near the bottom of the window.
  *
  * Pages follow the service's `next_cursor`; a service that does not page yet
@@ -17,7 +17,7 @@
 import { useEffect, useRef } from 'react'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { activityHistory, loadOlderActivity } from '../../lib/creditsActivity.js'
-import { activityDays, activityTime, showsActivity } from '../../lib/creditsWallet.js'
+import { activityDays, activityTime, gatherModelUse, showsActivity } from '../../lib/creditsWallet.js'
 import { ActivityRow } from './WalletSection.jsx'
 import './WalletSection.css'
 
@@ -72,7 +72,7 @@ export default function ActivityWindow({ pairing, currency = null }) {
           <div className="wallet-day" key={day.key} role="group" aria-label={day.label}>
             <h3 className="wallet-day__title">{day.label}</h3>
             <ul className="wallet-activity">
-              {day.entries.map(entry => (
+              {gatherModelUse(day.entries).map(entry => (
                 <ActivityRow key={entry.id} entry={entry} when={activityTime(entry.at)} currency={currency} />
               ))}
             </ul>
@@ -88,7 +88,7 @@ export default function ActivityWindow({ pairing, currency = null }) {
         )}
       </>
     ) : (
-      <p className="settings-item wallet-activity__status">No activity yet. Buying credits or using an app that charges shows up here.</p>
+      <p className="settings-item wallet-activity__status">No activity yet. Credits you buy and use show up here.</p>
     )
   }
 

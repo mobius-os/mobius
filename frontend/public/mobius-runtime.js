@@ -2405,7 +2405,7 @@ const EMBED_NS = "moebius:chat-embed:";
 const EMBED_INIT = EMBED_NS + "init";
 const EMBED_GUIDANCE = EMBED_NS + "guidance";
 const EMBED_DESKTOP = EMBED_NS + "desktop";
-const PROJECT_CHAT_EMBED_ID = "project-guest";
+const SHELL_CHAT_EMBED_IDS = ["project-guest", "received-chat"];
 const SHELL_DESKTOP_MEDIA = "(min-width: 1024px)";
 const EMBED_READY = EMBED_NS + "ready";
 const EMBED_MESSAGE_SENT = EMBED_NS + "message-sent";
@@ -2855,7 +2855,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		const scopeValue = hasOwn(opts, "scope") && opts.scope != null ? String(opts.scope).trim() : "";
 		const controlsOn = opts.controls === true || opts.controls !== false && !!scopeValue;
 		let instanceId = `${appId}:${++_embedSeq}:${Date.now()}`;
-		const desktopMedia = appId === PROJECT_CHAT_EMBED_ID && typeof window.matchMedia === "function" ? window.matchMedia(SHELL_DESKTOP_MEDIA) : null;
+		const desktopMedia = SHELL_CHAT_EMBED_IDS.includes(appId) && typeof window.matchMedia === "function" ? window.matchMedia(SHELL_DESKTOP_MEDIA) : null;
 		let hasAuthorizedOnce = false;
 		let authorizationHandoff = null;
 		const { emit, on: onEvent } = makeEmbedEmitter();

@@ -15,6 +15,13 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "frontend-deps.sh"
 WT_NPM_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "wt-npm.sh"
 
 
+@pytest.fixture(autouse=True)
+def _own_accepted_installs(monkeypatch, tmp_path_factory):
+  monkeypatch.setenv(
+    "MOBIUS_FRONTEND_DEPS_CACHE", str(tmp_path_factory.mktemp("accepted-installs")),
+  )
+
+
 def test_wt_npm_is_executable():
   assert os.access(WT_NPM_SCRIPT, os.X_OK)
 
@@ -85,6 +92,51 @@ def test_frontend_dependency_status_accepts_exact_lock_symlink(tmp_path: Path):
 
   assert result.returncode == 0
   assert result.stdout.strip() == "ready"
+
+
+def test_an_unchanged_install_is_listed_by_npm_once(tmp_path: Path, monkeypatch):
+  """npm's answer is reused only while every file it depends on is the same."""
+  frontend = tmp_path / "frontend"
+  _write_project(frontend)
+  fake_bin = tmp_path / "bin"
+  fake_bin.mkdir()
+  listings = tmp_path / "listings"
+  (fake_bin / "npm").write_text(f"#!/bin/sh\necho listed >> {listings}\n")
+  (fake_bin / "npm").chmod(0o755)
+  monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+  listed = lambda: len(listings.read_text().splitlines())
+
+  assert [_status(frontend).stdout.strip() for _ in range(3)] == ["ready"] * 3
+  assert listed() == 1
+
+  # The same version asking for another dependency: only npm can judge it.
+  package = frontend / "node_modules" / "fixture-package"
+  manifest = json.loads((package / "package.json").read_text())
+  (package / "package.json").write_text(json.dumps({
+    **manifest, "dependencies": {"absent": "1.0.0"},
+  }))
+  _status(frontend)
+  assert listed() == 2
+
+  # Another npm answers for itself.
+  (fake_bin / "npm").write_text(f"#!/bin/sh\necho listed >> {listings}\nexit 1\n")
+  assert [_status(frontend).stdout.strip() for _ in range(2)] == ["incomplete"] * 2
+  assert listed() == 4, "a refused install is never remembered"
+
+
+@pytest.mark.parametrize(("damage", "expected"), [
+  (lambda package: shutil.rmtree(package), "incomplete"),
+  (lambda package: (package / "package.json").write_text(
+    '{"name": "fixture-package", "version": "9.9.9"}'), "lock-mismatch"),
+])
+def test_an_accepted_install_is_refused_once_a_package_changes(
+  tmp_path: Path, damage, expected,
+):
+  frontend = tmp_path / "frontend"
+  _write_project(frontend)
+  assert _status(frontend).stdout.strip() == "ready"
+  damage(frontend / "node_modules" / "fixture-package")
+  assert _status(frontend).stdout.strip() == expected
 
 
 def test_frontend_dependency_status_runs_npm_at_canonical_install_root(

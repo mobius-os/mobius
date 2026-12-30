@@ -769,8 +769,8 @@ GATEWAY_PATH = "/api/agent-gateway"
 # The room's only door: this server, on a loopback address no other caller
 # uses. The server knows a request came from a room by the address it arrived
 # on, which no header can change, and accepts only agent keys there
-# (AgentKeyScope). So a credential a room finds anywhere (another program's
-# command line, a file) is useless from inside it.
+# (AgentKeyScope). So a credential a room finds anywhere (a file, a message) is
+# useless from inside it.
 ROOM_HOST = "127.0.0.2"
 
 

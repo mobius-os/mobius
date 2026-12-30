@@ -417,7 +417,7 @@ def inspect_chat_room(
     else:
       # An exact-chat embed sees its visible notes but no unrelated peer roster,
       # goals, helper topology, or sibling-only conversation.
-      snapshot = embedded_chat_snapshot(db, chat_id, message_limit=limit)
+      snapshot = embedded_chat_snapshot(db, chat_id, message_limit=limit, reader=principal.embed_reader)
   except ValueError as exc:
     raise HTTPException(422, str(exc)) from exc
   if snapshot is None:
@@ -465,7 +465,7 @@ def inspect_chat_message(
   """
   require_chat_embed_operation(principal, "chat:read")
   require_active_chat_access(db, chat_id, principal)
-  message = peer_message_for_chat(db, chat_id, message_id)
+  message = peer_message_for_chat(db, chat_id, message_id, reader=principal.embed_reader)
   if message is None:
     raise HTTPException(404, "Peer note not found for this chat.")
   return message
@@ -483,6 +483,6 @@ def inspect_chat_history(
   require_chat_embed_operation(principal, "chat:read")
   get_active_chat_for_principal(db, chat_id, principal)
   try:
-    return chat_message_history(db, chat_id, before=before, limit=limit)
+    return chat_message_history(db, chat_id, before=before, limit=limit, reader=principal.embed_reader)
   except ValueError as exc:
     raise HTTPException(422, str(exc)) from exc

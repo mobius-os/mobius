@@ -698,6 +698,20 @@ const result = await session.finish()
 session.cancel()
 ```
 
+For spoken conversation, open it with `stream: true`. Mono sound then arrives
+live as `samples` events (`Float32Array`, at the rate `ready` reports), with
+the device's own playback and steady noise removed, and the result's `samples`
+is empty. Removing playback puts Android in call mode, which can move the
+device's sound off a Bluetooth speaker; `keepEcho: true` avoids that, and the
+app then hears its own playback. Live sound may be declared for up to four
+hours and ends early when the app or Möbius itself is hidden, or the microphone
+is lost; a finished recording always ends within 60 seconds. The app can keep
+the live sound it receives, so the declared duration, shown to the owner at
+review, is what limits how much it hears per session. A visible app can hold a
+screen wake lock meanwhile (`navigator.wakeLock.request('screen')`); hiding the
+app releases it, and the app asks again when it is shown. Request it from the
+app's own page: Chrome and Edge refuse it to a page the app nests.
+
 Camera recording uses the same session API:
 
 ```js
@@ -996,7 +1010,7 @@ every agent it starts can reach (manifest shape in the `building-apps` skill). S
   still apply after it. The room's door is this server on its own loopback
   address (`agent_roles.ROOM_HOST`, 127.0.0.2), and a request that arrives on
   that address must carry only agent keys, so a credential a room finds
-  anywhere else (another process's command line, a file) is refused there.
+  anywhere else (a file, a message) is refused there.
   The server tells a room's request by the address it arrived on, which no
   header can change. The key stops working as soon as the app's scope
   differs from its grant. Any change of scope, tools or consent (apply, Store
@@ -1057,11 +1071,14 @@ every agent it starts can reach (manifest shape in the `building-apps` skill). S
 - **History.** A confined agent continues only its own grant's session. The
   chat transcript is never reseeded into a room, because it may hold what a
   wider grant (or the era before scopes) read.
-- **Not yet covered:** a room can read other processes' command lines, so
-  nothing secret may be passed as an argument (`mapi` and platform scripts send
-  bearers through a pipe); app jobs and services still run unconfined; searches
-  that run at Anthropic are not recorded one by one; the screenshot capture
-  browser holds the owner's sign-in rather than one limited to the app.
+- **Other programs.** A room sees its own processes and no others: the
+  supervisor opens their details in `/proc` for it (`mobius_fence.py`). Another
+  process's command line can hold what the owner's private chats are about.
+- **Not yet covered:** app jobs and services still run unconfined, and can read
+  every process's command line, so nothing secret may be passed as an argument
+  (`mapi` and platform scripts send bearers through a pipe); searches that run
+  at Anthropic are not recorded one by one; the screenshot capture browser holds
+  the owner's sign-in rather than one limited to the app.
 
 ## Stable error codes
 

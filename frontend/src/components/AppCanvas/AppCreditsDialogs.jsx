@@ -17,9 +17,11 @@ import { appQueries } from '../../hooks/queries.js'
 import {
   armPay, armingWait, paymentAmount, paymentFunds, pressCounts, restartArming, startArming,
 } from '../../lib/creditsPayment.js'
+import { creditsMoney } from '../../lib/creditsMoney.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import AppIcon from '../AppIcon.jsx'
 import Button from '../ui/Button.jsx'
+import CreditCoin from '../ui/CreditCoin.jsx'
 
 function now() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -60,15 +62,33 @@ function useArmedPress(onPress, blocked) {
   }
 }
 
-// The sheet's header: the app's icon, a label and the question.
-function CreditsSheetHead({ appId, name, eyebrow, titleId, title }) {
+function PayingAppIcon({ appId, name, className }) {
   const { data: apps } = appQueries.list.useQuery()
   const app = (apps || []).find(item => String(item.id) === String(appId))
+  return <AppIcon className={className} item={app || { slug: appId }} label={name} size={null} />
+}
+
+// The sheet's header: the coin and the price, in credits and in money. The
+// question itself is only read out, since the price and the buttons ask it.
+function PriceHead({ payment, figure, titleId, question }) {
+  return (
+    <header className="canvas-credits__price">
+      <CreditCoin size={60} className="canvas-credits__coin" />
+      <h2 className="canvas-credits__figure" id={titleId}>
+        <span className="canvas-credits__sr">{question}: </span>{figure}
+      </h2>
+      <span className="canvas-credits__unit">{creditsMoney(payment.price, payment.currency)}</span>
+    </header>
+  )
+}
+
+// A payment that is no longer waiting: the app's icon and what became of it.
+function NoticeHead({ appId, name, titleId, title }) {
   return (
     <header className="app-consent__head">
-      <AppIcon className="app-consent__icon" item={app || { slug: appId }} label={name} size={null} />
+      <PayingAppIcon appId={appId} name={name} className="app-consent__icon" />
       <div>
-        <p className="app-consent__eyebrow">{eyebrow}</p>
+        <p className="app-consent__eyebrow">Credits payment</p>
         <h2 className="app-consent__title" id={titleId}>{title}</h2>
       </div>
     </header>
@@ -111,8 +131,10 @@ export function AppCreditsPaymentDialog({
     containerRef: dialogRef, initialFocusRef: cancelRef, onClose: refusal ? onClose : onCancel,
   })
   const name = appName || payment.app_name || 'This app'
-  const figure = paymentAmount(payment)
+  const count = paymentAmount(payment)
+  const figure = `${count} ${count === '1' ? 'credit' : 'credits'}`
   const notice = closedPaymentNotice(payment, refusal)
+  const cannotPay = 'You can’t pay for this yet'
   const { data, isError, isFetching, refetch } = appQueries.creditsBalance.useQuery({ enabled: !refusal })
   // A failed read keeps the last answer, which may be out of date by now.
   const funds = paymentFunds(payment, isError ? undefined : data)
@@ -129,26 +151,22 @@ export function AppCreditsPaymentDialog({
       aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
       onPointerDownCapture={pay.onActivity} onKeyDownCapture={pay.onActivity}>
       <section className="app-consent canvas-credits__sheet">
-        <CreditsSheetHead appId={appId} name={name} titleId={titleId}
-          eyebrow="Credits payment"
-          title={notice?.title || (funds.blocked ? 'You can’t pay for this yet' : 'Confirm your purchase')} />
-        <div className="canvas-credits__amount">
-          <span className="canvas-credits__figure">{figure}</span>
-          <span className="canvas-credits__unit">in credits</span>
-        </div>
+        {notice ? <NoticeHead appId={appId} name={name} titleId={titleId} title={notice.title} />
+          : <PriceHead payment={payment} figure={figure} titleId={titleId} question={funds.blocked ? cannotPay : 'Confirm your purchase'} />}
         <ul className="app-consent__list">
-          <li className="app-consent__row">
+          <li className="app-consent__row canvas-credits__item">
+            {!notice && <PayingAppIcon appId={appId} name={name} className="canvas-credits__app" />}
             <div>
-              <strong>{payment.description || payment.action}</strong>
+              <strong>{payment.description || payment.action}{notice && ` · ${figure}`}</strong>
               {/* A listing-bound payment names the seller's credits wallet,
                   which is not their mobius.you directory handle. */}
               <span>{payment.listing_id ? 'Credits wallet' : 'By'} @{payment.seller} · in {name}</span>
             </div>
           </li>
           {!notice && (
-            <li className="app-consent__row">
+            <li className={funds.blocked ? 'app-consent__row' : 'canvas-credits__have'}>
               <div>
-                <strong>Möbius credits</strong>
+                {funds.blocked && <strong>{cannotPay}</strong>}
                 <span role="status">{funds.text}</span>
               </div>
               {funds.blocked && (
@@ -171,7 +189,7 @@ export function AppCreditsPaymentDialog({
               ? 'An earlier payment may still go through. Cancel stops this retry, not the earlier payment.'
               : !funds.blocked ? 'Nothing is paid until you confirm.'
               : offersCredits && !onAddCredits
-                ? 'Nothing has been paid. Add credits in Möbius, in Settings under Credits, then come back.'
+                ? 'Nothing has been paid. Add credits in Möbius, in Settings under Möbius, then come back.'
               : 'Nothing has been paid.'}</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}
             <div className="app-consent__actions">
@@ -185,7 +203,7 @@ export function AppCreditsPaymentDialog({
                 <Button key={funds.blocked ? 'blocked' : 'pay'} size="lg" className="app-consent__btn"
                   onPointerDown={pay.onPointerDown} onClick={pay.onClick}
                   disabled={busy || funds.blocked} aria-disabled={pay.armed ? undefined : true}>
-                  {busy ? 'Paying…' : `Pay ${figure} in credits`}
+                  {busy ? 'Paying…' : `Pay ${figure}`}
                 </Button>
               )}
             </div>

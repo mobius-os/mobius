@@ -105,14 +105,20 @@ def is_live(db: Session, chat_id: str) -> bool:
   return share.link_token_hash is not None or bool(live_members(db, chat_id))
 
 
-def live_shared_ids(db: Session) -> set[str]:
-  """Every chat listed under Shared, in two small queries (shared chats are
-  few): a live link, or a person not removed."""
+def live_shared(db: Session) -> dict[str, list[str]]:
+  """Every chat listed under Shared and the @handles of the people in it, in
+  two small queries (shared chats are few): a live link, which names nobody,
+  or people not removed, in the order they were invited."""
   linked = db.query(models.ChatShare.chat_id).filter(models.ChatShare.link_token_hash.isnot(None))
-  peopled = db.query(models.ChatShareMember.chat_id).join(
+  peopled = db.query(models.ChatShareMember.chat_id, models.ChatShareMember.handle).join(
     models.ChatShare, models.ChatShare.chat_id == models.ChatShareMember.chat_id,
-  ).filter(models.ChatShareMember.removed_at.is_(None))
-  return {row[0] for row in linked} | {row[0] for row in peopled}
+  ).filter(models.ChatShareMember.removed_at.is_(None)).order_by(
+    models.ChatShareMember.invited_at, models.ChatShareMember.id,
+  )
+  shared: dict[str, list[str]] = {row[0]: [] for row in linked}
+  for chat_id, handle in peopled:
+    shared.setdefault(chat_id, []).append(handle)
+  return shared
 
 
 def _in_chat(db: Session, chat: models.Chat, member_id: str | None) -> models.ChatShareMember | None:

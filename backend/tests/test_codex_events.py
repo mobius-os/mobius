@@ -25,6 +25,20 @@ def test_mobius_insufficient_credits_code_does_not_claim_a_balance_or_trial():
   assert "trial" not in message.lower()
 
 
+def test_mobius_credits_on_hold_do_not_send_anyone_to_buy_more():
+  error = (
+    'unexpected status 402 Payment Required: {"error":{"message":'
+    '"a card payment on this account is disputed; this waits until the '
+    'dispute closes","code":"credits_restricted"}}'
+  )
+
+  message = _codex_user_error(error)
+
+  assert "on hold" in message and "before you buy more" in message
+  assert "[Open Settings](/shell/?settings=mobius-models)" in message
+  assert "{" not in message
+
+
 def test_mobius_max_request_cost_reason_takes_priority_over_generic_code():
   error = (
     'unexpected status 402 Payment Required: {"error":{"message":'

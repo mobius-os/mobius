@@ -235,6 +235,7 @@ GUEST_ROUTES = {
   ("POST", "/api/chats/{chat_id}/messages"),
   ("DELETE", "/api/chats/{chat_id}/pending/{cid}"),
   ("PATCH", "/api/chats/{chat_id}/pending/{cid}"),
+  ("GET", "/api/chats/{chat_id}/people/{handle}/picture"),
   ("GET", "/api/chats/{chat_id}/runtime"),
   ("GET", "/api/chats/{chat_id}/stream"),
   ("GET", "/api/chats/{chat_id}/upload-limits"),

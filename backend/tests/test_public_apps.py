@@ -112,7 +112,7 @@ def test_public_host_delegates_game_input_and_sharing_to_the_app_frame(
   # never matches; `*` is what actually reaches it.
   assert (
     'allow="fullscreen *; gamepad *; accelerometer *; gyroscope *; '
-    'magnetometer *; web-share *"'
+    'magnetometer *; screen-wake-lock *; web-share *"'
   ) in page
 
 

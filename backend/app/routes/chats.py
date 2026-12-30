@@ -107,7 +107,7 @@ from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
 from app.owner_input import OwnerInputKind
 from app.deps import (
-  Principal, get_current_owner_for_lifecycle_control,
+  Principal, acts_for_guest, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
   get_chat_lifecycle_observer, get_chat_lifecycle_principal,
   get_chat_view_principal, get_owner_or_chat_embed_principal,
@@ -477,7 +477,7 @@ def _project_ref_for_chat(db: Session, chat) -> dict | None:
 def _chat_create_response(chat: models.Chat, db: Session) -> dict:
   detail = _chat_detail_response(chat, db=db)
   return {
-    **_owner_chat_summary(chat, project_ref=_project_ref_for_chat(db, chat)),
+    **_owner_chat_summary(chat, project_ref=_project_ref_for_chat(db, chat), shared_with=[]),
     "messages": detail["messages"],
     "detail": detail,
   }
@@ -653,6 +653,7 @@ def _owner_chat_summary(
   unseen_failure_version: int | None = None,
   project_ref: dict | None = None,
   shared: bool = False,
+  shared_with: list[str] | None = None,
 ) -> dict:
   """Canonical owner-list shape for a Chat or its lightweight projection.
 
@@ -693,8 +694,11 @@ def _owner_chat_summary(
     ),
     "has_unseen_failure": unseen_failure_version is not None,
     "unseen_failure_version": unseen_failure_version,
-    # Listed under Shared rather than Chats (chat_shares.is_live).
+    # Listed under Shared rather than Chats (chat_shares.live_shared).
     "shared": shared,
+    # The people in it, by @handle: none when only a public link is on, and
+    # null for a reader who is not told (the sharing sheet refuses them too).
+    "shared_with": shared_with,
   }
 
 
@@ -775,6 +779,16 @@ def _question_anchor_index(messages, anchor_key):
     query = query.filter(row.seq != messages.live_index)
   found = query.order_by(row.seq).first()
   return found[0] if found is not None else None
+
+
+def _as_read_by(principal: Principal, db: Session, chat_id: str, response: dict) -> dict:
+  """A read of the transcript: a shared chat's guest gets the guest's own, and
+  another project member's reader gets it without the author's notes."""
+  if is_chat_guest(principal):
+    return guest_responses.chat(response)
+  from app.agent_coordination import read_by_another
+  from app.peer_message import without_notes
+  return without_notes(response) if read_by_another(db, chat_id, principal.embed_reader) else response
 
 
 def _chat_detail_window(
@@ -1434,6 +1448,7 @@ def list_chats(
   cursor: str | None = Query(default=None, max_length=512),
   archived: bool = False,
   _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
   """The owner's drawer rows, a page at a time, in drawer order.
@@ -1482,9 +1497,10 @@ def list_chats(
     db, None if first_drawer_read or scope is None else scope,
     request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
   )
-  shared_ids = chat_shares.live_shared_ids(db)
+  shared = chat_shares.live_shared(db)
+  untold = acts_for_guest(principal)
   if first_drawer_read:
-    scope = [*scope, *_always_listed_chat_ids(db, attention, shared_ids)]
+    scope = [*scope, *_always_listed_chat_ids(db, attention, set(shared))]
 
   # Pinned chats sort first (newest pin at top of the pinned group),
   # then unpinned by owner-send recency. `activity_at` is the drawer
@@ -1585,7 +1601,7 @@ def list_chats(
     if (
       first_drawer_read and chat.id not in page_ids and chat.pinned_at is None
       and handoff["kind"] == "none" and unseen_failure is None
-      and chat.id not in shared_ids
+      and chat.id not in shared
     ):
       # Read as a possible attention row from a loose candidate set (a stopped
       # Goal without a hold, a park with no handoff), but quiet: it belongs at
@@ -1606,7 +1622,8 @@ def list_chats(
         }
         if chat.project_ref_id is not None else None
       ),
-      shared=chat.id in shared_ids,
+      shared=chat.id in shared,
+      shared_with=None if untold else shared.get(chat.id, []),
     ))
   # Every row is already plain JSON (isoformat strings, dicts, lists), so skip
   # FastAPI's generic re-encoding walk: on a long list it cost about as much as
@@ -2578,7 +2595,7 @@ def get_chat(
     total_messages=response.get("total"),
     returned_messages=len(response.get("messages") or []),
   )
-  return guest_responses.chat(response) if is_chat_guest(principal) else response
+  return _as_read_by(principal, db, chat_id, response)
 
 
 @router.get("/{chat_id}/runtime")
@@ -2653,7 +2670,7 @@ def get_chat_runtime(
     park=continuation_handoff_for_chat(db, chat.id),
     goal=response["goal"],
   )
-  return guest_responses.chat(response) if is_chat_guest(principal) else response
+  return _as_read_by(principal, db, chat_id, response)
 
 
 @router.get("/{chat_id}/message-sources")
@@ -2697,7 +2714,7 @@ def get_chat_activity(
   require_chat_embed_operation(principal, "chat:read")
   get_active_chat_for_principal(db, chat_id, principal)
   try:
-    return chat_activity_page(db, chat_id, before=before, limit=limit)
+    return chat_activity_page(db, chat_id, before=before, limit=limit, reader=principal.embed_reader)
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2719,7 +2736,7 @@ def get_chat_helper_conversation(
     raise HTTPException(
       status_code=404, detail="This helper's conversation is not available.",
     )
-  return conversation
+  return _as_read_by(principal, db, chat_id, conversation)
 
 
 @router.get("/{chat_id}/activity-detail")
@@ -2797,12 +2814,27 @@ def get_chat_activity_detail(
   )
   from app.owner_input_activity import with_resolution_prompts
   projected = with_resolution_prompts(projected, db=db, chat_id=chat.id)[0]["blocks"]
-  return {
+  return _as_read_by(principal, db, chat_id, {
     "entries": [
       {"item": block, "idx": raw_index}
       for (raw_index, _), block in zip(selected, projected, strict=True)
     ],
-  }
+  })
+
+
+def _is_about_other_chats(
+  principal: Principal, db: Session, chat_id: str, tool_use_id: str,
+) -> bool:
+  """Whether a stored result is one ``without_notes`` leaves out for this reader."""
+  from app.agent_coordination import read_by_another
+  from app.chat_event_sink import get_active_sink
+  from app.chat_transcript import materialized_messages
+  from app.peer_message import calls_about_other_chats
+  if not read_by_another(db, chat_id, principal.embed_reader):
+    return False
+  sink = get_active_sink(chat_id)
+  saved = list(materialized_messages(get_active_chat_for_principal(db, chat_id, principal)))
+  return tool_use_id in calls_about_other_chats([*saved, *(sink.assistant_blocks if sink else ())])
 
 
 @router.get("/{chat_id}/tool-output/{tool_use_id}", response_class=PlainTextResponse)
@@ -2839,6 +2871,8 @@ def get_tool_output_by_id(
   # The barrier refreshes the request transaction. Recheck the chat so a
   # concurrent soft-delete cannot expose a sidecar after its parent vanished.
   require_active_chat_access(db, chat_id, principal)
+  if _is_about_other_chats(principal, db, chat_id, tool_use_id):
+    raise HTTPException(status_code=404, detail="tool output not found")
   query = db.query(models.ToolOutput).filter(
     models.ToolOutput.chat_id == chat_id,
     models.ToolOutput.tool_use_id == tool_use_id,

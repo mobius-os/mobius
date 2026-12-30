@@ -20,7 +20,7 @@ import { catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.j
 import { orderPickerModels } from '../../lib/modelPickerOrder.js'
 import {
   PROVIDER_AVAILABILITY_PHASE,
-  mobiusOutOfCredit,
+  mobiusCreditProblem,
   resolveProviderAvailability,
   visibleProviderModels,
 } from '../../lib/providerAvailability.js'
@@ -238,6 +238,7 @@ export default function AgentModelList({
         const info = providerInfoFor(pid, statuses)
         const providerConfigured = configuredProviders.has(pid)
         const { locked = false, title } = providerRow?.(pid) || {}
+        const creditProblem = pid === 'mobius' ? mobiusCreditProblem(statuses?.mobius) : ''
         const rowEfforts = modelEfforts(info.efforts, m)
         const selected = showSelection && isSelectedRow(registry, pid, m, selection)
         // The footer follows the chosen model even where the row is not
@@ -252,9 +253,7 @@ export default function AgentModelList({
             label={m.label}
             subtitle={!providerConfigured
               ? `${info.label} · Not connected`
-              : pid === 'mobius' && mobiusOutOfCredit(statuses?.mobius)
-                ? `${info.label} · No credit`
-                : info.label}
+              : [info.label, creditProblem].filter(Boolean).join(' · ')}
             setup={providerSetup?.(pid, info.label) || null}
             selected={selected}
             disabled={disabled || locked || !providerConfigured}

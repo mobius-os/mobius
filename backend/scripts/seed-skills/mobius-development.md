@@ -202,8 +202,13 @@ reason to hide or skip validation. Inside Möbius:
   3 GB; `allocation failed` means that test ran away, so fix the test. A
   component test that renders through Vite creates its server with
   `createSsrRenderServer` from `frontend/src/lib/__tests__/ssrRenderServer.mjs`,
-  and one that loads the app in Chromium with `createPageTestServer` from
-  `pageTestServer.mjs` beside it, never with `createServer` directly;
+  and one that opens the app in Chromium mounts a fixture module with
+  `servedPages` from `servedPages.mjs` beside it (or a harness built on it, such
+  as `mountedShell`), never with `createServer` directly. That page is bundled
+  once and reused until anything in `frontend/src`, `frontend/scripts` or the
+  build settings changes, so a page cannot import `/src/…` by address: have the
+  fixture put what the test needs on `window`. A part the app loads later keeps
+  its source path, so `page.route('**/Name.jsx', …)` still holds or fails it;
 - if the worktree runner says the checkout lock differs from the image runtime,
   treat those results as useful but not dependency-authoritative and use a
   lock-matched environment or hosted checks for that contract. When it refuses

@@ -16,7 +16,7 @@
 
 import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
-import { creditsMoney, money } from '../../lib/creditsMoney.js'
+import { creditsMoney, creditsText, money } from '../../lib/creditsMoney.js'
 import { amountMoney, earningsMoney, keepQuestion, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
 
 const MICRO_PER_MINOR = 10_000
@@ -118,7 +118,7 @@ function QuoteRow({ title, value }) {
 
 export default function EarningsPanel({
   earnings, currency, pairing = null, busy = '',
-  payoutsUrl = '', serviceHost = '',
+  payoutsUrl = '', serviceHost = '', payoutsOpen = true,
   onQuote = () => {}, onRetryQuote = () => {}, onConfirm = () => {}, onCancel = () => {}, onCheck = () => {}, onKeep = () => {},
 }) {
   const [asking, setAsking] = useState(null)
@@ -246,7 +246,7 @@ export default function EarningsPanel({
               <ChevronDown className="settings-item__chevron" width={16} height={16} aria-hidden="true" />
             </span>
           </button>
-        ) : (
+        ) : !payoutsOpen ? null : (
           <div className="settings-item">
             <span className="settings-item__body">
               <span className="settings-item__title">Payouts</span>
@@ -333,7 +333,7 @@ export default function EarningsPanel({
         ) : active === 'convert' ? (
           <div className="settings-item settings-item--block" role="group" aria-label="Confirm">
             <p className="settings-item-panel__text">
-              {keepQuestion(confirmedMoney(asking.amount_micro, currency), owed)}
+              {keepQuestion(confirmedMoney(asking.amount_micro, currency), creditsText(asking.amount_micro, 'price'), owed)}
             </p>
             <div className="settings-actions">
               <button type="button" className="settings__btn settings__btn--sm" onClick={keep}>Keep as credits</button>

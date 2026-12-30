@@ -6,12 +6,13 @@ import assert from 'node:assert/strict'
 
 export const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 
-// A chat still opening has its messages in the page, clipped away, and gives the
-// focus back when something in them takes it: text typed that early goes elsewhere.
-const SHOWN = '.chat__scroll:not([aria-hidden])'
+// An opening chat is laid out but clipped away until it is shown, and sends
+// focus back out until then (useKeyboardBarrier in ChatView.jsx). Playwright
+// counts clipped rows as visible, so typing would land in the message box.
+const SHOWN = '.chat__scroll:not([aria-hidden="true"])'
 
 /** `withPage(viewport, mobile, query, run, preload)` for `shell`: a fresh
- * context at /shell/?chat=quiet<query>, once its owner block is drawn. */
+ * context at /shell/?chat=quiet<query>, once its owner block is shown. */
 export function quietPages(shell) {
   return async function withPage(viewport, mobile, query, run, preload = null) {
     const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })

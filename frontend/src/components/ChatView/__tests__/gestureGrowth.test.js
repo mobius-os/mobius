@@ -48,7 +48,7 @@ async function costs(exchanges) {
     await page.goto(`${shell.origin}/shell/?chat=pin`)
     await page.locator(`${CHAT} [data-key="a${exchanges - 1}"]`).waitFor({ timeout: 60000 })
     // The page's own styles, which main.jsx loads and the fixture does not.
-    await page.evaluate(() => import('/src/index.css'))
+    await page.addStyleTag({ url: '/src/index.css?direct' })
     await settled(page)
     const cost = {}
     // The second round is measured: the first loads each gesture's own code.

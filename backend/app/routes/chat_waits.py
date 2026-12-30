@@ -197,6 +197,9 @@ def read_dependency_text(
   if row is None:
     raise HTTPException(status_code=404, detail="No such follow.")
   require_active_chat_access(db, row.waiting_chat_id, principal)
+  from app.agent_coordination import read_by_another
+  if read_by_another(db, row.waiting_chat_id, principal.embed_reader):
+    raise HTTPException(status_code=404, detail="No such follow.")
   from app.goal_dependencies import dependency_full_texts
   return dependency_full_texts(
     db, row, include_foreign_context=principal.scope != "chat_embed",

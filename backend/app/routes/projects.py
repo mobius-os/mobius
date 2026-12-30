@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
@@ -599,6 +599,16 @@ def _project_for(
   if _PROJECT_ROLES.get(principal.role, -1) < _PROJECT_ROLES[minimum_role]:
     raise HTTPException(403, f"{minimum_role.capitalize()} access is required.")
   return project
+
+
+def joined_at(db: Session, principal: ProjectPrincipal) -> datetime | None:
+  """When a member joined, or None for the owner. What the project held, and
+  what people were doing in it, before that is not theirs to see: it can be
+  the very thing that was removed before they were invited. A route that
+  shows more than the project as it is now holds what it shows to this."""
+  if principal.is_owner:
+    return None
+  return db.query(models.ProjectMember.joined_at).filter(models.ProjectMember.id == principal.member_id).scalar()
 
 
 def _invite_hash(secret: str) -> str:
@@ -2067,9 +2077,11 @@ def list_project_work_claims(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   now = now_naive_utc()
+  joined = joined_at(db, principal)
   rows = db.query(models.ProjectWorkClaim).filter(
     models.ProjectWorkClaim.project_id == project.id,
     models.ProjectWorkClaim.expires_at > now,
+    *([models.ProjectWorkClaim.updated_at >= joined] if joined else []),
   ).order_by(models.ProjectWorkClaim.updated_at.desc()).limit(24).all()
   from app.agent_coordination import private_names_for
   private = private_names_for(
@@ -3351,18 +3363,25 @@ def list_project_changes(
   stream (``project_change_stream``) pushes the same pages as they happen.
   """
   project = _project_for(db, project_id, principal, "viewer")
-  return change_page(db, project, after)
+  return change_page(db, project, after, joined_at(db, principal))
 
 
-def change_page(db: Session, project: models.Project, after: int | None) -> dict[str, Any]:
+def change_page(
+  db: Session, project: models.Project, after: int | None, joined: datetime | None = None,
+) -> dict[str, Any]:
   """The changes after a cursor, as the polling route and the change stream
   both serve them: at most 100, with the cursor to continue from and whether
-  the client missed a pruned stretch."""
+  the client missed a pruned stretch. A member who ``joined`` gets none from
+  before that (``joined_at``)."""
   latest = db.query(models.ProjectChange.id).filter(
     models.ProjectChange.project_id == project.id,
   ).order_by(models.ProjectChange.id.desc()).limit(1).scalar() or 0
   if after is None:
     return {"cursor": latest, "changes": [], "truncated": False}
+  if joined is not None:
+    after = max(after, db.query(func.max(models.ProjectChange.id)).filter(
+      models.ProjectChange.project_id == project.id, models.ProjectChange.created_at < joined,
+    ).scalar() or 0)
   oldest = db.query(models.ProjectChange.id).filter(
     models.ProjectChange.project_id == project.id,
   ).order_by(models.ProjectChange.id.asc()).limit(1).scalar()
@@ -3588,6 +3607,20 @@ async def undo_project_version(
   }
 
 
+def _seen_files(
+  db: Session, project: models.Project, principal: ProjectPrincipal,
+) -> frozenset[tuple[str, str]] | None:
+  """Every file the project held since a member joined, when the last commit
+  is older than that and so may hold what was removed before; None when it may
+  be compared with in full (``project_git.project_status``)."""
+  joined = joined_at(db, principal)
+  if joined is None or project_git.last_commit_at(_project_root(project)) >= joined:
+    return None
+  start = project_history.seen_from(str(project.id), principal.member_id)
+  # Not settled yet, or a project whose history is an app's: only new files.
+  return frozenset() if start is None else project_history.files_since(str(project.id), start)
+
+
 @router.get("/{project_id}/git/status")
 def get_project_git_status(
   project_id: str,
@@ -3597,7 +3630,7 @@ def get_project_git_status(
   project = _project_for(db, project_id, principal, "viewer")
   root = _project_root(project)
   with _project_git(db, project):
-    status = project_git.project_status(root)
+    status = project_git.project_status(root, seen=_seen_files(db, project, principal))
     app_id = linked_app_id(project.template_snapshot_json)
     if app_id:
       app = db.get(models.App, app_id)
@@ -3763,13 +3796,14 @@ def get_project_git_diff(
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
   with _project_git(db, project):
+    seen = _seen_files(db, project, principal)
     if not target.is_file():
       relative = target.relative_to(root).as_posix()
       deleted = any(row["path"] == relative and row["status"] == "deleted"
-                    for row in project_git.project_status(root)["changes"])
+                    for row in project_git.project_status(root, seen=seen)["changes"])
       if not deleted:
         raise HTTPException(404, "File not found.")
-    return project_git.project_file_diff(root, target)
+    return project_git.project_file_diff(root, target, seen=seen)
 
 
 @router.get("/{project_id}/git/remote")
