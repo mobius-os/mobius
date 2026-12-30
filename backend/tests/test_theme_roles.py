@@ -429,18 +429,15 @@ def _composed_states():
   model_selected_hover = _rule("components/ui/ModelOption.css", ".model-option--selected:hover")
   queued_row = _rule(chat, ".queued__row--in-composer")
   queued_label = _rule(chat, ".queued__in-composer")
-  # The question nudge wears the composer's shared glass, whose pigment is
-  # declared on the foot; the resume nudge keeps its own accent-tinted fill.
-  nudge = _rule(chat, ".chat__question-nudge,\n.chat__resume-nudge")
+  # The attention nudges wear the composer's shared glass, whose pigment is
+  # declared on the foot.
+  nudge = _rule(chat, ".chat__question-nudge")
   glass_fill = _prop(_rule(chat, ".chat__pill,\n.chat__plus,\n.chat__question-nudge,\n.chat__jump-latest::before"),
                      "background-color")
   m = re.fullmatch(r"var\((--[\w-]+)\)", glass_fill)
   assert m, f"question nudge fill is not one foot variable: {glass_fill}"
   question_fill = _prop(_rule(chat, ".chat__foot"), m.group(1))
   question_hover = _rule(chat, ".chat__question-nudge:hover")
-  # Its own rule, not the shared layout rule whose list it ends.
-  resume = re.search(r"\}\s*\.chat__resume-nudge\s*\{([^}]*)\}", (SRC / chat).read_text(encoding="utf-8")).group(1)
-  resume_hover = _rule(chat, ".chat__resume-nudge:hover")
   receipt = _rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt")
   reveal = _rule("components/ChatView/SecureInputCard.css", ".secure-card--reveal .secure-card__receipt")
   qcard = _rule("components/ChatView/QuestionCard.css", ".qcard")
@@ -482,8 +479,6 @@ def _composed_states():
      _prop(_rule("components/Drawer/Drawer.css", ".drawer__item:is(.drawer__item--active, [data-menu-open])"), "background"), "var(--bg)"),
     ("question nudge at rest", _prop(nudge, "color"), question_fill, "var(--bg)"),
     ("question nudge hover", _prop(nudge, "color"), _prop(question_hover, "background-color"), "var(--bg)"),
-    ("resume nudge at rest", _prop(nudge, "color"), _prop(resume, "background"), "var(--bg)"),
-    ("resume nudge hover", _prop(resume_hover, "color"), _prop(resume_hover, "background"), "var(--bg)"),
     ("secure receipt (green)",
      _prop(_rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt strong"), "color"),
      _prop(receipt, "background"), "var(--surface)"),
