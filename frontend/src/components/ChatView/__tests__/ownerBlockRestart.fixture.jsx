@@ -65,8 +65,36 @@ window.calls = { answers: 0, restarts: 0 }
 let answerTurns = 0
 const nextAnswerRun = () => ((answerTurns += 1) === 1 ? 'a-answer' : `a-answer-${answerTurns}`)
 
+const mail = []
+// Durable waits (`window.turn.arm/fire/stop`), kept as the server keeps them:
+// armed or fired they are owed (`waits`); a turn takes every fired one at its
+// provider entry, a moment after its start (`turn_results`), and its line
+// then leads that turn's reply. A turn that ends takes them off the owed list
+// unless it was cut off.
+const waits = []
 // A run keeps its id as its reply is cut into parts by the answers it takes.
 const runOf = id => String(id).split(':assistant:')[0]
+const carriedNow = wait => state.running && wait.runs.includes(runOf(state.runId))
+const WAIT_ENTRY_MS = 80
+const waitLine = (wait, woke) => ({ id: wait.id, description: wait.description, condition_owner: 'Checks', status: wait.status,
+  woke_answer: woke, delivery_pending: woke && !wait.done && !carriedNow(wait),
+  result_disposition: null, checks_count: 1, duration_seconds: 65 })
+const turnResults = () => {
+  const carried = waits.filter(wait => !wait.done && carriedNow(wait))
+  return carried.length ? { run_id: runOf(state.runId), carried: carried.map(wait => wait.id),
+    wait_summaries: carried.filter(wait => wait.runs[0] === runOf(state.runId)).map(wait => waitLine(wait, true)) } : null
+}
+const owedWaits = () => waits.filter(wait => !wait.done).map(wait => ({ id: wait.id, description: wait.description, kind: 'command', command: 'true',
+  condition_owner: 'Checks', status: wait.status, can_withdraw: true, delivery_pending: wait.status === 'met', resume_blocker: null,
+  checks_count: 1, interval_secs: 60, next_check_at: null, deadline_at: null }))
+const takeWaits = runId => {
+  if (!waits.some(wait => wait.status === 'met' && !wait.done)) return
+  setTimeout(() => {
+    if (!state.running || runOf(state.runId) !== runId) return
+    for (const wait of waits) if (wait.status === 'met' && !wait.done) wait.runs.push(runId)
+    window.server.changed()
+  }, WAIT_ENTRY_MS)
+}
 const nativeFetch = window.fetch.bind(window)
 const system = systemStream()
 let live = null
@@ -87,10 +115,12 @@ const begin = id => {
   state.runUpdates += 1
   chat.running = true
   chat.updated_at = new Date().toISOString()
+  takeWaits(id)
 }
 // A run leaves running: its reply is saved and the block site moves to it,
 // with a version bump, as the server does.
-const close = () => {
+const close = ({ cut = false } = {}) => {
+  if (!cut) for (const wait of waits) if (wait.runs.includes(runOf(state.runId))) wait.done = true
   const reply = { role: 'assistant', id: state.runId, ts: Date.now() - 500, run_ended_ts: Date.now(),
     blocks: state.reply ? [{ type: 'text', content: state.reply }] : [] }
   messages.push(reply)
@@ -112,16 +142,54 @@ window.turn = {
     state.reply += words
     send({ type: 'text', content: words, text_item_id: `t-${state.runId}` })
   },
+  // The turn's next step: it takes a waiting answer first, then writes.
+  step(words) {
+    if (state.queued.length && live) window.turn.take()
+    window.turn.text(words)
+  },
   // The running turn takes the waiting answer: the server seals what is
   // written so far above it (nothing, when nothing is), and the reply goes on below.
-  take() {
+  // A read can tell the page so `late` ms before its stream does.
+  take(late = 0) {
     const rows = state.queued.map(row => ({ ...row, steered: true, steered_owner: false }))
     const [sealed, id] = [state.reply, state.runId]
     const parts = sealed ? [{ type: 'text', content: sealed }] : []
     messages.push(...(sealed ? [{ role: 'assistant', id, ts: Date.now() - 500, blocks: parts }] : []), ...rows)
     Object.assign(state, { queued: [], reply: '', runId: `${runOf(id)}:assistant:${takes += 1}` })
-    live.enqueue(encode({ type: 'steered_into_turn', pending_revision: 9, messages: rows, assistant_message_id: id,
-      sealed_items: parts, next_assistant_message_id: state.runId, items: [] }))
+    const cut = encode({ type: 'steered_into_turn', pending_revision: 9, messages: rows, assistant_message_id: id,
+      sealed_items: parts, next_assistant_message_id: state.runId, items: [] })
+    if (!late) return live.enqueue(cut)
+    window.server.changed()
+    setTimeout(() => live?.enqueue(cut), late)
+  },
+  // Another agent's message to this chat, placed as the server places it: at
+  // the running reply's end, or by its time alone while nothing is written.
+  mail(id) {
+    const position = state.running && state.reply
+      ? { assistant_message_id: state.runId, block_index: 0, text_offset: state.reply.length } : null
+    mail.unshift({ id: `peer:${id}`, message_id: id, type: 'peer_message', kind: 'note', sender_chat_id: 'other', sender_name: 'Other chat',
+      recipient_chat_id: CHAT, recipient_name: 'Release notes', broadcast: false, delivery: 'next_turn', body: `Message ${id}.`,
+      created_at: new Date().toISOString().replace('Z', ''), display_position: position })
+    system.send({ type: 'agent_coordination_message', senderChatId: 'other', recipientChatIds: [CHAT], broadcast: false })
+  },
+  // The agent waits for something; it ends (and wakes the chat when nothing
+  // runs); or the wait is stopped, which closes the latest answer.
+  arm(id) {
+    waits.push({ id, description: `Checks ${id} finish`, status: 'armed', runs: [], done: false })
+    window.server.changed()
+  },
+  fire() {
+    const wait = waits.find(entry => entry.status === 'armed')
+    if (!wait) return
+    wait.status = 'met'
+    window.server.changed()
+    if (!state.running) setTimeout(() => { if (!state.running && !state.down) window.turn.start(`wait-resume-${wait.id}`) }, 60)
+  },
+  stop() {
+    const wait = waits.find(entry => entry.status === 'armed')
+    if (!wait) return
+    Object.assign(wait, { status: 'cancelled', done: true, answer: messages.findLast(msg => msg.role === 'assistant').id })
+    window.server.changed()
   },
   // Whether this tab follows the running turn's stream.
   attached: () => Boolean(live),
@@ -178,7 +246,7 @@ window.server = {
   // The restart's drain: the running turn parks (its reply is final), and
   // the platform goes away.
   restart() {
-    if (state.running) close()
+    if (state.running) close({ cut: true })
     state.down = true
     window.server.onRestart?.()
     try { live?.error(new TypeError('network error')) } catch {}
@@ -189,6 +257,11 @@ window.server = {
   answerDelay: 0,
   // The chat changed: a saved copy of it no longer proves its own rows.
   touch() { chat.updated_at = new Date().toISOString(); state.version += 1 },
+  // The server goes on saving a part of a reply already on screen.
+  savedText(id, content) {
+    messages.find(row => row.id === id).blocks = [{ type: 'text', content }]
+    window.server.touch()
+  },
   changed: () => system.send({ type: 'chat_wait_changed', chatId: CHAT, chat_id: CHAT, source: 'timer' }),
   // How long a press takes to commit (ms): it is a request of its own.
   pressDelay: 0,
@@ -202,7 +275,12 @@ window.server = {
 // The saved rows as the server serves them: a press shows where it was made.
 const pressItem = () => ({ key: 'restart', kind: 'restart', prompt: restartRequest.prompt, restart: state.pressed.status,
   asked: { id: restartRequest.id, kind: 'restart', prompt: restartRequest.prompt, options: [], asking_run_id: 'a-ask' } })
+const leads = (wait, msg) => (wait.answer ? wait.answer === msg.id
+  : wait.runs[0] && messages.find(row => row.role === 'assistant' && runOf(row.id) === wait.runs[0]) === msg)
 const served = () => messages.map(msg => {
+  const lines = msg.role !== 'assistant' ? [] : waits.filter(wait => leads(wait, msg))
+    .map(wait => waitLine(wait, !wait.answer))
+  if (lines.length) return { ...msg, wait_summaries: lines }
   if (!state.pressed || msg.cid !== state.pressed.recordedIn) return msg
   const { owner_unanswered: _listed, ...record } = msg
   return { ...record, owner_answers: [...msg.owner_answers, pressItem()] }
@@ -295,10 +373,10 @@ async function serve(path, method, options, query) {
   }
   const detail = () => ({
     ...chat, ...page(),
-    run_id: state.running ? state.runId : null, run_status: state.running ? 'running' : null,
+    run_id: state.running ? runOf(state.runId) : null, run_status: state.running ? 'running' : null,
     runtime_revision: state.runUpdates,
     active_assistant_message_id: state.running ? state.runId : null, goal: null, handoff: null, pending_messages: state.queued, pending_question_id: null,
-    waits: [], background_helpers: [], owner_requests: state.open, owner_block_run_id: state.site,
+    waits: owedWaits(), turn_results: turnResults(), background_helpers: [], owner_requests: state.open, owner_block_run_id: state.site,
     owner_requests_version: state.version,
   })
   if (path === '/api/events/system') return system.open()
@@ -316,6 +394,7 @@ async function serve(path, method, options, query) {
     return json(runtime)
   }
   if (path === `/api/chats/${CHAT}/stream`) return state.running ? runStream() : new Response(null, { status: 204 })
+  if (path === `/api/chats/${CHAT}/activity`) return json({ events: mail, next_before: null })
   if (path === '/api/health') return json({ ok: true, boot_id: 'boot-1' })
   return shellRead(path) || json({})
 }

@@ -1,6 +1,7 @@
 /* Pure presentation helpers for settled Waiting transcript markers. */
 
 import { goalDependencyOutcomeLabel } from './goalProgress.js'
+import { assistantReplyRoot } from './steerContinuity.js'
 import { waitConditionLabel } from './waitingPresentation.js'
 
 function formatDuration(seconds) {
@@ -21,17 +22,35 @@ const OUTCOMES = {
   cancelled: { kicker: 'Wait stopped', tone: 'stopped', spoken: 'Stopped wait' },
 }
 
-/** New receipts distinguish a waking delivery from a Goal outcome. Older
- * summaries lack that distinction, so retain their historical placement. */
-export function waitWokeItsAnswer(summary) {
-  if (summary?.target_kind) return summary.result_disposition === 'delivered' && !!summary.received_run_id
-  if (summary?.result_disposition === 'retired_by_goal_outcome'
-    || summary?.result_disposition === 'withdrawn'
-    || summary?.result_disposition === 'withdrawn_after_attempt') return false
-  if (summary?.result_disposition === 'delivered'
-    || summary?.result_disposition === 'scheduled') return true
-  // legacy_consumed and absent dispositions cannot identify a receiving run.
-  return summary?.status !== 'cancelled' && !summary?.delivery_pending
+const CLOSED_UNREAD = new Set(['retired_by_goal_outcome', 'withdrawn', 'withdrawn_after_attempt'])
+
+/** Whether a finished wait started the answer it is shown with (it leads it),
+ * as the server placed it; otherwise it closes the answer whose wait ended. A
+ * page this browser saved before the server said so is read by its outcome. */
+export const waitWokeItsAnswer = summary => summary?.woke_answer ?? (summary?.target_kind
+  ? summary.result_disposition === 'delivered' && !!summary.received_run_id
+  : !!summary && summary.status !== 'cancelled' && !summary.delivery_pending && !CLOSED_UNREAD.has(summary.result_disposition))
+
+/** The waits still owed to this chat, shown above the composer. The running
+ * turn's own (`turn_results.carried`) left there for its reply. */
+export function owedWaits(runtime) {
+  const carried = new Set(runtime?.turn_results?.carried || [])
+  return (Array.isArray(runtime?.waits) ? runtime.waits : []).filter(wait => !carried.has(wait.id))
+}
+
+/** The reply a turn writes shows what started it from its first moment: the
+ * lines the server names for the running turn (`turn_results`) lead its first
+ * row until a saved row brings them, in the same place. */
+export function withTurnResults(messages, results) {
+  if (!results?.wait_summaries?.length) return messages
+  const at = messages.findIndex(message => message.role === 'assistant' && !message.hidden
+    && assistantReplyRoot(message) === results.run_id)
+  if (at < 0) return messages
+  const shown = new Set(messages.flatMap(message => message.wait_summaries || []).map(line => line.id))
+  const missing = results.wait_summaries.filter(line => !shown.has(line.id))
+  if (!missing.length) return messages
+  return messages.map((message, index) => (index === at
+    ? { ...message, wait_summaries: [...(message.wait_summaries || []), ...missing] } : message))
 }
 
 export function waitHistoryViewModel(summary) {

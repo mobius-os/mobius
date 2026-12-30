@@ -209,7 +209,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   Fired when this browser exhausts its reconnect attempts but the backend
  *   turn may still be running. Callers may preserve the last-good payload,
  *   but must not treat this as a terminal run boundary.
- * @param {() => void} [callbacks.onReplyReplaced]
+ * @param {(nextAssistantMessageId: string) => void} [callbacks.onReplyReplaced]
  *   Fired before a catch-up that belongs to another reply replaces the one on
  *   screen, whose end this socket never saw. Callers keep that reply until the
  *   authoritative read this asks for brings its saved row.
@@ -279,7 +279,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  * exists because ChatView's `handleStop` reads it from a closure
  * that crosses a render boundary (after the `/chat/stop` await),
  * and the queue-vs-fresh-send guard in `doSend` reads it from a
- * callback fired during `setSending`'s commit window. Both paths
+ * callback fired while the turn's state commits. Both paths
  * need the latest value RIGHT NOW, not the value captured at last
  * render — so the ref is load-bearing, not a convenience.
  */
@@ -857,10 +857,10 @@ export default function useStreamConnection(chatId, {
   onStreamEndRef.current = onStreamEnd
   const onConnectionLostRef = useRef(onConnectionLost)
   onConnectionLostRef.current = onConnectionLost
-  const onReplyReplacedRef = useRef(onReplyReplaced)
-  onReplyReplacedRef.current = onReplyReplaced
   const onSystemEventRef = useRef(onSystemEvent)
   onSystemEventRef.current = onSystemEvent
+  const onReplyReplacedRef = useRef(onReplyReplaced)
+  onReplyReplacedRef.current = onReplyReplaced
   const onNeedsRefreshRef = useRef(onNeedsRefresh)
   onNeedsRefreshRef.current = onNeedsRefresh
   const onCatchUpSettledRef = useRef(onCatchUpSettled)
@@ -1122,9 +1122,11 @@ export default function useStreamConnection(chatId, {
         // whatever partial it last read, so ask for one authoritative read
         // unless this catch-up already asked for one.
         const previousReplyId = latestAssistantMessageIdRef.current
-        const replyReplaced = !catchUpRefreshRequested && !!previousReplyId
+        const otherReply = !!previousReplyId
           && !!catchUpAssistantMessageId && previousReplyId !== catchUpAssistantMessageId
-        if (replyReplaced) onReplyReplacedRef.current?.()
+        const replyReplaced = otherReply && !catchUpRefreshRequested
+        // The reply on screen leaves the stream here, so it is kept first.
+        if (otherReply) onReplyReplacedRef.current?.(catchUpAssistantMessageId)
         if (catchUpItems.length > 0) {
           // Reconcile-into-existing (lever 2c): merge the replayed items onto
           // the on-screen items by key so unchanged items keep their object +

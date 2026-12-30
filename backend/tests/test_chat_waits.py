@@ -2509,18 +2509,112 @@ def test_wait_history_cannot_borrow_a_receiving_run_from_another_chat(
   assert list(summaries) == [1]
 
 
-def test_undelivered_history_does_not_claim_follow_up_completed(client, owner_token, db):
+def _wait_turn_history(db, chat_id):
+  """The marker each answer carries, as (answer, wait, leads it, follow-up pending)."""
+  base = now_naive_utc() - timedelta(seconds=100)
+  messages = [
+    {"role": "assistant", "id": run_id, "ts": round((base + timedelta(seconds=at)).replace(tzinfo=UTC).timestamp() * 1000)}
+    for run_id, at in (("declaring", 0), ("carrier", 200), ("retry", 300))
+    if run_id == "declaring" or db.get(models.ChatRun, run_id) is not None
+  ]
+  return [
+    (messages[index]["id"], row["id"], row["woke_answer"], row["delivery_pending"])
+    for index, rows in chat_waits_mod.terminal_wait_summaries_by_message_index(db, chat_id, messages).items()
+    for row in rows
+  ]
+
+
+@pytest.mark.parametrize("after", ["withdrawn", "withdrawn_after_attempt", "retired_by_goal_outcome"])
+def test_a_line_shown_on_the_reply_that_took_it_stays_when_the_result_is_closed_later(client, owner_token, db, after):
   chat_id = _owner_chat(client, owner_token)
+  row = _command_wait(db, chat_id=chat_id, description="CI outcome", command="true")
+  row.status, row.met_at, row.created_by_run_id = "met", now_naive_utc(), "declaring"
+  db.commit()
+  _carry(db, chat_id, "carrier", row.id, status="failed")
+  assert _wait_turn_history(db, chat_id) == [("carrier", row.id, True, True)]
+  row.result_disposition, row.result_disposed_at = after, now_naive_utc()
+  db.commit()
+  assert _wait_turn_history(db, chat_id) == [("carrier", row.id, True, False)]
+
+
+def test_a_retry_leads_with_the_line_when_the_first_attempt_left_no_reply(client, owner_token, db):
+  chat_id = _owner_chat(client, owner_token)
+  row = _command_wait(db, chat_id=chat_id, description="CI outcome", command="true")
+  row.status, row.met_at = "met", now_naive_utc()
+  db.commit()
+  _carry(db, chat_id, "silent", row.id, status="failed")
+  _carry(db, chat_id, "retry", row.id)
+  read = client.get(f"/api/chats/{chat_id}/runtime", headers={"Authorization": f"Bearer {owner_token}"}).json()
+  assert [line["id"] for line in read["turn_results"]["wait_summaries"]] == [row.id]
+
+
+def test_a_restarts_line_leads_the_turn_it_starts_and_nothing_before_it(client, owner_token, db):
+  chat_id = _owner_chat(client, owner_token)
+  auth = {"Authorization": f"Bearer {owner_token}"}
+  row = _command_wait(db, chat_id=chat_id, description="Restart", command="true")
+  row.kind, row.status, row.met_at = "platform_activation", "met", now_naive_utc()
+  row.resume_delivered_at, row.result_disposition = now_naive_utc(), "scheduled"
+  db.commit()
+  before = {"role": "assistant", "id": "declaring", "ts": 1000}
+  project = lambda messages: {messages[index]["id"]: [line["woke_answer"] for line in lines] for index, lines in
+    chat_waits_mod.terminal_wait_summaries_by_message_index(db, chat_id, messages).items()}
+  assert project([before]) == {}, "never the reply before it while its own is not there yet"
+  resumed = chat_waits_mod.activation_run_id(row.id)
+  db.add(models.ChatRun(id=resumed, chat_id=chat_id, status="running", started_at=now_naive_utc()))
+  db.commit()
+  carried = client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()["turn_results"]
+  assert (carried["run_id"], [line["id"] for line in carried["wait_summaries"]]) == (resumed, [row.id])
+  assert project([before, {"role": "assistant", "id": resumed, "ts": 2000}]) == {resumed: [True]}
+
+
+def _carry(db, chat_id, run_id, wait_id, *, status="running"):
+  db.add(models.ChatRun(id=run_id, chat_id=chat_id, status=status, provider_execution_admitted=True,
+    started_at=now_naive_utc(), admitted_wait_results_json=[wait_id]))
+  db.commit()
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_a_finished_waits_line_leads_the_reply_that_took_it_and_never_moves(client, owner_token, db, succeeds):
+  """It has one place from the moment a turn takes the result until forever:
+  not the end of an earlier answer first, not the end of its own while that is
+  written, and not a retry's answer later."""
+  chat_id = _owner_chat(client, owner_token)
+  auth = {"Authorization": f"Bearer {owner_token}"}
   row = _command_wait(db, chat_id=chat_id, description="CI outcome", command="true")
   row.status = "met"
   row.met_at = now_naive_utc()
   db.commit()
-  messages = [{"role": "assistant", "content": "Wait armed", "ts": int(row.created_at.replace(tzinfo=UTC).timestamp()*1000)}]
-  summary = chat_waits_mod.terminal_wait_summaries_by_message_index(db, chat_id, messages)[0][0]
-  assert summary["status"] == "met"
-  assert summary["delivery_pending"] is True
-  _a_turn_carrying_it_succeeds(db, chat_id, row.id)
-  assert chat_waits_mod.terminal_wait_summaries_by_message_index(db, chat_id, messages)[0][0]["delivery_pending"] is False
+  runtime = lambda: client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()
+  assert _wait_turn_history(db, chat_id) == [], "owed work: shown above the composer until a turn takes it"
+  assert [wait["id"] for wait in runtime()["waits"]] == [row.id]
+  assert runtime()["turn_results"] is None
+
+  _carry(db, chat_id, "carrier", row.id)
+  assert _wait_turn_history(db, chat_id) == [("carrier", row.id, True, False)]
+  carried = runtime()["turn_results"]
+  assert (carried["run_id"], carried["carried"]) == ("carrier", [row.id])
+  assert [(line["id"], line["woke_answer"], line["delivery_pending"]) for line in carried["wait_summaries"]] == [
+    (row.id, True, False)], "the reply shows its line before it has a row"
+
+  run = db.get(models.ChatRun, "carrier")
+  if succeeds:
+    assert chat_waits_mod.stage_wait_results_delivered(db, chat_id, (row.id,), run_id="carrier") == 1
+  run.status = "completed" if succeeds else "failed"
+  db.commit()
+  assert _wait_turn_history(db, chat_id) == [("carrier", row.id, True, not succeeds)]
+  assert runtime()["turn_results"] is None
+  if not succeeds:
+    from app import transcript_rows
+    transcript_rows.append(db, db.get(models.Chat, chat_id), {"role": "assistant", "id": "carrier", "ts": 1,
+      "blocks": [{"type": "text", "content": "Cut off."}]})
+    _carry(db, chat_id, "retry", row.id)
+    assert _wait_turn_history(db, chat_id) == [("carrier", row.id, True, False)]
+    assert runtime()["turn_results"]["wait_summaries"] == [], "the line stays with the first reply"
+    assert runtime()["turn_results"]["carried"] == [row.id]
+    assert chat_waits_mod.stage_wait_results_delivered(db, chat_id, (row.id,), run_id="retry") == 1
+    db.get(models.ChatRun, "retry").status = "completed"
+    db.commit()
+    assert _wait_turn_history(db, chat_id) == [("carrier", row.id, True, False)]
 
 
 @pytest.mark.parametrize("deleted", [False, True], ids=["settled-resume", "deleted-chat"])

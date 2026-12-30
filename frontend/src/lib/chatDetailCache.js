@@ -225,6 +225,7 @@ export function chatDetailCacheValue(data = {}) {
     // projections include the complete envelope below.
     owner_requests: Array.isArray(data.owner_requests) ? data.owner_requests : [],
     waits: Array.isArray(data.waits) ? data.waits : [],
+    turn_results: data.turn_results || null,
     background_helpers: data.background_helpers
       && typeof data.background_helpers === 'object'
       ? data.background_helpers

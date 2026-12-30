@@ -2,7 +2,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { presentAssistantActivity, assistantReplyGroups } from '../assistantReplies.js'
-import { mergeProjectedActivity, foldPeerActivity } from '../peerTimeline.js'
 import { mergeAdjacentCompactActivityEntries, insertPositionedActivity } from '../activityPosition.js'
 const tool = (id, status = 'done') => ({ type: 'tool', tool: 'Bash', tool_use_id: id, status })
 const row = (n, blocks, extra = {}) => ({ key: `key-${n}`, index: n,
@@ -27,7 +26,7 @@ test('prose, question and outcome metadata keep their real boundaries and live o
     assert.equal(rows[0].message.blocks.some(b => b.reply_activity_live), false)
     assert.deepEqual(rows[1].message.blocks.map(b => b.type), [boundary.type])
   }
-  for (const extra of [{ continuation_reason: 'resume' }, { wait_summaries: [{ id: 'w' }] }]) {
+  for (const extra of [{ continuation_reason: 'resume' }, { wait_summaries: [{ id: 'w', woke_answer: true }] }]) {
     const { rows } = presentAssistantActivity([row(0, [tool('a')]), row(1, [tool('b')], extra)], { activeIndex: 1 })
     assert.equal(rows[0].message.blocks.length, 1)
   }
@@ -63,48 +62,18 @@ test('Goal-root helper delivery connects the same physical reply, never a differ
 })
 
 test('an undelivered wait outcome stays after the continuing activity, not before it', () => {
-  const before = [row(0, [tool('a')]), row(1, [tool('b')], { wait_summaries: [{ status: 'met', delivery_pending: true }] })]
+  const before = [row(0, [tool('a')]), row(1, [tool('b')], { wait_summaries: [{ status: 'met', woke_answer: false }] })]
   const { rows } = presentAssistantActivity(before, { activeIndex: 1 })
   assert.equal(rows[0].message.blocks.length, 2)
-  assert.equal(rows[1].message.wait_summaries[0].delivery_pending, true)
+  assert.equal(rows[1].message.wait_summaries[0].woke_answer, false)
 })
 
-test('projected helper and peer boundaries survive the chosen live source once, in order', () => {
-  const old = tool('a')
-  const live = { ...old, output: 'newer output' }
-  const helper = { type: 'helper_result', id: 'helper', activityId: 'helper:one' }
-  const peer = { type: 'tool', tool: 'PeerMessage', tool_use_id: 'peer-one' }
-  const projected = [peer, old, helper]
-  const stamped = { ...live, raw_index: 0 }
-  assert.deepEqual(mergeProjectedActivity([live], projected, [old]), [peer, stamped, helper])
-  assert.deepEqual(mergeProjectedActivity([peer, live, helper], projected, [old]), [peer, live, helper])
-  const folded = foldPeerActivity([row(0, [old]).message], {
-    slots: new Map([[1, [helper]]]), tools: new Map(), positions: new Map(),
-  }, 'chat')
-  assert.equal(folded.slots.size, 0)
-  assert.deepEqual(mergeProjectedActivity([live], folded.messages[0].blocks, [old]), [stamped, helper])
-})
-
-test('prepended mail never shifts the recorded boundary of another note in a folded source', () => {
+test('mail at a joined row\'s start never shifts the recorded boundary of another note there', () => {
   const a = row(0, [tool('a')]), b = row(1, [tool('b'), tool('c')])
-  const notes = [{ id: 'inside', display_position: { assistant_message_id: b.message.id, block_index: 1 }, sender_name: 'Inside' }]
-  const projected = foldPeerActivity([a.message, b.message], {
-    slots: new Map([[1, [{ id: 'before', sender_name: 'Before' }]]]), tools: new Map(), positions: new Map([[b.message.id, notes]]),
-  }, 'chat')
-  const { rows, positions } = presentAssistantActivity([a, { ...b, message: projected.messages[1] }], { activeIndex: 1, positions: projected.positions })
-  const entries = rows[0].message.blocks.map((item, idx) => ({ item, idx }))
-  const shown = insertPositionedActivity(entries, positions.get(a.message.id), a.message.blocks, 'chat')
-  assert.deepEqual(shown.map(e => e.item.tool_use_id), ['a', 'peer-before', 'b', 'peer-inside', 'c'])
-})
-
-test('prepended mail never shifts the recorded boundary of another note in a live source', () => {
-  const a = row(0, [tool('a')]), b = row(1, [tool('b'), tool('c')])
-  const notes = [{ id: 'inside', display_position: { assistant_message_id: b.message.id, block_index: 1 }, sender_name: 'Inside' }]
-  const projected = foldPeerActivity([a.message, b.message], {
-    slots: new Map([[1, [{ id: 'before', sender_name: 'Before' }]]]), tools: new Map(), positions: new Map([[b.message.id, notes]]),
-  }, 'chat')
-  const live = mergeProjectedActivity([tool('b'), tool('c', 'running')], projected.messages[1].blocks, b.message.blocks)
-  const { rows, positions } = presentAssistantActivity([a, { ...b, message: { ...b.message, blocks: live } }], { activeIndex: 1, positions: projected.positions })
+  const at = (id, block_index) => ({ id, sender_name: id, display_position: { assistant_message_id: b.message.id, block_index } })
+  const { rows, positions } = presentAssistantActivity([a, b], {
+    activeIndex: 1, positions: new Map([[b.message.id, [at('before', 0), at('inside', 1)]]]),
+  })
   const entries = rows[0].message.blocks.map((item, idx) => ({ item, idx }))
   const shown = insertPositionedActivity(entries, positions.get(a.message.id), a.message.blocks, 'chat')
   assert.deepEqual(shown.map(e => e.item.tool_use_id), ['a', 'peer-before', 'b', 'peer-inside', 'c'])
@@ -117,19 +86,8 @@ test('the first legacy thinking disclosure keeps its ordinal when compact activi
   assert.equal(combined.entries[0].idx, thinking.idx)
 })
 
-test('projected helper boundaries survive saved prose with stamped source coordinates', () => {
-  const raw = [tool('a'), { type: 'text', content: 'Still checking.' }, tool('b')]
-  const helper = { type: 'helper_result', id: 'helper', activityId: 'helper:one' }
-  const live = [...raw, tool('c', 'running')]
-  const projected = foldPeerActivity([row(0, raw).message], {
-    slots: new Map([[1, [helper]]]), tools: new Map(), positions: new Map(),
-  }, 'chat').messages[0].blocks
-  assert.deepEqual(mergeProjectedActivity(live, projected, raw), [...live.map((block, raw_index) => ({ ...block, raw_index })), helper])
-})
-
-
 test('a delivered wait before the first fragment does not split its continuing tools', () => {
-  const before = [row(0, [tool('a')], { wait_summaries: [{ status: 'met', delivery_pending: false }] }), row(1, [tool('b')])]
+  const before = [row(0, [tool('a')], { wait_summaries: [{ status: 'met', woke_answer: true }] }), row(1, [tool('b')])]
   const { rows } = presentAssistantActivity(before)
   assert.deepEqual(rows[0].message.blocks.map(b => b.tool_use_id), ['a', 'b'])
   assert.deepEqual(rows[1].message.blocks, [])
@@ -139,7 +97,7 @@ test('a delivered wait before the first fragment does not split its continuing t
 test('an absorbed middle fragment keeps following tools after its trailing outcome', () => {
   for (const outcome of [{ goal_summaries: [{ id: 'goal' }] },
     { wait_summaries: [{ status: 'cancelled' }] },
-    { wait_summaries: [{ status: 'met', delivery_pending: true }] }]) {
+    { wait_summaries: [{ status: 'met', woke_answer: false }] }]) {
     const before = [row(0, [tool('a')]), row(1, [tool('b')], outcome), row(2, [tool('c')])]
     const { rows } = presentAssistantActivity(before)
     assert.deepEqual(rows[0].message.blocks.map(b => b.tool_use_id), ['a', 'b'])
@@ -149,12 +107,11 @@ test('an absorbed middle fragment keeps following tools after its trailing outco
   }
 })
 
-test('reply notes and leading causes remain boundaries across selected fragments', () => {
-  const before = [row(0, [tool('a')]), { ...row(1, [tool('b')]), notes: [{ id: 'boundary' }] }, row(2, [tool('c')])]
+test('leading causes remain boundaries across selected fragments', () => {
+  const before = [row(0, [tool('a')]), row(1, [tool('b')], { continuation_reason: 'restart' }), row(2, [tool('c')])]
   const { rows } = presentAssistantActivity(before)
   assert.deepEqual(rows[0].message.blocks.map(b => b.tool_use_id), ['a'])
   assert.deepEqual(rows[1].message.blocks.map(b => b.tool_use_id), ['b', 'c'])
-  assert.deepEqual(rows[1].notes, before[1].notes)
 })
 
 test('saved activity crosses empty source anchors but stops at an error', () => {

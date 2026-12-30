@@ -146,7 +146,7 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )?.[0] || ''
   assert.doesNotMatch(
     runtimePoll,
-    /setServerRunningState|setActiveGoalState/,
+    /setTurnRunning|setActiveGoalState/,
     'one server snapshot must not publish through independent field setters',
   )
   assert.equal(
@@ -171,7 +171,7 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatView,
-    /disconnect\(\{ clearStreaming: true \}\)\s*promoteStreamToMessages\(\)\s*setSending\(false\)\s*setServerRunningLocalState\(false\)[\s\S]{0,700}status: 'paused'/,
+    /disconnect\(\{ clearStreaming: true \}\)\s*promoteStreamToMessages\(\)\s*setTurnPhase\('idle'\)[\s\S]{0,700}status: 'paused'/,
     'a confirmed Stop must preserve the goal as paused',
   )
   assert.match(
@@ -366,8 +366,13 @@ function invalidationHarness({ running = false } = {}) {
     processedExternalSignalRef: { current: EMPTY_CHAT_RUN_SIGNAL },
     externalSignalRef: { current: EMPTY_CHAT_RUN_SIGNAL },
     externalReconcileInFlightRef: { current: false }, externalClaimedRunRef: { current: false },
-    sendingRef: { current: running }, isStreamingRef: { current: running },
-    localStartRequestRef: { current: null }, fetchGenRef: { current: 0 }, chatId: 'owner',
+    turnPhaseRef: { current: running ? 'running' : 'idle' }, isStreamingRef: { current: running },
+    setTurnRunning: running => state.turnLearned?.(running),
+    connectToStream: () => {}, hasUnloadedNewerRef: { current: false }, onExternalRunEventRef: { current: null },
+    embedded: false, setEmbeddedRunActive: () => {}, shouldAttachRunningStream: () => false,
+    retireReads: () => retire(),
+    turnActiveNow: () => state.turnPhaseRef.current !== 'idle' || state.isStreamingRef.current,
+    localStartRequestRef: { current: null }, fetchGenRef: { current: 0 }, transcriptReadRef: { current: null }, chatId: 'owner',
     handlingStopRef: { current: false },
     chatRunSignalDelta, invalidateSharedRuntimeRead: () => {},
     readRuntime: async () => {}, readDetail: async () => {},
@@ -375,6 +380,8 @@ function invalidationHarness({ running = false } = {}) {
     reconcileRuntimeState: (...args) => state.readRuntime(...args),
     fetchMessages: (...args) => state.readDetail(...args),
   }
+  const retireReads = chatView.match(/const retireReads = useCallback\((\(\) => \{[\s\S]*?\n  \}), \[/)[1]
+  const retire = new Function('state', `const { transcriptReadRef, fetchGenRef, invalidateSharedRuntimeRead, chatId } = state; return ${retireReads}`)(state)
   const drain = new Function('state', `const { ${Object.keys(state).join(', ')} } = state; return ${callback}`)(state)
   const handler = shellSource.split("} else if (ev.type === 'chat_wait_changed') {")[1]
     .split("} else if (ev.type === 'chat_run_started')")[0]
@@ -427,6 +434,92 @@ test('idle invalidation re-downloads the transcript only when the runtime read c
   assert.equal(detailReads, 2, 'a failed, superseded, or unadopted read still falls back')
 })
 
+test('an invalidation that retires a transcript read in flight issues that read again, even mid-reply', async () => {
+  // After a restart the stream asks for the transcript (the reply it left
+  // behind exists only there); the reconnect's invalidation retires that read
+  // and, while a reply streams, would otherwise skip the detail page.
+  const owner = invalidationHarness({ running: true })
+  const reads = []
+  owner.state.readDetail = async ({ isCurrent, ...options }) => { reads.push(options) }
+  owner.state.readRuntime = async () => ({ running: true, transcriptCurrent: false })
+  const options = { force: true, authoritative: true }
+  owner.state.transcriptReadRef.current = { gen: owner.state.fetchGenRef.current, options }
+  owner.invalidate()
+  await owner.drain()
+  assert.deepEqual(reads, [options], 'the retired read runs again with its own options')
+  owner.state.transcriptReadRef.current = null
+  owner.invalidate()
+  await owner.drain()
+  assert.equal(reads.length, 1, 'with nothing retired, a streaming chat still skips the page')
+})
+
+test('news that a turn started or ended retires every read sent before it', async () => {
+  for (const [event, snapshot, expected] of [
+    ['chat_run_started', { running: true }, [true]],
+    ['chat_run_finished', { running: false }, ['read', false]],
+    ['chat_run_finished', null, ['read', false]],
+  ]) {
+    const owner = invalidationHarness({ running: event === 'chat_run_finished' })
+    const steps = [], reads = []
+    owner.state.isStreamingRef.current = false
+    owner.state.externalClaimedRunRef.current = event === 'chat_run_finished'
+    owner.state.turnLearned = value => steps.push(value)
+    const retired = owner.state.transcriptReadRef.current = { gen: 0, options: { force: true, terminal204: true } }
+    owner.state.readDetail = async ({ isCurrent, ...options }) => {
+      reads.push([owner.state.fetchGenRef.current, options])
+      if (event === 'chat_run_finished') steps.push('read')
+      return snapshot
+    }
+    owner.state.externalSignalRef.current = advanceChatRunSignal(owner.state.externalSignalRef.current, event)
+    await owner.drain()
+    assert.equal(await retired.replacement, snapshot, 'whoever waited for it gets the new answer')
+    assert.deepEqual(steps, expected, 'a turn ends with what it left, never before the read that brings it')
+    assert.deepEqual(reads, [[1, { force: true, terminal204: true, authoritative: true }]],
+      'the read it replaces is issued again, newer than the news')
+  }
+})
+
+test('a read overtaken by newer news shows nothing, and no news is lost with it', async () => {
+  const running = { running: true }, idle = { running: false }
+  // [first news, news arriving during its read, answers, phases learned]
+  for (const [first, second, answers, expected] of [
+    ['chat_run_finished', 'chat_run_started', [idle, running], ['running']],
+    ['chat_run_finished', 'chat_run_reconcile', [idle, null], ['running', 'idle']],
+    ['chat_run_started', 'chat_run_finished', [running, idle], ['running', 'idle']],
+    ['chat_run_started', 'chat_run_reconcile', [running, running], ['running', 'running']],
+  ]) {
+    const wasRunning = first === 'chat_run_finished'
+    const owner = invalidationHarness({ running: wasRunning })
+    const phases = wasRunning ? ['running'] : []
+    const signal = event => {
+      owner.state.externalSignalRef.current = advanceChatRunSignal(owner.state.externalSignalRef.current, event)
+    }
+    const learn = value => {
+      owner.state.turnPhaseRef.current = value ? 'running' : 'idle'
+      phases.push(owner.state.turnPhaseRef.current)
+    }
+    owner.state.isStreamingRef.current = false
+    owner.state.externalClaimedRunRef.current = wasRunning
+    owner.state.turnLearned = learn
+    const retired = owner.state.transcriptReadRef.current = { gen: 0, options: { force: true } }
+    let reads = 0
+    owner.state.readDetail = async ({ isCurrent }) => {
+      const answer = answers[reads++]
+      owner.state.transcriptReadRef.current = null
+      if (reads === 1) signal(second)
+      if (!isCurrent()) return undefined
+      if (answer && answer.running !== (owner.state.turnPhaseRef.current === 'running')) learn(answer.running)
+      return answer
+    }
+    signal(first)
+    await owner.drain()
+    assert.equal(reads, 2, `${first}, ${second}: the overtaken read is made again`)
+    assert.equal(await retired.replacement, answers[1], 'whoever waited is answered by the read that counts')
+    const shown = phases.filter((phase, i) => phase !== phases[i - 1])
+    assert.deepEqual(shown, [...new Set(expected)], `${first}, ${second}`)
+  }
+})
+
 // Runs the real refreshRuntimeState against a fake server, so the drain sees
 // the same transcript proof the mounted chat would.
 function runtimeRefreshHarness(owner, server, overrides = {}) {
@@ -439,7 +532,7 @@ function runtimeRefreshHarness(owner, server, overrides = {}) {
     handlingStopRef: { current: false }, messagesRef: { current: [] },
     parkedQuestionHydrationRef: { current: null }, fetchGenRef: owner.state.fetchGenRef,
     localStartRequestRef: owner.state.localStartRequestRef, isStreamingRef: owner.state.isStreamingRef,
-    sendingRef: owner.state.sendingRef, chatId: owner.state.chatId, CHAT_FETCH_TIMEOUT_MS: 1,
+    turnPhaseRef: owner.state.turnPhaseRef, chatId: owner.state.chatId, CHAT_FETCH_TIMEOUT_MS: 1,
     apiFetch: async () => ({ json: async () => server.runtime() }), jsonOrThrow: res => res.json(), chatPath,
     sharedRuntimeRead: (_chatId, read) => read(), inspectRuntimeSnapshot: () => ({ adopt: true, settled: null }),
     shouldAdoptRuntimeAssistantOwner: () => false, shouldRecoverSettledRuntime: () => false,
@@ -452,7 +545,7 @@ function runtimeRefreshHarness(owner, server, overrides = {}) {
     fetchMessages: (...args) => owner.state.fetchMessages(...args),
     commitRuntimeSnapshot: noop, updateChatRuntimeCache: noop, onRuntimeSettledIdle: noop,
     setActiveAssistantMessageId: noop, setRecoveryRunId: noop, setContinuationWait: noop,
-    setSending: noop, setServerRunningLocalState: noop, setGoalPresentationLocalState: noop,
+    setTurnPhase: noop, setGoalPresentationLocalState: noop,
     setLiveQuestionId: noop, applyOwnerProjection: noop, ownerRequestsOf: () => [], setArmedWaits: noop, setServerHandoff: noop,
     setChatCompacting: noop, setBackgroundHelpers: noop,
     runtimeTranscriptReconcile, hasUnloadedNewerRef: { current: false },
@@ -522,13 +615,12 @@ test('a window detached from the latest message settles a run that finished unse
         pending_messages: [] }
     },
   }
-  const calls = { sending: [], serverRunning: [], hydrated: 0, transcriptReads: 0 }
+  const calls = { phases: [], hydrated: 0, transcriptReads: 0 }
   const latestDeferredRef = { current: false }
   const harness = runtimeRefreshHarness(owner, server, {
     hasUnloadedNewerRef: { current: true },
     latestDeferredRef,
-    setSending: value => calls.sending.push(value),
-    setServerRunningLocalState: value => calls.serverRunning.push(value),
+    setTurnPhase: value => calls.phases.push(value),
     pendingQueue: { hydrate: () => { calls.hydrated++ } },
     // ChatView's fetchMessages defers every read while the window is detached.
     fetchMessages: async () => {
@@ -545,12 +637,11 @@ test('a window detached from the latest message settles a run that finished unse
   assert.equal(runtime?.transcriptCurrent, false, 'the transcript is still behind')
   assert.equal(calls.transcriptReads, 0, 'the reader stays on the detached window')
   assert.equal(latestDeferredRef.current, true, 'attaching reads the transcript once')
-  assert.deepEqual(calls.sending, [false], 'Stop clears')
-  assert.deepEqual(calls.serverRunning, [false])
+  assert.deepEqual(calls.phases, ['idle'], 'Stop clears')
   assert.equal(calls.hydrated, 1, 'the queue is published')
   // Repeated polls keep the composer settled the same way.
   await harness.refreshRuntimeState()
-  assert.deepEqual(calls.sending, [false, false])
+  assert.deepEqual(calls.phases, ['idle', 'idle'])
   assert.equal(calls.transcriptReads, 0)
 })
 

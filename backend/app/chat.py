@@ -3660,6 +3660,10 @@ async def _admit_provider_execution(
   except Exception:
     if not _run_generation_superseded(chat_id, run_gen):
       raise
+  if wait_results or dependency_results:
+    # The results now belong to this turn's reply, which has no text yet.
+    from app.chat_waits import _broadcast_changed
+    _broadcast_changed(chat_id)
   return not _run_generation_superseded(chat_id, run_gen)
 
 

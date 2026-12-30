@@ -42,7 +42,7 @@ CHAT_FIELDS = frozenset({
   "provider", "auto_resume_on_limit",
 })
 CHAT_WITHHELD = frozenset({
-  "goal", "active_goal_objective", "waits", "background_helpers",
+  "goal", "active_goal_objective", "waits", "turn_results", "background_helpers",
   "agent_settings_json", "effective_agent_settings", "provider_switch_locked",
   "session_id", "title_locked", "pinned_at", "created_by_app_id", "project", "branch_origin",
   "helper_delegation_id", "helper_parent_chat_id", "helper_status",

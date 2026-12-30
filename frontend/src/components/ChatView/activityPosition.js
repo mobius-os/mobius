@@ -11,15 +11,19 @@ function sliceTextBlock(block, start, end = block.content.length) {
     ...(block.markdown_range ? { markdown_range: sliceMarkdownRange(block.markdown_range, start, end) } : {}) }
 }
 
-// Keep markdown constructs whole. The captured prefix never grows, so its
-// preceding complete block boundary is stable even while the paragraph or code
-// fence containing the arrival continues streaming.
-export function activityTextBoundary(content, offset) {
-  const prefix = content.slice(0, offset)
-  const tokens = marked.lexer(prefix)
-  if (!tokens.length) return 0
-  if (tokens.at(-1).type === 'space') return prefix.length
-  return tokens.slice(0, -1).reduce((length, token) => length + token.raw.length, 0)
+/** Where in its text an arrival shows: after the markdown block (paragraph,
+ *  list, code fence) being written when it came, so it never pushes words
+ *  already on screen. Null while that block is still being written
+ *  (`growing`): the arrival shows once the block is complete. */
+export function activityTextBoundary(content, offset, growing = false) {
+  if (!(offset > 0)) return 0
+  const tokens = marked.lexer(content.slice(0, offset))
+  if (!tokens.length || tokens.at(-1).type === 'space') return offset
+  // Only a line end can close a block, so a growing line needs no reading.
+  if (growing && !content.includes('\n', offset)) return null
+  const start = tokens.slice(0, -1).reduce((length, token) => length + token.raw.length, 0)
+  const end = start + (marked.lexer(content.slice(start))[0]?.raw.length || 0)
+  return growing && end >= content.length ? null : Math.max(offset, end)
 }
 
 /** Merge durable peer events back into a compact activity range by their raw
@@ -228,7 +232,8 @@ function storedBoundaryIndex(entries, position) {
   return entries[lastAt + 1]?.idx ?? Number.MAX_SAFE_INTEGER
 }
 
-export function insertPositionedActivity(entries, notes, sourceBlocks, chatId) {
+/** `growing`: the last entry is still being written. */
+export function insertPositionedActivity(entries, notes, sourceBlocks, chatId, { growing = false } = {}) {
   if (!notes?.length) return entries
   const skipped = suppressedQuestionToolIndices(sourceBlocks)
   const boundaries = new Map()
@@ -304,7 +309,9 @@ export function insertPositionedActivity(entries, notes, sourceBlocks, chatId) {
     let offset = 0
     for (const note of notesHere) {
       const capturedOffset = Math.max(0, Math.min(entry.item.content.length, (note.display_position.text_offset || 0) - (entry.item.source_text_offset || 0)))
-      const next = Math.max(offset, activityTextBoundary(entry.item.content, capturedOffset))
+      const boundary = activityTextBoundary(entry.item.content, capturedOffset, growing && entry === projectedEntries.at(-1))
+      if (boundary === null) break
+      const next = Math.max(offset, boundary)
       if (next > offset) result.push({ ...entry, idx: offset ? `${entry.idx}:after:${offset}` : entry.idx, item: sliceTextBlock(entry.item, offset, next) })
       result.push(activity(note))
       offset = next

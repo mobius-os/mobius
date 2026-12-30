@@ -31,6 +31,7 @@ const { default: AssistantReply } = await vite.ssrLoadModule(
 const { assistantReplyGroups } = await vite.ssrLoadModule(
   '/src/components/ChatView/assistantReplies.js',
 )
+const { PeerTimelineContext } = await vite.ssrLoadModule('/src/components/ChatView/peerTimelineContext.js')
 const { persistDisclosureOpen } = await vite.ssrLoadModule(
   '/src/components/ChatView/disclosureState.js',
 )
@@ -271,14 +272,14 @@ test('generated files stay after later prose when a question is not terminal', (
 for (const isStreaming of [true, false]) {
   test(`projected peer activity and durable downloads survive the active handoff (${isStreaming})`, () => {
     const rawBlocks = generatedMessage.blocks
-    const peer = {
-      type: 'tool', tool: 'PeerMessage', tool_use_id: 'peer-review',
-      status: 'done', input: '', output: '',
-    }
+    const mail = { id: 'review', type: 'peer_message', sender_chat_id: 'other', sender_name: 'Reviewer', body: 'Looks fine.',
+      created_at: 1, display_position: { assistant_message_id: generatedMessage.id, block_index: 0 } }
     persistDisclosureOpen('chat-generated-file', 'assistant-file:reply-fold', !isStreaming)
-    const html = renderToStaticMarkup(createElement(AssistantReply, {
+    const html = renderToStaticMarkup(createElement(PeerTimelineContext.Provider, {
+      value: { tools: new Map(), positions: new Map([[generatedMessage.id, [mail]]]) },
+    }, createElement(AssistantReply, {
       replyGroup: assistantReplyGroups([generatedMessage]).get(0),
-      activeMirrorMsg: { ...generatedMessage, blocks: [peer, ...rawBlocks] },
+      activeMirrorMsg: generatedMessage,
       activitySourceBlocks: rawBlocks,
       useDbActivePayload: false,
       hasLivePayload: true,
@@ -286,7 +287,7 @@ for (const isStreaming of [true, false]) {
         type: 'tool', tool: 'Bash', tool_use_id: 'tool-pdf', status: 'done',
       }],
       chatId: 'chat-generated-file', isStreaming,
-    }))
+    })))
     // The message shows in both; finished, it is in the reply's block (open
     // here), whose line counts the command alone.
     assert.match(html, /Exchang(?:ing|ed) messages/i)

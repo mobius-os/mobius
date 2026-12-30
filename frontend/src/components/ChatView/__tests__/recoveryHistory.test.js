@@ -3,7 +3,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { combineRecoveryHistory, supersedeResumedPauseBlocks } from '../chatRuntimeState.js'
 import { projectChatActivity } from '../chatActivity.js'
-import { foldPeerActivity } from '../peerTimeline.js'
 
 const pause = (kind = 'usage_limit', extra = {}) => ({ role: 'assistant', blocks: [
   { type: 'error', resumable: true, pause: { kind }, ...extra },
@@ -36,12 +35,10 @@ test('peer notes and helper results between pause and resume stay between them',
   const note = [{ id: 'n', type: 'peer_message' }]
   const carrier = { role: 'user', hidden: true, kind: 'delegation_result', blocks: [] }
   for (const [rows, timeline] of [
-    // Arrived during the pause: drawn just before the resume row.
-    [[pause(), resume()], { slots: new Map([[1, note]]) }],
     // Positioned on the pause row itself, which must stay drawn.
     [[{ ...pause(), id: 'paused' }, resume()], { positions: new Map([['paused', note]]) }],
     // Drawn on a hidden carrier row between them.
-    [[pause(), carrier, resume()], { slots: new Map([[1, note]]) }],
+    [[pause(), { ...carrier, id: 'carrier' }, resume()], { positions: new Map([['carrier', note]]) }],
   ]) {
     const grouped = display(rows, timeline)
     assert.notEqual(grouped[0].hidden, true)
@@ -117,19 +114,19 @@ test('only helpers that were active at this restart can join its resume card', (
     [{ ...restartPaused, restart_paused_ts: undefined, run_ended_ts: 100 }, resume('restart')],
     [restartPaused, resume('manual')],
   ]) {
-    assert.equal(display([paused, resumed], { slots: new Map([[1, [interrupted]]]) })[1].recovery_events, undefined)
+    assert.equal(display([paused, resumed], { positions: new Map([['paused', [interrupted]]]) })[1].recovery_events, undefined)
   }
 })
 
 test('a linked helper never lets recovery cross a peer note', () => {
   const rows = [restartPaused, resume('restart')]
-  const linked = project(rows, { slots: new Map([[1, [interrupted]]]) })
-  assert.equal(linked.slots.has(1), false)
+  const linked = project(rows, { positions: new Map([['paused', [interrupted]]]) })
+  assert.equal(linked.positions.size, 0)
   assert.equal(linked.messages[1].recovery_events[1].source, interrupted)
 
-  const slots = new Map([[1, [interrupted, { type: 'peer_message' }]]])
-  const combined = project(rows, { slots })
-  assert.equal(combined.slots, slots)
+  const positions = new Map([['paused', [interrupted, { type: 'peer_message' }]]])
+  const combined = project(rows, { positions })
+  assert.equal(combined.positions, positions)
   assert.equal(combined.messages[1].recovery_events, undefined)
 })
 
@@ -207,54 +204,27 @@ test('activity drawn before the pause on a kept row stays there and never blocks
   assert.equal(combined.positions, positions)
 })
 
-// Recovery grouping around the ordinary fold, as the peer timeline applies it.
-const foldInto = (rows, timeline = {}) => combineRecoveryHistory(
-  { ...timeline, messages: supersedeResumedPauseBlocks(rows) },
-  projected => foldPeerActivity(projected.messages, projected, 'chat'),
-)
 const toolResume = () => ({
   ...resume('restart'), id: 'resumed', blocks: [{ type: 'tool', tool: 'Bash', tool_use_id: 'tool-1' }],
 })
 const peer = { id: 'peer-note', type: 'peer_message', body: 'Unrelated' }
 
-test('a peer note before a resumed tool stretch folds into it and the pause still joins the header', () => {
-  const combined = foldInto([restartPaused, toolResume()], { slots: new Map([[1, [peer]]]) })
-  assert.equal(combined.messages[0].hidden, true)
-  assert.deepEqual(combined.messages[1].recovery_events.map(e => e.type), ['pause', 'resume'])
-  assert.equal(combined.messages[1].blocks[0].tool, 'PeerMessage')
-  assert.equal(combined.slots.size, 0)
+test('mail the resumed reply received stays in it, and the pause and its helper still join the notice', () => {
+  for (const [helpers, events] of [[[], ['pause', 'resume']], [[interrupted], ['pause', 'helper', 'resume']]]) {
+    const mail = { ...peer, display_position: { assistant_message_id: 'resumed', block_index: 0 } }
+    const combined = project([restartPaused, toolResume()], { positions: new Map([['resumed', [mail, ...helpers]]]) })
+    assert.equal(combined.messages[0].hidden, true)
+    assert.deepEqual(combined.messages[1].recovery_events.map(e => e.type), events)
+    assert.deepEqual(combined.positions.get('resumed'), [mail])
+  }
 })
 
-test('a peer note before a pause-only row keeps its slot ahead of the recovery notice', () => {
-  const earlier = { role: 'assistant', id: 'earlier', blocks: [{ type: 'text', content: 'Working' }] }
-  const combined = foldInto([earlier, restartPaused, toolResume()], { slots: new Map([[1, [peer]]]) })
-  assert.equal(combined.messages[1].hidden, true)
-  assert.deepEqual(combined.messages[2].recovery_events.map(e => e.type), ['pause', 'resume'])
-  assert.ok(!combined.messages[2].blocks.some(block => block.tool === 'PeerMessage'))
-  assert.deepEqual([...combined.slots], [[1, [peer]]])
-})
-
-test('an interrupted helper joins the restart card while a peer note beside it folds as before', () => {
-  const combined = foldInto([restartPaused, toolResume()], { slots: new Map([[1, [peer, interrupted]]]) })
-  assert.equal(combined.messages[0].hidden, true)
-  assert.deepEqual(combined.messages[1].recovery_events.map(e => e.type), ['pause', 'helper', 'resume'])
-  assert.deepEqual(combined.messages[1].blocks.map(block => block.tool || block.type), ['PeerMessage', 'Bash'])
-  assert.equal(combined.slots.size, 0)
-})
-
-test('a helper whose pause cannot join its resume folds like any other activity', () => {
+test('a helper whose pause cannot join its resume stays where it was drawn', () => {
   // An unrelated note drawn after the pause keeps the pause card in place.
   const after = { ...peer, display_position: { assistant_message_id: 'paused', block_index: 4 } }
-  const rows = [restartPaused, toolResume()]
-  const positioned = foldInto(rows, { positions: new Map([['paused', [interrupted, after]]]) })
-  assert.equal(positioned.messages[1].recovery_events, undefined)
-  assert.deepEqual(positioned.positions.get('paused'), [interrupted, after], 'the helper stays where it was drawn')
-  const slotted = foldInto(rows, {
-    positions: new Map([['paused', [after]]]), slots: new Map([[1, [interrupted]]]),
-  })
-  assert.equal(slotted.messages[1].recovery_events, undefined)
-  assert.equal(slotted.messages[1].blocks[0], interrupted, 'it leads the tool stretch as it did before grouping')
-  assert.equal(slotted.slots.size, 0)
+  const combined = project([restartPaused, toolResume()], { positions: new Map([['paused', [interrupted, after]]]) })
+  assert.equal(combined.messages[1].recovery_events, undefined)
+  assert.deepEqual(combined.positions.get('paused'), [interrupted, after])
 })
 
 test('a helper parked at startup joins the card by its original park, not the later sweep', () => {

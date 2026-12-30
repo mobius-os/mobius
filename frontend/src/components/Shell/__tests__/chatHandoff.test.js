@@ -118,7 +118,7 @@ test('activation presents a confirmed running transcript while stream catch-up r
   )
   assert.match(
     chatView,
-    /const settleRuntime = \(runtime, visibleMessages, authoritativeMessages\) => \{[\s\S]*setArmedWaits\(Array\.isArray\(runtime\.waits\) \? runtime\.waits : \[\]\)/,
+    /const settleRuntime = \(runtime, visibleMessages, authoritativeMessages\) => \{[\s\S]*adoptWaits\(runtime\)/,
     'every activation must hydrate the composer wait card from current runtime truth',
   )
   assert.match(
@@ -128,7 +128,7 @@ test('activation presents a confirmed running transcript while stream catch-up r
   )
   assert.match(
     initialLoad,
-    /if \(reused\) \{[\s\S]*updateChatRuntimeCache[\s\S]*waits: runtime\.waits \|\| \[\]/,
+    /if \(reused\) \{[\s\S]*updateChatRuntimeCache[\s\S]*waits: runtime\.waits \|\| \[\],\s*turn_results: runtime\.turn_results \|\| null/,
     'the retained-cache fast path must persist current waits instead of reviving an empty cache',
   )
   assert.match(chatView,
@@ -576,7 +576,7 @@ test('only a loaded transcript lets runtime evidence attach a stream or reread h
   // times out; attaching from runtime alone showed the resumed reply as the
   // whole chat.
   assert.match(chatView,
-    /if \(sendingRef\.current && !force\) return[\s\S]{0,300}if \(!activationSettledRef\.current\) return\n/,
+    /if \(turnPhaseRef\.current !== 'idle' && !force\) return[\s\S]{0,300}if \(!activationSettledRef\.current\) return\n/,
     'history refreshes wait for activation without reporting the ambiguous failure callers attach on')
   assert.match(chatView,
     /jsonOrThrow\(res, 'Runtime refresh failed'\)[\s\S]{0,400}if \(!activationSettledRef\.current\) return null/,

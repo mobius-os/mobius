@@ -771,12 +771,13 @@ def terminal_wait_summaries_by_message_index(
   ``ChatWait`` remains the sole durable owner. Copying outcomes into
   ``Chat.messages`` would create a second write path and could race the wait's
   wake turn, so chat detail derives a small presentational marker instead.
-  Successful/failed/deadline outcomes settle beside the first visible answer
-  of the run that received them; a deliberate stop stays beside the most recent
-  answer that owned the wait. Explicit retirement/withdrawal never invents a
-  recipient: it stays with the declaring answer (or another visible answer of
-  that Goal). Until a wake answer exists, the latest prior
-  answer is a truthful temporary anchor and naturally moves on the next read.
+  Successful/failed/deadline outcomes lead the first visible answer of the
+  first run that carried them (``turn_results``), from the moment that run took
+  them; a deliberate stop stays beside the most recent answer that owned the
+  wait. Explicit retirement/withdrawal of a result no run carried never invents a
+  recipient: it stays with the declaring answer (or another visible answer of that Goal). A marker never
+  moves: a result no answer has taken yet is owed work, shown above the
+  composer, and has no marker until one does.
   """
   rows = (
     db.query(models.ChatWait)
@@ -829,6 +830,8 @@ def terminal_wait_summaries_by_message_index(
         models.ChatRun.id.in_(answer_by_run_id),
       ).all()
     ]
+  from app.turn_results import carrying_runs, first_reply
+  carriers = carrying_runs(db, chat_id, "wait")
   non_waking = _WITHDRAWN_DISPOSITIONS | {"retired_by_goal_outcome"}
   owning_goals = dict(db.query(models.ChatRun.id, models.ChatRun.goal_id).filter(
     models.ChatRun.chat_id == chat_id, models.ChatRun.id.in_(answer_by_run_id),
@@ -838,18 +841,23 @@ def terminal_wait_summaries_by_message_index(
 
   projected: dict[int, list[dict]] = {}
   for row in rows:
-    settled_at = (
-      row.met_at if row.status == "met" else
-      row.cancelled_at if row.status == "cancelled" else
-      row.last_checked_at
-    )
-    settled_ms = epoch_ms(settled_at)
+    settled_ms = epoch_ms(_settled_at(row))
     created_ms = epoch_ms(row.created_at)
     if settled_ms is None:
       continue
 
-    candidate_index: int | None
-    if row.result_disposition in non_waking:
+    carried_by = carriers.get(row.id, [])
+    undelivered = (
+      row.status in _OUTCOMES and row.resume_delivered_at is None
+      and row.result_disposition is None
+    )
+    # The first answer that carried it keeps it, whatever came of that turn or
+    # of the result afterwards (a retry, a withdrawal, its Goal's outcome).
+    candidate_index = first_reply((run for run, _ in carried_by), answer_by_run_id)
+    woke_answer = candidate_index is not None
+    if woke_answer:
+      pass
+    elif row.result_disposition in non_waking:
       candidate_index = answer_by_run_id.get(row.created_by_run_id)
       if candidate_index is None and row.goal_id:
         disposed_ms = epoch_ms(row.result_disposed_at) or settled_ms
@@ -876,7 +884,10 @@ def terminal_wait_summaries_by_message_index(
       ), None)
       if candidate_index is None:
         candidate_index = assistant_rows[0][0]
+    elif undelivered:
+      continue
     else:
+      woke_answer = True
       wake_ms = epoch_ms(row.resume_delivered_at) or settled_ms
       recipients = [
         index for index, started_ms, ended_ms in receiving_runs
@@ -884,37 +895,63 @@ def terminal_wait_summaries_by_message_index(
         and started_ms <= wake_ms
         and (ended_ms is None or wake_ms <= ended_ms)
       ]
-      candidate_index = (answer_by_run_id.get(row.received_run_id) if row.received_run_id
-                         else recipients[0] if len(recipients) == 1 else None)
+      candidate_index = first_reply(
+        (row.received_run_id,
+         activation_run_id(row.id) if row.kind == "platform_activation" else None),
+        answer_by_run_id,
+      )
+      if candidate_index is None and not row.received_run_id and len(recipients) == 1:
+        candidate_index = recipients[0]
       if candidate_index is None:
-        # Preserve pre-run-ledger/id-less history and the temporary anchor of
-        # results that have not reached a visible answer yet.
+        # Pre-run-ledger/id-less history, and a turn that left no answer.
         candidate_index = next((
           index for index, ts in assistant_rows
           if ts >= wake_ms - 1000
         ), None)
+      if candidate_index is None and row.result_disposition in ("delivered", "scheduled"):
+        continue
       if candidate_index is None:
         candidate_index = next((
           index for index, ts in reversed(assistant_rows)
           if ts <= settled_ms + 1000
         ), assistant_rows[-1][0])
 
-    duration_seconds = None
-    if created_ms is not None:
-      duration_seconds = max(0, round((settled_ms - created_ms) / 1000))
-    projected.setdefault(candidate_index, []).append({
-      "id": row.id,
-      "description": row.description,
-      "condition_owner": row.condition_owner,
-      "status": row.status,
-      "result_disposition": row.result_disposition,
-      "delivery_pending": row.status in _OUTCOMES and row.resume_delivered_at is None and row.result_disposition is None,
-      "checks_count": int(row.checks_count or 0),
-      "created_at": row.created_at.isoformat() if row.created_at else None,
-      "settled_at": settled_at.isoformat(),
-      "duration_seconds": duration_seconds,
-    })
+    projected.setdefault(candidate_index, []).append(wait_summary(
+      row, woke_answer=woke_answer,
+      # A turn is following it up right now.
+      pending=undelivered and not any(running for _, running in carried_by),
+    ))
   return projected
+
+
+def _settled_at(row: models.ChatWait) -> datetime | None:
+  return (
+    row.met_at if row.status == "met" else
+    row.cancelled_at if row.status == "cancelled" else
+    row.last_checked_at
+  )
+
+
+def wait_summary(row: models.ChatWait, *, woke_answer: bool, pending: bool) -> dict:
+  """A finished wait's line in the transcript: it leads the answer it woke, or
+  closes the answer whose wait was stopped."""
+  settled_at = _settled_at(row)
+  return {
+    "id": row.id,
+    "description": row.description,
+    "condition_owner": row.condition_owner,
+    "status": row.status,
+    "result_disposition": row.result_disposition,
+    "woke_answer": woke_answer,
+    "delivery_pending": pending,
+    "checks_count": int(row.checks_count or 0),
+    "created_at": row.created_at.isoformat() if row.created_at else None,
+    "settled_at": settled_at.isoformat() if settled_at else None,
+    "duration_seconds": (
+      max(0, round((settled_at - row.created_at).total_seconds()))
+      if settled_at and row.created_at else None
+    ),
+  }
 
 
 def _broadcast_changed(chat_id: str) -> None:
@@ -1148,6 +1185,17 @@ def _wait_carrier_can_retry(row: models.ChatWait, carrier: models.ChatRun) -> bo
   )
 
 
+def activation_run_id(wait_id: str) -> str:
+  """The one turn a restart's activation wait starts."""
+  return f"activation-resume-{wait_id}"
+
+
+def activation_wait_id(run_id: str) -> str | None:
+  """The restart's activation wait that started this turn, if one did."""
+  prefix = activation_run_id("")
+  return run_id.removeprefix(prefix) if run_id.startswith(prefix) else None
+
+
 def _selected_wait_carrier(
   db: Session, row: models.ChatWait, *,
   carriers: dict[str, models.ChatRun] | None = None,
@@ -1158,7 +1206,7 @@ def _selected_wait_carrier(
   replaces the carrier reads.
   """
   activation = row.kind == "platform_activation"
-  run_id = f"activation-resume-{row.id}" if activation else f"wait-resume-{row.id}"
+  run_id = activation_run_id(row.id) if activation else f"wait-resume-{row.id}"
   def existing(identity):
     if carriers is not None:
       carrier = carriers.get(identity)

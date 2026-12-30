@@ -249,12 +249,10 @@
   min-height: calc(100% + 1px);
 }
 
-/* Replies and agent activity rows in one stretch (an answered card, a wait or
-   a helper result between them is hidden) read as one response: they sit as
-   close as rows within a reply, not a conversation gap apart. The Thinking
+/* Replies in one stretch (an answered card or a wait between them is hidden)
+   read as one response: they sit as close as rows within a reply, not a conversation gap apart. The Thinking
    row a new turn shows before its reply exists sits where that reply will. */
-.chat__list > :is(.chat__reply, .chat__msg--peer)
-  + :is(.chat__reply, .chat__msg--peer, .chat__msg--pending-reply) {
+.chat__list > .chat__reply + :is(.chat__reply, .chat__msg--pending-reply) {
   margin-block-start: calc(8px - var(--chat-list-gap));
 }
 /* A reply is one conversation item; source rows keep their anchors and
@@ -6231,7 +6229,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   + .chat__msg:has(> .chat__tools:first-child, > .chat__markdown-copy-surface > .chat__tools:first-child) {
   margin-block-start: calc(var(--activity-row-gap, 4px) - 24px);
 }
-.chat__msg--peer .chat__tools { width: 100%; }
 .chat__peer-tool { width: 100%; font-family: var(--font); }
 .chat__peer-tool .chat__tool-header { width: 100%; }
 .chat__peer-tool .chat__tool-name { flex: 0 1 auto; min-width: 0; }
