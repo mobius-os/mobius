@@ -1194,12 +1194,27 @@ async def _listing_name(listing_id: str) -> str:
   return str((listing.get("manifest") or {}).get("name") or listing.get("name") or listing_id)
 
 
+def _publish_repository(app, approval: store.StoreApproval, me: str) -> str:
+  """Where a publish puts, or an unfinished publish of this version already put, the app's source."""
+  from app.routes import community
+  journal = community._publication_journal(local_app_id=community._local_app_id(app), accepted_commit=approval.version or "",
+                                           repository_name=approval.repository_name.casefold())
+  if journal is None:
+    return f"{me}/{approval.repository_name}"
+  owner = journal.repository.split("/", 1)[0]
+  unfinished = journal.state != "live" and (journal.state != "failed" or journal.admission_retryable)
+  if unfinished and owner.casefold() != me.casefold():
+    raise HTTPException(409, f"This version's source is already on GitHub in {journal.repository}. Connect @{owner} to "
+                             "finish publishing it. Nothing was asked.")
+  return journal.repository
+
+
 async def _describe_store(ask: Ask) -> tuple[dict, BaseModel]:
   """A Store change in short plain words: what becomes public, or who gains or loses access. Nothing is quoted
   but a listing's own restart reason; an app's description never is."""
   body = ask.body
   try:
-    approval, app, record = store.target(ask.db, body, github_auth.connected_user_id() or store.NO_ACCOUNT)
+    approval, app, record = await store.target(ask.db, body, github_auth.connected_user_id() or store.NO_ACCOUNT)
   except private_shares.PrivateShareStateError as exc:
     raise HTTPException(409, str(exc)) from exc
   me = str((github_auth.read_state() or {}).get("login") or "")
@@ -1212,7 +1227,7 @@ async def _describe_store(ask: Ask) -> tuple[dict, BaseModel]:
   op, who = body.operation, f"@{body.login}"
   if op == "publish":
     sheet = _sheet(f"Publish {name} in the App Store", [
-      _fact("Public now", f"Its source code, on GitHub in {me}/{body.repository_name}"),
+      _fact("Public now", f"Its source code, on GitHub in {_publish_repository(app, approval, me)}"),
       _fact("Public after review", f"{name} in the App Store, for anyone to install")], "Publish", "caution")
   elif op == "list":
     reason = revision.get("history_restart_reason")

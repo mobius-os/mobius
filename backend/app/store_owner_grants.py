@@ -14,6 +14,7 @@ stay the owner's action in the App Store. An App Store too old to ask is
 refused ``owner_grant_required`` and says so; it sends nothing.
 """
 
+import asyncio
 from typing import Literal, NamedTuple
 
 from fastapi import HTTPException
@@ -66,6 +67,9 @@ class StoreAsk(BaseModel):
     needed = set(_NAMES[self.operation])
     if not needed <= named or named - needed - set(_OPTIONAL.get(self.operation, ())):
       raise ValueError(f"{self.operation} names exactly: {', '.join(sorted(needed))}")
+    if self.revision is not None:
+      from app.routes.community import ExistingGitHubRevisionIn
+      self.revision = ExistingGitHubRevisionIn.model_validate(self.revision).model_dump(mode="json")
     return self
 
 
@@ -81,7 +85,7 @@ class Approved(NamedTuple):
   token: str  # the approved account's own token, which every write of the request uses
 
 
-def target(db: Session, ask: StoreAsk, account_id: str):
+async def target(db: Session, ask: StoreAsk, account_id: str):
   """(approval, app, share record) for one request, from local state only: preview, mint and route agree."""
   app = record = None
   values = ask.model_dump()
@@ -90,20 +94,17 @@ def target(db: Session, ask: StoreAsk, account_id: str):
     if app is None:
       raise HTTPException(404, "App not found.")
   if ask.operation in ("publish", "share"):
-    values["version"] = read_accepted_commit(app)
+    values["version"] = await asyncio.to_thread(read_accepted_commit, app)  # unsettled: read-only (the app's Git history)
   if ask.operation in ("share", "invite", "remove", "stop"):
     record = private_shares.read_share(app.id, app.slug)
     values["repository_id"] = record.repository_id if record else None
     if ask.operation == "share":
       values["repository_name"] = (record.repository_name if record
                                    else ask.repository_name or private_shares.default_repository_name(app.slug))
-  if ask.operation == "list":
-    from app.routes.community import ExistingGitHubRevisionIn
-    values["revision"] = ExistingGitHubRevisionIn.model_validate(ask.revision).model_dump(mode="json")
   return StoreApproval(**values, account_id=account_id), app, record
 
 
-def spend(db: Session, principal: Principal, ask: StoreAsk) -> Approved | None:
+async def spend(db: Session, principal: Principal, ask: StoreAsk) -> Approved | None:
   """Spend the owner's grant for exactly this request at the start of the route; None for the owner's own session.
 
   Refuses an agent (APPS_ONLY) and an app with no matching grant (GRANT_REQUIRED).
@@ -114,7 +115,7 @@ def spend(db: Session, principal: Principal, ask: StoreAsk) -> Approved | None:
   if owner_grants._spender(principal, principal.app_id, ACTION) is None:
     raise HTTPException(403, APPS_ONLY)
   account = github_auth.connected_account()
-  approval, _app, _record = target(db, ask, account[0] if account else NO_ACCOUNT)
+  approval, _app, _record = await target(db, ask, account[0] if account else NO_ACCOUNT)
   try:
     owner_grants.consume_owner_grant(db, principal, principal.app_id, ACTION, approval)
   except HTTPException as exc:

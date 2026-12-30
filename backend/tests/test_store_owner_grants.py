@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
-from app import auth as auth_mod, models, store_owner_grants
+from app import auth as auth_mod, community_publish, models, store_owner_grants
 from app.database import SessionLocal
 from app.deps import Principal
 from app.routes import community
@@ -184,7 +185,8 @@ def test_one_tap_cannot_be_spent_twice_at_the_same_moment(store, pocket_list):
     with SessionLocal() as db:
       start.wait()
       try:
-        store_owner_grants.spend(db, principal, store_owner_grants.StoreAsk(operation="share", app_id=pocket_list.id))
+        asyncio.run(store_owner_grants.spend(
+          db, principal, store_owner_grants.StoreAsk(operation="share", app_id=pocket_list.id)))
         wins.append(True)
       except HTTPException:
         wins.append(False)
@@ -247,6 +249,30 @@ def test_taking_a_listing_down_needs_its_own_tap_and_names_the_app(client, auth,
 def test_a_request_must_name_exactly_what_its_route_takes(store, pocket_list):
   assert store.preview({"operation": "invite", "app_id": pocket_list.id}).status_code == 422
   assert store.preview({"operation": "stop", "app_id": pocket_list.id, "login": "friend"}).status_code == 422
+
+
+@pytest.mark.parametrize("revision", [{}, {"repository": "sharer/pocket-list", "commit_sha": "short"}])
+def test_a_listing_the_route_would_not_take_is_refused_before_it_is_asked(store, revision):
+  refused = store.preview({"operation": "list", "revision": revision})
+  assert refused.status_code == 422 and "commit_sha" in refused.text
+
+
+@pytest.mark.parametrize("put_there_by, failed, shown", [
+  ("sharer", False, "sharer/pocket-list-1"), ("earlier", False, None), ("earlier", True, "earlier/pocket-list-1")])
+def test_an_unfinished_publish_names_where_its_source_already_is(store, pocket_list, snapshot, put_there_by, failed, shown):
+  journal = community_publish.new_publication_journal(
+    local_app_id=community_publish.local_app_id(pocket_list), accepted_commit=snapshot["accepted"],
+    repository_name="pocket-list", repository=f"{put_there_by}/pocket-list-1", source_commit_sha="c" * 40)
+  if failed:  # final: publishing again only repeats the Store's answer
+    journal.state, journal.admission_retryable = "failed", False
+  community_publish.write_publication_journal(journal)
+
+  sheet = store.preview({"operation": "publish", "app_id": pocket_list.id, "repository_name": "Pocket-List"})
+
+  if shown:
+    assert sheet.json()["facts"][0]["value"] == f"Its source code, on GitHub in {shown}"
+  else:
+    assert sheet.status_code == 409 and "Connect @earlier to finish publishing it" in sheet.text
 
 
 def test_a_version_that_moves_after_the_tap_is_not_sent(client, github, store, pocket_list, monkeypatch):

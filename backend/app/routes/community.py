@@ -746,7 +746,7 @@ async def publish_local_app_to_github(
   so a reload or retry can finish the listing without repeating publication.
   """
   _idempotency(idempotency_key)
-  approved = grants.spend(db, principal, grants.StoreAsk(
+  approved = await grants.spend(db, principal, grants.StoreAsk(
     operation="publish", app_id=body.app_id, repository_name=body.repository_name))
   app, token, issuer, subject = await _local_publisher(db, body.app_id)
   token = approved.token if approved else token
@@ -1473,7 +1473,7 @@ async def publish_existing_github_revision(
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   """List a release already on GitHub in the Store; an app spends the owner's sheet for exactly this request."""
-  approved = grants.spend(db, principal, grants.StoreAsk(operation="list", revision=body.model_dump(mode="json")))
+  approved = await grants.spend(db, principal, grants.StoreAsk(operation="list", revision=body.model_dump(mode="json")))
   db.close()
   return await _publish_existing_github_revision(body, _idempotency(idempotency_key), approved=approved)
 
@@ -1534,7 +1534,7 @@ async def withdraw_community_app(
   spends the owner's sheet for exactly this listing.
   """
   listing_id = _safe_public_id(app_id, "App id")
-  approved = grants.spend(db, principal, grants.StoreAsk(operation="withdraw", listing_id=listing_id))
+  approved = await grants.spend(db, principal, grants.StoreAsk(operation="withdraw", listing_id=listing_id))
   db.close()
   grants.still_connected(approved)
   return await _request(

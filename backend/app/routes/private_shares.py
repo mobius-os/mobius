@@ -511,7 +511,7 @@ async def share_app_privately(
   invitee recognises the invitation before they can read the repository.
   """
   body = body or ShareIn()
-  approved = grants.spend(db, principal, StoreAsk(
+  approved = await grants.spend(db, principal, StoreAsk(
     operation="share", app_id=app_id, repository_name=body.repository_name, login=body.invite))
   token, _state = _private_access_token()
   token = approved.token if approved else token
@@ -694,7 +694,7 @@ async def invite_person(
   _: models.Owner = Depends(store_github_owner_control),
 ):
   """Invite one GitHub account to the shared app's repository."""
-  approved = grants.spend(db, principal, StoreAsk(operation="invite", app_id=app_id, login=body.login))
+  approved = await grants.spend(db, principal, StoreAsk(operation="invite", app_id=app_id, login=body.login))
   token, _state = _private_access_token()
   token = approved.token if approved else token
   app = _live_app(db, app_id)
@@ -719,7 +719,7 @@ async def remove_person(
   """Cancel someone's open invitation, or remove their access."""
   if not GITHUB_LOGIN.fullmatch(login):
     raise ShareError(404, "github_user_not_found", f"There is no GitHub account @{login}.")
-  approved = grants.spend(db, principal, StoreAsk(operation="remove", app_id=app_id, login=login))
+  approved = await grants.spend(db, principal, StoreAsk(operation="remove", app_id=app_id, login=login))
   token, _state = _private_access_token()
   token = approved.token if approved else token
   app = _live_app(db, app_id)
@@ -752,7 +752,7 @@ async def stop_sharing(
   _: models.Owner = Depends(store_github_owner_control),
 ):
   """Remove everyone and forget the share; the repository stays private on GitHub."""
-  approved = grants.spend(db, principal, StoreAsk(operation="stop", app_id=app_id))
+  approved = await grants.spend(db, principal, StoreAsk(operation="stop", app_id=app_id))
   token, _state = _private_access_token()
   token = approved.token if approved else token
   app = _live_app(db, app_id)
@@ -873,7 +873,7 @@ async def accept_private_invite(
   which install and update checks read signed in as the owner, taking only a
   head the sharer pushed.
   """
-  approved = grants.spend(db, principal, StoreAsk(operation="accept", invite_id=invite_id))
+  approved = await grants.spend(db, principal, StoreAsk(operation="accept", invite_id=invite_id))
   db.close()
   token, _state = _private_access_token()
   token = approved.token if approved else token
@@ -920,7 +920,7 @@ async def decline_private_invite(
   invite_id: int, db: Session = Depends(get_db), principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(store_github_owner_control),
 ):
-  approved = grants.spend(db, principal, StoreAsk(operation="decline", invite_id=invite_id))
+  approved = await grants.spend(db, principal, StoreAsk(operation="decline", invite_id=invite_id))
   db.close()
   token, _state = _private_access_token()
   token = approved.token if approved else token
@@ -944,7 +944,7 @@ async def leave_private_share(
   Only a repository this owner accepted as a shared app, or one that still
   describes itself as one, can be left here.
   """
-  approved = grants.spend(db, principal, StoreAsk(operation="leave", repository=body.repository))
+  approved = await grants.spend(db, principal, StoreAsk(operation="leave", repository=body.repository))
   db.close()
   token, _state = _private_access_token()
   token = approved.token if approved else token

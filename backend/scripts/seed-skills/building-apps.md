@@ -1586,11 +1586,16 @@ The action ids are `merge`, `open_for_review`, `back_to_draft`, `close`,
 `follow` (scope `{record_id}`), `respond_post`, `publish` (scope
 `{record_id}`: a send, Ready or update of a pull request under the owner's
 account), `assign_review`, `connection` (body `{connection}`, for an
-optional connection), and `store` (body `{operation, ...}` naming the
-route's own identifiers: publishing in the Store and every private-share
-change, for an app holding `manage_apps` and `github_access`; always
-required, and advertised as `capabilities.store_confirm` in
-`GET /api/community/github-status`). The shell draws its own sheet outside your frame, and the server
+optional connection), and `store` (publishing in the Store and every
+private-share change, for an app holding `manage_apps` and `github_access`;
+always required, and advertised as `capabilities.store_confirm` in
+`GET /api/community/github-status`). A `store` body is `{operation, ...}`
+with exactly that operation's fields: `publish` `{app_id, repository_name}`,
+`list` `{revision}` (the whole body the listing request sends), `withdraw`
+`{listing_id}` (the listing's Store id), `share` `{app_id}` and optionally
+`repository_name` and `login` (the person it also invites), `invite` and
+`remove` `{app_id, login}`, `stop` `{app_id}`, `accept` and `decline`
+`{invite_id}`, and `leave` `{repository}`. The shell draws its own sheet outside your frame, and the server
 writes its words from what it knows, so pass identifiers, never text for the
 owner to read. The promise resolves `true` once the owner tapped Confirm,
 `false` if they cancelled or the frame was hidden, and rejects with the
