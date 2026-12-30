@@ -1167,6 +1167,8 @@ def _reviewed_branch_diff(repo: Path, base_sha: str, head_sha: str) -> bytes:
 # reviewed base and head objects in the review checkout and never from a
 # record: a record's stats, paths and patches are written by the app.
 MAX_SHOWN_FILES = 1000
+# The most commits one publication may send: each is read for paths the net diff leaves out (sent_history).
+MAX_SENT_COMMITS = 1000
 PATCH_PAGE_CHARS = 60_000
 _RAW_STATUS = {"A": "added", "D": "deleted", "M": "modified", "T": "type_changed"}
 # Flags that keep a checkout's own diff settings (drivers, renames, prefixes) out of what is shown.
@@ -1315,6 +1317,64 @@ def reviewed_changes(repo: Path, base_sha: object, head_sha: object) -> list[dic
             "removed": entry["removed"], "binary": entry["binary"], "submodule": entry["submodule"],
             **({"size": entry["size"]} if entry["binary"] else {})} for entry in entries]
   return sorted(shown, key=lambda entry: entry["path"])
+
+
+def assert_base_published(repo: Path, base_sha: object, public: tuple[str, ...]) -> None:
+  """Refuse an update whose reviewed base holds a commit that is not public yet.
+
+  ``public`` is the pull request's current head and upstream's default tip.
+  The owner is shown base..head, but a push sends every commit the pull
+  request lacks: a base carrying an unpublished commit would send changes
+  nobody was shown. A commit Git cannot read refuses too.
+  """
+  try:
+    listed = _git(repo, "rev-list", "--max-count=1", _canonical_reviewed_oid(base_sha, "base sha"),
+                  *(f"^{_canonical_reviewed_oid(sha, 'public commit')}" for sha in public), "--", check=False)
+  except ContributionSubmitError:
+    listed = None
+  if listed is None or listed.returncode != 0:
+    raise ContributionSubmitError(
+      "This checkout does not have the pull request's current version or upstream's, so what the update sends "
+      "cannot be checked. Nothing was sent. Ask the agent to prepare the update again.",
+      code="unpublished_base")
+  if listed.stdout.strip():
+    raise ContributionSubmitError(
+      "This update starts from a version that is neither on the pull request nor upstream, so some of what it "
+      "sends would not be shown. Nothing was sent. Ask the agent to prepare the update again from the pull "
+      "request's current version.", code="unpublished_base")
+
+
+def sent_history(repo: Path, base_sha: object, head_sha: object, public: tuple[str, ...] = ()) -> dict:
+  """What a push sends beyond the net diff: its ``commits`` count, and in ``earlier`` each path one of them touches
+  that the reviewed base and head leave alike (status ``removed_again`` or ``changed_back``).
+
+  Commits already public (``public``, and the base) are not sent, so a merge
+  of upstream lists nothing of upstream's own; a merge's own changes are read
+  as a combined diff, which also catches content written in the merge.
+  """
+  base = _resolve_reviewed_commit(repo, base_sha, "base sha")
+  head = _resolve_reviewed_commit(repo, head_sha, "head sha")
+  sent = [head, *(f"^{oid}" for oid in (base, *public)), "--"]
+  # Counting stops past the bound, so a huge history is refused without walking all of it.
+  commits = int(_read_git(repo, "rev-list", "--count", f"--max-count={MAX_SENT_COMMITS + 1}", *sent))
+  if commits > MAX_SENT_COMMITS:
+    raise ContributionSubmitError(
+      f"This change sends more than {MAX_SENT_COMMITS} commits, too many to check for approval. Ask the agent to "
+      "squash its commits.", code="changes_too_large")
+  # As _SHOWN_DIFF: a checkout's settings must not hide a submodule change or a root commit's own files.
+  touched = set(_read_git(repo, "log", "--format=", "--name-only", "-z", "--no-renames", "--no-relative",
+                          "--ignore-submodules=none", "--root", "-c", *sent).split(b"\0"))
+  net = set(_read_git(repo, *_SHOWN_DIFF, "--name-only", "-z", base, head).split(b"\0"))
+  earlier = sorted(touched - net - {b""})
+  if len(earlier) > MAX_SHOWN_FILES:
+    raise ContributionSubmitError(
+      f"This change's commits touch more than {MAX_SHOWN_FILES} files they later undo, too many to show for "
+      "approval. Ask the agent to squash its commits.", code="changes_too_large")
+  shown = [_shown_path(raw) for raw in earlier]
+  kept = set(_read_git(repo, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", head, "--",
+                       *earlier).split(b"\0")) if earlier else set()
+  return {"commits": commits, "earlier": [{"path": path, "status": "changed_back" if raw in kept else "removed_again"}
+                                          for raw, path in zip(earlier, shown)]}
 
 
 def reviewed_file_patch(repo: Path, base_sha: object, head_sha: object, path: str, page: int) -> dict:

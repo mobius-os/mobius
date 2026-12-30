@@ -71,8 +71,8 @@ for (const [device, viewport, mobile] of DEVICES) {
       ready: '.owner-requests [data-request-id="r-send"]' }, async page => {
       const card = page.locator('.owner-requests:visible [data-request-id="r-send"]')
       const words = (await card.innerText()).replace(/\s+/g, ' ')
-      assert.match(words, /1,000 files changed \+18,388 −1,712/)
-      assert.doesNotMatch(words, /automatically|\.yml|Show \d/, 'no file is named on the card')
+      assert.match(words, /1,000 files changed \+18,388 −1,712 · 1 more file only in earlier commits/)
+      assert.doesNotMatch(words, /automatically|\.yml|credentials|Show \d/, 'no file is named on the card')
       assert.match(await card.getByRole('link', { name: 'See it in Contribute' }).getAttribute('href'),
         /\?app=contribute&intent=review%3Anotes-by-area$/)
       await settled(page)
@@ -108,7 +108,15 @@ for (const [device, viewport, mobile] of DEVICES) {
       await page.waitForFunction(() => [...document.querySelectorAll('.canvas-owner-confirm button')]
         .find(node => node.textContent === 'Send')?.getAttribute('aria-disabled') === null, null, { timeout: 10000 })
 
-      const file = sheet.locator('.publish-changes__file').nth(3)
+      // A file only an earlier commit held is still sent: the sheet counts it and names it, with no patch to open.
+      assert.match(await sheet.locator('.publish-changes__totals').innerText(), /· 1 more file only in earlier commits/)
+      const earlier = sheet.locator('.publish-changes__file', { hasText: 'notes/.draft-credentials.txt' })
+      assert.match(await earlier.innerText(), /Added, then removed again/)
+      assert.equal(await earlier.locator('button').count(), 0)
+
+      // The changed files are the last list: the earlier-only paths come first.
+      const files = sheet.locator('.publish-changes__files').last().locator('.publish-changes__file')
+      const file = files.nth(3)
       await press(mobile, file.locator('button[aria-expanded]'))
       const pre = file.locator('pre')
       await pre.waitFor()
@@ -119,7 +127,7 @@ for (const [device, viewport, mobile] of DEVICES) {
 
       // A changes read that finds the record changed shows the sheet again, asleep.
       await page.evaluate(() => { window.publishRead.changed = true })
-      await press(mobile, sheet.locator('.publish-changes__file').nth(4).locator('button[aria-expanded]'))
+      await press(mobile, files.nth(4).locator('button[aria-expanded]'))
       await sheet.getByText('This changed after you looked.', { exact: true }).first().waitFor()
       await sheet.locator('.publish-changes__file').first().waitFor()
       assert.equal(await send.getAttribute('aria-disabled'), 'true')

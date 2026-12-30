@@ -391,7 +391,10 @@ prepared for an open one (`update_existing`), or opening a draft for review
 whatever follow-up mode the pull request has. The card says what is opened or
 updated and where, quotes the title, counts the files and lines changed as read
 from Git, and links to Contribute, where the owner reads the exact description
-and every changed file. It names follow-ups only when they are switched on, and
+and every changed file. Files only earlier commits touch (added, then removed
+again) are sent with the history: the card counts them and Contribute names
+them, so squash such commits first. An update whose base holds a commit that is
+on neither the pull request nor upstream is refused (`unpublished_base`). It names follow-ups only when they are switched on, and
 for an update the new title only when it changes. It pins the exact record, the
 choices and the account without reading them out, so say anything unusual
 (another branch or account, reviewers to expect) in your reply. Its apply

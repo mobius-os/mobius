@@ -16,10 +16,13 @@ export function publishList(count) {
   })
 }
 
+// One file only an earlier commit held: counted on the card, named on the sheet (publishEarlier).
 export function publishChanges(list) {
   return { files: list.length, added: list.reduce((sum, file) => sum + (file.added || 0), 0),
-    removed: list.reduce((sum, file) => sum + (file.removed || 0), 0), list }
+    removed: list.reduce((sum, file) => sum + (file.removed || 0), 0), earlier: 1, list }
 }
+
+export const publishEarlier = [{ path: 'notes/.draft-credentials.txt', status: 'removed_again' }]
 
 const patch = (file, page) => [
   ...(page === 1 ? [`diff --git a/${file.path} b/${file.path}`, `--- a/${file.path}`, `+++ b/${file.path}`] : []),

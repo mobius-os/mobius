@@ -184,8 +184,9 @@ def update(follow, monkeypatch):
   _write(1, staged)
   connect()
 
-  async def changes(_record):  # read from Git in the route; test_publish_approval reads a real checkout
-    return {"files": 2, "added": 2, "removed": 0, "list": FILES}
+  async def changes(_record, live_pull=None):  # read from Git in the route; test_publish_approval reads a checkout
+    assert live_pull["head_sha"] == live["head_sha"]
+    return {"files": 2, "added": 2, "removed": 0, "list": FILES, "earlier_list": [], "commits": 1}
 
   monkeypatch.setattr(grants, "reviewed_changes", changes)
   return db, principal, staged, live

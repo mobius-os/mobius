@@ -4204,6 +4204,17 @@ def _submit_prepared_pr(
           status_code=503,
           code="update_unconfirmed",
         )
+      # The owner was shown base..head; the push sends all the pull request
+      # lacks. Checked as the sheet was drawn too, but its head can move. What
+      # is public: that head, upstream's default tip and the pull request's
+      # own base branch tip, all in the upstream repository.
+      try:
+        default_branch = str(record_patch.get("last_submit_upstream_branch") or "")
+        _git_ops.assert_base_published(repo, expected_base, (
+          expected_existing_head_sha, str(record_patch.get("last_submit_upstream_sha") or ""),
+          *([_git_ops.fetch_upstream_head(repo, upstream_repo, submit_base)] if submit_base != default_branch else [])))
+      except ContributionSubmitError as exc:
+        raise _git_ops._merge_error_patch(exc, record_patch) from exc
 
     # Pre-publication truth check: everything above proves WHAT would be sent;
     # only the ledger row says WHETHER it was already sent, and that row is

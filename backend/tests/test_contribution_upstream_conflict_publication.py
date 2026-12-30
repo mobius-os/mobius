@@ -627,6 +627,49 @@ def test_existing_pr_update_keeps_the_clean_merge_gate(monkeypatch, tmp_path):
                   "old_title": "Polish demo", "old_body": "## What\n\nPolishes the demo."}})
 
 
+@pytest.mark.parametrize(("base_branch", "public"), [
+  ("main", ("c" * 40, _UPSTREAM_SHA)),
+  ("release", ("c" * 40, _UPSTREAM_SHA, "d" * 40)),
+])
+def test_existing_pr_update_checks_its_base_against_the_head_it_replaces_right_before_the_push(
+  monkeypatch, tmp_path, base_branch, public,
+):
+  """The sheet checked the base too, but the pull request's head can move before the push. What is public: that
+  head, upstream's default tip and, for a pull request into another branch, that branch's tip."""
+  _write_token(login="octocat")
+  repo = Path(get_settings().data_dir) / "contrib" / f"rec-moved-{tmp_path.name}" / "repo"
+  (repo / ".git").mkdir(parents=True)
+  diff_path = tmp_path / "reviewed.diff"
+  diff_path.write_text(DIFF)
+  record = standalone_record("rec-moved", repo)
+  record["plan"].update({"action": "pr_update", "pr_metadata": {
+    "old_title": "Polish demo", "old_body": "## What\n\nPolishes the demo."}})
+  git_calls, _gh_calls = send_fakes(monkeypatch, merge_conflict=False)
+  monkeypatch.setattr(git_ops, "_upstream_default_branch", lambda *a: "main")
+  monkeypatch.setattr(git_ops, "_assert_fresh", lambda *a, **k: (BASE, HEAD, record["plan"]["diff_sha256"]))
+  monkeypatch.setattr(git_ops, "_assert_coauthor_trailer", lambda *a: None)
+  monkeypatch.setattr(git_ops, "_assert_head_attribution", lambda *a, **k: None)
+  monkeypatch.setattr(git_ops, "_normalize_head_attribution", lambda *a, **k: {})
+  monkeypatch.setattr(github_contributions, "_authoritative_public_reconciliation", lambda *a, **k: None)
+  monkeypatch.setattr(github_contributions, "_confirm_existing_pr_update", lambda *a, **k: {"head_sha": "c" * 40})
+  fetch = git_ops.fetch_upstream_head
+  monkeypatch.setattr(git_ops, "fetch_upstream_head",
+                      lambda repo, upstream, branch: "d" * 40 if branch == "release" else fetch(repo, upstream, branch))
+  checked = []
+
+  def unpublished(repo_path, base, public):
+    checked.append((base, public))
+    raise ContributionSubmitError("unpublished", code="unpublished_base")
+  monkeypatch.setattr(git_ops, "assert_base_published", unpublished)
+  with pytest.raises(ContributionSubmitError) as error:
+    _submit_prepared_pr(record, diff_path, direct_base_branch=base_branch, expected_existing_pr_number=42,
+                        expected_existing_head_repository="octocat/app-demo", expected_existing_head_sha="c" * 40)
+  assert error.value.code == "unpublished_base"
+  assert checked == [(BASE, public)]
+  assert error.value.record_patch["last_submit_upstream_sha"] == _UPSTREAM_SHA
+  assert not any(call[:1] == ("push",) for call in git_calls)
+
+
 def recovered_submit(monkeypatch, tmp_path, *, merge_conflict=True, merge_tree=None,
                      record_extra=None, plan=None, **kwargs):
   """A lost create response or a crash leaves the PR open; the retry finds it

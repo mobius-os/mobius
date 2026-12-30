@@ -764,7 +764,8 @@ function contextText({ context, whole }) {
   ))
 }
 
-/** How much a GitHub approval changes: files, then lines added and removed. */
+/** How much a GitHub approval changes: files, then lines added and removed, then any files only earlier commits
+ * touch (named on Contribute's sheet, never here). */
 function requestChanges({ changes }) {
   if (!changes) return null
   return (
@@ -772,6 +773,7 @@ function requestChanges({ changes }) {
       <span>{changes.files.toLocaleString()} {changes.files === 1 ? 'file' : 'files'} changed</span>{' '}
       <span className="owner-requests__added">+{changes.added.toLocaleString()}</span>{' '}
       <span className="owner-requests__removed">−{changes.removed.toLocaleString()}</span>
+      {changes.earlier > 0 && <span>{` · ${changes.earlier.toLocaleString()} more ${changes.earlier === 1 ? 'file' : 'files'} only in earlier commits`}</span>}
     </div>
   )
 }

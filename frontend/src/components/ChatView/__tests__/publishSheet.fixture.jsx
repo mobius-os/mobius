@@ -7,7 +7,7 @@ import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import OwnerConfirmSheet from '../../AppCanvas/OwnerConfirmSheet.jsx'
 import '../../AppCanvas/AppCanvas.css'
-import { publication, publishChanges, publishFacts, publishList, servePublishChanges } from './publishFixtureData.js'
+import { publication, publishChanges, publishEarlier, publishFacts, publishList, servePublishChanges } from './publishFixtureData.js'
 
 const params = new URLSearchParams(location.search)
 const list = publishList(Number(params.get('files') || 40))
@@ -21,7 +21,7 @@ localStorage.setItem('token', 'fixture-token')
 window.confirmed = 0
 
 const preview = digest => ({ headline: 'Open a draft pull request on acme/notes', facts: publishFacts, verb: 'Send', tone: 'caution',
-  changes: publishChanges(list), approval_sha256: publication.approval_sha256, digest })
+  changes: { ...publishChanges(list), earlier_list: publishEarlier }, approval_sha256: publication.approval_sha256, digest })
 
 function Pane() {
   const [request, setRequest] = useState({ phase: 'ready', appId: 7, scope: { record_id: publication.record_id }, preview: preview('d1') })

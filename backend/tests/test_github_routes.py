@@ -10268,6 +10268,13 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
   monkeypatch.setattr(
     "app.github_contributions._confirm_existing_pr_update", confirm,
   )
+  # The pull request targets upstream's release branch, whose tip counts as public too.
+  from app import github_contribution_git as git_ops
+  fetch = git_ops.fetch_upstream_head
+  monkeypatch.setattr(
+    git_ops, "fetch_upstream_head",
+    lambda repo, upstream, base: head if base == "release" else fetch(repo, upstream, base),
+  )
 
   url, number, patch = _submit_prepared_pr(
     record,

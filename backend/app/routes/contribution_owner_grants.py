@@ -177,11 +177,12 @@ def _contribute_link(app: models.App, label: str, intent: str) -> dict:
   return {"label": label, "url": f"/shell/?app={app.slug}&intent={quote(intent, safe='')}"}
 
 
-def _changes(files, added, removed) -> dict | None:
-  """How much an action changes, or nothing when a count is not known."""
+def _changes(files, added, removed, earlier=0) -> dict | None:
+  """How much an action changes, or nothing when a count is not known; ``earlier`` counts the paths only its
+  earlier commits touch (reviewed_changes), named when there are any."""
   if not all(isinstance(count, int) for count in (files, added, removed)):
     return None
-  return {"files": files, "added": added, "removed": removed}
+  return {"files": files, "added": added, "removed": removed, **({"earlier": earlier} if earlier else {})}
 
 
 def _pull_changes(pull: dict) -> dict | None:
@@ -824,16 +825,36 @@ def _plan(record: dict) -> dict:
   return record.get("plan") if isinstance(record.get("plan"), dict) else {}
 
 
-async def reviewed_changes(record: dict) -> dict:
-  """The changes a send or update pushes, read from its reviewed base and head in Git, never from the record."""
+async def reviewed_changes(record: dict, live: dict | None = None) -> dict:
+  """The changes a send or update pushes, read from its reviewed base and head in Git, never from the record.
+
+  ``list`` is every file the reviewed base and head differ in; ``earlier_list``
+  every other path a pushed commit touches, ``earlier`` its length, and
+  ``commits`` how many are pushed. An update passes the live pull request
+  (``live``): its head, with the tips of upstream's default branch and of the
+  pull request's own base branch, fetched now, is what is already public, and
+  the base must hold nothing more.
+  """
   plan = _plan(record)
-  try:
+
+  def read():
     repo = publication._safe_repo_path(plan.get("repo_path"))
-    files = await asyncio.to_thread(git_ops.reviewed_changes, repo, plan.get("base_sha"), plan.get("head_sha"))
+    public = ()
+    if live is not None:
+      upstream = git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
+      branches = dict.fromkeys((git_ops._upstream_default_branch(repo, upstream), git_ops._validate_branch(live.get("base_branch"))))
+      public = (str(live.get("head_sha") or ""),
+                *(git_ops.fetch_upstream_head(repo, upstream, branch) for branch in branches))
+      git_ops.assert_base_published(repo, plan.get("base_sha"), public)
+    return (git_ops.reviewed_changes(repo, plan.get("base_sha"), plan.get("head_sha")),
+            git_ops.sent_history(repo, plan.get("base_sha"), plan.get("head_sha"), public))
+  try:
+    files, history = await asyncio.to_thread(read)
   except ContributionSubmitError as exc:
     raise HTTPException(409, f"{exc.message} Nothing was asked.") from exc
   return {**_changes(len(files), sum(entry["added"] or 0 for entry in files),
-                     sum(entry["removed"] or 0 for entry in files)), "list": files}
+                     sum(entry["removed"] or 0 for entry in files), len(history["earlier"])),
+          "list": files, "earlier_list": history["earlier"], "commits": history["commits"]}
 
 
 def _screenshot_names(plan: dict) -> list[str]:
@@ -873,8 +894,8 @@ async def _submit_facts(record: dict, stage: str, autopilot: bool,
 
 
 async def _update_facts(db: Session, app_id: int, record_id: str, record: dict, *,
-                        chat_approval: bool) -> tuple[str, list[dict], str | None]:
-  """An update of an open pull request, checked as update-existing will check it; its live title too."""
+                        chat_approval: bool) -> tuple[str, list[dict], dict]:
+  """An update of an open pull request, checked as update-existing will check it; the live pull request too."""
   from app import contribution_autopilot as autopilot
   from app import github_contributions as contributions
   plan = _plan(record)
@@ -912,7 +933,7 @@ async def _update_facts(db: Session, app_id: int, record_id: str, record: dict, 
            *([_fact("Screenshots added", ", ".join(names))] if (names := _screenshot_names(plan)) else []),
            *([_fact("Title, exactly as posted", title)] if title != old_title else []),
            *([_fact(f"Description, {_as_posted(description)}", description)] if description != old_body else [])]
-  return f"Update {repo}#{number} on GitHub", facts, live.get("title")
+  return f"Update {repo}#{number} on GitHub", facts, live
 
 
 def _ready_facts(record: dict, expected_head_sha: str | None) -> tuple[str, list[dict]]:
@@ -948,22 +969,26 @@ async def _describe_publication(db: Session, app_id: int, record_id: str, ask: P
   account_id = github_auth.connected_user_id()
   if not account_id:
     raise HTTPException(409, "Connect GitHub before asking for this approval.")
-  changes, title, target = None, None, None
+  changes, title, target, live = None, None, None, None
   if ask.operation == "submit":
     # One read of the destination: what the sheet says is what the approval binds.
     target = await publication.submit_target(record)
     headline, facts = await _submit_facts(record, ask.publication_stage, ask.autopilot, target)
     title = _plan(record).get("title") or record.get("title")
   elif ask.operation == "update_existing":
-    headline, facts, title = await _update_facts(db, app_id, record_id, record,
-                                                 chat_approval=chat_id is not None)
+    headline, facts, live = await _update_facts(db, app_id, record_id, record, chat_approval=chat_id is not None)
+    title = live.get("title")
   else:
     headline, facts = _ready_facts(record, ask.expected_head_sha)
     title = _plan(record).get("title") or record.get("title")
   if ask.operation != "ready":
     if ask.expected_head_sha is not None and ask.expected_head_sha != _plan(record).get("head_sha"):
       raise HTTPException(409, PUBLICATION_CHANGED)
-    changes = await reviewed_changes(record)
+    changes = await reviewed_changes(record, live)
+    if changes["commits"] > 1:
+      at = next((n for n, fact in enumerate(facts) if fact["label"].startswith("Description")), len(facts))
+      facts.insert(at, _fact("Commits", f"{changes['commits']}, each published as it is: an earlier version of a "
+                                        "file in one can be read on GitHub too."))
   sheet = _sheet(headline, facts, {"submit": "Send", "ready": "Open for review", "update_existing": "Update PR"}[
     ask.operation], "caution")
   if changes is not None:
@@ -1025,7 +1050,8 @@ async def describe_chat_publish(db: Session, principal: Principal, body) -> dict
          or (fact["label"].startswith("Title, ") and body.operation == "update_existing")]
   changes = sheet.get("changes")
   links = [_contribute_link(app, "See it in Contribute", f"review:{body.record_id}")] if changes else []
-  return _chat_card(sheet, identity, title, changes and _changes(*(changes[n] for n in ("files", "added", "removed"))),
+  return _chat_card(sheet, identity, title,
+                    changes and _changes(*(changes.get(n, 0) for n in ("files", "added", "removed", "earlier"))),
                     own, links)
 
 

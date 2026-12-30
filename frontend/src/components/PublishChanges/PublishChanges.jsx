@@ -8,6 +8,8 @@ import { changesTotals } from './LazyPublishChanges.jsx'
 const FIRST_ROWS = 20
 const MORE_ROWS = 200
 const STATUS_WORDS = { added: 'New file', deleted: 'Deleted', modified: 'Changed', type_changed: 'Changed type' }
+// A path only earlier commits touch: the final version leaves it as it was, but the push sends those commits.
+const EARLIER_WORDS = { removed_again: 'Added, then removed again', changed_back: 'Changed, then changed back' }
 const CHANGED = 'owner_grant_changed'
 
 export function sizeWords(bytes) {
@@ -133,11 +135,33 @@ function FileRow({ file, baseId, index, open, onToggle, source, onChanged }) {
   )
 }
 
+function EarlierPaths({ entries }) {
+  return (
+    <>
+      <p className="publish-changes__note publish-changes__note--warn">
+        Also sent in the history, though not in the final version:
+      </p>
+      <ul className="publish-changes__files publish-changes__files--earlier">
+        {entries.map(entry => (
+          <li key={entry.path} className="publish-changes__file">
+            <div className="publish-changes__row">
+              <span className="publish-changes__path">{entry.path}</span>
+              <span className="publish-changes__meta">{EARLIER_WORDS[entry.status] || 'Changed, then undone'}</span>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </>
+  )
+}
+
 /**
  * Props:
  *   source   — {app_id, record_id, approval_sha256}: what the owner's changes
  *              read opens, the record exactly as the sheet pins it
- *   changes  — {files, added, removed, list}, read with the sheet
+ *   changes  — {files, added, removed, list, earlier, earlier_list}, read
+ *              with the sheet: `earlier_list` names the paths only earlier
+ *              commits touch, which the push sends too
  *   onStatus — 'ready' or 'changed': the host offers its approval only while
  *              it is 'ready'
  */
@@ -161,6 +185,7 @@ function PublishChanges({ source, changes, onStatus }) {
     <section className="publish-changes" aria-label="Changed files">
       {changesTotals(changes)}
       {changed && <p className="publish-changes__note publish-changes__note--warn" role="alert">This changed after you looked.</p>}
+      {changes.earlier_list?.length > 0 && !changed && <EarlierPaths entries={changes.earlier_list} />}
       {files.length > 0 && !changed && (
         <>
           <ul className="publish-changes__files">

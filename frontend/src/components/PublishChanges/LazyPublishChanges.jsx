@@ -5,14 +5,17 @@ import './PublishChanges.css'
 
 const PublishChanges = lazy(() => import('./PublishChanges.jsx'))
 
-/** How much it changes: files, then lines added and removed. */
-export function changesTotals({ files, added, removed }) {
+export const earlierWords = count => `${count.toLocaleString()} more ${count === 1 ? 'file' : 'files'} only in earlier commits`
+
+/** How much it changes: files, then lines added and removed, then any files only earlier commits touch. */
+export function changesTotals({ files, added, removed, earlier }) {
   if (![files, added, removed].every(Number.isFinite)) return null
   return (
     <p className="publish-changes__totals">
       <span>{files.toLocaleString()} {files === 1 ? 'file' : 'files'} changed</span>{' '}
       <span className="publish-changes__added">+{added.toLocaleString()}</span>{' '}
       <span className="publish-changes__removed">−{removed.toLocaleString()}</span>
+      {earlier > 0 && <span>{` · ${earlierWords(earlier)}`}</span>}
     </p>
   )
 }

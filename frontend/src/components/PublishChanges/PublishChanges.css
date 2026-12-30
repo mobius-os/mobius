@@ -25,12 +25,14 @@
 .publish-changes__files {
   margin: 8px 0 0;
   padding: 0;
-  border-top: 1px solid var(--border-light, var(--border));
+  border-top: 1px solid var(--border);
   list-style: none;
 }
+/* Paths only earlier commits touch, set apart from the changed files below them. */
+.publish-changes__files--earlier { margin-bottom: 16px; }
 .publish-changes__file {
   min-width: 0;
-  border-bottom: 1px solid var(--border-light, var(--border));
+  border-bottom: 1px solid var(--border);
 }
 .publish-changes__row {
   display: grid;
