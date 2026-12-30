@@ -1112,6 +1112,7 @@ class AppendPending(_Command):
   owner_typed_by: int | None = None
   # As on StartTurn: who sent it (chat_authors).
   author: dict | None = None
+  # Ahead of the queue, behind the owner's answers already leading it.
   front: bool = False
   require_answer_match: bool = False
   restore_archived: bool = False
@@ -5276,7 +5277,10 @@ class ChatWriterActor:
       return {"stored": existing_message, "pending": pending, "duplicate": True}
     _ensure_unique_row_ts(db, chat, new_msg, pending)
     if cmd.front:
-      pending.insert(0, new_msg)
+      # Ahead of everything but the answers given before it.
+      from app.continuations import is_owner_answer
+      ahead = next((i for i, row in enumerate(pending) if not is_owner_answer(row)), len(pending))
+      pending.insert(ahead, new_msg)
     else:
       pending.append(new_msg)
     _replace_pending(chat, pending)
@@ -8073,7 +8077,10 @@ def _stage_joined_answers(db, chat_id: str, stored: list[dict]) -> bool:
   attached = False
   for message in answers:
     joins, goal = goal_joined_answers_resume(db, run, message)
-    if joins and goal is not None:
+    if not joins:
+      # The turn took on another Goal since: the asking Goal is still told.
+      continue
+    if goal is not None:
       fence_owner(db)
       try:
         with db.begin_nested():

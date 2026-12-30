@@ -47,7 +47,7 @@ from typing import Any, Callable, Literal
 
 from PIL import Image
 
-from app import generated_files, settled, viewed_images
+from app import chat_steering, generated_files, settled, viewed_images
 from app.chat_branches import with_resumed_context
 from app.codex_sdk_contract import (
   app_server_exit_code,
@@ -856,6 +856,7 @@ class ActiveCodexTurn:
     # question cannot park the SDK reader ahead of the steer acknowledgement.
     self._steer_in_flight = False
     self._steer_attempt: _CodexSteerAttempt | None = None
+    self._offers: set[asyncio.Task[None]] = set()
     # Set synchronously before interrupt()'s first await. The SDK reports both
     # user-requested stops and unexpected provider interruption with the same
     # TurnStatus.interrupted value; this local fact is what lets terminal
@@ -1139,6 +1140,14 @@ class ActiveCodexTurn:
       if self._steer_attempt is attempt:
         self._steer_attempt = None
         self._steer_in_flight = False
+      if attempt.settled and not attempt.failure_published:
+        # Codex takes one at a time: an answer given meanwhile waits its turn.
+        self.offer_waiting_answers()
+
+  def offer_waiting_answers(self) -> None:
+    offer = asyncio.create_task(chat_steering.offer_waiting_answers(self.chat_id))
+    self._offers.add(offer)
+    offer.add_done_callback(self._offers.discard)
 
   async def finish_steer_before_turn_end(self) -> None:
     """Settle a committing cut or reject a still-provider-pending attempt."""
@@ -2311,6 +2320,8 @@ async def _run_codex_sdk_turn(
         model=model,
       )
       registry.register(active_turn)
+      # Answers given while this turn was starting.
+      active_turn.offer_waiting_answers()
       record_memory_checkpoint_once(
         "codex_first_turn_ready",
         chat_id=chat_id,

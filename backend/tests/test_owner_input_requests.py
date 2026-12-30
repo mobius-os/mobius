@@ -1111,8 +1111,8 @@ async def test_an_answer_joins_the_running_turn_like_a_message(
   client, auth, chat, db, run_auth, monkeypatch, blocked,
 ):
   """The agent learns an approval at its next step, not once its reply ends;
-  what it writes next then goes below the card. Other queued work, or an
-  approved restart, keeps it queued as it keeps a message."""
+  what it writes next then goes below the card. An answer leads the queue, so
+  other queued work does not hold it; an approved restart does."""
   from app import chat as chat_mod, chat_steering, platform_restart
   from app.chat_writer import AppendPending
 
@@ -1144,7 +1144,7 @@ async def test_an_answer_joins_the_running_turn_like_a_message(
     row = session.get(models.Chat, chat_id).pending_messages[0]
   assert row["cid"] == "answer-1"
   assert "release-target" in row["content"]
-  assert steered == ([] if blocked else [(row["content"], ["answer-1"], True)])
+  assert steered == ([] if blocked == "restart" else [(row["content"], ["answer-1"], True)])
 
 
 @pytest.mark.asyncio

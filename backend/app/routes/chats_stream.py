@@ -2231,13 +2231,7 @@ async def answer_owner_requests(
       if not result.get("duplicate") and is_chat_running(chat_id):
         # The running turn takes it as it takes a message sent straight to it.
         db.expire(chat)
-        row = result["stored"]
-        if (not _input_must_queue(db, chat_id, waits_for_park=False)
-            and _browser_may_steer_run(db, chat_id, principal)
-            and (not is_chat_guest(principal) or _steer_enabled(chat))):
-          from app.room_files import steered_into_room
-          await join_running_turn(chat, row, steered_into_room(
-            db, chat_id, [row], chat_authors.for_agent(row)))
+        await join_running_turn(db, chat)
       elif not result.get("duplicate"):
         try:
           started = await start_queued_owner_continuation(chat_id, db)

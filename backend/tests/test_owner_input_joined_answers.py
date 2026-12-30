@@ -5,6 +5,8 @@ not read. They travel as a typed mid-turn message does: queued first, then
 handed to the running turn, whose steer cut puts them in the transcript where
 they were given, with the rest of the reply below.
 """
+import asyncio
+
 import pytest
 from claude_agent_sdk import UserMessage
 
@@ -13,7 +15,7 @@ from app.broadcast import create_broadcast, remove_broadcast
 from app.chat_event_sink import ChatEventSink
 from app.database import SessionLocal
 from app.owner_input_requests import build_open_requests_context
-from app.runner_registry import registry
+from app.runner_registry import RunnerKind, registry
 from tests import owner_input_fixtures as inputs
 from tests.owner_input_fixtures import isolated_restart_source, no_wake, run_auth  # noqa: F401
 
@@ -164,3 +166,101 @@ async def test_answers_for_another_goal_wait_for_their_own_turn(client, auth, ch
 
   assert not handle._steers
   assert [row["goal_id"] for row in _pending(chat_id)] == ["release"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["answer", "message"])
+async def test_an_answer_joins_behind_what_the_reply_has_not_read_yet(client, auth, chat, busy, first):
+  """A long step can leave the first unread for minutes; the second must not
+  wait for the whole reply because of it."""
+  chat_id = chat.id
+  handle, sink = await busy()
+  if first == "answer":
+    sent = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Warm"), cid="first")
+  else:
+    sent = client.post(f"/api/chats/{chat_id}/messages", headers=auth, json={
+      "content": "One more thing", "cid": "first", "direct_steer": True})
+  assert sent.status_code == 202, sent.text
+
+  assert inputs.answer(client, auth, chat_id, inputs.item("publish", selected=["0"]), cid="second").status_code == 202
+
+  assert [[row["cid"] for row in steer.user_msgs] for steer in handle._steers.values()] == [["first"], ["second"]]
+  await _read_by_the_agent(handle, sink)
+  sink.publish({"type": "text", "content": "Both read."})
+  await sink.finalize()
+  assert _pending(chat_id) == []
+  tail = inputs.transcript(chat_id)[1][-4:]
+  assert [row["role"] for row in tail] == ["assistant", "user", "user", "assistant"]
+  assert [row["cid"] for row in tail[1:3]] == ["first", "second"]
+  assert tail[3]["blocks"][-1]["content"] == "Both read."
+
+
+@pytest.mark.asyncio
+async def test_answers_given_while_the_turn_starts_are_offered_once_it_can_take_them(client, auth, chat, busy):
+  chat_id = chat.id
+  handle, _sink = await busy()
+  handle._ready = False
+  for key, answer, cid in (("tone", {"text": "Warm"}, "first"), ("publish", {"selected": ["0"]}, "second")):
+    assert inputs.answer(client, auth, chat_id, inputs.item(key, **answer), cid=cid).status_code == 202
+  assert not handle._steers
+  # In the order given, for the turn that takes them and for the next one.
+  assert [row["cid"] for row in _pending(chat_id)] == ["first", "second"]
+
+  handle.mark_ready()
+  handle.offer_waiting_answers()
+  await asyncio.gather(*handle._send_tasks)
+
+  assert [[row["cid"] for row in steer.user_msgs] for steer in handle._steers.values()] == [["first"], ["second"]]
+
+
+@pytest.mark.asyncio
+async def test_codex_is_offered_the_second_answer_once_it_has_the_first(client, auth, chat, busy):
+  """Codex takes one at a time; the second must not wait for the reply's end."""
+  from app.codex_sdk_runner import ActiveCodexTurn
+
+  chat_id = chat.id
+  _claude, sink = await busy()
+  registry.unregister(chat_id, RunnerKind.CLAUDE_SDK)
+  with SessionLocal() as session:
+    session.get(models.Chat, chat_id).provider = "codex"
+    session.commit()
+  for key, answer, cid in (("tone", {"text": "Warm"}, "first"), ("publish", {"selected": ["0"]}, "second")):
+    assert inputs.answer(client, auth, chat_id, inputs.item(key, **answer), cid=cid).status_code == 202
+  sent = []
+
+  class _Turn:
+    id = "turn-1"
+
+    async def steer(self, text):
+      sent.append(text)
+
+  handle = ActiveCodexTurn(None, _Turn(), chat_id=chat_id, sink=sink)
+  registry.register(handle)
+  handle.offer_waiting_answers()
+  for _ in range(100):
+    if not _pending(chat_id):
+      break
+    await asyncio.sleep(0.02)
+
+  assert len(sent) == 2 and "Warm" in sent[0] and "Chose: Publish" in sent[1]
+  assert _pending(chat_id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_reply_takes_on_one_goal_only(client, auth, chat, busy, db, monkeypatch):
+  """Two requests asked by different Goals, both answered before a reply
+  outside any Goal read the first: the second waits for its own turn."""
+  from app import owner_input_requests
+
+  chat_id = chat.id
+  handle, _sink = await busy(asked_for="release")
+  db.add(models.ChatGoal(id="garden", chat_id=chat_id, objective="Finish garden", status="open"))
+  db.commit()
+  resumes = owner_input_requests.goal_joined_answers_resume
+  assert inputs.answer(client, auth, chat_id, inputs.item("publish", selected=["0"]), cid="first").status_code == 202
+  monkeypatch.setattr(owner_input_requests, "goal_joined_answers_resume", lambda session, run, row: resumes(
+    session, run, {**row, "goal_id": "garden"} if row["cid"] == "second" else row))
+  assert inputs.answer(client, auth, chat_id, inputs.item("tone", text="Warm"), cid="second").status_code == 202
+
+  assert [[row["cid"] for row in steer.user_msgs] for steer in handle._steers.values()] == [["first"]]
+  assert [row["cid"] for row in _pending(chat_id)] == ["first", "second"]

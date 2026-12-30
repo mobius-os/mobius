@@ -7434,6 +7434,14 @@ export default function ChatView({
   // An answer the running turn takes before a message on its way stands above
   // that message: the line stays under the answer.
   const footerAboveSteer = waitingRecords.some(msg => joinsTurnBefore(msg, reservedSteerMessage, steerSaved))
+  // Where a waiting answer is drawn: where its turn will take it. A turn that
+  // has written nothing yet takes it before its first words, so it stands
+  // above that turn's Thinking row already.
+  const waitingPlace = msg => {
+    const beforeSteer = joinsTurnBefore(msg, reservedSteerMessage, steerSaved)
+    if (thinkingShown && (beforeSteer || !reservedSteerMessage)) return 'thinking'
+    return beforeSteer ? 'steer' : 'end'
+  }
   const tailGroup = !ownerTailShows || (reservedSteerMessage && !footerAboveSteer) || thinkingShown ? null
     : replyGroups.get(messages.length) || replyHostAt(displayedMessages, displayedMessages.length - 1, replyGroups)?.group
   const tailFooterGroup = tailGroup && footers.byGroup.get(tailGroup)?.state != null ? tailGroup : null
@@ -7452,7 +7460,8 @@ export default function ChatView({
         sending={!!msg.sending} attachments={msg.attachments} chatId={chatId} onInternalNav={internalNav} />
     </li>
   )
-  const waitingRecordRow = (msg, i) => (msg.owner_answers?.length ? answerRecordRow(msg, settledCount + i) : null)
+  const waitingRowsAt = place => waitingRecords.map((msg, i) => (
+    msg.owner_answers?.length && waitingPlace(msg) === place ? answerRecordRow(msg, settledCount + i) : null))
 
   const pane = (
     <div
@@ -7701,6 +7710,7 @@ export default function ChatView({
           branchOriginAtEnd && branchOriginRow,
           agentStartsAtEnd && agentStartsRow,
 
+          ...waitingRowsAt('thinking'),
           thinkingShown && (
             <li key="pending-reply" className="chat__msg chat__msg--assistant chat__msg--pending-reply">
               {/* The placeholder occupies the same wrapper and shared header as
@@ -7730,7 +7740,7 @@ export default function ChatView({
              after the active assistant segment. The authoritative cut seals
              that segment and replaces these provisional rows with the same
              cid-keyed messages, so provider latency never hides owner text. */
-          ...waitingRecords.map((msg, i) => joinsTurnBefore(msg, reservedSteerMessage, steerSaved) && waitingRecordRow(msg, i)),
+          ...waitingRowsAt('steer'),
           footerAboveSteer && tailFooterGroup && renderAssistantReply(tailFooterGroup, 'only'),
           reservedSteerMessage && (() => {
             const cid = cidOf(reservedSteerMessage)
@@ -7766,7 +7776,7 @@ export default function ChatView({
               </li>
             )
           })(),
-          ...waitingRecords.map((msg, i) => !joinsTurnBefore(msg, reservedSteerMessage, steerSaved) && waitingRecordRow(msg, i)),
+          ...waitingRowsAt('end'),
           ownerBlock,
           ownerTailShows && (tailFooterGroup && !footerAboveSteer ? renderAssistantReply(tailFooterGroup, 'only')
             : <li key="owner-tail-foot" className="chat__reply chat__reply--foot"><MessageMetaRow side="start" visible={false} /></li>),
