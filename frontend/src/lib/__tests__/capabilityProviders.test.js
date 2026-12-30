@@ -11,6 +11,7 @@ import {
 import { createDeviceStorageProvider, purgeDeviceStorage } from '../deviceStorage.js'
 import { SCREEN_CONTROL } from '../screenControlHost.js'
 import { createCapabilityHost } from '../capabilityHost.js'
+import { startMicrophoneCapture } from '../microphoneCapture.js'
 
 function memoryLocalStorage() {
   const values = new Map()
@@ -155,6 +156,44 @@ test('microphone provider sends live sound only when the app asks for it', async
     received.onSamples(samples)
     assert.deepEqual(events, [['samples', samples, [samples.buffer]]])
   }
+})
+
+test('an app learns the sample rate before its first live sound, and the result comes last', async () => {
+  const messages = []
+  let processor
+  const node = () => ({ connect() {}, disconnect() {} })
+  const provider = createMicrophoneProvider({
+    page: null,
+    startCapture: (options) => startMicrophoneCapture({
+      ...options,
+      navigator: {},
+      mediaDevices: { async getUserMedia() { return { getTracks: () => [] } } },
+      AudioContextCtor: class {
+        constructor() { this.sampleRate = 10; this.state = 'running'; this.destination = node() }
+        createMediaStreamSource() { return node() }
+        createScriptProcessor() { processor = node(); return processor }
+        createGain() { return { ...node(), gain: {} } }
+        close() {}
+      },
+    }),
+  })
+  await provider.open({
+    input: { stream: true },
+    declaration: { limits: { max_duration_ms: 1000 } },
+    channel: {
+      ready({ sampleRate }) { messages.push(`ready ${sampleRate}`) },
+      event(name) { if (name === 'samples') messages.push(name) },
+      result() { messages.push('result') },
+      error(error) { throw error },
+    },
+  })
+  const send = () => processor.onaudioprocess({
+    inputBuffer: { getChannelData: () => new Float32Array(5) },
+  })
+  send()
+  send()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(messages, ['ready 10', 'samples', 'samples', 'result'])
 })
 
 test('live sound ends when the page itself is hidden, a kept recording does not', async () => {

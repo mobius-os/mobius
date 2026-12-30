@@ -320,6 +320,7 @@ test('live capture hands each chunk over without keeping it, with echo removed',
   })
   send([0.25])
   send([0.5, -0.5])
+  await control.ready
   assert.deepEqual(received, [[0.25], [0.5, -0.5]])
   assert.deepEqual(constraints.audio, {
     echoCancellation: true, noiseSuppression: true, autoGainControl: true,
@@ -340,4 +341,33 @@ test('live sound can keep the echo, so Android stays out of call mode', async ()
   assert.deepEqual(constraints.audio, {
     echoCancellation: false, noiseSuppression: true, autoGainControl: true,
   })
+})
+
+test('a lost microphone ends the session and releases it', async () => {
+  for (const [onSamples, kept] of [[undefined, [0.5]], [() => {}, []]]) {
+    let processor
+    let contextCloses = 0
+    const track = { stop() {} }
+    const node = () => ({ connect() {}, disconnect() {} })
+    const control = await startMicrophoneCapture({
+      navigator: {},
+      mediaDevices: { async getUserMedia() { return { getTracks: () => [track] } } },
+      AudioContextCtor: class {
+        constructor() { this.sampleRate = 100; this.state = 'running'; this.destination = node() }
+        createMediaStreamSource() { return node() }
+        createScriptProcessor() {
+          processor = { ...node(), onaudioprocess: null }
+          return processor
+        }
+        createGain() { return { ...node(), gain: { value: 1 } } }
+        close() { contextCloses += 1 }
+      },
+      maxSeconds: 1,
+      onSamples,
+    })
+    processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array([0.5]) } })
+    track.onended()
+    assert.equal(contextCloses, 1)
+    assert.deepEqual([...(await control.done).samples], kept)
+  }
 })

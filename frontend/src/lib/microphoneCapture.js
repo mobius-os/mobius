@@ -141,6 +141,9 @@ export async function startMicrophoneCapture({
         autoGainControl: live,
       },
     })
+    // A lost microphone (unplugged, permission withdrawn) would otherwise read
+    // as silence until the time limit. `track.stop()` does not fire this.
+    stream.getTracks().forEach((track) => { track.onended = () => finish(false) })
     source = context.createMediaStreamSource(stream)
     processor = context.createScriptProcessor(live ? 2048 : 4096, 1, 1)
     silent = context.createGain()
@@ -169,10 +172,9 @@ export async function startMicrophoneCapture({
         for (let i = 0; i < chunk.length; i += 1) peak = Math.max(peak, Math.abs(chunk[i]))
         try { onLevel(Math.min(1, peak)) } catch {}
       }
-      // Last: the receiver may transfer the chunk's memory away.
-      if (live) {
-        try { onSamples(chunk) } catch {}
-      }
+      // Last: the receiver may transfer the chunk's memory away. Queued behind
+      // `ready`, so the receiver knows the sample rate before the first chunk.
+      if (live) ready.then(() => onSamples(chunk)).catch(() => {})
       if (sampleCount >= maxFrames) finish(false)
     }
     startTimer = setTimeout(() => finish(false), START_TIMEOUT_MS)
