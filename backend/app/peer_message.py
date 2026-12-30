@@ -12,12 +12,17 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from app.chat_authors import COMMAND_TEXT
 from app.context_budget import PEER_NOTE_CHARS, without_excerpt_marker
 from app.agent_coordination import (
   MESSAGE_DELIVERIES as _DELIVERIES,
   MESSAGE_KINDS as _KINDS,
 )
-from app.continuations import PEER_MESSAGE_WAKE_KIND
+from app.continuations import DEPENDENCY_RESULT_MESSAGE_KIND, PEER_MESSAGE_WAKE_KIND
+from app.tool_contract import (
+  CLAIM_AGENT_WORK_TOOL, DECLARE_WAIT_TOOL, LIST_AGENTS_TOOL, OWNER_INPUT_TOOL, READ_MORE_TOOL,
+  RETIRED_TOOLS, SEND_AGENT_MESSAGE_TOOL,
+)
 
 
 CLAUDE_SEND_TOOL = "mcp__mobius_control__send_agent_message"
@@ -55,11 +60,21 @@ _DEFAULT_KIND = "note"
 # Kind taxonomy is owned by the coordination domain; import it so a new kind
 # there can never be silently downgraded here.
 _SEND_TOOLS = frozenset((CLAUDE_SEND_TOOL, CODEX_SEND_TOOL))
-# Calls whose results name other chats or quote their notes.
-_ABOUT_OTHER_CHATS = _SEND_TOOLS | {
+# Calls whose results can name another chat or quote what was written in it: its
+# notes, the work it claimed, or a decision this chat followed there.
+_NAMES_ABOUT_OTHER_CHATS = frozenset((
+  SEND_AGENT_MESSAGE_TOOL, LIST_AGENTS_TOOL, READ_MORE_TOOL, CLAIM_AGENT_WORK_TOOL,
+  OWNER_INPUT_TOOL, DECLARE_WAIT_TOOL,
+))
+# A saved chat keeps the name a tool had when it was called.
+_ABOUT_OTHER_CHATS = frozenset(
   f"{server}{name}" for server in ("mcp__mobius_control__", "mobius_control:")
-  for name in ("list_agents", "read_more", "claim_agent_work")
-}
+  for name in _NAMES_ABOUT_OTHER_CHATS.union(
+    old for old, tool in RETIRED_TOOLS.items() if tool["replaced_by"] in _NAMES_ABOUT_OTHER_CHATS
+  )
+)
+# The hidden rows that deliver a note, or the outcome of what a Goal followed.
+_FROM_OTHER_CHATS = frozenset((PEER_MESSAGE_WAKE_KIND, DEPENDENCY_RESULT_MESSAGE_KIND))
 _STATUSES = frozenset((
   STATUS_SENDING, STATUS_READING, STATUS_SENT, STATUS_RECEIVED,
   STATUS_EMPTY, STATUS_FAILED,
@@ -81,6 +96,10 @@ def peer_message_from_call(tool_name: Any) -> dict | None:
   return None
 
 
+def _from_another_chat(row: Any) -> bool:
+  return isinstance(row, dict) and bool(row.get("hidden")) and row.get("kind") in _FROM_OTHER_CHATS
+
+
 def without_notes(value: Any) -> Any:
   """Messages, blocks or a live event as someone else than the chat's author
   reads them (``agent_coordination.read_by_another``).
@@ -88,14 +107,27 @@ def without_notes(value: Any) -> Any:
   A transcript keeps its own copies of notes, named for the author: the hidden
   row that delivered one, a card's names, and the results of calls about other
   chats. The notes this reader may see come with the chat's activity instead.
-  Rows and blocks stay, so positions in the transcript hold."""
+  The same goes for what a Goal followed in another chat: that it did, and how
+  it ended, is all that is left. Rows and blocks stay, so positions in the
+  transcript hold."""
   if isinstance(value, list):
     return [without_notes(item) for item in value]
   if not isinstance(value, dict):
     return value
   shown = {key: without_notes(item) for key, item in value.items()}
-  if shown.get("hidden") and shown.get("kind") == PEER_MESSAGE_WAKE_KIND:
+  if _from_another_chat(shown):
     shown["content"] = ""
+  if any(_from_another_chat(part) for part in shown.get("_messages") or ()):
+    # A turn's combined row repeats what its rows say.
+    shown["content"] = "\n".join(part["content"] for part in shown["_messages"] if part.get("content"))
+    shown.pop(COMMAND_TEXT, None)
+  if "source_chat_title" in shown and "target_kind" in shown:
+    # A followed decision or piece of work (``goal_dependencies.dependency_summary``).
+    outcome = shown.get("outcome")
+    shown |= {
+      "condition": "Shared work", "source_chat_title": "Another chat", "truncated": False,
+      "outcome": {"kind": outcome.get("kind")} if outcome else None,
+    }
   marker = shown.get("peer_message")
   if isinstance(marker, dict):
     # A failed card's reason quotes the call's result, left out below.

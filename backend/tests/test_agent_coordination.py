@@ -3591,11 +3591,15 @@ def _opened_by_owner(client, auth, project, chat_id):
 
 def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, db):
   """A note that interrupts is delivered as a hidden row of the chat itself,
-  and a send card saves its recipients' names. Whoever else reads the chat
-  gets neither, on any read or live, while positions and calls stay."""
+  and a send card saves its recipients' names. What its Goal followed in
+  another chat is saved the same ways. Whoever else reads the chat gets none of
+  it, on any read or live, while positions and calls stay."""
+  from app import goal_dependencies
   from app.agent_coordination import send_agent_message
   from app.broadcast import create_broadcast
   from app.chat_event_sink import steered_into_turn_event
+  from app.chat_writer import _combine_pending_messages
+  from app.timeutil import now_naive_utc
   from tests.test_project_guest_chats import _open
   project, members = _private_chats_project(client, auth, db)
   send_agent_message(
@@ -3606,6 +3610,17 @@ def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, d
   chat = db.get(models.Chat, "owner-shared")
   carrier = agent_coordination._interrupt_peer_carrier(db, chat.id, "run-owner-shared", chat=chat)
   assert "SECRET-NOTE" in carrier["content"] and "OWNER-PRIVATE" in carrier["content"]
+  followed = models.GoalDependency(
+    id="followed", waiting_chat_id=chat.id, waiting_goal_id=db.get(models.ChatRun, "run-owner-shared").goal_id,
+    created_by_run_id="run-owner-shared", target_kind="owner_card", target_key="card:owner-private:choice",
+    target_chat_id="owner-private", target_question_id="choice", resolved_at=now_naive_utc(), outcome_json={
+      "kind": "answered", "summary": "SECRET-QUESTION", "answers": {"choice": "SECRET-ANSWER"},
+      "source_chat_id": "owner-private", "source_chat_title": "OWNER-PRIVATE title"},
+  )
+  db.add(followed)
+  result = {"role": "user", "hidden": True, "kind": "dependency_result", "ts": 5, "cid": "dependency-result-followed",
+            "content": goal_dependencies.dependency_notice(followed)}
+  assert "SECRET-ANSWER" in result["content"]
 
   def call(use_id, tool, **more):
     return {"type": "tool", "tool": tool, "tool_use_id": use_id, "status": "done", "input": "{}",
@@ -3618,10 +3633,16 @@ def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, d
       "direction": "send", "status": "failed", "reason": "OWNER-PRIVATE title is finished"}),
     call("list", "mobius_control:list_agents"),
     call("own", "Bash", output="own work"),
+    *(call(f"{server}{name}", f"{server}{name}") for server in ("mcp__mobius_control__", "mobius_control:")
+      # As now named, and as chats from before saved them.
+      for name in ("owner_input", "declare_wait", "list_agent_peers", "read_agent_message", "read_work_claim",
+                   "request_approval", "wait_for_decision")),
   ]
+  typed = {"role": "user", "content": "Go on.", "ts": 1, "cid": "typed"}
   transcript_rows.replace_all(db, chat, [
-    {"role": "user", "content": "Go on.", "ts": 1, "cid": "typed"},
-    carrier, {"role": "assistant", "content": "", "ts": 9, "blocks": blocks},
+    typed,
+    carrier, {"role": "assistant", "id": "run-owner-shared", "content": "", "ts": 9, "blocks": blocks},
+    result,
   ])
   chat.pending_messages = [{**carrier, "cid": "peer-steer:queued"}]
   db.add_all([
@@ -3632,6 +3653,8 @@ def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, d
   bc = create_broadcast(chat.id)
   for event in (
     steered_into_turn_event([carrier], pending_revision=1),
+    {"type": "queued_turn_starting", "ts": 2, "message": {
+      **_combine_pending_messages([typed, carrier, result]), "_messages": [typed, carrier, result]}},
     {"type": "tool_start", "tool": "mobius_control:list_agents", "tool_use_id": "live"},
     {"type": "tool_output", "tool_use_id": "live", "content": "OWNER-PRIVATE title"},
     {"type": "tool_start", "tool": "Bash", "tool_use_id": "live-own"},
@@ -3644,19 +3667,21 @@ def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, d
     base = f"/api/chats/{chat.id}"
     answers = {
       path: client.get(base + path, headers=headers) for path in (
-        "", "?compact=true", "/runtime", "/activity-detail?message_index=2&start=0&end=5", "/stream", "/tool-output/own",
+        "", "?compact=true", "/runtime", "/activity-detail?message_index=2&start=0&end=19", "/stream", "/tool-output/own",
       )
     }
     assert {answer.status_code for answer in answers.values()} == {200}, {
       path: answer.text[:200] for path, answer in answers.items() if answer.status_code != 200}
-    return answers, client.get(f"{base}/tool-output/list", headers=headers)
+    return answers, [client.get(url, headers=headers) for url in (
+      f"{base}/tool-output/list", "/api/chat-waits/dependencies/followed/text")]
 
-  own, listed = read(auth)
+  own, whole = read(auth)
   assert "SECRET-NOTE" in own[""].text and "SECRET-NOTE" in own["/runtime"].text
-  assert "SECRET-NOTE" in own["/stream"].text and listed.text == "OWNER-PRIVATE title"
+  assert "SECRET-NOTE" in own["/stream"].text and whole[0].text == "OWNER-PRIVATE title"
+  assert all("SECRET-ANSWER" in own[path].text for path in ("", "/runtime", "/stream"))
   _session, reader = _open(client, project, chat.id, members["Bob"].headers)
-  seen, listed = read(reader)
-  assert listed.status_code == 404
+  seen, whole = read(reader)
+  assert [answer.status_code for answer in whole] == [404, 404]
   for path, answer in seen.items():
     assert "SECRET" not in answer.text and "OWNER-PRIVATE" not in answer.text, path
   # The rest reads as before, in the same places.
@@ -3664,6 +3689,9 @@ def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, d
   assert [row["cid"] for row in theirs[:2]] == [row["cid"] for row in mine[:2]]
   assert [block["type"] for block in theirs[2]["blocks"]] == [block["type"] for block in mine[2]["blocks"]]
   assert theirs[2]["blocks"][1]["peer_message"]["body"] == "ready"
+  for dependency in (*seen["/runtime"].json()["goal"]["dependencies"], *theirs[2]["wait_summaries"]):
+    assert (dependency["id"], dependency["outcome"]) == ("followed", {"kind": "answered"})
+  assert "Go on." in seen["/stream"].text
   assert seen["/tool-output/own"].text == "own work" and "own work" in seen["/stream"].text
 
 
