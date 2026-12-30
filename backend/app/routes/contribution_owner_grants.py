@@ -21,6 +21,7 @@ import asyncio
 import json
 import re
 import shlex
+import subprocess
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -825,33 +826,41 @@ def _plan(record: dict) -> dict:
   return record.get("plan") if isinstance(record.get("plan"), dict) else {}
 
 
-async def reviewed_changes(record: dict, live: dict | None = None) -> dict:
+async def reviewed_changes(record: dict, *, target: git_ops.PublicationTarget | None = None,
+                           live: dict | None = None) -> dict:
   """The changes a send or update pushes, read from its reviewed base and head in Git, never from the record.
 
   ``list`` is every file the reviewed base and head differ in; ``earlier_list``
   every other path a pushed commit touches, ``earlier`` its length, and
-  ``commits`` how many are pushed. An update passes the live pull request
-  (``live``): its head, with the tips of upstream's default branch and of the
-  pull request's own base branch, fetched now, is what is already public, and
-  the base must hold nothing more.
+  ``commits`` how many are pushed. What is already public is asked of GitHub
+  now, and the base must hold nothing more: for a new pull request (``target``)
+  the tip of the branch it goes into; for an update of the pull request
+  ``live``, its head and the tips of upstream's default branch, of its own base
+  branch and of the one a successor points it at.
   """
   plan = _plan(record)
 
   def read():
     repo = publication._safe_repo_path(plan.get("repo_path"))
-    public = ()
-    if live is not None:
-      upstream = git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
-      branches = dict.fromkeys((git_ops._upstream_default_branch(repo, upstream), git_ops._validate_branch(live.get("base_branch"))))
-      public = (str(live.get("head_sha") or ""),
-                *(git_ops.fetch_upstream_head(repo, upstream, branch) for branch in branches))
-      git_ops.assert_base_published(repo, plan.get("base_sha"), public)
-    return (git_ops.reviewed_changes(repo, plan.get("base_sha"), plan.get("head_sha")),
-            git_ops.sent_history(repo, plan.get("base_sha"), plan.get("head_sha"), public))
+    upstream = git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
+    if live is None:
+      public, branches = (), (target.base_branch,)
+    else:
+      successor = plan.get("successor")
+      public = (str(live.get("head_sha") or ""),)
+      branches = (git_ops._upstream_default_branch(repo, upstream), live.get("base_branch"),
+                  *([successor.get("base_branch")] if isinstance(successor, dict) else []))
+    public += tuple(git_ops.published_tip(repo, upstream, branch)
+                    for branch in dict.fromkeys(map(git_ops._validate_branch, branches)))
+    with git_ops.reviewed_copy(repo, plan.get("base_sha"), plan.get("head_sha"), public) as copy:
+      git_ops.assert_base_published(copy, plan.get("base_sha"), public)
+      return (git_ops.reviewed_changes(copy, plan.get("base_sha"), plan.get("head_sha")),
+              git_ops.sent_history(copy, plan.get("base_sha"), plan.get("head_sha"), public))
   try:
     files, history = await asyncio.to_thread(read)
-  except ContributionSubmitError as exc:
-    raise HTTPException(409, f"{exc.message} Nothing was asked.") from exc
+  except (ContributionSubmitError, OSError, subprocess.SubprocessError) as exc:
+    message = exc.message if isinstance(exc, ContributionSubmitError) else "GitHub could not be asked. Try again."
+    raise HTTPException(409, f"{message} Nothing was asked.") from exc
   return {**_changes(len(files), sum(entry["added"] or 0 for entry in files),
                      sum(entry["removed"] or 0 for entry in files), len(history["earlier"])),
           "list": files, "earlier_list": history["earlier"], "commits": history["commits"]}
@@ -1013,7 +1022,7 @@ async def _describe_publication(db: Session, app_id: int, record_id: str, ask: P
   if ask.operation != "ready":
     if ask.expected_head_sha is not None and ask.expected_head_sha != _plan(record).get("head_sha"):
       raise HTTPException(409, PUBLICATION_CHANGED)
-    changes = await reviewed_changes(record, live)
+    changes = await reviewed_changes(record, target=target, live=live)
     if changes["commits"] > 1:
       at = next((n for n, fact in enumerate(facts) if fact["label"].startswith("Description")), len(facts))
       facts.insert(at, _fact("Commits", f"{changes['commits']}, each published as it is: an earlier version of a "
@@ -1302,9 +1311,12 @@ async def read_publish_changes(ask: PublishChanges, principal: Principal = Depen
   if publication_approval_sha256(record) != ask.approval_sha256:
     raise HTTPException(409, {"code": "owner_grant_changed", "message": "This changed after you looked. Review it again."})
   plan = _plan(record)
-  try:
+
+  def read():
     repo = publication._safe_repo_path(plan.get("repo_path"))
-    return await asyncio.to_thread(git_ops.reviewed_file_patch, repo, plan.get("base_sha"), plan.get("head_sha"),
-                                   ask.path, ask.page)
+    with git_ops.reviewed_copy(repo, plan.get("base_sha"), plan.get("head_sha"), history=False) as copy:
+      return git_ops.reviewed_file_patch(copy, plan.get("base_sha"), plan.get("head_sha"), ask.path, ask.page)
+  try:
+    return await asyncio.to_thread(read)
   except ContributionSubmitError as exc:
     raise HTTPException(404 if exc.code == "not_changed" else 409, exc.message) from exc
