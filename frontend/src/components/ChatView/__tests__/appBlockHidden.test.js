@@ -19,11 +19,12 @@ afterEach(unmountAll)
 const { AppBlockView } = await vite.ssrLoadModule('/src/components/ChatView/markdown/AppBlockParts.jsx')
 const { ChatSurfaceHiddenContext } = await vite.ssrLoadModule('/src/components/ChatView/chatSurfaceHiddenContext.js')
 
-test('an app opened in a chat is hidden while that chat is kept off screen', async () => {
+test('an app opened in a chat is hidden while that chat is kept off screen', { timeout: 30_000 }, async () => {
   const chat = hidden => h(ChatSurfaceHiddenContext.Provider, { value: hidden },
     h(AppBlockView, { app: { id: 80, slug: 'example', name: 'Example' }, intent: 'open:1', height: 480, onHostRequest() {} }))
   const view = mount(chat(false))
-  await act(() => vite.ssrLoadModule('/src/components/AppCanvas/AppCanvas.jsx'))
+  // The canvas is loaded lazily, at a speed that depends on the machine.
+  while (view.container.textContent.startsWith('Opening')) await act(() => new Promise(resolve => setTimeout(resolve, 5)))
   assert.equal(view.container.textContent, 'visible')
   view.rerender(chat(true))
   assert.equal(view.container.textContent, 'hidden')
