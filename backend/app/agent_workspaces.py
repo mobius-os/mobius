@@ -99,6 +99,9 @@ SHARING_RULE = 4
 # folders, the eight files in ``meta`` before its agent starts, and what Git
 # writes in a fresh clone (for a member's, also where its history begins).
 _RECORD_FILES = 17
+# What an empty Git folder with its first commit takes, at most: Git's sample
+# hooks and settings, its folders, and the commit's own records.
+_NEW_GIT_BLOCKS = 40
 
 
 def workspaces_root() -> Path:
@@ -939,18 +942,44 @@ def _counted(project_id: str) -> project_scan.RevisionCache:
   return project_scan.RevisionCache()
 
 
+def _git_bytes(ws: Workspace, sizes: dict[str, int]) -> int:
+  """At most what the copy's own Git takes (``_clone``) with files of these
+  sizes in it: no more than the project's, except in a member's copy whose
+  history starts with the files as they stand (``_match_index``)."""
+  whole = _tree_bytes(ws.root / ".git")
+  if ws.joined_at is None or not whole:
+    return whole
+  folders = {parent for path in sizes for parent in Path(path).parents}
+  names = sum(len(os.fsencode(path)) + 80 for path in sizes)
+  first_commit = (
+    # Each file compressed, which can make it slightly larger.
+    sum(storage_io.on_volume(size + size // 1000 + 64) for size in sizes.values())
+    # Every folder's list of names, and the index of them all.
+    + len(folders) * storage_io.BLOCK_BYTES + 2 * storage_io.on_volume(names)
+    # Git spreads what it stores over up to 256 folders.
+    + min(len(sizes) + len(folders) + 1, 256) * storage_io.BLOCK_BYTES
+    + _NEW_GIT_BLOCKS * storage_io.BLOCK_BYTES
+  )
+  return max(whole, first_commit)
+
+
 def bytes_to_copy(chat_id: str) -> int:
-  """At most what the chat's next run puts on the volume to make its own copy
-  before its agent starts (``_seed``): the files and Git history copied, the
-  versions of them this project does not keep yet, and what the copy records
-  about them. A member's copy gets less history than is counted (``_clone``).
-  0 when the chat has its copy already or needs none. Turn admission
+  """At most what the chat's next run puts on the volume before its agent
+  starts. To make its own copy (``_seed``): the files and Git history copied,
+  the versions of them this project does not keep yet, and what the copy
+  records about them. To put a member's older copy right
+  (``_forget_older_history``): its new Git. 0 when the copy is ready or none is
+  needed. Turn admission
   holds it to the same free-space line as every other turn
   (``agent_admission``), so starting, retrying and Continue anyway all get
   one answer."""
   ws = _workspace_for(chat_id)
-  if ws is None or not _needs_seeding(ws):
+  to_make_ready = _to_make_ready(ws) if ws is not None else None
+  if to_make_ready is None:
     return 0
+  if to_make_ready is _forget_older_history:
+    held = {path: _stat_file(ws.folder, path) for path in _read_bases(ws)}
+    return _git_bytes(ws, {path: info.st_size for path, info in held.items() if info is not None})
   rules = project_scan.IgnoreRules.for_root(ws.root)
   sizes = _seed_files(ws.root, rules)
   kept = _scan_published(ws.root, rules, _counted(ws.project_id)).files
@@ -959,7 +988,7 @@ def bytes_to_copy(chat_id: str) -> int:
   return (
     sum(storage_io.on_volume(size) for size in sizes.values())
     + len(folders) * storage_io.BLOCK_BYTES
-    + _tree_bytes(ws.root / ".git")
+    + _git_bytes(ws, sizes)
     + project_versions.keeping_bytes(
       ws.project_id, {revision: sizes[path] for path, revision in kept.items() if path in sizes})
     + storage_io.on_volume(records) + _RECORD_FILES * storage_io.BLOCK_BYTES

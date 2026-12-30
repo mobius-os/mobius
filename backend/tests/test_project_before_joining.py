@@ -4,11 +4,15 @@ to see, wherever the project shows more than what it holds now
 
 import asyncio
 import json
+import os
+import shutil
 
-from app import agent_workspaces, models, project_git
+import pytest
+
+from app import agent_workspaces, models, project_git, project_versions
 from app.agent_coordination import build_coordination_context_delivery
 from app.chat_writer import create_chat
-from tests.test_agent_workspaces import _git
+from tests.test_agent_workspaces import _git, _on_disk
 from tests.test_project_history import _bearer, _join, _project, _quiet, _root, _save, project  # noqa: F401
 from tests.test_text_sessions import _open, _push, _until, live  # noqa: F401
 
@@ -122,21 +126,60 @@ def test_what_a_member_may_have_seen_is_told_apart_inside_a_larger_repository(tm
   assert [row["path"] for row in status["changes"]] == ["a.txt"]
 
 
+def _members_chat(db, pid, member, name="mia"):
+  chat = f"{name}-{pid[:8]}"
+  db.add(create_chat(id=chat, title="Mia's chat", project_id=pid, messages=[]))
+  db.flush()
+  db.add(models.ProjectGuestChat(chat_id=chat, member_id=member["id"]))
+  db.commit()
+  return chat
+
+
 def test_a_members_agent_starts_from_the_files_as_they_stand(client, auth, db, project):  # noqa: F811
   pid, root = project
   _secret_committed_then_removed(root)
-  mia = _join(client, auth, pid)
-  chat = f"mia-{pid[:8]}"
-  db.add(create_chat(id=chat, title="Mia's chat", project_id=pid, messages=[]))
-  db.flush()
-  db.add(models.ProjectGuestChat(chat_id=chat, member_id=mia["id"]))
-  db.commit()
+  chat = _members_chat(db, pid, _join(client, auth, pid))
   ws = asyncio.run(agent_workspaces.prepare(chat))
   assert _git(ws.folder, "status", "--porcelain") == ""
   assert (ws.folder / "notes.txt").read_text() == "nothing here\n"
   objects = [line.split()[0] for line in _git(
     ws.folder, "cat-file", "--batch-all-objects", "--batch-check").splitlines()]
   assert all(SECRET not in _git(ws.folder, "cat-file", "-p", oid) for oid in objects)  # commits and names too
+
+
+@pytest.mark.parametrize("kind", ["pictures", "small notes"])
+def test_a_run_counts_the_first_commit_a_members_copy_gets(client, auth, db, project, kind):  # noqa: F811
+  """It holds every file a second time, also those the project's own Git does
+  not have: when the copy is made, and when one from before gets it later."""
+  pid, root = project
+  _git(root, "init", "-q", "-b", "main")
+  _git(root, "commit", "-qm", "Start", "--allow-empty", when=BEFORE)
+  for n in range(8 if kind == "pictures" else 300):
+    file = root / f"part-{n % 7}" / f"{n}.bin"
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(os.urandom(700_000 if kind == "pictures" else 90))
+  mia = _join(client, auth, pid)
+  store = project_versions._project_dir(pid)
+
+  def prepare(chat):
+    copy = agent_workspaces.folder_for(chat).parent
+    before, counted = _on_disk(copy, store), agent_workspaces.bytes_to_copy(chat)
+    ws = asyncio.run(agent_workspaces.prepare(chat))
+    written = _on_disk(copy, store) - before
+    assert written <= counted <= written * 1.15 + 300_000
+    assert agent_workspaces.bytes_to_copy(chat) == 0
+    return ws
+
+  prepare(_members_chat(db, pid, mia, "first"))
+  chat = _members_chat(db, pid, mia, "second")
+  ws = prepare(chat)
+  shutil.rmtree(ws.folder / ".git")
+  _git(root, "clone", "-q", "--no-checkout", str(root), str(ws.meta / "older"))
+  (ws.meta / "older" / ".git").rename(ws.folder / ".git")
+  (ws.meta / "older").rmdir()
+  identity = agent_workspaces._identity_path(ws)
+  identity.write_text(json.dumps({**json.loads(identity.read_text()), "own_start": False}))
+  prepare(chat)
 
 
 def test_the_change_log_and_claims_start_when_a_member_joined(client, auth, db, project):  # noqa: F811
@@ -154,11 +197,7 @@ def test_the_change_log_and_claims_start_when_a_member_joined(client, auth, db, 
   with client.websocket_connect(f"/api/projects/{pid}/changes/stream") as ws:
     ws.send_text(json.dumps({"type": "hello", "token": mia["Authorization"].split()[1], "after": 0}))
     assert SECRET not in ws.receive_text()
-  chat = f"mia-{pid[:8]}"
-  db.add(create_chat(id=chat, title="Mia's chat", project_id=pid, messages=[]))
-  db.flush()
-  db.add(models.ProjectGuestChat(chat_id=chat, member_id=member["id"]))
-  db.commit()
+  chat = _members_chat(db, pid, member)
   assert SECRET not in build_coordination_context_delivery(db, chat, None).text
 
   _save(client, auth, pid, "b.txt", "b\n")
