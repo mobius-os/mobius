@@ -3,14 +3,13 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import * as paneModel from '../paneModel.js'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 
-const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURE = '/src/components/Shell/__tests__/chatOpen.fixture.jsx'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 let vite, http, browser, context, page, viteCache, origin
@@ -20,8 +19,7 @@ const { skip, launch } = await findChromium('the mounted chat-open test')
 async function setup() {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'chat-open-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+  vite = await createPageTestServer(viteCache)
   http = createHttpServer(async (req, res) => {
     if (req.url.startsWith('/shell/')) {
       res.writeHead(200, { 'Content-Type': 'text/html' })

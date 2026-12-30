@@ -20,6 +20,7 @@ const REACT_SHIM = new URL(
   import.meta.url,
 ).href
 const REACT_QUERY_SHIM = new URL('./react-query-shim.mjs', import.meta.url).href
+const BOUNDED_ASSERT = new URL('./boundedAssert.mjs', import.meta.url).href
 
 // Modules whose `react` import is redirected to the hook shim so a test in
 // this suite can drive them with renderHook (and their `@tanstack/react-query`
@@ -56,6 +57,9 @@ const REACT_SHIMMED_MODULES = [
 let rendersComponents = false
 
 export async function resolve(specifier, context, nextResolve) {
+  if (specifier === 'node:assert/strict' && context.parentURL !== BOUNDED_ASSERT) {
+    return { url: BOUNDED_ASSERT, shortCircuit: true, format: 'module' }
+  }
   if (specifier.endsWith('/ssrRenderServer.mjs')) rendersComponents = true
   // The SDK's published ESM assumes bundler-style extension resolution. Let
   // rendered component tests use the same real icons as the Vite build.
