@@ -1337,6 +1337,33 @@ test('chooser opened, page hidden and shown, list refreshed, block drawn again: 
   } finally { view.panel.unmount(); server.restore() }
 })
 
+test('a guest whose files the chat’s Möbius refuses is told how to send them instead', async () => {
+  const server = uploadServer()
+  server.release()
+  const refuse = code => () => { throw Object.assign(new Error('no'), { status: 409, code }) }
+  const error = view => text(byClass(view.tree(), 'owner-requests__error')[0])
+  for (const [guest, withFile, said, code = 'answer_invalid'] of [
+    [true, true, /files.*message/], [true, false, /couldn’t accept/], [false, true, /couldn’t accept/],
+    [true, true, /no longer available/, 'file_unavailable'],
+  ]) {
+    // Its own entry each time: a refused answer keeps its draft.
+    const id = `r-tone-${guest}-${withFile}-${code}`
+    const view = mount([{ ...tone, id }], { answer: refuse(code) })
+    try {
+      view.show({ viewer: guest ? { role: 'guest', handle: '@alice' } : undefined })
+      type(view, 'How formal?', 'See the picture')
+      if (withFile) {
+        view.attachRef.current({ requestId: id, revision: 1 }, [pdf('scan.pdf')])
+        await tick(); await tick()
+      }
+      click(submit(view.tree()))
+      await tick()
+      assert.match(error(view), said, `guest ${guest}, file ${withFile}`)
+    } finally { view.panel.unmount() }
+  }
+  server.restore()
+})
+
 test('a file for an entry closed, sent or gone while the chooser was open moves to the message box', async () => {
   const server = uploadServer()
   server.release()

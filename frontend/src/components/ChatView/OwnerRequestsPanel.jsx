@@ -33,6 +33,9 @@ const NONE = []
 export const SUBMIT_ERRORS = {
   request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
   answer_invalid: 'Möbius couldn’t accept these answers as sent. Check them and submit again.',
+  // A guest's answers go to the chat's own Möbius, which may be an older one.
+  files_refused: 'This chat’s Möbius may not accept files in answers. Remove them and submit again, then send them in a message.',
+  file_unavailable: 'An attached file is no longer available. Remove it and attach it again.',
   offline: 'You’re offline. Your answers are kept; submit them when you’re back online.',
   failed: 'Your answers weren’t sent. Try again.',
   forbidden: 'You can’t send these answers here.',
@@ -61,7 +64,7 @@ const SECRET_STATUS = {
 /** A submission's failure in the reducer's terms. */
 export function refusalCode(error) {
   const code = error?.code || error?.detail?.code
-  if (code === 'request_changed' || code === 'answer_invalid') return code
+  if (code === 'request_changed' || code === 'answer_invalid' || code === 'file_unavailable') return code
   // A permission refusal is final: never an invitation to try again.
   if (Number(error?.status) === 403) return 'forbidden'
   return getOnlineSnapshot() ? 'failed' : 'offline'
@@ -370,7 +373,8 @@ export default function OwnerRequestsPanel({
       // A lost response whose answers the chat then found recorded is an
       // accepted Submit: never shown unsent, nor resent.
       if (!error?.answersRecorded) {
-        dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids,
+        const code = refusalCode(error)
+        dispatch({ type: 'submit_refused', code: code === 'answer_invalid' && viewer.role === 'guest' && answerAttachments(sending).length ? 'files_refused' : code, requestIds: error?.detail?.request_ids,
           notRecorded: !!error?.answersNotRecorded })
         return false
       }
@@ -487,8 +491,7 @@ export default function OwnerRequestsPanel({
                   pickerClosed: attachClosedAtOnce?.requestId === entry.id && attachClosedAtOnce?.revision === entry.request.revision,
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
-                  // The server takes a file only with the owner's own answer.
-                  withFiles: takesFiles(entry.request) && viewer.role !== 'guest',
+                  withFiles: takesFiles(entry.request),
                   suggested: suggestion?.requestId === entry.id ? suggestion : null,
                 })}
           </div>,

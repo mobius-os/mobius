@@ -2,16 +2,21 @@
    (SharedChatPeopleLine, which loads only in a shared chat). */
 import { OWNER_VIEWER } from './chatPeople.js'
 
-/** The short line naming the other people in a chat: "With @alice and @bob".
- * `handles` are everyone else (not the viewer); repeats are named once. */
-export function peopleLineText(handles) {
+/** `handles` with each person once, whatever the case of their handle. */
+export function uniquePeople(handles) {
   const seen = new Set()
-  const others = (handles || []).filter(handle => {
+  return (handles || []).filter(handle => {
     const key = String(handle || '').toLowerCase()
     if (!key || seen.has(key)) return false
     seen.add(key)
     return true
   })
+}
+
+/** The short line naming the other people in a chat: "With @alice and @bob".
+ * `handles` are everyone else (not the viewer); repeats are named once. */
+export function peopleLineText(handles) {
+  const others = uniquePeople(handles)
   if (others.length === 0) return ''
   if (others.length === 1) return `With ${others[0]}`
   if (others.length === 2) return `With ${others[0]} and ${others[1]}`

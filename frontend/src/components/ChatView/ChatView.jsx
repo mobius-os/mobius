@@ -146,7 +146,7 @@ import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
 import HelperPanelHost from './HelperPanelHost.jsx'
 import { useChatListRowFacts } from '../../hooks/chatListQuery.js'
-import { chatPeople, mayAnswer, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
+import { authorMark, chatPeople, mayAnswer, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
 import { embeddedSystemStreamWanted, runtimeReadMergesQueue } from './embeddedSystemStream.js'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply, { ReplyFooter } from './AssistantReply.jsx'
@@ -155,6 +155,7 @@ import QueuedMessages from './QueuedMessages.jsx'
 import { SteerSendingNote, SteerSendingRow } from './SteerSending.jsx'
 import MsgContent from './MsgContent.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
+import PersonPicture from '../ui/PersonPicture.jsx'
 import AgentStartsHere from './AgentStartsHere.jsx'
 import BranchOrigin from './BranchOrigin.jsx'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
@@ -4306,7 +4307,7 @@ export default function ChatView({
     // queue path instead of the fresh-send path. Refs reflect the
     // latest commit and dodge that.
     if (queuesBehindActiveTurn) {
-      const queuedMsg = { role: 'user', content: text, ts: Date.now(), cid, queued: true }
+      const queuedMsg = { role: 'user', content: text, ts: Date.now(), cid, queued: true, ...authorMark(viewer) }
       if (attachments.length > 0 || stagesFiles) {
         queuedMsg.attachments = [...attachments, ...deferredFileMetadata(stagedFiles)]
       }
@@ -4550,7 +4551,7 @@ export default function ChatView({
     // share — so the pin never needs to be retargeted across a ts swap.
     const freshPinIntent = sendPinIntent
 
-    const userMsg = { role: 'user', content: text, ts: Date.now(), cid, optimistic: true }
+    const userMsg = { role: 'user', content: text, ts: Date.now(), cid, optimistic: true, ...authorMark(viewer) }
     if (attachments.length > 0) userMsg.attachments = attachments
     commitMessages(prev => [...prev, userMsg])
     clearComposerForSend()
@@ -4785,6 +4786,7 @@ export default function ChatView({
     acknowledgeFirstMessageAccepted,
     internalNav,
     installLatestBeforeSend,
+    viewer,
   ])
 
   useEffect(() => {
@@ -7525,9 +7527,12 @@ export default function ChatView({
         changesReturnFocusRef={changesReturnFocusRef}
       />
       {/* Above whichever body is showing: the welcome and the load error fill
-          the chat, so a line after them would end up behind the composer. */}
-      {!helperDelegationId && (people.several || listFacts?.shared) && (
-        <Suspense fallback={null}>
+          the chat, so a line after them would end up behind the composer.
+          A guest is always in someone's shared chat, so their line is there
+          from the start; its room is kept while its code loads. Either way it
+          never arrives later and pushes the conversation down. */}
+      {!helperDelegationId && (people.several || guestViewer || listFacts?.shared) && (
+        <Suspense fallback={<div className="chat__people" aria-hidden="true" />}>
           <SharedChatPeopleLine
             chatId={chatId}
             shared={!!listFacts?.shared}
@@ -7692,7 +7697,7 @@ export default function ChatView({
             return [...peerRows, (
             <li
               key={userCid || msg.id || msg.ts || `${msg.role}-${i}`}
-              className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}${authorship && !authorship.own ? ' chat__msg--others' : ''}`}
+              className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}${authorship && !authorship.own ? ' chat__msg--others' : ''}${authorship?.handle ? ' chat__msg--pictured' : ''}`}
               tabIndex={-1}
               ref={renderedEndIndex === lastUserIdx ? setLastUserMsgRef : null}
               data-key={dataKey}
@@ -7703,6 +7708,7 @@ export default function ChatView({
                 : undefined}
             >
               {authorship?.label && <span className="chat__author">{authorship.label}</span>}
+              {authorship?.handle && <PersonPicture className="chat__author-picture" handle={authorship.handle} chatId={chatId} />}
               <MsgContent
                 msg={renderedMsg}
                 chatId={chatId}
@@ -7710,6 +7716,7 @@ export default function ChatView({
                 onInternalNav={internalNav}
               />
               <MessageMetaRow
+                name={authorship?.handle}
                 timestamp={ownerUserMessage ? renderedMsg.ts : null}
                 copyText={copyText}
                 visible={visibleMessageMetaKey === dataKey}

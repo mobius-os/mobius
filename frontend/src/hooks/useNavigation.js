@@ -579,7 +579,7 @@ export default function useNavigation({
         projectId: content.projectId,
         ...(content.artifactRef ? { artifactRef: content.artifactRef } : {}),
         ...(content.remoteChatRef ? { remoteChatRef: content.remoteChatRef } : {}),
-      } : null,
+      } : content.remoteChatRef ? { remoteChatRef: content.remoteChatRef } : null,
     )
   }, [workspaceStateRef, overlayShowingForWs])
 
@@ -1282,12 +1282,16 @@ export default function useNavigation({
       })
       openTab = tabModel.makeTab('artifact', artifactRef)
     } else if (view === 'remote-chat') {
-      const { projectId, chatId } = opts
-      if (projectId == null || String(projectId).trim() === ''
-        || chatId == null || String(chatId).trim() === '') return
-      const remoteChatRef = tabModel.remoteChatTabId(projectId, chatId)
+      // A chat shared with the owner is named by its invitation; a remote
+      // project's by its project and chat.
+      const { inviteId, projectId, chatId } = opts
+      const blank = id => id == null || String(id).trim() === ''
+      if (blank(inviteId) && (blank(projectId) || blank(chatId))) return
+      const remoteChatRef = blank(inviteId)
+        ? tabModel.remoteChatTabId(projectId, chatId)
+        : tabModel.receivedChatTabId(inviteId)
       nextRoute = navRoute('remote-chat', null, null, targetPaneId, {
-        projectId: String(projectId), remoteChatRef,
+        ...(blank(inviteId) ? { projectId: String(projectId) } : {}), remoteChatRef,
       })
       openTab = tabModel.makeTab('remote-chat', remoteChatRef)
     } else if (view === 'canvas') {

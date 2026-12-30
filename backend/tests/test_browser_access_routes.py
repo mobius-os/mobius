@@ -578,6 +578,28 @@ def test_browser_guest_cannot_create_independent_shared_membership(https, auth):
   assert https.delete(base, headers=guest).status_code == 403
 
 
+def test_browser_guest_is_not_told_which_chats_others_shared_with_the_owner(https, auth):
+  _, token, _ = invite(https)
+  assert https.get("/api/chat-invites", headers=auth).status_code == 200
+  assert https.get("/api/chat-invites", headers={"Authorization": "Bearer " + token}).status_code == 403
+
+
+def test_browser_guest_is_not_told_who_the_owners_chats_are_shared_with(https, auth, db):
+  chat = https.post("/api/chats", json={"title": "Trip"}, headers=auth).json()["id"]
+  db.query(models.Chat).filter_by(id=chat).update({"has_messages": True})
+  db.add(models.ChatShare(chat_id=chat, owner_handle="@olivia"))
+  db.add(models.ChatShareMember(id="m-1", chat_id=chat, handle="@alice", kind="handle"))
+  db.commit()
+  _, token, _ = invite(https)
+
+  def row(headers):
+    return next(item for item in https.get("/api/chats", headers=headers).json() if item["id"] == chat)
+
+  assert (row(auth)["shared"], row(auth)["shared_with"]) == (True, ["@alice"])
+  told = row({"Authorization": "Bearer " + token})
+  assert (told["shared"], told["shared_with"]) == (True, None)
+
+
 def test_browser_guest_cannot_create_public_links_that_outlive_the_grant(https, auth):
   _, token, _ = invite(https)
   guest = {"Authorization": "Bearer " + token}

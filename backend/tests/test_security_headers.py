@@ -150,6 +150,13 @@ def test_standard_security_headers_present():
   assert "strict-transport-security" in h
 
 
+def test_only_an_app_frames_own_document_may_keep_the_screen_on():
+  # Whatever the frame route answers, its page may not pass the lock on.
+  assert _headers("/api/apps/1/frame").get("permissions-policy") == (
+    "camera=(self), geolocation=(self), screen-wake-lock=(self)"
+  )
+
+
 def test_direct_shell_response_receives_the_origin_owned_policy():
   policy = _headers("/shell/").get("content-security-policy")
   assert policy == _SHELL_CSP

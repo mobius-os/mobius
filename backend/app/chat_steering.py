@@ -8,6 +8,15 @@ from app.runner_registry import RunnerKind, registry
 log = logging.getLogger(__name__)
 
 
+def from_person(rows: list[dict]) -> bool:
+  """Whether steered rows are the owner's own act, which the agent reads at once.
+
+  An answer on the requests block is hidden but is theirs, like a message.
+  Helpers' results and peer notes wait for the agent's next step.
+  """
+  return any(not row.get("hidden") or row.get("owner_answers") for row in rows)
+
+
 def _claude_engine(provider: str) -> bool:
   # App providers on the Messages protocol run on the Claude engine too.
   from app.providers import provider_runtime_kind

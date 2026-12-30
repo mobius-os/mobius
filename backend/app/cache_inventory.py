@@ -35,6 +35,7 @@ KNOWN_CACHES: tuple[KnownCache, ...] = (
   KnownCache("icons", "app.icon_cache:_lru", True),
   KnownCache("normalized_icons", "app.icon_assets:_normalized", True),
   KnownCache("github_avatars", "app.routes.github_access:_avatar_cache", True),
+  KnownCache("people_pictures", "app.people_pictures:_pictures", True),
   # Keyed by chat, app, project or request.
   KnownCache("activity_debounce", "app.activity:_debounce"),
   KnownCache("activity_error_debounce", "app.activity:_error_debounce"),

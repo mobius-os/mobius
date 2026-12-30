@@ -229,8 +229,8 @@ export const persistOptions = {
 
 // Decide whether a query's cache entry is mirrored to IndexedDB.
 //
-// Top-level domains (chats, messages, theme, apps, app-consent) match on the
-// first key segment. Settings persists what its overview paints, so it opens
+// Top-level domains (chats, chats shared with the owner, messages, theme, apps,
+// app-consent) match on the first key segment. Settings persists what its overview paints, so it opens
 // from disk with every row filled while the live reads revalidate:
 //   - ['settings']                          → provider config + CLI versions
 //   - ['settings','provider-usage',<id>]    → each provider's usage snapshot
@@ -250,7 +250,7 @@ export const persistOptions = {
 // setup-status gate is short-lived, and the full Möbius identity carries the
 // private email, the avatar address and the account's deployments. A shared-browser guest uses
 // its own memory-only client (App.jsx), so it never reads or writes this cache.
-const PERSISTED_HEADS = new Set(['chats', 'chat-messages', 'theme', 'apps', 'app-consent', 'authed-image'])
+const PERSISTED_HEADS = new Set(['chats', 'chat-invites', 'chat-messages', 'theme', 'apps', 'app-consent', 'authed-image'])
 const PERSISTED_FULL_KEYS = new Set([
   JSON.stringify(['settings']),
   JSON.stringify(['auth', 'providers', 'status']),

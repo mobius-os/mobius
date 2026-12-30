@@ -107,7 +107,7 @@ from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
 from app.owner_input import OwnerInputKind
 from app.deps import (
-  Principal, get_current_owner_for_lifecycle_control,
+  Principal, acts_for_guest, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
   get_chat_lifecycle_observer, get_chat_lifecycle_principal,
   get_chat_view_principal, get_owner_or_chat_embed_principal,
@@ -477,7 +477,7 @@ def _project_ref_for_chat(db: Session, chat) -> dict | None:
 def _chat_create_response(chat: models.Chat, db: Session) -> dict:
   detail = _chat_detail_response(chat, db=db)
   return {
-    **_owner_chat_summary(chat, project_ref=_project_ref_for_chat(db, chat)),
+    **_owner_chat_summary(chat, project_ref=_project_ref_for_chat(db, chat), shared_with=[]),
     "messages": detail["messages"],
     "detail": detail,
   }
@@ -653,6 +653,7 @@ def _owner_chat_summary(
   unseen_failure_version: int | None = None,
   project_ref: dict | None = None,
   shared: bool = False,
+  shared_with: list[str] | None = None,
 ) -> dict:
   """Canonical owner-list shape for a Chat or its lightweight projection.
 
@@ -693,8 +694,11 @@ def _owner_chat_summary(
     ),
     "has_unseen_failure": unseen_failure_version is not None,
     "unseen_failure_version": unseen_failure_version,
-    # Listed under Shared rather than Chats (chat_shares.is_live).
+    # Listed under Shared rather than Chats (chat_shares.live_shared).
     "shared": shared,
+    # The people in it, by @handle: none when only a public link is on, and
+    # null for a reader who is not told (the sharing sheet refuses them too).
+    "shared_with": shared_with,
   }
 
 
@@ -1434,6 +1438,7 @@ def list_chats(
   cursor: str | None = Query(default=None, max_length=512),
   archived: bool = False,
   _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
   """The owner's drawer rows, a page at a time, in drawer order.
@@ -1482,9 +1487,10 @@ def list_chats(
     db, None if first_drawer_read or scope is None else scope,
     request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
   )
-  shared_ids = chat_shares.live_shared_ids(db)
+  shared = chat_shares.live_shared(db)
+  untold = acts_for_guest(principal)
   if first_drawer_read:
-    scope = [*scope, *_always_listed_chat_ids(db, attention, shared_ids)]
+    scope = [*scope, *_always_listed_chat_ids(db, attention, set(shared))]
 
   # Pinned chats sort first (newest pin at top of the pinned group),
   # then unpinned by owner-send recency. `activity_at` is the drawer
@@ -1585,7 +1591,7 @@ def list_chats(
     if (
       first_drawer_read and chat.id not in page_ids and chat.pinned_at is None
       and handoff["kind"] == "none" and unseen_failure is None
-      and chat.id not in shared_ids
+      and chat.id not in shared
     ):
       # Read as a possible attention row from a loose candidate set (a stopped
       # Goal without a hold, a park with no handoff), but quiet: it belongs at
@@ -1606,7 +1612,8 @@ def list_chats(
         }
         if chat.project_ref_id is not None else None
       ),
-      shared=chat.id in shared_ids,
+      shared=chat.id in shared,
+      shared_with=None if untold else shared.get(chat.id, []),
     ))
   # Every row is already plain JSON (isoformat strings, dicts, lists), so skip
   # FastAPI's generic re-encoding walk: on a long list it cost about as much as

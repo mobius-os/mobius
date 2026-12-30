@@ -23,11 +23,12 @@ const EMBED_NS = 'moebius:chat-embed:'
 const EMBED_INIT = EMBED_NS + 'init'
 const EMBED_GUIDANCE = EMBED_NS + 'guidance'
 const EMBED_DESKTOP = EMBED_NS + 'desktop'
-// A project's chat (lib/chatEmbed.js PROJECT_CHAT_EMBED_ID) is drawn at the
-// shell's size, and the shell is desktop by this WINDOW's width (from 1024px,
+// A chat the shell shows as its own (lib/chatEmbed.js isShellChatInstance: a
+// project's, or one shared with the owner) is drawn at the shell's size, and
+// the shell is desktop by this WINDOW's width (from 1024px,
 // lib/desktopDensity.js), not the narrower frame's: tell the frame. Apps' chats
 // keep their own frame's sizes and are sent nothing.
-const PROJECT_CHAT_EMBED_ID = 'project-guest'
+const SHELL_CHAT_EMBED_IDS = ['project-guest', 'received-chat']
 const SHELL_DESKTOP_MEDIA = '(min-width: 1024px)'
 const EMBED_READY = EMBED_NS + 'ready'
 const EMBED_MESSAGE_SENT = EMBED_NS + 'message-sent'
@@ -655,7 +656,7 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
       : ''
     const controlsOn = opts.controls === true || (opts.controls !== false && !!scopeValue)
     let instanceId = `${appId}:${++_embedSeq}:${Date.now()}`
-    const desktopMedia = appId === PROJECT_CHAT_EMBED_ID && typeof window.matchMedia === 'function'
+    const desktopMedia = SHELL_CHAT_EMBED_IDS.includes(appId) && typeof window.matchMedia === 'function'
       ? window.matchMedia(SHELL_DESKTOP_MEDIA)
       : null
     let hasAuthorizedOnce = false
