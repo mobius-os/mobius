@@ -31,22 +31,38 @@ const TYPES = {
   '.wasm': 'application/wasm', '.woff2': 'font/woff2',
 }
 
+const gone = error => { if (error.code !== 'ENOENT') throw error }
+
 /** Everything a bundle is made from: the source except the tests, which no page
- * loads, the build settings and the installed libraries. Read whole every time,
- * so an edit to any of it always reaches the next run. */
-export async function sourceDigest(root = FRONTEND) {
+ * loads and index.css keeps Tailwind from reading, the build settings and the
+ * installed libraries. */
+async function sourceFiles(root) {
   const files = ['node_modules/.package-lock.json']
   for (const entry of await readdir(root, { withFileTypes: true })) if (entry.isFile()) files.push(entry.name)
   for (const folder of ['scripts', 'src']) {
     for (const entry of await readdir(join(root, folder), { recursive: true, withFileTypes: true })) {
-      if (!entry.isDirectory() && !/\.(hook)?test\.m?js$/.test(entry.name)) files.push(relative(root, join(entry.parentPath, entry.name)))
+      if (!entry.isDirectory() && !/\.(hook)?test\.js$/.test(entry.name)) files.push(relative(root, join(entry.parentPath, entry.name)))
     }
   }
+  return files.sort()
+}
+
+/** What the source is now. Read whole every time, so an edit to any of it always
+ * reaches the next run. */
+export async function sourceDigest(root = FRONTEND) {
   const hash = createHash('sha256').update(process.version)
-  for (const [index, bytes] of (await Promise.all(files.sort().map(file => readFile(join(root, file))))).entries()) {
+  const files = await sourceFiles(root)
+  for (const [index, bytes = ''] of (await Promise.all(files.map(file => readFile(join(root, file)).catch(gone)))).entries()) {
     hash.update(`\0${files[index]}\0${bytes.length}\0`).update(bytes)
   }
   return hash.digest('hex')
+}
+
+/** When each source file was last written. The same twice means nobody wrote to
+ * any in between, not even to put an edit back. */
+async function lastWrites() {
+  const files = await sourceFiles(FRONTEND)
+  return JSON.stringify(await Promise.all(files.map(async file => [file, (await lstat(join(FRONTEND, file)).catch(gone))?.ctimeMs])))
 }
 
 /** Take a folder away in one step, so nobody ever finds half of one. */
@@ -73,11 +89,10 @@ async function tidy() {
   }
 }
 
-let digest
+let tidied
 const packs = new Map()
 
 const used = (folder, now = new Date()) => utimes(folder, now, now)
-const gone = error => { if (error.code !== 'ENOENT') throw error }
 
 /** The bundle of `module` ('/src/…'): `{ id, folder, script, styles }`. One that
  * another run's tidying took is made again. */
@@ -90,35 +105,35 @@ export async function packedPage(module) {
 }
 
 async function pack(module) {
-  digest ??= tidy().then(() => sourceDigest())
-  const id = createHash('sha256').update(`${await digest}\0${module}`).digest('hex').slice(0, 32)
-  const folder = join(PACKS, id)
-  const kept = async () => {
+  await (tidied ??= tidy())
+  await mkdir(PACKS, { recursive: true, mode: 0o700 })
+  // Each round starts from the source as it is now.
+  for (;;) {
+    const writes = await lastWrites()
+    const id = createHash('sha256').update(`${await sourceDigest()}\0${module}`).digest('hex').slice(0, 32)
+    const folder = join(PACKS, id)
     try {
       await used(folder)
       return { id, folder, ...JSON.parse(await readFile(join(folder, 'page.json'), 'utf8')) }
     } catch (error) { gone(error) }
-  }
-  // One process bundles a page while the others that need it wait: together,
-  // several bundlers of the whole app would take gigabytes. `turn` is a link
-  // naming that process, so it exists and says whose it is in one step.
-  const turn = join(PACKS, `${id}.turn`)
-  await mkdir(PACKS, { recursive: true, mode: 0o700 })
-  for (;;) {
-    const packed = await kept()
-    if (packed) return packed
+    // One process bundles a page while the others that need it wait: together,
+    // several bundlers of the whole app would take gigabytes. `turn` is a link
+    // naming that process, so it exists and says whose it is in one step.
+    const turn = join(PACKS, `${id}.turn`)
     try {
       await symlink(`${process.pid}`, turn)
     } catch (error) {
       if (error.code !== 'EEXIST') throw error
-      if (!await running(turn)) await rm(turn, { force: true })
-      else await new Promise(done => setTimeout(done, 100))
+      while (await running(turn)) await new Promise(done => setTimeout(done, 100))
+      await rm(turn, { force: true })
       continue
     }
     const made = join(PACKS, `making-${randomUUID()}`)
     const atIt = setInterval(() => { lutimes(turn, new Date(), new Date()).catch(() => {}) }, IN_USE / 10)
     try {
       await promisify(execFile)(process.execPath, [PACKER, module, made, id], { maxBuffer: 1 << 26 })
+      // Written to meanwhile, the source may not be what this was made from.
+      if (await lastWrites() !== writes) continue
       // Two processes can both take over from a stopped one; either bundle is good.
       await rename(made, folder).catch(error => { if (!/ENOTEMPTY|EEXIST/.test(error.code)) throw error })
     } finally {
