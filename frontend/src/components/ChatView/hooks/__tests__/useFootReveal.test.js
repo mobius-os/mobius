@@ -101,6 +101,28 @@ test('a change in the rows height keeps how hidden they are', () => {
   assert.equal(footRevealStep(half, at(2929, { height: 0 })).offset, 0, 'no rows, nothing to hide')
 })
 
+test('what a row opens keeps a partly sunk row where it was tapped', () => {
+  // A Goal row 10px sunk opens details 330px tall. Keeping the share, as for a
+  // row that came, sank the row and its details out of sight as they opened.
+  const sunk = run([at(3000), at(2990)])
+  assert.equal(sunk.offset, 10)
+  const still = extra => at(2990, { readerScrolled: false, ...extra })
+  const open = footRevealStep(sunk, still({ height: H + 330, opened: true }))
+  assert.equal(open.offset, 10, 'the row did not move as it opened')
+  const taller = footRevealStep(open, still({ height: H + 350, opened: true }))
+  assert.equal(taller.offset, 10, 'nor as its details changed')
+  assert.equal(footRevealStep(taller, still({ opened: false })).offset, 10, 'nor as it closed')
+  // Scrolled out of sight with it open, the rows stay out of sight as it closes.
+  const gone = run([at(2000, { height: H + 330, opened: true })], open)
+  assert.equal(footRevealFraction(gone), 1)
+  assert.equal(footRevealFraction(footRevealStep(gone, at(2000, { readerScrolled: false }))), 1)
+  // A fraction of a pixel in a height between never makes them count as partly sunk.
+  const uneven = footRevealStep(run([at(3000), at(2000)]), at(2000, { height: 100.5, readerScrolled: false }))
+  assert.equal(footRevealFraction(footRevealStep(uneven, at(2000, { height: 400.5, opened: true, readerScrolled: false }))), 1)
+  const partly = run([at(2990 - H - 40, { height: H + 330, opened: true })], open)
+  assert.equal(footRevealFraction(footRevealStep(partly, at(2990 - H - 40, { readerScrolled: false }))), 1)
+})
+
 test('reduced motion snaps hidden or shown by direction, with no slide', () => {
   const rm = extra => at(extra.scrollTop, { reducedMotion: true, ...extra })
   const up = run([rm({ scrollTop: 3000 }), rm({ scrollTop: 2995 })])
