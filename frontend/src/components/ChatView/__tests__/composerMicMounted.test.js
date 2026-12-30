@@ -189,6 +189,33 @@ for (const sending of [true, false]) {
   })
 }
 
+test('a mic hidden by a long draft waits for Send to leave when the box empties', { skip }, async () => {
+  const page = await shell.browser.newPage({ viewport: { width: 390, height: 860 } })
+  try {
+    await page.goto(`${shell.origin}/shell/?shell=1`)
+    await page.locator('.chat__markdown-input .cm-content:visible').first().waitFor({ timeout: 60000 })
+    const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+    await editor.fill('l')
+    await page.locator('.chat__mic').evaluate(el => Promise.all(el.getAnimations().map(anim => anim.finished.catch(() => {}))))
+    await editor.fill(await draftAtMic(editor))
+    await page.locator('.chat__mic').waitFor({ state: 'hidden' })
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('.chat__action-disc')).opacity === '1')
+    const overlap = await page.evaluate(async () => {
+      const opacity = selector => Number(getComputedStyle(document.querySelector(selector)).opacity)
+      const frame = () => new Promise(requestAnimationFrame)
+      window.composerFixture.replace('')
+      while (!document.querySelector('.chat__action--rest')) await frame()
+      let most = 0
+      while (opacity('.chat__mic') < 1) {
+        most = Math.max(most, Math.min(opacity('.chat__mic'), opacity('.chat__action-disc')))
+        await frame()
+      }
+      return most
+    })
+    assert.ok(overlap < 0.05, `the mic and Send are never both visible (${overlap})`)
+  } finally { await page.close() }
+})
+
 test('an empty box keeps the mic beside Stop, however narrow', { skip }, async () => {
   const page = await shell.browser.newPage({ viewport: { width: 260, height: 860 } })
   try {
