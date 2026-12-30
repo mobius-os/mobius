@@ -60,7 +60,7 @@ function Person({ grant, locked, pending, failureOf, onFullAccess, onInviteAgain
         <span className="settings-item__sub settings-item__sub--wrap">{grantLine(grant)}</span>
         {grant.stop_pending && <span className="settings-item__sub settings-item__sub--wrap devices-block__text--warning" role="status">Access revoked. Some of their work is still stopping.</span>}
         {grant.directory_cleanup_pending && <span className="settings-item__sub settings-item__sub--wrap devices-block__text--warning" role="status">Access revoked. The listing may still show in their account until the directory removes it, but it can’t let them in.</span>}
-        <ActionFailure place="row" message={failureOf(`revoke:${grant.id}`, `full:${grant.id}`, `invite:${grant.recipient_handle}`)} />
+        <ActionFailure place="row" message={failureOf(`revoke:${grant.id}`, `full:${grant.id}`, `invite:${grant.id}`)} />
       </span>
       {grant.status === 'revoked' ? (
         <button type="button" className={BUTTON} onClick={() => onRevoke(grant, false)} disabled={locked}>
@@ -76,8 +76,8 @@ function Person({ grant, locked, pending, failureOf, onFullAccess, onInviteAgain
             </label>
           )}
           {grant.kind === 'account' && (grant.status === 'inactive' || grant.status === 'pending') && (
-            <button type="button" className={BUTTON} onClick={() => onInviteAgain(grant.recipient_handle)} disabled={locked}>
-              {pending.includes(`invite:${grant.recipient_handle}`) ? 'Inviting…' : 'Invite again'}
+            <button type="button" className={BUTTON} onClick={() => onInviteAgain(grant)} disabled={locked}>
+              {pending.includes(`invite:${grant.id}`) ? 'Inviting…' : 'Invite again'}
             </button>
           )}
           <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" onClick={() => onRevoke(grant, true)} disabled={locked}>
@@ -100,7 +100,8 @@ export default function PeopleWithAccess({ grants, action, confirm }) {
     ? items.map(item => item.id === grant.id ? grant : item)
     : [grant, ...items])
 
-  const invite = recipient => run(`invite:${recipient}`, async () => {
+  // Keyed by the form's handle, or by the row it was tapped on, so it shows there.
+  const invite = (recipient, about = recipient) => run(`invite:${about}`, async () => {
     const response = await apiFetch(`${ENDPOINT}/accounts`, { method: 'POST', ...json({ recipient_handle: recipient }) })
     if (!response.ok) throw await serverRefusal(response)
     const { grant } = await response.json()
@@ -159,10 +160,10 @@ export default function PeopleWithAccess({ grants, action, confirm }) {
         )}
       </div>
       <div className="settings-list">
-        {inviting && <Invite locked={locked} inviting={recipient => pending.includes(`invite:${recipient}`)} failureOf={failureOf} onInvite={invite} onCancel={() => setInviting(false)} />}
+        {inviting && <Invite locked={locked} inviting={recipient => pending.includes(`invite:${recipient}`)} failureOf={failureOf} onInvite={recipient => invite(recipient)} onCancel={() => setInviting(false)} />}
         {shown.map(grant => (
           <Person key={grant.id} grant={grant} locked={locked} pending={pending} failureOf={failureOf}
-            onFullAccess={setFullAccess} onInviteAgain={invite} onRevoke={revoke} />
+            onFullAccess={setFullAccess} onInviteAgain={grant => invite(grant.recipient_handle, grant.id)} onRevoke={revoke} />
         ))}
         {!inviting && !shown.length && (
           <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">

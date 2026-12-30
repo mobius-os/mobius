@@ -216,6 +216,42 @@ test('a failed Revoke or answer on Shared Möbius shows in its own row', { skip 
   await robin.getByRole('alert').getByText('Couldn’t confirm your answer. Try again.').waitFor()
 })
 
+test('Invite again shows its own failure over an older one, and one that works clears the row', { skip }, async () => {
+  const page = await open({ settings: 'shared-mobius' }, PHONE)
+  const alex = row(page, 'alex-demo')
+  await refuse(page, 'DELETE /connect/browser-access/g_alex_00000000000000000002')
+  await alex.getByRole('button', { name: 'Revoke' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke' }).click()
+  await failedIn(page, alex, /Couldn’t confirm that access was revoked/)
+
+  await refuse(page, 'POST /connect/browser-access/accounts')
+  await alex.getByRole('button', { name: 'Invite again' }).click()
+  await alex.getByText(/Couldn’t confirm the invitation was added/).waitFor()
+  await failedIn(page, alex, /invitation/)
+
+  // From the form, for someone already listed, it shows once: in the form.
+  await refuse(page, null)
+  await page.evaluate(() => { window.__fixture.invited = window.__fixture.grants[1] })
+  await alex.getByRole('button', { name: 'Invite again' }).click()
+  await alex.getByRole('alert').waitFor({ state: 'detached' })
+  await refuse(page, 'POST /connect/browser-access/accounts')
+  await page.getByRole('button', { name: 'Invite', exact: true }).click()
+  const form = page.locator('form')
+  await form.getByRole('textbox').fill('alex-demo')
+  await form.getByRole('button', { name: 'Invite', exact: true }).click()
+  await failedIn(page, form, /Couldn’t confirm the invitation was added/)
+})
+
+test('a lost Withdraw keeps its warning once the offer is gone', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  await refuse(page, 'DELETE /connect/offers/sent/s_1')
+  await row(page, '@casey-demo').getByRole('button', { name: 'Withdraw' }).click()
+  await failedIn(page, row(page, '@casey-demo'), /withdrawing doesn’t remove their access/)
+  await page.evaluate(() => { window.__fixture.offers = { ...window.__fixture.offers, sent: [] } })
+  await row(page, '@casey-demo').waitFor({ state: 'detached' })
+  await page.getByRole('alert').getByText(/withdrawing doesn’t remove their access/).waitFor()
+})
+
 test('an offer whose answer was lost still explains itself once its row is gone', { skip }, async () => {
   const page = await open({ settings: 'devices' }, PHONE)
   await refuse(page, 'POST /connect/offers/received/r_1/accept')

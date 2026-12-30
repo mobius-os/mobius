@@ -101,6 +101,8 @@ export function deviceFixture() { return {
   failing: null,
   // How long a pairing command it hands out works.
   pairingSeconds: 86400,
+  // The grant an invitation answers with.
+  invited: null,
 
   answer(method, path, url, body) {
     if (`${method} ${path}` === this.failing) return [502, {}]
@@ -126,6 +128,7 @@ export function deviceFixture() { return {
     if (method === 'GET' && path === '/connect/browser-access') return [200, { grants: this.grants }]
     if (method === 'GET' && path === '/connect/browser-access/shared') return [200, { instances: this.shared }]
     if (method === 'GET' && settingsAnswers[path] !== undefined) return [200, settingsAnswers[path]]
+    if (method === 'POST' && path === '/connect/browser-access/accounts') return [200, { grant: this.invited }]
     if (method !== 'GET') return [200, {}]
     return null
   },

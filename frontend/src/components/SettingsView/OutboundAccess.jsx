@@ -18,9 +18,10 @@ const ICON = <span className="settings-item__icon" aria-hidden="true"><Desktop w
 function GiveAccess({ access, pending, failureOf, agentSupported, onClose }) {
   const [byHandle, setByHandle] = useState(true)
   const [draft, setDraft] = useState(EMPTY)
-  // An earlier form's failure is not this one's.
-  const [tried, setTried] = useState(false)
-  const failure = tried && failureOf(byHandle ? 'send-offer' : 'grant-access')
+  // The action this form last tried; an earlier form's failure is not its own.
+  const [tried, setTried] = useState(null)
+  const key = byHandle ? 'send-offer' : 'grant-access'
+  const failure = tried === key && failureOf(key)
   const set = field => event => setDraft(current => ({ ...current, [field]: field === 'agent' ? event.target.checked : event.target.value }))
   const via = byHandle ? 'handle' : 'command'
   const sending = pending.includes('send-offer')
@@ -29,7 +30,7 @@ function GiveAccess({ access, pending, failureOf, agentSupported, onClose }) {
   const submitting = sending || connecting
   const submit = async event => {
     event.preventDefault()
-    setTried(true)
+    setTried(key)
     const sent = byHandle ? access.sendOffer({ ...draft, byHandle }) : access.grantByCommand({ ...draft, byHandle })
     if (await sent) onClose()
   }
