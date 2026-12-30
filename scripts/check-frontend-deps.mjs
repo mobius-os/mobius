@@ -2,6 +2,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 
 const [frontendArg] = process.argv.slice(2)
@@ -97,6 +98,7 @@ try {
 }
 
 const visited = new Set()
+const installed = []
 let mismatch = false
 let incomplete = false
 
@@ -105,7 +107,9 @@ function inspectPackage(packagePath, lockKey) {
   let manifest
   try {
     installedPath = fs.realpathSync(packagePath)
-    manifest = JSON.parse(fs.readFileSync(path.join(packagePath, 'package.json'), 'utf8'))
+    const text = fs.readFileSync(path.join(packagePath, 'package.json'), 'utf8')
+    manifest = JSON.parse(text)
+    installed.push(JSON.stringify([lockKey, installedPath, text]))
   } catch {
     incomplete = true
     return
@@ -175,9 +179,53 @@ if (mismatch) finish('lock-mismatch', 3)
 // required/optional dependency resolution and reports a missing or invalid
 // edge anywhere in the tree. Keep that completeness proof after the lock
 // comparison so every version drift has the more precise lock-mismatch result.
+//
+// It takes about a second, and scripts/wt-npm.sh needs this check several times
+// per command. Its answer follows from what is hashed here, so a tree npm has
+// accepted is not listed again until any of it changes. The walk above, which
+// notices a package that was changed, added or removed, always runs.
+function textOf(file) {
+  try { return fs.readFileSync(file, 'utf8') } catch { return null }
+}
+
+function acceptedMarker() {
+  const npm = (process.env.PATH ?? '').split(path.delimiter)
+    .map(directory => path.join(directory, 'npm')).find(file => fs.existsSync(file))
+  if (!npm) return null
+  const npmFile = fs.realpathSync(npm)
+  const hash = createHash('sha256').update(JSON.stringify([
+    process.version, npmFile, textOf(npmFile),
+    textOf(path.join(path.dirname(npmFile), '..', 'package.json')),
+    Object.entries(process.env).filter(([name]) => /^(npm_config_.*|NODE_ENV)$/i.test(name)).sort(),
+    npmValidationRoot,
+    ...[
+      path.join(npmValidationRoot, '.npmrc'),
+      path.join(process.env.HOME ?? '', '.npmrc'),
+      path.join(npmValidationRoot, 'package.json'),
+      path.join(npmValidationRoot, 'package-lock.json'),
+      path.join(modules, '.package-lock.json'),
+    ].map(textOf),
+    installed.sort(),
+  ])).digest('hex')
+  // Not $TMPDIR: wt-npm.sh gives each command its own, deleted with it.
+  const directory = process.env.MOBIUS_FRONTEND_DEPS_CACHE
+    ?? `/tmp/mobius-frontend-deps-${process.getuid?.() ?? 'user'}`
+  return path.join(directory, hash)
+}
+
+const marker = acceptedMarker()
+if (marker && fs.existsSync(marker)) finish('ready', 0)
 const listed = spawnSync('npm', ['ls', '--all'], {
   cwd: npmValidationRoot,
   stdio: 'ignore',
 })
 if (listed.status !== 0) finish('incomplete', 4)
+try {
+  if (marker) {
+    fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(marker, '')
+  }
+} catch {
+  // Not remembered: the next check lists again.
+}
 finish('ready', 0)

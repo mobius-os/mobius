@@ -196,9 +196,10 @@ Tools, Read and Edit agents run in a room whose only door accepts their own
 agent key, so they reach no key the app was not granted (`agent` in the
 manifest; CAPABILITIES.md "App agent access").
 
-Every process can read every other process's command line, agent rooms
-included, so never pass a token, key or password as a program argument; send
-it through a pipe or a file instead, as `mapi` does.
+Every process can read every other process's command line, except from inside
+an agent room, which sees only its own processes (`mobius_fence.py`). So never
+pass a token, key or password as a program argument; send it through a pipe or
+a file instead, as `mapi` does.
 
 ## Opaque embedded-chat contract
 

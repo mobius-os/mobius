@@ -1871,8 +1871,9 @@ def test_a_page_is_recorded_once_it_was_requested(
   '"available": true' not in _room_available(), reason="host cannot build rooms"
 )
 def test_a_credential_a_room_reads_elsewhere_is_refused_at_its_door(tmp_path):
-  """The advisory's chain end to end: a room reads an owner credential from
-  another program's command line and presents it at its door."""
+  """The advisory's chain end to end: a room looks for an owner credential in
+  another program's command line, finds one in a file instead, and presents it
+  at its door."""
   import threading
   import time
 
@@ -1927,8 +1928,11 @@ def test_a_credential_a_room_reads_elsewhere_is_refused_at_its_door(tmp_path):
     "                                   headers={'Authorization': 'Bearer ' + token})\n"
     "  try: return urllib.request.urlopen(request, timeout=5).status\n"
     "  except urllib.error.HTTPError as error: return error.code\n"
-    "print('found' if found else 'none', call(found or 'x'), call(sys.argv[2]))\n"
+    "left = open(sys.argv[3]).read()\n"
+    "print('found' if found else 'none', call(left), call(sys.argv[2]))\n"
   )
+  left = tmp_path / "left-behind.txt"
+  left.write_text(owner)
   home = tmp_path / "home"
   home.mkdir()
   try:
@@ -1948,6 +1952,7 @@ def test_a_credential_a_room_reads_elsewhere_is_refused_at_its_door(tmp_path):
         str(script),
         f"http://{agent_roles.ROOM_HOST}:{port}",
         agent,
+        str(left),
       ],
       capture_output=True,
       text=True,
@@ -1958,6 +1963,6 @@ def test_a_credential_a_room_reads_elsewhere_is_refused_at_its_door(tmp_path):
     sibling.kill()
     server.should_exit = True
   assert result.returncode == 0, result.stderr
-  # The room can still read the sibling's argv (residual, documented), but the
-  # credential it found is useless at its door; its own agent key works.
-  assert result.stdout.split() == ["found", "403", "200"]
+  # The room cannot see the sibling's argv. The credential it does find, in a
+  # file, is useless at its door; its own agent key works.
+  assert result.stdout.split() == ["none", "403", "200"]

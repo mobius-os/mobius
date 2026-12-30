@@ -68,11 +68,11 @@ def _parse_cursor(value: str | None) -> ActivityCursor | None:
 
 
 def _peer_events(
-  db: Session, chat_id: str, cursor: ActivityCursor | None, limit: int,
+  db: Session, chat_id: str, cursor: ActivityCursor | None, limit: int, reader: str | None,
 ) -> list[tuple[ActivityCursor, dict]]:
   message = models.AgentCoordinationMessage
   event_id = literal("peer:") + message.id
-  query = chat_message_history_query(db, chat_id)
+  query = chat_message_history_query(db, chat_id, reader)
   if cursor is not None:
     query = query.filter(or_(
       message.created_at < cursor.created_at,
@@ -201,13 +201,15 @@ def chat_activity_page(
   *,
   before: str | None = None,
   limit: int = DEFAULT_ACTIVITY_LIMIT,
+  reader: str | None = None,
 ) -> dict:
-  """Merge exact-chat activity sources with stable latest-first pagination."""
+  """Merge exact-chat activity sources with stable latest-first pagination.
+  ``reader`` is whoever opened a project chat (``Principal.embed_reader``)."""
   bounded_limit = max(1, min(int(limit), MAX_ACTIVITY_LIMIT))
   cursor = _parse_cursor(before)
   source_limit = bounded_limit + 1
   events = [
-    *_peer_events(db, chat_id, cursor, source_limit),
+    *_peer_events(db, chat_id, cursor, source_limit, reader),
     *_helper_row_events(db, chat_id, cursor, source_limit),
   ]
   events.sort(key=lambda item: item[0], reverse=True)

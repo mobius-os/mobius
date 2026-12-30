@@ -386,7 +386,7 @@ class RuntimeSupervisors:
           with SessionLocal() as db:
             await sweep_wedged_runs(db)
             await sweep_idle_pending_chats(db)
-            archive_finished_chats(db)
+          await archive_finished_chats()
         except asyncio.CancelledError:
           raise
         except Exception as exc:

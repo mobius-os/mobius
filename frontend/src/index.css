@@ -3,6 +3,12 @@
    --radius-full, --color-ring, --switch-* resolve natively
    (the SDK is built for Tailwind v4). */
 @import "tailwindcss";
+/* Tailwind takes class names from every file it finds: not from tests, whose
+   names and text would ship as styles, nor from public/, whose pages do not load
+   this sheet. */
+@source not "./**/*.test.js";
+@source not "./**/*.hooktest.js";
+@source not "../public";
 /* SDK CSS imported here (not from main.jsx) so Tailwind v4
    processes its @theme blocks as part of the same input chain.
    Importing as a JS module kept the SDK CSS outside Tailwind's

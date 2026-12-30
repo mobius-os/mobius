@@ -3505,3 +3505,212 @@ def test_a_chats_note_history_names_hidden_peers_as_its_activity_does(client, au
   }
   owner_view = json.dumps(chat_message_history(db, "owner-private")["messages"])
   assert "OWNER-PRIVATE" in owner_view and "ALICE-PRIVATE" not in owner_view
+
+
+def _notes_seen(client, chat_id, headers):
+  """Every note a person's embedded session of the chat is given, checked to
+  be the same on all of its surfaces: {body: (sender, recipient)}."""
+  activity = client.get(f"/api/chats/{chat_id}/activity", headers=headers)
+  room = client.get(f"/api/agent-coordination/chats/{chat_id}", headers=headers)
+  history = client.get(f"/api/agent-coordination/chats/{chat_id}/history", headers=headers)
+  assert [response.status_code for response in (activity, room, history)] == [200] * 3, activity.text
+  surfaces = [
+    {row["body"]: (row["sender_name"], row["recipient_name"]) for row in rows}
+    for rows in (
+      [event for event in activity.json()["events"] if event["type"] == "peer_message"],
+      room.json()["messages"], history.json()["messages"],
+    )
+  ]
+  assert surfaces[0] == surfaces[1] == surfaces[2]
+  assert history.json()["total"] == len(surfaces[2])
+  return surfaces[0]
+
+
+def test_reading_a_shared_chat_shows_no_note_of_its_authors_other_chats(client, auth, db):
+  """Sharing one chat shares nothing of the author's others: whoever else
+  reads it gets none of the notes those sent it, nor their titles, from this
+  project or any other. The author still sees them all."""
+  from app.agent_coordination import send_agent_message
+  from tests.test_project_guest_chats import _open
+  project, members = _private_chats_project(client, auth, db)
+  alice, bob = members["Alice"], members["Bob"]
+  owner_id = db.query(models.Owner).first().id
+  other = client.post("/api/projects", headers=auth, json={"name": "Other", "template_id": "blank"}).json()["id"]
+  elsewhere = create_chat(id="other-shared", title="OTHER-PROJECT title", messages=[], project_id=other)
+  db.add(elsewhere)
+  db.flush()
+  # Shared too, but with another project's people.
+  db.add(models.ProjectSharedChat(chat_id=elsewhere.id))
+  db.add(make_goal_run(db, id="run-other-shared", root_run_id="run-other-shared", chat_id=elsewhere.id,
+                       status="running", provider="claude"))
+  db.commit()
+  shared = client.patch(f"/api/projects/{project}/guest-chats/{alice.chat_id}",
+                        headers=alice.headers, json={"shared": True})
+  assert shared.status_code == 200, shared.text
+  for sender, recipient, body in (
+    ("other-shared", "owner-shared", "OTHER-NOTE"), (alice.chat_id, "owner-shared", "between shared chats"),
+    ("owner-shared", None, "to everyone"), ("owner-private", None, "OWNER-PRIVATE to everyone"),
+    (bob.chat_id, alice.chat_id, "BOB-NOTE"),
+  ):
+    send_agent_message(
+      owner_id=owner_id, sender_chat_id=sender, sender_run_id=f"run-{sender}",
+      recipients=[recipient] if recipient else [], broadcast=recipient is None, kind="note", body=body,
+    )
+
+  _session, reader = _open(client, project, "owner-shared", bob.headers)
+  seen = _notes_seen(client, "owner-shared", reader)
+  assert set(seen) == {"between shared chats", "to everyone"}
+  assert seen["between shared chats"] == ("ALICE-PRIVATE title", "Owner shared plan")
+  hidden = db.query(models.AgentCoordinationMessage).filter_by(from_chat_id="other-shared").one()
+  assert client.get(
+    f"/api/agent-coordination/chats/owner-shared/messages/{hidden.id}", headers=reader,
+  ).status_code == 404
+  # Her own screen keeps every note.
+  own = client.get("/api/chats/owner-shared/activity", headers=auth).json()["events"]
+  assert {event["body"] for event in own} == {
+    "OWNER-NOTE between her chats", "OTHER-NOTE", "between shared chats", "to everyone", "OWNER-PRIVATE to everyone",
+  }
+
+  # The same for a member's shared chat: Bob's note stays between him and Alice.
+  owner = _opened_by_owner(client, auth, project, alice.chat_id)
+  assert set(_notes_seen(client, alice.chat_id, owner)) == {
+    "between shared chats", "to everyone", "OWNER-PRIVATE to everyone",
+  }
+  _session, author = _open(client, project, alice.chat_id, alice.headers, "alice-instance-0001")
+  assert _notes_seen(client, alice.chat_id, author)["BOB-NOTE"][0] == "an agent of member Bob"
+
+
+def _opened_by_owner(client, auth, project, chat_id):
+  """The owner's embedded session of a member's shared chat."""
+  opened = client.post(f"/api/projects/{project}/member-chats/{chat_id}/embed-capability",
+                       headers=auth, json={"instance_id": "owner-instance-0001"})
+  token = client.post("/api/app-chat-embeds/session", json={"instance_id": "owner-instance-0001"},
+                      headers={"Authorization": f"Bearer {opened.json()['capability']}"}).json()["token"]
+  return {"Authorization": f"Bearer {token}", "X-Mobius-Embed-Instance": "owner-instance-0001"}
+
+
+def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, db):
+  """A note that interrupts is delivered as a hidden row of the chat itself,
+  and a send card saves its recipients' names. What its Goal followed in
+  another chat is saved the same ways. Whoever else reads the chat gets none of
+  it, on any read or live, while positions and calls stay."""
+  from app import goal_dependencies
+  from app.agent_coordination import send_agent_message
+  from app.broadcast import create_broadcast
+  from app.chat_event_sink import steered_into_turn_event
+  from app.chat_writer import _combine_pending_messages
+  from app.timeutil import now_naive_utc
+  from tests.test_project_guest_chats import _open
+  project, members = _private_chats_project(client, auth, db)
+  send_agent_message(
+    owner_id=db.query(models.Owner).first().id, sender_chat_id="owner-private",
+    sender_run_id="run-owner-private", recipients=["owner-shared"], broadcast=False,
+    kind="note", body="SECRET-NOTE", delivery="interrupt",
+  )
+  chat = db.get(models.Chat, "owner-shared")
+  carrier = agent_coordination._interrupt_peer_carrier(db, chat.id, "run-owner-shared", chat=chat)
+  assert "SECRET-NOTE" in carrier["content"] and "OWNER-PRIVATE" in carrier["content"]
+  followed = models.GoalDependency(
+    id="followed", waiting_chat_id=chat.id, waiting_goal_id=db.get(models.ChatRun, "run-owner-shared").goal_id,
+    created_by_run_id="run-owner-shared", target_kind="owner_card", target_key="card:owner-private:choice",
+    target_chat_id="owner-private", target_question_id="choice", resolved_at=now_naive_utc(), outcome_json={
+      "kind": "answered", "summary": "SECRET-QUESTION", "answers": {"choice": "SECRET-ANSWER"},
+      "source_chat_id": "owner-private", "source_chat_title": "OWNER-PRIVATE title"},
+  )
+  db.add(followed)
+  result = {"role": "user", "hidden": True, "kind": "dependency_result", "ts": 5, "cid": "dependency-result-followed",
+            "content": goal_dependencies.dependency_notice(followed)}
+  assert "SECRET-ANSWER" in result["content"]
+
+  def call(use_id, tool, **more):
+    return {"type": "tool", "tool": tool, "tool_use_id": use_id, "status": "done", "input": "{}",
+            "output": "OWNER-PRIVATE title", "output_truncated": True, **more}
+  blocks = [
+    {"type": "text", "content": "The plan is ready."},
+    call("send", "mcp__mobius_control__send_agent_message", peer_message={
+      "direction": "send", "status": "sent", "peers": ["OWNER-PRIVATE title"], "count": 1, "body": "ready"}),
+    call("refused", "mobius_control:send_agent_message", peer_message={
+      "direction": "send", "status": "failed", "reason": "OWNER-PRIVATE title is finished"}),
+    call("list", "mobius_control:list_agents"),
+    call("own", "Bash", output="own work"),
+    *(call(f"{server}{name}", f"{server}{name}") for server in ("mcp__mobius_control__", "mobius_control:")
+      # As now named, and as chats from before saved them.
+      for name in ("owner_input", "declare_wait", "list_agent_peers", "read_agent_message", "read_work_claim",
+                   "request_approval", "wait_for_decision")),
+  ]
+  typed = {"role": "user", "content": "Go on.", "ts": 1, "cid": "typed"}
+  transcript_rows.replace_all(db, chat, [
+    typed,
+    carrier, {"role": "assistant", "id": "run-owner-shared", "content": "", "ts": 9, "blocks": blocks},
+    result,
+  ])
+  chat.pending_messages = [{**carrier, "cid": "peer-steer:queued"}]
+  db.add_all([
+    models.ToolOutput(chat_id=chat.id, tool_use_id=use_id, output=content)
+    for use_id, content in (("list", "OWNER-PRIVATE title"), ("own", "own work"))
+  ])
+  db.commit()
+  bc = create_broadcast(chat.id)
+  for event in (
+    steered_into_turn_event([carrier], pending_revision=1),
+    {"type": "queued_turn_starting", "ts": 2, "message": {
+      **_combine_pending_messages([typed, carrier, result]), "_messages": [typed, carrier, result]}},
+    {"type": "tool_start", "tool": "mobius_control:list_agents", "tool_use_id": "live"},
+    {"type": "tool_output", "tool_use_id": "live", "content": "OWNER-PRIVATE title"},
+    {"type": "tool_start", "tool": "Bash", "tool_use_id": "live-own"},
+    {"type": "tool_output", "tool_use_id": "live-own", "content": "own work"},
+  ):
+    bc.publish(event)
+  bc.mark_completed()
+
+  def read(headers):
+    base = f"/api/chats/{chat.id}"
+    answers = {
+      path: client.get(base + path, headers=headers) for path in (
+        "", "?compact=true", "/runtime", "/activity-detail?message_index=2&start=0&end=19", "/stream", "/tool-output/own",
+      )
+    }
+    assert {answer.status_code for answer in answers.values()} == {200}, {
+      path: answer.text[:200] for path, answer in answers.items() if answer.status_code != 200}
+    return answers, [client.get(url, headers=headers) for url in (
+      f"{base}/tool-output/list", "/api/chat-waits/dependencies/followed/text")]
+
+  own, whole = read(auth)
+  assert "SECRET-NOTE" in own[""].text and "SECRET-NOTE" in own["/runtime"].text
+  assert "SECRET-NOTE" in own["/stream"].text and whole[0].text == "OWNER-PRIVATE title"
+  assert all("SECRET-ANSWER" in own[path].text for path in ("", "/runtime", "/stream"))
+  _session, reader = _open(client, project, chat.id, members["Bob"].headers)
+  seen, whole = read(reader)
+  assert [answer.status_code for answer in whole] == [404, 404]
+  for path, answer in seen.items():
+    assert "SECRET" not in answer.text and "OWNER-PRIVATE" not in answer.text, path
+  # The rest reads as before, in the same places.
+  mine, theirs = own[""].json()["messages"], seen[""].json()["messages"]
+  assert [row["cid"] for row in theirs[:2]] == [row["cid"] for row in mine[:2]]
+  assert [block["type"] for block in theirs[2]["blocks"]] == [block["type"] for block in mine[2]["blocks"]]
+  assert theirs[2]["blocks"][1]["peer_message"]["body"] == "ready"
+  for dependency in (*seen["/runtime"].json()["goal"]["dependencies"], *theirs[2]["wait_summaries"]):
+    assert (dependency["id"], dependency["outcome"]) == ("followed", {"kind": "answered"})
+  assert "Go on." in seen["/stream"].text
+  assert seen["/tool-output/own"].text == "own work" and "own work" in seen["/stream"].text
+
+
+def test_a_reader_sees_no_note_the_chats_author_may_not(client, auth, db):
+  """The author of a shared member chat reads only what was sent within the
+  project; whoever opens that chat reads no more than that."""
+  from tests.test_project_guest_chats import _open
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"]
+  client.patch(f"/api/projects/{project}/guest-chats/{alice.chat_id}",
+               headers=alice.headers, json={"shared": True})
+  # Sent by the owner's chat before it worked in this project.
+  db.get(models.ChatRun, "run-owner-shared").room_project_id = None
+  db.commit()
+  agent_coordination.send_agent_message(
+    owner_id=db.query(models.Owner).first().id, sender_chat_id="owner-shared",
+    sender_run_id="run-owner-shared", recipients=[alice.chat_id], broadcast=False,
+    kind="note", body="OUTSIDE-NOTE",
+  )
+  _session, author = _open(client, project, alice.chat_id, alice.headers, "alice-instance-0001")
+  assert _notes_seen(client, alice.chat_id, author) == {}
+  assert _notes_seen(client, alice.chat_id, _opened_by_owner(client, auth, project, alice.chat_id)) == {}

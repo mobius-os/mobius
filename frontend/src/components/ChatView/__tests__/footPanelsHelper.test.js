@@ -133,7 +133,7 @@ test('a conversation tapped before its code arrived opens when it does, unless t
         .observe(document.body, { childList: true, subtree: true })
     })
     arrive()
-    await page.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('/IntegratedChatPanel.jsx')), null, { timeout: 20000 })
+    await page.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('/HelperPreview.jsx')), null, { timeout: 20000 })
     await page.waitForTimeout(300)
     assert.equal(await page.evaluate(() => window.opened), 0, 'the tap that closed it was the last word')
     await rows.first().click()

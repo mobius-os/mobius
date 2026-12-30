@@ -73,7 +73,10 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+
+from sqlalchemy import func
 
 from app import line_merge, models, project_feed, project_versions, project_writes, settled, workspace_files
 from app.database import SessionLocal
@@ -607,14 +610,17 @@ async def _accept(session: Session, text: str, updates: list, actor_key: str, di
   return PushResult(True, session.version)
 
 
-async def pull(session: Session, after: int) -> dict:
+async def pull(session: Session, after: int, joined: datetime | None = None) -> dict:
   """Changes after ``after`` (CodeMirror's pullUpdates), or the whole text
-  when ``after`` is older than what is kept."""
+  when ``after`` is older than what is kept, or than when the member asking
+  ``joined``: what was typed and removed before that is not theirs to see."""
   async with session.lock:
     if session.closed:
       raise SessionClosed()
     whole = {"type": "reset", "version": session.version, "text": session.text, "line_break": session.line_break}
     if after > session.version or after < session.log_from:
+      return whole
+    if joined is not None and after < await settled.run_settled(_version_at, session, joined):
       return whole
     kept = [entry for entry in session.recent if entry[0] > after]
     if kept and kept[0][0] == after + 1:
@@ -626,6 +632,18 @@ async def pull(session: Session, after: int) -> dict:
     return {"type": "updates", "version": session.version, "updates": [
       {"clientID": client, "changes": changes} for _version, client, changes in entries
     ]}
+
+
+def _version_at(session: Session, moment: datetime) -> int:
+  """The session's version at ``moment``, or a later one when the changes
+  made right after it are no longer kept."""
+  with SessionLocal() as db:
+    first = db.query(func.min(models.TextSessionUpdate.version)).filter(
+      models.TextSessionUpdate.project_id == session.project_id,
+      models.TextSessionUpdate.path == session.path,
+      models.TextSessionUpdate.created_at >= moment,
+    ).scalar()
+  return session.version if first is None else first - 1
 
 
 def _stored_updates(session: Session, after: int) -> list:
@@ -1035,7 +1053,6 @@ def prune_history(now=None) -> int:
 def _unsaved_sessions() -> list[tuple[str, str]]:
   """(project, path) of every session with stored changes newer than its
   last checkpoint."""
-  from sqlalchemy import func
   work = []
   with SessionLocal() as db:
     newest = db.query(

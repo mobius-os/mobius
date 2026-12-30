@@ -247,6 +247,12 @@ async def shutdown() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _consuming_claims() -> list[tuple[str, str]]:
+  with SessionLocal() as db:
+    rows = db.query(models.SavedSecureInput.request_id, models.SavedSecureInput.chat_id).filter_by(status="consuming")
+    return [tuple(row) for row in rows]
+
+
 async def recover_interrupted() -> None:
   """Reconcile orphan claims at boot and on the existing recovery cadence.
 
@@ -254,8 +260,7 @@ async def recover_interrupted() -> None:
   same conservative recovery applies: fixed unknown result, never execution.
   """
   try:
-    with SessionLocal() as db:
-      rows = list(db.query(models.SavedSecureInput.request_id, models.SavedSecureInput.chat_id).filter_by(status="consuming"))
+    rows = await asyncio.to_thread(_consuming_claims)
   except Exception:
     log.error("Could not read interrupted sealed operations; recovery remains pending")
     return
