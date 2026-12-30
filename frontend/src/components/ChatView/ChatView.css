@@ -3675,8 +3675,8 @@
    places the caret. */
 [data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child) { pointer-events: none; }
 [data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child)::after {
-  top: 10px;
-  bottom: -4px;
+  top: calc(var(--composer-slot) - 26 * 1px);
+  bottom: calc(-4 * 1px);
   height: auto;
   transform: translateX(-50%);
   pointer-events: auto;

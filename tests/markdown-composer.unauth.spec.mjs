@@ -412,7 +412,7 @@ test('send stays centred beside one line of Large text wider than a phone', asyn
   await page.keyboard.insertText('One line')
   const { line, action } = await page.evaluate(() => {
     const centre = element => { const r = element.getBoundingClientRect(); return r.top + r.height / 2 }
-    return { line: centre(document.querySelector('.chat__input-line')), action: centre(document.querySelector('.chat__action')) }
+    return { line: centre(document.querySelector('.chat__input-line')), action: centre(document.querySelector('.chat__send')) }
   })
   await expect(page.locator('[data-composer-tall]')).toHaveCount(0)
   expect(Math.abs(action - line)).toBeLessThan(0.5)
