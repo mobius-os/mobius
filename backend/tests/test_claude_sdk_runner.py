@@ -601,6 +601,15 @@ def test_a_person_message_carries_no_claude_code_shortcut(tmp_path, text, litera
   assert "client_composed" not in message
 
 
+@pytest.mark.parametrize("text", ["@" + "." * 4095 + " ", "@-.- ", "@.... "])
+def test_a_message_full_of_at_signs_takes_few_file_lookups(monkeypatch, text):
+  """The lookups run on the event loop, which serves every other chat."""
+  lookups = []
+  monkeypatch.setattr(claude_sdk_runner.os.path, "exists", lambda path: lookups.append(path))
+  claude_sdk_runner._person_message(text * 1000, cwd="/data")
+  assert len(lookups) <= 100 * 2 * 16
+
+
 @pytest.mark.asyncio
 async def test_a_message_names_files_from_the_folder_the_cli_is_in(tmp_path):
   (tmp_path / "notes.md").write_text("")

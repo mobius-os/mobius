@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -1091,17 +1092,22 @@ def _names_claude_code_mention(mention: str, cwd: str) -> bool:
   exists, or read it as a quoted name, an agent or a `server:resource`.
 
   The CLI drops a line range (`#L2`) and the punctuation around a path, so
-  every shorter name that leaves counts too."""
+  every shorter name that leaves counts too. One that would take many lookups
+  counts without them: this runs on the event loop."""
   if mention.startswith(('"', "agent-")) or ":" in mention or len(mention) > 4096:
     return True
   whole = mention.replace("\\ ", " ")
   for name in {whole, whole.split("#", 1)[0]}:
-    while name:
+    for _ in range(16):
+      if not name:
+        break
       if os.path.exists(os.path.join(cwd, os.path.expanduser(name))):
         return True
       if name[-1].isalnum() or name[-1] == "_":
         break
       name = name[:-1]
+    else:
+      return True
   return False
 
 
@@ -1112,11 +1118,15 @@ def _person_message(text: str, *, cwd: str, **extra: Any) -> dict[str, Any]:
   the message is marked `client_composed`. Without that mark it would act on
   @file and a leading /command, so an invisible word joiner keeps both plain.
   Any other @ (`npm install @types/node`) stays untouched: the agent could copy
-  the joiner into a command.
+  the joiner into a command. Past 100 of them, none is looked up.
   """
+  seen = itertools.count(1)
   literal = re.sub(
     r"(?<!\S)@((?:[^\s\\]|\\ )+)|\A/",
-    lambda found: ("\u2060" if found[1] is None or _names_claude_code_mention(found[1], cwd) else "") + found[0],
+    lambda found: (
+      "\u2060" if found[1] is None or next(seen) > 100
+      or _names_claude_code_mention(found[1], cwd) else ""
+    ) + found[0],
     text,
   )
   message = _user_message(literal, origin={"kind": "human"}, **extra)
