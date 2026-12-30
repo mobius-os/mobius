@@ -7490,9 +7490,10 @@ export default function ChatView({
   const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
     && ownerBlockShows && ownerPresentation.showOpenEntries
+  const openQuestionEl = shownOwnerRequests.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl
   const finalQuestionSubmitVisible = useVisibleQuestionSubmit(
     scrollRef, footRef, isTouchPrimary() && (shownOwnerRequests.length > 0 || hasPendingQuestion),
-    shownOwnerRequests.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl,
+    openQuestionEl,
   )
   const jumpToLatestVisible = hasUnloadedNewer || (!finalQuestionSubmitVisible && jumpToLatestShown({
     // A send-owned PIN_USER_MSG is the expected latest-turn location, not a
@@ -7989,6 +7990,7 @@ export default function ChatView({
             chatId={chatId}
             onCancel={handleCancelWait}
             onRevealRecovery={resumeCardEl ? () => revealPendingQuestion(resumeCardEl) : undefined}
+            onRevealQuestion={openQuestionEl ? () => revealPendingQuestion(openQuestionEl) : undefined}
           />
         </div>
         {draftGoal !== null && <GoalDraftChip objective={draftGoal} />}

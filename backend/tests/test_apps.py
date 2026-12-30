@@ -610,6 +610,24 @@ def test_cancelled_removal_holds_its_lock_until_its_thread_ends(
     assert not storage.exists()
 
 
+def test_an_unchanged_app_list_is_confirmed_without_sending_it_again(client, auth):
+  app_id = create_local_app(client, auth, name="Notes", description="test")["id"]
+  first = client.get("/api/apps/", headers=auth)
+  assert [app["name"] for app in first.json()] == ["Notes"]
+  assert first.headers["cache-control"] == "no-store"
+  tag = first.headers["etag"]
+
+  same = client.get("/api/apps/", headers={**auth, "If-None-Match": tag})
+  assert (same.status_code, same.content, same.headers["etag"]) == (304, b"", tag)
+
+  renamed = client.patch(f"/api/apps/{app_id}", json={"name": "Ideas"}, headers=auth)
+  assert renamed.status_code == 200, renamed.text
+  changed = client.get("/api/apps/", headers={**auth, "If-None-Match": tag})
+  assert changed.status_code == 200
+  assert [app["name"] for app in changed.json()] == ["Ideas"]
+  assert client.get("/api/apps/", headers={"If-None-Match": tag}).status_code == 401
+
+
 def test_delete_scheduled_app_disables_own_cron_replay(
   client, auth,
 ):

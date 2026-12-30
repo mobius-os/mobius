@@ -103,13 +103,21 @@ export function resourcePausePresentation(block, handoff = null) {
   const automatic = handoff?.kind === 'automatic' && handoff.reason === kind
   const blocked = handoff && handoff.kind !== 'automatic'
   const manual = !!blocked || ((kind === 'model_capacity' || limit) && !automatic)
+  const answerNeeded = handoff?.kind === 'owner_input'
+  const summary = resource ? resource.summary
+    : limit ? 'Provider usage limit' : 'Model capacity'
+  const cause = manual && resource ? resource.paused : summary
   return {
     manual,
-    summary: resource ? resource.summary
-      : limit ? 'Provider usage limit' : 'Model capacity',
-    next: handoff?.kind === 'owner_input' ? 'answer needed'
-      : manual
-      ? 'manual recovery' : next ? `checks again ${next}` : 'checks again automatically',
+    answerNeeded,
+    summary,
+    // What a held row says is the owner's move, and its title what stopped it,
+    // never what it would otherwise wait for: "Needs you" beside "Waiting for
+    // free RAM" reads as neither.
+    rowText: answerNeeded ? 'Paused until you answer' : cause,
+    cause,
+    // The row's trailing words: when a wait that runs by itself checks again.
+    next: manual ? null : next ? `checks again ${next}` : 'checks again automatically',
     owner: resource ? 'Möbius resource monitor' : 'Provider availability',
     pressure: resource ? resource.pressure
       : limit ? 'Provider usage limit reached' : 'Model capacity unavailable',
