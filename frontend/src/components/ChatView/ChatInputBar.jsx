@@ -316,7 +316,6 @@ export function PrimaryAction({ listening, submissionBlocked, onToggleVoice, ...
  *                        keeps its place but does not act yet
  *   listening          — voice input active
  *   listeningRef       — synchronous mirror of voice input state
- *   onManualVoiceEdit  — rebases live dictation onto an owner-edited value
  *   onToggleVoice      — mic button handler
  *   onStop             — stop button handler
  *   stopOffered        — false hides Stop (a guest, for a turn they may not stop)
@@ -396,7 +395,6 @@ function ChatInputBar({
   stopReady = true,
   listening,
   listeningRef,
-  onManualVoiceEdit,
   onToggleVoice,
   onStop,
   stopOffered = true,
@@ -514,7 +512,6 @@ function ChatInputBar({
     if (!file || !mention) return
     const next = applyFileMention(input, mention, mentionAgentPath(projectRef?.root_path, file.path))
     noteComposerEdit()
-    if (listeningRef?.current) onManualVoiceEdit?.(next)
     onInputChange(next)
     focusComposerElement(inputRef?.current)
     requestAnimationFrame(() => placeCaretAtTextEnd(inputRef?.current))
@@ -554,13 +551,10 @@ function ChatInputBar({
   }
 
   // History moves, queued saves, and the returning draft all put text in the
-  // box through this one path, with the same voice rebase and controlled
-  // caret handoff as other programmatic edits.
+  // box through this one path, with the same controlled caret handoff as
+  // other programmatic edits.
   function showComposerValue(value) {
     pendingComposerCaretRef.current = { value, caret: value.length }
-    if (listeningRef?.current) {
-      onManualVoiceEdit?.(value)
-    }
     onInputChange(value)
     // Moving between entries can resolve to the value already shown, so React
     // may not commit a render for the caret layout effect below.
@@ -688,7 +682,6 @@ function ChatInputBar({
   composerChangeRef.current = handleComposerChange
   function handleComposerChange(value) {
     noteComposerEdit()
-    if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
   }
 
@@ -731,7 +724,6 @@ function ChatInputBar({
       )
       noteComposerEdit()
       pendingComposerCaretRef.current = next
-      if (listeningRef?.current) onManualVoiceEdit?.(next.value)
       onInputChange(next.value)
       onInputIntent?.(pasteEvent)
     }
@@ -759,7 +751,6 @@ function ChatInputBar({
         anchor: edit.selectionStart,
         caret: edit.selectionEnd,
       }
-      if (listeningRef?.current) onManualVoiceEdit?.(edit.value)
       onInputChange(edit.value)
     }
     if (queueClipboardTextUndoably(
@@ -790,7 +781,6 @@ function ChatInputBar({
     }
     const value = slashCommandValue(command)
     noteComposerEdit()
-    if (listeningRef?.current) onManualVoiceEdit?.(value)
     onInputChange(value)
     // The textarea never lost focus (rows suppress pointerdown), but a click
     // accept still needs the caret put back after the controlled update.

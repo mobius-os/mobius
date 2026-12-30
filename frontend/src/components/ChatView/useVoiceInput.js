@@ -71,9 +71,10 @@ function joinSpeech(draft, heard) {
  * from; the current interim is shown live.
  *
  * Sessions restart on onend (mobile Chrome ends sessions after a few seconds
- * of silence). Manual composer edits deliberately retire the current speech
- * session and restart after a short idle window. That makes the owner's edit
- * the new authoritative base instead of letting a later interim result
+ * of silence). Any change to the box that dictation did not write (an edit, a
+ * recalled message, a refused send put back) deliberately retires the current
+ * speech session and restarts after a short idle window. That makes the box's
+ * text the new authoritative base instead of letting a later interim result
  * overwrite it.
  *
  * @param {object} options
@@ -92,15 +93,17 @@ function joinSpeech(draft, heard) {
  *   startVoice: () => void,
  *   stopVoice: () => void,
  *   toggleVoice: () => void,
- *   acceptManualEdit: (text: string) => void,
+ *   acceptEdit: (text: string) => void,
  * }}
- *   `listeningRef` is the synchronous mirror of `listening`.
+ *   `listeningRef` is the synchronous mirror of `listening`. `acceptEdit` must
+ *   hear every text the box is given; it ignores the ones dictation wrote.
  */
 export default function useVoiceInput({ onTranscript, inputRef }) {
   const [listening, setListening] = useState(false)
   const recognitionRef = useRef(null)
   const listeningRef = useRef(false)
   const voiceFinalRef = useRef('')  // accumulated finals across all sessions
+  const shownRef = useRef('')  // the box's text, as dictation last knew it
   // Handle for the restart setTimeout in onend. Stored so unmount can
   // cancel it and prevent a session restart from firing after teardown.
   const restartTimerRef = useRef(null)
@@ -118,6 +121,11 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
   // Cleanup on unmount.
   // eslint-disable-next-line react-hooks/exhaustive-deps -- stopVoice reads only refs and stable setters.
   useEffect(() => () => stopVoice(), [])
+
+  function write(text) {
+    shownRef.current = text
+    onTranscript(text)
+  }
 
   function appendNote(note) {
     const prev = editorText(inputRef.current)
@@ -163,7 +171,7 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
       if (recognitionRef.current !== session) return
       if (update.type === 'text') {
         const text = update.text || ''
-        onTranscript(joinSpeech(base, text))
+        write(joinSpeech(base, text))
       } else if (update.type === 'end') {
         ended(update.error)
       }
@@ -198,7 +206,7 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
         }
       }
       voiceFinalRef.current = joinSpeech(base, heard)
-      onTranscript(joinSpeech(base, heard + interim))
+      write(joinSpeech(base, heard + interim))
     }
 
     rec.onerror = (e) => {
@@ -234,7 +242,8 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
 
     listeningRef.current = true
     setListening(true)
-    voiceFinalRef.current = editorText(inputRef.current).replace(/(\S) +$/, '$1 ')
+    shownRef.current = editorText(inputRef.current)
+    voiceFinalRef.current = shownRef.current.replace(/(\S) +$/, '$1 ')
     startVoiceSession()
   }
 
@@ -253,10 +262,11 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
     }
   }
 
-  function acceptManualEdit(text) {
-    if (!listeningRef.current) return
+  function acceptEdit(text) {
+    if (!listeningRef.current || text === shownRef.current) return
 
-    // Preserve the exact owner-edited value as the new dictation base.
+    // Preserve the box's exact text as the new dictation base.
+    shownRef.current = text
     voiceFinalRef.current = text
 
     // The current result set may still contain an interim derived from the
@@ -281,6 +291,6 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
     startVoice,
     stopVoice,
     toggleVoice,
-    acceptManualEdit,
+    acceptEdit,
   }
 }

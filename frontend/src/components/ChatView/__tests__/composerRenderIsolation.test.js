@@ -26,11 +26,12 @@ test('composer edits cannot recreate the active assistant payload', () => {
 })
 
 test('draft persistence has one state-boundary owner', () => {
-  const setter = composerOwner.match(
-    /const setComposerInput = useCallback\(\(nextInput\) => \{[\s\S]*?\n  \}, \[chatId\]\)/,
+  const callback = name => composerOwner.match(
+    new RegExp(`const ${name} = useCallback\\([\\s\\S]*?\\n  \\}, \\[`),
   )?.[0] || ''
-  assert.match(setter, /persistComposerDraft\(/)
-  assert.match(setter, /setInputState\(/)
+  assert.match(callback('persistDraft'), /persistComposerDraft\(/)
+  assert.match(callback('setComposerInput'), /persistDraft\([\s\S]*showInput\(/)
+  assert.match(callback('showInput'), /setInputState\(/)
   assert.doesNotMatch(
     composerOwner,
     /useEffect\(\(\) => \{\s*persistComposerDraft\(chatId, input,/,

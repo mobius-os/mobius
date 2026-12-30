@@ -160,7 +160,7 @@ test('a manual edit while listening survives late speech results and rebases dic
     result.current.startVoice()
     const retired = instances[0]
 
-    result.current.acceptManualEdit('draft corrected')
+    result.current.acceptEdit('draft corrected')
     assert.equal(retired.aborted, true)
 
     retired.onresult(speechResult(' stale interim'))
@@ -327,7 +327,7 @@ test("a manual edit restarts the app's dictation from the edited draft", () => {
     }))
     result.current.startVoice()
     sessions[0]({ type: 'text', text: 'first try' })
-    result.current.acceptManualEdit('first try, fixed')
+    result.current.acceptEdit('first try, fixed')
     assert.equal(native.stops, 1)
     sessions[0]({ type: 'text', text: 'first try stale' })
     assert.equal(transcripts.at(-1), 'first try')
@@ -469,7 +469,7 @@ test("another chat starting during a manual-edit pause takes over and the pause 
   try {
     const { result, drafts } = renderTwoPanes()
     result.current.a.startVoice()
-    result.current.a.acceptManualEdit('edited')
+    result.current.a.acceptEdit('edited')
     assert.equal(timers.size, 1)
     result.current.b.startVoice()
     assert.equal(timers.size, 0, "the first chat's restart is cancelled")
