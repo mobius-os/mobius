@@ -9053,8 +9053,37 @@ def test_an_approval_ended_during_the_reads_creates_no_fork(tmp_path, monkeypatc
   assert refused.value.code == "set_card_ended" and len(asked) == 2
 
 
-@pytest.mark.parametrize("ended", [False, True])
-def test_an_approval_ended_after_the_pull_request_opened_leaves_its_labels_off(tmp_path, monkeypatch, ended):
+def test_a_send_asks_its_approval_before_the_screenshots_and_before_the_labels(tmp_path, monkeypatch):
+  """The approval's check reaches both steps from the send itself, to the end of a new pull request."""
+  from app.routes.github import _submit_prepared_pr
+  asked, given = [], {}
+
+  def before_write():
+    asked.append(True)
+
+  record, diff_path, _pushes, _calls = _submittable_to_own_repository(tmp_path, monkeypatch, "octocat/app-demo")
+  record["plan"].update(labels=["bug"], screenshots=[{"name": "after.png", "sha256": "f" * 64, "alt": "After"}])
+
+  def upload(*args, before_write, **_kwargs):
+    given["screenshots"] = before_write
+    return args[4], {}, "octocat/app-demo"
+
+  def label(_repo, _upstream, number, _labels, check):
+    given[f"labels of {number}"] = check
+    return {}
+
+  monkeypatch.setattr(github_contributions, "_publish_reviewed_screenshots", upload)
+  monkeypatch.setattr(github_contributions, "_apply_reviewed_pr_labels", label)
+  assert _submit_prepared_pr(record, diff_path, before_write=before_write)[1] == 74
+  assert given == {"screenshots": before_write, "labels of 74": before_write} and asked
+
+
+@pytest.mark.parametrize(("ended", "why"), [
+  (None, None),
+  (ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended"), "The owner pressed Stop."),
+  (RuntimeError("database is locked"), "Möbius could not check your approval."),
+])
+def test_an_approval_ended_after_the_pull_request_opened_leaves_its_labels_off(tmp_path, monkeypatch, ended, why):
   """The pull request is open either way, so the send succeeds and says why the labels are missing."""
   from app import github_contribution_git as git_ops
 
@@ -9067,14 +9096,14 @@ def test_an_approval_ended_after_the_pull_request_opened_leaves_its_labels_off(t
 
   def before_write():
     if ended:
-      raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+      raise ended
 
   monkeypatch.setattr(git_ops, "_gh", gh)
   patch = github_contributions._apply_reviewed_pr_labels(tmp_path, "octocat/app-demo", 74, ["bug"], before_write)
   assert len(writes) == (0 if ended else 1)
   assert patch["last_submit_labels_applied"] == ([] if ended else ["bug"])
   if ended:
-    assert patch["last_submit_labels_note"] == "The pull request is open without its labels. The owner pressed Stop."
+    assert patch["last_submit_labels_note"] == f"The pull request is open without its labels. {why}"
 
 
 def _reviewed_metadata_update() -> dict:

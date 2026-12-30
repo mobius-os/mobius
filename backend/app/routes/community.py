@@ -500,7 +500,10 @@ def _publication_journal(
   accepted_commit: str,
   repository_name: str,
 ) -> CommunityPublicationJournal | None:
-  journal = read_publication_journal(local_app_id)
+  try:
+    journal = read_publication_journal(local_app_id)
+  except CommunityPublicationError as exc:  # a damaged saved publication
+    raise HTTPException(exc.status_code, {"code": exc.code, "message": exc.detail}) from exc
   if journal is None or (
     journal.accepted_commit != accepted_commit
     or journal.repository_name != repository_name

@@ -1883,7 +1883,8 @@ def _apply_reviewed_pr_labels(
   label, permission restriction, or transient API failure must not turn an
   already-open pull request into an apparent failed submission. The outcome is
   persisted so the review never claims an unavailable label was applied. An
-  approval that ended meanwhile (``before_write`` raises) leaves them off.
+  approval that ended or could not be checked meanwhile (``before_write``
+  raises) leaves them off.
   """
   if not labels:
     return {}
@@ -1946,11 +1947,14 @@ def _apply_reviewed_pr_labels(
   if before_write is not None:
     try:
       before_write()
-    except ContributionSubmitError as exc:
+    except Exception as exc:  # the pull request is open: no failed check may make its send look failed
+      if not isinstance(exc, ContributionSubmitError):
+        log.warning("Could not confirm the approval for the labels of %s#%s", upstream_repo, number, exc_info=True)
+      reason = exc.message if isinstance(exc, ContributionSubmitError) else "Möbius could not check your approval."
       return {
         **patch,
         "last_submit_labels_missing": missing,
-        "last_submit_labels_note": f"The pull request is open without its labels. {exc.message}",
+        "last_submit_labels_note": f"The pull request is open without its labels. {reason}",
       }
 
   try:
