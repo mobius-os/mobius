@@ -7584,6 +7584,19 @@ export default function ChatView({
         diffEntries={chatDiffEntries}
         changesReturnFocusRef={changesReturnFocusRef}
       />
+      {/* Above whichever body is showing: the welcome and the load error fill
+          the chat, so a line after them would end up behind the composer. */}
+      {!helperDelegationId && (people.several || listFacts?.shared) && (
+        <Suspense fallback={null}>
+          <SharedChatPeopleLine
+            chatId={chatId}
+            shared={!!listFacts?.shared}
+            people={people}
+            viewer={viewer}
+            onOpen={embedded ? null : () => showPanel('sharing')}
+          />
+        </Suspense>
+      )}
       {showEmpty && (
         <div className="chat__empty-wrap">
           {embedded && !embedGreeting ? (
@@ -7665,17 +7678,6 @@ export default function ChatView({
             </button>
           </div>
         </div>
-      )}
-      {!helperDelegationId && (people.several || listFacts?.shared) && (
-        <Suspense fallback={null}>
-          <SharedChatPeopleLine
-            chatId={chatId}
-            shared={!!listFacts?.shared}
-            people={people}
-            viewer={viewer}
-            onOpen={embedded ? null : () => showPanel('sharing')}
-          />
-        </Suspense>
       )}
       {!showEmpty && !showLoadError && (
       <div
