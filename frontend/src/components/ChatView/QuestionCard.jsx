@@ -43,6 +43,7 @@ import {
 import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
+import { keepTypingFocus } from '../../lib/softKeyboard.js'
 import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
 
 
@@ -94,12 +95,15 @@ function resizeCustomAnswer(textarea) {
  * same rule as the shell's logo tap and composer buttons. This stays with the
  * card: it is a capture-phase guard on the card's own options group, not a
  * change to the shared option renderer.
+ *
+ * Only while the keyboard is up (keepTypingFocus): Android keeps a field
+ * focused after Back puts the keyboard away and raises it on the next tap
+ * while that field is still focused.
  */
 function keepTypingFocusOnOptions(event) {
-  if (event.pointerType === 'mouse') return
   const active = document.activeElement
   if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.isContentEditable) {
-    event.preventDefault()
+    keepTypingFocus(event)
   }
 }
 

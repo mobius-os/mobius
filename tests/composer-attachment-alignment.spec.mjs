@@ -32,7 +32,7 @@ for (const viewport of [{ width: 1512, height: 911 }, { width: 390, height: 844 
           const { x, y, width, height } = surface.querySelector(selector).getBoundingClientRect()
           return { x, y, width, height }
         }
-        return { text: box('.chat__input'), action: box('.chat__action') }
+        return { text: box('.chat__input'), action: box('.chat__input-actions') }
       })
       let before
       await expect.poll(async () => {

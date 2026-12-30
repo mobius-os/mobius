@@ -49,6 +49,10 @@ const idle = params.get('idle') === '1'
 chats[0].agent_settings_json = { model: 'test-model' }
 if (!idle) messages.push({ role: 'user', id: 'u-run', cid: 'c-run', ts: now - 120000, content: 'Now write the summary section.' })
 let running = !idle
+// The server's runtime_revision: the id of the chat's latest run lifecycle
+// row, written at every start and close, so it only rises. The client keeps
+// the newest revision it has read and drops an older one.
+let runUpdates = 5
 chats[0].running = running
 let reply = 'Here is the summary section. ' + para
 
@@ -59,7 +63,7 @@ const read = () => (running && params.get('saved') === '1'
   : messages)
 const detail = () => ({
   ...chats[0], running, messages: read(), offset: 0, total: read().length,
-  run_id: running ? 'a-run' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : 6,
+  run_id: running ? 'a-run' : null, run_status: running ? 'running' : null, runtime_revision: runUpdates,
   active_assistant_message_id: running ? 'a-run' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId, owner_requests_version: requestsVersion,
 })
@@ -101,6 +105,7 @@ window.turn = {
         blockRunId = 'a-run'
         requestsVersion += 1
         running = false
+        runUpdates += 1
         chats[0].running = false
         chats[0].updated_at = new Date().toISOString()
       },
@@ -122,6 +127,7 @@ window.fetch = async (input, options = {}) => {
 async function serve(path, options) {
   if (path === `/api/chats/${CHAT}/messages` && options.method === 'POST') {
     running = true
+    runUpdates += 1
     chats[0].running = true
     return json({}, 202)
   }
@@ -146,6 +152,7 @@ async function serve(path, options) {
     open = open.filter(entry => !ids.has(entry.id))
     requestsVersion += 1
     running = true
+    runUpdates += 1
     chats[0].running = true
     chats[0].updated_at = new Date().toISOString()
     await replayAnswerCommit({ chatId: CHAT, runId: 'a-run', projection, system: system.send })

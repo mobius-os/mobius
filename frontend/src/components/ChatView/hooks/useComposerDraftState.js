@@ -50,8 +50,11 @@ function readInitialComposer(chatId, { acceptPending = true } = {}) {
  * Owns one chat's durable composer value, attachment draft, and ambiguous-send
  * recovery identity. Every edit updates the ref and persistent draft before
  * scheduling React state, so navigation cannot lose the latest value.
+ *
+ * `dictationRef.current(text)`, when given, hears every text the box is given,
+ * whoever wrote it, so live dictation continues from what the box now holds.
  */
-export default function useComposerDraftState({ chatId, hidden, inputRef }) {
+export default function useComposerDraftState({ chatId, hidden, inputRef, dictationRef }) {
   const initialRef = useRef(null)
   if (!initialRef.current) {
     initialRef.current = readInitialComposer(chatId, { acceptPending: !hidden })
@@ -91,11 +94,16 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
     persistComposerDraft(chatId, draftAsideRef.current ?? boxText, files)
   }, [chatId])
 
-  const setComposerInput = useCallback((nextInput) => {
+  const showInput = useCallback((nextInput) => {
     inputValueRef.current = nextInput
-    persistDraft(nextInput, draftAttachmentsRef.current)
+    dictationRef?.current?.(nextInput)
     setInputState(nextInput)
-  }, [persistDraft])
+  }, [dictationRef])
+
+  const setComposerInput = useCallback((nextInput) => {
+    persistDraft(nextInput, draftAttachmentsRef.current)
+    showInput(nextInput)
+  }, [persistDraft, showInput])
 
   const {
     files: pendingFiles,
@@ -162,13 +170,12 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
             && file?.id === (other?.id ?? file?.id)
         })
       if (saved.input === inputValueRef.current && sameFiles) return
-      inputValueRef.current = saved.input
-      setInputState(saved.input)
+      showInput(saved.input)
       draftAttachmentsRef.current = saved.attachments
       restoreFiles(saved.attachments)
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [chatId, restoreFiles])
+  }, [chatId, restoreFiles, showInput])
 
   const clearFailedAttempt = useCallback(() => {
     if (!failedSendAttemptRef.current) return
@@ -257,8 +264,7 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
       // aside, so an edit made elsewhere updates that, not the box.
       draftAsideRef.current = saved.input
     } else if (saved.input !== inputValueRef.current) {
-      inputValueRef.current = saved.input
-      setInputState(saved.input)
+      showInput(saved.input)
     }
     adoptingStoredDraftRef.current = true
     try {
@@ -266,7 +272,7 @@ export default function useComposerDraftState({ chatId, hidden, inputRef }) {
     } finally {
       adoptingStoredDraftRef.current = false
     }
-  }, [chatId, restoreFiles])
+  }, [chatId, restoreFiles, showInput])
 
   return {
     input,

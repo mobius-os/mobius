@@ -256,8 +256,8 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   const focusRule = css.match(/\.queued__action:focus-visible\s*\{[^}]*\}/)?.[0] || ''
 
   assert.match(trayRule, /width:\s*100%/,
-    'the flex-item tray must shrink with the composer instead of resolving to its 720px maximum')
-  assert.match(trayRule, /max-width:\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
+    'the flex-item tray must shrink with the composer instead of forcing its maximum width')
+  assert.match(trayRule, /max-width:\s*var\(--chat-footer-width\)/)
   assert.match(rowRule, /gap:\s*0/,
     'even action spacing is owned by the actions, not a row gap')
   assert.match(toggleRule, /margin-right:\s*4px/,
@@ -283,10 +283,12 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(focusRule, /outline:\s*2px solid var\(--accent\)/,
     'keyboard focus rings the hit area')
   assert.match(focusRule, /outline-offset:\s*-2px/, 'inside the clipped card')
-  assert.match(css, /\.queued__steer:not\(:disabled\):hover/,
-    'fast-forward reveals accent emphasis only on interaction')
-  assert.match(css, /\.queued__cancel:not\(:disabled\):hover/,
-    'cancel reveals destructive emphasis only on interaction')
+  const { gated } = splitFinePointerHover(css)
+  const hover = gated.match(/\.queued__action:not\(:disabled\):hover[^{]*\{([^}]*)\}/)?.[1] || ''
+  assert.match(hover, /color:\s*var\(--text\)/)
+  assert.doesNotMatch(hover, /background/, 'the row supplies the hover surface')
+  assert.doesNotMatch(gated, /\.queued__(steer|edit|cancel):not\(:disabled\):hover/,
+    'the three icons share neutral hover feedback')
 
   // Icons present and ordered send (steer) · edit · cancel in the DOM.
   assert.match(queuedMessages, /className="queued__action queued__steer"/)
@@ -380,7 +382,8 @@ test('Customization: Large text and Wide chat scale the existing lengths, never 
   // The composer never drops under the 16px iOS no-zoom size: the scale only grows it.
   assert.match(chatCss, /\.chat__input \{[^}]*font-size: calc\(16px \* var\(--m-chat-text-scale, 1\)\)/)
   assert.match(chatCss, /\.chat__list \{[^}]*max-width: calc\(768px \* var\(--m-chat-width-scale, 1\)\)/)
-  assert.match(chatCss, /\.chat__form \{[^}]*max-width: calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
+  assert.match(chatCss, /--chat-footer-width: calc\(832px \* var\(--m-chat-width-scale, 1\)\)/)
+  assert.match(chatCss, /\.chat__form \{[^}]*max-width: var\(--chat-footer-width\)/)
 })
 
 test('an armed ✓ lights up in the × footprint without a box, under a pointer too', () => {
