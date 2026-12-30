@@ -862,11 +862,39 @@ def _screenshot_names(plan: dict) -> list[str]:
   return [str(entry.get("name")) for entry in contribution_screenshots.plan_entries(plan) if isinstance(entry, dict)]
 
 
+# A prepared version, or one whose send stopped mid-way (_resumes).
+SENDABLE = ("prepared", "submitting")
+RESUMED = "Already started"
+
+
+def _resumes(app_id: int, record: dict, ask: PublishAsk) -> list[dict]:
+  """What the sheet adds for a send that stopped mid-way; nothing when the record's version is simply prepared.
+
+  A restart leaves the record ``submitting`` with its approval spent, and only a fresh approval lets the route
+  resume it. Whatever the route would refuse to resume is refused here, before the owner is asked. A send still
+  running holds the record's action lock.
+  """
+  if record.get("status") != "submitting":
+    return []
+  if publication._ready_action_lock(app_id, str(record.get("id"))).locked():
+    raise HTTPException(409, "This is being sent right now. Read its result instead. Nothing was asked.")
+  action = ({"action": "submit", "publication_stage": ask.publication_stage, "autopilot": ask.autopilot}
+            if ask.operation == "submit" else {"action": "update_existing"})
+  phase = publication.interrupted_attempt_phase(app_id, record, action)
+  if phase is None:
+    raise HTTPException(409, "An earlier send of this has no confirmed result, and this request cannot continue it. "
+                             "Nothing was asked.")
+  # Screenshots are hosted before the first signed push.
+  if phase in publication._NO_EFFECT_ATTEMPT_PHASES and not _screenshot_names(_plan(record)):
+    return []
+  return [_fact(RESUMED, "An earlier send was cut off, so part of this may already be on GitHub. This finishes it.")]
+
+
 async def _submit_facts(record: dict, stage: str, autopilot: bool,
                         target: git_ops.PublicationTarget) -> tuple[str, list[dict]]:
   from app import github_contributions as contributions
   plan = _plan(record)
-  if record.get("status") != "prepared" or plan.get("action") != "pr":
+  if record.get("status") not in SENDABLE or plan.get("action") != "pr":
     raise HTTPException(409, "No new pull request is prepared in this record. Nothing was asked.")
   contributions._require_all_clear_review(record)
   login = str((github_auth.read_state() or {}).get("login") or "")
@@ -899,7 +927,7 @@ async def _update_facts(db: Session, app_id: int, record_id: str, record: dict, 
   from app import contribution_autopilot as autopilot
   from app import github_contributions as contributions
   plan = _plan(record)
-  if record.get("status") != "prepared" or plan.get("action") != "pr_update":
+  if record.get("status") not in SENDABLE or plan.get("action") != "pr_update":
     raise HTTPException(409, "No update is prepared for this pull request. Nothing was asked.")
   successor = plan.get("successor") if isinstance(plan.get("successor"), dict) else None
   if successor is not None and chat_approval:
@@ -969,6 +997,7 @@ async def _describe_publication(db: Session, app_id: int, record_id: str, ask: P
   account_id = github_auth.connected_user_id()
   if not account_id:
     raise HTTPException(409, "Connect GitHub before asking for this approval.")
+  resumed = _resumes(app_id, record, ask) if ask.operation != "ready" else []
   changes, title, target, live = None, None, None, None
   if ask.operation == "submit":
     # One read of the destination: what the sheet says is what the approval binds.
@@ -989,7 +1018,7 @@ async def _describe_publication(db: Session, app_id: int, record_id: str, ask: P
       at = next((n for n, fact in enumerate(facts) if fact["label"].startswith("Description")), len(facts))
       facts.insert(at, _fact("Commits", f"{changes['commits']}, each published as it is: an earlier version of a "
                                         "file in one can be read on GitHub too."))
-  sheet = _sheet(headline, facts, {"submit": "Send", "ready": "Open for review", "update_existing": "Update PR"}[
+  sheet = _sheet(headline, [*resumed, *facts], {"submit": "Send", "ready": "Open for review", "update_existing": "Update PR"}[
     ask.operation], "caution")
   if changes is not None:
     # The fingerprint the owner's changes read (/publish-changes) opens each file's patch with; the digest covers it.
@@ -1046,7 +1075,7 @@ async def describe_chat_publish(db: Session, principal: Principal, body) -> dict
   # The card opens with a new pull request's title and its size. The description and every changed file are read in
   # Contribute: GitHub has no page for a new pull request yet, and an open one's page still shows the old text.
   own = [fact for fact in sheet["facts"]
-         if (fact["label"] == "Follow-ups" and body.autopilot)
+         if (fact["label"] == "Follow-ups" and body.autopilot) or fact["label"] == RESUMED
          or (fact["label"].startswith("Title, ") and body.operation == "update_existing")]
   changes = sheet.get("changes")
   links = [_contribute_link(app, "See it in Contribute", f"review:{body.record_id}")] if changes else []

@@ -612,6 +612,25 @@ def _assert_personal_publication_source(
   return _publication_source_mode(record, _assert_pending_equivalence_preflight)
 
 
+def interrupted_attempt_phase(app_id: int, record: dict, action_input: dict) -> str | None:
+  """How far a send that stopped mid-way got, when sending ``action_input`` again resumes exactly it; else None.
+
+  What the route itself needs before it resumes: the record still holds the claim, and the server's signed receipt
+  names this record, action and choices. A finished or observed attempt has nothing left to send.
+  """
+  record_id = str(record.get("id") or "")
+  record_path, _ = _record_paths(app_id, record_id)
+  try:
+    receipt = _PersonalAttemptOwner(app_id=app_id, record_id=record_id, record_path=record_path, claimed=record,
+                                    action_input=action_input).receipt()
+  except ContributionSubmitError:  # the record no longer holds the claim it was sent under
+    return None
+  if (record.get("status") != "submitting" or receipt is None or receipt.get("observation_settlement") is not None
+      or receipt["phase"] in {"complete", _PROVEN_PREUPLOAD_REFUSAL}):
+    return None
+  return receipt["phase"]
+
+
 def _personal_resume_allowed(
   *, app_id: int, record_id: str, record_path: Path, action_input: dict,
 ) -> bool:

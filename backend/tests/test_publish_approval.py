@@ -461,7 +461,7 @@ def pr_update(client, owner_token, monkeypatch):
   added and removed again), and a checkout to stage an update in: a test commits on the branch, then names a base."""
   from types import SimpleNamespace
   _write_token(login="octocat", user_id=42)
-  app_id, _app = _app_token(client, owner_token, github_access=True)
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
   record_id = f"update-from-git-{next(_ids)}"
   repo, record, diff = _prepared_real_review(app_id, record_id)
   live, merge_base = record["plan"]["head_sha"], record["plan"]["base_sha"]
@@ -489,11 +489,18 @@ def pr_update(client, owner_token, monkeypatch):
                "pr_metadata": {"old_title": title, "old_body": body}}}, diff)
     return confirmed_record(app_id, record_id)
 
+  def ask(staged):
+    return {"app_id": app_id, "action": "publish", "scope": {"record_id": record_id},
+            "body": {"operation": "update_existing", "expected_record": staged}}
+
   def preview(staged):
-    return client.post("/api/owner-grants/preview", headers={"Authorization": f"Bearer {owner_token}"}, json={
-      "app_id": app_id, "action": "publish", "scope": {"record_id": record_id},
-      "body": {"operation": "update_existing", "expected_record": staged}})
-  desk.stage, desk.preview = stage, preview
+    return client.post("/api/owner-grants/preview", headers={"Authorization": f"Bearer {owner_token}"},
+                       json=ask(staged))
+
+  def mint(staged, digest):
+    return client.post("/api/owner-grants", headers={"Authorization": f"Bearer {owner_token}"},
+                       json={**ask(staged), "digest": digest})
+  desk.stage, desk.preview, desk.mint, desk.app_id, desk.app_token = stage, preview, mint, app_id, app_token
   return desk
 
 
@@ -690,6 +697,69 @@ def test_the_owners_sheet_mints_the_one_approval_the_send_spends(client, owner_t
   body = {"expected_record": record, "publication_stage": "draft"}
   assert client.post(url, json=body, headers=headers).status_code == 200
   assert published == [record["id"]]
+
+
+def _interrupted_update(pr_update, monkeypatch, phase="armed", action="update_existing"):
+  """The prepared update as a restart leaves it: claimed for sending, its signed attempt at ``phase``."""
+  _commit(pr_update.repo, "README.md", "Docs\n")
+  record = pr_update.stage(pr_update.merge_base)
+  stopped = {**record, "status": "submitting", "submitter": "contribute-update-button"}
+  stopped["personal_submit_input_sha256"] = github_contributions._personal_publication_input_sha256(stopped)
+  path, diff = routes._record_paths(pr_update.app_id, record["id"])
+  _write_contribution(pr_update.app_id, record["id"], stopped, diff.read_text(encoding="utf-8"))
+  if phase:
+    routes._PersonalAttemptOwner(app_id=pr_update.app_id, record_id=record["id"], record_path=path, claimed=stopped,
+                                 action_input={"action": action}).event(phase, {"action": "claim"}, {})
+  sent = []
+  monkeypatch.setattr(routes, "_submit_prepared_pr", lambda candidate, *_a, **kwargs: sent.append(
+    kwargs["prior_attempt_phase"]) or (record["url"], record["number"], {}))
+  monkeypatch.setattr(routes, "_assert_personal_publication_source", lambda *_a, **_k: "exact")
+  monkeypatch.setattr(routes, "_equivalence_source_repo", lambda _r: None)
+  return confirmed_record(pr_update.app_id, record["id"]), sent
+
+
+def test_an_update_a_restart_stopped_is_asked_for_again_and_sent_once(client, pr_update, monkeypatch):
+  record, sent = _interrupted_update(pr_update, monkeypatch)
+  url = f"/api/github/contributions/{pr_update.app_id}/{record['id']}/update-existing"
+  headers, body = {"Authorization": f"Bearer {pr_update.app_token}"}, {"expected_record": record}
+  _refused(client.post(url, json=body, headers=headers))  # the first approval was spent; resuming needs its own
+  sheet = pr_update.preview(record)
+  assert sheet.status_code == 200, sheet.text
+  assert pr_update.mint(record, sheet.json()["digest"]).status_code == 200
+  resumed = client.post(url, json=body, headers=headers)
+  assert resumed.status_code == 200, resumed.text
+  assert sent == ["armed"] and resumed.json()["record"]["status"] == "open"
+  _refused(client.post(url, json=body, headers=headers))
+  assert sent == ["armed"]
+
+
+@pytest.mark.parametrize("phase,action", [(None, None), ("complete", "update_existing"),
+                                          ("armed", "autopilot_update")])
+def test_a_stuck_send_its_route_cannot_resume_is_refused_before_the_owner_is_asked(
+    pr_update, monkeypatch, phase, action):
+  """No receipt, a finished one, or another action's: a tick would be spent on a request that cannot go."""
+  record, _sent = _interrupted_update(pr_update, monkeypatch, phase, action)
+  refused = pr_update.preview(record)
+  assert refused.status_code == 409 and "no confirmed result" in refused.json()["detail"]
+
+
+@pytest.mark.parametrize("phase,said", [("armed", False), ("push_pending", True), ("branch_published", True)])
+def test_a_resumed_send_says_when_part_of_it_may_already_be_public(pr_update, monkeypatch, phase, said):
+  record, _sent = _interrupted_update(pr_update, monkeypatch, phase)
+  sheet = pr_update.preview(record)
+  assert sheet.status_code == 200, sheet.text
+  first = sheet.json()["facts"][0]
+  assert (first["label"] == contribution_owner_grants.RESUMED) is said
+  assert not said or "may already be on GitHub" in first["value"]
+
+
+def test_an_update_being_sent_right_now_is_not_asked_for_again(pr_update, monkeypatch):
+  record, _sent = _interrupted_update(pr_update, monkeypatch)
+  busy = asyncio.Lock()
+  asyncio.run(busy.acquire())
+  monkeypatch.setitem(routes._ready_action_locks, f"{pr_update.app_id}:{record['id']}", busy)
+  refused = pr_update.preview(record)
+  assert refused.status_code == 409 and "being sent right now" in refused.json()["detail"]
 
 
 def test_the_sheet_refuses_a_record_that_is_not_the_ledgers(client, owner_token, lying_record):
