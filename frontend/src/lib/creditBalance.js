@@ -1,0 +1,60 @@
+/**
+ * The owner's one credit balance, from the two services that each know a part.
+ *
+ * The credits service keeps what was bought (`summary`, the wallet read by
+ * useWallet); the model gateway keeps credit that pays for models only, such
+ * as the free trial, and also relays what was bought (`credits`, on the
+ * account's model access). Every screen shows this one figure. The gateway's
+ * own reading comes first: it holds all three parts at one moment, where a
+ * wallet read earlier may still count credits that owed usage has just taken.
+ */
+import { creditsText } from './creditsMoney.js'
+import { creditsSection } from './creditsWallet.js'
+
+/**
+ * `{ micro, freeMicro, freeUntil }`, or null while no part can be read.
+ *
+ * A wallet kept by another operator's credits service cannot pay for Möbius
+ * models, so nothing is added to it: `payouts_url` is present only when the
+ * paired service is Möbius's own.
+ */
+export function creditBalance(summary, credits = null) {
+  const wallet = summary?.mode === 'customer' ? summary : null
+  const elsewhere = wallet !== null && !wallet.payouts_url
+  const models = elsewhere ? null : credits
+  const bought = models?.bought_micro ?? wallet?.balance?.available_micro ?? null
+  if (bought === null) return null
+  const freeMicro = models?.model_only_micro || 0
+  return {
+    micro: Math.max(0, bought + freeMicro - (models?.owed_micro || 0)),
+    freeMicro,
+    freeUntil: freeMicro > 0 ? models.model_only_expires_at : null,
+  }
+}
+
+/** "Includes 2,400 free credits for Möbius models, until 12 January.", or ''. */
+export function freeCreditsNote(balance, locale = undefined) {
+  if (!(balance?.freeMicro > 0)) return ''
+  const until = new Date(balance.freeUntil || '')
+  const date = Number.isNaN(until.getTime())
+    ? '' : `, until ${until.toLocaleDateString(locale, { day: 'numeric', month: 'long' })}`
+  return `Includes ${creditsText(balance.freeMicro).replace(/ credit/, ' free credit')} for Möbius models${date}.`
+}
+
+/**
+ * What the account page's Credits row shows at a glance: the balance, a debt,
+ * or that credits are not connected yet. Null when there is nothing
+ * trustworthy to show (still loading or unreadable).
+ */
+export function balanceGlance(summary, credits = null) {
+  const owed = summary?.mode === 'customer' ? summary.balance?.owed_micro : 0
+  if (owed > 0) return { kind: 'owed', micro: owed }
+  const balance = summary ? creditBalance(summary, credits) : null
+  if (creditsSection(summary) === 'connect' && !(balance?.micro > 0)) return { kind: 'unconnected' }
+  return balance && { kind: 'balance', micro: balance.micro }
+}
+
+/** A model's US-dollar price per million tokens, in the micro units credits are counted in. */
+export function rateMicro(usdPerMillion, usdPerCredit) {
+  return (usdPerMillion / usdPerCredit) * 1_000_000
+}

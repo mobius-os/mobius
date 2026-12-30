@@ -45,6 +45,7 @@ from app.deps import (
   spend_credits_targets,
   stable_creator_can_be_paid,
 )
+from app.providers import mobius_account_changed
 
 router = APIRouter(
   prefix="/api/identity/credits",
@@ -173,7 +174,11 @@ def read_credits_topup(
   _owner: models.Owner = Depends(get_credits_reader),
 ):
   """A purchase's state. Reading it after Stripe's page confirms payment."""
-  return _credits(credits_client.read_topup, topup_id)
+  topup = _credits(credits_client.read_topup, topup_id)
+  if topup.get("status") == "paid":
+    # The credits also pay for Möbius models, whose held balance is now old.
+    mobius_account_changed()
+  return topup
 
 
 @router.get("/transactions")

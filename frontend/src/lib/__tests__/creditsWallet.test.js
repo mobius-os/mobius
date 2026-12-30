@@ -7,18 +7,24 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
-import { creditsMoney } from '../creditsMoney.js'
+import { creditsFigure, creditsMoney, creditsText } from '../creditsMoney.js'
+import { balanceGlance, creditBalance, freeCreditsNote, rateMicro } from '../creditBalance.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
-  earningsMoney, keepQuestion, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsActivity, showsCreditsRow, termsFor,
-  walletGlance,
+  earningsMoney, gatherModelUse, keepQuestion, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsActivity, showsCreditsRow, termsFor,
 } from '../creditsWallet.js'
 
 const SUMMARY = {
   mode: 'customer',
   service_host: 'www.mobius.you',
-  balance: { balance: '2.25', available: '2.25', state: 'healthy', currency: 'gbp' },
+  payouts_url: 'https://www.mobius.you/payouts',
+  balance: { balance: '2.25', available: '2.25', available_micro: 2_250_000, state: 'healthy', currency: 'gbp' },
+}
+// What the model gateway adds: the free trial, and the same bought credits.
+const FREE = {
+  usd_per_credit: 0.5, model_only_micro: 2_400_000, model_only_expires_at: '2027-01-12T12:00:00Z',
+  bought_micro: 2_250_000, owed_micro: 0,
 }
 const TERMS = { currency: 'usd', amounts_cents: [500, 1000], waiver_required: true, stripe_mode: 'test' }
 
@@ -26,10 +32,12 @@ const render = props => renderToStaticMarkup(createElement(WalletSection, {
   summary: SUMMARY, terms: TERMS, ...props,
 }))
 
-test('the wallet balance is the headline and names where it is kept', () => {
-  const html = render({})
-  assert.match(html, /£2\.25 in credits available/)
-  assert.match(html, /Kept by www\.mobius\.you/)
+test('one balance is the headline, and says which part is free and until when', () => {
+  const html = render({ credits: FREE })
+  assert.match(html, /4,650 credits available/)
+  assert.match(html, /Includes 2,400 free credits for Möbius models, until (12 January|January 12)\. Credits you buy never expire\./)
+  assert.doesNotMatch(html, /Kept by|£/)
+  assert.match(render({ summary: { ...SUMMARY, payouts_url: null } }), /Kept by www\.mobius\.you\./)
   // Amounts open under the balance only once Add credits is pressed.
   assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>Add credits/)
   assert.doesNotMatch(html, /\$5/)
@@ -37,12 +45,12 @@ test('the wallet balance is the headline and names where it is kept', () => {
 
 test('the iPhone app shows the wallet without offering credits for sale', () => {
   const html = render({ forSale: false })
-  assert.match(html, /£2\.25 in credits available/)
+  assert.match(html, /2,250 credits available/)
   assert.doesNotMatch(html, /Add credits/)
   const connect = forSale => renderToStaticMarkup(createElement(WalletConnect, { forSale }))
   assert.match(connect(true), /buy credits and/)
   assert.match(connect(false), />Connect credits</)
-  assert.doesNotMatch(connect(false), /buy credits/)
+  assert.doesNotMatch(connect(false), /buy/)
 })
 
 test('adding credits offers the service amounts, the test-mode note and the waiver', () => {
@@ -53,18 +61,19 @@ test('adding credits offers the service amounts, the test-mode note and the waiv
   assert.match(html, /\$10/)
   assert.match(html, /test mode — no real money moves/)
   assert.match(html, /name="waiver"/)
-  assert.match(html, /lose my right to cancel/)
-  assert.match(html, />Buy \$5 of credits</)
+  assert.match(html, /lose the right to cancel any I use/)
+  assert.match(html, /5,000 credits for \$5, paid securely through Stripe/)
+  assert.match(html, />Buy 5,000 credits</)
   assert.match(html, />Cancel</)
 })
 
 test('a paid app run shows in recent activity with who was paid', () => {
   const html = renderToStaticMarkup(createElement(ActivityRow, { when: '15:25', entry: {
-    id: 't1', at: '2026-11-03T15:25:58Z', kind: 'app_call', amount: '-0.50',
+    id: 't1', at: '2026-11-03T15:25:58Z', kind: 'app_call', amount: '-0.50', amount_micro: -500_000,
     description: 'Used ana/prompts/run-659eab7c',
   }, currency: 'gbp' }))
   assert.match(html, /Paid @ana in prompts/)
-  assert.match(html, /−£0\.50/)
+  assert.match(html, /−500 credits/)
   assert.doesNotMatch(html, /wallet-activity__icon--in/)
 })
 
@@ -74,9 +83,9 @@ test('recent activity is a scrolling window of the whole history, grouped by day
   client.setQueryData([ACTIVITY_KEY, 'p1'], {
     pageParams: [null],
     pages: [{ next_cursor: 'c', transactions: [
-      { id: 'a', at: at(10), kind: 'topup', amount: '5.00', description: 'Bought credits' },
-      { id: 'b', at: at(10), kind: 'app_call', amount: '-0.10', description: 'Used ana/prompts/run' },
-      { id: 'c', at: at(9), kind: 'app_call', amount: '-5.00', description: 'Used ana/prompts/run' },
+      { id: 'a', at: at(10), kind: 'topup', amount: '5.00', amount_micro: 5_000_000, description: 'Bought credits' },
+      { id: 'b', at: at(10), kind: 'app_call', amount: '-0.10', amount_micro: -100_000, description: 'Used ana/prompts/run' },
+      { id: 'c', at: at(9), kind: 'app_call', amount: '-5.00', amount_micro: -5_000_000, description: 'Used ana/prompts/run' },
     ] }],
   })
   const window = renderToStaticMarkup(createElement(QueryClientProvider, { client },
@@ -85,7 +94,7 @@ test('recent activity is a scrolling window of the whole history, grouped by day
   assert.equal((window.match(/class="wallet-day__title"/g) || []).length, 2)
   assert.equal((window.match(/<li class="settings-item"/g) || []).length, 3)
   assert.match(window, /wallet-activity__icon--in/)
-  assert.match(window, /\+£5\.00/)
+  assert.match(window, /\+5,000 credits/)
   // More history exists, so the window watches for the end of its scroll.
   assert.match(window, /wallet-activity__sentinel/)
 
@@ -233,16 +242,19 @@ test('the full history groups under day headings, newest first, one group per da
   assert.match(activityTime(at(9, 15), 'en-GB'), /^15:00$/)
 })
 
-test('the account page row shows the spendable balance, a debt, or that credits are not connected', () => {
-  assert.deepEqual(walletGlance(SUMMARY), { kind: 'balance', figure: '£2.25' })
-  assert.deepEqual(walletGlance({
-    ...SUMMARY, balance: { balance: '0.00', available: '0.00', owed_micro: 1_250_000, owed: '1.25', currency: 'gbp' },
-  }), { kind: 'owed', figure: '£1.25' })
-  assert.deepEqual(walletGlance({ mode: 'unpaired', can_pair_with_account: true }), { kind: 'unconnected' })
+test('the account page row shows the one balance, a debt, or that credits are not connected', () => {
+  assert.deepEqual(balanceGlance(SUMMARY, FREE), { kind: 'balance', micro: 4_650_000 })
+  assert.deepEqual(balanceGlance({
+    ...SUMMARY, balance: { available_micro: 0, owed_micro: 1_250_000, currency: 'gbp' },
+  }), { kind: 'owed', micro: 1_250_000 })
+  // Free credits can be used before anything is connected.
+  const unpaired = { mode: 'unpaired', can_pair_with_account: true }
+  assert.deepEqual(balanceGlance(unpaired, { ...FREE, bought_micro: 0 }), { kind: 'balance', micro: 2_400_000 })
+  assert.deepEqual(balanceGlance({ mode: 'unpaired', can_pair_with_account: true }), { kind: 'unconnected' })
   // Nothing trustworthy to show: still loading, unreadable, or no credits here.
-  assert.equal(walletGlance(undefined), null)
-  assert.equal(walletGlance({ mode: 'customer', error: { message: 'Offline' } }), null)
-  assert.equal(walletGlance({ mode: 'unknown' }), null)
+  assert.equal(balanceGlance(undefined), null)
+  assert.equal(balanceGlance({ mode: 'customer', error: { message: 'Offline' } }), null)
+  assert.equal(balanceGlance({ mode: 'unknown' }), null)
 })
 
 test('the account page keeps its Credits row when the wallet could not be read, so the Credits page can say why', () => {
@@ -311,20 +323,20 @@ test('one event is one line of activity, named by what it did to the owner', () 
   const line = (bucket, kind, amount_micro, amount, description = '') => ({ bucket, kind, amount_micro, amount, description })
   const cases = [
     // Kept earnings, a held payment and a paid debt are each written twice.
-    [line('balance', 'kept_as_credits', 8_000_000, '8.00'), 'Kept earnings as credits', '+£8.00', 'in'],
+    [line('balance', 'kept_as_credits', 8_000_000, '8.00'), 'Kept earnings as credits', '+8,000 credits', 'in'],
     [line('earnings', 'kept_as_credits', -8_000_000, '-8.00')],
-    [line('balance', 'dispute_hold', -5_000_000, '-5.00', 'Payment disputed; credits held'), 'Payment disputed; credits held', '−£5.00', 'out'],
+    [line('balance', 'dispute_hold', -5_000_000, '-5.00', 'Payment disputed; credits held'), 'Payment disputed; credits held', '−5,000 credits', 'out'],
     [line('held', 'dispute_hold', 5_000_000, '5.00')],
-    [line('balance', 'dispute_released', 5_000_000, '5.00'), 'Held credits returned', '+£5.00', 'in'],
+    [line('balance', 'dispute_released', 5_000_000, '5.00'), 'Held credits returned', '+5,000 credits', 'in'],
     [line('held', 'dispute_released', -5_000_000, '-5.00')],
-    [line('balance', 'debt_repaid', -1_250_000, '-1.25'), 'Paid toward what you owed', '−£1.25', 'out'],
+    [line('balance', 'debt_repaid', -1_250_000, '-1.25'), 'Paid toward what you owed', '−1,250 credits', 'out'],
     [line('debt', 'debt_repaid', -1_250_000, '-1.25')],
     // A debt is never money coming in, and held credits left when they were held.
-    [line('debt', 'topup_refunded', 1_250_000, '1.25'), 'Owed after a refund or lost dispute', '£1.25', ''],
-    [line('debt', 'refund_failed', -1_250_000, '-1.25'), 'Debt reduced', '£1.25', ''],
-    [line('held', 'dispute_lost', -5_000_000, '-5.00'), 'Dispute lost, held credits taken', '£5.00', ''],
+    [line('debt', 'topup_refunded', 1_250_000, '1.25'), 'Owed after a refund or lost dispute', '1,250 credits', ''],
+    [line('debt', 'refund_failed', -1_250_000, '-1.25'), 'Debt reduced', '1,250 credits', ''],
+    [line('held', 'dispute_lost', -5_000_000, '-5.00'), 'Dispute lost, held credits taken', '5,000 credits', ''],
     [line('earnings', 'sale', 320_000, '0.32', 'Sold ana/prompts/run'), 'Sale in prompts', '+£0.32', 'in'],
-    // Less than a cent is not nothing.
+    // Earnings are money, and less than a cent is not nothing.
     [line('earnings', 'sale', 4_000, '0.00', 'Sold ana/prompts/run'), 'Sale in prompts', '+£0.004', 'in'],
   ]
   for (const [entry, label, text, way] of cases) {
@@ -336,16 +348,16 @@ test('one event is one line of activity, named by what it did to the owner', () 
 })
 
 test('the wallet says what is owed or on hold, why, and what it stops', () => {
-  const wallet = balance => render({ summary: { ...SUMMARY, balance: { balance: '0.00', available: '0.00', currency: 'gbp', ...balance } } })
+  const wallet = balance => render({ summary: { ...SUMMARY, balance: { available_micro: 0, currency: 'gbp', ...balance } } })
   const owed = wallet({ owed_micro: 1_380_000, owed: '1.38', restriction: 'credits are owed' })
-  assert.match(owed, /You owe £1\.38/)
+  assert.match(owed, /You owe 1,380 credits/)
   assert.match(owed, /refunded or disputed after its credits were used/)
   assert.doesNotMatch(owed, /on hold/)
 
   const held = wallet({ held_micro: 20_000_000, held: '20.00', owed_micro: 0, owed: '0.00', restriction: 'disputed' })
-  assert.match(held, /£20\.00 on hold/)
-  assert.match(held, /you can’t pay creators with credits or withdraw/)
-  assert.match(held, /£0\.00 in credits available/)
+  assert.match(held, /20,000 credits on hold/)
+  assert.match(held, /you can’t spend credits you bought or withdraw/)
+  assert.match(held, />0 credits available/)
   // Disputed, but its credits were spent already: nothing is held.
   assert.match(wallet({ held_micro: 0, held: '0.00', restriction: 'disputed' }), /A card payment is disputed/)
 
@@ -357,15 +369,15 @@ test('the wallet says what is owed or on hold, why, and what it stops', () => {
 
 test('keeping earnings never promises that all of it can be spent', () => {
   // A refund after the wallet was read may leave a debt the question can't show.
-  assert.match(keepQuestion('£8.00', ''), /^Turn £8\.00 of earnings into credits\? Anything you owe is paid first, and only what is left /)
-  assert.match(keepQuestion('£8.00', '£1.38'), /Anything you owe \(£1\.38 now\) is paid first/)
+  assert.match(keepQuestion('£8.00', '8,000 credits', ''), /^Turn £8\.00 of earnings into 8,000 credits\? Anything you owe is paid first, and only what is left /)
+  assert.match(keepQuestion('£8.00', '8,000 credits', '£1.38'), /Anything you owe \(£1\.38 now\) is paid first/)
 })
 
 test('buying while owing says the debt comes out first', () => {
   const form = owed => renderToStaticMarkup(createElement(WalletBuyForm, {
     terms: { currency: 'gbp', amounts_cents: [500] }, owed, busy: false, onBuy: () => {}, onCancel: () => {},
   }))
-  assert.match(form('£1.38'), /The £1\.38 you owe comes out of it first\./)
+  assert.match(form('1,380 credits'), /What you owe \(1,380 credits\) is taken from it first\./)
   assert.doesNotMatch(form(''), /owe/)
 })
 
@@ -432,15 +444,19 @@ test('purchase terms show only under the pairing they were read with', () => {
 })
 
 test('the wallet uses shared Settings groups, rows, badges and buttons', () => {
-  const html = render({ summary: { ...SUMMARY, balance: { balance: '0.00', available: '0.00', owed_micro: 1_250_000, owed: '1.25', currency: 'gbp' } } })
+  const html = render({ summary: { ...SUMMARY, balance: { available_micro: 0, owed_micro: 1_250_000, currency: 'gbp' } } })
   for (const className of ['settings-group', 'settings-group__title', 'settings-list',
     'settings-item', 'settings-item__trail', 'settings-badge--warning', 'settings__btn']) {
     assert.ok(html.includes(className), className)
   }
   assert.doesNotMatch(html, /settings__section/)
-  assert.match(html, /Credits wallet/)
-  assert.match(html, /Pays for apps that charge per use/)
-  assert.match(html, /You owe £1\.25</)
+  assert.match(html, /id="settings-credits-title">Balance</)
+  // Bought credits pay for models only where the model gateway says so.
+  assert.match(html, />For apps that charge per use/)
+  const models = /For Möbius models and apps that charge per use/
+  assert.match(render({ summary: { ...SUMMARY, payouts_url: 'https://mobius.example/payouts' }, credits: FREE }), models)
+  assert.doesNotMatch(render({ summary: { ...SUMMARY, payouts_url: null }, credits: FREE }), models)
+  assert.match(html, /You owe 1,250 credits</)
   assert.match(html, /Add credits/)
 })
 
@@ -635,11 +651,61 @@ test('credit amounts read in the service currency and reasons read as sentences'
   assert.equal(sentence(''), '')
 })
 
-test('a credits figure carries the ledger currency, and no figure shows nothing', () => {
+test('an amount of money carries its currency, and no amount shows nothing', () => {
   assert.equal(creditsMoney('12.50', 'gbp'), '£12.50')
   assert.equal(creditsMoney('-3.20', 'usd'), '-$3.20')
   assert.equal(creditsMoney('4', 'chf'), '4 chf')
   assert.equal(creditsMoney('7.10', null), '7.10')
   assert.equal(creditsMoney(undefined, 'gbp'), '')
   assert.equal(creditsMoney('', 'gbp'), '')
+})
+
+test('credits read as whole credits, a price exactly, and what can pay it rounded down', () => {
+  assert.equal(creditsText(1_250_000), '1,250 credits')
+  assert.equal(creditsText(1_000), '1 credit')
+  assert.equal(creditsText(0), '0 credits')
+  assert.equal(creditsText(4_567), '4.57 credits')
+  assert.equal(creditsText(3), '<0.01 credits')
+  assert.equal(creditsFigure(12_500), '13')
+  assert.equal(creditsFigure(12_500, 'price'), '12.5')
+  assert.equal(creditsFigure(3_640_999, 'toSpend'), '3,640')
+  assert.equal(creditsFigure(9_999, 'toSpend'), '9.99')
+  assert.equal(creditsFigure(undefined), '')
+})
+
+test('the one balance adds free credits only to Möbius’s own wallet, and needs a readable part', () => {
+  const micro = (summary, credits) => creditBalance(summary, credits)?.micro ?? null
+  assert.equal(micro(SUMMARY, FREE), 4_650_000)
+  // The wallet's own read failed; the gateway still says what was bought.
+  assert.equal(micro({ ...SUMMARY, balance: null }, FREE), 4_650_000)
+  assert.equal(micro({ ...SUMMARY, balance: null }, { ...FREE, bought_micro: null }), null)
+  assert.equal(micro(null, null), null)
+  // Usage not collected yet is already spent.
+  assert.equal(micro(SUMMARY, { ...FREE, model_only_micro: 0, owed_micro: 250_000 }), 2_000_000)
+  // A wallet read before the gateway took what was owed is out of date.
+  assert.equal(micro(SUMMARY, { ...FREE, bought_micro: 2_000_000, model_only_micro: 0 }), 2_000_000)
+  assert.equal(micro(SUMMARY, { ...FREE, bought_micro: null, model_only_micro: 0 }), 2_250_000)
+  // Another operator's credits do not pay for Möbius models.
+  assert.equal(micro({ ...SUMMARY, payouts_url: null }, FREE), 2_250_000)
+  assert.equal(freeCreditsNote(creditBalance(SUMMARY, FREE), 'en-GB'),
+    'Includes 2,400 free credits for Möbius models, until 12 January.')
+  assert.equal(freeCreditsNote(creditBalance(SUMMARY, null)), '')
+})
+
+test('a model price reads in the credits it takes', () => {
+  assert.equal(creditsFigure(rateMicro(0.15, 0.5)), '300')
+  assert.equal(creditsFigure(rateMicro(0.003, 0.5)), '6')
+  assert.equal(creditsFigure(rateMicro(2, 0.5)), '4,000')
+})
+
+test('a day of model use is one line, where the latest of it was', () => {
+  const use = (id, amount_micro) => ({ id, kind: 'model_funding', description: 'Used Möbius models', amount_micro })
+  const topup = { id: 't', kind: 'topup', amount_micro: 5_000_000 }
+  const day = [use('c', -1_500), topup, use('b', -2_000), use('a', -500)]
+  assert.deepEqual(gatherModelUse(day), [use('c', -4_000), topup])
+  assert.equal(activityLabel(gatherModelUse(day)[0]), 'Used Möbius models')
+  assert.equal(day[0].amount_micro, -1_500)
+  // Credits moved by hand to models, the older way, stay their own line.
+  const moved = { id: 'm', kind: 'model_funding', description: 'Moved to model balance', amount_micro: -5 }
+  assert.deepEqual(gatherModelUse([moved, moved]), [moved, moved])
 })

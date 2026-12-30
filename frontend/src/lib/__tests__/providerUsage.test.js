@@ -263,6 +263,11 @@ test('a credit balance keeps enough precision that a small balance is never show
   assert.equal(formatCreditBalance('0 credits'), '0 credits')
   assert.equal(formatCreditBalance('-0.4 credits'), '-0.4 credits')
   assert.equal(formatCreditBalance('lots'), 'lots')
+  // Möbius credits read as they do on the Credits page.
+  assert.equal(formatCreditBalance('7089.6 credits', 'mobius'), '7,090 credits')
+  assert.equal(formatCreditBalance('0.42 credits', 'mobius'), '0.42 credits')
+  assert.equal(formatCreditBalance('1 credits', 'mobius'), '1 credit')
+  assert.equal(formatCreditBalance('0 credits', 'mobius'), '0 credits')
 })
 
 test('a refused or outdated usage reading is asked for again until a fresh one arrives', () => {

@@ -378,6 +378,11 @@ def test_linked_agent_access_and_trial_activation_are_proxied_without_credential
   from app.routes import identity as identity_routes
   forgotten = []
   monkeypatch.setattr(identity_routes, "mobius_account_changed", lambda: forgotten.append(True))
+
+  async def no_broker(*_args, **_kwargs):
+    raise httpx.ConnectError("no broker")
+
+  monkeypatch.setattr(identity_routes, "runtime_identity_broker_request", no_broker)
   status = client.get("/api/identity/agent", headers=granted)
   assert forgotten == []
   activation = client.post("/api/identity/agent/trial", headers=granted)
@@ -385,8 +390,9 @@ def test_linked_agent_access_and_trial_activation_are_proxied_without_credential
   assert forgotten == [True]
 
   assert status.status_code == activation.status_code == 200
-  assert status.json() == {"agent_access": "available", **remote}
-  assert activation.json() == {"agent_access": "available", **remote}
+  # Models and prices still show while the credit balance cannot be read.
+  answer = {"agent_access": "available", **remote, "credits": None}
+  assert status.json() == activation.json() == answer
   assert seen[0][0:2] == (
     "GET", "https://www.mobius.you/api/account/v1/agent",
   )
@@ -394,6 +400,29 @@ def test_linked_agent_access_and_trial_activation_are_proxied_without_credential
     "POST", "https://www.mobius.you/api/account/v1/agent/trial",
   )
   assert seen[0][2]["Authorization"].startswith("Bearer linked-token-")
+
+
+def test_agent_credits_keeps_only_a_readable_balance():
+  from app.routes.identity import _agent_credits
+
+  credits = {
+    "usd_per_credit": "0.5", "model_only_micro": 2_400_000,
+    "model_only_expires_at": "2027-01-12T09:00:00+00:00",
+    "bought_micro": 5_000_000, "owed_micro": 0,
+  }
+  assert _agent_credits({"credits": {**credits, "route": "hidden"}}) == {
+    **credits, "usd_per_credit": 0.5,
+  }
+  # The credits service was unreachable: the rest still stands.
+  assert _agent_credits({"credits": {**credits, "bought_micro": None}})["bought_micro"] is None
+  for unreadable in (
+    None, [], {"balance": {}}, {"credits": None},
+    {"credits": {**credits, "usd_per_credit": "0"}},
+    {"credits": {**credits, "usd_per_credit": "nan"}},
+    {"credits": {**credits, "model_only_micro": -1}},
+    {"credits": {**credits, "owed_micro": "3"}},
+  ):
+    assert _agent_credits(unreadable) is None
 
 
 @pytest.mark.asyncio

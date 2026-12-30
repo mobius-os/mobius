@@ -16,7 +16,7 @@
 
 import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
-import { creditsMoney, money } from '../../lib/creditsMoney.js'
+import { creditsMoney, creditsText, money } from '../../lib/creditsMoney.js'
 import { amountMoney, earningsMoney, keepQuestion, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
 
 const MICRO_PER_MINOR = 10_000
@@ -333,7 +333,7 @@ export default function EarningsPanel({
         ) : active === 'convert' ? (
           <div className="settings-item settings-item--block" role="group" aria-label="Confirm">
             <p className="settings-item-panel__text">
-              {keepQuestion(confirmedMoney(asking.amount_micro, currency), owed)}
+              {keepQuestion(confirmedMoney(asking.amount_micro, currency), creditsText(asking.amount_micro, 'price'), owed)}
             </p>
             <div className="settings-actions">
               <button type="button" className="settings__btn settings__btn--sm" onClick={keep}>Keep as credits</button>

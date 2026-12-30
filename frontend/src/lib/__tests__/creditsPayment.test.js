@@ -71,13 +71,13 @@ test('Pay waits out the rest of its quiet pause, and stays armed once armed', ()
 test('a credits payment shows the quoted price, not the app ceiling', () => {
   assert.equal(paymentAmount({
     price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
-  }), '£0.40')
+  }), '400')
 })
 
 test('a free action shows its zero price, not the ceiling', () => {
   assert.equal(paymentAmount({
     price_micro: 0, price: '0.00', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
-  }), '£0.00')
+  }), '0')
 })
 
 test('a refused payment tells the owner the server reason', () => {
@@ -172,16 +172,16 @@ test('the Pay sheet says whether the owner can pay, before the service would ref
     restriction: null, currency: 'gbp', handle: 'me' }
   const funds = (fields, asked = payment) => paymentFunds(asked, { ...balance, ...fields })
 
-  assert.deepEqual(funds({}), { blocked: false, canAdd: false, text: 'You have £1.00 to spend.' })
+  assert.deepEqual(funds({}), { blocked: false, canAdd: false, text: 'You have 1,000 credits to spend in apps.' })
   assert.equal(funds({ available_micro: 400_000, available: '0.40' }).blocked, false)
 
   const short = funds({ available_micro: 100_001, available: '0.10' })
   // What is missing rounds up, so buying that much is enough.
-  assert.deepEqual(short, { blocked: true, canAdd: true, text: 'You have £0.10. You need £0.30 more.' })
+  assert.deepEqual(short, { blocked: true, canAdd: true, text: 'You have 100 credits to spend in apps. You need 300 more.' })
 
   const owing = funds({ owed_micro: 1_380_000, owed: '1.38', restriction: 'credits are owed' })
   assert.deepEqual([owing.blocked, owing.canAdd], [true, true])
-  assert.match(owing.text, /^You owe £1\.38 /)
+  assert.match(owing.text, /^You owe 1,380 credits /)
   // The debt may use up what is bought, and a dispute may still stand.
   assert.match(owing.text, /only what is left can pay for this\.$/)
 

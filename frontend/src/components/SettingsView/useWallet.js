@@ -21,6 +21,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
+import { authQueries, settingsQueries } from '../../hooks/queries.js'
 import { mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import { restartHistory } from '../../lib/creditsActivity.js'
 import {
@@ -93,6 +94,8 @@ export function useWallet({ queryClient, active }) {
     // Any summary read, even a superseded one, can settle or reverse a
     // payment without moving the spendable balance. Read history AFTER it.
     if (nextPairing) void restartHistory(queryClient, nextPairing)
+    // The balance shown adds what the model gateway knows, so both are read.
+    void queryClient.invalidateQueries({ queryKey: mobiusAccountQueries.agent.key })
     if (mine !== generation.current) return
     pairing.current = nextPairing
     mobiusAccountQueries.wallet.remember(queryClient, next)
@@ -219,6 +222,11 @@ export function useWallet({ queryClient, active }) {
       // as a slow one. A cancelled checkout charged nothing, so say nothing.
       setNotice(status === 'paid' ? 'paid'
         : status === 'pending' || status === 'needs_review' ? 'late' : null)
+      if (status === 'paid') {
+        // Möbius models can run again: the pickers and their page say so too.
+        void authQueries.provider.statuses.invalidate(queryClient)
+        void settingsQueries.providerUsage.invalidate(queryClient, 'mobius')
+      }
       void load()
     } catch (error) {
       if (!current()) return
@@ -232,7 +240,7 @@ export function useWallet({ queryClient, active }) {
         if (mounted.current) setBusy(false)
       }
     }
-  }, [terms, load])
+  }, [queryClient, terms, load])
 
   const currency = summary?.activityCurrency || terms?.currency
 

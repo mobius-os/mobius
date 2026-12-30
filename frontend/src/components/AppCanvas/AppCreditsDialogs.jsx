@@ -134,7 +134,7 @@ export function AppCreditsPaymentDialog({
           title={notice?.title || (funds.blocked ? 'You can’t pay for this yet' : 'Confirm your purchase')} />
         <div className="canvas-credits__amount">
           <span className="canvas-credits__figure">{figure}</span>
-          <span className="canvas-credits__unit">in credits</span>
+          <span className="canvas-credits__unit">{figure === '1' ? 'credit' : 'credits'}</span>
         </div>
         <ul className="app-consent__list">
           <li className="app-consent__row">
@@ -171,7 +171,7 @@ export function AppCreditsPaymentDialog({
               ? 'An earlier payment may still go through. Cancel stops this retry, not the earlier payment.'
               : !funds.blocked ? 'Nothing is paid until you confirm.'
               : offersCredits && !onAddCredits
-                ? 'Nothing has been paid. Add credits in Möbius, in Settings under Credits, then come back.'
+                ? 'Nothing has been paid. Add credits in Möbius, in Settings under Möbius, then come back.'
               : 'Nothing has been paid.'}</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}
             <div className="app-consent__actions">
@@ -185,7 +185,7 @@ export function AppCreditsPaymentDialog({
                 <Button key={funds.blocked ? 'blocked' : 'pay'} size="lg" className="app-consent__btn"
                   onPointerDown={pay.onPointerDown} onClick={pay.onClick}
                   disabled={busy || funds.blocked} aria-disabled={pay.armed ? undefined : true}>
-                  {busy ? 'Paying…' : `Pay ${figure} in credits`}
+                  {busy ? 'Paying…' : `Pay ${figure} ${figure === '1' ? 'credit' : 'credits'}`}
                 </Button>
               )}
             </div>

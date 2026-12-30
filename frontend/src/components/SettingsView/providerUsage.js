@@ -1,4 +1,5 @@
 /* Pure display helpers for compact provider-plan usage snapshots. */
+import { MICRO_PER_CREDIT, creditsText } from '../../lib/creditsMoney.js'
 import { formatDateTime } from '../../lib/dateTimeFormat.js'
 
 /** A plan label as a page subtitle: "Max plan" → "Max plan", "Pro" → "Pro plan"; empty stays empty. */
@@ -272,8 +273,13 @@ const ROW_USAGE = [
 ]
 
 /** The single usage figure for a provider's top-level Settings row, or null. */
-export function rowUsage(snapshot, now = new Date()) {
+export function rowUsage(snapshot, now = new Date(), provider = '') {
   if (snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows)) return null
+  // One balance to spend, not an allowance that fills: the figure, no bar.
+  if (!snapshot.windows.length && snapshot.credit_balance) {
+    const balance = formatCreditBalance(snapshot.credit_balance, provider)
+    return { kind: 'credits', label: balance, percent: null, summary: `${balance} available` }
+  }
   for (const { kind, label, noun } of ROW_USAGE) {
     const window = snapshot.windows.find(candidate => candidate?.kind === kind)
     const percent = currentUsedPercent(window, now)
@@ -298,12 +304,14 @@ export function rowUsage(snapshot, now = new Date()) {
  * credits from 10 up, one decimal below, and a positive balance never reads as
  * 0 ("<0.1 credits"). Anything unexpected is shown as given.
  */
-export function formatCreditBalance(value) {
+export function formatCreditBalance(value, provider = '') {
   if (typeof value !== 'string' || !value.trim()) return ''
   const match = value.trim().match(/^(-?\d+(?:\.\d+)?)\s*(.*)$/)
   if (!match) return value.trim()
   const amount = Number(match[1])
   if (!Number.isFinite(amount)) return value.trim()
+  // Möbius credits, written as on every other screen.
+  if (provider === 'mobius') return creditsText(Math.round(amount * MICRO_PER_CREDIT))
   const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: Math.abs(amount) < 10 ? 1 : 0 })
   const formatted = amount > 0 && amount < 0.05 ? `<${format.format(0.1)}` : format.format(amount)
   return match[2] ? `${formatted} ${match[2]}` : formatted

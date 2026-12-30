@@ -1,6 +1,6 @@
 /**
- * The credits service's wallet for app purchases, distinct from model credit,
- * on the Credits page. Buying opens under the balance from Add credits, where
+ * The owner's credits on the Credits page: one balance (lib/creditBalance.js)
+ * for Möbius models and for apps that charge. Buying opens under it, where
  * credits are sold (`canBuyCredits`); the history lives in ActivityWindow, last
  * on the page.
  *
@@ -9,17 +9,24 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
-import { creditsMoney, money } from '../../lib/creditsMoney.js'
+import { creditsText, money } from '../../lib/creditsMoney.js'
+import { creditBalance, freeCreditsNote } from '../../lib/creditBalance.js'
 import { activityAmount, activityLabel, canReconnect } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import EarningsPanel from './EarningsPanel.jsx'
 import './WalletSection.css'
 
-const WAIVER = 'I want my credits straight away, and I understand that I lose my right '
-  + 'to cancel once they have been delivered.'
+// The service counts a dollar as a million micro units.
+const MICRO_PER_CENT = 10_000
+
+// Asked only when Stripe's own page does not ask it (`waiver_required`).
+const WAIVER = 'I want my credits now, and understand I lose the right to cancel any I use.'
+
+/* What credits pay for. Only a gateway that takes them for models sends `credits`. */
+const creditsUse = models => (models ? 'For Möbius models and apps that charge per use.' : 'For apps that charge per use.')
 
 export default function WalletSection({
-  summary, terms, busy = false, updating = false, notice = null, refusal = null,
+  summary, credits = null, terms, busy = false, updating = false, notice = null, refusal = null,
   onBuy = () => {}, onReconnect = () => {}, earnings = {}, forSale = canBuyCredits(),
 }) {
   const [buying, setBuying] = useState(false)
@@ -27,6 +34,7 @@ export default function WalletSection({
   // A finished purchase closes the amounts again.
   useEffect(() => { if (notice === 'paid') setBuying(false) }, [notice])
   const balance = summary?.balance
+  const total = creditBalance(summary, credits)
   const owed = balance?.owed_micro > 0
   const held = balance?.held_micro > 0
   const canBuy = forSale && Boolean(balance && terms?.amounts_cents?.length)
@@ -42,21 +50,24 @@ export default function WalletSection({
       <section className="settings-group" aria-labelledby="settings-credits-title">
         <div className="settings-group__head">
           <div className="settings-group__heading">
-            <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
-            <p className="settings-group__desc">Pays for apps that charge per use.</p>
+            <h2 className="settings-group__title" id="settings-credits-title">Balance</h2>
+            <p className="settings-group__desc">{creditsUse(credits && summary?.payouts_url)}</p>
           </div>
         </div>
         <div className="settings-list">
           <div className="settings-item">
             <span className="settings-item__body">
               <span className="settings-item__title settings-item__title--wrap">
-                {balance
-                  ? `${creditsMoney(balance.available, balance.currency)} in credits available`
-                  : 'Balance unavailable'}
+                {total ? `${creditsText(total.micro)} available` : 'Balance unavailable'}
               </span>
               <span className="settings-item__sub settings-item__sub--wrap">
-                {updating ? 'Updating…' : balance
-                  ? `Kept by ${summary.service_host}. Credits never expire.`
+                {updating ? 'Updating…' : total
+                  ? [
+                    freeCreditsNote(total),
+                    // Named only when it is not Möbius's own service.
+                    !summary.payouts_url && `Kept by ${summary.service_host}.`,
+                    'Credits you buy never expire.',
+                  ].filter(Boolean).join(' ')
                   : summary?.error?.message
                     ? `Your balance could not be read just now: ${summary.error.message}`
                     : 'Your balance could not be read just now. Try again in a moment.'}
@@ -78,7 +89,7 @@ export default function WalletSection({
             </span>
           </div>
           {owed && (
-            <WalletBlock badge="Owed" title={`You owe ${creditsMoney(balance.owed, balance.currency)}`}>
+            <WalletBlock badge="Owed" title={`You owe ${creditsText(balance.owed_micro)}`}>
               A card payment was refunded or disputed after its credits were used. The next
               credits you buy or earnings you keep pay this first. While you owe, you can’t
               pay creators with credits.
@@ -86,9 +97,9 @@ export default function WalletSection({
           )}
           {(held || (balance?.restriction && !owed)) && (
             <WalletBlock badge="On hold"
-              title={held ? `${creditsMoney(balance.held, balance.currency)} on hold` : 'A card payment is disputed'}>
+              title={held ? `${creditsText(balance.held_micro)} on hold` : 'A card payment is disputed'}>
               {held && 'One of your card payments is being disputed. These credits come back if the dispute goes your way. '}
-              Until it’s settled you can’t pay creators with credits or withdraw.
+              Until it’s settled you can’t spend credits you bought or withdraw.
             </WalletBlock>
           )}
           {!balance && canReconnect(summary) && (
@@ -100,7 +111,7 @@ export default function WalletSection({
           )}
           {canBuy && buying ? (
             // A choice or waiver for one service never carries over to another.
-            <WalletBuyForm key={terms.pairing} terms={terms} owed={owed ? creditsMoney(balance.owed, balance.currency) : ''} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
+            <WalletBuyForm key={terms.pairing} terms={terms} owed={owed ? creditsText(balance.owed_micro) : ''} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
           ) : null}
         </div>
         {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
@@ -155,21 +166,22 @@ export function ActivityRow({ entry, when, currency }) {
 }
 
 /** Credits for a Möbius launched from mobius.you that is not connected yet. */
-export function WalletConnect({ busy = false, refusal = null, onConnect = () => {}, forSale = canBuyCredits() }) {
+export function WalletConnect({ credits = null, busy = false, refusal = null, onConnect = () => {}, forSale = canBuyCredits() }) {
+  const total = creditBalance(null, credits)
   return (
     <section className="settings-group" aria-labelledby="settings-credits-title">
       <div className="settings-group__head">
         <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
-          <p className="settings-group__desc">Pays for apps that charge per use.</p>
+          <h2 className="settings-group__title" id="settings-credits-title">Balance</h2>
+          <p className="settings-group__desc">{creditsUse(credits)}</p>
         </div>
       </div>
       <div className="settings-list">
         <div className="settings-item">
           <span className="settings-item__body">
-            <span className="settings-item__title">Not connected</span>
+            <span className="settings-item__title">{total?.micro > 0 ? `${creditsText(total.micro)} available` : 'Not connected'}</span>
             <span className="settings-item__sub settings-item__sub--wrap">
-              Connect this Möbius to your mobius.you credits to {forSale && 'buy credits and '}use
+              {freeCreditsNote(total)} Connect this Möbius to your mobius.you credits to {forSale && 'buy credits and '}use
               apps that charge per use.
             </span>
           </span>
@@ -219,9 +231,9 @@ export function WalletBuyForm({ terms, owed = '', busy, onBuy, onCancel }) {
         ))}
       </div>
       <p className="settings-item-panel__text">
-        1 credit = {money(100, terms.currency)}. Paid securely through Stripe
+        {creditsText(chosen * MICRO_PER_CENT)} for {money(chosen, terms.currency)}, paid securely through Stripe
         {terms.stripe_mode === 'test' ? ' (test mode — no real money moves)' : ''}.
-        {owed && ` The ${owed} you owe comes out of it first.`}
+        {owed && ` What you owe (${owed}) is taken from it first.`}
       </p>
       {terms.waiver_required && (
         <label className="credits__waiver settings-item-panel__text">
@@ -236,7 +248,7 @@ export function WalletBuyForm({ terms, owed = '', busy, onBuy, onCancel }) {
       )}
       <div className="settings-actions">
         <button type="submit" className="settings__btn settings__btn--sm" disabled={busy} aria-busy={busy}>
-          {busy ? 'Finish in the Stripe window…' : `Buy ${money(chosen, terms.currency)} of credits`}
+          {busy ? 'Finish in the Stripe window…' : `Buy ${creditsText(chosen * MICRO_PER_CENT)}`}
         </button>
         {!busy && (
           <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={onCancel}>

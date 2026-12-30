@@ -26,6 +26,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -560,9 +561,42 @@ def _first_units(source: dict[str, Any], keys: tuple[str, ...]) -> float | None:
   return None
 
 
+# What Möbius shows as one credit, in micro-credits: $1 buys 1,000 credits.
+# The same step as frontend/src/lib/creditsMoney.js.
+_MICRO_PER_SHOWN_CREDIT = 1_000
+
+
+def _mobius_credit_balance(credits: dict[str, Any]) -> str | None:
+  """Everything the owner's credits can still pay for, as ``"3640.25 credits"``.
+
+  Unrounded: the screens round it as they round every credit amount. None while the credits they bought cannot be read.
+  """
+  parts = [_units(credits.get(name)) for name in (
+    "bought_micro", "model_only_micro", "owed_micro")]
+  if None in parts:
+    return None
+  bought, model_only, owed = parts
+  micro = int(max(0, bought + model_only - owed))
+  return f"{Decimal(micro) / _MICRO_PER_SHOWN_CREDIT:f} credits"
+
+
 def normalize_mobius_usage(payload: Any) -> dict[str, Any]:
-  """Normalize the subscription's API-credit balance into one gauge."""
+  """Normalize the owner's Möbius credit.
+
+  A gateway that reports the one credit balance gives a balance and no gauge:
+  money in a wallet has no "full". An older one's grants fill one gauge.
+  """
   source = payload if isinstance(payload, dict) else {}
+  if isinstance(source.get("credits"), dict):
+    shown = _mobius_credit_balance(source["credits"])
+    return {
+      "state": "ready" if shown is not None else "unavailable",
+      "plan_label": "Möbius",
+      "windows": [],
+      "credit_balance": shown,
+      # Credits can be there and not pay, such as while a payment is disputed.
+      "credit_spendable": bool(_units((source.get("balance") or {}).get("spendable_units"))),
+    }
   balance = source.get("balance")
   balance = balance if isinstance(balance, dict) else source
   plan = source.get("plan")

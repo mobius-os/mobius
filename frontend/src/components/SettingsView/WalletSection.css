@@ -26,6 +26,10 @@
 .credits__waiver input[type="checkbox"] { margin-top: 2px; }
 
 .credits__amounts-row { margin: 4px 0 12px; }
+/* Phones stack a row of buttons; amounts are short enough to pair up. */
+@media (max-width: 480px) {
+  .settings-actions.credits__amounts-row { display: grid; grid-template-columns: 1fr 1fr; }
+}
 
 /* Recent activity: one row per line, direction shown by icon and amount. */
 .wallet-activity { margin: 0; padding: 0; list-style: none; }

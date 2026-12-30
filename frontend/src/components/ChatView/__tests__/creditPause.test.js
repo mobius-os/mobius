@@ -43,6 +43,12 @@ test('in the iPhone app a credits pause does not ask the owner to buy credits', 
   assert.doesNotMatch(copy, /Add credits/)
 })
 
+test('a Möbius credits pause leads to Settings without promising a purchase helps', () => {
+  const copy = creditsCopy('mobius', true)
+  assert.match(copy, /See your credits in Settings, under Möbius, then Resume\./)
+  assert.doesNotMatch(copy, /workspace|Add credits/)
+})
+
 test('live stream and persisted credit blocks have identical informative bodies', () => {
   const payload = streamItemsToAssistantPayload([{ ...creditBlock, seq: 1 }])
   assert.equal(errorCardViewModel(payload.blocks[0]).credits, true)

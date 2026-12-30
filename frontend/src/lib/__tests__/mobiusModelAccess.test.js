@@ -46,6 +46,7 @@ test('unknown fields added by the identity service are ignored at every level', 
     balance: { available_units: 5_000_000 },
     trial: { state: 'active' },
     retention: { notice: available.retention.notice },
+    credits: null,
   })
   assert.deepEqual(parseAgentAccess({ ...signedOut, hint: 'sign in' }), signedOut)
 })
@@ -110,8 +111,33 @@ test('used-up credit is called out instead of showing a zero balance', () => {
     [mobiusAccountQueries.identity.key, linked],
     [mobiusAccountQueries.agent.key, { ...available, trial: { state: 'expired' }, balance: { available_units: 0 } }],
     [['auth', 'providers', 'status'], { mobius: { available: true } }],
-  ])
-  assert.match(html, /No credit/)
+  ], { onOpenCredits: () => {} })
+  assert.match(html, /Out of credits/)
+  // This gateway sends no `credits`: buying some would not run a model.
+  assert.match(html, /Ask your Möbius provider to add more/)
+  assert.doesNotMatch(html, /Add credits|buy more/)
+})
+
+test('models show the one credit balance and their prices in credits, never dollars', () => {
+  const credits = { usd_per_credit: 0.5, model_only_micro: 2_400_000, model_only_expires_at: null, bought_micro: 5_000_000, owed_micro: 0 }
+  const page = (changes, props = {}) => render([
+    [mobiusAccountQueries.identity.key, linked],
+    [mobiusAccountQueries.agent.key, { ...available, credits, ...changes }],
+    [['auth', 'providers', 'status'], { mobius: { available: true } }],
+  ], props)
+  const held = page({}, { onOpenCredits: () => {} })
+  assert.match(held, />7,400 credits</)
+  assert.match(held, /Includes 2,400 free credits for Möbius models\./)
+  assert.match(held, />Add credits<\/button>/)
+  assert.match(page({ trial: { state: 'ready' } }), /Start with 4,000 free credits</)
+  const spent = page({ credits: { ...credits, model_only_micro: 0, bought_micro: 0 } }, { onOpenCredits: () => {} })
+  assert.match(spent, /used all your credits/)
+  assert.match(spent, />Add credits<\/button>/)
+  // Where credits cannot be bought, the page says where they can.
+  const elsewhere = page({ credits: { ...credits, model_only_micro: 0, bought_micro: 0 } })
+  assert.match(elsewhere, /You can buy more from a Möbius started on mobius\.you\./)
+  assert.doesNotMatch(elsewhere, />Add credits</)
+  assert.doesNotMatch(held + spent, /\$/)
 })
 
 test('the picker switch shows provider status, so a change made elsewhere shows here too', () => {

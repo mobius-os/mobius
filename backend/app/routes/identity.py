@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import math
 import re
 import secrets
@@ -46,6 +47,8 @@ from app.runtime_identity import (
   broker_request as runtime_identity_broker_request,
 )
 from app.timeutil import now_naive_utc
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(
   prefix="/api/identity",
@@ -292,6 +295,55 @@ def _agent_contract(payload: object) -> dict:
       "notice": retention["notice"],
     },
   }
+
+
+def _agent_credits(payload: object) -> dict | None:
+  """The one credit balance the model gateway reports, or None.
+
+  A gateway that cannot write amounts in credits sends none; an unreadable
+  block is treated the same way, because the models and prices beside it are
+  still right. Amounts are micro-credits: ``model_only_micro`` pays for
+  models only (the trial), ``bought_micro`` is what the credits service keeps
+  (None while that service cannot be read).
+  """
+  source = payload.get("credits") if isinstance(payload, dict) else None
+  if not isinstance(source, dict):
+    return None
+
+  def amount(name: str) -> int | None:
+    value = source.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+      return None
+    return value if 0 <= value <= 9_007_199_254_740_991 else None
+
+  try:
+    usd_per_credit = float(source.get("usd_per_credit"))
+  except (TypeError, ValueError):
+    return None
+  model_only, owed = amount("model_only_micro"), amount("owed_micro")
+  if (
+    not math.isfinite(usd_per_credit) or usd_per_credit <= 0
+    or model_only is None or owed is None
+  ):
+    return None
+  expires_at = source.get("model_only_expires_at")
+  return {
+    "usd_per_credit": usd_per_credit,
+    "model_only_micro": model_only,
+    "model_only_expires_at": expires_at if isinstance(expires_at, str) else None,
+    "bought_micro": amount("bought_micro"),
+    "owed_micro": owed,
+  }
+
+
+async def _with_agent_credits(remote: dict) -> dict:
+  """Model access with the owner's credit balance, which only the gateway knows."""
+  try:
+    payload = await runtime_identity_broker_request("GET", "/v1/balance", timeout=5.0)
+  except Exception as exc:  # the models and prices still show without it
+    log.warning("Möbius credit balance unavailable: %s", exc)
+    payload = None
+  return {"agent_access": "available", **remote, "credits": _agent_credits(payload)}
 
 
 def _remote_avatar_url(payload: dict | None) -> str | None:
@@ -751,7 +803,7 @@ async def read_agent_access(
       "trial": {},
       "retention": {},
     }
-  return {"agent_access": "available", **remote}
+  return await _with_agent_credits(remote)
 
 
 @router.post(
@@ -769,7 +821,7 @@ async def activate_agent_trial(
     mobius_account_changed()
   if remote is None:
     raise HTTPException(409, "Sign in to activate Möbius model access.")
-  return {"agent_access": "available", **remote}
+  return await _with_agent_credits(remote)
 
 
 @router.patch(

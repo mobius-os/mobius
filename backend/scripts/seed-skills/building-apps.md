@@ -1717,9 +1717,9 @@ service.
 
 An app can charge for one of its actions. The creator publishes the price
 once from their own Möbius with
-`PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`. One credit
-is one unit of the paired ledger's currency (one pound on a `gbp` ledger), and
-1 credit = 1,000,000 micro. Another owner's copy pays for each call from its **own
+`PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`. Amounts are
+millionths of the paired ledger's currency, and 1,000 of them show as one
+credit: 1,000,000 micro is $1, or 1,000 credits. Another owner's copy pays for each call from its **own
 service**, never its frame. Its manifest lists every `"<seller>/<app>"` it pays
 for, which the owner sees at install, and a charge to anything else is refused
 with `seller_not_allowed`: `"permissions": { "spend_credits": ["ana/prompts"] }`.
@@ -1735,9 +1735,9 @@ const res = await fetch(`${process.env.API_BASE_URL}/api/identity/credits/charge
 
 Read the price first (`GET /api/identity/credits/prices/<seller>?app_slug=<app>`;
 `spend_credits` covers this read). Its answer carries `currency`, the paired
-ledger's lowercase ISO code such as `"gbp"`, next to `prices`. Show the price
-to the owner in that currency (400,000 micro on `gbp` is £0.40, never "0.40
-credits" or dollars), and send it as `max_price_micro`; a higher current
+ledger's lowercase ISO code such as `"usd"`, next to `prices`. Show the price
+in credits, as the Pay sheet does (`price_micro / 1000`: 400,000 micro is "400
+credits", never "0.40 credits"), and send it as `max_price_micro`; a higher current
 price refuses with `price_changed`. Reuse one `idempotency_key` per call so a
 retry never pays twice. An upstream 5xx,
 transport failure or unreadable receipt answers 503 `charge_outcome_unknown`:

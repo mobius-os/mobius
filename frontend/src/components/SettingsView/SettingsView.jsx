@@ -38,6 +38,8 @@ import AccountCredits from './AccountCredits.jsx'
 import AgentEditModeRow from './AgentEditModeRow.jsx'
 import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
+import { showsCreditsRow } from '../../lib/creditsWallet.js'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import useHelperAgents from './useHelperAgents.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import CustomizationPage from './CustomizationPage.jsx'
@@ -45,7 +47,7 @@ import ScheduledTasksSummary, { ScheduledTasksPage } from './ScheduledTasks.jsx'
 import { DevicesStatus, DevicesSummary } from './DevicesSummary.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
-import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
+import { mobiusAccountQueries, useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
 import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor, providerSetupTarget } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
@@ -279,9 +281,12 @@ export default function SettingsView({
   const creditsOpen = detailPage === CREDITS_PAGE
   const keysOpen = detailPage === KEYS_PAGE
   const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || scheduledOpen || devicesOpen || sharedMobiusOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
-  // One wallet for the account page's Credits row and the Credits page: read
-  // once per visit, and a checkout keeps being watched across the two pages.
-  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
+  // One wallet for the account page's Credits row, the Credits page and the
+  // Möbius provider page's Add credits: read once per visit, and a checkout
+  // keeps being watched across those pages.
+  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen || detailPage === 'mobius') })
+  // The part of the same balance that only the model gateway knows.
+  const modelCredits = mobiusAccountQueries.agent.useQuery({ enabled: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) }).data?.credits
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
   useEffect(() => {
     if (active) rememberSettingsPage(detailPage)
@@ -903,6 +908,7 @@ export default function SettingsView({
         active={active}
         creditsSummary={wallet.summary || wallet.previous}
         creditsUpdating={!wallet.summary}
+        credits={modelCredits}
         onOpenCredits={showOwnerAccounts ? () => openDetailPage(CREDITS_PAGE) : null}
         onOpenModels={() => openDetailPage('mobius')}
       />
@@ -915,7 +921,7 @@ export default function SettingsView({
         onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
       />
     )
-    detailBody = <AccountCredits wallet={wallet} />
+    detailBody = <AccountCredits wallet={wallet} credits={modelCredits} />
   } else if (keysOpen) {
     subhead = <SettingsSubhead title="Keys" onBack={closeDetailPage} />
     detailBody = (
@@ -1028,7 +1034,8 @@ export default function SettingsView({
           })}
           onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
           helpers={helperAgents.forProvider(selectedProvider)}
-          usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (
+          // Möbius credits show once on this page, in the section below.
+          usage={usageQuery && !(ownerAccountProvider && (!showOwnerAccounts || usageQuery.data?.credit_balance)) ? (
             <ProviderUsage
               id={`provider-usage-${selectedProvider}`}
               snapshot={usageQuery.data}
@@ -1040,7 +1047,10 @@ export default function SettingsView({
             />
           ) : null}
           access={!ownerAccountProvider ? null : showOwnerAccounts ? (
-            <MobiusModelAccess onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
+            <MobiusModelAccess
+              onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
+              onOpenCredits={canBuyCredits() && showsCreditsRow(wallet.summary || wallet.previous) ? () => openDetailPage(CREDITS_PAGE) : null}
+            />
           ) : !configured ? (
             <p className="settings__notice">Möbius models use the owner’s Möbius account, which only the owner can sign in to.</p>
           ) : null}
@@ -1138,7 +1148,7 @@ export default function SettingsView({
                   index={index}
                   priority={index + 1 + appsTriedBefore(row.provider)}
                   models={providerModels(row.provider)}
-                  usage={rowUsage(usageQueries[row.provider]?.data)}
+                  usage={rowUsage(usageQueries[row.provider]?.data, undefined, row.provider)}
                   usagePending={!!usageQueries[row.provider]?.isPending}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={

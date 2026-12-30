@@ -253,7 +253,7 @@ export default function AgentModelList({
             subtitle={!providerConfigured
               ? `${info.label} · Not connected`
               : pid === 'mobius' && mobiusOutOfCredit(statuses?.mobius)
-                ? `${info.label} · No credit`
+                ? `${info.label} · Out of credits`
                 : info.label}
             setup={providerSetup?.(pid, info.label) || null}
             selected={selected}

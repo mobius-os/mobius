@@ -205,6 +205,33 @@ def test_normalize_mobius_usage_reads_api_credit_consumption():
   assert snapshot["credit_balance"] is None
 
 
+@pytest.mark.parametrize("bought, model_only, owed, shown", [
+  (5_000_000, 2_400_000, 0, "7400 credits"),
+  (1_234_566_999, 0, 0, "1234566.999 credits"),
+  (0, 400, 0, "0.4 credits"),
+  (0, 0, 7_000, "0 credits"),
+])
+def test_normalize_mobius_usage_reports_one_credit_balance(bought, model_only, owed, shown):
+  from app.provider_usage import normalize_mobius_usage
+
+  payload = {
+    "balance": {"spendable_units": 9, "grants": [{"original_units": 9, "available_units": 9}]},
+    "credits": {
+      "usd_per_credit": "0.5", "bought_micro": bought,
+      "model_only_micro": model_only, "owed_micro": owed,
+    },
+  }
+  assert normalize_mobius_usage(payload) == {
+    "state": "ready", "plan_label": "Möbius", "windows": [], "credit_balance": shown,
+    "credit_spendable": True,
+  }
+  payload["balance"]["spendable_units"] = 0
+  assert normalize_mobius_usage(payload)["credit_spendable"] is False
+  # What was bought is unknown, so no total is claimed.
+  payload["credits"]["bought_micro"] = None
+  assert normalize_mobius_usage(payload)["state"] == "unavailable"
+
+
 def test_normalize_mobius_usage_keeps_an_exhausted_grant_measurable():
   from app.provider_usage import normalize_mobius_usage
 
