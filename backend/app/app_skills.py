@@ -13,7 +13,6 @@ and recovery then leaves it there, archiving the app's copy.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import json
@@ -418,7 +417,9 @@ async def deactivate_app_skills(app_id: int, *, uninstalled: bool = False) -> li
 
     platform_names = released & {f"{name}.md" for name in skills_mod._seed_names()}
     if platform_names:
-      warnings.extend(await asyncio.to_thread(_seed_platform_skills, platform_names))
+      warnings.extend(
+        await settled.run_settled(_seed_platform_skills, platform_names)
+      )
     # Inside the lock: a stale post-release regen could clobber a concurrent
     # mutation's newer index.
     _regenerate_skills_index(skills_dir)
