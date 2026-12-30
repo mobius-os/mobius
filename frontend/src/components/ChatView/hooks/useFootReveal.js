@@ -201,7 +201,8 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     let pressing = false
     let readerScrolled = false
     // Read together, so no frame pairs one with the other's older value.
-    const measure = () => ({ height: layerTravel(layer, foot), opened: !!foot.querySelector?.(FOOT_OPENED) })
+    // Only what opens in the rows that sink: a queued message opens below them.
+    const measure = () => ({ height: layerTravel(layer, foot), opened: !!layer.querySelector?.(FOOT_OPENED) })
     let size = measure()
     let state = FOOT_REVEAL_SHOWN
     let frame = 0

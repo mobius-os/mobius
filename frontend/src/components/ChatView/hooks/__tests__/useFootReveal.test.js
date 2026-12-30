@@ -286,6 +286,48 @@ test('a composer line keeps hidden rows hidden in the layout that grew it', () =
   })
 })
 
+test('the hook sees which rows are open: a sinking row stays put, a queued message keeps covered rows covered', () => {
+  withWindow(({ flush }) => {
+    const savedObserver = globalThis.ResizeObserver
+    const observers = []
+    globalThis.ResizeObserver = class {
+      constructor(callback) { observers.push(callback) }
+      observe() {}
+      disconnect() {}
+    }
+    // The reader sinks the rows by `sunk` px, then something opens 330px tall: in the rows that sink, or below them.
+    const openAfter = (sunk, inRows) => {
+      observers.length = 0
+      const foot = fakeEl()
+      const layer = fakeEl()
+      let open = false
+      foot.querySelector = () => (open ? {} : null)
+      layer.querySelector = () => (open && inRows ? {} : null)
+      const scroller = fakeScroller({ scrollTop: BOTTOM - 100 })
+      renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+      flush()
+      scroller.emit('wheel')
+      scroller.move(BOTTOM - 100 - sunk)
+      flush()
+      const before = { hide: foot.v('--foot-hide'), inert: layer.inert }
+      open = true
+      foot.offsetHeight += 330
+      if (inRows) layer.offsetHeight += 330
+      for (const callback of observers) callback([])
+      flush()
+      return { before, after: { hide: foot.v('--foot-hide'), inert: layer.inert } }
+    }
+    try {
+      const row = openAfter(10, true)
+      assert.deepEqual(row, { before: { hide: '10px', inert: false }, after: { hide: '10px', inert: false } }, 'the tapped row stays where it was')
+      const queued = openAfter(120, false)
+      assert.deepEqual([queued.before, queued.after.inert], [{ hide: '120px', inert: true }, true], 'rows behind the queue never take focus')
+    } finally {
+      globalThis.ResizeObserver = savedObserver
+    }
+  })
+})
+
 test('opening a command group by tap, click or Enter never moves hidden rows', () => {
   // The tapped header is held still by a scroll repair right after the tap.
   // Counting a tap as scrolling read that repair as the reader's own motion:
