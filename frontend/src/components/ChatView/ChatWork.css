@@ -21,8 +21,9 @@
 }
 
 /* A small muted section label rather than the drawer strip's bold title with
-   its icon. */
-.composer-popover .icon-strip__header { padding-left: 10px; }
+   its icon, 10px in from the menu's edge on desktop too (a multiple of 1px,
+   which desktop density keeps). */
+.composer-popover .icon-strip__header { padding-left: calc(10 * 1px); }
 .composer-popover .composer-popover__artifact-title {
   color: var(--muted);
   font-size: 11px;
