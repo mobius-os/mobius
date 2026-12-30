@@ -220,31 +220,29 @@ test('a glyph larger than its box cannot push the primary action icons off centr
   assert.match(rule, /place-items:\s*center/)
 })
 
-test('transitions into Stop are sequential while Send to Steer stays immediate', () => {
+test('the primary action changes in sequence, and Send to Steer stays an immediate swap', () => {
   const css = stripComments(chatCss)
-  const glyphStackRule = css.match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
-  const staticDirectionalRule = css.match(
-    /\.chat__action-glyphs--send \.chat__action-glyph--send,\s*\.chat__action-glyphs--steer \.chat__action-glyph--steer\s*\{[^}]*\}/,
-  )?.[0] || ''
-  const outgoingStopRule = css.match(
-    /\.chat__action-glyphs--stop :is\(\.chat__action-glyph--send, \.chat__action-glyph--steer\)\s*\{[^}]*\}/,
-  )?.[0] || ''
-  const visibleStopRule = css.match(
+  const motion = css.match(/@media \(prefers-reduced-motion: no-preference\) \{\s*\.chat__action-disc \{[\s\S]*?\n\}/)?.[0] || ''
+  const still = css.replace(motion, '')
+  const visibleStopRule = motion.match(
     /\.chat__action-glyphs--stop \.chat__action-glyph--stop\s*\{[^}]*\}/,
   )?.[0] || ''
+  const visibleDiscRule = motion.match(
+    /:is\(\.chat__action-glyphs--send, \.chat__action-glyphs--steer\) \.chat__action-disc\s*\{[^}]*\}/,
+  )?.[0] || ''
 
-  assert.match(glyphStackRule, /--stop-handoff:\s*0\.1s/,
-    'one timing value should own both halves of the sequential handoff')
-  assert.doesNotMatch(staticDirectionalRule, /transition:/,
-    'Send to Steer should retain its existing immediate icon swap')
-  assert.match(outgoingStopRule, /opacity var\(--stop-handoff\) ease-in/,
-    'the directional glyph should leave before Stop appears')
+  assert.match(motion, /\.chat__action-disc \{[^}]*opacity var\(--stop-handoff\) ease-in,/,
+    'the disc and its glyph leave together')
   assert.match(visibleStopRule, /opacity 0\.12s ease-out var\(--stop-handoff\)/,
-    'Stop should wait for the directional glyph to finish before appearing')
-  assert.match(visibleStopRule, /opacity:\s*1/)
-  assert.match(css,
-    /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.chat__action-glyphs--stop \.chat__action-glyph\s*\{\s*transition:\s*none/,
-    'reduced-motion users should skip the staged handoff')
+    'Stop waits for the disc to finish before appearing')
+  assert.match(motion, /\.chat__action-glyph--stop \{[^}]*opacity var\(--send-handoff\) ease-in,/)
+  assert.match(visibleDiscRule, /opacity 0\.12s ease-out var\(--send-handoff\)/,
+    'Send waits for Stop to finish before appearing')
+  assert.match(still, /\.chat__action-glyphs--steer \.chat__action-glyph--send \{ opacity: 0; \}/)
+  assert.doesNotMatch(motion, /glyphs--steer \.chat__action-glyph/,
+    'Send to Steer swaps the glyph at once inside the shared disc')
+  assert.doesNotMatch(still, /handoff\)/,
+    'reduced-motion users skip the staged handoff')
 })
 
 test('queued row actions are compact and evenly spaced in send · edit · cancel order', () => {
