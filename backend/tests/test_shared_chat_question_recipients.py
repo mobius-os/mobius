@@ -249,10 +249,10 @@ WAITING = {"kind": "owner_input", "reason": "saved_card"}
 
 def test_a_goal_says_whose_answer_it_waits_for(client, auth, guest, bob, waiting):  # noqa: F811
   chat_id = waiting(("tone", "@alice"), ("place", "@bob"), ("size", "anyone"))
-  # Whoever looks may answer one of them.
+  # The owner may answer one of them.
   assert _handoff(chat_id) == WAITING
   assert answer(client, guest["headers"], chat_id, item("size", text="Short")).status_code == 202
-  # Every viewer is served this: no member ids, and the Goal still waits.
+  # Without member ids, and the Goal still waits.
   assert _handoff(chat_id) == {**WAITING, "waiting_for": [ALICE, {"role": "guest", "handle": "@bob"}]}
   assert guest["member"] not in str(_handoff(chat_id))
 
@@ -284,19 +284,137 @@ def test_the_agent_goes_on_when_nobody_is_left_to_answer(  # noqa: F811
   assert _settled(chat_id, "tone")["reason"] == reason
 
 
-@pytest.mark.parametrize("questions, goal_status, running", [
-  ((("tone", "@alice"), ("size", "anyone")), "open", False),  # someone can still answer the other
-  ((("tone", "@alice"),), "stopped", False),  # paused on purpose
-  ((("tone", "@alice"),), "open", True),  # the turn settles the Goal as it ends
-  ((("tone", "anyone"),), "open", False),  # nothing closed
+@pytest.mark.parametrize("questions, goal_status", [
+  ((("tone", "@alice"), ("size", "anyone")), "open"),  # someone can still answer the other
+  ((("tone", "@alice"),), "stopped"),  # paused on purpose
+  ((("tone", "anyone"),), "open"),  # nothing closed
 ])
-def test_a_goal_with_another_next_step_is_left_alone(  # noqa: F811
-  client, auth, guest, waiting, started, monkeypatch, questions, goal_status, running,
-):
+def test_a_goal_with_another_next_step_is_left_alone(client, auth, guest, waiting, started, questions, goal_status):  # noqa: F811
   chat_id = waiting(*questions, goal_status=goal_status)
-  monkeypatch.setattr("app.chat.is_chat_running", lambda _id: running)
   _goes(client, auth, chat_id, guest, "is removed")
+  assert started == [] and _queued(chat_id) == []
+
+
+def _queued(chat_id):
+  with SessionLocal() as session:
+    return [row.get("continuation_reason") for row in session.get(models.Chat, chat_id).pending_messages or []]
+
+
+@pytest.fixture
+def leaves_during(client, auth, guest, monkeypatch):  # noqa: F811
+  """@alice goes while the turn ``run_id`` runs, then it ends; ``meanwhile``
+  is what else happens before that. Returns the turn that follows it."""
+  def end(chat_id, run_id, meanwhile=lambda: None):
+    monkeypatch.setattr("app.chat.is_chat_running", lambda _id: True)
+    _goes(client, auth, chat_id, guest, "leaves")
+    assert _queued(chat_id) == ["question_closed"]
+    meanwhile()
+    following = []
+    asyncio.run(complete_turn(chat_id, monkeypatch, run_id, "Done.", schedule=lambda **turn: following.append(turn)))
+    assert _queued(chat_id) == []
+    return following
+  return end
+
+
+def test_the_agent_goes_on_after_answering_someone_else(db, guest, waiting, started, leaves_during):  # noqa: F811
+  """An ordinary message is being answered when the only one who could move the Goal goes."""
+  chat_id = waiting(("tone", "@alice"))
+  start_run(db, chat_id, "unrelated", "What is the weather?")
+  assert db.get(models.ChatRun, "unrelated").goal_id is None
+  [following] = leaves_during(chat_id, "unrelated")
   assert started == []
+  assert following["next_user"]["continuation_reason"] == "question_closed"
+  assert "tone: @alice left this chat" in following["next_user"]["content"]
+  db.expire_all()
+  run = db.get(models.ChatRun, following["run_token"])
+  assert (run.goal_id, run.status, run.root_run_id) == ("goal-page", "running", "goal-run")
+
+
+def test_the_goals_own_turn_is_told_right_after_it(db, guest, waiting, leaves_during):  # noqa: F811
+  chat_id = waiting(("tone", "@alice"))
+  start_run(db, chat_id, "goal-again", "What else do you need?")
+  run = db.get(models.ChatRun, "goal-again")
+  run.goal_id, run.goal_objective, run.provider_execution_admitted = "goal-page", "Finish the page", True
+  db.commit()
+  [following] = leaves_during(chat_id, "goal-again")
+  assert following["next_user"]["continuation_reason"] == "question_closed"
+
+
+def test_a_paused_chat_keeps_it_until_it_goes_on(client, auth, db, guest, waiting, started, monkeypatch):  # noqa: F811
+  chat_id = waiting(("tone", "@alice"))
+  monkeypatch.setattr("app.chat.programmatic_start_blocker", lambda *_a, **_k: "provider_park")
+  _goes(client, auth, chat_id, guest, "leaves")
+  assert started == [] and _queued(chat_id) == ["question_closed"]
+
+
+@pytest.mark.parametrize("what", ["asks everyone", "finishes the Goal"])
+def test_nothing_follows_when_the_goal_was_taken_up_meanwhile(db, guest, waiting, leaves_during, what):  # noqa: F811
+  chat_id = waiting(("tone", "@alice"))
+  start_run(db, chat_id, "unrelated", "What is the weather?")
+
+  def meanwhile():
+    with SessionLocal() as session:
+      if what == "asks everyone":
+        requests.record_request(session, chat_id=chat_id, run_id="goal-run", goal_id="goal-page", key="size",
+                                spec={"prompt": "How long?", "for": "anyone"})
+        request = session.query(models.OwnerInputRequest).filter_by(key="size").one()
+        request.shown_revision = request.revision
+      else:
+        session.get(models.ChatGoal, "goal-page").status = "completed"
+      session.commit()
+
+  assert leaves_during(chat_id, "unrelated", meanwhile) == []
+
+
+@pytest.fixture
+def plain_question(chat, db, monkeypatch, guest):  # noqa: F811
+  """The chat's turn, without a Goal, asked @alice something and ended."""
+  chat_id = chat.id
+  start_run(db, chat_id, "asking")
+  db.get(models.ChatRun, "asking").provider_execution_admitted = True
+  db.commit()
+
+  def end(*others):
+    for key, person in (("tone", "@alice"), *others):
+      requests.record_request(db, chat_id=chat_id, run_id="asking", goal_id=None, key=key,
+                              spec={"prompt": f"What about the {key}?", "for": person})
+    asyncio.run(complete_turn(chat_id, monkeypatch, "asking", "Over to you."))
+    db.expire_all()
+    return chat_id
+  return end
+
+
+def test_work_without_a_goal_goes_on_too(client, auth, db, guest, plain_question, started, monkeypatch):  # noqa: F811
+  chat_id = plain_question()
+  # A Goal the chat has had since is not what the question was for.
+  start_run(db, chat_id, "goal-run", "Finish the page")
+  db.get(models.ChatRun, "goal-run").goal_id = "goal-page"
+  db.add(models.ChatGoal(id="goal-page", chat_id=chat_id, objective="Finish the page", status="open", revision=1,
+                         plan_json={"version": 1, "tasks": []}))
+  db.commit()
+  asyncio.run(complete_turn(chat_id, monkeypatch, "goal-run", "Working on it."))
+  _goes(client, auth, chat_id, guest, "leaves")
+  assert started == [chat_id]
+  db.expire_all()
+  told = list(transcript_rows.history(db.get(models.Chat, chat_id)))[-1]
+  assert told["continuation_reason"] == "question_closed" and "tone: @alice left this chat" in told["content"]
+  run = db.query(models.ChatRun).filter_by(chat_id=chat_id).order_by(models.ChatRun.started_at.desc()).first()
+  assert run.id not in ("asking", "goal-run") and run.goal_id is None
+
+
+def test_work_without_a_goal_goes_on_after_the_running_turn(db, guest, plain_question, started, leaves_during):  # noqa: F811
+  chat_id = plain_question()
+  start_run(db, chat_id, "unrelated", "What is the weather?")
+  [following] = leaves_during(chat_id, "unrelated")
+  db.expire_all()
+  run = db.get(models.ChatRun, following["run_token"])
+  assert started == [] and (run.goal_id, run.root_run_id) == (None, "asking")
+
+
+def test_work_without_a_goal_waits_for_its_other_question(client, auth, guest, plain_question, started):  # noqa: F811
+  chat_id = plain_question(("size", "anyone"))
+  _goes(client, auth, chat_id, guest, "leaves")
+  assert started == [] and _queued(chat_id) == []
 
 
 @pytest.mark.parametrize("op", ["add", "update"])

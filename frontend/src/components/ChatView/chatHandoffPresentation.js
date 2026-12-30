@@ -39,13 +39,13 @@ export function goalContinuationHandoff(goal, {
   }
 }
 
-export function currentChatAnnouncement({ turnActive, hasPendingQuestion, chatHandoff, goal, recoveryStatus, hasAnswer, viewer }) {
+export function currentChatAnnouncement({ turnActive, hasPendingQuestion, chatHandoff, goal, recoveryStatus, hasAnswer }) {
   if (hasPendingQuestion || chatHandoff === 'owner_input') return 'Waiting for you. Answer the saved card to continue.'
   if (turnActive || chatHandoff === 'working') return 'Assistant is working.'
   if (chatHandoff === 'automatic') return 'Waiting. This chat will continue automatically.'
   if (recoveryStatus) return recoveryStatus
   if (goal?.status === 'paused' && goal.pause_reason === 'deferred') return 'On hold. Continue this work whenever you choose.'
-  if (goal?.status === 'paused') return `${goalStatusLabel(goal, viewer)}.${goal.handoff?.kind === 'owner_input' ? '' : ' Resume is available.'}`
+  if (goal?.status === 'paused') return `${goalStatusLabel(goal)}.${goal.handoff?.kind === 'owner_input' ? '' : ' Resume is available.'}`
   // Terminal Goal outcomes belong to their transcript receipt, not the next request.
   return hasAnswer ? 'Response ready.' : ''
 }

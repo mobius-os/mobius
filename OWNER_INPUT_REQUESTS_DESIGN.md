@@ -115,15 +115,18 @@ member id), so someone invited again later under the same handle is not them.
   to press (`WAITING`), and the record an answer leaves says who gave it.
 - **Attention follows it.** A question for a guest neither marks the chat as
   needing the owner nor notifies them. It still fences what it `blocks`, and a
-  Goal waiting on named people only says so (`waiting_for` on its handoff):
-  "Waiting for @alice", or "Waiting for you" to @alice.
+  Goal waiting on named people only tells the owner so (`waiting_for` on its
+  handoff): "Waiting for @alice". Guests are not sent the Goal.
 - **It never outlives the person.** Their leaving or being removed withdraws
   the questions only they could answer, with that reason, in the same commit,
   and a request naming them is refused when they went before it was written.
   Access that merely ran out does not: they can be let back in as themselves.
-- **A Goal that waited on nothing else goes on.** An answer starts the turn
-  that uses it, so the withdrawal starts one too
-  (`owner_input.continue_without_answer`), told which question closed and why.
+- **Work that waited on nothing else goes on.** An answer starts the turn that
+  uses it, so the withdrawal starts one too, for the Goal or the plain work
+  that asked (`owner_input.continue_without_answer`), told which question
+  closed and why. While a turn runs or the chat is held, it waits in the queue
+  as an answer does, and is dropped there when that work has ended or something
+  else moves it by then (`closed_question_blocker`).
 - **Words typed for it are kept.** When the agent gives a question to someone
   else, what this person had typed or attached moves to their message box, as
   for a question that closed.

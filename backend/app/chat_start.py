@@ -109,7 +109,7 @@ async def start_programmatic_chat_turn(
     if source_work_id is not None:
       user_msg["source_work_id"] = source_work_id
     from app.continuations import PEER_MESSAGE_WAKE_KIND
-    if goal_id is not None or message_kind == PEER_MESSAGE_WAKE_KIND:
+    if goal_id is not None or continuation_reason is not None or message_kind == PEER_MESSAGE_WAKE_KIND:
       # Capture ownership before the referenced physical source can rebind.
       user_msg["goal_id"] = goal_id
     result = await await_ack(get_writer().submit(StartTurn(

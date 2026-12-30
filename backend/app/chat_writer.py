@@ -5926,12 +5926,14 @@ class ChatWriterActor:
     held_results = holds_background_results(db, cmd.chat_id)
     from app.agent_coordination import without_carriers_kept_from_room
     from app.chat_shares import may_still_run
+    from app.owner_input import closed_question_blocker
     runnable = [
       row for row in without_carriers_kept_from_room(db, cmd.chat_id, pending)
       if row.get("delivery_status") != "rejected"
       if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)
       if not dependency_result_message_blocker(db, cmd.chat_id, row)
+      if not closed_question_blocker(db, cmd.chat_id, row)
       # A removed guest's row never runs, even before `drop_queued` takes it.
       if may_still_run(db, chat, row)
       if not goal_clear_requested(str(row.get("content") or ""))

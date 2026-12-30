@@ -388,8 +388,8 @@ def may_answer(row: models.OwnerInputRequest, *, owner: bool, author: dict | Non
 def stage_member_gone(db: Session, member: models.ChatShareMember) -> list[str]:
   """Close the open questions only this person could answer, in the commit
   that ends their access: nobody else may, so they would stay open for good.
-  Returns their ids; once committed, a Goal that waited on nothing else goes
-  on without them (`owner_input.continue_without_answer`).
+  Returns their ids; once committed, work that waited on nothing else goes on
+  without them (`owner_input.continue_without_answer`).
 
   The end of their access is written first. From then on nobody else can
   commit, so no question is addressed to them after these are read
@@ -1842,8 +1842,8 @@ def goal_waiting_presentation(db: Session, chat_id: str, goal_id: str) -> dict[s
   ``{"muted": True}`` when the owner muted every one: it still waits on them,
   but its label says so quietly. ``{"waiting_for": [...]}``, people as `_entry`
   serves them, when each one left is for someone by name in a shared chat, so
-  a viewer who is none of them is not told that it waits for them. Otherwise
-  empty: whoever looks may answer. Muting is the owner's, so it never quiets a
+  an owner who is none of them is not told that it waits for them. Otherwise
+  empty: the owner may answer. Muting is the owner's, so it never quiets a
   question for a guest.
   """
   rows = _goal_waiting_rows(db, chat_id, goal_id)

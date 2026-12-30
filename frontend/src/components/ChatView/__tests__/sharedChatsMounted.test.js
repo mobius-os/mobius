@@ -702,17 +702,13 @@ test('words typed for a question that goes to someone else move to the message b
   } finally { await context.close() }
 })
 
-test('a Goal says whose answer it waits for, to each person', { skip }, async () => {
-  for (const [query, name, label] of [
-    ['chat=trip&asks=open&goal=1', 'owner', 'Goal · Waiting for @alice'], ['as=guest&asks=open&goal=1', 'guest', 'Goal · Waiting for you'],
-  ]) {
-    const { context, page, errors } = await open(query)
-    try {
-      await page.locator('.chat__progress-rail', { hasText: label }).waitFor({ timeout: 60000 })
-      await shot(page, `goal-426-${name}`)
-      assert.deepEqual(errors, [])
-    } finally { await context.close() }
-  }
+test('a Goal says whose answer it waits for', { skip }, async () => {
+  const { context, page, errors } = await open('chat=trip&asks=open&goal=1')
+  try {
+    await page.locator('.chat__progress-rail', { hasText: 'Goal · Waiting for @alice' }).waitFor({ timeout: 60000 })
+    await shot(page, 'goal-426-owner')
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
 })
 
 test('an answer says who gave it, to everyone in the chat', { skip }, async () => {
