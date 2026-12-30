@@ -586,8 +586,8 @@
    less the 2px top and bottom gutters is 10px across and 8px down, so the
    rim and the pigment are one rounded shape without a second contour. */
 .drawer__item:is(.drawer__item--active, [data-menu-open]):not(.drawer__row--project-owned > .drawer__item)::before,
-.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open]))::before,
-.drawer__item.drawer__item--editing:has(> .drawer__chat-rename:focus)::before {
+.drawer__item.drawer__item--editing:has(> .drawer__chat-rename:focus)::before,
+.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open]))::before {
   content: "";
   position: absolute;
   inset: 0;
