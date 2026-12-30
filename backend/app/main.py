@@ -709,6 +709,12 @@ _SECURITY_HEADERS = [
 ]
 _SECURITY_HEADER_NAMES = frozenset(name for name, _ in _SECURITY_HEADERS)
 _X_FRAME_OPTIONS = b"x-frame-options"
+# Only the app's own document may keep the screen on. A page it nests from a URL
+# has no script of ours to release the lock while the shell hides the app.
+_APP_FRAME_SECURITY_HEADERS = [
+  (name, value + b", screen-wake-lock=(self)" if name == b"permissions-policy" else value)
+  for name, value in _SECURITY_HEADERS
+]
 _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
@@ -871,7 +877,7 @@ class _SecurityHeadersMiddleware:
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
     service_surface = _is_public_service_surface(scope)
-    response_headers = list(_SECURITY_HEADERS)
+    response_headers = list(_APP_FRAME_SECURITY_HEADERS if app_frame else _SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
     if opaque_static_embed or chat_embed or service_surface:
       response_headers = [

@@ -709,7 +709,8 @@ is lost; a finished recording always ends within 60 seconds. The app can keep
 the live sound it receives, so the declared duration, shown to the owner at
 review, is what limits how much it hears per session. A visible app can hold a
 screen wake lock meanwhile (`navigator.wakeLock.request('screen')`); hiding the
-app releases it, and the app asks again when it is shown.
+app releases it, and the app asks again when it is shown. Request it from the
+app's own page: Chrome and Edge refuse it to a page the app nests.
 
 Camera recording uses the same session API:
 
