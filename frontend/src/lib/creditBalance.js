@@ -42,6 +42,11 @@ export function creditBalance(summary, credits = null) {
   }
 }
 
+/** What can pay for Möbius models now: without bought credits that cannot be spent. */
+export function modelBalance(credits) {
+  return creditBalance(null, credits?.bought_unusable ? { ...credits, bought_micro: 0 } : credits)
+}
+
 /** "Includes 2,400 free credits for Möbius models, until 12 January.", or ''. */
 export function freeCreditsNote(balance, locale = undefined) {
   if (!(balance?.freeMicro > 0)) return ''

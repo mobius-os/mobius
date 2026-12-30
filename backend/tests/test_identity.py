@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from urllib.parse import parse_qs, urlparse
 
 from app import models
+from app.auth import create_app_token
 from app.database import SessionLocal
 from test_app_fixtures import create_local_app
 
@@ -406,6 +407,65 @@ def test_linked_agent_access_and_trial_activation_are_proxied_without_credential
   assert seen[0][2]["Authorization"].startswith("Bearer linked-token-")
 
 
+def test_model_access_shows_the_credit_balance_only_with_the_credits_grant(
+  client, auth, account_service, monkeypatch,
+):
+  from app import app_consent
+  from app.routes import identity as identity_routes
+
+  identity_only = _link_account(client, auth)
+  account_service(lambda *_args, **_kwargs: (200, {
+    "models": [{
+      "id": "evolve", "name": "Evolve",
+      "pricing": {"input": 0.3, "cached_input": 0.01, "output": 1.2},
+    }],
+    "balance": {"available_units": 0, "available_usd": "0.000000"},
+    "trial": {"state": "active"},
+    "retention": {"policy": "local-testing-v1", "notice": "Test conversations are stored privately for testing."},
+  }))
+  asked = []
+
+  async def broker(_method, path, **_kwargs):
+    asked.append(path)
+    return {"credits": {
+      "usd_per_credit": "0.5", "model_only_micro": 0, "model_only_expires_at": None,
+      "bought_micro": 5_000_000, "owed_micro": 0,
+    }}
+
+  monkeypatch.setattr(identity_routes, "runtime_identity_broker_request", broker)
+
+  def shown(headers):
+    answers = [
+      client.get("/api/identity/agent", headers=headers),
+      client.post("/api/identity/agent/trial", headers=headers),
+    ]
+    assert [answer.status_code for answer in answers] == [200, 200], [a.text for a in answers]
+    credits = [answer.json()["credits"] for answer in answers]
+    assert credits[0] == credits[1]
+    return credits[0]
+
+  assert shown(identity_only) is None
+  assert asked == []
+  assert shown(auth)["bought_micro"] == 5_000_000
+
+  # The credits grant counts only once a Store app's owner accepted it.
+  with SessionLocal() as session:
+    app = session.query(models.App).filter(models.App.name == "identity-test").one()
+    app.capability_contract = {
+      "schema": 1, "data": {"identity_manage": True, "credits_manage": True}}
+    session.commit()
+  assert shown(identity_only) is None
+  with SessionLocal() as session:
+    app = session.query(models.App).filter(models.App.name == "identity-test").one()
+    app.manifest_url = "https://store.example/identity-test/mobius.json"
+    assert app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
+    session.commit()
+    owner = session.query(models.Owner).one()
+    token = create_app_token(app.id, owner.username, owner.token_epoch, app.token_nonce,
+                             consent=app_consent.session_id(app))
+  assert shown({"Authorization": f"Bearer {token}"})["bought_micro"] == 5_000_000
+
+
 def test_agent_credits_keeps_only_a_readable_balance():
   from app.routes.identity import _agent_credits
 
@@ -415,8 +475,11 @@ def test_agent_credits_keeps_only_a_readable_balance():
     "bought_micro": 5_000_000, "owed_micro": 0,
   }
   assert _agent_credits({"credits": {**credits, "route": "hidden"}}) == {
-    **credits, "usd_per_credit": 0.5,
+    **credits, "usd_per_credit": 0.5, "bought_unusable": False,
   }
+  # Only the free credit pays for models: a payment is disputed.
+  held = {"available_units": 1_200_000, "debt_units": 0, "spendable_units": 1_200_000}
+  assert _agent_credits({"credits": credits, "balance": held})["bought_unusable"] is True
   # The credits service was unreachable: the rest still stands.
   assert _agent_credits({"credits": {**credits, "bought_micro": None}})["bought_micro"] is None
   for unreadable in (

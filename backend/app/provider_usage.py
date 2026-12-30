@@ -566,16 +566,33 @@ def _first_units(source: dict[str, Any], keys: tuple[str, ...]) -> float | None:
 _MICRO_PER_SHOWN_CREDIT = 1_000
 
 
-def _mobius_credit_balance(credits: dict[str, Any]) -> str | None:
+def bought_credits_unusable(payload: dict[str, Any]) -> bool:
+  """Whether the owner has bought credits that cannot pay for models now, such
+  as while a card payment is disputed: the gateway then counts none of them in
+  ``spendable_units``, only what it holds itself.
+  """
+  credits, balance = payload.get("credits"), payload.get("balance")
+  if not isinstance(credits, dict) or not isinstance(balance, dict):
+    return False
+  spendable, available = (
+    _units(balance.get(name)) for name in ("spendable_units", "available_units"))
+  if spendable is None or available is None or not _units(credits.get("bought_micro")):
+    return False
+  return spendable <= max(0, available - (_units(balance.get("debt_units")) or 0))
+
+
+def _mobius_credit_balance(payload: dict[str, Any]) -> str | None:
   """Everything the owner's credits can still pay for, as ``"3640.25 credits"``.
 
   Unrounded: the screens round it as they round every credit amount. None while the credits they bought cannot be read.
   """
-  parts = [_units(credits.get(name)) for name in (
+  parts = [_units(payload["credits"].get(name)) for name in (
     "bought_micro", "model_only_micro", "owed_micro")]
   if None in parts:
     return None
   bought, model_only, owed = parts
+  if bought_credits_unusable(payload):
+    bought = 0
   micro = int(max(0, bought + model_only - owed))
   return f"{Decimal(micro) / _MICRO_PER_SHOWN_CREDIT:f} credits"
 
@@ -588,7 +605,7 @@ def normalize_mobius_usage(payload: Any) -> dict[str, Any]:
   """
   source = payload if isinstance(payload, dict) else {}
   if isinstance(source.get("credits"), dict):
-    shown = _mobius_credit_balance(source["credits"])
+    shown = _mobius_credit_balance(source)
     return {
       "state": "ready" if shown is not None else "unavailable",
       "plan_label": "Möbius",

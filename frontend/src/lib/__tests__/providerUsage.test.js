@@ -17,6 +17,7 @@ import {
   formatTrialTimeLeft,
   formatUsageReset,
   formatUsageObservedAt,
+  rowUsage,
   visibleUsageWindows,
 } from '../../components/SettingsView/providerUsage.js'
 
@@ -286,6 +287,11 @@ test('the chat menu names the Möbius credits left, and only an unread balance i
   assert.equal(held.providerUsage.allowanceSummary, '7,400 credits')
   assert.match(held.ariaLabel, /^Chat options\. 7,400 credits · /)
   assert.match(menu({ state: 'unavailable', windows: [], credit_balance: null }).ariaLabel, /Möbius usage: unknown/)
+
+  // An old reading says so, here and on the Settings row.
+  const old = { state: 'ready', stale: true, windows: [], credit_balance: '7400 credits' }
+  assert.equal(menu(old).providerUsage.allowanceSummary, '7,400 credits · last available')
+  assert.equal(rowUsage(old, new Date(), 'mobius').summary, '7,400 credits available · last available reading')
 })
 
 test('a refused or outdated usage reading is asked for again until a fresh one arrives', () => {

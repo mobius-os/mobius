@@ -171,6 +171,13 @@ def read_credits_purchase_terms(_owner: models.Owner = Depends(get_credits_reade
   return _credits(credits_client.purchase_terms)
 
 
+def _credits_added() -> None:
+  """Credits also pay for Möbius models, whose held readings are now old.
+  Call on the event loop: open screens are told to read again."""
+  mobius_account_changed()
+  provider_allowance_changed("mobius", get_settings().data_dir)
+
+
 @router.get("/topups/{topup_id}")
 async def read_credits_topup(
   topup_id: str,
@@ -179,9 +186,7 @@ async def read_credits_topup(
   """A purchase's state. Reading it after Stripe's page confirms payment."""
   topup = await run_in_threadpool(_credits, credits_client.read_topup, topup_id)
   if topup.get("status") == "paid":
-    # The credits also pay for Möbius models, whose held readings are now old.
-    mobius_account_changed()
-    provider_allowance_changed("mobius", get_settings().data_dir)
+    _credits_added()
   return topup
 
 
@@ -534,12 +539,17 @@ def read_credits_charge_receipt(
 # App callers on the original paths must supply the same complete terms.
 @router.post("/v2/payouts/convert")
 @router.post("/convert")
-def convert_credits_earnings(
+async def convert_credits_earnings(
   body: _PayoutRequest,
   _owner: models.Owner = Depends(get_credits_controller),
 ):
   """Keep cleared earnings as credits."""
-  return _credits(credits_client.convert_earnings, body.pairing, body.amount_micro)
+  try:
+    return await run_in_threadpool(
+      _credits, credits_client.convert_earnings, body.pairing, body.amount_micro)
+  finally:
+    # Earnings may have become credits even when the answer is lost.
+    _credits_added()
 
 
 @router.post("/payouts/quote")

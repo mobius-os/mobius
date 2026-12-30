@@ -165,6 +165,12 @@ export function useWallet({ queryClient, active }) {
     // window) brings a new summary, so terms that failed to load are read again.
   }, [active, summary, currentPairing, terms, load])
 
+  // Möbius models can run again: the pickers and their page say so too.
+  const creditsAdded = useCallback(() => {
+    void authQueries.provider.statuses.invalidate(queryClient)
+    void settingsQueries.providerUsage.invalidate(queryClient, 'mobius')
+  }, [queryClient])
+
   const buy = useCallback(async ({ amountCents, waiverAccepted }) => {
     if (!mounted.current || checkout.current) return
     setRefusal(null)
@@ -222,11 +228,7 @@ export function useWallet({ queryClient, active }) {
       // as a slow one. A cancelled checkout charged nothing, so say nothing.
       setNotice(status === 'paid' ? 'paid'
         : status === 'pending' || status === 'needs_review' ? 'late' : null)
-      if (status === 'paid') {
-        // Möbius models can run again: the pickers and their page say so too.
-        void authQueries.provider.statuses.invalidate(queryClient)
-        void settingsQueries.providerUsage.invalidate(queryClient, 'mobius')
-      }
+      if (status === 'paid') creditsAdded()
       void load()
     } catch (error) {
       if (!current()) return
@@ -240,7 +242,7 @@ export function useWallet({ queryClient, active }) {
         if (mounted.current) setBusy(false)
       }
     }
-  }, [queryClient, terms, load])
+  }, [creditsAdded, terms, load])
 
   const currency = summary?.activityCurrency || terms?.currency
 
@@ -272,13 +274,14 @@ export function useWallet({ queryClient, active }) {
         ? payoutUncertain(action)
         : { refusal: error?.message || 'That could not be done just now.' }
     }
+    if (action === 'convert' && !outcome.refusal) creditsAdded()
     if (!mounted.current || pairing.current !== shownUnder) return
     if (action !== 'convert' && outcome.provisional) unsettled.current = shownUnder
     const receipt = { ...request, ...outcome }
     setEarningsResult(current => current === request ? receipt : current)
     // Even an interrupted request may have moved money.
     await refreshAfterAction(receipt)
-  }, [refreshAfterAction, currency])
+  }, [creditsAdded, refreshAfterAction, currency])
 
   const result = earningsResult?.pairing === summary?.pairing ? earningsResult : null
 

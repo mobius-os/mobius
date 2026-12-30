@@ -233,6 +233,49 @@ def test_normalize_mobius_usage_reports_one_credit_balance(bought, model_only, o
   assert normalize_mobius_usage(payload)["state"] == "unavailable"
 
 
+@pytest.mark.parametrize("model_units, spendable, shown", [
+  (2_000_000, 7_000_000, "7400 credits"),
+  (2_000_000, 2_000_000, "2400 credits"),
+  (0, 0, "0 credits"),
+])
+def test_bought_credits_that_cannot_be_spent_are_not_counted(model_units, spendable, shown):
+  from app.provider_usage import normalize_mobius_usage
+
+  snapshot = normalize_mobius_usage({
+    "balance": {
+      "available_units": model_units, "debt_units": 0, "spendable_units": spendable, "grants": []},
+    "credits": {
+      "usd_per_credit": "0.833333", "bought_micro": 5_000_000,
+      "model_only_micro": 2_400_000 if model_units else 0, "owed_micro": 0,
+    },
+  })
+  assert snapshot["credit_balance"] == shown
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_keeping_earnings_as_credits_replaces_the_held_mobius_reading(client, auth, monkeypatch, lost):
+  from app import credits_client
+  from app.routes import credits
+
+  calls = []
+  monkeypatch.setattr(credits, "mobius_account_changed", lambda: calls.append("account"))
+  monkeypatch.setattr(credits, "provider_allowance_changed", lambda provider, _dir: calls.append(provider))
+
+  def convert(_pairing, _amount):
+    assert calls == []
+    if lost:
+      raise credits_client.CreditsUnavailable("no answer")
+    return {"status": "done"}
+
+  monkeypatch.setattr(credits_client, "convert_earnings", convert)
+  answer = client.post("/api/identity/credits/v2/payouts/convert", headers=auth,
+                       json={"pairing": "p", "amount_micro": 5_000_000})
+
+  assert answer.status_code == (502 if lost else 200), answer.text
+  # A lost answer may still have moved the earnings.
+  assert calls == ["account", "mobius"]
+
+
 @pytest.mark.parametrize("status, reread", [("paid", True), ("pending", False)])
 def test_a_paid_topup_replaces_the_held_mobius_reading(client, auth, monkeypatch, status, reread):
   from app import broadcast, credits_client, provider_usage

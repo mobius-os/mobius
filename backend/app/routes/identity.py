@@ -34,14 +34,17 @@ from app.config import get_settings
 from app.database import get_db
 from app.local_metrics import collect_local_metrics
 from app.deps import (
+  Principal,
+  get_credits_reader,
   get_handle_directory_reader,
   get_identity_reader,
   get_owner_or_app_with_identity_manage,
   get_owner_or_app_with_railway_manage,
+  get_principal,
   require_nondelegated_owner_or_app_control,
   reject_cross_site,
 )
-from app.provider_usage import provider_allowance_changed
+from app.provider_usage import bought_credits_unusable, provider_allowance_changed
 from app.providers import mobius_account_changed
 from app.runtime_identity import (
   broker_async_client,
@@ -305,7 +308,8 @@ def _agent_credits(payload: object) -> dict | None:
   block is treated the same way, because the models and prices beside it are
   still right. Amounts are micro-credits: ``model_only_micro`` pays for
   models only (the trial), ``bought_micro`` is what the credits service keeps
-  (None while that service cannot be read).
+  (None while that service cannot be read), and ``bought_unusable`` says that
+  none of those can pay for models now.
   """
   source = payload.get("credits") if isinstance(payload, dict) else None
   if not isinstance(source, dict):
@@ -334,11 +338,26 @@ def _agent_credits(payload: object) -> dict | None:
     "model_only_expires_at": expires_at if isinstance(expires_at, str) else None,
     "bought_micro": amount("bought_micro"),
     "owed_micro": owed,
+    "bought_unusable": bought_credits_unusable(payload),
   }
 
 
-async def _with_agent_credits(remote: dict) -> dict:
+def _may_see_credits(
+  principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+) -> bool:
+  """Whether model access may include the credit balance: the credits routes'
+  own rule, which ``identity_manage`` never implies."""
+  try:
+    get_credits_reader(principal, db)
+  except HTTPException:
+    return False
+  return True
+
+
+async def _with_agent_credits(remote: dict, may_see_credits: bool) -> dict:
   """Model access with the owner's credit balance, which only the gateway knows."""
+  if not may_see_credits:
+    return {"agent_access": "available", **remote, "credits": None}
   try:
     payload = await runtime_identity_broker_request("GET", "/v1/balance", timeout=5.0)
   except Exception as exc:  # the models and prices still show without it
@@ -782,6 +801,7 @@ async def owner_handle(db: Session, owner: models.Owner) -> str | None:
 @router.get("/agent")
 async def read_agent_access(
   owner: models.Owner = Depends(get_owner_or_app_with_identity_manage),
+  may_see_credits: bool = Depends(_may_see_credits),
   db: Session = Depends(get_db),
 ):
   try:
@@ -804,7 +824,7 @@ async def read_agent_access(
       "trial": {},
       "retention": {},
     }
-  return await _with_agent_credits(remote)
+  return await _with_agent_credits(remote, may_see_credits)
 
 
 @router.post(
@@ -813,6 +833,7 @@ async def read_agent_access(
 )
 async def activate_agent_trial(
   owner: models.Owner = Depends(get_owner_or_app_with_identity_manage),
+  may_see_credits: bool = Depends(_may_see_credits),
   db: Session = Depends(get_db),
 ):
   try:
@@ -823,7 +844,7 @@ async def activate_agent_trial(
     provider_allowance_changed("mobius", get_settings().data_dir)
   if remote is None:
     raise HTTPException(409, "Sign in to activate Möbius model access.")
-  return await _with_agent_credits(remote)
+  return await _with_agent_credits(remote, may_see_credits)
 
 
 @router.patch(

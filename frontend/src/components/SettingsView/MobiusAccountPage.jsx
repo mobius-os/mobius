@@ -47,7 +47,7 @@ import {
 } from '../../lib/mobiusAccount.js'
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { creditsFigure, creditsText } from '../../lib/creditsMoney.js'
-import { balanceGlance, creditBalance, freeCreditsNote, rateMicro } from '../../lib/creditBalance.js'
+import { balanceGlance, freeCreditsNote, modelBalance, rateMicro } from '../../lib/creditBalance.js'
 import { showsCreditsRow } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
@@ -532,12 +532,13 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
     // Without a credits answer (an older gateway) amounts stay in dollars, and
     // credits people buy do not pay for models.
     const addCredits = credits ? onOpenCredits : null
-    const balance = creditBalance(null, credits)
+    const balance = modelBalance(credits)
+    const unusable = credits?.bought_unusable ? creditsText(credits.bought_micro) : ''
     const available = credits ? balance && creditsText(balance.micro) : formatCredit(access.balance.available_units)
     // Credits bought before the trial is started pay for models all the same,
     // so they are shown beside the offer.
-    const showsBalance = !trialReady || balance?.micro > 0
-    const empty = credits ? balance?.micro === 0 : access.balance.available_units <= 0
+    const showsBalance = !trialReady || balance?.micro > 0 || Boolean(unusable)
+    const empty = credits ? balance?.micro === 0 && !unusable : access.balance.available_units <= 0
     const trialAmount = credits ? `${creditsFigure(rateMicro(TRIAL_USD, credits.usd_per_credit))} free credits` : `$${TRIAL_USD}`
     // A Möbius that sells none itself (self-hosted, unpaired) still has a next step.
     const creditsHint = !addCredits && canBuyCredits() ? ' You can buy more from a Möbius started on mobius.you.' : ''
@@ -551,7 +552,8 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
             <span className="settings-item__sub settings-item__sub--wrap">
               {empty
                 ? credits ? `You’ve used all your credits.${creditsHint}` : 'Your credit has run out. Ask your Möbius provider to add more.'
-                : freeCreditsNote(balance) || 'For Möbius models in chats and agents.'}
+                : [freeCreditsNote(balance), unusable && `${unusable} you bought can’t be spent right now.`].filter(Boolean).join(' ')
+                  || 'For Möbius models in chats and agents.'}
             </span>
           </span>
           <span className="settings-item__trail">
@@ -559,7 +561,7 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
               ? !addCredits && <span className="settings-badge settings-badge--warning">Out of credits</span>
               : <span className="settings-item__value mobius-account__credit">{available || 'Unavailable'}</span>}
             {addCredits && (
-              <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={addCredits}>Add credits</button>
+              <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={addCredits}>{unusable ? 'See credits' : 'Add credits'}</button>
             )}
           </span>
         </div>

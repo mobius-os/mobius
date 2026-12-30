@@ -147,6 +147,16 @@ test('models show the one credit balance and their prices in credits, never doll
   assert.match(elsewhere, /You can buy more from a Möbius started on mobius\.you\./)
   assert.doesNotMatch(elsewhere, />Add credits</)
   assert.doesNotMatch(held + spent, /\$/)
+
+  // Bought credits that cannot be spent, as during a dispute, are never offered for models.
+  const stuck = page({ credits: { ...bought, bought_unusable: true } }, { onOpenCredits: () => {} })
+  assert.match(stuck, />0 credits</)
+  assert.match(stuck, /5,000 credits you bought can’t be spent right now\./)
+  assert.match(stuck, />See credits<\/button>/)
+  assert.doesNotMatch(stuck, />5,000 credits<|used all your credits|>Add credits</)
+  const freeLeft = page({ credits: { ...credits, bought_unusable: true } })
+  assert.match(freeLeft, />2,400 credits</)
+  assert.match(freeLeft, /Includes 2,400 free credits for Möbius models\. 5,000 credits you bought can’t be spent right now\./)
 })
 
 test('the picker switch shows provider status, so a change made elsewhere shows here too', () => {

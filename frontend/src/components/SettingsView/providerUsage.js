@@ -239,7 +239,7 @@ function balanceOnly(provider, snapshot) {
  */
 export function providerAllowance(provider, snapshot, now = new Date()) {
   const balance = provider === 'mobius' && balanceOnly(provider, snapshot)
-  if (balance) return { kind: 'credits', label: balance, expiresAt: null }
+  if (balance) return { kind: 'credits', label: balance, expiresAt: null, ...(snapshot.stale === true ? { stale: true } : {}) }
   return allowanceForKind(provider, snapshot, gaugeKind(provider, snapshot), now)
 }
 
@@ -264,6 +264,7 @@ export function providerAllowanceSummary(provider, allowance, now = new Date()) 
       allowance.stale ? 'last available' : '',
     ].filter(Boolean).join(' · ')
   }
+  if (allowance?.kind === 'credits' && allowance.stale) return `${allowance.label} · last available`
   return allowance?.label || 'Usage'
 }
 
@@ -287,7 +288,10 @@ const ROW_USAGE = [
 export function rowUsage(snapshot, now = new Date(), provider = '') {
   if (snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows)) return null
   const balance = balanceOnly(provider, snapshot)
-  if (balance) return { kind: 'credits', label: balance, percent: null, summary: `${balance} available` }
+  if (balance) {
+    const summary = [`${balance} available`, snapshot.stale === true ? 'last available reading' : ''].filter(Boolean).join(' · ')
+    return { kind: 'credits', label: balance, percent: null, summary }
+  }
   for (const { kind, label, noun } of ROW_USAGE) {
     const window = snapshot.windows.find(candidate => candidate?.kind === kind)
     const percent = currentUsedPercent(window, now)
