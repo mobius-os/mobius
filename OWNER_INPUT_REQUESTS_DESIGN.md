@@ -88,7 +88,8 @@ and what the agent asked (its own `owner_input` tool call).
 Every request has a `kind` (default `question`), settled on its own:
 
 - `question`: options with immutable ids (`multiple: true` for several), free
-  text always allowed; or free text alone.
+  text always allowed; or free text alone. In a shared chat it may name the
+  one person it is `for` (next section).
 - `approval`: `prompt`, two or three options, and `work_key`, the exact action.
 - `restart`: no other fields.
 - `secret`: `title`, `description`, sealed `fields` and the pre-authored
@@ -98,6 +99,40 @@ Every request has a `kind` (default `question`), settled on its own:
 
 An option has a label and an optional description; there is no quiet close:
 every answer reaches the agent.
+
+### Who a question is for
+
+In a shared chat (`ChatShare`) a question is for anyone in it, unless the agent
+names one person with `for`: `"owner"` or a guest's `"@handle"`. The row keeps
+who that is in this chat, as their messages do (`chat_authors`: role, handle,
+member id), so someone invited again later under the same handle is not them.
+
+- **Everyone reads it, one person answers.** Every view is served the entry
+  with `for` (role and handle; `anyone` when nobody is named and others are in
+  the chat). `may_answer` takes an answer only from that person's own session:
+  the owner cannot answer for a guest, nor a guest, an app or a lent browser
+  for the owner. The panel draws someone else's question greyed, with nothing
+  to press (`WAITING`), and the record an answer leaves says who gave it.
+- **Attention follows it.** A question for a guest neither marks the chat as
+  needing the owner nor notifies them. It still fences what it `blocks`, and a
+  Goal waiting on named people only tells the owner so (`waiting_for` on its
+  handoff): "Waiting for @alice". Guests are not sent the Goal.
+- **It never outlives the person.** Their leaving or being removed withdraws
+  the questions only they could answer, with that reason, in the same commit,
+  and a request naming them is refused when they went before it was written.
+  Access that merely ran out does not: they can be let back in as themselves.
+- **Work that waited on nothing else goes on.** An answer starts the turn that
+  uses it, so the withdrawal starts one too, for the Goal or the plain work
+  that asked (`owner_input.continue_without_answer`), told which question
+  closed and why. While a turn runs or the chat is held, it waits in the queue
+  as an answer does, and is dropped there when that work has ended or something
+  else moves it by then (`closed_question_blocker`).
+- **Words typed for it are kept.** When the agent gives a question to someone
+  else, what this person had typed or attached moves to their message box, as
+  for a question that closed.
+- The agent may name someone else, or `"anyone"`, with an ordinary update.
+  Approvals, secrets, restarts and edit mode are always the owner's and take
+  no `for`.
 
 ### One tool
 
@@ -388,7 +423,8 @@ card hides it.
   together. A restart
   takes text only (settling it without restarting). A secret is never
   answered here. A participant other than the owner may answer only a
-  question, and attaches no files.
+  question, one that names a person only when that is them (409
+  `answer_invalid`), and attaches no files.
 - Files are uploaded as for a message and go with a question's or an
   approval's answer: like typed text they answer a question and leave an
   approval open; a restart takes none. They stay on the continuation.
@@ -522,7 +558,8 @@ sent nothing.
 
 ## Limits and failure cases
 
-- **Not covered.** A restart request asked by a turn that parks stays
+- **Not covered.** A guest is not notified of a question for them: they see it
+  in the chat. A restart request asked by a turn that parks stays
   unshown until the resumed turn ends. Every park other than a provider
   limit (`usage_limit`, `rate_limit`) is short and shows nothing of its own:
   the automatic retries (model capacity, memory, processes), a planned

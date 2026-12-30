@@ -37,6 +37,8 @@ class RequestEdit(BaseModel):
   options: list[dict] | None = None
   multiple: bool | None = None
   links: list[dict] | None = None
+  # question, in a shared chat: the one person it is for
+  for_: str | None = Field(default=None, alias="for", max_length=40)
   # approval: the exact action it authorises, claimed when the request is added
   work_key: str | None = None
   # secret: the sealed card's prompts and its pre-authored local consumer
@@ -60,13 +62,13 @@ class RequestEdit(BaseModel):
   def spec(self) -> dict:
     return self.model_dump(
       include={
-        "kind", "prompt", "context", "options", "multiple", "links", "work_key",
+        "kind", "prompt", "context", "options", "multiple", "links", "for_", "work_key",
         "title", "description", "fields", "command", "cwd", "preset",
         # An update names no kind, so its reason is an edit_mode reason
         # too; any other kind refuses it as a field it does not take.
         *(("reason",) if self.kind == requests.EDIT_MODE or self.op == "update" else ()),
       },
-      exclude_none=True,
+      exclude_none=True, by_alias=True,
     )
 
 

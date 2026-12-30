@@ -34,6 +34,19 @@ const submitting = (requests, local) => ({
   type: 'submit', cid: 'cid-1', entries: view(requests, local).entries.filter(entry => entry.state === 'drafted'),
 })
 
+test('someone else’s question waits: nothing of it is counted, sent or lost', () => {
+  const forAlice = { ...regions, for: { role: 'guest', handle: '@alice' } }
+  const local = run([{ type: 'type', request: tone, text: 'Casual' }, { type: 'pick', request: regions, optionId: '0' }])
+  const seen = viewer => view([tone, forAlice], local, undefined, viewer)
+  const owner = seen({ role: 'owner' })
+  assert.deepEqual(owner.entries.map(entry => entry.state), ['drafted', 'waiting'])
+  assert.equal(owner.entries[1].answer, null)
+  assert.deepEqual([owner.submit.count, owner.submit.total, owner.submit.label], [1, 1, 'Submit'])
+  // The person it is for sees their own draft of it.
+  assert.deepEqual(seen({ role: 'guest', handle: '@Alice' }).entries.map(entry => entry.state), ['drafted', 'drafted'])
+  assert.equal(view([forAlice], initialOwnerRequestsLocal()).submit.visible, false, 'nothing to submit, no Submit')
+})
+
 // [what happens, requests shown, actions, entry, expected state]
 const table = [
   ['a fresh question is offered', all, [], tone.id, 'offered'],

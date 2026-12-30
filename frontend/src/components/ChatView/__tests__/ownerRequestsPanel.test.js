@@ -1350,7 +1350,7 @@ test('a guest whose files the chat’s Möbius refuses is told how to send them 
     const id = `r-tone-${guest}-${withFile}-${code}`
     const view = mount([{ ...tone, id }], { answer: refuse(code) })
     try {
-      view.show({ guest })
+      view.show({ viewer: guest ? { role: 'guest', handle: '@alice' } : undefined })
       type(view, 'How formal?', 'See the picture')
       if (withFile) {
         view.attachRef.current({ requestId: id, revision: 1 }, [pdf('scan.pdf')])

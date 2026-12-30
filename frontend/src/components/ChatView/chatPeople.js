@@ -79,11 +79,35 @@ export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = 
   const stamp = stampOf(message)
   const role = stamp?.role || 'owner'
   const handle = stamp?.handle || (role === 'owner' ? ownerHandle : '')
-  const own = role === 'owner'
-    ? viewer?.role !== 'guest'
-    : viewer?.role === 'guest' && !!handle
-      && handle.toLowerCase() === String(viewer.handle || '').toLowerCase()
+  const own = role === 'owner' ? viewer?.role !== 'guest' : isViewer(handle, viewer)
   return { own, handle: own ? '' : handle, label: '' }
+}
+
+const isViewer = (handle, viewer) => viewer?.role === 'guest' && !!handle
+  && handle.toLowerCase() === String(viewer.handle || '').toLowerCase()
+
+/** Whether `viewer` may answer a question that is `person`'s to answer, the
+ * server's `for`: `{ role: 'owner' | 'guest', handle }` names one person,
+ * `anyone` (or none, outside a shared chat) nobody. The server decides
+ * (owner_input_requests.may_answer); this only offers what it would take. */
+export function mayAnswer(person, viewer = OWNER_VIEWER) {
+  if (person?.role === 'guest') return isViewer(person.handle, viewer)
+  return person?.role !== 'owner' || viewer?.role !== 'guest'
+}
+
+/** Who a question is for, as `viewer` reads it, or '' outside a shared chat. */
+export function forLabel(person, viewer = OWNER_VIEWER) {
+  if (!person) return ''
+  if (person.role === 'anyone') return 'For anyone'
+  return mayAnswer(person, viewer) ? 'For you' : `For ${person.handle || 'the owner'}`
+}
+
+/** Who gave an answer's record its answer, as `viewer` reads it: a guest by
+ * the record's `author`, else the owner; '' for an app's or an agent's (`by`). */
+export function answeredLabel({ author, by } = {}, viewer = OWNER_VIEWER) {
+  if (author) return isViewer(author, viewer) ? 'You answered' : `${author} answered`
+  if (by) return ''
+  return viewer?.role === 'guest' ? `${viewer.ownerHandle || 'The owner'} answered` : 'You answered'
 }
 
 /** Whether two rows come from the same person or sender, so they may share one bubble. */
@@ -105,8 +129,7 @@ export function queuedAuthorship(message, viewer = OWNER_VIEWER) {
   if (viewer?.role === 'guest') {
     const sender = senderOf(message)
     if (sender) return { label: sender, mayEdit: false, mayCancel: false }
-    const own = !stamp || (stamp.role === 'guest' && !!stamp.handle
-      && stamp.handle.toLowerCase() === String(viewer.handle || '').toLowerCase())
+    const own = !stamp || (stamp.role === 'guest' && isViewer(stamp.handle, viewer))
     return { label: own ? '' : stamp.handle, mayEdit: own, mayCancel: own }
   }
   const guestRow = stamp?.role === 'guest'

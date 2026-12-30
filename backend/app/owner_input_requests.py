@@ -60,7 +60,7 @@ SENSITIVE_KINDS = frozenset({APPROVAL, RESTART, SECRET, EDIT_MODE})
 # offered: typed text alone leaves them open.
 _CHOICE_KINDS = (APPROVAL, EDIT_MODE)
 _KIND_FIELDS = {
-  QUESTION: {"prompt", "context", "options", "multiple", "links"},
+  QUESTION: {"prompt", "context", "options", "multiple", "links", "for"},
   APPROVAL: {"prompt", "context", "options", "work_key", "links"},
   RESTART: set(),
   SECRET: {"title", "description", "fields", "command", "cwd", "preset"},
@@ -90,6 +90,8 @@ OWNER_MESSAGE_ANSWER = "owner_message"
 # that card. The answer names the card.
 SET_CARD_ANSWER = "owner_set_card"
 OWNER_APPROVERS = (OWNER_ANSWER, OWNER_MESSAGE_ANSWER, SET_CARD_ANSWER)
+# A shared chat's guest answered a question; the answer names them under "by".
+GUEST_ANSWER = "guest"
 
 
 class RequestError(ValueError):
@@ -280,8 +282,10 @@ def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
     raise RequestError("multiple must be true or false")
   if multiple and len(saved_options) < 2:
     raise RequestError("multiple needs at least two options")
+  person = _named_person(raw.get("for"))
   return {
     **_prompt_and_context(raw),
+    **({"for": person} if person else {}),
     "fields": [{
       "name": "answer",
       "kind": "choice" if saved_options else "text",
@@ -289,6 +293,116 @@ def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
       **({"multiple": True} if multiple else {}),
     }],
   }
+
+
+# ---- Who a question in a shared chat is for ----------------------------------
+#
+# A question is for anyone in the chat unless its agent named one person: the
+# owner, or one guest. Everyone reads it; only that person answers it
+# (`may_answer`). Stored as who they are in this chat, the same mark their
+# messages carry (`chat_authors`), so a handle invited again later is not them.
+
+FOR_OWNER, FOR_ANYONE = "owner", "anyone"
+
+
+def _named_person(value: Any) -> str | None:
+  """An agent's `for` in its one written form; None is anyone."""
+  from app.chat_authors import clean_handle
+
+  if value is None or value == FOR_ANYONE:
+    return None
+  if value == FOR_OWNER:
+    return FOR_OWNER
+  handle = clean_handle(value) if isinstance(value, str) and value.startswith("@") else None
+  if handle is None:
+    raise RequestError('for is one person\'s "@handle", "owner" or "anyone"')
+  return handle
+
+
+def _addressed(db: Session, chat_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+  """A normalized spec with the person it names found among the chat's people."""
+  from app import chat_authors, chat_shares
+
+  person = spec.get("for")
+  if person is None:
+    return spec
+  share = db.get(models.ChatShare, chat_id)
+  if share is None:
+    raise RequestError("for is only for a chat shared with other people; leave it out here")
+  if person in (FOR_OWNER, chat_authors.clean_handle(share.owner_handle)):
+    return {**spec, "for": chat_authors.author("owner", share.owner_handle)}
+  members = chat_shares.live_members(db, chat_id)
+  for member in members:
+    if chat_authors.clean_handle(member.handle) == person:
+      return {**spec, "for": chat_authors.author("guest", member.handle, member.id)}
+  raise _not_in_chat(person, members)
+
+
+def _not_in_chat(person: str, members: list[models.ChatShareMember]) -> RequestError:
+  here = ", ".join([FOR_OWNER, *(member.handle for member in members)])
+  return RequestError(f"{person} is not in this chat; for can name: {here}")
+
+
+def _require_person_still_here(db: Session, request_id: str) -> None:
+  """Refuse a request this transaction has written, not yet committed, when
+  the guest it names is gone.
+
+  ``_addressed`` found them before the write. Once written, this transaction
+  is the database's one writer, so what it reads now is final: a guest whose
+  access ended meanwhile is seen here, and one who goes later closes this
+  request themselves (`stage_member_gone`, which reads after its own write).
+  """
+  from app import chat_shares
+
+  chat_id, spec = db.query(
+    models.OwnerInputRequest.chat_id, models.OwnerInputRequest.spec_json,
+  ).filter(models.OwnerInputRequest.id == request_id).one()
+  person = (spec or {}).get("for")
+  if person is None or person["role"] == "owner":
+    return
+  members = chat_shares.live_members(db, chat_id)
+  if person["member"] not in {member.id for member in members}:
+    refused = _not_in_chat(person["handle"], members)
+    db.rollback()
+    raise refused
+
+
+def _editable_person(person: dict[str, Any]) -> str:
+  return FOR_OWNER if person["role"] == "owner" else person["handle"]
+
+
+def may_answer(row: models.OwnerInputRequest, *, owner: bool, author: dict | None) -> bool:
+  """Whether this person may answer the question: anyone in the chat, or only
+  the one it names. ``owner`` is the owner themselves; ``author`` a guest's
+  mark (`chat_authors.author_for`)."""
+  from app.chat_authors import is_guest_author
+
+  person = (row.spec_json or {}).get("for")
+  if person is None:
+    return True
+  if person["role"] == "owner":
+    return owner
+  return is_guest_author(author) and author.get("member") == person["member"]
+
+
+def stage_member_gone(db: Session, member: models.ChatShareMember) -> list[str]:
+  """Close the open questions only this person could answer, in the commit
+  that ends their access: nobody else may, so they would stay open for good.
+  Returns their ids; once committed, work that waited on nothing else goes on
+  without them (`owner_input.continue_without_answer`).
+
+  The end of their access is written first. From then on nobody else can
+  commit, so no question is addressed to them after these are read
+  (`_require_person_still_here`)."""
+  db.flush()
+  closed = []
+  for row in open_requests(db, member.chat_id):
+    person = (row.spec_json or {}).get("for")
+    if person and person["role"] == "guest" and person["member"] == member.id:
+      gone = "left this chat" if member.left_at is not None else "no longer has access to this chat"
+      if stage_platform_withdrawn(db, member.chat_id, row, f"{member.handle} {gone}"):
+        closed.append(row.id)
+  return closed
 
 
 def _edit_mode_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -405,6 +519,7 @@ def editable_spec(spec: dict[str, Any]) -> dict[str, Any]:
     **{name: spec[name] for name in ("prompt", "context", "links") if spec.get(name)},
     **({"options": options} if options else {}),
     **({"multiple": True} if field.get("multiple") else {}),
+    **({"for": _editable_person(spec["for"])} if spec.get("for") else {}),
   }
 
 
@@ -528,8 +643,9 @@ def _require_distinct_prompt(
 
   A GitHub approval's prompt names the action, and its context opens with the
   pull request's title: two new pull requests on one project share the prompt.
+  The same question to two people is two: each names who it is for.
   """
-  read = ("prompt", "context") if spec.get("platform_status") else ("prompt",)
+  read = ("prompt", "context") if spec.get("platform_status") else ("prompt", "for")
   for row in open_requests(db, chat_id, for_agent=True):
     if row.id != except_id and all((row.spec_json or {}).get(part) == spec.get(part) for part in read):
       raise RequestError(
@@ -596,7 +712,7 @@ def record_request(
 
   if open_request_by_key(db, chat_id, key) is not None:
     return revise()
-  normalized = normalize_spec(spec)
+  normalized = _addressed(db, chat_id, normalize_spec(spec))
   normalized_blocks = normalize_blocks(blocks, task_ids=goal_task_ids(db, goal_id))
   require_can_add(db, chat_id, normalized)
   row = models.OwnerInputRequest(
@@ -606,6 +722,8 @@ def record_request(
   )
   db.add(row)
   try:
+    db.flush()
+    _require_person_still_here(db, row.id)
     db.commit()
   except IntegrityError:
     # A concurrent add of the same key won the open-key index; revise its row.
@@ -639,9 +757,9 @@ def revise_request(
   def change(row: models.OwnerInputRequest) -> dict[str, Any] | None:
     if changes and changes.get("kind", request_kind(row)) != request_kind(row):
       _require_same_binding(row, {"kind": changes["kind"]})
-    spec = row.spec_json if changes is None else normalize_spec(
+    spec = row.spec_json if changes is None else _addressed(db, chat_id, normalize_spec(
       {**editable_spec(row.spec_json), **changes},
-    )
+    ))
     _require_same_binding(row, spec)
     values: dict[str, Any] = {}
     if spec != row.spec_json:
@@ -654,7 +772,9 @@ def revise_request(
         values["blocks_json"] = normalized_blocks
     return values or None
 
-  row, changed, _ = _edit_open(db, chat_id, ref, change)
+  row, changed, _ = _edit_open(
+    db, chat_id, ref, change, stage_after=lambda row: _require_person_still_here(db, row.id),
+  )
   return row, REVISED if changed else UNCHANGED
 
 
@@ -1215,6 +1335,7 @@ def _summary(row: models.OwnerInputRequest) -> dict[str, Any]:
     **({"options": [option["label"] for option in field["options"]]}
        if field.get("options") else {}),
     **({"multiple": True} if field.get("multiple") else {}),
+    **({"for": _editable_person(spec["for"])} if spec.get("for") else {}),
     **({"work_key": spec["work_key"]} if spec.get("work_key") else {}),
     **({"links": spec["links"]} if spec.get("links") else {}),
     # A secret's labels only: its values never exist anywhere on this list.
@@ -1260,10 +1381,14 @@ def _last_completed_turn_start(db: Session, chat_id: str) -> Any:
 
 def _settled_by(row: models.OwnerInputRequest) -> str:
   """Who closed a request: the owner (an answer, a restart press, a ready
-  boot, the sealed consumer), the agent with its source, the agent's
-  withdrawal, or the platform's withdrawal of one it could no longer show."""
+  boot, the sealed consumer), a guest by name, the agent with its source, the
+  agent's withdrawal, or the platform's withdrawal of one it could no longer
+  show."""
   if row.status == "withdrawn":
     return (row.outcome_json or {}).get("by") or "agent"
+  if row.answered_by == GUEST_ANSWER:
+    from app.chat_authors import name
+    return f"{name((row.answer_json or {}).get('by') or {})} (guest)"
   return row.answered_by or OWNER_ANSWER
 
 
@@ -1606,6 +1731,12 @@ def _not_muted():
              models.OwnerInputRequest.muted_revision != models.OwnerInputRequest.revision)
 
 
+def _not_for_a_guest():
+  """SQL: a request the owner may answer, so one that can need them."""
+  role = models.OwnerInputRequest.spec_json[("for", "role")].as_string()
+  return or_(role.is_(None), role != "guest")
+
+
 def set_muted(db: Session, chat_id: str, shown: list[tuple[str, int]], muted: bool) -> bool:
   """Mute or unmute these requests at the revision the owner was shown.
 
@@ -1632,7 +1763,7 @@ def _shown_chat_ids(db: Session, chat_ids: list[str] | None, *, attention: bool)
   if chat_ids is not None:
     query = query.filter(models.OwnerInputRequest.chat_id.in_(chat_ids))
   if attention:
-    query = query.filter(_not_muted())
+    query = query.filter(_not_muted(), _not_for_a_guest())
   rows = query.with_entities(models.OwnerInputRequest.chat_id).distinct().all()
   return {chat_id for (chat_id,) in rows}
 
@@ -1647,7 +1778,7 @@ def _shown_chat_ids(db: Session, chat_ids: list[str] | None, *, attention: bool)
 
 def needs_owner_chat_ids(db: Session, chat_ids: list[str] | None) -> set[str]:
   """Attention: the chats among these whose shown open requests need the
-  owner now, muted ones left out (the drawer's marker, `owner_input_kind`, and
+  owner now, muted ones and questions for a guest left out (the drawer's marker, `owner_input_kind`, and
   whether it lists a hidden chat, a chat's handoff, the shell's waiting signal, app summaries' `needs_owner`)."""
   return _shown_chat_ids(db, chat_ids, attention=True)
 
@@ -1704,16 +1835,44 @@ def goal_waits_on_owner_requests(db: Session, chat_id: str, goal_id: str) -> boo
   return bool(_goal_waiting_rows(db, chat_id, goal_id))
 
 
-def goal_waits_only_on_muted(db: Session, chat_id: str, goal_id: str) -> bool:
-  """Whether every shown request this Goal waits on is muted: the Goal still
-  waits on its owner (settlement reads that), but only its label says so
-  quietly."""
+def goal_waiting_presentation(db: Session, chat_id: str, goal_id: str) -> dict[str, Any]:
+  """Whose answer a Goal that waits on shown requests is waiting for, for its
+  label alone: settlement reads that it waits (`goal_waits_on_owner_requests`).
+
+  ``{"muted": True}`` when the owner muted every one: it still waits on them,
+  but its label says so quietly. ``{"waiting_for": [...]}``, people as `_entry`
+  serves them, when each one left is for someone by name in a shared chat, so
+  an owner who is none of them is not told that it waits for them. Otherwise
+  empty: the owner may answer. Muting is the owner's, so it never quiets a
+  question for a guest.
+  """
   rows = _goal_waiting_rows(db, chat_id, goal_id)
-  return bool(rows) and all(is_muted(row) for row in rows)
+  people = [person for person, muted in ((_served_person(row), is_muted(row)) for row in rows)
+            if not muted or (person and person["role"] == "guest")]
+  if not people:
+    return {"muted": True} if rows else {}
+  if None in people:
+    return {}
+  return {"waiting_for": [person for at, person in enumerate(people) if person not in people[:at]]}
+
+
+def _served_person(row: models.OwnerInputRequest) -> dict[str, str] | None:
+  """The one person a question names, without the member's id: every viewer
+  reads this."""
+  person = (row.spec_json or {}).get("for")
+  return {"role": person["role"], "handle": person["handle"]} if person else None
 
 
 def _goal_waiting_rows(db: Session, chat_id: str, goal_id: str) -> list[models.OwnerInputRequest]:
   rows = _shown_open(db).filter(models.OwnerInputRequest.chat_id == chat_id).all()
+  return requests_of_goal(db, goal_id, rows)
+
+
+def requests_of_goal(
+  db: Session, goal_id: str, rows: Sequence[models.OwnerInputRequest],
+) -> list[models.OwnerInputRequest]:
+  """The ones among these requests this Goal waits on (see
+  `goal_waits_on_owner_requests`)."""
   task_ids = None
   waiting = []
   for row in rows:
@@ -1725,6 +1884,7 @@ def _goal_waiting_rows(db: Session, chat_id: str, goal_id: str) -> list[models.O
       if task_ids.intersection((row.blocks_json or {}).get("tasks") or []):
         waiting.append(row)
   return waiting
+
 
 def require_tasks_not_waiting_on_owner(
   db: Session, goal: models.ChatGoal, edits: list[dict[str, Any]], *, completing: bool,
@@ -1818,7 +1978,9 @@ def _shown_entries(db: Session, chat_id: str, *, fresh: bool = False) -> list[di
   if fresh:
     waits = waits.populate_existing()
   waits = {wait.linked_question_id: wait for wait in waits}
-  return [_entry(row, receipts.get(row.id), waits.get(row.id)) for row in rows]
+  from app.chat_shares import live_members
+  several = bool(live_members(db, chat_id))
+  return [_entry(row, receipts.get(row.id), waits.get(row.id), several=several) for row in rows]
 
 
 def owner_projection(db: Session, chat: models.Chat) -> dict[str, Any]:
@@ -1874,8 +2036,10 @@ def open_approvals(db: Session) -> list[dict[str, Any]]:
 
 def requests_need_owner(requests: list[dict[str, Any]]) -> bool:
   """Whether a projection's entries need the owner now (attention: a muted
-  entry does not); the projection-side twin of `needs_owner`."""
-  return any(not entry.get("muted") for entry in requests)
+  entry or a question for a guest does not); the projection-side twin of
+  `needs_owner`."""
+  return any(not entry.get("muted") and (entry.get("for") or {}).get("role") != "guest"
+             for entry in requests)
 
 
 # How a barring card of an earlier release is named among a chat's open
@@ -1923,7 +2087,10 @@ def open_request_identities(db: Session, chats: list[models.Chat]) -> dict[str, 
 
 
 def _entry(row: models.OwnerInputRequest, receipt: str | None,
-           wait: models.ChatWait | None) -> dict[str, Any]:
+           wait: models.ChatWait | None, *, several: bool = False) -> dict[str, Any]:
+  """One request as every view of the chat is served it. A question says who
+  it is `for` when it names a person or, with ``several`` people in the chat,
+  that anyone may answer."""
   from app.owner_input_cards import restart_prompt
   from app.pull_set_approval import entry_fields
 
@@ -1947,7 +2114,9 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
             "options": []}
   field = spec["fields"][0]
   links = request_links(spec)
+  addressed = _served_person(row) or ({"role": FOR_ANYONE} if several and kind == QUESTION else None)
   return {**entry, "prompt": spec["prompt"],
+          **({"for": addressed} if addressed else {}),
           **({"context": spec["context"]} if spec.get("context") else {}),
           **({"links": links} if links else {}),
           # The counts the platform read for a GitHub approval (contribution_owner_grants).
@@ -1964,7 +2133,7 @@ def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
   """An `owner_requests` entry as an answer's record keeps it: what was
   asked and the options offered, never a secret's fields or state."""
   return {name: entry[name] for name in ("id", "kind", "prompt", "context", "changes", "whole", "links", "options", "multiple",
-                                      "asking_run_id", "pull_set")
+                                      "for", "asking_run_id", "pull_set")
           if name in entry}
 
 
@@ -2104,8 +2273,8 @@ def stage_turn_end_show(
   dropped. A restart is bound to ``restart_requirement`` when the caller
   computed one off the writer (it reads git), else rebound only while it is
   unshown (`restart_requirement_for_recovery`). Returns what the owner had
-  not yet seen at its revision, the only entries a notification names; the
-  commit publishes the change (`_publish_changed`).
+  not yet seen at its revision and may answer, the only entries a notification
+  names; the commit publishes the change (`_publish_changed`).
   """
   from app import owner_input_cards
 
@@ -2116,7 +2285,7 @@ def stage_turn_end_show(
   requirement = restart_requirement or restart_requirement_for_recovery(db, chat.id, run)
   new = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=stopped)
   return [{"id": row.id, "revision": row.revision, "prompt": row.spec_json["prompt"]}
-          for row in new]
+          for row in new if (row.spec_json.get("for") or {}).get("role") != "guest"]
 
 
 def stage_shown(
@@ -2234,8 +2403,8 @@ def stage_answered(
   answer. False when the row moved (the caller refuses or skips). ``answer``
   is never a secret value: option ids and typed text, Restart now, a ready
   boot's outcome, or a sealed consumer's fixed outcome. ``by`` is who
-  settled it: the owner's tap, or (only for a guarded GitHub action) the
-  owner's own cited message (OWNER_MESSAGE_ANSWER).
+  settled it: the owner's tap, a guest (GUEST_ANSWER), or (only for a guarded
+  GitHub action) the owner's own cited message (OWNER_MESSAGE_ANSWER).
   """
   now = now_naive_utc()
   query = db.query(models.OwnerInputRequest).filter(
@@ -2517,6 +2686,7 @@ MAX_ANSWER_CHARS = 20_000
 def stage_owner_answers(
   db: Session, chat: models.Chat, items: Any, *, owner: bool, guest: bool = False,
   owner_session: bool = False, files: dict[str, list[str]] | None = None,
+  author: dict | None = None,
 ) -> list[dict[str, Any]]:
   """Record answers to some of the chat's requests, all or none.
 
@@ -2529,7 +2699,9 @@ def stage_owner_answers(
   it without restarting; a secret is never answered here. On an approval and
   a one-choice question a picked option is the whole answer: a pick sent with
   text or files is refused, so a reply never rides along with a grant. A participant other
-  than the owner (``owner`` False) may answer only a question, and a
+  than the owner (``owner`` False) may answer only a question, one that names
+  a person only that person (`may_answer`; ``author`` is a shared chat's
+  guest, kept with the answer), and a
   shared-browser guest (``guest``, the submission's grant lineage) never
   answers an edit mode request, which decides an installation setting, nor an
   approval used as the owner's own word: an app's or a GitHub action's. ``files``
@@ -2563,6 +2735,11 @@ def stage_owner_answers(
     raise AnswerInvalid("each request is answered at most once per submission")
   if changed:
     raise RequestChanged(changed)
+  for row in rows:
+    # A browser the owner lent out answers for whoever holds it, not for them.
+    if not may_answer(row, owner=owner and not guest, author=author):
+      person = _editable_person(row.spec_json["for"])
+      raise AnswerInvalid(f"{row.key!r} is for {person}: only they can answer it")
   files = files or {}
   answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [],
                            owner_session=owner_session)
@@ -2590,7 +2767,10 @@ def stage_owner_answers(
     # one reworded or closed since makes the writer roll back the whole
     # submission.
     revision = row.revision
-    if not (stage_answered(db, row, answer, revision=revision) if settles
+    by_guest = {"by": GUEST_ANSWER} if author else {}
+    if author:
+      answer = {**answer, "by": dict(author)}
+    if not (stage_answered(db, row, answer, revision=revision, **by_guest) if settles
             else stage_fenced(db, row, revision)):
       raise RequestChanged([row.id])
     if settles:

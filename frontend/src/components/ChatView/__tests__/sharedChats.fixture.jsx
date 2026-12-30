@@ -7,6 +7,10 @@
 // `?received=1` an invitation and a chat shared with @sam. `?as=guest` is that chat as @alice sees it in
 // her chat-only session (the tree ChatEmbed renders once its grant is
 // exchanged); `?card=approval|key` ends it on a card only the owner may answer,
+// `?asks=open` leaves three questions open, for @alice, for @sam and for anyone
+// (`window.answersSent` lists what is submitted, and `window.askInstead(id,
+// person)` has the agent give one to someone else; `&goal=1` adds a Goal that
+// waits on @alice's), `?asks=answered` has @alice's and @sam's answers instead,
 // `?alone=1` loads only @alice's rows and `?new=1` none yet. `?work=1` gives its second reply a
 // note and steps on the way, which @alice is sent as bare markers, and
 // `?live=1` has a reply still being written, whose stream
@@ -106,6 +110,39 @@ if (card) {
     }],
   })
 }
+// Questions as the server serves them to everyone in the chat.
+const asks = params.get('asks')
+const ask = (id, person, prompt, labels = []) => ({
+  id, key: id, kind: 'question', revision: 1, asking_run_id: 'a3', prompt, for: person,
+  options: labels.map((label, index) => ({ id: String(index), label })),
+})
+const QUESTIONS = [
+  ask('diet', { role: 'guest', handle: '@alice' }, 'Is there anything you don’t eat?', ['No fish', 'No meat', 'I eat everything']),
+  ask('card', { role: 'owner', handle: '@sam' }, 'Which card should the booking go on?'),
+  ask('train', { role: 'anyone' }, 'Which train on Friday?', ['17:10', '18:40']),
+]
+if (asks === 'answered') {
+  const answered = (index, asked, answer) => ({
+    role: 'user', id: `answers-${index}`, cid: `answers-${index}`, ts: now - 200000 + index, hidden: true, kind: 'continuation',
+    continuation_reason: 'question_answer', content: '', owner_block_run_id: 'a3',
+    owner_answers: [{ key: asked.key, kind: 'question', prompt: asked.prompt, asked, ...answer }],
+  })
+  transcripts.trip.push(
+    answered(1, QUESTIONS[0], { selected: ['No fish'], chosen: ['0'], author: '@alice', by: 'participant' }),
+    answered(2, QUESTIONS[2], { selected: ['18:40'], chosen: ['1'] }),
+  )
+}
+window.answersSent = []
+let asksVersion = 1
+window.askInstead = (id, person) => {
+  Object.assign(QUESTIONS.find(entry => entry.id === id), { for: person, revision: 2 })
+  asksVersion += 1
+  window.systemEvent({ type: 'chat_wait_changed', chatId: 'trip', chat_id: 'trip', source: 'owner_requests' })
+}
+const goal = params.has('goal') ? {
+  id: 'g1', revision: 1, objective: 'Book the weekend', status: 'paused', resumable: true,
+  handoff: { kind: 'owner_input', reason: 'saved_card', waiting_for: [{ role: 'guest', handle: '@alice' }] },
+} : null
 if (params.has('alone')) transcripts.trip = transcripts.trip.slice(2, 4)
 const unwritten = params.has('new')
 if (unwritten) {
@@ -120,15 +157,17 @@ for (const entry of chats) {
 }
 const detail = id => ({
   ...chats.find(entry => entry.id === id), messages: transcripts[id], offset: 0, total: transcripts[id].length,
-  run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: null, handoff: null,
+  run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: id === 'trip' ? goal : null, handoff: null,
   ...(live && id === 'trip' ? { running: true, run_id: 'a4', run_status: 'running', active_assistant_message_id: 'a4' } : {}),
   // A shared chat's queue holds the owner's next message and a guest's.
-  pending_messages: id === 'trip' && !card && !live && !unwritten && !params.has('sending') ? [
+  pending_messages: id === 'trip' && !card && !live && !unwritten && !asks && !params.has('sending') ? [
     { role: 'user', cid: 'q-owner', ts: now - 2000, content: 'Then book the guesthouse.', _author: owner },
     { role: 'user', cid: 'q-alice', ts: now - 1000, content: 'And find a fado bar for Friday.', _author: alice },
   ] : [],
-  pending_revision: 1, pending_question_id: id === 'trip' && card ? 'card-1' : null, waits: [], background_helpers: [], owner_requests: [],
-  owner_block_run_id: null, owner_requests_version: 0,
+  pending_revision: 1, pending_question_id: id === 'trip' && card ? 'card-1' : null, waits: [], background_helpers: [],
+  ...(id === 'trip' && asks
+    ? { owner_requests: asks === 'open' ? QUESTIONS : [], owner_block_run_id: 'a3', owner_requests_version: asksVersion }
+    : { owner_requests: [], owner_block_run_id: null, owner_requests_version: 0 }),
 })
 const runtime = id => {
   const { messages: _messages, offset: _offset, total: _total, ...rest } = detail(id)
@@ -286,6 +325,10 @@ async function serve(path, method, body) {
       window.chatEvent({ type: 'catch_up_done' })
     }))
   }
+  if (path === '/api/chats/trip/input-requests/answers') {
+    window.answersSent.push(body.answers)
+    return json({ detail: { code: 'request_changed', message: 'Changed.', request_ids: [] } }, 409)
+  }
   if (/\/(activity|goal-plan|message-sources)$/.test(path) && as === 'guest') {
     window.refusedReads = [...(window.refusedReads || []), path]
     return json({ detail: 'Not available to guests.' }, 403)
@@ -318,7 +361,7 @@ if (page === 'public') {
   document.getElementById('splash')?.remove()
   root.render(createElement(QueryClientProvider, { client: queryClient },
     createElement('div', { className: 'chat-embed' }, createElement(ChatView, {
-      chatId: 'trip', embedded: true, showPicker: false, viewer: { role: 'guest', handle: '@alice' },
+      chatId: 'trip', embedded: true, showPicker: false, viewer: { role: 'guest', handle: '@alice', ownerHandle: '@sam' },
       embedOperations: ['chat:read', 'chat:stream', 'chat:send', 'chat:stop', 'chat:uploads', 'chat:media'],
       onSystemEvent: () => {},
     }))))
