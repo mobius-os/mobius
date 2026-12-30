@@ -46,7 +46,9 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
     if (!response.ok) throw await serverRefusal(response)
     const pairing = await response.json()
     setPairings(current => ({ ...current, [id]: pairing }))
-  }, replace ? 'Couldn’t make a new pairing command.' : 'Couldn’t show the pairing command.')
+  }, replace
+    ? 'Couldn’t confirm that a new command was made, so this one may or may not still work. Try making a new one again.'
+    : 'Couldn’t show the pairing command.')
 
   // An unpaired device's row opens on a command that still works; a paired one no longer needs it.
   const expanded = hosts.items.find(host => host.id === expandedId)
@@ -63,7 +65,7 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
     setAdding(false)
     setExpandedId(pairing.id)
     await hosts.reload()
-  }, 'Couldn’t add this device.')
+  }, 'Couldn’t confirm that the device was added. Check the list before adding it again.')
 
   const remove = async host => {
     const removal = removalOf(host)
@@ -75,7 +77,7 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
       hosts.update(items => items.filter(item => item.id !== host.id))
       setExpandedId(null)
       await hosts.reload()
-    }, host.online ? 'Couldn’t disconnect this device.' : 'Couldn’t remove this device.')
+    }, `Couldn’t confirm that this device was ${host.online ? 'disconnected' : 'removed'}. Check the list before trying again.`)
   }
 
   // Resolves to the failure to show beside the name, or '' when saved.
@@ -88,7 +90,7 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
         const saved = await response.json()
         hosts.update(items => items.map(item => item.id === host.id ? { ...item, name: saved.name || name } : item))
       } catch (cause) {
-        failed = failureMessage(cause, 'Couldn’t rename this device.')
+        failed = failureMessage(cause, 'Couldn’t confirm the new name. Try again.')
       }
     })
     return failed
@@ -103,7 +105,7 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
       const response = await apiFetch(commandPath(host, command, 'cancel'), { method: 'POST' })
       if (!response.ok && response.status !== 404) throw await serverRefusal(response)
       await hosts.reload()
-    }, 'Couldn’t stop this command.')
+    }, 'Couldn’t confirm that this command was stopped. Check its status before trying again.')
   }
 
   // An update reports its outcome in the device's own details, not the page's message.
@@ -119,13 +121,15 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
         const response = await apiFetch(`/connect/hosts/${host.id}/exec`, { method: 'POST', ...json({ cmd: host.update_command, timeout: 180, description: 'Update the runner' }), timeoutMs: 240_000 })
         if (!response.ok) {
           const refused = await serverRefusal(response)
-          result = { hostId: host.id, code: refused.code, errorMessage: refused.message || `The update didn’t complete (HTTP ${response.status}).` }
+          if (!refused.message) throw refused
+          result = { hostId: host.id, code: refused.code, errorMessage: refused.message }
         } else {
           const answer = await response.json()
           result = { hostId: host.id, exitCode: answer.exit_code, outcome: answer.outcome }
         }
-      } catch (cause) {
-        result = { hostId: host.id, errorMessage: failureMessage(cause, 'Couldn’t update this runner.') }
+      } catch {
+        // No answer: the runner itself shows whether the update went through.
+        result = { hostId: host.id, outcome: 'lost' }
       }
       setUpdates(current => ({ ...current, [host.id]: result }))
       await hosts.reload()

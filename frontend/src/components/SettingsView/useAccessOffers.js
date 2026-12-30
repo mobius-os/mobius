@@ -81,7 +81,7 @@ export default function useAccessOffers({ outbound, offers, hosts, action, setNo
     const response = await apiFetch('/connect/outbound', { method: 'POST', ...json({ label: draft.label.trim(), command: draft.command.trim(), agent: draft.agent }) })
     if (!response.ok) throw await serverRefusal(response)
     outbound.reload()
-  }, 'Couldn’t give access.')
+  }, 'Couldn’t confirm that access was given. Check the list before trying again.')
 
   // Withdrawing only cancels a waiting offer, and the platform answers the same
   // whether or not they had already accepted it. So it never says access
@@ -141,7 +141,7 @@ export default function useAccessOffers({ outbound, offers, hosts, action, setNo
     outbound.reload().then(() => {
       if (generation === reconnectGeneration.current[connection.id]) setReconnectCheck({ id: connection.id, label: connection.label, revision })
     })
-  }, `Couldn’t reconnect ${connection.label}.`)
+  }, `Couldn’t confirm that ${connection.label} is reconnecting. Check its status before trying again.`)
 
   // Say only what a list read after the reconnect shows.
   useEffect(() => {
