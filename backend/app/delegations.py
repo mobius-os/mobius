@@ -3917,7 +3917,9 @@ def repair_completed_activity_deliveries(
     models.ChatRun.status == "completed",
     models.ChatRun.provider_execution_admitted.is_(True),
     models.ChatRun.activity_delivery_json.is_not(None),
-  ).all()
+    # Oldest first, the order of ix_chat_runs_latest. Without it SQLite picks the
+    # status index and reads every completed run of every chat.
+  ).order_by(models.ChatRun.started_at, models.ChatRun.id).all()
   for envelope, parent_started_at in runs:
     if (
       not isinstance(envelope, dict)
