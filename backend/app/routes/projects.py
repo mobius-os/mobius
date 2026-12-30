@@ -3937,7 +3937,8 @@ def get_project_notes(
   owner's to see only: one may have been left out for being private."""
   from app import project_facts, project_filing, project_knowledge
   project = _project_for(db, project_id, principal, "viewer")
-  waiting = project_facts.waiting(db, project.id)
+  member = None if principal.is_owner else db.get(models.ProjectMember, principal.member_id)
+  waiting = project_facts.waiting(db, project.id, member)
   return {
     **project_knowledge.notes_view(project_knowledge.read(
       Path(get_settings().data_dir), project, _project_root(project),
