@@ -90,6 +90,7 @@ export function useWallet({ queryClient, active }) {
       next = { mode: 'unknown', pairing: previous }
     }
     if (!mounted.current) return
+    next = { ...next, read_at: Date.now() }
     const nextPairing = next?.pairing ?? null
     // Any summary read, even a superseded one, can settle or reverse a
     // payment without moving the spendable balance. Read history AFTER it.
@@ -226,10 +227,15 @@ export function useWallet({ queryClient, active }) {
       if (!current()) return
       // A purchase held for review was paid but not yet credited: same advice
       // as a slow one. A cancelled checkout charged nothing, so say nothing.
-      setNotice(status === 'paid' ? 'paid'
-        : status === 'pending' || status === 'needs_review' ? 'late' : null)
-      if (status === 'paid') creditsAdded()
-      void load()
+      if (status === 'paid') {
+        creditsAdded()
+        // Said beside the balance that already has them.
+        await load()
+        if (current()) setNotice('paid')
+      } else {
+        setNotice(status === 'pending' || status === 'needs_review' ? 'late' : null)
+        void load()
+      }
     } catch (error) {
       if (!current()) return
       popup.close()

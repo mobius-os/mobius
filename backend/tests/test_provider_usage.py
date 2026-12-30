@@ -3255,6 +3255,22 @@ async def test_a_disconnect_and_a_later_failing_probe_cannot_revive_the_old_read
   assert not provider_usage._last_reading_path(data_dir, "codex").exists()
 
 
+@pytest.mark.parametrize("change, expected", [
+  ({}, True), ({"credit_spendable": False}, False), ({"stale": True}, False),
+])
+def test_a_spendable_credit_balance_is_an_allowance(change, expected):
+  from app import provider_usage
+
+  snapshot = provider_usage.normalize_mobius_usage({
+    "balance": {"available_units": 0, "spendable_units": 5_000_000},
+    "credits": {
+      "usd_per_credit": "0.869565", "bought_micro": 5_750_000,
+      "model_only_micro": 0, "owed_micro": 0,
+    },
+  })
+  assert provider_usage.usage_confirms_allowance({**snapshot, **change}, "evolve") is expected
+
+
 @pytest.mark.parametrize(("window_id", "model", "expected"), [
   ("seven_day", "claude-opus-5-5", False),
   ("extra_usage", "claude-opus-5-5", True),

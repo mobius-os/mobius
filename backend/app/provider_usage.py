@@ -1638,6 +1638,8 @@ def usage_confirms_allowance(snapshot: dict[str, Any], model: str | None) -> boo
   """
   if snapshot.get("state") != "ready" or snapshot.get("stale"):
     return False
+  if snapshot.get("credit_spendable") is True:
+    return True  # A balance has no window: it can pay or it cannot.
 
   def limits_model(window: dict[str, Any]) -> bool:
     family = _MODEL_FAMILY_WINDOWS.get(window["id"])

@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsText, money } from '../../lib/creditsMoney.js'
-import { creditBalance, freeCreditsNote } from '../../lib/creditBalance.js'
+import { creditBalance, freeCreditsNote, unusableCreditsNote } from '../../lib/creditBalance.js'
 import { activityAmount, activityLabel, canReconnect } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import EarningsPanel from './EarningsPanel.jsx'
@@ -64,6 +64,7 @@ export default function WalletSection({
                 {updating ? 'Updating…' : total
                   ? [
                     freeCreditsNote(total),
+                    unusableCreditsNote(total),
                     // Named only when it is not Möbius's own service.
                     !summary.payouts_url && `Kept by ${summary.service_host}.`,
                     'Credits you buy never expire.',

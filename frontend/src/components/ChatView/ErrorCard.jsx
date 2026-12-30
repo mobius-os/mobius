@@ -87,10 +87,6 @@ export function errorCardViewModel(block) {
 // someone else manages, so name it and offer both routes to a refill, or none
 // where Möbius may not point to buying credits.
 export function creditsCopy(provider, forSale = canBuyCredits()) {
-  if (provider === 'mobius') {
-    // The owner's own credit. Settings knows whether more can be bought here.
-    return 'You’re out of credits for Möbius models. Your progress is saved. See your credits in Settings, under Möbius, then Resume.'
-  }
   const where = provider ? `Your ${providerInfoFor(provider).label} workspace` : 'Your workspace'
   const next = forSale
     ? 'Add credits, or ask whoever manages that workspace, then Resume.'

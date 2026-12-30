@@ -8,7 +8,7 @@ import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tansta
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
 import { creditsFigure, creditsMoney, creditsText } from '../creditsMoney.js'
-import { addsModelCredits, balanceGlance, creditBalance, freeCreditsNote, rateMicro } from '../creditBalance.js'
+import { addsModelCredits, balanceGlance, creditBalance, currentCredits, freeCreditsNote, rateMicro } from '../creditBalance.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
@@ -670,6 +670,7 @@ test('credits read as whole credits, a price exactly, and what can pay it rounde
   assert.equal(creditsFigure(12_500, 'price'), '12.5')
   assert.equal(creditsFigure(3_640_999, 'toSpend'), '3,640')
   assert.equal(creditsFigure(9_999, 'toSpend'), '9.99')
+  assert.equal(creditsFigure(1_150, 'toSpend'), '1.15')
   assert.equal(creditsFigure(undefined), '')
 })
 
@@ -690,6 +691,27 @@ test('the one balance adds free credits only to Möbius’s own wallet, and need
   assert.equal(freeCreditsNote(creditBalance(SUMMARY, FREE), 'en-GB'),
     'Includes 2,400 free credits for Möbius models, until 12 January.')
   assert.equal(freeCreditsNote(creditBalance(SUMMARY, null)), '')
+})
+
+test('credits just bought count as soon as the wallet has them', () => {
+  const read = (summary, readAt) => currentCredits(FREE, readAt, summary)
+  const bought = { ...SUMMARY, balance: { ...SUMMARY.balance, available_micro: 12_250_000 }, read_at: 2_000 }
+  assert.equal(creditBalance(bought, read(bought, 1_000)).micro, 14_650_000)
+  // The gateway read later, so it knows what was spent since.
+  assert.equal(read(bought, 3_000), FREE)
+  // A wallet that could not be read, or kept elsewhere, says nothing about these.
+  assert.equal(read({ ...bought, balance: null }, 1_000), FREE)
+  assert.equal(read({ ...bought, payouts_url: null }, 1_000), FREE)
+  assert.equal(read(null, 1_000), FREE)
+  assert.equal(currentCredits(null, 1_000, bought), null)
+})
+
+test('bought credits that cannot be spent are counted apart on every screen', () => {
+  const disputed = { ...FREE, bought_unusable: true }
+  assert.deepEqual(balanceGlance(SUMMARY, disputed), { kind: 'balance', micro: 2_400_000 })
+  const html = render({ credits: disputed })
+  assert.match(html, /2,400 credits available/)
+  assert.match(html, /2,250 credits you bought can’t be spent right now\./)
 })
 
 test('credits are offered for models only where the ones bought would pay for them', () => {

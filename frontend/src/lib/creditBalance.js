@@ -26,8 +26,22 @@ export function addsModelCredits(summary) {
 }
 
 /**
- * `{ micro, freeMicro, freeUntil }`, or null while no part can be read.
- * Nothing is added to a wallet kept elsewhere.
+ * The gateway's `credits`, read at `readAt`, with what the wallet says was
+ * bought once that was read later: right after a purchase the gateway's
+ * reading still lacks it.
+ */
+export function currentCredits(credits, readAt, summary) {
+  const bought = summary?.mode === 'customer' && !keptElsewhere(summary)
+    ? summary.balance?.available_micro ?? null : null
+  if (!credits || bought === null || !(summary.read_at > readAt)) return credits
+  return { ...credits, bought_micro: bought }
+}
+
+/**
+ * `{ micro, freeMicro, freeUntil, unusableMicro }`, or null while no part can
+ * be read. `micro` leaves out `unusableMicro`: bought credits that cannot be
+ * spent now, such as while a payment is disputed. Nothing is added to a wallet
+ * kept elsewhere.
  */
 export function creditBalance(summary, credits = null) {
   const wallet = summary?.mode === 'customer' ? summary : null
@@ -35,16 +49,18 @@ export function creditBalance(summary, credits = null) {
   const bought = models?.bought_micro ?? wallet?.balance?.available_micro ?? null
   if (bought === null) return null
   const freeMicro = models?.model_only_micro || 0
+  const unusableMicro = models?.bought_unusable ? bought : 0
   return {
-    micro: Math.max(0, bought + freeMicro - (models?.owed_micro || 0)),
+    micro: Math.max(0, bought - unusableMicro + freeMicro - (models?.owed_micro || 0)),
+    unusableMicro,
     freeMicro,
     freeUntil: freeMicro > 0 ? models.model_only_expires_at : null,
   }
 }
 
-/** What can pay for Möbius models now: without bought credits that cannot be spent. */
-export function modelBalance(credits) {
-  return creditBalance(null, credits?.bought_unusable ? { ...credits, bought_micro: 0 } : credits)
+/** "5,000 credits you bought can’t be spent right now.", or ''. */
+export function unusableCreditsNote(balance) {
+  return balance?.unusableMicro > 0 ? `${creditsText(balance.unusableMicro)} you bought can’t be spent right now.` : ''
 }
 
 /** "Includes 2,400 free credits for Möbius models, until 12 January.", or ''. */

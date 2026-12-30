@@ -47,7 +47,7 @@ import {
 } from '../../lib/mobiusAccount.js'
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { creditsFigure, creditsText } from '../../lib/creditsMoney.js'
-import { balanceGlance, freeCreditsNote, modelBalance, rateMicro } from '../../lib/creditBalance.js'
+import { balanceGlance, creditBalance, freeCreditsNote, rateMicro, unusableCreditsNote } from '../../lib/creditBalance.js'
 import { showsCreditsRow } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
@@ -532,8 +532,8 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
     // Without a credits answer (an older gateway) amounts stay in dollars, and
     // credits people buy do not pay for models.
     const addCredits = credits ? onOpenCredits : null
-    const balance = modelBalance(credits)
-    const unusable = credits?.bought_unusable ? creditsText(credits.bought_micro) : ''
+    const balance = creditBalance(null, credits)
+    const unusable = unusableCreditsNote(balance)
     const available = credits ? balance && creditsText(balance.micro) : formatCredit(access.balance.available_units)
     // Credits bought before the trial is started pay for models all the same,
     // so they are shown beside the offer.
@@ -552,7 +552,7 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
             <span className="settings-item__sub settings-item__sub--wrap">
               {empty
                 ? credits ? `You’ve used all your credits.${creditsHint}` : 'Your credit has run out. Ask your Möbius provider to add more.'
-                : [freeCreditsNote(balance), unusable && `${unusable} you bought can’t be spent right now.`].filter(Boolean).join(' ')
+                : [freeCreditsNote(balance), unusable].filter(Boolean).join(' ')
                   || 'For Möbius models in chats and agents.'}
             </span>
           </span>

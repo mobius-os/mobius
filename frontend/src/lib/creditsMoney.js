@@ -28,7 +28,7 @@ export const MICRO_PER_CREDIT = 1_000
 export function creditsFigure(micro, as = '') {
   let credits = Number(micro) / MICRO_PER_CREDIT
   if (!Number.isFinite(credits)) return ''
-  if (as === 'toSpend' && credits >= 0.01) credits = credits >= 10 ? Math.floor(credits) : Math.floor(credits * 100) / 100
+  if (as === 'toSpend' && credits >= 0.01) credits = credits >= 10 ? Math.floor(credits) : Math.floor(Number(micro) / 10) / 100
   if (as !== 'price' && credits > 0 && credits < 0.01) return `<${new Intl.NumberFormat().format(0.01)}`
   const maximumFractionDigits = as === 'price' ? 3 : Math.abs(credits) < 10 ? 2 : 0
   return new Intl.NumberFormat(undefined, { maximumFractionDigits }).format(credits)
