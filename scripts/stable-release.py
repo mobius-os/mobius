@@ -42,6 +42,8 @@ from pathlib import Path
 IMAGE = "ghcr.io/mobius-os/mobius"
 RECORD_NAME = "release.json"
 PROOF_ARTIFACT = "image-proof"
+# The job of IMAGE_WORKFLOW that records the proof.
+PROOF_JOB = "prove"
 IMAGE_WORKFLOW = "main-image.yml"
 TEST_WORKFLOW = "test.yml"
 RELEASE_WORKFLOW = "stable-release.yml"
@@ -72,8 +74,12 @@ OWNER_HINT = (
 )
 # GitHub refuses a pull request body over 65536 characters.
 PULL_CHANGES_LIMIT = 40_000
-# How GitHub ends each line of its generated notes.
-CREDIT = re.compile(r" by @\S+ in https://\S+$", re.MULTILINE)
+# How GitHub ends each line of its generated notes, and how a squash merge ends its subject.
+CREDIT = re.compile(r"(?: by @\S+ in https://\S+| \(#\d+\))+$", re.MULTILINE)
+# The section of those notes that names each first-time contributor again.
+NEW_CONTRIBUTORS = re.compile(r"^## New Contributors\n(?:\* .*\n?)*", re.MULTILINE)
+# A code span, or outside one an @name, which notifies, or a #number, which links.
+MENTION = re.compile(r"(`[^`\n]*`)|((?<![\w.])@\w[\w/-]*|(?:[\w.-]+/[\w.-]+)?#\d+)")
 DISPATCH_TRIES = 6
 DISPATCH_WAIT_SECONDS = 5
 # GitHub refuses a release body over 125000 characters. The notes are measured
@@ -429,14 +435,25 @@ def proven_digest(repo: str, run_id: int, sha: str) -> str:
     return proof["digest"]
 
 
+def proof_conclusion(repo: str, run_: dict) -> str:
+    """How one image publication concluded as a proof: its proof job decides.
+
+    A run on stable goes on to tag a version branch's merge. That job must not
+    take the proof back when it fails, or the built commit could not be tagged.
+    """
+    if run_["conclusion"] == "success" or PROOF_JOB in passed_jobs(repo, run_["id"]):
+        return "success"
+    return run_["conclusion"] or "running"
+
+
 def wait_for_proof(repo: str, sha: str, sleep=time.sleep) -> str:
     state = "pending"
     for _ in range(PROOF_POLLS):
         runs = image_runs(repo, sha)
-        state = proof_state([run_["conclusion"] or "running" for run_ in runs])
+        conclusions = [proof_conclusion(repo, run_) for run_ in runs]
+        state = proof_state(conclusions)
         if state == "success":
-            passed = next(run_ for run_ in runs if run_["conclusion"] == "success")
-            return proven_digest(repo, passed["id"], sha)
+            return proven_digest(repo, runs[conclusions.index("success")]["id"], sha)
         if state == "failed":
             raise Refused(f"The image publication for {sha} failed; rerun it before this release.")
         sleep(PROOF_POLL_SECONDS)
@@ -590,13 +607,30 @@ def version_number(tag: str) -> tuple[int, ...] | None:
     return tuple(map(int, numbered.groups())) if numbered else None
 
 
+def released_versions(repo: str) -> list[str]:
+    """The versions of the releases this workflow published or started."""
+    return [r["tag_name"] for r in releases(repo) if r["draft"] or record_asset(r)]
+
+
+def latest_number(released: list[str]) -> tuple[int, ...]:
+    return max(filter(None, map(version_number, released)), default=(0, 0, 0))
+
+
+def branched_versions() -> set[str]:
+    """The versions that have a release branch on GitHub, merged or not."""
+    refs = git("ls-remote", "origin", "refs/heads/release/*").splitlines()
+    found = (VERSION_BRANCH.fullmatch(line.split("\t")[1].removeprefix("refs/heads/")) for line in refs)
+    return {named.group(1) for named in found if named}
+
+
 def next_version(released: list[str], taken: set[str], typed: str) -> str:
     """The version to make: the typed one, or the last release's next number.
 
-    `taken` holds every tag name. A number whose release failed keeps its tag,
-    which cannot move, so counting on skips it.
+    `taken` holds every tag name and every version that has a branch. A release
+    that failed keeps its tag, which cannot move, or its branch, which cannot
+    be made again, so counting on skips its number.
     """
-    latest = max(filter(None, map(version_number, released)), default=(0, 0, 0))
+    latest = latest_number(released)
     if typed:
         version = typed if typed.startswith("v") else f"v{typed}"
         number = version_number(version)
@@ -612,14 +646,26 @@ def next_version(released: list[str], taken: set[str], typed: str) -> str:
 
 
 def open_release(repo: str) -> dict | None:
-    """The one open pull request that brings a release branch into stable."""
+    """The one open pull request that brings a release branch into stable.
+
+    Refused when its version can no longer be released, as when an urgent fix
+    was released under that number by hand while it was open.
+    """
     pulls = json.loads(gh_api(f"repos/{repo}/pulls?base=stable&state=open&per_page=100"))
     found = [pull for pull in pulls if pull["head"]["ref"].startswith("release/")]
     by_hand = [pull for pull in found if version_branch(repo, pull) is None]
     if by_hand or len(found) > 1:
         numbers = ", ".join(f"#{pull['number']}" for pull in (by_hand or found))
         raise Refused(f"Another release is open: {numbers}. Merge or close it first, then run this again.")
-    return found[0] if found else None
+    if not found:
+        return None
+    version = version_branch(repo, found[0])
+    if remote_tag_commit(version) or version_number(version) <= latest_number(released_versions(repo)):
+        raise Refused(
+            f"#{found[0]['number']} is open for {version}, which is already tagged or not newer than the last "
+            "release. Close it, then run this again."
+        )
+    return found[0]
 
 
 def main_image_states(repo: str) -> dict[str, str]:
@@ -655,8 +701,8 @@ def choose(repo: str, typed: str) -> dict[str, str]:
         if is_ancestor(commit, pull["head"]["sha"]):
             raise Refused(f"#{pull['number']} already has {commit}, the newest commit of main with a tested image.")
     else:
-        released = [r["tag_name"] for r in releases(repo) if r["draft"] or record_asset(r)]
-        version = next_version(released, set(git("tag", "--list").splitlines()), typed)
+        taken = set(git("tag", "--list").splitlines()) | branched_versions()
+        version = next_version(released_versions(repo), taken, typed)
     return {"commit": commit, "version": version}
 
 
@@ -671,9 +717,15 @@ def require_nothing_only_on_stable(commit: str) -> None:
         raise Refused("Stable has changes that main lacks. Bring them to main first, so that this release keeps them.")
 
 
+def titles_only(changes: str) -> str:
+    """A list of changes that notifies nobody and marks no pull request."""
+    titles = CREDIT.sub("", NEW_CONTRIBUTORS.sub("", changes))
+    return MENTION.sub(lambda found: found.group(1) or f"`{found.group(2)}`", titles)
+
+
 def left_out(commit: str) -> str:
     """The newer changes of main that this release does not have, for its description."""
-    newer = git("log", "--first-parent", "--format=- %s", f"{commit}..origin/main")
+    newer = titles_only(git("log", "--first-parent", "--format=- %s", f"{commit}..origin/main"))
     if not newer:
         return ""
     return (
@@ -688,7 +740,7 @@ def pull_body(repo: str, version: str, commit: str, written: str) -> str:
     previous = max(published, key=lambda name: version_number(name) or (0,), default=None)
     # Titles only: a name or a link here would notify every author and mark
     # every pull request, each time the workflow runs.
-    changes = CREDIT.sub("", generated_notes(repo, version, commit, previous)) if previous else ""
+    changes = titles_only(generated_notes(repo, version, commit, previous)) if previous else ""
     head = (
         f"**Merging this releases {version} to everyone on Stable.** GitHub then builds the final image, tests it "
         "and publishes the version. If the image fails, nothing is released.\n\n"
@@ -765,6 +817,24 @@ def propose(repo: str, version: str, commit: str) -> None:
     summary(f"[{title}]({json.loads(answer)['html_url']}) is ready. Merge it into stable to release it.")
 
 
+def buried_version(repo: str, sha: str) -> str | None:
+    """A version merged into stable under `sha` in the same update, still untagged.
+
+    Only the last commit of an update starts main-image.yml, so that merge has
+    no image and no run of its own to report it. The first commit under `sha`
+    with a run of its own ends the update.
+    """
+    commits = stable_commits()
+    for commit in commits[commits.index(sha) + 1:]:
+        pull = merged_pull(repo, commit)
+        if pull is None or image_runs(repo, commit):
+            break
+        version = version_branch(repo, pull)
+        if version and remote_tag_commit(version) is None:
+            return version
+    return None
+
+
 def tag(repo: str, sha: str) -> None:
     """Give a merged version branch its version and start its release.
 
@@ -774,6 +844,12 @@ def tag(repo: str, sha: str) -> None:
     pull = merged_pull(repo, sha)
     version = version_branch(repo, pull) if pull else None
     if version is None:
+        if buried := buried_version(repo, sha):
+            raise Refused(
+                f"{buried} was merged, but stable received it together with later merges in one update, so only "
+                f"this commit has an image and nothing is released. To release this commit as {buried}: "
+                f"git tag {buried} {sha} && git push origin {buried}"
+            )
         summary("This merge is not of a release/v1.2.3 branch, so nothing is released until someone tags it.")
         return
     named = remote_tag_commit(version)

@@ -1040,3 +1040,5 @@ def test_release_to_stable_tests_before_it_proposes_and_releases_only_a_proven_m
   assert released["needs"] == "prove"
   assert "github.ref == 'refs/heads/stable'" in released["if"]
   assert released["steps"][-1]["run"] == "python3 scripts/stable-release.py tag"
+  # It reads stable's history for a version that got no image of its own.
+  assert released["steps"][0]["with"]["fetch-depth"] == 0

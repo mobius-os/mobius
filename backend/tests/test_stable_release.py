@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from app import platform_channel
 
@@ -135,6 +136,7 @@ def test_image_publication_standing(conclusions, state):
 def test_a_tag_that_arrives_before_its_image_run_waits(monkeypatch):
   seen = iter([[], [{"id": 1, "conclusion": None}], [{"id": 7, "conclusion": "success"}]])
   monkeypatch.setattr(release, "image_runs", lambda repo, sha: next(seen))
+  monkeypatch.setattr(release, "passed_jobs", lambda repo, run_id: set())
   monkeypatch.setattr(release, "proven_digest", lambda repo, run_id, sha: f"{DIGEST}:{run_id}")
   waits = []
   assert release.wait_for_proof("o/r", SHA, sleep=waits.append) == f"{DIGEST}:7"
@@ -143,8 +145,26 @@ def test_a_tag_that_arrives_before_its_image_run_waits(monkeypatch):
 
 def test_a_failed_image_publication_ends_the_wait(monkeypatch):
   monkeypatch.setattr(release, "image_runs", lambda repo, sha: [{"id": 1, "conclusion": "failure"}])
+  monkeypatch.setattr(release, "passed_jobs", lambda repo, run_id: {"publish"})
   with pytest.raises(release.Refused, match="failed"):
     release.wait_for_proof("o/r", SHA, sleep=lambda seconds: None)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", None])
+def test_what_runs_after_the_proof_cannot_take_it_back(monkeypatch, conclusion):
+  # The run goes on to tag the merge. That job failing, or still running, must
+  # not stop the proven commit from being released.
+  monkeypatch.setattr(release, "image_runs", lambda repo, sha: [{"id": 1, "conclusion": conclusion}])
+  monkeypatch.setattr(release, "passed_jobs", lambda repo, run_id: {"publish", release.PROOF_JOB})
+  monkeypatch.setattr(release, "proven_digest", lambda repo, run_id, sha: DIGEST)
+  assert release.wait_for_proof("o/r", SHA, sleep=lambda seconds: pytest.fail("waited")) == DIGEST
+
+
+def test_the_proof_job_is_the_one_the_image_workflow_names():
+  # A job reports under its `name`, or under its id when it has none.
+  workflow = SCRIPT.parents[1] / ".github" / "workflows" / "main-image.yml"
+  job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"][release.PROOF_JOB]
+  assert "name" not in job
 
 
 def test_the_tag_is_checked_again_before_the_image_tags_move(monkeypatch):
@@ -707,6 +727,7 @@ class FakeGitHub:
 
   def __init__(self, origin: Path, monkeypatch):
     self.origin, self.pulls, self.images, self.released = origin, [], {}, []
+    self.built = set()  # commits of stable that have an image publication
     self.started, self.refused_starts, self.writes = [], 0, []
     real = release.run
     monkeypatch.setattr(release, "gh_api", self.api)
@@ -758,12 +779,19 @@ class FakeGitHub:
       self.writes.append((method, path))
     if path.startswith("actions/workflows/main-image.yml/runs?branch=main"):
       return json.dumps({"workflow_runs": [{"head_sha": s, "conclusion": c} for s, c in self.images.items()]})
+    if path.startswith("actions/workflows/main-image.yml/runs?head_sha="):
+      sha = path.partition("head_sha=")[2].partition("&")[0]
+      return json.dumps({"workflow_runs": [{"id": 1, "conclusion": "success"}] if sha in self.built else []})
     if path == "releases":
       return json.dumps([self.released])
     if path == "releases/generate-notes":
       return json.dumps({"body": (
+        "## What's Changed\n"
         f"* changes since {sent['previous_tag_name']} by @someone in https://github.com/{REPO}/pull/7\n"
-        "* a title by @ hand in words by @other-one in https://github.com/x/y/pull/8"
+        "* a title by @ hand in words by @other-one in https://github.com/x/y/pull/8\n"
+        "\n## New Contributors\n"
+        f"* @newcomer made their first contribution in https://github.com/{REPO}/pull/7\n"
+        f"\n**Full Changelog**: https://github.com/{REPO}/compare/v0.0.5...v0.0.6"
       )})
     if path.startswith("pulls?base=stable&state=open"):
       return json.dumps([p for p in self.pulls if p["state"] == "open"])
@@ -844,9 +872,11 @@ def test_a_run_makes_the_next_version_as_a_branch_and_merging_it_releases_it(git
   assert _git(github.origin, "rev-parse", "release/v0.0.6^{tree}") == _git(github.origin, "rev-parse", "main^{tree}")
   _git(github.origin, "merge-base", "--is-ancestor", "stable", "release/v0.0.6")
   assert "releases v0.0.6 to everyone on Stable" in pull["body"]
-  assert "* changes since v0.0.5\n* a title by @ hand in words" in pull["body"]
+  assert "* changes since v0.0.5\n* a title by @ hand in words\n" in pull["body"]
   # It notifies nobody and marks no other pull request.
   assert "@someone" not in pull["body"] and "/pull/" not in pull["body"]
+  assert "@newcomer" not in pull["body"] and "New Contributors" not in pull["body"]
+  assert "**Full Changelog**" in pull["body"]
   assert "Not in this release" not in pull["body"]
   assert github.started == [("test.yml", "release/v0.0.6")]
 
@@ -938,6 +968,91 @@ def test_an_open_release_with_changes_of_its_own_is_not_overwritten(github):
 
   with pytest.raises(release.Refused, match="changes of its own"):
     _run_release_to_stable()
+  assert github.writes == []
+
+
+def test_names_and_numbers_in_a_title_are_neither_notified_nor_linked(github):
+  # Squash subjects of main end in the pull request's number, and some titles
+  # carry a handle, a package name or another reference.
+  tested = _git(github.origin, "rev-parse", "main")
+  _git(github.origin, "checkout", "-q", "main")
+  _git(github.origin, "commit", "-q", "--allow-empty", "-m",
+       "Share a chat by @handle, see #12 and o/r#13; keep `@codemirror/view #4` (a@b.c) (#3177)")
+
+  assert _run_release_to_stable()["commit"] == tested
+
+  assert (
+    "- Share a chat by `@handle`, see `#12` and `o/r#13`; keep `@codemirror/view #4` (a@b.c)\n"
+  ) in github.pulls[0]["body"]
+
+
+def test_a_number_whose_branch_is_left_over_is_skipped_before_the_tests(github):
+  # Closed without a merge, or merged with an image that failed: no tag, but the
+  # branch stays and cannot be made again.
+  _run_release_to_stable()
+  github.pulls[0]["state"] = "closed"
+  github.images[_change(github.origin, "third")] = "success"
+
+  assert release.choose(REPO, "")["version"] == "v0.0.7"
+  with pytest.raises(release.Refused, match="v0.0.6 is taken"):
+    release.choose(REPO, "v0.0.6")
+
+
+@pytest.mark.parametrize("take", [
+  lambda g: _git(g.origin, "tag", "v0.0.6", "main"),
+  lambda g: g.publish("v0.1.0", _git(g.origin, "rev-parse", "stable")),
+])
+def test_an_open_release_whose_number_was_used_meanwhile_is_refused(github, take):
+  # An urgent fix took the next number by hand while the release was open.
+  chosen = _run_release_to_stable()
+  take(github)
+  github.images[_change(github.origin, "third")] = "success"
+  github.writes.clear()
+
+  with pytest.raises(release.Refused, match="#100 is open for v0.0.6.*Close it"):
+    release.choose(REPO, "")
+  # Also when the number is taken while the browser tests run.
+  with pytest.raises(release.Refused, match="Close it"):
+    release.propose(REPO, chosen["version"], _git(github.origin, "rev-parse", "main"))
+  assert github.writes == []
+
+
+def _merge_in_one_update(github) -> tuple[str, str]:
+  """A release, then another pull request, added to stable by one queue update."""
+  _run_release_to_stable()
+  approved = github.merge(100)
+  github.open_by_hand("later-fix")
+  _git(github.origin, "branch", "later-fix", "stable")
+  github.pulls[1]["head"]["sha"] = _change(github.origin, "later", branch="later-fix")
+  tip = github.merge(101)
+  github.built.add(tip)
+  github.started.clear()
+  github.writes.clear()
+  return approved, tip
+
+
+def test_an_approved_version_that_got_no_image_fails_the_step_and_names_the_tag_to_push(github):
+  _, tip = _merge_in_one_update(github)
+
+  with pytest.raises(release.Refused, match=f"git tag v0.0.6 {tip} && git push origin v0.0.6"):
+    release.tag(REPO, tip)
+  assert github.writes == [] and github.started == []
+
+
+def test_a_buried_version_that_was_tagged_since_no_longer_fails(github):
+  _, tip = _merge_in_one_update(github)
+  _git(github.origin, "tag", "v0.0.6", tip)
+
+  release.tag(REPO, tip)
+  assert github.writes == []
+
+
+def test_a_release_of_an_earlier_update_is_not_reported_again(github):
+  # It had its own image, so its own run tagged it or failed.
+  approved, tip = _merge_in_one_update(github)
+  github.built.add(approved)
+
+  release.tag(REPO, tip)
   assert github.writes == []
 
 

@@ -140,7 +140,8 @@ Settings › Updates › Version.
    `release/v1.2.3`. Leave the version empty for the next number. What you write
    under "For owners" is published at the top of the release. While a release is
    open, running it again updates that pull request. It refuses when `stable`
-   has a change that `main` lacks.
+   has a change that `main` lacks, and when the open release's number has been
+   released or tagged by hand meanwhile.
 2. Add the pull request to the merge queue. **This is the approval: the version
    goes out to everyone on Stable once its image passed.** The queue tests the
    merged tree and adds it as a merge commit, so `stable` keeps the history of
@@ -152,6 +153,8 @@ Settings › Updates › Version.
    hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
+   When one of those is a release, the run of the last commit fails and names
+   the tag to push for it.
 3. When the image passed, `main-image.yml` tags the merge with the version of its
    branch and starts `.github/workflows/stable-release.yml`, which checks
    the tag, waits for the image proof, records a draft release with

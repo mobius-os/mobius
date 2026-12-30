@@ -218,6 +218,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0   # stable's history, for a version without an image
       - name: Tag the version and start its release
         env:
           GH_TOKEN: ${{ github.token }}
