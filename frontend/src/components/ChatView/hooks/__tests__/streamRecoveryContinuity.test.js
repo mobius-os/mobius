@@ -213,6 +213,25 @@ test('an empty Send that the server queues behind other work starts no stream', 
   assert.equal(visibleAnswer(), 'The answer before interruption')
 })
 
+for (const running of [false, true]) {
+  test(`a send from an idle view that only joins the queue ${running ? 'attaches to the turn that runs' : 'leaves nothing running'}`, async () => {
+    await setup()
+    const streamRequested = deferred()
+    const stream = deferred()
+    globalThis.fetch = async (_url, options) => {
+      if (options.method === 'POST') return Response.json({ status: 'queued', running }, { status: 202 })
+      streamRequested.resolve()
+      return stream.promise
+    }
+    const result = await hook.result.current.sendMessage('also check X')
+    assert.equal(result.status, 'queued')
+    assert.equal(hook.result.current.isStreaming, running)
+    if (running) await streamRequested.promise
+    hook.result.current.disconnect()
+    stream.resolve(new Response(null, { status: 204 }))
+  })
+}
+
 for (const [action, options] of [
   ['manual Resume', { continuation: 'manual' }],
   ['answer', { answers: { question: 'Yes' } }],

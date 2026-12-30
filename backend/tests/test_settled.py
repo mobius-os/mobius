@@ -260,8 +260,8 @@ def _locks(expr) -> bool:
   """Whether an ``async with`` item looks like a lock.
 
   Any lock-like name counts: ``fs_locks.*`` calls, the chat transition lock,
-  ``_APPLY_LOCK``, route-local wrappers such as a stack's source locks, and
-  plain ``lock`` or ``self._lock`` attributes.
+  ``_APPLY_LOCK``, route-local lock wrappers, and plain ``lock`` or
+  ``self._lock`` attributes.
   """
   if isinstance(expr, ast.Call):
     func = expr.func

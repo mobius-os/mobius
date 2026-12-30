@@ -19,6 +19,8 @@ export function assistantReplyRoot(message) {
 
 export function isHiddenReplyCarrier(message, root) {
   return !!(root && isSteeredUserMessage(message) && message.hidden
+    // Drawn in its place, as the owner's answered card, so the reply parts there.
+    && !message.owner_answers?.length
     // Helper delivery names its logical Goal root, not necessarily this
     // physical attempt. The caller still requires equal explicit reply roots
     // on both sides; foreign peer/generic carriers remain boundaries.

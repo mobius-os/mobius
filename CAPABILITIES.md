@@ -800,10 +800,11 @@ power, so it must not cost the owner a consent row or make a Store app dormant;
 rules: the host binds it to the exact visible `contentWindow`, the app id is
 never taken from the payload, and the sheet's words come from the server. The
 shell acks a request it accepts, and the runtime rejects it after a short wait
-without an ack, so a tab whose shell predates the request fails fast. Enforcement
-is per app: only an app that declares `"owner_confirm": true` in its manifest is
-refused at the guarded routes without a grant. That key is not part of the
-capability contract, so it adds no consent row and cannot make an app dormant.
+without an ack, so a tab whose shell predates the request fails fast. Every app
+token is refused at the guarded routes without a grant, whatever its manifest
+declares, because each of them writes to GitHub under the owner's account or
+allows one of the owner's connections or devices. Asking adds no consent row and
+cannot make an app dormant.
 
 ## Provider contract
 

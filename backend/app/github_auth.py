@@ -121,6 +121,25 @@ def get_token() -> str | None:
   return token if isinstance(token, str) and token else None
 
 
+def connected_account() -> tuple[str, str] | None:
+  """The connected GitHub account's numeric id as text and its token, from one read; None when not connected.
+
+  The id is recorded with the token at connect time and replaced only with
+  it, so it names the account every write with that token acts as.
+  """
+  state = read_state() or {}
+  user_id, token = state.get("user_id"), state.get("token")
+  if not (isinstance(token, str) and token and isinstance(user_id, (int, str)) and str(user_id)):
+    return None
+  return str(user_id), token
+
+
+def connected_user_id() -> str:
+  """The connected GitHub account's numeric id as text, "" when not connected."""
+  account = connected_account()
+  return account[0] if account else ""
+
+
 def noreply_email(login: str, user_id: int | str | None) -> str:
   user_id_text = str(user_id or "").strip()
   local_part = f"{user_id_text}+{login}" if user_id_text else login

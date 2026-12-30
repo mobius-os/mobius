@@ -840,6 +840,25 @@ def test_a_push_with_another_github_account_is_refused(github, prepared, monkeyp
   assert calls == []
 
 
+def test_a_push_under_a_card_is_held_to_the_approved_account(github, prepared, monkeypatch):
+  """No tick of its own is spent, and every later command must use the token of the account the owner approved."""
+  monkeypatch.setattr(github_routes, "_spend_publish_approval", lambda *_a, **_k: pytest.fail("spent a tick"))
+  held = []
+  monkeypatch.setattr(github_routes, "approved_account", SimpleNamespace(set=held.append))
+  owner = github.db.query(models.Owner).first()
+  run = github.db.query(models.ChatRun).filter_by(chat_id=github.chat.id, status="running").first()
+  agent = Principal(owner=owner, app_id=None, chat_id=github.chat.id, run_id=run.id)
+  accept = lambda: asyncio.run(github_routes._accept_set_card(
+    github.db, agent, prepared.card_id, prepared.app_id, "set-new", prepared.record))
+  accept()
+  assert [account[0] for account in held] == ["42"]
+  # The connection changed between GitHub's answer and the token the push would use.
+  monkeypatch.setattr(github_routes.github_auth, "connected_account", lambda: ("7", "other-token"))
+  with pytest.raises(HTTPException) as caught:
+    accept()
+  assert caught.value.detail == cards.ACCOUNT_CHANGED and len(held) == 1
+
+
 def test_an_update_pushes_only_to_a_ticked_open_pull_request(github, owner_token, monkeypatch):
   _write_token(login="owner", user_id=42)
   app_id, _token = _app_token(github.client, owner_token, github_access=True)
@@ -859,7 +878,7 @@ def test_an_update_pushes_only_to_a_ticked_open_pull_request(github, owner_token
   agent = Principal(owner=owner, app_id=None, chat_id=github.chat.id, run_id=run.id)
   covered = asyncio.run(cards.require_push_approved(github.db, agent, ticked, app_id=app_id,
                                                     record_id="set-update", record=record))
-  assert covered == {"id": ticked, "row": "p2"}
+  assert covered == {"id": ticked, "row": "p2", "actor_id": "42"}
   # The tick allows code: words, labels, screenshots or a replaced branch need their own approval.
   for change, refusal in ((lambda r: r["plan"].update(title="Another title"), cards.WORDS_CHANGE),
                           (lambda r: r["plan"].update(body_draft="Other words."), cards.WORDS_CHANGE),

@@ -199,6 +199,14 @@ def set_owner_shared(db: Session, chat_id: str, shared: bool) -> None:
     db.delete(found)
 
 
+def end_owner_sharing(db: Session, project_id: str) -> None:
+  """Stop sharing every chat the owner shared with the project: each share was
+  a decision about the people who were in it. The caller commits."""
+  db.query(models.ProjectSharedChat).filter(models.ProjectSharedChat.chat_id.in_(
+    select(models.Chat.id).where(models.Chat.project_id == project_id),
+  )).delete(synchronize_session=False)
+
+
 def shared_by_members(db: Session, project_id: str) -> list[tuple[models.Chat, models.ProjectMember]]:
   """Members' live chats they shared in the project, with whose, most recent
   first: what the owner may read."""

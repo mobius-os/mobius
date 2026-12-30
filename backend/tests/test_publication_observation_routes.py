@@ -6,7 +6,6 @@ import subprocess
 import threading
 from types import SimpleNamespace
 from pathlib import Path
-from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -16,7 +15,7 @@ from app.config import get_settings
 from app.database import SessionLocal, checked_out_connections
 from app.main import app
 from app.routes import github as routes
-from tests.publication_confirmation import post_confirmed, with_confirmation
+from tests.publication_confirmation import grant_publication, post_confirmed, with_confirmation
 from tests.test_github_routes import _app_token, _write_contribution
 
 
@@ -68,7 +67,7 @@ def observation(client, owner_token, monkeypatch):
   monkeypatch.setattr(github_contribution_git, "_gh", remote)
   monkeypatch.setattr(routes.github_auth, "read_state", lambda: {"login": "fork", "user_id": 42})
   def forbidden(*args, **kwargs): raise AssertionError("Observation entered a mutation/source path")
-  for name in ("_submit_prepared_pr", "_advance_merged_parent_successor", "_land_reviewed_stack",
+  for name in ("_submit_prepared_pr", "_advance_merged_parent_successor",
                "_apply_reviewed_pr_labels", "_personal_resume_allowed", "_claim_record",
                "_record_pending_equivalence_locked"):
     monkeypatch.setattr(routes, name, forbidden)
@@ -286,24 +285,10 @@ async def test_unchanged_inflight_public_owner_blocks_observation(observation, m
 
 
 @pytest.mark.parametrize("suffix", ["/{record_id}/submit", "/{record_id}/update-existing",
-  "/{record_id}/update", "/{record_id}/ready", "/submit-stack", "/update-stack", "/land-stack"])
+  "/{record_id}/update", "/{record_id}/ready"])
 def test_every_public_owner_shares_observer_admission_mutex(suffix):
   route = next(r for r in routes.router.routes if r.path == "/api/github/contributions/{app_id}" + suffix)
-  expected = routes._serialize_stack_action if suffix.endswith("-stack") else routes._serialize_ready_action
-  assert any(dependency.call is expected for dependency in route.dependant.dependencies)
-
-
-@pytest.mark.asyncio
-async def test_overlapping_stack_locks_have_one_stable_order():
-  async with routes._publication_action_locks(1, ["z", "a"]):
-    waiting = asyncio.create_task(_take_stack(["a", "z"]))
-    await asyncio.sleep(0)
-    assert not waiting.done()
-  assert await asyncio.wait_for(waiting, 1) == "done"
-
-
-async def _take_stack(ids):
-  async with routes._publication_action_locks(1, ids): return "done"
+  assert any(dependency.call is routes._serialize_ready_action for dependency in route.dependant.dependencies)
 
 
 @pytest.mark.asyncio
@@ -313,7 +298,7 @@ async def test_cancelled_sender_retains_action_mutex_until_effect_worker_finishe
     entered.set()
     assert finish.wait(5)
   async def sender():
-    async with routes._publication_action_locks(1, ["cancelled"]):
+    async with routes._ready_action_lock(1, "cancelled"):
       await settled.run_settled(public_effect)
   task = asyncio.create_task(sender())
   assert await asyncio.to_thread(entered.wait, 5)
@@ -321,7 +306,7 @@ async def test_cancelled_sender_retains_action_mutex_until_effect_worker_finishe
   await asyncio.sleep(0)
   task.cancel()  # even a second cancellation cannot release the live worker
   async def observer():
-    async with routes._publication_action_locks(1, ["cancelled"]): return "observed"
+    async with routes._ready_action_lock(1, "cancelled"): return "observed"
   waiting = asyncio.create_task(observer())
   await asyncio.sleep(.02)
   assert not task.done() and not waiting.done()
@@ -352,9 +337,10 @@ def test_public_owner_cannot_consume_a_crashed_local_settlement(client, observat
 async def test_actual_submit_route_owns_unchanged_effect_window(observation, monkeypatch, phase):
   f = observation
   entered, finish = threading.Event(), threading.Event()
+  confirmed = {"plan": {"repo": "mobius-os/app-demo"}}
   # Exercise the real HTTP owner and its settlement, replacing only its
   # preflight/public effect with a deterministic synthetic GitHub operation.
-  monkeypatch.setattr(routes, "confirmed_publication_records", lambda *a: {})
+  monkeypatch.setattr(routes, "confirmed_publication_records", lambda ids, _confirmed: {ids[0]: confirmed})
   monkeypatch.setattr(routes, "_assert_confirmed_publication", lambda *a, **k: None)
   monkeypatch.setattr(routes, "_personal_resume_allowed", lambda **k: False)
   def claim(**kwargs):
@@ -379,7 +365,9 @@ async def test_actual_submit_route_owns_unchanged_effect_window(observation, mon
   def proof(*args): observed.set(); pytest.fail("Active/settled sender must own this outcome")
   monkeypatch.setattr(routes, "observe_publication_effect", proof)
   async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-    sender = asyncio.create_task(client.post(f["url"].removesuffix("observe") + "submit", headers=f["headers"]))
+    send_url = f["url"].removesuffix("observe") + "submit"
+    _tap(send_url, {"expected_record": confirmed})  # the owner's sheet tap for the send
+    sender = asyncio.create_task(client.post(send_url, headers=f["headers"]))
     assert await asyncio.to_thread(entered.wait, 5)
     observer = asyncio.create_task(client.post(f["url"], headers=f["headers"]))
     await asyncio.sleep(.02)
@@ -406,6 +394,7 @@ async def test_public_request_waiting_on_observer_does_not_hold_auth_database_le
   monkeypatch.setattr(routes, "observe_publication_effect", proof)
   send_url = f["url"].removesuffix("observe") + "submit"
   confirmed = with_confirmation(send_url, None)  # before the observer settles it
+  _tap(send_url, confirmed)
   async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
     observing = asyncio.create_task(client.post(f["url"], headers=f["headers"]))
     assert await asyncio.to_thread(entered.wait, 5)
@@ -480,81 +469,6 @@ def _crash_after_journal(client, f, monkeypatch, url=None):
   with pytest.raises(OSError):
     client.post(url or f["url"], headers=f["headers"])
   monkeypatch.setattr(routes, "_write_record", original)
-
-
-@pytest.fixture
-def stack(observation, monkeypatch):
-  """Two linked stack layers, each with its own ambiguous signed create."""
-  f = observation
-  records = []
-  for i in range(2):
-    row = copy.deepcopy(f["record"])
-    row.update({"id": f"layer-{i + 1}", "status": "submitting", "head_repository": "owner/demo"})
-    row["plan"].update({"head_sha": ("c" if i == 0 else "d") * 40,
-                        "base_sha": ("b" if i == 0 else "c") * 40,
-                        "branch": f"stack/group/{i + 1}",
-                        "stack": {"id": "group", "position": i + 1, "total": 2,
-                                  "base_branch": "main" if i == 0 else "stack/group/1",
-                                  "parent_record_id": "" if i == 0 else "layer-1"}})
-    records.append(row)
-  ids = [row["id"] for row in records]
-  for row in records:
-    _write_contribution(f["app_id"], row["id"], row)
-    path = routes._record_paths(f["app_id"], row["id"])[0]
-    # Senders admit a complete stack in any request order.
-    owner = routes._PersonalAttemptOwner(app_id=f["app_id"], record_id=row["id"], record_path=path,
-      claimed=row, action_input={"action": "submit_stack", "record_ids": ids[::-1], "publication_stage": "draft"})
-    owner.event("pr_ambiguous", {
-      "action": "create_pr", "repo": row["repo"], "head_repository": row["head_repository"],
-      "branch": row["plan"]["branch"], "head_sha": row["plan"]["head_sha"],
-      "base_branch": row["plan"]["stack"]["base_branch"], "title": row["plan"]["title"],
-      "body": row["plan"]["body_draft"]}, {})
-    row["status"] = "prepared"
-    routes._write_record(path, row)
-  lives = {row["plan"]["branch"]: {
-    "number": 20 + i, "html_url": f"https://github.com/owner/demo/pull/{20 + i}",
-    "state": "open", "draft": True, "title": row["plan"]["title"], "body": row["plan"]["body_draft"],
-    "head": {"ref": row["plan"]["branch"], "sha": row["plan"]["head_sha"], "repo": {"full_name": "owner/demo"}},
-    "base": {"ref": row["plan"]["stack"]["base_branch"], "repo": {"full_name": "owner/demo"}},
-  } for i, row in enumerate(records)}
-  by_number = {value["number"]: value for value in lives.values()}
-  def remote(repo, *args, **kwargs):
-    assert args[0] == "api" and len(args) == 2
-    f["calls"].append(args[1])
-    target = args[1]
-    if "/git/ref/heads/" in target:
-      ref = unquote(target.split("/git/ref/heads/", 1)[1])
-      sha = lives[ref]["head"]["sha"] if ref in lives else "b" * 40
-      return subprocess.CompletedProcess(args, 0, json.dumps({"object": {"sha": sha}}), "")
-    if "/pulls?" in target:
-      ref = unquote(target.split("head=", 1)[1].split("&", 1)[0]).split(":", 1)[1]
-      return subprocess.CompletedProcess(args, 0, json.dumps([lives[ref]]), "")
-    return subprocess.CompletedProcess(args, 0, json.dumps(by_number[int(target.rsplit("/", 1)[1])]), "")
-  monkeypatch.setattr(github_contribution_git, "_gh", remote)
-  return {**f, "records": records, "ids": ids,
-          "url": f"/api/github/contributions/{f['app_id']}/layer-1/observe"}
-
-
-def test_stack_member_settles_alone_and_never_replays_a_sibling(client, stack, monkeypatch):
-  f = stack
-  url = lambda record_id: f"/api/github/contributions/{f['app_id']}/{record_id}/observe"
-  first, second = f["ids"]
-  _crash_after_journal(client, f, monkeypatch, url(first))
-  path = contribution_runtime.personal_attempt_path(f["app_id"], first)
-  journal = json.loads(path.read_text())["observation_settlement"]
-  assert journal["before"]["id"] == journal["after"]["id"] == first
-  sibling = client.post(url(second), headers=f["headers"]).json()
-  assert sibling["outcome"] == "settled", sibling
-  assert [row["id"] for row in sibling["records"]] == [second]
-  sibling_path = routes._record_paths(f["app_id"], second)[0]
-  sibling_bytes = sibling_path.read_bytes()
-  monkeypatch.setattr(routes, "observe_publication_effect", lambda *a: pytest.fail("local replay must not reread remote"))
-  recovered = client.post(url(first), headers=f["headers"]).json()
-  assert recovered["outcome"] == "settled", recovered
-  assert [row["id"] for row in recovered["records"]] == [first]
-  assert sibling_path.read_bytes() == sibling_bytes
-  assert routes._read_record(routes._record_paths(f["app_id"], first)[0])["status"] == "draft"
-  assert not path.exists()
 
 
 @pytest.mark.parametrize('damage', ['benign', 'head', 'partial', 'unavailable', 'replacement', 'race'])
@@ -742,3 +656,9 @@ def test_only_ordinary_owner_receipts_settle_autopilot_keeps_its_own(client, obs
     assert body["outcome"] == "not_eligible", body
     assert f["path"].read_bytes() == before and receipt_path(f).read_bytes() == signed
     assert f["calls"] == []  # nothing is read for a receipt it will never settle
+
+
+def _tap(send_url: str, body: dict) -> None:
+  """The owner's sheet tap for exactly this send, as Contribute asks for it before sending."""
+  app_id, record_id = send_url.split("/contributions/", 1)[1].split("/")[:2]
+  grant_publication(int(app_id), record_id, "submit", body)

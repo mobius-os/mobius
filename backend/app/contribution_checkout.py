@@ -124,18 +124,15 @@ def _clear_stale_registration(source: Path, repo: Path) -> None:
 def release_checkout(record: dict, *, kept_for: str | None = None) -> Release:
   """Remove a published PR's review files when GitHub already has all of them.
 
-  Kept (with a reason) unless every condition holds: an open or draft PR that
-  is not a stack layer (stacks land from their checkouts), no other unfinished
-  contribution shares the folder, the folder is a linked worktree this record
-  owns, its branch tip is exactly the published head, and nothing is modified
-  or untracked, and no running program is working inside it (a test run or
-  an agent reading a just-restored copy). Ignored build output goes with the
-  files.
+  Kept (with a reason) unless every condition holds: an open or draft PR, no
+  other unfinished contribution shares the folder, the folder is a linked
+  worktree this record owns, its branch tip is exactly the published head,
+  and nothing is modified or untracked, and no running program is working
+  inside it (a test run or an agent reading a just-restored copy). Ignored
+  build output goes with the files.
   """
   if not _published_pr(record):
     return Release(False, "not_published")
-  if isinstance(_plan(record).get("stack"), dict):
-    return Release(False, "stack")
   if kept_for:
     return Release(False, f"shared:{kept_for}")
   repo = checkout_path(record)

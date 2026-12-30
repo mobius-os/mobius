@@ -1014,6 +1014,13 @@ def test_read_message_needs_no_handover(monkeypatch):
   assert asyncio.run(main()).interrupt_calls == 0
 
 
+def test_answer_on_the_requests_block_is_read_like_a_message(monkeypatch):
+  _first, starts, _seen, _events = _handover_run(
+    monkeypatch, [_COMMAND], rows=[{**_PERSON[0], "hidden": True, "owner_answers": ["a"]}],
+  )
+  assert len(starts) == 1
+
+
 def test_app_tool_beside_a_command_delays_the_handover_until_it_ends(monkeypatch):
   first, starts, _seen, _events = _handover_run(
     monkeypatch, [_COMMAND, _item("started", "mcpToolCall", "app")],

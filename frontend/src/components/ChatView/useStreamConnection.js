@@ -209,6 +209,10 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   Fired when this browser exhausts its reconnect attempts but the backend
  *   turn may still be running. Callers may preserve the last-good payload,
  *   but must not treat this as a terminal run boundary.
+ * @param {() => void} [callbacks.onReplyReplaced]
+ *   Fired before a catch-up that belongs to another reply replaces the one on
+ *   screen, whose end this socket never saw. Callers keep that reply until the
+ *   authoritative read this asks for brings its saved row.
  * @param {(event: object) => void} [callbacks.onSystemEvent]
  *   Fired for non-chat SSE events (theme/app/shell). Not buffered.
  * @param {(opts?: object) => object|null|Promise<object|null>} [callbacks.onNeedsRefresh]
@@ -282,6 +286,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
 export default function useStreamConnection(chatId, {
   onStreamEnd,
   onConnectionLost,
+  onReplyReplaced,
   onSystemEvent,
   onNeedsRefresh,
   onCatchUpSettled,
@@ -852,6 +857,8 @@ export default function useStreamConnection(chatId, {
   onStreamEndRef.current = onStreamEnd
   const onConnectionLostRef = useRef(onConnectionLost)
   onConnectionLostRef.current = onConnectionLost
+  const onReplyReplacedRef = useRef(onReplyReplaced)
+  onReplyReplacedRef.current = onReplyReplaced
   const onSystemEventRef = useRef(onSystemEvent)
   onSystemEventRef.current = onSystemEvent
   const onNeedsRefreshRef = useRef(onNeedsRefresh)
@@ -1117,6 +1124,7 @@ export default function useStreamConnection(chatId, {
         const previousReplyId = latestAssistantMessageIdRef.current
         const replyReplaced = !catchUpRefreshRequested && !!previousReplyId
           && !!catchUpAssistantMessageId && previousReplyId !== catchUpAssistantMessageId
+        if (replyReplaced) onReplyReplacedRef.current?.()
         if (catchUpItems.length > 0) {
           // Reconcile-into-existing (lever 2c): merge the replayed items onto
           // the on-screen items by key so unchanged items keep their object +
@@ -1903,6 +1911,9 @@ export default function useStreamConnection(chatId, {
     // there is no reconnect/replay to set up either. Skip the reset; the live
     // stream stays attached and the steered message renders inline.
 
+    // Only a fresh send from an idle view arms the stream before its POST.
+    const armsStream = !queueOnly && !isAnswerSubmission && !startsOnAcceptance && !forceSteer && !directSteer
+
     let responseData = null
     let outboxCid = null
     let outboxRetained = false
@@ -1986,7 +1997,7 @@ export default function useStreamConnection(chatId, {
         }
         throw new Error('Möbius is unavailable and this device could not save the message. Your draft is unchanged.')
       }
-      if (!queueOnly && !isAnswerSubmission && !startsOnAcceptance && !forceSteer && !directSteer) {
+      if (armsStream) {
         streamTurnOwnerRef.current = newStreamTurnOwner()
         wantsReconnectRef.current = true
         clearQuestionResponseTracking()
@@ -2102,14 +2113,17 @@ export default function useStreamConnection(chatId, {
       // activity. Preserve the existing stream and transcript ownership even
       // when the card's original publisher is still finishing its turn.
       if (data.answer_turn === 'none') return data
-      if (data.status === 'queued' && !data.started) return data
+      const waitsInQueue = data.status === 'queued' && !data.started
+      if (waitsInQueue && !armsStream) return data
       if (data.status === 'steered') return data
       if (data.status === 'not_steered') return data
-      if (data.status === 'duplicate') {
-        // The original POST committed but its acknowledgement was lost. This
-        // retry did not start a new turn. If another turn is active, preserve
-        // (or restore) its stream; otherwise undo the optimistic stream state
-        // armed above and let ChatView reconcile the durable row.
+      if (data.status === 'duplicate' || waitsInQueue) {
+        // This POST started no turn: the original committed but its
+        // acknowledgement was lost, or a send from an idle view went into the
+        // queue (behind a provider-limit pause, say). If another turn is
+        // active, preserve (or restore) its stream; otherwise undo the
+        // optimistic stream state armed above and let ChatView reconcile the
+        // durable row.
         const running = data.running === true
         wantsReconnectRef.current = running
         setIsStreaming(running)

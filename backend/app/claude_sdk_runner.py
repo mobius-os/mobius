@@ -1273,6 +1273,9 @@ class ActiveClaudeClient:
     """The initial query is on the wire; steers can no longer overtake it."""
     self._ready = True
 
+  def offer_waiting_answers(self) -> None:
+    self._send_tasks.add(asyncio.create_task(chat_steering.offer_waiting_answers(self.chat_id)))
+
   async def steer(
     self,
     text: str,
@@ -2942,6 +2945,8 @@ async def run_claude_sdk_turn(
         return prompt_not_sent_result(current_session_id)
       await client.query(_one_message(_user_message(turn_message)))
       active_client.mark_ready()
+      # Answers given while this turn was starting.
+      active_client.offer_waiting_answers()
       # Startup timing: from the query to Claude's first message of any kind,
       # and to its first model output (stream or assistant message).
       first_message_span = tracing.start_span("claude.wait_first_message")

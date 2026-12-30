@@ -3376,6 +3376,7 @@
   padding: 0;
   border-radius: 50%;
   border: 2px solid transparent;
+  background-color: transparent;
   background-clip: padding-box;
   display: grid;
   place-items: center;
@@ -3417,15 +3418,18 @@
 }
 .chat__plus::after { width: calc(48 * 1px); height: calc(48 * 1px); }
 
-/* Keep the primary action's three SVGs mounted in one grid cell. Send → Steer
-   stays an immediate swap. Transitions into Stop are deliberately sequential:
-   the directional glyph leaves first, then the square settles in, so the two
-   meanings never mix while the shared button shell changes colour.
+/* Keep the primary action's SVGs mounted. Send and Steer share one disc, so
+   Send → Steer stays an immediate swap inside it; the disc and the Stop square
+   take turns in the slot. The one leaving goes first and the next settles in
+   after it, so the two meanings never mix. Each is a transition on one mounted
+   element, so typing and deleting quickly reverses a change from wherever it
+   got to instead of restarting it.
    The cell is pinned to the box: desktop density shrinks the box below the
    28px Stop, and an auto-sized cell would grow to fit it and push every glyph
    right and down. */
 .chat__action-glyphs {
   --stop-handoff: 0.1s;
+  --send-handoff: 0.06s;
   width: 28px;
   height: 28px;
   display: grid;
@@ -3433,10 +3437,23 @@
   place-items: center;
 }
 
-.chat__action-glyph {
-  grid-area: 1 / 1;
+/* The disc fills the button inside its transparent border. */
+.chat__action-disc {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template: 100% / 100%;
+  place-items: center;
+  border-radius: 50%;
+  background-color: var(--accent-fill, var(--accent)); /* CONTRACT: vivid opaque accent fill */
+  color: var(--accent-fg);
   opacity: 0;
+  scale: 0.8;
 }
+
+.chat__action-glyph { grid-area: 1 / 1; }
+.chat__action-glyph--steer,
+.chat__action-glyph--stop { opacity: 0; }
 
 /* ArrowRight is drawn 2px over the composer's glyph size, but its long straight
    edges read optically light. Add a hairline around the existing path rather
@@ -3450,44 +3467,74 @@
   stroke-linejoin: round;
 }
 
-.chat__action-glyphs--send .chat__action-glyph--send,
-.chat__action-glyphs--steer .chat__action-glyph--steer {
+.chat__action-glyphs:is(.chat__action-glyphs--send, .chat__action-glyphs--steer) .chat__action-disc {
   opacity: 1;
+  scale: 1;
 }
+.chat__action-glyphs--steer .chat__action-glyph--send { opacity: 0; }
+.chat__action-glyphs--steer .chat__action-glyph--steer { opacity: 1; }
 
 .chat__action-glyph--stop {
+  color: var(--danger); /* CONTRACT: destructive accent on opaque fill */
   transform: scale(0.76) rotate(-8deg);
 }
-
-.chat__action-glyphs--stop :is(.chat__action-glyph--send, .chat__action-glyph--steer) {
-  transform: scale(0.82);
-  transition:
-    opacity var(--stop-handoff) ease-in,
-    transform var(--stop-handoff) ease-in;
-}
-
 .chat__action-glyphs--stop .chat__action-glyph--stop {
   opacity: 1;
   transform: none;
-  transition:
-    opacity 0.12s ease-out var(--stop-handoff),
-    transform 0.16s var(--ease-out-soft, ease-out) var(--stop-handoff);
 }
 
-.chat__send {
-  /* The accent's fill role, as the notification count uses: a touch deeper than
-     the accent, so the glyph stays readable on every accent colour. */
-  background-color: var(--accent-fill, var(--accent)); /* CONTRACT: vivid opaque accent fill */
-  color: var(--accent-fg);
+@media (prefers-reduced-motion: no-preference) {
+  /* Leaving. */
+  .chat__action-disc {
+    transition:
+      background-color 0.16s ease,
+      opacity var(--stop-handoff) ease-in,
+      scale var(--stop-handoff) ease-in;
+  }
+  .chat__action-glyphs .chat__action-glyph--stop {
+    transition:
+      color 0.16s ease,
+      opacity var(--send-handoff) ease-in,
+      transform var(--send-handoff) ease-in;
+  }
+  /* Arriving, once the other has left. */
+  .chat__action-glyphs:is(.chat__action-glyphs--send, .chat__action-glyphs--steer) .chat__action-disc {
+    transition:
+      background-color 0.16s ease,
+      opacity 0.12s ease-out var(--send-handoff),
+      scale 0.2s var(--ease-out-soft, ease-out) var(--send-handoff);
+  }
+  .chat__action-glyphs--stop .chat__action-glyph--stop {
+    transition:
+      color 0.16s ease,
+      opacity 0.12s ease-out var(--stop-handoff),
+      transform 0.16s var(--ease-out-soft, ease-out) var(--stop-handoff);
+  }
+  /* A leaving disc keeps the glyph it had until it is gone. */
+  .chat__action-glyphs:is(.chat__action-glyphs--stop, .chat__action-glyphs--rest) .chat__action-disc > .chat__action-glyph {
+    transition: opacity 0s var(--stop-handoff);
+  }
 }
 
-.chat__send:hover:not(:disabled) {
+/* The empty slot: nothing to tap, and the mic shows through it. */
+.chat__action--rest {
+  pointer-events: none;
+  cursor: default;
+}
+/* Forced colours would draw its transparent border as a ring. */
+@media (forced-colors: active) {
+  .chat__action--rest { visibility: hidden; }
+}
+
+.chat__send:hover:not(:disabled) .chat__action-disc {
   background-color: var(--accent-fill-hover, var(--accent-hover)); /* CONTRACT: vivid opaque accent on hover */
 }
 
 .chat__send:disabled {
-  background-color: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
   cursor: not-allowed;
+}
+.chat__send:disabled .chat__action-disc {
+  background-color: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
 }
 
 /* Stop button — keep the action slot, but remove the visible circular
@@ -3495,14 +3542,11 @@
    not read as a separate button shape in the composer. */
 .chat__stop {
   background: transparent;
-  color: var(--danger); /* CONTRACT: destructive accent on opaque fill */
   border-color: transparent;
   box-shadow: none;
 }
-.chat__stop:hover {
+.chat__stop:hover .chat__action-glyph--stop {
   color: color-mix(in srgb, var(--danger) 86%, var(--text));
-  background: transparent;
-  border-color: transparent;
 }
 .chat__stop:focus-visible {
   outline: none;
@@ -3515,26 +3559,14 @@
   border-radius: 4px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .chat__action-glyphs--stop .chat__action-glyph {
-    transition: none;
-  }
-}
-
 /* Steer (fast-forward) button — replaces Stop while a turn is streaming
    and there are queued messages ready to inject into the live turn. Accent
    fill (not danger red) because this is a forward/primary affordance — it
    advances the queue into the turn rather than interrupting it. Same slot
    and disc as Send/Stop so the slot doesn't reflow on swap. */
-.chat__steer {
-  background-color: var(--accent-fill, var(--accent)); /* CONTRACT: vivid opaque accent fill */
-  color: var(--accent-fg);
-}
-.chat__steer:hover { background-color: var(--accent-fill-hover, var(--accent-hover)); /* CONTRACT: vivid opaque accent on hover */ }
-.chat__steer:disabled {
-  background-color: var(--border);
-  cursor: not-allowed;
-}
+.chat__steer:hover .chat__action-disc { background-color: var(--accent-fill-hover, var(--accent-hover)); /* CONTRACT: vivid opaque accent on hover */ }
+.chat__steer:disabled { cursor: not-allowed; }
+.chat__steer:disabled .chat__action-disc { background-color: var(--border); }
 
 /* Pending-question nudge — shown in the floating stack when an unanswered
    AskUserQuestion card sits outside the viewport, so the frozen turn
@@ -3642,9 +3674,12 @@
 .chat__jump-latest:active { transform: scale(0.96); }
 
 /* One trailing slot is reserved, so the draft keeps the same width whether or
-   not Send, Steer or Stop is there. The mic slides over the text column. */
+   not Send, Steer or Stop is there. The mic slides over the text column. It
+   steps out of the slot promptly, ahead of the arriving action, and starts
+   back gently, so the leaving one is gone before the mic reaches it. */
 .chat__input-actions {
   --mic-shift: 0px;
+  --mic-ease: cubic-bezier(0.4, 0, 0.2, 1);
   --mic-slide-gap: 2px;
   position: relative;
   flex: none;
@@ -3654,26 +3689,27 @@
   height: var(--composer-slot);
 }
 
-.chat__input-actions:has(> .chat__action + .chat__action) {
+.chat__input-actions:not(:has(> .chat__action--rest)) {
   --mic-travel: calc(var(--composer-slot) + var(--mic-slide-gap));
   --mic-shift: calc(-1 * var(--mic-travel));
+  --mic-ease: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
-.chat__input-actions:dir(rtl):has(> .chat__action + .chat__action) {
+.chat__input-actions:dir(rtl):not(:has(> .chat__action--rest)) {
   --mic-shift: var(--mic-travel);
 }
 
 /* Side by side, each touch target stops at its neighbour, so it is narrower
    than the 44px a lone control gets. */
-.chat__input-actions:has(> .chat__action + .chat__action) > .chat__action::after {
+.chat__input-actions:not(:has(> .chat__action--rest)) > .chat__action::after {
   width: calc(var(--composer-slot) + 2px);
 }
 
 /* Beside another action the mic lies over the draft, and it is taller than a
    line. Only its part on the bottom line takes taps, so the line above still
    places the caret. */
-[data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child) { pointer-events: none; }
-[data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child)::after {
+[data-composer-tall] .chat__input-actions:not(:has(> .chat__action--rest)) > .chat__mic { pointer-events: none; }
+[data-composer-tall] .chat__input-actions:not(:has(> .chat__action--rest)) > .chat__mic::after {
   top: calc(var(--composer-slot) - 26 * 1px);
   bottom: calc(-4 * 1px);
   height: auto;
@@ -3709,8 +3745,8 @@
     transition:
       color 0.16s ease,
       transform 0.08s ease,
-      translate 0.16s cubic-bezier(0.16, 1, 0.3, 1),
-      visibility 0.16s,
+      translate 0.26s var(--mic-ease),
+      visibility 0.26s,
       opacity 0.16s ease;
   }
 }

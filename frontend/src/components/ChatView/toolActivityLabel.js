@@ -491,21 +491,6 @@ export function ownerInputGroupLabels(tools, running) {
   return [...groups.values()].map(({ op, kind, count, failed }) => ownerInputPhrase(op, kind, count, running, failed))
 }
 
-/** The heading over an open request's trace, by what was asked: "Asked for
- * a restart", "Asked 2 questions"; mixed kinds read "Asked you 3 things". */
-export function ownerAskedHeading(asked) {
-  const items = Array.isArray(asked) ? asked : []
-  const kinds = [...new Set(items.map(item => (OWNER_INPUT_KINDS.includes(item?.kind) ? item.kind : 'question')))]
-  if (kinds.length > 1) return `Asked you ${items.length} things`
-  return ownerInputPhrase('add', kinds[0] || 'question', items.length, false)
-}
-
-/** The icon for an open request's trace: a restart reads as one. */
-export function ownerAskedIcon(asked) {
-  const items = Array.isArray(asked) ? asked : []
-  return items.length && items.every(item => item?.kind === 'restart') ? 'restart' : 'ask'
-}
-
 function summaryValue(input, key) {
   const value = controlInputValue(input, key)
   return typeof value === 'string' ? value.trim() : ''

@@ -6,7 +6,13 @@
 // grant, it just repeats its normal request afterwards.
 import { api } from '../api/client.js'
 
-const MAX_BODY_CHARS = 64 * 1024
+// A publish body carries the whole record the app shows: up to two pull
+// request descriptions of 65,536 characters each (the new one and, for an
+// update, the one it replaces), the review, the file list, and JSON's escapes.
+// The server reads up to 1 MiB on these routes (request_body_limits) and stays
+// the judge; a JSON string is never longer in characters than in bytes, so
+// nothing it would accept is refused here.
+export const MAX_BODY_CHARS = 1024 * 1024
 const MAX_SCOPE_KEYS = 16
 const MAX_SCOPE_VALUE_CHARS = 256
 const ACTION_ID = /^[a-z][a-z_]{0,39}$/
@@ -152,4 +158,13 @@ export async function mintAppOwnerGrant({ request, pendingRef, setPending }) {
     const checking = advance(slot, { phase: 'checking' })
     if (checking) await previewAppOwnerGrant({ request: checking, pendingRef, setPending, notice: CHANGED_NOTICE })
   }
+}
+
+// A changes read found the record changed while the owner looked: show the new
+// words, never confirm the old ones.
+export function reviewAppOwnerGrant({ pendingRef, setPending }) {
+  const request = pendingRef.current
+  if (request?.phase !== 'ready') return undefined
+  const checking = advance({ request, pendingRef, setPending }, { phase: 'checking' })
+  return checking ? previewAppOwnerGrant({ request: checking, pendingRef, setPending, notice: CHANGED_NOTICE }) : undefined
 }

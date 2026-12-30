@@ -101,7 +101,7 @@
 .wt-attach-size { margin-top: -4px; color: var(--muted); font-size: 11px; line-height: 1; }
 .wt-pill__text { flex: 1; min-width: 0; padding: 6px 0; line-height: 1.5; overflow-wrap: anywhere; }
 /* The preview's typed text never hides the mic, so it stops short of it. */
-.wt-pill:has(.chat__mic:not(:last-child)) .wt-pill__text { padding-inline-end: var(--composer-slot); }
+.wt-pill:has(.chat__mic):not(:has(.chat__action--rest)) .wt-pill__text { padding-inline-end: var(--composer-slot); }
 .wt-pill__placeholder { color: var(--muted); }
 
 /* A finger as the mobius.you demos draw it: it appears at the centre of its container, glides to the

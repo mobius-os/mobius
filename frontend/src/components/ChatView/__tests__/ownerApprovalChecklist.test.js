@@ -75,9 +75,11 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       await press(mobile, link)
       assert.deepEqual(await ticked(page), [])
       // An option in its own words is said before it is ticked.
-      assert.match(await rows(page).last().innerText(), /Approving means: Close #99. With a comment linking its replacement/)
+      const own = await rows(page).last().innerText()
+      assert.match(own, /\nClose #99\n/)
+      assert.doesNotMatch(own, /Approving means|With a comment linking its replacement/, 'its explanation waits under Details')
       const said = await rows(page).last().getByRole('checkbox').first().evaluate(tick => document.getElementById(tick.getAttribute('aria-describedby'))?.innerText)
-      assert.match(said || '', /^Approving means: Close #99/, 'and announced with the tick')
+      assert.match(said || '', /^Close #99$/, 'and announced with the tick')
 
       await press(mobile, head.getByRole('button', { name: 'Select all' }))
       assert.equal((await ticked(page)).length, 18)
@@ -108,26 +110,27 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
     })
   })
 
-  test(`the record of approvals is the size they were when sent (${device})`, { skip }, async () => {
+  test(`each approval keeps its size from the block to its record (${device})`, { skip }, async () => {
     await withPage({ viewport, mobile }, async page => {
       await press(mobile, page.getByRole('button', { name: 'Select all' }))
       await page.evaluate(() => {
         window.sizes = []
         const watch = () => {
           const block = [...document.querySelectorAll('.owner-requests')].find(node => node.checkVisibility())
-          const state = block?.matches('.owner-requests--record') ? 'record' : block?.querySelector('[data-state="sending"]') ? 'sending' : 'open'
-          window.sizes.push([state, block?.getBoundingClientRect().height])
+          const state = !block?.matches('.owner-requests--record') ? 'open' : block.querySelector('.qcard__submit').textContent === 'Submitted' ? 'saved' : 'sending'
+          window.sizes.push([state, [...(block?.querySelectorAll('.owner-requests__entry--check') || [])].map(row => row.getBoundingClientRect().height).join(' ')])
           requestAnimationFrame(watch)
         }
         watch()
       })
       await press(mobile, page.locator('.owner-requests:visible .qcard__submit'))
-      await page.waitForSelector('.owner-requests--record', { timeout: 10000 })
+      await page.waitForFunction(() => window.sizes.at(-1)[0] === 'saved', null, { timeout: 10000 })
       await settled(page)
       const sizes = await page.evaluate(() => window.sizes)
       const heights = state => [...new Set(sizes.filter(([name]) => name === state).map(([, height]) => height))]
-      assert.equal(heights('sending').length, 1, `sent in one size: ${heights('sending')}`)
-      assert.deepEqual(heights('record'), heights('sending'))
+      assert.equal(heights('open').length, 1, `answered in one size: ${heights('open')}`)
+      assert.deepEqual(heights('sending'), heights('open'))
+      assert.deepEqual(heights('saved'), heights('open'))
     })
   })
 }

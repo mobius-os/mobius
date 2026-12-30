@@ -24,3 +24,11 @@ export function hasSendablePayload(text, attachments = []) {
 export function queueAwaitsOwnerSend({ turnActive, pendingMessages }) {
   return !turnActive && (pendingMessages || []).some(row => row?.held === true)
 }
+
+/** Whether a turn runs or the queue is about to start one: not a queue a Stop
+ * held, nor a rejected message kept only for the owner to recover, nor any
+ * queue behind a provider-limit pause, which can wait hours for the reset. */
+export function turnRunsOrWaits({ turnActive, pendingMessages, limitPaused = false }) {
+  return turnActive || (!limitPaused && !queueAwaitsOwnerSend({ turnActive, pendingMessages })
+    && (pendingMessages || []).some(row => !row.recoveryAvailable))
+}
