@@ -1054,10 +1054,12 @@ const TRACE_KIND_NAMES = { approval: 'Approval', restart: 'Restart', secret: 'Se
 const APPROVED_IN_MESSAGE = 'Approved in your message'
 
 // What the owner's words did. An approval they answered names the option they
-// chose: it may be the one that says no, and only its label tells.
+// chose, without the approval tick: it may be the one that says no, and only
+// its label tells.
 function messageOutcome({ kind, selected: [chosen] }) {
-  if (kind === 'edit_mode') return chosen
-  return chosen === APPROVED_IN_MESSAGE ? 'You approved' : `You answered \u201c${chosen}\u201d`
+  if (kind === 'edit_mode') return { icon: 'approved', outcome: chosen }
+  return chosen === APPROVED_IN_MESSAGE ? { icon: 'approved', outcome: 'You approved' }
+    : { icon: 'ask', outcome: `You answered \u201c${chosen}\u201d` }
 }
 
 /**
@@ -1072,15 +1074,15 @@ export function MessageApprovalRecord({ chatId, rowKey, answers }) {
   const detailId = useId()
   return (
     <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside owner-requests-row--approved" data-key={rowKey}>
-      {answers.map((answer, i) => (
+      {answers.map(answer => ({ answer, ...messageOutcome(answer) })).map(({ answer, icon, outcome }, i) => (
         <div key={answer.key || i} className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
           <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={`${detailId}-${i}`}
             onClick={event => {
               preserveTogglePosition(event.currentTarget)
               setOpen(value => !value)
             }}>
-            <span className="chat__tool-icon" data-tool-kind="approved" aria-hidden="true"><ActivityTypeIcon kind="approved" /></span>
-            <span className="chat__tool-name">{messageOutcome(answer)}: {answer.prompt}</span>
+            <span className="chat__tool-icon" data-tool-kind={icon} aria-hidden="true"><ActivityTypeIcon kind={icon} /></span>
+            <span className="chat__tool-name">{outcome}: {answer.prompt}</span>
           </button>
           <p id={`${detailId}-${i}`} className="owner-requests__approved-words" hidden={!open}>
             In your message: {answer.text}
