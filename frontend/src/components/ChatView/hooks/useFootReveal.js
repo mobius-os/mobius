@@ -54,15 +54,18 @@
      too, but the reader tapped with the rows where they stand: partly sunk
      rows keep their offset in pixels as it opens and closes. Keeping the
      share instead sank them, and what a row had just opened, out of sight.
-   - Once sunk by most of their own height they are inert: no taps, no focus.
-     The travel does not say so, as it grows with what opens below them.
+   - Once only a sliver of the top row still shows they are inert: no taps,
+     no focus. That is counted in pixels of their own height: a share of a
+     tall stack is more than a row, and the travel grows with what opens
+     below them.
    - With reduced motion they snap fully hidden or shown by direction. */
 import { useLayoutEffect } from 'react'
 import { FOOT_OPENED } from '../footHeight.js'
 
 // Within this of the end counts as the physical bottom (sub-pixel scrollTop).
 export const FOOT_REVEAL_BOTTOM_PX = 2
-export const FOOT_HIDDEN_AT = 0.75
+// Less than half a row left above the composer or the queue: too little to press.
+export const FOOT_COVERED_PX = 12
 export const READER_SCROLL_WINDOW_MS = 250
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 // Scroll-controller modes that hold the view at the conversation's live end.
@@ -163,7 +166,7 @@ function applyReveal(foot, layer, state, rowsTravel = 0) {
   const fraction = footRevealFraction(state)
   foot.style.setProperty('--foot-hide', `${round(state.offset)}px`)
   foot.style.setProperty('--foot-hide-fraction', String(round(fraction)))
-  const hidden = state.offset > 0 && state.offset >= rowsTravel * FOOT_HIDDEN_AT
+  const hidden = state.offset > 0 && rowsTravel - state.offset <= FOOT_COVERED_PX
   if (layer.inert !== hidden) layer.inert = hidden
   if (hidden) layer.setAttribute('data-hidden', '')
   else layer.removeAttribute('data-hidden')

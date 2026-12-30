@@ -215,14 +215,19 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
     scroller.move(BOTTOM - 110)
     flush()
     assert.equal(foot.v('--foot-hide-fraction'), '0.775')
-    assert.equal(layer.inert, true, 'mostly hidden rows take no taps')
+    assert.equal(layer.inert, false, 'nor do 32px of them, about a whole row, go dead')
+
+    scroller.move(BOTTOM - 132)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '132px')
+    assert.equal(layer.inert, true, 'a sliver takes no taps')
     assert.equal(layer.hidden(), true)
 
     // Past the quiet edge a scroll is programmatic and moves nothing.
     advance(READER_SCROLL_WINDOW_MS + 1)
     scroller.move(1200)
     flush()
-    assert.equal(foot.v('--foot-hide'), '110px')
+    assert.equal(foot.v('--foot-hide'), '132px')
 
     // A finger on the glass makes it the reader's again; down raises them.
     scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
@@ -230,7 +235,7 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
     advance(5000)
     scroller.move(1230)
     flush()
-    assert.equal(foot.v('--foot-hide'), '80px')
+    assert.equal(foot.v('--foot-hide'), '102px')
     assert.equal(layer.inert, false)
     scroller.emit('touchend', { type: 'touchend', touches: [] })
 
@@ -325,8 +330,11 @@ test('whatever opens in the foot, sunk rows stay put, and covered rows never tak
     try {
       assert.deepEqual(after(10, 'details'), ['10px', 'usable'], 'the tapped row stays where it was')
       assert.deepEqual(after(20, 'queued'), ['20px', 'usable'], 'a queued message does not push the rows behind it')
-      assert.deepEqual(after(128, 'queued'), ['128px', 'inert'], 'covered rows stay out of focus')
-      assert.deepEqual(after('details', 420, 'queued'), ['420px', 'inert'], 'covered rows with their details open too')
+      assert.deepEqual(after(135, 'queued'), ['135px', 'inert'], 'covered rows stay out of focus')
+      assert.deepEqual(after('details', 465, 'queued'), ['465px', 'inert'], 'covered rows with their details open too')
+      // 52px of the 472px still show: a small share of a tall stack, and more than a row.
+      assert.deepEqual(after('details', 420), ['420px', 'usable'], 'a row in view takes taps, however tall what is below it')
+      assert.deepEqual(after('details', 420, 'queued'), ['420px', 'usable'], 'with a queued message open too')
     } finally {
       globalThis.ResizeObserver = savedObserver
     }
