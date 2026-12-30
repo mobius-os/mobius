@@ -858,6 +858,216 @@ def test_turn_teardown_cancels_a_never_acknowledged_steer():
   asyncio.run(_scenario())
 
 
+def _item(method, kind, item_id="run", **fields):
+  return SimpleNamespace(method=f"item/{method}", payload=SimpleNamespace(
+    item=SimpleNamespace(id=item_id, type=kind, **fields),
+  ))
+
+
+def _turn_completed(status):
+  return SimpleNamespace(method="turn/completed", payload=SimpleNamespace(
+    turn=SimpleNamespace(id="turn", status=status),
+  ))
+
+
+def _handover_run(
+  monkeypatch, before, *, rows, after=(), ended="interrupted", live=frozenset(),
+):
+  """Steer once ``before`` has streamed; return the turn, its events and restarts.
+
+  The first provider turn ends when it is interrupted, or on its own shortly
+  after everything in ``after`` has streamed.
+  """
+  monkeypatch.setattr(codex_sdk_runner, "_STEER_READ_SECONDS", 0.01)
+
+  class _Turn(_FakeTurnHandle):
+    def __init__(self):
+      super().__init__()
+      self.interrupted = asyncio.Event()
+
+    async def interrupt(self):
+      await super().interrupt()
+      self.interrupted.set()
+
+    async def stream(self):
+      for notification in before:
+        yield notification
+      assert await active.steer("use blue", rows, ["one"])
+      await asyncio.sleep(0.05)
+      for notification in after:
+        assert not self.interrupted.is_set()
+        yield notification
+      try:
+        await asyncio.wait_for(self.interrupted.wait(), 0.1)
+        yield _turn_completed(ended)
+      except TimeoutError:
+        yield _turn_completed("completed")
+
+  async def main():
+    nonlocal active
+    first = _Turn()
+    sink, starts, seen = _FakeSteerSink(), [], []
+    sink.publish = sink.bc.publish
+    active = codex_sdk_runner.ActiveCodexTurn(object(), first, chat_id="handover", sink=sink)
+    registry.register(active)
+
+    async def start_turn(message, _ended_turn):
+      starts.append(message)
+      return _FakeTurnHandle([_turn_completed("completed")])
+
+    async def live_sessions():
+      return set(live)
+
+    try:
+      async for notification in active.notifications(start_turn, live_sessions):
+        seen.append(notification)
+    finally:
+      registry.unregister("handover", RunnerKind.CODEX_SDK)
+      active.mark_finished()
+    return first, starts, seen, sink.bc.events
+
+  active = None
+  return asyncio.run(main())
+
+
+_PERSON = [{"role": "user", "content": "use blue", "cid": "one"}]
+_COMMAND = _item("started", "commandExecution", process_id="41")
+
+
+def test_unread_message_hands_a_reply_over_past_its_running_command(monkeypatch):
+  first, starts, seen, events = _handover_run(
+    monkeypatch, [_COMMAND], rows=_PERSON, live={"41", "7"},
+  )
+  assert first.interrupt_calls == 1
+  message, reminder = starts
+  assert message.startswith("use blue\n") and "session 41." in message
+  # The model answered beside its running command: told once, then it may end.
+  assert "use blue" not in reminder and "session 41," in reminder
+  # The first provider turn's ending stays inside; the reply ends once.
+  assert [n.payload.turn.status for n in seen if n.method == "turn/completed"] == ["completed"]
+  assert events[-1] == {"type": "tool_end", "tool_use_id": "run"}
+
+
+def test_command_that_ended_meanwhile_is_not_called_running(monkeypatch):
+  _first, starts, _seen, _events = _handover_run(monkeypatch, [_COMMAND], rows=_PERSON)
+  [message] = starts
+  assert "use blue" in message and "still runs" not in message
+  # Codex tells the model it was aborted; run again, it would run twice.
+  assert "session 41 was not stopped: it finished meanwhile" in message
+
+
+def test_stop_between_provider_turns_starts_no_new_one(monkeypatch):
+  async def main():
+    active = codex_sdk_runner.ActiveCodexTurn(
+      object(), _FakeTurnHandle(), chat_id="handover-stop", sink=_FakeBroadcast(),
+    )
+    active._commands["run"] = "41"
+    active._handover = asyncio.create_task(asyncio.sleep(0))
+
+    async def stopped_meanwhile():
+      active._interrupt_requested = True
+      return {"41"}
+
+    async def start_turn(_message, _ended_turn):
+      raise AssertionError("a stopped reply must not go on")
+
+    ended = _turn_completed("interrupted").payload.turn
+    return await active._continue_reply(ended, start_turn, stopped_meanwhile)
+
+  assert asyncio.run(main()) is False
+
+
+@pytest.mark.parametrize("before, after, rows", [
+  ([_COMMAND], [], [{**_PERSON[0], "hidden": True}]),
+  # Without a session of its own the command would end with the interrupt.
+  ([_item("started", "commandExecution", process_id=None)], [], _PERSON),
+  # An app tool would be cancelled, alone or beside a command.
+  ([_item("started", "mcpToolCall", "app")], [], _PERSON),
+  ([_COMMAND, _item("started", "mcpToolCall", "app")], [], _PERSON),
+  ([_COMMAND, _item("started", "contextCompaction", "compact")], [], _PERSON),
+], ids=["not from a person", "command without a session", "app tool", "command and app tool", "compaction"])
+def test_reply_is_not_handed_over(monkeypatch, before, after, rows):
+  first, starts, _seen, _events = _handover_run(monkeypatch, before, after=after, rows=rows)
+  assert (first.interrupt_calls, starts) == (0, [])
+
+
+def test_read_message_needs_no_handover(monkeypatch):
+  monkeypatch.setattr(codex_sdk_runner, "_STEER_READ_SECONDS", 0.2)
+  read = _item("started", "userMessage", "u", content=[SimpleNamespace(text="use blue")])
+
+  async def main():
+    turn = _FakeTurnHandle()
+    active = codex_sdk_runner.ActiveCodexTurn(
+      object(), turn, chat_id="handover-read", sink=_FakeSteerSink(),
+    )
+    registry.register(active)
+    try:
+      active._observe(_COMMAND)
+      assert await active.steer("use blue", _PERSON, ["one"])
+      active._observe(read)
+      await asyncio.sleep(0.3)
+    finally:
+      registry.unregister("handover-read", RunnerKind.CODEX_SDK)
+      active.mark_finished()
+    return turn
+
+  assert asyncio.run(main()).interrupt_calls == 0
+
+
+def test_app_tool_beside_a_command_delays_the_handover_until_it_ends(monkeypatch):
+  first, starts, _seen, _events = _handover_run(
+    monkeypatch, [_COMMAND, _item("started", "mcpToolCall", "app")],
+    after=[_item("completed", "mcpToolCall", "app")], rows=_PERSON,
+  )
+  assert first.interrupt_calls == 1 and len(starts) == 1
+
+
+def test_message_survives_a_continuation_that_cannot_start(monkeypatch):
+  monkeypatch.setattr(codex_sdk_runner, "_STEER_READ_SECONDS", 0)
+
+  class _Turn(_FakeTurnHandle):
+    async def stream(self):
+      yield _COMMAND
+      assert await active.steer("use blue", _PERSON, ["one"])
+      async with asyncio.timeout(5):
+        while not self.interrupt_calls:
+          await asyncio.sleep(0.01)
+      yield _turn_completed("interrupted")
+
+  async def main():
+    nonlocal active
+    sink = _FakeSteerSink()
+    sink.publish = sink.bc.publish
+    active = codex_sdk_runner.ActiveCodexTurn(
+      object(), _Turn(), chat_id="handover-fails", sink=sink,
+    )
+    async def no_sessions():
+      return None
+    async def start_turn(_message, _ended_turn):
+      raise RuntimeError("no turn")
+    registry.register(active)
+    try:
+      with pytest.raises(RuntimeError, match="no turn"):
+        async for _ in active.notifications(start_turn, no_sessions):
+          pass
+      assert [a.message for a in active._unread] == ["use blue"]
+      assert active._turn_open.is_set()
+    finally:
+      registry.unregister("handover-fails", RunnerKind.CODEX_SDK)
+      active.mark_finished()
+
+  active = None
+  asyncio.run(main())
+
+
+def test_reply_that_ends_by_itself_during_a_handover_is_not_restarted(monkeypatch):
+  _first, starts, seen, _events = _handover_run(
+    monkeypatch, [_COMMAND], rows=_PERSON, ended="completed",
+  )
+  assert starts == []
+  assert seen[-1].payload.turn.status == "completed"
+
+
 def test_question_losing_steer_admission_race_never_parks():
   """The sole SDK reader must not park before routing a steer response."""
   class _Bc:

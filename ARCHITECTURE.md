@@ -232,8 +232,8 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `deps.py` | FastAPI auth dependencies: `get_current_owner` (owner-only), `get_current_owner_or_app` (owner + app token), `get_principal`, `require_app_permission`, and `reject_cross_site` (CSRF) |
 | `compiler.py` | `compile_jsx()` — calls the Rolldown adapter to compile a JSX string into an ES module |
 | `providers.py` | `BaseProvider` adapters (`ClaudeProvider`, `CodexProvider`) + the `PROVIDERS` registry; identity/auth/env shaping for the SDK runners (`build_env`), and `get_skill_path()`. |
-| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary. A person's mid-turn message cuts Claude's thinking or writing but never a running tool (`_ResponseProgress`) |
-| `codex_sdk_runner.py` | Codex SDK turn runner (Thread/TurnHandle + steer) |
+| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary. A person's mid-turn message is read at once: it cuts Claude's thinking, writing or web call, and moves running commands and app tools to the background, where they finish and hold the turn open (`_ResponseProgress`, `NativeContinuationTracker`) |
+| `codex_sdk_runner.py` | Codex SDK turn runner (Thread/TurnHandle + steer). A person's message that a running command would hold up moves the reply to a new provider turn; the command keeps running (`ActiveCodexTurn.notifications`) |
 | `codex_appserver.py` | Small helper module: `codex_sdk_runner.py` imports its one surviving function, `_extract_bash_command`, which pulls the bash command string out of a shell tool item. The SDK runner does its own event/tool classification locally. |
 | `chat.py` | `run_chat()` background task: spawns the turn, publishes events, routes persistence through the actor |
 | `chat_writer.py` | Single-writer chat-persistence actor — one thread owns the DB session + a FIFO command queue; ALL transcript-row / `Chat.pending_messages` mutations route through it (do not write those records directly) |

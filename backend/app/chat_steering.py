@@ -3,6 +3,14 @@
 from app.runner_registry import RunnerKind, registry
 
 
+def from_person(rows: list[dict]) -> bool:
+  """Whether steered rows are a person's own message, which the agent reads at once.
+
+  Helpers' results and peer notes are hidden, and wait for the agent's next step.
+  """
+  return any(not row.get("hidden") for row in rows)
+
+
 def _claude_engine(provider: str) -> bool:
   # App providers on the Messages protocol run on the Claude engine too.
   from app.providers import provider_runtime_kind
