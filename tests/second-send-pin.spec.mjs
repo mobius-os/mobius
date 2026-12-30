@@ -211,14 +211,19 @@ test('A tall-composer send lands once without a visible post-paint correction', 
   expect(result.visualTop, diagnostics).toBeGreaterThanOrEqual(-2)
   expect(result.visualTop, diagnostics).toBeLessThanOrEqual(12)
   expect(result.pinWrites, diagnostics).toContain('layout:mode-transition')
-  // A ResizeObserver pass may legitimately re-apply the same pin after the
-  // reply changes layout. What matters is that the browser presents one
-  // landing, not a second visible nudge. Ignore any delayed event from the
-  // pre-send gesture and count only samples where the sent row is landed.
-  const landedScrolls = result.scrolls.filter(row => (
+  // The reply's first line is shorter than the Thinking row it replaces, so a
+  // layout pass may re-apply the same pin before that frame paints. The browser
+  // reports it as another scroll event at the same place. What matters is that
+  // the sent row never leaves its place once it landed. Ignore any delayed
+  // event from the pre-send gesture.
+  const landed = result.scrolls.findIndex(row => (
     row.visualTop != null && row.visualTop >= -2 && row.visualTop <= 12
   ))
-  expect(landedScrolls, diagnostics).toHaveLength(1)
+  expect(landed, diagnostics).not.toBe(-1)
+  const place = result.scrolls[landed].visualTop
+  const nudges = result.scrolls.slice(landed)
+    .filter(row => row.visualTop == null || Math.abs(row.visualTop - place) > 0.5)
+  expect(nudges, diagnostics).toEqual([])
 })
 
 test('Pin HOLDS when content above the pinned message grows after send (late image/error/question layout)', async ({ page }) => {
