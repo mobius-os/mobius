@@ -6,6 +6,7 @@ import { mountedFixture } from './mountedFixture.mjs'
 
 const { skip, open } = await mountedFixture('projectToolbar.fixture.jsx')
 const WINDOW_CHARS = 200_000
+const rows = count => 11 + 803 * count // The fixture's table, that many whole rows long.
 const show = (text, chars) => open({ show: 'editor', width: 1000, text, chars })
 const press = (page, name) => page.getByRole('button', { name, exact: true }).click()
 const edit = page => page.getByRole('button', { name: 'Edit', exact: true })
@@ -32,6 +33,34 @@ test('typing past the size of a long file keeps its table open', { skip }, async
   await page.keyboard.press('End')
   await page.keyboard.type(' baked today')
   assert.equal(await page.getByLabel('Column 2 heading').inputValue(), 'loaves baked today')
+})
+
+for (const typing of [false, true]) {
+  test(`a table open for editing goes on as text when someone else makes its file long${typing ? ', with the typing not saved yet' : ''}`, { skip }, async () => {
+    const page = await show('plan.csv', rows(6))
+    await edit(page).click()
+    await press(page, 'Preview')
+    if (typing) {
+      await page.getByLabel('Column 2 heading').click()
+      await page.keyboard.press('End')
+      await page.keyboard.type(' baked today')
+    }
+    await page.evaluate(chars => window.changeElsewhere(chars), rows(1_100))
+    await page.locator('.cm-line', { hasText: typing ? 'day,loaves baked today' : 'day,loaves' }).waitFor()
+    assert.equal(await page.locator('.project-sheet').count(), 0)
+    // Once it is text it stays text, also when someone else shortens it.
+    await page.evaluate(chars => window.changeElsewhere(chars), rows(6))
+    await page.waitForTimeout(500)
+    assert.equal(await page.locator('.cm-content').count(), 1)
+  })
+}
+
+test('a small change by someone else keeps a table open for editing', { skip }, async () => {
+  const page = await show('plan.csv', rows(6))
+  await edit(page).click()
+  await press(page, 'Preview')
+  await page.evaluate(chars => window.changeElsewhere(chars), rows(9))
+  await page.waitForFunction(() => document.querySelectorAll('.project-sheet input').length > 16)
 })
 
 test('unsaved typing in a long table comes back as text, not as one input per cell, after another file was edited', { skip }, async () => {

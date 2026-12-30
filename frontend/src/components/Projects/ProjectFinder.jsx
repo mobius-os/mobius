@@ -772,11 +772,15 @@ export default function ProjectFinder({
   // The table and the live preview are for smaller files. A view being edited in
   // keeps what it opened with, though: swapped mid-word, it would close under
   // the person typing. Until a newly shown file has loaded, the text here is
-  // the last one's, so it says nothing about this one.
+  // the last one's, so it says nothing about this one. A table has an input for
+  // each cell, so it is kept only for what was typed in it: long text that
+  // comes from anywhere else opens as text, and stays that way.
   const editorView = editing && loaded ? `${selected} ${fileView}` : ''
-  const [openedView, setOpenedView] = useState({ view: '', windowed: false })
-  if (openedView.view !== editorView) setOpenedView({ view: editorView, windowed })
-  const plainView = editorView && openedView.view === editorView ? openedView.windowed : windowed
+  const [openedView, setOpenedView] = useState({ view: '', windowed: false, typed: null })
+  const outgrown = csvLike && windowed && !openedView.windowed && openedView.typed !== content
+  const kept = openedView.view === editorView && !outgrown
+  if (!kept) setOpenedView({ view: editorView, windowed, typed: null })
+  const plainView = editorView && kept ? openedView.windowed : windowed
   const csvRows = useMemo(
     () => (fileKind === 'text' && csvLike && !plainView ? parseProjectCsv(content) : []),
     [content, csvLike, fileKind, plainView],
@@ -1447,7 +1451,9 @@ export default function ProjectFinder({
   }
 
   function setCsvRows(rows) {
-    setContent(serializeProjectCsv(rows, { bom: content.startsWith('\uFEFF') }))
+    const typed = serializeProjectCsv(rows, { bom: content.startsWith('\uFEFF') })
+    setOpenedView(current => ({ ...current, typed }))
+    setContent(typed)
   }
 
   function updateCsv(rowIndex, columnIndex, value) {
