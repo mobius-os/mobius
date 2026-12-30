@@ -31,13 +31,11 @@ test('the paperclip is a label for the chat input, which stays rendered: a click
     control.onClick({ detail: 1, currentTarget: { isConnected: true, focus() {} }, preventDefault() { prevented = true } })
     assert.equal(clicks, 0, 'the label opens it, natively')
     assert.equal(prevented, false, 'the label keeps its default')
-    assert.equal(hook.result.current.picking, true, 'the open chooser keeps the owner in the block')
     // The file lands on the entry the click was for.
     const delivered = []
     hook.result.current.attachRef.current = (to, files) => { delivered.push([to, files.map(file => file.name)]); return true }
     hook.result.current.input.props.onChange({ target: { files: [pdf('a.pdf')], value: 'x' } })
     assert.deepEqual(delivered, [[target, ['a.pdf']]])
-    assert.equal(hook.result.current.picking, false)
   } finally { hook.unmount() }
 })
 
@@ -85,7 +83,6 @@ test('Enter or Space on the focused paperclip opens the chooser for its entry', 
     assert.equal(clicks, 2, 'a held key opens it once')
     assert.equal(key('a'), false)
     assert.equal(clicks, 2)
-    assert.equal(hook.result.current.picking, true)
     const delivered = []
     hook.result.current.attachRef.current = (to, files) => { delivered.push([to, files.map(file => file.name)]); return true }
     hook.result.current.input.props.onChange({ target: { files: [pdf('k.pdf')], value: 'x' } })
@@ -142,7 +139,6 @@ test('a chooser cancelled at once, the window never losing focus, names its entr
     advance(6)
     cancel()
     assert.deepEqual(hook.result.current.closedAtOnce, target)
-    assert.equal(hook.result.current.picking, false)
     // A later ordinary cancel leaves the note; a chosen file clears it.
     press(target)
     advance(4000)

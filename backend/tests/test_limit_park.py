@@ -836,6 +836,7 @@ def test_owner_message_queues_behind_future_limit_park(
 
   assert response.status_code == 202, response.text
   assert response.json()["status"] == "queued"
+  assert response.json()["running"] is False, "nothing for the page to stream"
   assert scheduled == []
   assert _run_row("rt-park-owner-queue")["status"] == "parked"
   pending = _chat_row(cid)["pending"]

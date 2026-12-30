@@ -18,6 +18,7 @@ function fakeElement(fields = {}) {
     dataset: {},
     parentElement: null,
     style: { setProperty() {} },
+    ownerDocument: { documentElement: {} },
     querySelector() { return null },
     querySelectorAll() { return [] },
     getBoundingClientRect() { return { top: 0, bottom: 0, height: 0 } },
@@ -54,6 +55,7 @@ function installBrowserEnvironment({ observers = [], frames = null } = {}) {
     localStorage: globalThis.localStorage,
     requestAnimationFrame: globalThis.requestAnimationFrame,
     cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    getComputedStyle: globalThis.getComputedStyle,
   }
   const stored = new Map()
   globalThis.localStorage = {
@@ -95,6 +97,7 @@ function installBrowserEnvironment({ observers = [], frames = null } = {}) {
       }
     : () => 1
   globalThis.cancelAnimationFrame = () => {}
+  globalThis.getComputedStyle = () => ({ paddingBottom: '0px', scrollPaddingTop: 'auto' })
   return () => Object.assign(globalThis, previous)
 }
 
@@ -451,6 +454,29 @@ test('an assistive disclosure click freezes follow before the body expands', () 
       'a zero-detail click latches the chosen header like touch and keyboard')
     assert.equal(scroll.scrollTop, before,
       'preparing the expansion never moves the viewport')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('an assistive click on a plain control gives the scroll back on the next frame', () => {
+  const observers = []
+  const frames = []
+  const restoreBrowser = installBrowserEnvironment({ observers, frames })
+  try {
+    const { hook, listeners, scroll, list, assistant } = mountTailController('assistive-plain-click')
+    clampScrollWrites(scroll)
+    hook.result.current.followLatest()
+    const option = fakeElement({ parentElement: assistant, closest: () => null })
+
+    listeners.get('click')({ type: 'click', detail: 0, target: option })
+    while (frames.length) frames.shift()()
+    list.offsetHeight += 200
+    scroll.scrollHeight += 200
+    observers.at(-1).callback([{ target: list }])
+
+    assert.equal(scroll.scrollTop, 600, 'the growing reply is followed at once')
     hook.unmount()
   } finally {
     restoreBrowser()

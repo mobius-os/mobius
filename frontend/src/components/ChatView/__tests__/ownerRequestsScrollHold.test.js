@@ -9,11 +9,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  _computeSpacerH,
   anchorModeFromScroll,
+  answerPlaceFromScroll,
+  conversationPlaceFromScroll,
   applyMode,
   entryHoldAfterRemoval,
   entryHoldOnWork,
-  followAfterEntryAnswer,
   focusAnchorModeFromScroll,
   modeForInlineEditorReveal,
 } from '../scroll/geometry.js'
@@ -272,20 +274,76 @@ test('typing in an entry while following holds it, so a reply growing below the 
   assert.equal(clientTop(box), before, 'the box stays where it was while the reply grows below')
 })
 
-// Typing in an entry while following holds it (above); the answer sent from
-// there starts a reply below the block, which is followed again, as a picked
-// answer's is, unless the reader moved since.
-test('an answer typed after following hands the reply back to following, unless the reader moved', async () => {
-  const { modeForScrollTransition } = await import('../scroll/policy.js')
+// The answers' record draws the entry where the block had it; the questions
+// still open come back at the end of the conversation, in a new block with the
+// same row key. The place stays with the answer.
+test('a hold on an answered entry stays on it in its record, not on the block that comes back at the end', () => {
+  const { scrollEl, list, reply, panel, entries } = transcript()
+  scrollEl.scrollTop = 1300
+  const hold = focusAnchorModeFromScroll(scrollEl, entries.tone.children[1])
+  const before = clientTop(entries.tone)
+  // The other entries fold away and the answered one becomes the record.
+  list.remove(panel)
+  entries.tone.parentElement.remove(entries.tone)
+  const record = list.append(new Box({ class: 'chat__msg owner-requests-record', 'data-key': 'answers-1' }, 0, [entries.tone]))
+  // The reply below it, then the block with what is still open.
+  list.append(new Box({ class: 'chat__msg', 'data-key': 'a2' }, 500))
+  list.append(panel)
+  const moved = entryHoldAfterRemoval(scrollEl, hold)
+  assert.equal(moved.key, 'answers-1')
+  assert.equal(moved.targetKey, 'request:tone')
+  assert.equal(moved.neighbours, undefined, 'the record is history: nothing in it is settled away')
+  applyMode(scrollEl, moved)
+  assert.equal(clientTop(entries.tone), before, 'the answer keeps its place')
+  assert.ok(record && reply)
+})
+
+test('an answer keeps its place reachable until the reply fills it or a message follows', () => {
+  const { scrollEl, list, panel, entries } = transcript()
+  Object.defineProperty(scrollEl, 'offsetHeight', { get: () => scrollEl.clientHeight })
+  scrollEl.scrollTop = 1320
+  const place = answerPlaceFromScroll(scrollEl, ['tone'])
+  assert.deepEqual(place, { targetKey: 'request:tone', offset: 0 })
+  const room = lastUser => Math.round(_computeSpacerH(scrollEl, list, lastUser, { kind: 'FOLLOW_BOTTOM' }, { tailPlace: place }))
+  assert.equal(room(null), 0, 'the block still fills the view')
+  for (const id of ['regions', 'title', 'publish']) entries[id].parentElement.remove(entries[id])
+  assert.equal(room(null), 580, 'the folded entries leave room, not a jump')
+  const reply = list.append(new Box({ class: 'chat__msg', 'data-key': 'a2' }, 200))
+  assert.equal(room(null), 380, 'the reply fills it')
+  reply.ownHeight = 900
+  assert.equal(room(null), 0)
+  reply.ownHeight = 200
+  const later = list.append(new Box({ class: 'chat__msg chat__msg--user', 'data-key': 'u2' }, 60))
+  assert.ok(room(later) >= 0 && room(later) === Math.round(_computeSpacerH(scrollEl, list, later, { kind: 'FOLLOW_BOTTOM' })),
+    'a later message has its own room')
+  assert.ok(panel)
+})
+
+test('open questions stepping aside leave their room to the reply, measured on the conversation', () => {
+  const { scrollEl, list, panel } = transcript()
+  Object.defineProperty(scrollEl, 'offsetHeight', { get: () => scrollEl.clientHeight })
+  // The questions fill the view: the place is on the row above them.
+  scrollEl.scrollTop = 1320
+  const place = conversationPlaceFromScroll(scrollEl)
+  assert.notEqual(place.key, panel.dataset.key)
+  const room = () => _computeSpacerH(scrollEl, list, null, { kind: 'FOLLOW_BOTTOM' }, { tailPlace: place })
+  list.remove(panel)
+  const held = room()
+  assert.ok(scrollEl.scrollHeight + held >= 1320 + scrollEl.clientHeight - 1, `the view stays reachable: ${held}`)
+  const reply = list.append(new Box({ class: 'chat__msg', 'data-key': 'a2' }, 200))
+  assert.ok(Math.abs(held - 200 - room()) <= 24, `the reply fills it: ${held} to ${room()}`)
+  reply.ownHeight = 2000
+  assert.equal(room(), 0)
+})
+
+test('an answer out of view above is brought to the top, never left to an empty screen', () => {
   const { scrollEl, entries } = transcript()
-  scrollEl.scrollTop = 1200
-  const hold = entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, entries.title.children[2])
-  const next = followAfterEntryAnswer({ mode: hold, followedAt: 4, intentVersion: 4 })
-  assert.deepEqual(next, { kind: 'FOLLOW_BOTTOM' })
-  assert.equal(modeForScrollTransition(hold, next, 'reader:answer-follows-reply'), next, 'the controller lets it follow')
-  assert.equal(followAfterEntryAnswer({ mode: hold, followedAt: 4, intentVersion: 5 }), null, 'the reader scrolled since')
-  assert.equal(followAfterEntryAnswer({ mode: hold, followedAt: null, intentVersion: 4 }), null, 'the hold did not replace following')
-  assert.equal(followAfterEntryAnswer({ mode: { kind: 'PIN_USER_MSG', cid: 'c' }, followedAt: 4, intentVersion: 4 }), null)
-  assert.equal(followAfterEntryAnswer({ mode: { kind: 'ANCHOR_AT', key: 'a1', offset: 0 }, followedAt: 4, intentVersion: 4 }), null,
-    'a place set since on a row, not the entry')
+  scrollEl.scrollTop = 1700
+  const place = answerPlaceFromScroll(scrollEl, ['tone'])
+  assert.ok(place.offset >= 0 && place.offset < 40, String(place.offset))
+  assert.equal(answerPlaceFromScroll(scrollEl, ['tone', 'publish']).targetKey, 'request:publish', 'one in view keeps its place')
+  scrollEl.scrollTop = 500
+  assert.deepEqual(answerPlaceFromScroll(scrollEl, ['publish']), { targetKey: 'request:publish', offset: clientTop(entries.publish) },
+    'one below the view keeps its place too: Submit never moves the reader forward')
+  assert.equal(answerPlaceFromScroll(scrollEl, ['gone']), null)
 })

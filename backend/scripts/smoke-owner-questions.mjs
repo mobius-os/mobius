@@ -32,11 +32,11 @@
  * before creating anything. "Not now" is an owner-only control (an agent
  * token is refused with 403); that situation reports SKIP under an agent token.
  *
- * Situations (OWNER_INPUT_REQUESTS_DESIGN.md: a partial Submit folds the
- * unanswered entries into a quiet trace line in the press frame, and
- * "Not now" only clears attention):
+ * Situations (OWNER_INPUT_REQUESTS_DESIGN.md: at a partial Submit the
+ * unanswered entries step aside in the press frame, leaving no line behind,
+ * and "Not now" only clears attention):
  *   1 turn-end show   questions appear at the end of the asking reply
- *   2 partial submit  unanswered entries fold in the press frame; the answered
+ *   2 partial submit  unanswered entries leave in the press frame; the answered
  *                     entry greys in place; nothing moves before reply text
  *   3 record swap     the saved record replaces the live answered block in place
  *   4 reopen          the still-open question comes back at the end at turn end
@@ -130,9 +130,8 @@ const liveBlock = f => f.blocks.find(b => b.kind === 'live')
 const recordBlocks = f => f.blocks.filter(b => b.kind === 'record')
 const entryIn = (block, id) => block?.entries.find(e => e.id === id && e.height > 0)
 const entryAnywhere = (f, id) => f.blocks.map(b => entryIn(b, id)).find(Boolean)
-const hasTrace = (f, needle) => f.traces.some(t => !needle || t.text.includes(needle))
 
-/** Element flashes/blips for the block, its entries, trace lines and Thinking. */
+/** Element flashes/blips for the block, its entries and Thinking. */
 function presenceFlags(frames, ids) {
   const flags = []
   const track = (label, pred) => {
@@ -140,7 +139,6 @@ function presenceFlags(frames, ids) {
   }
   track('live block', f => !!liveBlock(f))
   track('record block', f => recordBlocks(f).length > 0)
-  track('trace line', f => f.traces.length > 0)
   track('Thinking', f => !!f.thinking)
   for (const id of ids) track(`entry ${id.slice(0, 8)}`, f => !!entryAnywhere(f, id))
   const sideways = frames.find(f => f.chatLeft)
@@ -182,15 +180,15 @@ export function analyseAppear(frames, { id, fromT, needTag = null, needPrompt = 
 }
 
 /** Whether the view's scroll changed between two frames only because the
- * document got shorter under a view near its bottom (the fold clamps it). */
+ * document got shorter under a view near its bottom (entries leaving clamp it). */
 function clamped(a, b) {
   return b.scroll && a.scroll && b.scroll.top < a.scroll.top
     && Math.abs(b.scroll.top - (b.scroll.height - b.scroll.client)) <= MOVE_TOL
 }
 
-/** S2: the fold happens in the press frame and nothing moves until reply text,
- * except the one clamp of a view held near the bottom in the fold frame (the
- * block shrinks there, so a view within that much of the bottom follows it). */
+/** S2: the unanswered entries leave in the press frame and nothing moves until
+ * reply text, except the one clamp of a view held near the bottom there (the
+ * block shrinks in that frame, so a view within that much of the bottom follows it). */
 export function analyseSubmit(frames, { pressT, answered, unanswered, ids = [] }) {
   const flags = presenceFlags(frames, ids)
   const before = frames.filter(f => f.t < pressT).at(-1)
@@ -200,8 +198,6 @@ export function analyseSubmit(frames, { pressT, answered, unanswered, ids = [] }
   let stale = 0
   for (let i = pi; i < frames.length && entryAnywhere(frames[i], unanswered); i++) stale++
   if (stale) flags.push(`unanswered entry still drawn ${stale} frame(s) after the press (frames ${frames[pi].frame}..${frames[pi + stale - 1].frame})`)
-  const press = frames[pi + stale] || frames[pi]
-  if (!hasTrace(press)) flags.push(`no trace line in the fold frame ${press.frame}`)
   // Nothing on screen moves from the press until the first new reply text.
   const replyCount = before.replies.length
   const textIdx = frames.findIndex((f, i) => i >= pi && f.replies.length > replyCount && f.replies.at(-1).text > 0)
@@ -216,7 +212,7 @@ export function analyseSubmit(frames, { pressT, answered, unanswered, ids = [] }
     const byScroll = prev?.scroll && frames[i].scroll
       && Math.abs((e.top - vTop0) + (frames[i].scroll.top - prev.scroll.top)) <= MOVE_TOL
     if (i === pi + stale && clamp == null && byScroll && clamped(prev, frames[i])) {
-      clamp = `the fold clamped a view near the bottom by ${Math.round(prev.scroll.top - frames[i].scroll.top)} px at frame ${frames[i].frame}`
+      clamp = `the entries leaving clamped a view near the bottom by ${Math.round(prev.scroll.top - frames[i].scroll.top)} px at frame ${frames[i].frame}`
       vTop0 = e.top
       continue
     }
@@ -294,20 +290,20 @@ function selfTest() {
   assert(flashes([false, true, true, false]).length === 1 && flashes([false, true, true, false])[0].kind === 'blip', 'two-frame blip')
   assert(flashes([true, false, false, false, false, true]).length === 0, 'a long gap is not a flash')
   assert(jumps([10, 10, 10.5, 30]).length === 1, 'jump over tolerance')
-  const mk = (frame, t, o = {}) => ({ frame, t, scroll: { top: 0 }, replies: o.replies || [{ docBottom: 100, text: 5 }], traces: o.traces || [], thinking: null, stop: false, blocks: o.blocks || [] })
+  const mk = (frame, t, o = {}) => ({ frame, t, scroll: { top: 0 }, replies: o.replies || [{ docBottom: 100, text: 5 }], thinking: null, stop: false, blocks: o.blocks || [] })
   const e = (id, top, state = 'open') => ({ id, top, docTop: top, height: 40, state })
   const live = (...entries) => ({ kind: 'live', docTop: 110, entries })
-  const fr = [mk(0, 0, { blocks: [live(e('a', 120), e('b', 170))] }), mk(1, 16, { blocks: [live(e('a', 120), e('b', 170))] }), mk(2, 33, { blocks: [live(e('a', 120, 'sent'))], traces: [{ text: 'b' }] })]
-  assert(analyseSubmit(fr, { pressT: 20, answered: 'a', unanswered: 'b' }).status === 'PASS', 'clean fold passes')
+  const fr = [mk(0, 0, { blocks: [live(e('a', 120), e('b', 170))] }), mk(1, 16, { blocks: [live(e('a', 120), e('b', 170))] }), mk(2, 33, { blocks: [live(e('a', 120, 'sent'))] })]
+  assert(analyseSubmit(fr, { pressT: 20, answered: 'a', unanswered: 'b' }).status === 'PASS', 'unanswered entries leaving in the press frame pass')
   const stale = [fr[0], fr[1], { ...fr[1], frame: 2, t: 33 }, { ...fr[2], frame: 3, t: 50 }]
   const r = analyseSubmit(stale, { pressT: 10, answered: 'a', unanswered: 'b' })
   assert(r.status === 'FLAG' && r.staleFrames === 2, 'old-layout frames flagged')
-  // A fold under a view near the bottom clamps the scroll once: noted, not flagged.
+  // Entries leaving under a view near the bottom clamp the scroll once: noted, not flagged.
   const sc = (top, height) => ({ top, height, client: 800 })
   const cl = [{ ...fr[0], scroll: sc(150, 1000) }, { ...fr[1], scroll: sc(150, 1000) },
     { ...fr[2], scroll: sc(100, 900), blocks: [live({ ...e('a', 170, 'sent'), docTop: 120 })] }]
   const rc = analyseSubmit(cl, { pressT: 20, answered: 'a', unanswered: 'b' })
-  assert(rc.status === 'PASS' && rc.note, 'a fold-frame clamp is noted, not flagged')
+  assert(rc.status === 'PASS' && rc.note, 'that clamp is noted, not flagged')
   const nc = [cl[0], cl[1], { ...cl[2], scroll: sc(100, 1000) }]
   assert(analyseSubmit(nc, { pressT: 20, answered: 'a', unanswered: 'b' }).status === 'FLAG', 'a scroll that is no clamp is flagged')
   assert(analyseSubmit([fr[0], fr[1], { ...fr[2], chatLeft: 32 }], { pressT: 20, answered: 'a', unanswered: 'b' }).status === 'FLAG', 'a sideways chat is flagged')
@@ -348,13 +344,12 @@ function installRecorder() {
         prompt: (en.querySelector('.qcard__text')?.textContent || '').slice(0, 80),
       })),
     }))
-    const traces = [...view().querySelectorAll('.owner-requests-row--aside')].map(el => ({ ...geo(el), text: (el.textContent || '').slice(0, 120) }))
     const replies = s ? [...s.querySelectorAll('li.chat__msg--assistant:not(.owner-requests-row)')].slice(-4).map(el => ({ ...geo(el), text: (el.textContent || '').trim().length })) : []
     const th = view().querySelector('.chat__thinking')
     const chat = s?.closest('.chat')
     records.push({ frame: frame++, t: r2(t), scroll: s ? { top: r2(st), height: s.scrollHeight, client: s.clientHeight } : null,
       chatLeft: (chat?.scrollLeft || 0) + (s?.scrollLeft || 0),
-      blocks, traces, replies, thinking: th ? geo(th) : null, stop: !!view().querySelector('.chat__stop'),
+      blocks, replies, thinking: th ? geo(th) : null, stop: !!view().querySelector('.chat__stop'),
       meta: [...view().querySelectorAll('.chat__msg-meta--visible')].slice(-1).map(geo)[0] || null })
     requestAnimationFrame(sample)
   }
