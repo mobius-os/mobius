@@ -536,8 +536,8 @@ def _approved_by_another(repo: str, head_sha: str, base_sha: str, me: str, opini
 
 def _require_reviewed_head(repo: str, number: int, head_sha: str, base_sha: str, findings: str | None, *,
                            approval_needed: bool) -> None:
-  """No reviewer's latest review asks for changes, this chat's newest verdict (``findings``) is not against
-  ``head_sha`` and, without this chat's all-clear, another account's approval covers it. While this chat's own review has ``findings``, only an approval of a later
+  """No reviewer's latest review asks for changes and, without this chat's all-clear, another account's
+  approval covers ``head_sha``. While this chat's own review has ``findings``, only an approval of a later
   version itself does: merging the target branch in fixes nothing."""
   from app.routes import contribution_reviews as routes
   pull = _read(f"repos/{repo}/pulls/{number}")
@@ -547,10 +547,10 @@ def _require_reviewed_head(repo: str, number: int, head_sha: str, base_sha: str,
   opinions = review_opinions(routes._gh, _platform(), pull["node_id"])
   if any(opinion["state"] == "CHANGES_REQUESTED" for opinion in opinions):
     raise HTTPException(403, CHANGES_REQUESTED)
-  if head_sha == findings:
-    raise HTTPException(403, FINDINGS_OPEN)
   if not approval_needed:
     return
+  if head_sha == findings:
+    raise HTTPException(403, FINDINGS_OPEN)
   if not _approved_by_another(repo, head_sha, base_sha, str(actor.get("login") or "").lower(), opinions,
                               carry=findings is None):
     raise HTTPException(403, NOT_REVIEWED)
@@ -564,11 +564,12 @@ async def merge_conditions(db: Session, principal, body) -> tuple[dict, object, 
   Returns the run evidence ({} when the approval decides), the account id and the open findings judged here:
   the merge is refused when these change before its write."""
   from app.routes import contribution_reviews as routes
+  findings = open_findings(db, principal, body)
   try:
-    evidence = routes._run_evidence(db, principal, body)
+    # An all-clear older than the open findings, whichever version they are about, does not count.
+    evidence = routes._run_evidence(db, principal, body) if findings is None else None
   except HTTPException:  # the run has no all-clear on this head
     evidence = None
-  findings = open_findings(db, principal, body)
   facts = await asyncio.to_thread(routes._read_cited_facts, routes._gh, _platform(), body, "merge")  # unsettled: read-only (GitHub account, pull request, base tip and checks)
   if evidence is not None and evidence["base_sha"] != facts["base_sha"]:
     evidence = None

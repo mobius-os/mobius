@@ -786,14 +786,16 @@ def test_a_later_all_clear_of_the_same_version_lifts_the_earlier_findings(real_r
   assert step(github, "merge", 17, card_id).status_code == 200
 
 
-def test_a_second_reviewers_findings_outweigh_the_all_clear_the_run_names(real_runs):
+@pytest.mark.parametrize("found_in, refusal", [(SHA, cards.FINDINGS_OPEN), ("d" * 40, cards.NOT_REVIEWED)])
+def test_newer_findings_outweigh_the_all_clear_the_run_names(real_runs, found_in, refusal):
+  """In this version or an older one."""
   github = real_runs
   card_id = approved(github, 17)
-  run = review_run(github, ("all_clear", SHA, BASE), ("needs_you", SHA, BASE))
+  run = review_run(github, ("all_clear", SHA, BASE), ("needs_you", found_in, BASE))
   outcome = run.outcomes_json[f"{REPO}#17"]
   run.outcomes_json = {f"{REPO}#17": {**outcome, "independent_receipt_id": outcome["independent_reviews"][0]["id"]}}
   github.db.commit()
-  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  assert detail(step(github, "merge", 17, card_id)) == refusal
   assert github.gh.merges == []
 
 
