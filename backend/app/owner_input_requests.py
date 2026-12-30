@@ -1246,7 +1246,10 @@ def settle_by_typed_words(
   """
   if request_kind(row) != APPROVAL:
     raise RequestError(f"{article(request_kind(row))} {request_kind(row)} request is settled only by the owner")
-  if typed_words_route(row.spec_json) == "cite":
+  route = typed_words_route(row.spec_json)
+  if route == "tick":
+    raise RequestError("this approval needs the owner's own tick; typed words do not settle it")
+  if route == "cite":
     raise RequestError("cite the owner's words to the GitHub action itself (github-workflows, owner_message with this "
                        "request's id); that settles this request too")
   chosen = next((key for key, label in _option_labels(row.spec_json).items() if label == option), None)
