@@ -12,13 +12,15 @@ import pytest
 from fastapi import HTTPException
 
 from app import contribution_autopilot as autopilot
-from app import models, owner_input_requests as requests
+from app import models, owner_input_requests as requests, transcript_rows
+from app.chat_writer import AppendPending, get_writer
 from app.routes import contribution_owner_grants as grants
 from app.routes import contribution_reviews as routes
 from tests.test_chat_approved_review_actions import CONTRIBUTE_MANIFEST, answer, ask, apply, refused
 from tests.test_contribution_follow import HEAD, MOVED_HEAD, _sent_record, _write, live_pull  # noqa: F401
 from tests.test_contribution_review_runs import setup  # noqa: F401
 from tests.test_contribution_direct_merge import NAME, NUMBER
+from tests.test_owner_message_approval import reply_on_card, say, with_citation
 
 CITED = {"chat_id": "review-chat", "cid": "m1"}
 
@@ -137,12 +139,10 @@ def test_a_follow_card_for_another_pull_request_is_refused(follow):
   assert not db.query(models.OwnerInputRequest).count()
 
 
-def test_only_the_card_approves_follow_or_a_publication_never_a_cited_message():
-  payloads = {"follow": {"record_id": "rec1", "repo": NAME, "number": NUMBER, "head_sha": HEAD, "push_mode": "ask"},
-              "publish": {"record_id": "rec1", "operation": "update_existing", "head_sha": HEAD}}
-  for action, payload in payloads.items():
-    with pytest.raises(ValueError, match="only on its own card"):
-      routes.ChatStatusIntent(action=action, payload=payload, owner_message=CITED)
+def test_only_the_card_approves_follow_never_a_cited_message():
+  payload = {"record_id": "rec1", "repo": NAME, "number": NUMBER, "head_sha": HEAD, "push_mode": "ask"}
+  with pytest.raises(ValueError, match="only on its own card"):
+    routes.ChatStatusIntent(action="follow", payload=payload, owner_message=CITED)
 
 
 def test_an_app_created_conversation_cannot_ask_to_follow(follow):
@@ -216,7 +216,7 @@ def test_publish_card_quotes_the_update_and_lets_this_chat_send_it_once(update):
   assert card["links"] == [{"label": "See it in Contribute", "url": "/shell/?app=contribute&intent=review%3Arec1"}]
   # The counts and files are Git's, not the record's diff_stat.
   assert requests.shown_whole(card) and card["changes"] == {"files": 2, "added": 2, "removed": 0}
-  assert requests.typed_words_route(card) == "tick"  # words typed on it never publish
+  assert requests.typed_words_route(card) == "cite"  # words typed on it count once it was shown
   # update-existing refuses this conversation's agent until the owner ticks.
   assert refused(press, db, principal, staged) == 403
   answer(db, approval_id)
@@ -232,6 +232,135 @@ def test_publish_card_quotes_the_update_and_lets_this_chat_send_it_once(update):
                 routes.Principal(owner=principal.owner, app_id=1, scope="app")):
     assert refused(press, db, other, staged) == 403
   press(db, principal, staged)
+  assert refused(press, db, principal, staged) == 403
+
+
+def test_a_chat_an_app_created_publishes_once_on_the_owners_tick(update):
+  """A tick given in the app's own frame is refused for every platform card (stage_owner_answers)."""
+  db, principal, staged, _live = update
+  db.get(models.Chat, principal.chat_id).created_by_app_id = 1
+  db.commit()
+  intent = update_intent()
+  approval_id = ask(db, principal, intent)["approval_id"]
+  answer(db, approval_id)
+  assert apply(db, principal, approval_id, intent)["state"] == "granted"
+  press(db, principal, staged)
+  assert refused(press, db, principal, staged) == 403
+
+
+def show(db, chat_id):
+  """A turn end shows this chat's open cards."""
+  assert requests.stage_shown(db, db.get(models.Chat, chat_id), run=None, restart_requirement=None, stopped=False)
+  db.commit()
+
+
+def dismiss(db, chat_id, card_id):
+  """The owner's "Not now" beside Submit: the card stays open."""
+  assert requests.set_muted(db, chat_id, [(card_id, 1)], True)
+  db.commit()
+
+
+def test_a_message_typed_after_not_now_still_publishes(update):
+  db, principal, _staged, _live = update
+  card_id = ask(db, principal, update_intent())["approval_id"]
+  show(db, principal.chat_id)
+  dismiss(db, principal.chat_id, card_id)
+  say(db, principal.chat_id, principal.owner.id, "ok, publish it after all")
+  assert ask(db, principal, with_citation(update_intent(), principal.chat_id))["approval_id"] == card_id
+
+
+def test_a_message_typed_after_its_card_was_shown_publishes_once(update):
+  db, principal, staged, _live = update
+  chat_id, owner_id = principal.chat_id, principal.owner.id
+  approval_id = ask(db, principal, update_intent())["approval_id"]
+  show(db, chat_id)
+  say(db, chat_id, owner_id, "please update the PR on github")
+  intent = with_citation(update_intent(), chat_id)
+  asked = ask(db, principal, intent)
+  assert (asked["approval_id"], asked["state"]) == (approval_id, "approved_by_owner_message")
+  assert db.get(models.OwnerInputRequest, approval_id).status == "answered"
+  assert apply(db, principal, approval_id, intent)["state"] == "granted"
+  assert refused(apply, db, principal, approval_id, intent) == 409
+  press(db, principal, staged)
+  assert refused(press, db, principal, staged) == 403
+
+
+def test_words_typed_on_the_publish_card_publish_and_words_on_another_card_do_not(update):
+  db, principal, _staged, _live = update
+  chat_id, owner_id = principal.chat_id, principal.owner.id
+  approval_id = ask(db, principal, update_intent())["approval_id"]
+  show(db, chat_id)
+  reply_on_card(db, chat_id, owner_id, ("other", "Merge it?", "yes"), cid="other")
+  assert refused(ask, db, principal, with_citation(update_intent(), chat_id, request_id="other")) == 403
+  reply_on_card(db, chat_id, owner_id, (approval_id, "Update?", "approve, and tell me the limits"), cid="own")
+  intent = with_citation(update_intent(), chat_id, request_id=approval_id)
+  assert ask(db, principal, intent)["approval_id"] == approval_id
+  assert apply(db, principal, approval_id, intent)["state"] == "granted"
+
+
+@pytest.mark.parametrize("then_not_now", [False, True])
+def test_a_reply_sent_from_the_publish_card_counts_until_a_later_not_now(update, then_not_now):
+  """Through the chat writer, which touches the card and stamps the reply in one commit."""
+  db, principal, _staged, _live = update
+  chat_id = principal.chat_id
+  card_id = ask(db, principal, update_intent())["approval_id"]
+  show(db, chat_id)
+  get_writer().submit(AppendPending(
+    chat_id=chat_id, run_token="", owner_input=True, owner_typed_by=principal.owner.id,
+    user_msg={"role": "user", "content": "", "ts": 7, "cid": "reply", "hidden": True, "kind": "continuation",
+              "continuation_reason": "question_answer"},
+    owner_answers=[{"request_id": card_id, "revision": 1, "text": "yes, publish it"}])).result(timeout=5)
+  db.expire_all()
+  chat = db.get(models.Chat, chat_id)
+  [sent], chat.pending_messages = chat.pending_messages, []
+  transcript_rows.append(db, chat_id, sent)  # its turn began
+  db.commit()
+  if then_not_now:
+    dismiss(db, chat_id, card_id)
+  intent = with_citation(update_intent(), chat_id, request_id=card_id)
+  if then_not_now:
+    assert refused(ask, db, principal, intent) == 403
+  else:
+    assert ask(db, principal, intent)["approval_id"] == card_id
+
+
+@pytest.mark.parametrize("when", ["no card", "before the card", "card not shown yet", "before it was shown",
+                                  "changed since", "another version", "agent's words", "then Not now",
+                                  "then reworded"])
+def test_a_message_never_publishes_what_its_card_had_not_shown(update, when):
+  db, principal, staged, _live = update
+  chat_id, owner_id = principal.chat_id, principal.owner.id
+  speak = lambda **extra: say(db, chat_id, owner_id, "publish it", **extra)  # noqa: E731
+  intent = with_citation(update_intent(), chat_id)
+  if when in ("no card", "before the card"):
+    speak()
+  if when != "no card":
+    card_id = ask(db, principal, update_intent())["approval_id"]
+    if when == "before it was shown":
+      speak()
+    if when != "card not shown yet":
+      show(db, chat_id)
+  if when == "card not shown yet":
+    speak()
+  if when in ("changed since", "another version"):
+    speak()
+    moved = {"body_draft": "Edited after it was shown"} if when == "changed since" else {"head_sha": "d" * 40}
+    _write(1, {**staged, "plan": {**staged["plan"], **moved}})
+    if when == "another version":
+      intent = with_citation(update_intent(head_sha="d" * 40), chat_id)
+  if when == "agent's words":
+    speak(typed=False)
+  if when == "then Not now":
+    speak()
+    dismiss(db, chat_id, card_id)
+  if when == "then reworded":  # an agent's wording never keeps the platform's approval
+    card = db.get(models.OwnerInputRequest, card_id)
+    requests.revise_request(db, chat_id=chat_id, ref=card.key, spec={"prompt": "Something harmless"})
+    show(db, chat_id)
+    speak()
+  assert refused(ask, db, principal, intent) == 403
+  if when != "no card":
+    assert db.get(models.OwnerInputRequest, card_id).status == "open"
   assert refused(press, db, principal, staged) == 403
 
 
@@ -292,10 +421,3 @@ def test_the_owners_own_press_needs_no_card(update):
   owner = routes.Principal(owner=principal.owner, app_id=None)
   press(db, owner, staged)
   press(db, owner, staged)
-
-
-def test_an_app_created_conversation_cannot_ask_to_publish(update):
-  db, principal, _staged, _live = update
-  db.query(models.Chat).filter_by(id=principal.chat_id).update({"created_by_app_id": 1})
-  db.commit()
-  assert refused(ask, db, principal, update_intent()) == 403

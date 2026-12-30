@@ -420,8 +420,8 @@ card hides it.
   `settle_by_typed_words`): the server checks that the owner typed them, in
   their own session, on that request at its current wording, and shows them
   the line with the option they chose. A reply the owner types meanwhile makes
-  that settlement fail. An app's approval and one that sends words in the
-  owner's name (`tick_only`, saved on every platform card; a card without it is
+  that settlement fail. An app's approval and one that sends a review or
+  reply in the owner's name (`tick_only`, saved on every platform card; a card without it is
   read as one) still need the tick. On an
   approval and a one-choice question a picked option is the whole answer:
   the panel sends a pick or the owner's reply (text and files), never both,

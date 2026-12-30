@@ -399,8 +399,8 @@ def _card_refusal(db, owner, row, action, method, found) -> str | None:
   if chat is None or chat.deleted_at is not None:
     return "The originating conversation is no longer live."
   # A card for an older head does not say its action.
-  if chat.created_by_app_id is not None and action not in (None, "merge"):
-    return routes.APP_CHAT_ONLY_MERGES
+  if chat.created_by_app_id is not None and action is not None and action not in routes.APP_CHAT_ACTIONS:
+    return routes.APP_CHAT_REFUSED
   if not {"work_key", "acquisition"} <= set(row.spec_json or {}):
     return "This status approval names no work claim, so apply cannot accept it."
   released = routes.status_approval_released(db, owner.id, row)

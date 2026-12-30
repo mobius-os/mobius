@@ -1981,7 +1981,7 @@ CHAT_STATUS_MODELS = {
 }
 # Words that go out in the owner's name that only the card quotes: no cited
 # message or other card approves them.
-CARD_ONLY_ACTIONS = frozenset({"verdict", "respond-post", "follow", "publish", "post-findings", "held-verdict"})
+CARD_ONLY_ACTIONS = frozenset({"verdict", "respond-post", "follow", "post-findings", "held-verdict"})
 
 
 class ChatStatusIntent(BaseModel):
@@ -2014,11 +2014,13 @@ class ChatStatusIntent(BaseModel):
     return self
 
 
-APP_CHAT_ONLY_MERGES = ("An app created this conversation, so it can merge a pull request but do nothing else here. "
-                        "Use an ordinary chat or Contribute. Nothing was sent.")
+# What a conversation an app created may ask for: a pull request published, sent for review or merged.
+APP_CHAT_ACTIONS = frozenset({"merge", "publish", "request-review", "request-reviewers"})
+APP_CHAT_REFUSED = ("An app created this conversation, so it can publish a pull request, ask for its review or merge "
+                    "it, but do nothing else here. Use an ordinary chat or Contribute. Nothing was sent.")
 
 
-def _chat_status_actor(db, principal, action):
+def _chat_status_actor(db, principal, action: str):
   require_account_owner(principal)
   if (principal.scope != "owner" or principal.app_id is not None or principal.via_agent_chat is not None
       or principal.delegation_id is not None or not principal.chat_id or not principal.run_id):
@@ -2028,10 +2030,10 @@ def _chat_status_actor(db, principal, action):
     models.ChatRun.status == "running", models.Chat.deleted_at.is_(None)).first()
   if not live:
     raise HTTPException(409, "The originating conversation is no longer live.")
-  # An app may show this chat in its own frame, so its yes to a merge is taken only from the owner's own shell:
+  # An app may show this chat in its own frame, so its yes is taken only from the owner's own shell:
   # a tick there (``owner_input_requests.stage_owner_answers``) or a message typed there (``owner_typed_messages``).
-  if live.created_by_app_id is not None and action != "merge":
-    raise HTTPException(403, APP_CHAT_ONLY_MERGES)
+  if live.created_by_app_id is not None and action not in APP_CHAT_ACTIONS:
+    raise HTTPException(403, APP_CHAT_REFUSED)
 
 
 def _chat_status_payload(intent):
@@ -2358,6 +2360,24 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
                                               expected_identity=identity, pr_job=pr_job)
 
 
+PUBLISH_CARD_NOT_READ = (
+  "The owner's words publish only what its card already showed them, unchanged, before they wrote. Ask without "
+  "owner_message; once the card is shown, their tick or a message they type then approves it. If the open card no "
+  "longer matches the prepared version, withdraw it first. Nothing was sent.")
+
+
+def _answers_shown_card(card: models.OwnerInputRequest | None, cited: dict, identity: dict) -> bool:
+  """Whether the cited words can approve the publication ``card`` shows: a message, or words typed on that card
+  itself, from after it was shown and any "Not now" on it, while it is open and pins exactly what would be sent."""
+  if card is None or card.shown_revision != card.revision or card.spec_json.get("github_identity") != identity:
+    return False
+  if cited.get("request_id") not in (None, card.id):
+    return False
+  # A card shown before showing it was timed still has its creation time, and only its tick counts. A reply typed on
+  # the card touches it just before the reply is stamped.
+  return card.created_at < card.updated_at < datetime.fromisoformat(cited["typed_at"].removesuffix("Z"))
+
+
 def _asks_exactly(spec: dict, action: str, body) -> bool:
   """Whether an agent's card names exactly this guarded action in its work_key, and nothing beyond its four facts."""
   wanted = {"action": action, "repo": str(getattr(body, "repo", "")).lower(),
@@ -2406,9 +2426,12 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   (``_cited_conditions``: own PR, green checks for a merge, an independent
   all-clear in this conversation's review run). The approval is then saved
   answered by it, with a visible record in the chat and no card; the same
-  one-use apply spends it (github-workflows, "Chat-approved actions").
+  one-use apply spends it (github-workflows, "Chat-approved actions"). A
+  publication counts it only once its own card was shown (``_answers_shown_card``).
   """
-  _chat_status_actor(db, principal, intent.action)
+  # A set card has no proof of the owner's own session, so a conversation an app created cannot use one.
+  asks = "set-card" if intent.set_card is not None else intent.action
+  _chat_status_actor(db, principal, asks)
   body = _chat_status_payload(intent)
   # The same live reads that build the owner-tap sheet.
   sheet = await _chat_action_sheet(db, principal, intent.action, body)
@@ -2424,7 +2447,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   # supplies this text from the guarded sheet, including a 1000-char note.
   from app.agent_work_claims import claim_work
   async with chat_queue.get_transition_lock(f"pr-status-ask:{binding}"):
-    _chat_status_actor(db, principal, intent.action)
+    _chat_status_actor(db, principal, asks)
     # Read before the words are checked: a reply the owner types on that card meanwhile changes it.
     replied = (db.get(models.OwnerInputRequest, intent.owner_message.request_id)
                if intent.owner_message is not None and intent.owner_message.request_id else None)
@@ -2447,6 +2470,8 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     settled = ((owner_input_requests.OWNER_MESSAGE_ANSWER, _owner_message_answer(cited)) if cited is not None
                else (pull_set_approval.STEP_ANSWER, pull_set_approval.step_answer(covered)) if covered else None)
     existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
+    if cited is not None and intent.action == "publish" and not _answers_shown_card(existing, cited, sheet["identity"]):
+      raise HTTPException(403, PUBLISH_CARD_NOT_READ)
     if existing is not None:
       if settled is None:
         return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
