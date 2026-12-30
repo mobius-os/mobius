@@ -177,7 +177,7 @@ test('a failed action says so in its own row, on screen', { skip }, async () => 
   await refuse(page, 'PATCH /connect/outbound/o_1')
   await rivera.getByRole('switch').click()
   await confirmed('Give full access')
-  await rivera.getByText('Couldn’t change full access.').waitFor()
+  await rivera.getByText(/Couldn’t confirm the Full access change/).waitFor()
   assert.equal(await rivera.getByRole('alert').count(), 1)
   await refuse(page, null)
   await rivera.getByRole('button', { name: 'Revoke' }).click()
@@ -214,6 +214,16 @@ test('a failed Revoke or answer on Shared Möbius shows in its own row', { skip 
   await refuse(page, 'POST /connect/browser-access/shared/respond')
   await robin.getByRole('button', { name: 'Accept' }).click()
   await robin.getByRole('alert').getByText('Couldn’t confirm your answer. Try again.').waitFor()
+
+  // The answer had arrived after all: the row says so, and the doubt goes.
+  await page.evaluate(() => {
+    const [first, ...rest] = window.__fixture.shared
+    window.__fixture.shared = [{ ...first, status: 'accepted', unread: false }, ...rest]
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await robin.getByRole('link', { name: 'Open' }).waitFor()
+  assert.equal(await robin.getByRole('alert').count(), 0)
 })
 
 test('Invite again shows its own failure over an older one, and one that works clears the row', { skip }, async () => {
@@ -260,6 +270,11 @@ test('an offer whose answer was lost still explains itself once its row is gone'
   await page.evaluate(() => { window.__fixture.offers = { ...window.__fixture.offers, received: [] } })
   await page.getByRole('heading', { name: 'Offered to you' }).waitFor({ state: 'detached' })
   await page.getByRole('alert').getByText(/Check Devices you control before answering it again/).waitFor()
+
+  // With no row left to act on, the next action anywhere on the page clears it.
+  await refuse(page, 'DELETE /connect/offers/sent/s_1')
+  await row(page, '@casey-demo').getByRole('button', { name: 'Withdraw' }).click()
+  await failedIn(page, row(page, '@casey-demo'), /withdrawing doesn’t remove their access/)
 })
 
 test('a pairing command that failed to load or lapsed can be asked for again', { skip }, async () => {

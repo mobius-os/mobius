@@ -3624,8 +3624,9 @@ export default function ChatView({
     })
   }
 
-  function loadOlderMessages(before = offset, { readerDriven = false } = {}) {
+  function loadOlderMessages({ readerDriven = false } = {}) {
     const el = scrollRef.current
+    const before = offsetRef.current
     // A pending quiet retry owns the next attempt, so a failing page cannot
     // turn scroll or resize events into a request storm.
     if (olderHistoryRetryRef.current.timer) return
@@ -3644,6 +3645,19 @@ export default function ChatView({
       lifecycleRef: paginationLifecycleRef,
       chatStale: chatIdStaleRef.current,
     })
+    // A page's rows belong directly above the window they were asked for. A
+    // refresh (or a reopened chat's own read) can replace that window while
+    // the answer is on its way, or between two batches; the rest of the page
+    // would then repeat rows the new window already holds. Drop it and ask
+    // again from where the window starts now.
+    let windowStart = before
+    const windowMoved = () => {
+      if (offsetRef.current === windowStart) return false
+      olderPageRef.current = null
+      loadingOlder.current = false
+      loadHistoryFollowup('older', { readerDriven })
+      return true
+    }
     const paginationRequest = capturePaginationRequest()
     // We deliberately do NOT save the pre-pagination mode to restore later.
     // The user paginated — their intent is now to read older content.
@@ -3656,8 +3670,6 @@ export default function ChatView({
       if (!requestIsCurrent()) return
       olderPageRef.current = null
       loadingOlder.current = false
-      // A failed render after a partial page must not retry the original
-      // before-offset and duplicate rows already installed in the window.
       if (page.committed) {
         console.error('Older history render stopped after a partial page', error)
       } else {
@@ -3671,7 +3683,7 @@ export default function ChatView({
               && !chatIdStaleRef.current
               && scrollEl
               && olderHistoryShouldLoad(scrollEl, { userDriven: true })) {
-            loadOlderMessages(before, { readerDriven })
+            loadOlderMessages({ readerDriven })
           }
         }, olderHistoryRetryDelayMs(retry.attempts))
         retry.attempts += 1
@@ -3686,6 +3698,7 @@ export default function ChatView({
       .then(data => {
         if (!requestIsCurrent()) return
         olderHistoryRetryRef.current.attempts = 0
+        if (windowMoved()) return
         const older = data.messages || []
         for (const msg of older) {
           if (msg.blocks) {
@@ -3710,7 +3723,7 @@ export default function ChatView({
             // An unchanged cursor would only fetch this page again.
             loadHistoryFollowup('older', {
               readerDriven,
-              olderBefore: nextOffset < before ? nextOffset : 0,
+              olderMore: nextOffset < before,
             })
           })
         }
@@ -3723,7 +3736,7 @@ export default function ChatView({
           return
         }
         const renderNext = () => {
-          if (!requestIsCurrent()) return
+          if (!requestIsCurrent() || windowMoved()) return
           const batch = batches[batchIndex++]
           if (!batch) { finishPage(); return }
           // Capture NOW, for each batch: momentum can move between paints.
@@ -3732,6 +3745,7 @@ export default function ChatView({
           const anchor = preparePaginationPrepend(paginationRequest)
           flushSync(() => {
             commitMessages(prev => [...batch.rows, ...prev], batch.offset)
+            windowStart = batch.offset
             page.committed = true
           })
           restorePaginationPrepend(anchor)
@@ -3752,23 +3766,23 @@ export default function ChatView({
   // The two directions never load at once, so a page the opposite edge asked
   // for while one was in flight was skipped; request whatever
   // historyFollowupDirection says is due once that page lets go of the guard.
-  // `olderBefore` is the cursor an older page continues from.
+  // `olderMore` is false after a page that brought nothing older.
   function loadHistoryFollowup(released, {
     failed = false,
     readerDriven = false,
-    olderBefore = offsetRef.current,
+    olderMore = true,
   } = {}) {
     const scrollEl = scrollRef.current
     if (!scrollEl) return
     const next = historyFollowupDirection({
       released,
       failed,
-      olderDue: olderBefore > 0
+      olderDue: olderMore && offsetRef.current > 0
         && olderHistoryShouldLoad(scrollEl, { userDriven: readerDriven }),
       newerDue: hasUnloadedNewerRef.current
         && newerHistoryShouldLoad(scrollEl, { userDriven: readerDriven }),
     })
-    if (next === 'older') loadOlderMessages(olderBefore, { readerDriven })
+    if (next === 'older') loadOlderMessages({ readerDriven })
     else if (next === 'newer') loadNewerMessages({ readerDriven })
   }
 
@@ -3798,7 +3812,7 @@ export default function ChatView({
     // visible interruption instead of waiting for the absolute top.
     const userDriven = performance.now() < gestureWindowUntilRef.current
     if (offset > 0 && olderHistoryShouldLoad(el, { userDriven })) {
-      loadOlderMessages(offset, { readerDriven: userDriven })
+      loadOlderMessages({ readerDriven: userDriven })
     }
     if (hasUnloadedNewerRef.current && newerHistoryShouldLoad(el, { userDriven })) {
       loadNewerMessages({ readerDriven: userDriven })
@@ -3917,9 +3931,17 @@ export default function ChatView({
           return
         }
         let batchIndex = 0
+        let windowEnd = after
         const renderNext = () => {
           if (!requestIsCurrent()) return
+          // As above: only onto the window this page was asked for.
+          if (offsetRef.current + messagesRef.current.length !== windowEnd) {
+            releasePage()
+            loadHistoryFollowup('newer', { readerDriven })
+            return
+          }
           const batch = batches[batchIndex++]
+          windowEnd += batch.rows.length
           const lastBatch = batchIndex === batches.length
           // Only the final batch carries `total`: the window stays detached,
           // with tail work deferred, until every row of this page is mounted.
