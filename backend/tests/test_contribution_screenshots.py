@@ -198,6 +198,17 @@ def fork(tmp_path, monkeypatch):
           "publish": publish}
 
 
+def test_an_approval_ended_before_the_upload_leaves_the_images_here(fork):
+  def stopped():
+    raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+
+  with pytest.raises(ContributionSubmitError) as refused:
+    fork["publish"](before_write=stopped)
+  assert refused.value.code == "set_card_ended"
+  assert _git(fork["remote"], "for-each-ref") == ""
+  assert fork["publish"](before_write=lambda: None)  # a live approval uploads
+
+
 def test_send_hosts_the_exact_images_and_pins_the_description_to_them(fork):
   commit = fork["publish"]()
   remote = fork["remote"]
