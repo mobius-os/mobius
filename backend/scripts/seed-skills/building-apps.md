@@ -1615,8 +1615,8 @@ so an older Möbius refuses it instead of installing it.
 
 ## Using one of the owner's devices — `permissions.use_devices`
 
-An app that shows or controls something on a computer paired through Connect (a
-program running there, its files, a home server) declares
+An app that shows or controls something on a computer paired in Settings ›
+Devices (a program running there, its files, a home server) declares
 `"permissions": {"use_devices": true}` and a private `service`. Local and Store
 apps may both declare it. Never give a job or a page the owner's token for this.
 

@@ -52,6 +52,7 @@ from app import (
   models,
   owner_grants,
   pending_update,
+  pull_set_approval,
   settled,
   transcript_rows,
 )
@@ -1123,6 +1124,9 @@ class ContributionSubmitBody(BaseModel):
   # The frozen record the owner confirmed. Publication refuses a missing or
   # changed proposal before its first write (confirmed_publication_records).
   expected_record: dict | None = None
+  # The owner's live set card in the calling conversation that lists this
+  # prepared pull request (pull_set_approval.require_push_approved).
+  set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ContributionUpdateBody(BaseModel):
@@ -1130,6 +1134,8 @@ class ContributionUpdateBody(BaseModel):
   # provenance as first publication.
   submitter: Literal["contribute-update-button"] = "contribute-update-button"
   expected_record: dict | None = None
+  # As on ContributionSubmitBody: the set card covering the pull request updated.
+  set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _assert_confirmed_publication(
@@ -1392,6 +1398,25 @@ def _spend_publish_approval(
     operation, confirmed, account_id=account[0] if account else "-",
     chat_id=principal.chat_id if action == "chat_publish" else None, **choices,
   ), record_id=record_id)
+
+
+async def _accept_set_card(
+  db: Session, principal: Principal, card_id: str, app_id: int, record_id: str, confirmed: dict,
+) -> Callable[[], None]:
+  """Take a live set card as the owner's approval of exactly this publication, in place of its own tick, or refuse.
+
+  Checked on the frozen record the claim is bound to, before anything is sent. The request is then held to the
+  account the owner approved, whose token every command of it uses, as _spend_publish_approval does. Returns the
+  check of the card to repeat right before each public write.
+  """
+  covered = await pull_set_approval.require_push_approved(
+    db, principal, card_id, app_id=app_id, record_id=record_id, record=confirmed)
+  account = github_auth.connected_account()
+  if account is None or account[0] != covered["actor_id"]:
+    raise HTTPException(status_code=403, detail=pull_set_approval.ACCOUNT_CHANGED)
+  approved_account.set(account)
+  return pull_set_approval.push_recheck(
+    principal.chat_id, card_id, app_id=app_id, record_id=record_id, record=confirmed)
 
 
 async def submit_target(record: dict) -> PublicationTarget:
@@ -3442,6 +3467,11 @@ async def observe_contribution_publication(
         # pushed head in the grant, and the receipt is its only witness.
         return response("not_eligible", record, "Autopilot recovers its own update; checking never settles or retires it.")
       if attempt.get("observation_settlement") is not None:
+        journal = _observation_journal(attempt)
+        if journal is not None and (attempt.get("action_input") or {}).get("action") == "submit":
+          # The server-signed settlement resumed: bind as its first pass would have.
+          opened = journal[1]
+          pull_set_approval.bind_opened(db, app_id, record_id, opened.get("url"), opened.get("number"))
         settled = _finish_observation_settlement(app_id, record_id, attempt)
         if settled is not None:
           log_settled(attempt)
@@ -3482,6 +3512,10 @@ async def observe_contribution_publication(
         contribution_runtime.personal_attempt_path(app_id, record_id),
         json.dumps(settled_attempt, ensure_ascii=False, separators=(",", ":")),
       )
+      if (attempt.get("action_input") or {}).get("action") == "submit":
+        # A lost submit response settled: bind its set card row to the pull request GitHub shows, while the
+        # signed receipt still stands, so a failed binding is retried by the next observation.
+        pull_set_approval.bind_opened(db, app_id, record_id, proof["result"]["url"], proof["result"]["number"])
       saved = _finish_observation_settlement(app_id, record_id, settled_attempt)
       if saved is None:
         return response("changed", current, "The settlement changed before its ledger write.", attempt)
@@ -3525,16 +3559,23 @@ async def submit_contribution(
     if body is not None and body.expected_record is not None else None,
   )
   # What the owner approved names the destination, so it is read before the approval is spent and then kept.
-  # A caller with no approval at all is refused first, so it never reaches GitHub.
+  # A caller with no approval at all is refused first, so it never reaches GitHub. A set card is its own approval.
   action = publish_action(principal)
-  if action and not owner_grants.any_live(db, principal.owner, app_id, action):
+  if action and (body is None or body.set_card is None) and not owner_grants.any_live(db, principal.owner, app_id, action):
     raise HTTPException(403, owner_grants.OWNER_GRANT_REQUIRED)
   target = await submit_target(confirmed[record_id]) if action else None
-  _spend_publish_approval(
-    db, principal, app_id, record_id, "submit", confirmed[record_id],
-    publication_stage=body.publication_stage if body is not None else "draft",
-    autopilot=bool(body.autopilot) if body is not None else False, target=target,
-  )
+  before_write = None
+  if body is not None and body.set_card is not None:
+    if body.autopilot:
+      # Following lets agents answer reviews in the owner's name, which no set card allows.
+      raise HTTPException(status_code=403, detail="A set card does not switch on following. Nothing was sent.")
+    before_write = await _accept_set_card(db, principal, body.set_card, app_id, record_id, confirmed[record_id])
+  else:
+    _spend_publish_approval(
+      db, principal, app_id, record_id, "submit", confirmed[record_id],
+      publication_stage=body.publication_stage if body is not None else "draft",
+      autopilot=bool(body.autopilot) if body is not None else False, target=target,
+    )
   # Never wait for the storage lock while retaining the authorization query's
   # connection. The nonce is rechecked inside the lock before the claim.
   submitter = body.submitter if body is not None else "contribute-button"
@@ -3607,6 +3648,9 @@ async def submit_contribution(
           body.publication_stage if body is not None else "draft"
         ),
         approved_target=target,
+        # A set card names no branch, so its push may only create one.
+        new_branch_only=body is not None and body.set_card is not None,
+        before_write=before_write,
         attempt_event=attempt_owner.event,
         prior_attempt_phase=attempt_owner.replay_phase(),
         prior_attempt_receipt=attempt_owner.receipt(),
@@ -3615,6 +3659,12 @@ async def submit_contribution(
           attempt_owner,
         ),
       )
+      try:
+        # As soon as GitHub names the pull request, a set card row naming this
+        # prepared record names it too, before any later step can fail.
+        pull_set_approval.bind_opened(db, app_id, record_id, pr_url, number)
+      except Exception:
+        log.warning("set card binding failed %s/%s", app_id, record_id, exc_info=True)
       try:
         await _record_pending_equivalence_locked(
           {**publication_record, **record_patch},
@@ -4002,7 +4052,11 @@ async def update_existing_contribution(
     [body.expected_record]
     if body is not None and body.expected_record is not None else None,
   )
-  _spend_publish_approval(db, principal, app_id, record_id, "update_existing", confirmed[record_id])
+  before_write = None
+  if body is not None and body.set_card is not None:
+    before_write = await _accept_set_card(db, principal, body.set_card, app_id, record_id, confirmed[record_id])
+  else:
+    _spend_publish_approval(db, principal, app_id, record_id, "update_existing", confirmed[record_id])
   submitter = (
     body.submitter if body is not None else "contribute-update-button"
   )
@@ -4190,6 +4244,7 @@ async def update_existing_contribution(
           attempt_event=attempt_owner.event,
           prior_attempt_phase=attempt_owner.replay_phase(),
           prior_attempt_receipt=attempt_owner.receipt(),
+          before_write=before_write,
           source_preflight=lambda candidate: _assert_personal_publication_source(
             candidate,
             attempt_owner,

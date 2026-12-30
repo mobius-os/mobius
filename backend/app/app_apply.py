@@ -22,7 +22,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app import (
-  app_contributions, app_git, app_page_code, app_project_chats, app_python_env,
+  app_contributions, app_git, app_page_code, app_python_env,
   chat_app_artifacts, icon_assets, managed_paths, models, pending_update, service_preload, timeutil, tracing,
 )
 from app.app_capabilities import (
@@ -1039,16 +1039,12 @@ async def _apply_source_revision(
       app.compiled_path = str(published)
       app.updated_at = timeutil.now_naive_utc()
       if chat_id is not None:
-        first_touch = chat_app_artifacts.record_touch(
+        chat_app_artifacts.record_touch(
           db,
           chat_id=chat_id,
           app_id=app.id,
           touched_at=app.updated_at,
         )
-        # A chat's first update of an app files it under the app's Project;
-        # later updates leave a chat the owner took out of it alone.
-        if first_touch:
-          app_project_chats.file_chat(db, chat_id, app)
       try:
         db.commit()
       except Exception:

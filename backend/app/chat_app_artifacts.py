@@ -21,9 +21,8 @@ def record_touch(
   chat_id: str,
   app_id: int,
   touched_at: datetime,
-) -> bool:
-  """Advance the app artifact for one successful chat-owned apply; whether
-  this is the chat's first update of the app."""
+) -> None:
+  """Advance the app artifact for one successful chat-owned apply."""
   key = (str(chat_id), int(app_id))
   touched_at = _naive_utc(touched_at)
   row = db.get(models.ChatAppArtifact, key)
@@ -33,10 +32,8 @@ def record_touch(
       app_id=key[1],
       touched_at=touched_at,
     ))
-    return True
-  if _naive_utc(row.touched_at) < touched_at:
+  elif _naive_utc(row.touched_at) < touched_at:
     row.touched_at = touched_at
-  return False
 
 
 def mark_chat_touches_seen(

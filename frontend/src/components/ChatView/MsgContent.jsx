@@ -727,11 +727,10 @@ function MsgContentInner({
         // A provider limit or credits pause can be answered by moving the chat
         // to a provider that still has allowance. Model-busy and resource waits
         // are not about the provider's allowance, so they never offer it.
-        // One policy object for both places it can sit: beside the next retry
-        // time of a queued card, or as the quiet choice in the action bar.
         const autoResumeControl = autoResumeToggleAvailable ? {
           enabled: !!autoResumeEnabled,
           saving: !!autoResumeSaving,
+          disabled: submissionBlocked,
           error: autoResumeError,
           onToggle: () => onAutoResumeChange(!autoResumeEnabled),
         } : null
@@ -750,7 +749,7 @@ function MsgContentInner({
             autoResume={automaticContinuation}
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
-            autoResumeControl={automaticContinuation && autoResumeToggleAvailable ? autoResumeControl : null}
+            autoResumeControl={autoResumeControl}
             refusalActions={recoveryOwner && providerRefusal ? {
               switchModel: !!onChooseModel,
               freshSession: !!onRefusalFreshSession,
@@ -803,7 +802,6 @@ function MsgContentInner({
                 onClick: () => onResume({ allowLowStorage: continueAnywayAvailable }),
               } : null}
               onSwitchProvider={switchProviderAvailable ? onChooseModel : null}
-              autoResume={autoResumeToggleAvailable && !automaticContinuation ? autoResumeControl : null}
               resumeState={resumeState}
               submissionBlocked={submissionBlocked}
             />

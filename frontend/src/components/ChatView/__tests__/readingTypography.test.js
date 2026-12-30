@@ -3,14 +3,13 @@
 // density step), so the sizes asserted here are the ones a desktop reader sees.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 import { DESKTOP_DENSITY_CLASS } from '../../../lib/desktopDensity.js'
 
-const root = resolve(import.meta.dirname, '../../../..')
 const STYLES = [
   'index.css',
   'components/ChatView/ChatView.css',
@@ -26,8 +25,7 @@ let browser, page, css, viteCache
 before(async () => {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'reading-typography-vite-'))
-  const vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+  const vite = await createPageTestServer(viteCache)
   try {
     const sheets = await Promise.all(STYLES.map(file => vite.ssrLoadModule(`/src/${file}?inline`)))
     css = sheets.map(sheet => sheet.default).join('\n')

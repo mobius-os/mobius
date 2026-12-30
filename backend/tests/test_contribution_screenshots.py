@@ -624,7 +624,7 @@ def submit(tmp_path, monkeypatch):
   push = {"error": None}
   monkeypatch.setattr(
     github_contributions, "_push_branch",
-    lambda _repo, remote, *_a: events.append(("push", remote)) or push["error"],
+    lambda _repo, remote, *_a, **_k: events.append(("push", remote)) or push["error"],
   )
 
   def fake_git(_repo, *args, check=True):

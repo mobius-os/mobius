@@ -136,6 +136,7 @@ _RUNNER_CAPABILITIES = frozenset(connect_runner.RUNNER_CAPABILITIES)
 # Longest single output long-poll. Stays well inside proxy idle-request cuts.
 _MAX_OUTPUT_WAIT_SECONDS = 25
 _COMMAND_LABEL_CHARS = 120
+_MAX_DESCRIPTION_CHARS = 120
 
 
 # --------------------------------------------------------------------------- #
@@ -326,6 +327,7 @@ class _ActiveCommand:
     fingerprint: str | None = None,
     browser_grant_id: str | None = None,
     app: str | None = None,
+    description: str | None = None,
   ) -> None:
     self.request_id = request_id
     self.timeout = timeout
@@ -348,7 +350,10 @@ class _ActiveCommand:
     # The public final result, set once when the command finishes.
     self.result: dict | None = None
     self._changed = asyncio.Event()
-    self.label = _command_label(cmd, script)
+    # What the caller said the command is for. Written for the owner to read,
+    # so unlike the command's own text it is kept.
+    self.description = description
+    self.label = description or _command_label(cmd, script)
 
   def notify(self) -> None:
     self._changed.set()
@@ -391,6 +396,7 @@ class _ActiveCommand:
       # browser_grant_epoch/browser_owner_id/browser_owner_token_epoch; unused.
       browser_grant_id=record.get("browser_grant_id"),
       app=record.get("app"),
+      description=record.get("description"),
     )
 
   def record(self) -> dict:
@@ -407,6 +413,8 @@ class _ActiveCommand:
       record["browser_grant_id"] = self.browser_grant_id
     if self.app is not None:
       record["app"] = self.app
+    if self.description is not None:
+      record["description"] = self.description
     # Replay needs the command only during the short pre-start dispatch window.
     # Do not retain command text (which may contain sensitive arguments) for the
     # remainder of a long-running command.
@@ -502,8 +510,13 @@ def _finish_command(host_id: str, request_id: str, result: dict) -> bool:
   if command is None:
     return False
   public_result = _format_result(request_id, result)
-  # The ledger also keeps whose command it was; readers take that back out.
-  kept = public_result if command.app is None else {**public_result, "app": command.app}
+  # The ledger also keeps whose command it was and what it was for; readers take
+  # those back out.
+  kept = dict(public_result)
+  if command.app is not None:
+    kept["app"] = command.app
+  if command.description is not None:
+    kept["description"] = command.description
   finished_at = _now()
   output_seq = result.get("output_seq")
   # The terminal record commits before the registry changes or waiters resolve.
@@ -828,6 +841,14 @@ class ExecBody(BaseModel):
   # result from the output endpoint. Otherwise wait for the final result.
   stream: bool = False
   admission_deadline: float | None = None
+  # A few plain words for the owner's list in Settings › Devices. Kept with the
+  # finished command, whose own text never is.
+  description: str | None = Field(default=None, max_length=_MAX_DESCRIPTION_CHARS)
+
+  @field_validator("description")
+  @classmethod
+  def one_line_description(cls, value: str | None) -> str | None:
+    return " ".join((value or "").split()) or None
 
   @field_validator("admission_deadline")
   @classmethod
@@ -1303,7 +1324,12 @@ class CommandSender:
   """Who sends a command: ``app`` is the installation id of an app using a
   machine the owner allowed it, or None for whoever manages every machine."""
   app: str | None = None
+  app_name: str | None = None
   browser_grant_id: str | None = None
+
+  def describe(self, description: str | None) -> str | None:
+    """What the owner reads for a command; one an app started names the app."""
+    return ": ".join(part for part in (self.app_name, description) if part) or None
 
   def owns(self, app: str | None) -> bool:
     """An app reaches only the commands it started itself."""
@@ -1342,7 +1368,7 @@ def get_command_sender(
       "code": "device_not_allowed",
       "message": f"Allow {app.name} to use this device first.",
     })
-  sender = CommandSender(app=app.install_id)
+  sender = CommandSender(app=app.install_id, app_name=app.name)
   db.close()
   return sender
 
@@ -1430,7 +1456,7 @@ async def exec_on_host(
       409,
       f"{host.get('name') or 'That machine'} is busy with another command, "
       "and its Connect runner runs one command at a time. Wait for it to "
-      "finish, stop it in Connect, or update the runner to run commands "
+      "finish, stop it in Settings › Devices, or update the runner to run commands "
       "in parallel.",
       "host_busy",
     )
@@ -1465,6 +1491,7 @@ async def exec_on_host(
     fingerprint=fingerprint,
     browser_grant_id=sender.browser_grant_id,
     app=sender.app,
+    description=sender.describe(body.description),
   )
   commands[request_id] = command
   _persist_commands(host_id)
@@ -1709,7 +1736,7 @@ class StreamInventory(BaseModel):
 def _unsupported_runner() -> HTTPException:
   return HTTPException(
     status_code=426,
-    detail="This Connect runner is no longer supported. Update it in Connect.",
+    detail="This Connect runner is no longer supported. Update it in Settings › Devices.",
   )
 
 

@@ -36,7 +36,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, app_contributions, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  app_consent, app_contributions, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
   project_drawer, project_git, project_history, project_search, providers, questions, settled, workspace_files,
@@ -1387,8 +1387,15 @@ def _declared_source_project(db: Session, app: models.App) -> models.Project | N
   that names no live Project here (another instance, a deleted Project) is
   ignored and the app imports as ordinary app source.
   """
-  project_id = app_project_chats.declared_source_project_id(app)
-  if project_id is None:
+  locator = Path(app.source_dir) / "mobius.json"
+  if locator.is_symlink() or not locator.is_file():
+    return None
+  try:
+    manifest = json.loads(locator.read_text(encoding="utf-8"))
+  except (OSError, UnicodeError, json.JSONDecodeError):
+    return None
+  project_id = manifest.get("source_project") if isinstance(manifest, dict) else None
+  if not isinstance(project_id, str) or not project_id:
     return None
   project = db.get(models.Project, project_id)
   return project if project is not None and project.deleted_at is None else None
@@ -1889,11 +1896,8 @@ def _import_project_source(body: ProjectImport, db: Session):
       # Source pre-existed this operation and is never ours to clean up.
       raise
     db.refresh(project)
-    if body.kind == "app":
-      # The chats that already worked on this app belong with its Project.
-      if app_project_chats.file_app_chats(db, project, source_app):
-        db.commit()
-      return _project_response(project, _live_project_chat_rows(db, project.id))
+    # No chat moves in by itself, not even one that built this app: only the
+    # owner files a chat in a project (``link_project_chat``).
     return _project_response(project)
 
 
@@ -2916,9 +2920,8 @@ async def unlink_project_chat(
   """Take one of the owner's chats out of this project; the chat is kept.
 
   It returns to her ordinary chats, its next turn runs without the project,
-  and deleting the project no longer deletes it. A chat filed by
-  ``app_project_chats`` is never filed again. A member's own chat is theirs,
-  so to the owner it is not in the project. A turn in progress keeps the
+  and deleting the project no longer deletes it. A member's own chat is
+  theirs, so to the owner it is not in the project. A turn in progress keeps the
   project it started with, so a running chat is refused until it stops. A
   shared (confined) project keeps all its chats.
   """

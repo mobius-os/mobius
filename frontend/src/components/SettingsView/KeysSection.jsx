@@ -20,6 +20,7 @@ import { keyFileDropProps } from '../../lib/keyFileDrop.js'
 import KeyRequest from './KeyRequest.jsx'
 import { KEYS_QUERY, RECOVERY_QUERY, useAppNames, useKeyUsage, useKeys, useVaultRecovery } from './keysQueries.js'
 import './KeysSection.css'
+import useSavedRow from '../../hooks/useSavedRow.js'
 import { settingsKeyRequests } from '../../lib/keyRequestPlaces.js'
 
 const DEFAULT_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
@@ -93,59 +94,60 @@ function QuietRow({ children }) {
 
 // -- overview row and the Keys page -----------------------------------------
 
+/** All the overview row shows of the key list; saved for the next visit, so counts and a time only. */
+function rowFacts(data) {
+  const keys = data.keys || []
+  return {
+    count: keys.length,
+    lastUsed: keys.map(key => key.last_used).filter(Boolean).sort().at(-1) || null,
+    waiting: settingsKeyRequests(data).length,
+  }
+}
+
 /**
- * The overview row's two lines, from the key list (null while it loads).
+ * The overview row's second line, from its facts (null while nothing is known).
  * Key names stay on the Keys page: the overview row shows only a count, so
  * opening Settings never reveals which services the owner holds keys for.
  */
-function summaryOf(data) {
-  if (!data) return { title: 'Checking…', detail: 'Apps borrow a key without ever seeing it' }
-  if (!data.available) return { title: 'The key vault isn’t running', detail: 'A restart usually brings it back' }
-  const keys = data.keys || []
-  if (keys.length === 0) return { title: 'No keys yet', detail: 'Apps borrow a key without ever seeing it' }
-  const title = `${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`
-  const lastUsed = keys.map(key => key.last_used).filter(Boolean).sort().at(-1)
-  return { title, detail: lastUsed ? `Last used ${relativeTime(lastUsed)}` : 'Not used yet' }
+function summaryOf(row) {
+  if (!row) return 'Checking…'
+  if (row.count === 0) return 'Apps borrow a key without ever seeing it'
+  return `${row.count} ${row.count === 1 ? 'key' : 'keys'} · ${row.lastUsed ? `last used ${relativeTime(row.lastUsed)}` : 'not used yet'}`
 }
 
-/** Settings › Keys as one row, like Notifications elsewhere; the row opens the Keys page. */
+/** The Keys row in Settings › Agents and apps; it opens the Keys page. */
 export default function KeysSummary({ onOpen }) {
   const keysQuery = useKeys()
   const guest = isSharedBrowserAuth()
   const data = guest ? null : keysQuery.data
-  const waiting = settingsKeyRequests(data).length
-  const { title, detail } = keysQuery.error && !guest
-    ? { title: "Keys couldn't load", detail: keysQuery.error.message }
-    : summaryOf(data)
+  const vaultDown = Boolean(data) && !data.available
+  const row = useSavedRow('keys', data?.available ? rowFacts(data) : null)
+  if (guest) {
+    return (
+      <div className="settings-item">
+        <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
+        <span className="settings-item__body">
+          <span className="settings-item__title">Keys</span>
+          <span className="settings-item__sub settings-item__sub--wrap">{GUEST_LINE}</span>
+        </span>
+      </div>
+    )
+  }
+  const failed = Boolean(keysQuery.error)
+  const summary = failed ? `Couldn't load. ${keysQuery.error.message}`
+    : vaultDown ? 'The key vault isn’t running. A restart usually brings it back.'
+      : summaryOf(row)
+  const waiting = failed || vaultDown ? settingsKeyRequests(data).length : row?.waiting ?? 0
   return (
-    <section className="settings-group" aria-labelledby="settings-keys-title" id="settings-keys">
-      <div className="settings-group__head">
-        <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="settings-keys-title">Keys</h2>
-          <p className="settings-group__desc">Apps borrow a key without ever seeing it. You and your agents can read them.</p>
-        </div>
-      </div>
-      <div className="settings-list">
-        {guest ? (
-          <div className="settings-item">
-            <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
-            <span className="settings-item__body">
-              <span className="settings-item__sub settings-item__sub--wrap">{GUEST_LINE}</span>
-            </span>
-          </div>
-        ) : (
-          // Opens its own page, so no arrow: arrows in Settings mean "expands here".
-          <button type="button" className="settings-item" onClick={onOpen} aria-label={`Keys: ${title}. ${detail}`}>
-            <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
-            <span className="settings-item__body">
-              <span className="settings-item__title">{title}</span>
-              <span className="settings-item__sub">{detail}</span>
-            </span>
-            {waiting > 0 && <span className="settings-badge settings-badge--accent">{waiting} need{waiting === 1 ? 's' : ''} you</span>}
-          </button>
-        )}
-      </div>
-    </section>
+    // Opens its own page, so no arrow: arrows in Settings mean "expands here".
+    <button type="button" className="settings-item" onClick={onOpen} aria-label={`Keys: ${summary}`}>
+      <span className="settings-item__icon" aria-hidden="true"><Key {...ICON} /></span>
+      <span className="settings-item__body">
+        <span className="settings-item__title">Keys</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{summary}</span>
+      </span>
+      {waiting > 0 && <span className="settings-badge settings-badge--accent">{waiting} need{waiting === 1 ? 's' : ''} you</span>}
+    </button>
   )
 }
 

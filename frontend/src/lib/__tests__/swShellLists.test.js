@@ -8,7 +8,7 @@ globalThis.caches = {}
 Object.defineProperty(self, "caches", { get: () => globalThis.caches })
 globalThis.FetchEvent = class FetchEvent {}
 globalThis.ExtendableEvent = class ExtendableEvent { waitUntil() {} }
-const { LiveShellList } = await import('../../sw-shell-lists.js')
+const { LiveShellList, reuseUnchangedList } = await import('../../sw-shell-lists.js')
 const { NetworkFirst } = await import('workbox-strategies/NetworkFirst.js')
 const { requiresLiveShellList, SHELL_DATA_CACHE } = await import('../../sw-cache-policy.js')
 
@@ -23,8 +23,8 @@ function fixture(t) {
   }
   t.mock.method(globalThis, 'fetch', async () => new Response('[{"id":"fresh"}]'))
   t.mock.property(globalThis, 'caches', { open: async () => cache, match: request => cache.match(request) })
-  const live = new LiveShellList({ cacheName: SHELL_DATA_CACHE })
-  const ordinary = new NetworkFirst({ cacheName: SHELL_DATA_CACHE })
+  const live = new LiveShellList({ cacheName: SHELL_DATA_CACHE, plugins: [reuseUnchangedList(SHELL_DATA_CACHE)] })
+  const ordinary = new NetworkFirst({ cacheName: SHELL_DATA_CACHE, plugins: [reuseUnchangedList(SHELL_DATA_CACHE)] })
   async function read(request) {
     const strategy = requiresLiveShellList(request) ? live : ordinary
     const [response, done] = strategy.handleAll({ request, event: new ExtendableEvent() })
@@ -53,6 +53,40 @@ for (const path of ['/api/chats', '/api/apps/']) {
     }
   })
 }
+
+test('an unchanged list is confirmed by its tag instead of downloaded again', async t => {
+  const f = fixture(t)
+  const asked = []
+  let current = '[{"id":"one"}]'
+  t.mock.method(globalThis, 'fetch', async request => {
+    const known = request.headers.get('If-None-Match')
+    asked.push([known, request.headers.get('Authorization'), request.cache])
+    const etag = `W/"${current.length}"`
+    return known === etag ? new Response(null, { status: 304, headers: { ETag: etag } })
+      : new Response(current, { headers: { ETag: etag } })
+  })
+  const headers = { Authorization: 'Bearer test' }
+  const live = () => f.read(new Request('https://mobius.test/api/apps/', { cache: 'no-store', headers }))
+  const ordinary = () => f.read(new Request('https://mobius.test/api/apps/', { headers }))
+  await live()
+  for (const read of [live, ordinary]) {
+    const again = await read()
+    assert.equal(again.status, 200)
+    assert.deepEqual(await again.json(), [{ id: 'one' }])
+  }
+  current = '[{"id":"one"},{"id":"two"}]'
+  assert.equal((await (await live()).json()).length, 2)
+  assert.deepEqual(await (await live()).json(), [{ id: 'one' }, { id: 'two' }])
+  assert.deepEqual(asked, [
+    [null, 'Bearer test', 'no-store'], ['W/"14"', 'Bearer test', 'no-store'], ['W/"14"', 'Bearer test', 'default'],
+    ['W/"14"', 'Bearer test', 'no-store'], ['W/"27"', 'Bearer test', 'no-store'],
+  ])
+
+  // A change made here drops the copy, so the next read is a full one.
+  await f.cache.delete('https://mobius.test/api/apps/')
+  await live()
+  assert.equal(asked.at(-1)[0], null)
+})
 
 test('HTTP errors cannot replace a useful offline list', async t => {
   const f = fixture(t)

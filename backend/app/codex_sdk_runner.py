@@ -2952,9 +2952,13 @@ async def run_codex_sdk_turn(
 
     data_dir = get_settings().data_dir
 
+  from app.provider_usage import spending_allowance
+
   ownership = await acquire_codex_session_activity_async(data_dir)
   try:
     async with contextlib.AsyncExitStack() as runtime:
+      # Ends before the chat reports the turn done, when open gauges reread.
+      runtime.enter_context(spending_allowance(provider_id, data_dir))
       if provider_id == "mobius":
         from app.providers import mobius_runtime_snapshot
         agent_settings = dict(agent_settings or {})

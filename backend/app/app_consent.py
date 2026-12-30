@@ -77,10 +77,10 @@ _FLAGS = (
    "Can start, refresh, cancel or disconnect your GitHub connection."),
   ("connections_manage", "connections_manage", "Manage tool connections",
    "Can add, change and remove tool (MCP) connections."),
-  ("connect_manage", "connect_manage", "Manage paired computers",
-   "Can pair, unpair and manage computers that run work for you."),
+  ("connect_manage", "connect_manage", "Manage paired devices",
+   "Can pair, unpair and manage devices that run work for you."),
   ("use_devices", "use_devices", "Use your paired devices",
-   "Can see the names of the devices paired in Connect, and run commands on the "
+   "Can see the names of the devices paired in Settings › Devices, and run commands on the "
    "ones you allow."),
   ("identity_manage", "identity_manage", "Manage your sign-in identity",
    "Can manage the mobius.you sign-in link and identity."),

@@ -327,11 +327,14 @@ test('the sidebar row menu opens the same sheet over the window', { skip }, asyn
 })
 
 // Each queued row: whose it is and which controls it offers this viewer.
-const queuedRows = page => page.locator('.queued__row').evaluateAll(rows => rows.map(row => ({
-  author: row.querySelector('.queued__author')?.textContent || '',
-  edit: !!row.querySelector('[aria-label="Edit queued message"]'),
-  cancel: !!row.querySelector('[aria-label="Cancel queued message"]'),
-})))
+const queuedRows = async page => {
+  await page.locator('.queued__hdr').click()
+  return page.locator('.queued__row').evaluateAll(rows => rows.map(row => ({
+    author: row.querySelector('.queued__author')?.textContent || '',
+    edit: !!row.querySelector('[aria-label="Edit queued message"]'),
+    cancel: !!row.querySelector('[aria-label="Cancel queued message"]'),
+  })))
+}
 
 const bubbles = page => page.evaluate(() => [...document.querySelectorAll('[data-chat-id="trip"] .chat__msg--user, .chat-embed .chat__msg--user')].map(row => ({
   author: row.querySelector('.chat__author')?.textContent || '',
@@ -440,6 +443,27 @@ test('a guest’s message names them for the owner even when only theirs are loa
     await page.locator('[data-chat-id="trip"] .chat__msg--user').first().waitFor({ timeout: 60000 })
     await settled(page)
     assert.deepEqual((await bubbles(page)).map(({ author, others }) => [author, others]), [['@alice', true]])
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('before anyone writes, a shared chat names its people at the top, clear of the composer', { skip }, async () => {
+  const { context, page, errors } = await open('chat=trip&sheet=people&new=1')
+  try {
+    const chat = page.locator('.shell__view--active[data-chat-id="trip"] .chat--empty')
+    await chat.locator('.chat__people', { hasText: 'With @alice and @bob' }).waitFor({ timeout: 60000 })
+    await settled(page)
+    await shot(page, 'new-426')
+    const { line, body, foot } = await chat.evaluate(node => {
+      const edges = box => ({ top: box.top, bottom: box.bottom })
+      return {
+        line: edges(node.querySelector('.chat__people').getBoundingClientRect()),
+        body: edges(node.getBoundingClientRect()),
+        foot: edges(node.querySelector('.chat__foot').getBoundingClientRect()),
+      }
+    })
+    assert.ok(Math.abs(line.top - body.top) <= 1, `the line opens the chat (${line.top} vs ${body.top})`)
+    assert.ok(line.bottom <= foot.top, `the composer does not cover it (${line.bottom} vs ${foot.top})`)
     assert.deepEqual(errors, [])
   } finally { await context.close() }
 })

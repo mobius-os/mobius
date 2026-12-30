@@ -1,6 +1,8 @@
 """An app may use a paired device only through its own reviewed service, and only
 one the owner allowed for that app (``permissions.use_devices``)."""
 
+import asyncio
+
 import pytest
 
 from app import app_consent, auth as auth_mod, models
@@ -234,6 +236,23 @@ async def test_a_command_admitted_just_before_a_withdrawal_never_starts(remote):
   with pytest.raises(connect.HTTPException) as refused:
     await connect.exec_on_host(remote.mac, connect.ExecBody(cmd="true"), sender=sender)
   assert refused.value.status_code == 403 and not connect._host_commands(remote.mac)
+
+
+@pytest.mark.asyncio
+async def test_the_owners_list_names_the_app_that_ran_a_command(remote):
+  remote.allow("owner")
+  channel = connect._channels[remote.mac] = connect._Channel()
+  sender = connect.CommandSender(app=remote.install_id, app_name="Remote")
+  for request_id, said, shown in ((RID, None, "Remote"), ("b" * 16, "Read a file", "Remote: Read a file")):
+    task = asyncio.create_task(connect.exec_on_host(remote.mac, connect.ExecBody(
+      cmd="true", request_id=request_id, stream=True, description=said), sender=sender))
+    await channel.queue.get()
+    connect._mark_command_started(remote.mac, request_id)
+    await task
+    assert connect._find_command(remote.mac, request_id).label == shown
+    connect._runner_result(remote.mac, connect.ResultBody(request_id=request_id))
+  recent = connect.connect_output.recent(remote.mac)
+  assert {item["label"] for item in recent} == {"Remote", "Remote: Read a file"}
 
 
 def _store_app(db, remote):

@@ -424,6 +424,8 @@ def fresh_db():
   # declared lazily below the read-site.
   setattr(chat_mod, "_SKILL_TEXT_CACHE", None)
   chat_mod.draining = False
+  chat_mod._fenced_for_restart.clear()
+  chat_mod._stops_in_progress.clear()
   restart_util_mod._RESTART_ADMITTED = False
   chat_mod._clear_after_terminal_generation.clear()
   chat_mod._clear_after_terminal_status.clear()

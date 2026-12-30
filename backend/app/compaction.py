@@ -475,14 +475,17 @@ async def _run_provider_summarize_turn(
   # runtime instead of on a hard-coded provider list is what keeps a newly
   # added provider working.
   if provider_runtime_kind(provider_id) == "codex_sdk":
-    return await _run_codex_summarize_turn(
-      prompt,
-      data_dir=data_dir,
-      provider_id=provider_id,
-      model=model,
-      effort=effort,
-      relay=relay,
-    )
+    from app.provider_usage import spending_allowance
+
+    with spending_allowance(provider_id, data_dir):
+      return await _run_codex_summarize_turn(
+        prompt,
+        data_dir=data_dir,
+        provider_id=provider_id,
+        model=model,
+        effort=effort,
+        relay=relay,
+      )
   raise CompactionError(f"Unknown incoming provider: {provider_id}")
 
 

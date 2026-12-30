@@ -1,43 +1,34 @@
 /* Notice: one status card for every tone (error, warning, success, info).
-   The tone sets two colours: --notice-tone paints the icon, the outline and
-   the wash; --notice-ink is the text-safe role for the title. Markers take
-   the vivid role, text takes the *-text role (see index.css). */
+   It is drawn like every other card: a neutral surface, a neutral edge and
+   plain text. The tone (--notice-tone) colours the icon alone, so a status
+   says what it is without the card changing colour. */
 .m-notice {
   --notice-tone: var(--accent);
-  --notice-ink: var(--accent-text, var(--accent));
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr);
   column-gap: 10px;
   align-items: start;
   padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--notice-tone) 32%, var(--border-light));
+  border: 1px solid var(--border-light, var(--border));
   border-radius: var(--m-radius-card, 12px);
-  background: color-mix(in srgb, var(--notice-tone) 8%, transparent);
+  background: var(--surface);
   color: var(--text);
   font-size: 13px;
   line-height: 1.45;
 }
-.m-notice[data-tone="error"] {
-  --notice-tone: var(--danger);
-  --notice-ink: var(--danger-text, var(--danger));
-}
-.m-notice[data-tone="warning"] {
-  --notice-tone: var(--warning-fill, var(--warning));
-  --notice-ink: var(--warning-text, var(--warning));
-}
-.m-notice[data-tone="success"] {
-  --notice-tone: var(--green);
-  --notice-ink: var(--green-text, var(--green));
-}
+.m-notice[data-tone="error"] { --notice-tone: var(--danger); }
+.m-notice[data-tone="warning"] { --notice-tone: var(--warning-fill, var(--warning)); }
+.m-notice[data-tone="success"] { --notice-tone: var(--green); }
 .m-notice > :first-child { grid-column: 1; }
 .m-notice > :not(:first-child) { grid-column: 2; }
 .m-notice__body { min-width: 0; }
 
 /* The icon always takes the tone. Chat cards pass their LifecycleIcon, which
    theme layers recolour with `:root .chat__lifecycle-icon` rules; the extra
-   class weight keeps the status colour on top of them. */
-.m-notice__icon,
-.m-notice.m-notice.m-notice > .chat__lifecycle-icon {
+   class weight keeps the status colour on top of them. Its size stays with the
+   chat card, which centres it on that card's own title line. */
+.m-notice.m-notice.m-notice > .chat__lifecycle-icon { color: var(--notice-tone); }
+.m-notice__icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -56,7 +47,7 @@
 }
 .m-notice__title {
   font-weight: 600;
-  color: var(--notice-ink);
+  color: var(--text);
 }
 /* Markdown in a notice starts on the title's edge, not at the prose inset. */
 .m-notice .md-paragraph { padding-inline: 0; line-height: inherit; }

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Awaitable, Callable, Protocol
 
+from app import skills as skills_mod
 from app.boot_timing import BootStopwatch
 from app.database import SessionLocal
 from app.memory_observability import record_memory_checkpoint
@@ -359,7 +360,7 @@ def _migrate_saved_theme(context: StartupContext) -> None:
     context.logger.info("moved saved theme.css from retired default colours")
 
 
-_SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
+_SKILL_RECONCILER = skills_mod.PLATFORM_SKILL_RECONCILER
 
 
 _SKILL_RECONCILE_TIMEOUT_SECONDS = 120
@@ -380,13 +381,8 @@ def _start_platform_skills_reconcile(context: StartupContext) -> None:
   checkout it reads, and app installs (bootstrap apps, app update batches)
   run the same reconcile under an in-process lock this process cannot hold.
   """
-  from app.config import _read_build_info
-
-  if "backend/scripts/init_skills.py" in (_read_build_info().get("image_inputs") or {}):
-    # An image built before this handoff still runs its own reconciler from
-    # the entrypoint with its baked seeds. Running both would let the older
-    # one retire and revert templates this checkout adds on every restart, so
-    # the served step takes over only once the container is replaced.
+  if skills_mod.platform_skills_follow_image():
+    # The served step takes over only once the container is replaced.
     context.logger.info("platform skills stay with this image until it is replaced")
     return
   # A file, not a pipe: nothing reads the output until the join.

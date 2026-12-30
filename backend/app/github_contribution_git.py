@@ -223,11 +223,12 @@ def _network_git(
   return proc if proc.returncode == 0 else failed(proc)
 
 
-class PushGateRefused(ContributionSubmitError):
-  """The repository's pre-push gate refused, timed out or could not start.
+class PushWithheld(ContributionSubmitError):
+  """A push stopped here right before it was sent, so nothing reached GitHub."""
 
-  It ran locally before the push, so nothing reached GitHub.
-  """
+
+class PushGateRefused(PushWithheld):
+  """The repository's pre-push gate refused, timed out or could not start."""
 
   def __init__(self, transcript: str):
     refused = push_gate_refused(transcript)
@@ -236,15 +237,23 @@ class PushGateRefused(ContributionSubmitError):
 
 def push(
   repo: Path, remote: str, commit: str, ref: str, *, lease: str,
+  before_send: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess:
   """Push one exact commit to ``ref`` behind the repository's pre-push gate.
 
   The gate runs once, as its own local step, then the token-bearing push
   sends the same commit id. ``lease`` is the expected remote tip ("" for
   absent). Raises ``PushGateRefused`` when the gate refuses, times out or
-  cannot start, and otherwise returns the push's result unchecked.
+  cannot start, and otherwise returns the push's result unchecked. The gate
+  can run for minutes: ``before_send`` is the approval's last check, after it,
+  and its refusal raises ``PushWithheld``.
   """
   _pre_push_gate(repo, remote, commit, ref, lease)
+  if before_send is not None:
+    try:
+      before_send()
+    except ContributionSubmitError as exc:
+      raise PushWithheld(exc.message, exc.status_code, code=exc.code, detail=exc.detail) from exc
   return _send_push(repo, remote, commit, ref, lease)
 
 
