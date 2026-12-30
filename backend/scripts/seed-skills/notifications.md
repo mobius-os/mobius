@@ -31,8 +31,7 @@ item or when a completed item should be visible now.
 
 Kind `settings` takes the partner to Settings instead, focused on a section:
 `ai-providers` (connecting Claude, Codex or Möbius), `background-agents`,
-`customization` (colors and layout, and whether the agent may change Möbius
-itself), `github`, `models`, or `updates` (Möbius's own updates); omit the id for
+`customization` (colors and layout), `github`, `models`, or `updates` (Möbius's own updates); omit the id for
 Settings itself. It opens in the foreground, so use it when they asked to see it
 or accepted your offer to open it. Opening only navigates: signing in, entering
 credentials, disconnecting and every other change there stay the partner's own

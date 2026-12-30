@@ -277,6 +277,26 @@ def test_turn_start_context_carries_the_open_list_and_cannot_be_closed_by_its_te
   assert "DATA" in context and "answered" in context
 
 
+def test_a_card_of_the_retired_change_mobius_switch_can_still_be_answered(client, chat, db, auth, run_auth, no_wake):
+  """Installs that ran the switch may hold one; no new one can be asked."""
+  refused = client.post(f"/api/chats/{chat.id}/input-requests", headers=run_auth,
+                        json={"op": "add", "key": "edit", "kind": "edit_mode"})
+  assert refused.status_code == 422
+  db.add(models.OwnerInputRequest(
+    id=str(uuid.uuid4()), chat_id=chat.id, key="edit", revision=1, shown_revision=1, status="open",
+    blocks_json={}, spec_json={
+      "kind": "edit_mode", "reason": "fix the sidebar", "prompt": "Let the agent change Möbius itself?",
+      "fields": [{"name": "answer", "kind": "choice", "options": [
+        {"id": "0", "label": "Turn on"}, {"id": "1", "label": "Not now"}]}],
+    }))
+  db.commit()
+
+  response = inputs.answer(client, auth, chat.id, inputs.item("edit", selected=["1"]))
+
+  assert response.status_code == 202, response.text
+  assert inputs.request_row("edit").status == "answered"
+
+
 def test_the_request_tool_is_offered_only_to_top_level_turns():
   from app import platform_tools
 

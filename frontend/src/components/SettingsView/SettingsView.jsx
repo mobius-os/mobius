@@ -35,7 +35,6 @@ import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './Key
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
-import AgentEditModeRow from './AgentEditModeRow.jsx'
 import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
 import useHelperAgents from './useHelperAgents.js'
@@ -1206,7 +1205,7 @@ export default function SettingsView({
           <div className="settings-group__head">
             <div className="settings-group__heading">
               <h2 className="settings-group__title" id="settings-customization-title">Customization</h2>
-              <p className="settings-group__desc">How Möbius looks, and whether the agent may change it.</p>
+              <p className="settings-group__desc">Colors, text size and layout for all of Möbius.</p>
             </div>
           </div>
           <div className="settings-list">
@@ -1218,7 +1217,6 @@ export default function SettingsView({
                 <span className="settings-item__sub">Accent, background, contrast, text, sidebar</span>
               </span>
             </button>
-            {showOwnerAccounts && <AgentEditModeRow active={active} />}
           </div>
         </section>
 

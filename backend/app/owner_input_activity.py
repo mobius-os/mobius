@@ -59,7 +59,7 @@ def request_action(block: dict) -> tuple[str, str, bool] | None:
   op, kind = args.get("op"), args.get("kind")
   if op not in ("add", "update", "resolve", "withdraw", "list"):
     op = "unknown"
-  if kind not in ("approval", "secret", "restart", "edit_mode"):
+  if kind not in ("approval", "secret", "restart"):
     kind = "question"
   return op, kind, request_failed(block)
 

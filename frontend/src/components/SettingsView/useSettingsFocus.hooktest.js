@@ -26,7 +26,7 @@ test('section requests keep their existing destinations', () => {
   })
 })
 
-test('customization is a known section focused on the overview, where the edit-mode switch sits', async () => {
+test('customization is a known section focused on the overview', async () => {
   const { settingsSectionOrNull, settingsDeepLink } = await import('../../lib/settingsSections.js')
   assert.equal(settingsSectionOrNull('customization'), 'customization')
   assert.equal(settingsDeepLink('customization'), '/shell/?settings=customization')

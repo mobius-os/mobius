@@ -5,13 +5,13 @@ import subprocess
 
 import pytest
 
-from app import models, owner_provision, platform_channel, platform_edit_mode, setup_code
+from app import models, owner_provision, platform_channel, setup_code
 
 OFFICIAL = "https://github.com/mobius-os/mobius.git"
 
 
 def _installed_from(origin: str | None) -> None:
-  root = platform_edit_mode.platform_root()
+  root = platform_channel.installed_repo()
   shutil.rmtree(root, ignore_errors=True)
   subprocess.run(["git", "init", "-q", str(root)], check=True)
   if origin:
@@ -22,7 +22,7 @@ def _installed_from(origin: str | None) -> None:
 def official_install():
   _installed_from(OFFICIAL)
   yield
-  shutil.rmtree(platform_edit_mode.platform_root(), ignore_errors=True)
+  shutil.rmtree(platform_channel.installed_repo(), ignore_errors=True)
 
 
 def _provision(db):
