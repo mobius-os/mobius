@@ -15,12 +15,27 @@ Declining: the receiver tells the sender (``/decline``, with the secret as
            proof), which withdraws the invitation so it stops waiting among
            the project's people. Best effort: a sender that can't be reached
            keeps it until it expires or its owner revokes it.
+Withdrawing: nothing tells the receiver that the sender withdrew an invitation
+           or removed the person. While its owner looks at the Projects list
+           it asks (``_ask_senders``): a withdrawn invitation leaves the
+           list, and a project they were removed from says access ended.
 Accepting: the receiver redeems the secret with the sender's Möbius
            (``/redeem``) and keeps the returned project-only access token, so
            the Projects list can reopen the shared workspace later. Nothing
            is copied: the project stays on the sender's Möbius. When the
            sender offers ``remote_project`` (``project_member_access``), the
            receiver keeps that token fresh (``remote_project_access``).
+Leaving:   removing an accepted project here ends the membership there
+           (``remote_project_access.leave``).
+
+One person has one place in a project. A newer invitation replaces one still
+waiting, on both sides, and accepting one while already a member opens the
+place they have (for someone whose Möbius lost its access) rather than a
+second one that removing them would miss. A @handle can pass to someone else,
+so it alone never opens a place: the invitation must have been delivered to
+the same Möbius the place belongs to (``projects.member_host``), and the member
+must not have named another one since (``project_agent_relay``). Otherwise the
+place under that @handle ends, and a new one begins.
 
 ``/check`` also lists ``features``; a receiver that does not know it ignores
 it and opens the shared workspace as before.
@@ -32,29 +47,28 @@ so a retry gets the same membership back instead of a spent invitation.
 """
 from __future__ import annotations
 
-import base64
+import asyncio
 import hashlib
 import hmac
 import logging
-import re
 import secrets
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from slowapi import Limiter
 from sqlalchemy import and_, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import agent_relay, auth, models, remote_project_access, settled
-from app.config import get_settings
+from app import (
+  agent_relay, auth, handle_delivery, models, project_guest_chats, remote_project_access,
+  sealed_secrets, settled,
+)
 from app.database import SessionLocal, get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control, reject_cross_site,
@@ -65,7 +79,8 @@ from app.routes.project_member_access import FEATURE as REMOTE_PROJECT
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
   MEMBER_ROLE, _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
-  _project_response,
+  _project_response, live_handle_members, member_host, notify_member_change, other_places,
+  places_ended, stage_end_places, withdraw_handle_invites,
 )
 from app.timeutil import now_naive_utc
 
@@ -76,19 +91,17 @@ router = APIRouter(prefix="/api/project-invites", tags=["project-invites"])
 FORMAT = "mobius-project-invite-v1"
 Role = Literal["viewer", "editor", "maintainer"]
 SECRET_RE = r"^[A-Za-z0-9_-]{43}$"
-HOST_RE = r"^[a-z0-9]([a-z0-9.-]{0,250})(:\d{1,5})?$"
 # Unanswered invitations one sender may have waiting here, so nobody can
 # crowd out everyone else's. Counted over the invitation lifetime by arrival,
 # never by the expiry the sender reports.
 MAX_PENDING_PER_SENDER = 10
 # An invitation with less time left than this is refused on arrival.
 MIN_INVITE_LIFETIME = timedelta(hours=1)
-# The receiver makes two bounded outbound calls (directory, then /check)
-# before answering a delivery, so one delivery may take longer than either;
-# all deliveries of one invitation share one overall budget.
-DELIVERY_TIMEOUT_S = 30.0
-DELIVERY_BUDGET_S = 45.0
+# Delivery's budgets live in handle_delivery, shared with chat invitations.
 PEER_TIMEOUT_S = 12.0
+# An open Projects list is read every minute, and again on each focus or
+# change; a sender is asked about one invitation no more often than this.
+ASK_AGAIN_S = 30.0
 # federation_request refuses hosts that don't resolve or aren't public with an
 # HTTPException; to callers here that is one more unreachable peer.
 PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
@@ -144,6 +157,8 @@ class PeerAnswer(BaseModel):
 class CheckedProject(PeerAnswer):
   name: str = Field(min_length=1, max_length=256)
   project_type: str | None = Field(default=None, max_length=128)
+  # An older sender omits it.
+  id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class CheckedInvite(PeerAnswer):
@@ -166,26 +181,22 @@ class RedeemedAccess(PeerAnswer):
   access_token: str = Field(min_length=20, max_length=4096)
   project: RedeemedProject
   expires_at: datetime | None = None
+  # Whether the sender settled the places this owner already had there. An
+  # older sender omits it: it only adds a place, next to the earlier one.
+  one_place: bool = False
 
 
 # -- sealing ---------------------------------------------------------------
 
-def _fernet() -> Fernet:
-  material = f"mobius-received-project-invite-v1:{get_settings().secret_key}".encode()
-  return Fernet(base64.urlsafe_b64encode(hashlib.sha256(material).digest()))
+_SEALED = "mobius-received-project-invite-v1"
 
 
 def _seal(value: str) -> str:
-  return _fernet().encrypt(value.encode()).decode()
+  return sealed_secrets.seal(_SEALED, value)
 
 
 def _unseal(value: str | None) -> str | None:
-  if not value:
-    return None
-  try:
-    return _fernet().decrypt(value.encode()).decode()
-  except (InvalidToken, ValueError):
-    return None
+  return sealed_secrets.unseal(_SEALED, value)
 
 
 # -- helpers ---------------------------------------------------------------
@@ -211,22 +222,9 @@ def _peer_detail(response: httpx.Response) -> str | None:
 
 def parse_invite_url(url: str) -> tuple[str, str]:
   """Return ``(host, secret)`` from a Project invitation link, or raise 422."""
-  try:
-    parsed = urlsplit(url)
-    host = (parsed.netloc or "").lower()
-  except ValueError as exc:
-    raise HTTPException(422, "That is not a project invitation.") from exc
-  if (
-    parsed.scheme != "https"
-    or parsed.path != "/project-invite"
-    or parsed.query
-    or parsed.username
-    or parsed.password
-    or not re.fullmatch(HOST_RE, host)
-    or not re.fullmatch(SECRET_RE, parsed.fragment or "")
-  ):
-    raise HTTPException(422, "That is not a project invitation.")
-  return host, parsed.fragment
+  return handle_delivery.parse_invite_url(
+    url, path="/project-invite", refusal="That is not a project invitation.",
+  )
 
 
 def _view(row: models.ReceivedProjectInvite, now: datetime) -> dict[str, Any]:
@@ -275,56 +273,52 @@ async def send_handle_invite(
   sender = await owner_handle(db, owner)
   if not sender:
     raise HTTPException(
-      409, "Choose your @handle in Möbius · You before inviting people by handle.",
+      409, "Choose your @handle in Settings › Accounts › Möbius before inviting people by handle.",
     )
   if handle == sender:
     raise HTTPException(400, "That’s your own @handle.")
-  hosts = await resolve_handle_hosts(db, owner.id, handle)
-  if hosts is None:
-    raise HTTPException(
-      409, "This Möbius isn’t signed in to a Möbius account, so it can’t find @handles.",
-    )
-  hosts = [host.lower() for host in hosts if re.fullmatch(HOST_RE, host.lower())][:5]
-  if not hosts:
-    raise HTTPException(404, f"@{handle} doesn’t have a Möbius online right now.")
+  hosts = await handle_delivery.invitee_hosts(db, owner.id, handle, resolve_handle_hosts)
 
   invite = _issue_project_invite(db, project, f"@{handle}", kind="handle")
   envelope = {"format": FORMAT, "from_handle": sender, "invite_url": invite["join_url"]}
-  delivered_to = None
-  # A host that may hold the invitation although it never said so: one whose
-  # answer was lost, or one still being asked if this request is cancelled.
-  unconfirmed = None
-  in_flight = None
-  refusal = None
-  deadline = time.monotonic() + DELIVERY_BUDGET_S
+
+  def tie_to_place(hosts: set[str]) -> None:
+    """Whoever uses the invitation does so from one of ``hosts``. When that is
+    a single Möbius already in the project, it takes over the place it has. The
+    lock keeps a member from naming another Möbius in between."""
+    db.commit()
+    db.execute(text("BEGIN IMMEDIATE"))
+    place = next(
+      (m for m in live_handle_members(db, project.id, handle) if member_host(m) in hosts), None,
+    ) if len(hosts) == 1 else None
+    db.query(models.ProjectInvite).filter(
+      models.ProjectInvite.id == invite["id"], models.ProjectInvite.consumed_at.is_(None),
+    ).update({models.ProjectInvite.accepted_member_id: place.id if place else None}, synchronize_session=False)
+    db.commit()
+
+  sent = handle_delivery.Delivery()
   try:
-    for host in hosts:
-      # /inbox stores each invitation once, so asking again after a lost
-      # answer is safe and settles whether the first delivery landed.
-      outcome = None
-      for _attempt in range(2):
-        remaining = deadline - time.monotonic()
-        if remaining <= 1:
-          break
-        in_flight = host
-        outcome, detail = await _deliver(host, envelope, min(DELIVERY_TIMEOUT_S, remaining))
-        in_flight = None
-        if outcome != "unknown":
-          break
-        unconfirmed = unconfirmed or host
-      if outcome == "delivered":
-        delivered_to = host
-        break
-      if outcome == "refused":
-        refusal = detail or refusal
+    await handle_delivery.deliver_to_first(
+      hosts, lambda host, timeout: _deliver(host, envelope, timeout), sent,
+      # It can be used before the delivery answers: /inbox keeps it first.
+      before_each=lambda host: tie_to_place(sent.holders | {host}),
+    )
   finally:
-    if delivered_to is None and unconfirmed is None and in_flight is None:
+    if not sent.may_have_landed:
       # The secret provably never reached anyone else; retire the row now
       # rather than leaving an unusable pending invitation in the panel.
       row = db.get(models.ProjectInvite, invite["id"])
       if row is not None:
         row.revoked_at = now_naive_utc()
         db.commit()
+  tie_to_place(sent.holders)
+  delivered_to, unconfirmed, refusal = sent.delivered_to, sent.unconfirmed, sent.refusal
+  if delivered_to is not None:
+    # The invitation they have now is the one that counts.
+    if withdraw_handle_invites(db, project.id, invite["invitee_name"], before=invite["created_at"]):
+      db.commit()
+      from app import project_feed
+      project_feed.touch(str(project.id), "members")
   result = {
     "id": invite["id"],
     "handle": handle,
@@ -384,7 +378,8 @@ def check_invite(
   response.headers["Cache-Control"] = "no-store"
   return {
     "format": FORMAT,
-    "project": {"name": project.name, "project_type": project.project_type},
+    # Its id tells the receiver which waiting invitation this one replaces.
+    "project": {"id": project.id, "name": project.name, "project_type": project.project_type},
     "role": invite.role,
     "expires_at": _iso(invite.expires_at),
     # Whom the invitation was made for: "@handle" for one sent by handle.
@@ -452,7 +447,16 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   digest with the new membership in one transaction. If that answer is lost,
   a retry with the same key gets a fresh pass for the same membership, with
   the same expiry, rather than a 410 for an invitation it already spent.
+
+  Accepting always makes a new membership. One is never opened again: what
+  was given or is still under way for an earlier one names a membership that
+  has ended, whoever holds it. Someone who already has a place in the project
+  finds its chats in the new one. ``one_place`` in the answer says so: only
+  then does the invitee's Möbius leave the earlier place, which would delete
+  chats that did not move.
   """
+  joined = False
+  ended: set[str] = set()
   key_hash = _invite_hash(body.redeem_key)
 
   def addressed_invite() -> models.ProjectInvite:
@@ -481,20 +485,40 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
     if invite.consumed_at is None:
       if invite.expires_at <= now:
         raise HTTPException(410, GONE)
+      handle = (invite.invitee_name or "")[1:33] or None
+      place = db.get(models.ProjectMember, invite.accepted_member_id) if invite.accepted_member_id else None
+      if place is not None and place.revoked_at is not None:
+        place = None
+      joined = place is None
       member = models.ProjectMember(
         id=str(uuid.uuid4()), project_id=project.id,
         display_name=invite.invitee_name, role=MEMBER_ROLE,
-        token_epoch=0, joined_at=now, handle=(invite.invitee_name or "")[1:33] or None,
+        token_epoch=0, joined_at=now, handle=handle,
       )
+      if joined:
+        # Whoever had this @handle before, or the same person on a Möbius that
+        # nothing here ties to them.
+        ended = {str(row.id) for row in live_handle_members(db, project.id, handle)}
+      else:
+        ended = {str(place.id)} | other_places(db, place)
+        member.relay_url, member.relay_secret_sealed = place.relay_url, place.relay_secret_sealed
       db.add(member)
       db.flush()
+      if not joined:
+        project_guest_chats.hand_over(db, ended, str(member.id))
+        # Another invitation not used yet takes over this place in turn.
+        db.query(models.ProjectInvite).filter(
+          models.ProjectInvite.accepted_member_id.in_(ended),
+          models.ProjectInvite.kind == "handle", models.ProjectInvite.consumed_at.is_(None),
+        ).update({models.ProjectInvite.accepted_member_id: member.id}, synchronize_session=False)
+      stage_end_places(db, ended)
       invite.consumed_at = now
       invite.accepted_member_id = member.id
       db.add(models.ProjectInviteRedemption(
         invite_id=invite.id, key_hash=key_hash, member_id=member.id,
         owner_epoch=owner.token_epoch, redeemed_at=now,
       ))
-      redeemed_at = now
+      redeemed_at, one_place = now, True
     else:
       redemption = db.get(models.ProjectInviteRedemption, invite.id)
       member = db.get(models.ProjectMember, redemption.member_id) if redemption else None
@@ -507,7 +531,9 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
         or now >= redemption.redeemed_at + _INVITE_TTL
       ):
         raise HTTPException(410, "This project invitation has already been used.")
+      # Spent before this Möbius was updated, it may have left an earlier place.
       redeemed_at = redemption.redeemed_at
+      one_place = live_handle_members(db, project.id, member.handle).count() == 1
     expires_at = redeemed_at + auth.PROJECT_COLLABORATOR_TTL
     if expires_at <= now:
       raise HTTPException(410, GONE)
@@ -524,15 +550,20 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
       "role": member.role,
       "member_id": member.id,
       "expires_at": expires_at.replace(tzinfo=UTC),
+      "one_place": one_place,
     }
     db.commit()
   except BaseException:
     db.rollback()
     raise
+  if ended:
+    places_ended(str(answer["project"]["id"]), ended)
   # The project may have just become shared: the owner's agents lock down.
   from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(answer["project"]["id"]))
   project_feed.touch(str(answer["project"]["id"]), "members")
+  if joined:
+    notify_member_change(db, owner, project, member, change="joined")
   return answer
 
 
@@ -607,6 +638,7 @@ async def receive_handle_invite(
     project_type=details.project.project_type, role=details.role,
     invite_secret_sealed=_seal(secret), received_at=now,
     expires_at=min(expires_at, now + _INVITE_TTL), status="pending",
+    remote_project_id=details.project.id,
   )
   # Deliveries that passed the early check together may all have been
   # waiting on the directory and /check. Count and insert under the database
@@ -618,6 +650,7 @@ async def receive_handle_invite(
     if db.query(models.ReceivedProjectInvite).filter_by(delivery_key=delivery_key).first():
       db.rollback()
       return {"status": "received"}
+    _replace_waiting(db, row)
     _admit_sender(db, handle, now)
     db.add(row)
     db.flush()
@@ -642,6 +675,7 @@ async def receive_handle_invite(
 
 @router.get("")
 def list_received_invites(
+  background: BackgroundTasks,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
@@ -649,7 +683,83 @@ def list_received_invites(
   rows = db.query(models.ReceivedProjectInvite).filter(
     models.ReceivedProjectInvite.status.in_(("pending", "accepted")),
   ).order_by(models.ReceivedProjectInvite.received_at.desc()).all()
-  return [{**_view(row, now), **_remote_view(row)} for row in rows]
+  # The list answers at once with what is known here; if a sender says
+  # otherwise, open screens are told to read it again.
+  background.add_task(_ask_senders)
+  listed = [{**_view(row, now), **_remote_view(row)} for row in rows]
+  # Background tasks run before FastAPI closes ``db``: the connection goes back
+  # to the pool now, not once every sender has answered.
+  db.close()
+  return listed
+
+
+# When each listed invitation's sender was last asked about it (monotonic).
+_asked_at: dict[str, float] = {}
+
+
+async def _ask_senders() -> None:
+  """Ask whether each invitation, and each accepted project, still stands."""
+  waiting, joined = await asyncio.to_thread(_due_to_ask)
+  await asyncio.gather(
+    *(_confirm_waiting(*invite) for invite in waiting),
+    *(remote_project_access.confirm(due) for due in joined),
+  )
+
+
+def _due_to_ask() -> tuple[list[tuple[str, str, str]], list[remote_project_access._Due]]:
+  """Waiting invitations as ``(id, host, secret)``, and accepted projects
+  whose access is still thought good, that were not asked about just now."""
+  now, clock = now_naive_utc(), time.monotonic()
+  with SessionLocal() as db:
+    rows = db.query(models.ReceivedProjectInvite).filter(
+      models.ReceivedProjectInvite.status.in_(("pending", "accepted")),
+    ).all()
+    listed = {row.id for row in rows}
+    for invite_id in list(_asked_at):
+      if invite_id not in listed:
+        _asked_at.pop(invite_id, None)
+    waiting, joined = [], []
+    for row in rows:
+      if clock - _asked_at.get(row.id, -ASK_AGAIN_S) < ASK_AGAIN_S:
+        continue
+      if row.status == "pending":
+        # One an accept may have spent already answers like a withdrawn one:
+        # accepting again settles it (``accept_received_invite``).
+        secret = _unseal(row.invite_secret_sealed)
+        if secret is None or row.redeem_key_sealed is not None or row.expires_at <= now:
+          continue
+        waiting.append((row.id, row.from_host, secret))
+      else:
+        due = remote_project_access._live_access(row)
+        if due is None:
+          continue
+        joined.append(due)
+      _asked_at[row.id] = clock
+    return waiting, joined
+
+
+async def _confirm_waiting(invite_id: str, host: str, secret: str) -> None:
+  response = await _ask_check(host, secret)
+  if response is not None and response.status_code == 410:
+    await asyncio.to_thread(_forget_withdrawn, invite_id)
+
+
+def _forget_withdrawn(invite_id: str) -> None:
+  """The sender withdrew it: it leaves the list, with the notice that asked
+  for an answer. One conditional delete, so an accept that began meanwhile
+  keeps its row and settles it."""
+  invites = models.ReceivedProjectInvite
+  with SessionLocal() as db:
+    gone = db.query(invites).filter(
+      invites.id == invite_id, invites.status == "pending", invites.redeem_key_sealed.is_(None),
+    ).delete(synchronize_session=False)
+    if gone:
+      db.query(models.Notification).filter(
+        models.Notification.source_type == "system", models.Notification.source_id == invite_id,
+      ).delete(synchronize_session=False)
+    db.commit()
+  if gone:
+    _invites_changed()
 
 
 def offered_features() -> list[str]:
@@ -657,6 +767,20 @@ def offered_features() -> list[str]:
   the invitee opens the project from here and renews its access here
   (project_member_access)."""
   return [REMOTE_PROJECT]
+
+
+def _replace_waiting(db: Session, row: models.ReceivedProjectInvite) -> None:
+  """Staged in the caller's transaction: ``row`` takes the place of this
+  owner's other waiting invitations to the same project on the same host."""
+  if row.remote_project_id is None:
+    return
+  invites = models.ReceivedProjectInvite
+  db.query(invites).filter(
+    invites.from_host == row.from_host,
+    invites.remote_project_id == row.remote_project_id,
+    invites.status == "pending",
+    invites.id != row.id,
+  ).delete(synchronize_session=False)
 
 
 def _record_features(row: models.ReceivedProjectInvite, details: CheckedInvite) -> None:
@@ -750,27 +874,39 @@ async def accept_received_invite(
   row.access_expires_at = remote_project_access.access_until(_naive_utc(access.expires_at), now)
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
-  # A new membership: nothing the host's relay was allowed before carries over.
+  # Joined anew: nothing the host's relay was allowed before carries over, and
+  # any earlier time there ends. Its host hears so: under another @handle it
+  # was a place of its own, which only that pass can end. Where the host moved
+  # the place, the pass is void and ends nothing. An older host moved nothing,
+  # so leaving there would delete the earlier place's private chats: both stay.
   agent_relay.drop_grant(db, row.from_host, str(access.project.id))
+  replaced, owed = remote_project_access.stage_leave_earlier(db, row) if access.one_place else ([], [])
   db.commit()
+  _close_tabs(replaced)
+  remote_project_access.tell_left(owed)
   if row.remote_project:
     # The guest's agent there runs on their own subscription, through this
-    # Möbius. A host that can't be reached now is registered later
-    # (``remote_project_access``).
-    await agent_relay.register_with_host(row.id, row.from_host, row.remote_project_id, access.access_token)
+    # Möbius. A host that can't be reached now is asked again when the guest
+    # opens the project's chats (``remote_projects``).
+    await agent_relay.ensure_registered(row.id)
   return _accepted(db, row, now)
 
 
-async def _check_details(host: str, secret: str) -> CheckedInvite | None:
-  """The inviting Möbius's current description of the invitation, or None."""
+async def _ask_check(host: str, secret: str) -> httpx.Response | None:
+  """The inviting Möbius's answer about the invitation, or None without one."""
   try:
-    checked = await federation_request(
+    return await federation_request(
       "POST", f"https://{host}/api/project-invites/check",
       json={"invite": secret}, timeout_seconds=PEER_TIMEOUT_S,
     )
   except PEER_ERRORS:
     return None
-  if checked.status_code != 200:
+
+
+async def _check_details(host: str, secret: str) -> CheckedInvite | None:
+  """The inviting Möbius's current description of the invitation, or None."""
+  checked = await _ask_check(host, secret)
+  if checked is None or checked.status_code != 200:
     return None
   try:
     return CheckedInvite.model_validate_json(checked.content)
@@ -783,7 +919,7 @@ def _open_url(row: models.ReceivedProjectInvite) -> str:
   if row.status != "accepted" or not token or not row.remote_project_id:
     raise HTTPException(409, "Accept this invitation first.")
   if row.access_expires_at is not None and row.access_expires_at <= now_naive_utc():
-    raise HTTPException(410, f"Your access expired. Ask @{row.from_handle} to invite you again.")
+    raise HTTPException(410, remote_project_access.ended_message(row.from_handle))
   # The token rides in the fragment: it never reaches the host's access logs
   # or a Referer, and the shared workspace moves it into tab storage at once.
   return f"https://{row.from_host}/shared/project/{row.remote_project_id}#access={token}"
@@ -801,11 +937,22 @@ def open_received_project(
 
 def _invites_changed() -> None:
   """This owner's open screens read their invitations again."""
+  _tell_screens({"type": "project_invites_changed"})
+
+
+def _close_tabs(invite_ids: list[str]) -> None:
+  """The projects these invitations opened (api/client.js `remoteProjectId`)
+  are gone from here, like deleted ones: open screens close their tabs."""
+  for invite_id in invite_ids:
+    _tell_screens({"type": "project_deleted", "projectId": f"remote-{invite_id}", "chatIds": []})
+
+
+def _tell_screens(event: dict[str, Any]) -> None:
   from app.broadcast import get_system_broadcast
   try:
-    get_system_broadcast().publish({"type": "project_invites_changed"})
+    get_system_broadcast().publish(event)
   except Exception:
-    pass  # a screen that missed it reads them at its next look
+    pass  # a screen that missed it reads the list at its next look
 
 
 @router.post("/{invite_id}/decline", dependencies=[Depends(reject_cross_site)])
@@ -858,15 +1005,14 @@ def _mark_declined(invite_id: str) -> dict[str, Any]:
 
 
 @router.delete("/{invite_id}", status_code=204, dependencies=[Depends(reject_cross_site)])
-def remove_received_invite(
+async def remove_received_invite(
   invite_id: str,
   _: models.Owner = Depends(get_current_owner),
-  db: Session = Depends(get_db),
 ):
-  row = _row(db, invite_id)
-  db.delete(row)
-  # The relay secret the host holds under this invitation stops working with
-  # it, and so do the tickets of runs still in progress there.
-  agent_relay.forget_grant(db, invite_id)
-  db.commit()
+  """Forget an invitation, or leave the project it opened: here at once,
+  without waiting for its owner's Möbius to hear of it."""
+  if not await remote_project_access.leave(invite_id):
+    raise HTTPException(404, "Invitation not found.")
+  _close_tabs([invite_id])
+  _invites_changed()
   return Response(status_code=204)

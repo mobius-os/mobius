@@ -10,6 +10,7 @@ const ChatSummaryViewer = lazy(() => import('./ChatSummaryViewer.jsx'))
 const ChatDiffViewer = lazy(() => import('./ChatDiffViewer.jsx'))
 const ChatUsageInspector = lazy(() => import('./ChatUsageInspector.jsx'))
 const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
+const ChatShareSheet = lazy(() => import('../ChatShare/ChatShareSheet.jsx'))
 
 /**
  * The panels a chat opens on request, over its transcript. `panels` says which
@@ -17,7 +18,7 @@ const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
  * they read the system prompt, other chats and connected agents.
  */
 export default function ChatPanels({
-  panels: { open, hide }, chatId, chatInfo, embedded, canReadUsage, started,
+  panels: { open, hide }, chatId, chatInfo, chatTitle = '', embedded, canReadUsage, started,
   liveContext, onCompact, diffEntries, changesReturnFocusRef,
 }) {
   return (
@@ -68,6 +69,15 @@ export default function ChatPanels({
       {!embedded && open.network && (
         <LazySurface key={chatId} label="chat-network-inspector" onDismiss={() => hide('network')}>
           <ChatNetworkInspector chatId={chatId} onClose={() => hide('network')} />
+        </LazySurface>
+      )}
+      {!embedded && open.sharing && (
+        <LazySurface key={chatId} label="chat-share-sheet" onDismiss={() => hide('sharing')}>
+          <ChatShareSheet
+            chatId={chatId}
+            chatTitle={chatTitle}
+            onClose={() => hide('sharing')}
+          />
         </LazySurface>
       )}
       {canReadUsage && open.usage && (

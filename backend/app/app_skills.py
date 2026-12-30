@@ -6,7 +6,9 @@ into ``/data/shared/skills``; an installer-owned sidecar records which app
 owns each file, so one app never takes over another's skill and an owner's
 edits are snapshotted before an update replaces them. Uninstall deactivates
 them, recovery restores them, and the purge after the recovery window
-releases them.
+releases them. A skill named like one the platform ships is the exception:
+uninstall hands that name straight back to the platform's built-in copy,
+and recovery then leaves it there, archiving the app's copy.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -362,13 +366,18 @@ def _read_app_skill_records(skills_dir: Path) -> tuple[Path, dict]:
   return sidecar, value if isinstance(value, dict) else {}
 
 
-async def deactivate_app_skills(app_id: int) -> list[str]:
-  """Remove one app's skills from discovery while preserving exact bytes."""
+async def deactivate_app_skills(app_id: int, *, uninstalled: bool = False) -> list[str]:
+  """Remove one app's skills from discovery while preserving exact bytes.
+
+  ``uninstalled`` marks the app deleted (not merely dormant): a skill whose
+  name the platform ships is then released to the platform's copy at once.
+  """
   warnings: list[str] = []
   skills_dir = Path(get_settings().data_dir) / "shared" / "skills"
   async with fs_locks.shared_skills_lock():
     sidecar, records = _read_app_skill_records(skills_dir)
     changed = False
+    released: set[str] = set()
     for rel, rec in records.items():
       if not isinstance(rec, dict) or rec.get("app_id") != app_id:
         continue
@@ -393,6 +402,9 @@ async def deactivate_app_skills(app_id: int) -> list[str]:
           rec["active"] = False
           rec["inactive_path"] = str(inactive.relative_to(skills_dir))
           rec["deactivated_at"] = datetime.now(UTC).isoformat()
+          if uninstalled:
+            rec["uninstalled"] = True
+            released.add(f"{_app_skill_id(rel)}.md")
           changed = True
       except OSError as exc:
         warnings.append(f"skill {rel}: could not deactivate ({exc})")
@@ -401,10 +413,48 @@ async def deactivate_app_skills(app_id: int) -> list[str]:
         sidecar,
         json.dumps(records, indent=2, sort_keys=True) + "\n",
       )
+    from app import skills as skills_mod
+
+    platform_names = released & {f"{name}.md" for name in skills_mod._seed_names()}
+    if platform_names:
+      warnings.extend(
+        await settled.run_settled(_seed_platform_skills, platform_names)
+      )
     # Inside the lock: a stale post-release regen could clobber a concurrent
     # mutation's newer index.
     _regenerate_skills_index(skills_dir)
   return warnings
+
+
+_SEED_TIMEOUT_SECONDS = 60
+
+
+def _seed_platform_skills(names: set[str]) -> list[str]:
+  """Write the platform's own copy of names an uninstalled app gave back.
+
+  Runs the same reconciler as server start, limited to these names, so its
+  rules hold (an owner's file in the way is kept for review, never
+  replaced). The caller holds the shared skills lock. A failure leaves the
+  name for the next start.
+  """
+  from app import skills as skills_mod
+
+  if skills_mod.platform_skills_follow_image():
+    return []
+  command = [sys.executable, str(skills_mod.PLATFORM_SKILL_RECONCILER)]
+  for name in sorted(names):
+    command += ["--only", name]
+  try:
+    run = subprocess.run(
+      command, capture_output=True, text=True, timeout=_SEED_TIMEOUT_SECONDS,
+      env={**os.environ, "DATA_DIR": str(get_settings().data_dir)},
+    )
+  except (OSError, subprocess.SubprocessError) as exc:
+    return [f"skills {', '.join(sorted(names))}: built-in copy not written yet ({exc})"]
+  if run.returncode != 0:
+    detail = (run.stderr or run.stdout).strip().splitlines()[-1:] or ["no output"]
+    return [f"skills {', '.join(sorted(names))}: built-in copy not written yet ({detail[0]})"]
+  return []
 
 
 def holds_restorable_skill(db: Session, skills_dir: Path, skill_id: str) -> bool:
@@ -450,6 +500,35 @@ def _restore_blocker(skills_dir: Path, rel: str, installed: dict) -> str | None:
   return None
 
 
+def _platform_holds(skills_dir: Path, rel: str, rec: dict) -> bool:
+  """Whether the platform took this uninstalled app skill's name meanwhile."""
+  if rec.get("uninstalled") is not True:
+    return False
+  try:
+    seeds = json.loads((skills_dir / ".seed-skills.json").read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return False
+  held = seeds.get(f"{_app_skill_id(rel)}.md") if isinstance(seeds, dict) else None
+  return isinstance(held, dict) and held.get("status") != "retired"
+
+
+def _release_to_platform(skills_dir: Path, app_id: int, rel: str) -> str:
+  """Archive an app skill's preserved bytes where purge never reaches."""
+  inactive = skills_dir / ".inactive" / str(app_id) / rel
+  content = inactive.read_bytes()
+  digest = hashlib.sha256(content).hexdigest()
+  archive_dir = skills_dir.parent / "retired-skills"
+  archive = archive_dir / f"{Path(rel.replace('/', '-')).stem}-{digest}.md"
+  archive_dir.mkdir(parents=True, exist_ok=True)
+  if not archive.is_file() or archive.read_bytes() != content:
+    atomic_write(archive, content)
+  inactive.unlink()
+  return (
+    f"skill {rel}: Möbius now ships this skill, so its built-in copy stays; "
+    f"the app's copy is kept at {archive.relative_to(skills_dir.parent)}"
+  )
+
+
 def _restore_one(skills_dir: Path, app_id: int, rel: str, rec: dict) -> str | None:
   """Move one preserved skill file back into place; returns any warning."""
   inactive = skills_dir / ".inactive" / str(app_id) / rel
@@ -468,6 +547,7 @@ def _restore_one(skills_dir: Path, app_id: int, rel: str, rec: dict) -> str | No
   rec["active"] = True
   rec.pop("inactive_path", None)
   rec.pop("inactive_sha256", None)
+  rec.pop("uninstalled", None)
   rec["restored_at"] = datetime.now(UTC).isoformat()
   return warning
 
@@ -497,7 +577,7 @@ async def restore_app_skills(app_id: int) -> list[str]:
     )
     sidecar, records = _read_app_skill_records(skills_dir)
     changed = False
-    for rel, rec in records.items():
+    for rel, rec in list(records.items()):
       if (
         not isinstance(rec, dict)
         or rec.get("app_id") != app_id
@@ -509,6 +589,17 @@ async def restore_app_skills(app_id: int) -> list[str]:
         continue
       if not (skills_dir / ".inactive" / str(app_id) / rel).is_file():
         warnings.append(f"skill {rel}: preserved bytes are missing")
+        continue
+      if _platform_holds(skills_dir, rel, rec):
+        # As for a fresh install, the platform keeps a name it ships: the
+        # record goes, so a later update is refused that name too.
+        try:
+          warnings.append(_release_to_platform(skills_dir, app_id, rel))
+        except OSError as exc:
+          warnings.append(f"skill {rel}: not restored, the platform holds this name ({exc})")
+          continue
+        records.pop(rel)
+        changed = True
         continue
       blocker = _restore_blocker(skills_dir, rel, installed)
       if blocker:

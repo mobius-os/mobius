@@ -12,10 +12,12 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { QUERY_SHIM, HOOK_SHIM, elementsOf, shimHooksFor } from './componentHooksHarness.mjs'
 
 // The editors run their own hooks; the file calls are stand-ins a test answers.
+const CLIENT = `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), changes: (...args) => globalThis.__knowledge.changes(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
+      export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`
 const hooks = shimHooksFor({
+  '/lib/projectKnowledgeFile.js': { '../api/client.js': CLIENT },
   '/components/Projects/ProjectInstructions.jsx?hooks': {
-    '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), changes: (...args) => globalThis.__knowledge.changes(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
-      export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
+    '../../api/client.js': CLIENT,
     '../../api/projectFiles.js': `export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }
       export function keepProjectVersion(...args) { return globalThis.__knowledge.keep(...args) }`,
     // The real save, with this file's stand-ins for server answers.
@@ -644,7 +646,7 @@ test('a failed background refresh of Knowledge keeps the editors mounted', async
     await settle()
     const all = elementsOf(view.result.current)
     assert.ok(all.some(element => element.props.className === 'knowledge__refresh-error'), 'the error shows above the editors')
-    assert.ok(all.filter(element => element.type === FileEditor).length >= 2, 'Instructions and Memory editors stay mounted')
+    assert.ok(all.some(element => element.type === FileEditor), 'the Instructions editor stays mounted')
     assert.ok(all.some(element => element.type === SkillsSection), 'the skills stay mounted')
   } finally { view.unmount() }
 })
@@ -656,7 +658,7 @@ test('Knowledge that never loaded shows the error with Try again instead of edit
     await settle(); await settle()
     const all = elementsOf(view.result.current)
     assert.equal(all.some(element => element.type === FileEditor), false)
-    assert.ok(all.some(element => isButton(element) && element.props.children === 'Try again'))
+    assert.ok(all.some(element => element.type?.name === 'LoadError' && element.props.onRetry), 'with why, and Try again')
   } finally { view.unmount() }
 })
 

@@ -118,7 +118,7 @@ def test_production_startup_plan_has_explicit_unique_order():
   assert names.index("sweep Codex provider sessions") < names.index(
     "configure Claude settings defaults"
   ) < names.index("initialize database")
-  assert names.index("normalize background agent settings") < names.index(
+  assert names.index("check agent settings are readable") < names.index(
     "initialize database"
   )
   assert startup.DATABASE_STARTUP_TASKS[0].name == "verify app identity cutover"
@@ -278,6 +278,42 @@ def test_codex_sdk_pin_check_skips_the_baked_fallback_platform(
   monkeypatch.setattr(startup, "_DOCKERFILE", tmp_path / "Dockerfile")
 
   startup._check_codex_sdk_pin(context())
+
+
+@pytest.mark.asyncio
+async def test_unreadable_agent_settings_stop_the_boot_before_the_database(
+  tmp_path, monkeypatch,
+):
+  settings = tmp_path / "shared" / "agent-settings.json"
+  check = next(
+    task for task in startup.PROCESS_STARTUP_TASKS
+    if task.name == "check agent settings are readable"
+  )
+  reached = []
+  plan = (check, StartupTask("initialize database", lambda _context: reached.append(1)))
+
+  async def boot():
+    ctx = context()
+    ctx.settings.data_dir = str(tmp_path)
+    await run_startup_tasks(ctx, plan)
+    return ctx.database_boot
+
+  # A new install has no settings, and malformed ones have always been empty.
+  assert (await boot()).serviceable
+  settings.parent.mkdir()
+  settings.write_bytes(b"\xff{not json")
+  assert (await boot()).serviceable
+  assert reached == [1, 1]
+
+  settings.write_text('{"model_providers_enabled": {"mobius": false}}', encoding="utf-8")
+
+  def unreadable(_path):
+    raise PermissionError("unreadable restored settings")
+
+  monkeypatch.setattr(startup.Path, "read_bytes", unreadable)
+  verdict = await boot()
+  assert verdict.failure_reason == "agent_settings_unreadable"
+  assert reached == [1, 1]
 
 
 @pytest.mark.asyncio

@@ -131,9 +131,12 @@ test('every row reads time, then Copy, then Branch; the reply footer appears on 
   // The order time, Copy, Branch is rendered behaviour: replyFooter.test.js.
   assert.equal(declared('.chat__reply > .chat__msg-meta--start').visibility, 'inherit',
     'on every device the transparent footer stays focusable')
-  const focused = declared('.chat__reply:has(:focus-visible) > .chat__msg-meta--start')
-  assert.deepEqual([focused.opacity, focused['pointer-events']], ['1', 'auto'],
-    'keyboard focus in the reply or footer reveals it, whatever the pointer')
+  for (const holder of ['.chat__reply-rows:has(:focus-visible) ~ .chat__msg-meta--start',
+    '.chat__msg-meta--start:has(:focus-visible, ~ .app-extras-reply :focus-visible)']) {
+    const focused = declared(holder)
+    assert.deepEqual([focused.opacity, focused['pointer-events']], ['1', 'auto'],
+      'keyboard focus in the reply or footer reveals it, whatever the pointer')
+  }
   const hover = '.chat__reply:hover > .chat__msg-meta--start'
   assert.equal(declared(hover, '(pointer: fine)').opacity, '1', 'a fine pointer hovering the reply reveals it')
   assert.deepEqual(declared(hover), {}, 'hover alone, as on touch, does not')

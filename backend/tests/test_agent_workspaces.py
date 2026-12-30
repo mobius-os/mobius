@@ -191,7 +191,7 @@ def test_two_agents_editing_unrelated_files_both_land_without_anyone_merging(cli
   _step(a)
   assert (a.folder / "README.md").read_text() == "# Team\nFrontend auth by B\n"  # taken in
   credit = {(r.path, r.actor_key, r.display_name) for r in _rows(db, project) if r.actor_key.startswith("agent:")}
-  assert credit == {("app.py", a.actor_key, "Claude"), ("README.md", b.actor_key, "Codex")}
+  assert credit == {("app.py", a.actor_key, "Project agent"), ("README.md", b.actor_key, "Project agent")}
   assert _clashes(db, project) == []
 
 
@@ -528,6 +528,105 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def _owner(db, project, *changes):
+  return pm.apply_changes(project_id=project, root=_root(db, project), changes=list(changes),
+                          actor_key="owner", display_name="Owner")
+
+
+def test_a_rename_into_a_name_taken_after_its_file_was_removed_waits_and_says_so(client, auth, db):
+  """The agent renames old.txt (unedited) and d.txt; meanwhile the owner
+  removes old.txt and creates another new.txt. Publishing the agent's new.txt
+  as a new file would replace hers, so the whole batch waits, naming the
+  taken name, until the agent picks another one."""
+  project, _mo = _project(client, auth, files={"old.txt": "old\n", "d.txt": "d\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "old.txt").rename(claude.folder / "new.txt")
+  (claude.folder / "d.txt").rename(claude.folder / "e.txt")
+  _owner(db, project, pm.Change("old.txt", None, _rev("old\n")), pm.Change("new.txt", b"theirs\n", None))
+  for _ in range(2):  # still held at the next step: taking in left the rename alone
+    report = _step(claude)
+    assert report.published == [] and report.held_moves == ["new.txt"]
+    assert "new.txt" in report.note() and report.waiting == []
+    assert (root / "new.txt").read_text() == "theirs\n"
+    assert (root / "d.txt").exists() and not (root / "e.txt").exists()
+    assert (claude.folder / "new.txt").read_text() == "old\n"
+  assert _clashes(db, project) == []
+  (claude.folder / "new.txt").rename(claude.folder / "kept.txt")
+  report = _step(claude)
+  assert report.held_moves == [] and "renamed a file" not in (report.note() or "")
+  assert (root / "kept.txt").read_text() == "old\n" and (root / "new.txt").read_text() == "theirs\n"
+  assert (root / "e.txt").read_text() == "d\n" and not (root / "d.txt").exists()
+  assert any(row.kind == "path_moved" and row.path == "e.txt" for row in _rows(db, project))
+  assert (claude.folder / "new.txt").read_text() == "theirs\n"  # hers, taken in
+  assert _clashes(db, project) == []
+
+
+def test_every_rename_of_a_held_batch_keeps_its_names_until_it_publishes(client, auth, db):
+  """Two unedited renames, both files removed by the owner and both new names
+  taken. Publishing names one taken name at a time; renaming just that one
+  to a free name leaves the batch held on the other, never sent as a new
+  file replacing hers, until it too has a free name."""
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "c.txt": "c\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "c.txt").rename(claude.folder / "d.txt")
+  _owner(db, project, pm.Change("a.txt", None, _rev("a\n")), pm.Change("c.txt", None, _rev("c\n")),
+         pm.Change("b.txt", b"bee\n", None), pm.Change("d.txt", b"dee\n", None))
+  freed = {"b.txt": "b2.txt", "d.txt": "d2.txt"}
+  report = _step(claude)
+  assert report.published == [] and len(report.held_moves) == 1
+  first = report.held_moves[0]
+  assert _step(claude).held_moves == [first]  # taking in kept both renames
+  (claude.folder / first).rename(claude.folder / freed[first])
+  report = _step(claude)
+  second = next(name for name in freed if name != first)
+  assert report.published == [] and report.held_moves == [second]
+  assert (root / "b.txt").read_text() == "bee\n" and (root / "d.txt").read_text() == "dee\n"
+  assert not (root / freed[first]).exists()
+  (claude.folder / second).rename(claude.folder / freed[second])
+  report = _step(claude)
+  assert report.held_moves == []
+  assert (root / "b2.txt").read_text() == "a\n" and (root / "d2.txt").read_text() == "c\n"
+  assert (root / "b.txt").read_text() == "bee\n" and (root / "d.txt").read_text() == "dee\n"
+  assert (claude.folder / "b.txt").read_text() == "bee\n" and (claude.folder / "d.txt").read_text() == "dee\n"
+  assert _clashes(db, project) == []
+
+
+def test_a_held_rename_is_not_undone_by_another_renames_taken_name_in_the_batch(client, auth, db):
+  """A rename to a name taken while its file is still there publishes apart
+  (the old file goes, the new one combines with the one there); that must not
+  turn the batch's held rename into a new file replacing someone's."""
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "old.txt": "old\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "old.txt").rename(claude.folder / "new.txt")
+  _owner(db, project, pm.Change("b.txt", b"bee\n", None), pm.Change("old.txt", None, _rev("old\n")),
+         pm.Change("new.txt", b"theirs\n", None))
+  report = _step(claude)
+  assert report.published == [] and report.held_moves == ["new.txt"]
+  assert (root / "new.txt").read_text() == "theirs\n" and (root / "b.txt").read_text() == "bee\n"
+  assert (root / "a.txt").read_text() == "a\n"
+  assert _clashes(db, project) == []
+
+
+def test_a_rename_to_a_taken_name_publishes_apart_and_the_others_still_move(client, auth, db):
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "d.txt": "d\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "d.txt").rename(claude.folder / "e.txt")
+  _owner(db, project, pm.Change("b.txt", b"bee\n", None))
+  report = _step(claude)
+  assert report.published
+  assert not (root / "a.txt").exists() and not (root / "d.txt").exists()
+  assert (root / "e.txt").read_text() == "d\n"
+  moves = [row.path for row in _rows(db, project) if row.kind == "path_moved"]
+  assert moves == ["e.txt"]
+
+
 def test_a_step_out_of_time_never_replaces_what_the_next_command_saved(client, auth, db, monkeypatch):
   """The step was accepted and found the file untouched, but its time ends
   before it replaces it: the agent's next command has saved the file since."""
@@ -584,6 +683,61 @@ def test_a_step_reached_after_its_hook_gave_up_publishes_but_changes_nothing_her
   assert (codex.folder / "app.py").read_text() == FILE
   assert 'Others changed, now updated in your workspace: "app.py" (by "Mo")' in ask(time.monotonic() + 60)
   assert (codex.folder / "app.py").read_text().endswith("five by Mo\n")
+
+
+def test_a_refused_write_from_an_older_version_never_overwrites_the_newer_edit_when_retried(
+    client, auth, db, monkeypatch):
+  project, mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-retry")
+  newer = "ONE by Mo\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes Mo's edit in
+  # Written from the version the agent had before (it never read Mo's): the
+  # two edits fit alone but not together.
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 36)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):  # the retry is still made on the older version
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "app.py").read_text() == newer
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "app.py").read_text() == "ONE by Mo\ntwo\nthree\nfour\nFIVE by Claude\n"
+
+
+def test_a_refused_write_to_a_file_renamed_since_is_retried_on_the_older_version(client, auth, db, monkeypatch):
+  # The draft follows the rename here, and so do the version this copy agreed
+  # on and the older one it was written from: the retry is refused again
+  # rather than sent as a new file that replaces the owner's newer line.
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-renamed-retry")
+  newer = "ONE by the owner\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=auth, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes the owner's edit in
+  assert client.post(f"/api/projects/{project}/move", headers=auth,
+                     json={"from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  # Each edit fits alone (37 and 34 bytes); together they do not (47).
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 43)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "main.py").read_text() == newer
+    assert (claude.folder / "main.py").exists() and not (claude.folder / "app.py").exists()
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "main.py").read_text() == "ONE by the owner\ntwo\nthree\nfour\nFIVE by Claude\n"
+  assert not (root / "app.py").exists()
 
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
@@ -1531,12 +1685,12 @@ def test_a_rename_onto_a_folder_in_the_project_is_reported_and_keeps_its_old_nam
   assert (root / "docs/index.md").read_text() == "theirs\n" and (root / "app.py").read_text() == "edited\n"
 
 
-def _reused_name_batch(client, auth, db, chat_id, *, replace_old_name=False):
+def _reused_name_batch(client, auth, db, chat_id, *, replace_old_name=False, extra=None):
   # The owner moved a.txt to b.txt and edited it (and maybe made a new
   # a.txt); the agent, on its older copy, moves a.txt to c.txt (which
   # follows the owner's move, so it would move b.txt), makes its own b.txt,
   # and moves d.txt to e.txt.
-  project, _mo = _project(client, auth, files={"a.txt": "one\ntwo\nthree\n", "d.txt": "dee\n"})
+  project, _mo = _project(client, auth, files={"a.txt": "one\ntwo\nthree\n", "d.txt": "dee\n", **(extra or {})})
   root = _root(db, project)
   ws = _ws(db, project, chat_id)
   assert client.post(f"/api/projects/{project}/move", headers=auth,
@@ -1604,6 +1758,29 @@ def test_a_reused_name_batch_keeps_a_new_file_at_the_old_name(client, auth, db):
   _assert_reused_batch_publishes_whole(db, project, root, ws, before)
   assert (root / "a.txt").read_text() == "the owner's new a\n"
   assert (ws.folder / "a.txt").read_text() == "the owner's new a\n"
+
+
+def test_a_rename_split_off_before_a_reused_name_batch_waits_is_still_a_rename_later(client, auth, db):
+  """s.txt's new name is taken, so its rename is split off; then the batch
+  waits on a reused name with nothing landed. When the owner removes s.txt
+  right after that, before the copy takes in, the agent's t.txt must still
+  wait as a rename, never replace the owner's as a new file."""
+  project, root, ws = _reused_name_batch(client, auth, db, "agent-reused-split", extra={"s.txt": "ess\n"})
+  (ws.folder / "s.txt").rename(ws.folder / "t.txt")
+  _owner(db, project, pm.Change("t.txt", b"theirs\n", None))
+  assert _step(ws, take_in=False).reused == ["b.txt"]
+  _owner(db, project, pm.Change("s.txt", None, _rev("ess\n")))
+  agent_workspaces._take_in(ws)
+  (ws.folder / "b.txt").rename(ws.folder / "f.txt")
+  report = _step(ws)
+  assert report.published == [] and report.held_moves == ["t.txt"]
+  assert (root / "t.txt").read_text() == "theirs\n"
+  (ws.folder / "t.txt").rename(ws.folder / "u.txt")
+  report = _step(ws)
+  assert report.held_moves == [] and report.reused == []
+  assert (root / "t.txt").read_text() == "theirs\n" and (root / "u.txt").read_text() == "ess\n"
+  assert (root / "c.txt").read_text() == "one\ntwo\nthree\nowner\n"
+  assert _clashes(db, project) == []
 
 
 def test_a_rename_onto_a_name_taken_meanwhile_still_lands_as_a_removal_and_a_new_file(client, auth, db):
@@ -2971,6 +3148,159 @@ def test_a_copy_from_rule_2_still_publishes_what_rule_2_shared(client, auth, db)
   report = _step(ws)
   assert {o.path for o in report.published} == {"notes.md"}
   assert (root / "notes.md").read_text() == "new work\n"
+
+
+# -- files an earlier reading of the .gitignore's star runs kept private -------------
+
+@pytest.mark.parametrize("rule", [2, 3])
+def test_a_draft_the_earlier_star_reading_ignored_stays_private_until_edited(client, auth, db, rule):
+  # Before sharing rule 4, src/**.txt also hid src/archive/note.txt, so the
+  # copy's own draft there was never published, and has no base.
+  project, _mo = _project(client, auth, files={".gitignore": "src/**.txt\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, f"agent-stars-{rule}")
+  (ws.folder / "src" / "archive").mkdir(parents=True)
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft\n")
+  (ws.folder / "src" / "new.md").write_text("new work\n")  # the earlier rule published this
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, "sharing_rule": rule}))
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/new.md"]
+  assert report.kept_private == ["src/archive/note.txt"]
+  assert not (root / "src" / "archive" / "note.txt").exists()
+  assert not [row for row in _rows(db, project) if row.path == "src/archive/note.txt"]
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  # A deliberate edit in the copy publishes as usual.
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/archive/note.txt"] and report.kept_private == []
+  assert (root / "src" / "archive" / "note.txt").read_text() == "private draft, edited\n"
+
+
+@pytest.mark.parametrize("rule", [2, 3])
+def test_a_draft_a_folder_rule_hid_at_the_upgrade_stays_private_once_visible(client, auth, db, rule):
+  # At the upgrade the project also ignored src/archive/, so the first sync
+  # never saw the copy's draft there. Dropping that rule later leaves
+  # src/**.txt, which the earlier reading read as hiding the draft too.
+  project, _mo = _project(client, auth, files={".gitignore": "src/archive/\nsrc/**.txt\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, f"agent-hidden-{rule}")
+  (ws.folder / "src" / "archive").mkdir(parents=True)
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft\n")
+  (ws.folder / "src" / "archive" / "readme.md").write_text("shared once visible\n")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, "sharing_rule": rule}))
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == []
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  (root / ".gitignore").write_text("src/**.txt\n")
+  report = _step(ws)
+  # The earlier rule would have published the readme now, never the draft.
+  assert [o.path for o in report.published] == ["src/archive/readme.md"]
+  assert report.kept_private == ["src/archive/note.txt"]
+  assert not (root / "src" / "archive" / "note.txt").exists()
+  assert not [row for row in _rows(db, project) if row.path == "src/archive/note.txt"]
+  assert _step(ws).published == []  # and stays private
+  # A deliberate edit in the copy publishes as usual.
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/archive/note.txt"] and report.kept_private == []
+  assert (root / "src" / "archive" / "note.txt").read_text() == "private draft, edited\n"
+  assert _step(ws).published == []
+
+
+# What was hidden at an upgrade, by the sharing rule the copy was made under:
+# the .gitignore then and later, and a folder that rule kept private to the copy.
+_HIDDEN_AT_UPGRADE = [
+  (1, "build/\n", "", "build"),
+  (1, "data/\n", "", "data"),
+  (2, "src/archive/\nsrc/**.txt\n", "src/**.txt\n", "src/archive"),
+  (3, "src/archive/\nsrc/**.txt\n", "src/**.txt\n", "src/archive"),
+]
+
+
+def _upgraded_while_hidden(client, auth, db, rule, ignored, folder, drafts=()):
+  """A copy made under ``rule``, brought up to the current one while the
+  project ignored ``folder``, where the copy holds ``drafts`` (name -> text)."""
+  project, _mo = _project(client, auth, files={".gitignore": ignored, "page.txt": "shared page\n", "app.py": "x\n"})
+  ws = _ws(db, project, f"agent-after-{rule}")
+  (ws.folder / folder).mkdir(parents=True)
+  for name, text in dict(drafts).items():
+    (ws.folder / folder / name).write_text(text)
+  made_under = {"sharing_rule": rule} if rule > 1 else {}  # rule 1 recorded none
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, **made_under}))
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == []
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  return _root(db, project), ws
+
+
+@pytest.mark.parametrize("rule, ignored, later, folder", _HIDDEN_AT_UPGRADE)
+def test_a_shared_file_moved_after_the_upgrade_moves_in_the_project_too(client, auth, db, rule, ignored, later, folder):
+  # Taking it for an old draft would publish only its removal.
+  root, ws = _upgraded_while_hidden(client, auth, db, rule, ignored, folder)
+  (root / ".gitignore").write_text(later)
+  _step(ws)
+  (ws.folder / "page.txt").rename(ws.folder / folder / "page.txt")
+  report = _step(ws)
+  assert report.kept_private == [] and not (root / "page.txt").exists()
+  assert (root / folder / "page.txt").read_text() == "shared page\n"
+  assert _step(ws).published == []
+
+
+@pytest.mark.parametrize("rule, ignored, later, folder", _HIDDEN_AT_UPGRADE)
+def test_a_file_made_after_the_upgrade_publishes_where_drafts_were_hidden(client, auth, db, rule, ignored, later, folder):
+  root, ws = _upgraded_while_hidden(client, auth, db, rule, ignored, folder, {
+    "draft.txt": "private draft\n", "rewritten.txt": "another draft\n"})
+  # Made or rewritten while the folder is still ignored, and once it no longer is.
+  (ws.folder / folder / "early.txt").write_text("new work\n")
+  (ws.folder / folder / "rewritten.txt").write_text("a draft no more\n")
+  (root / ".gitignore").write_text(later)
+  (ws.folder / folder / "late.txt").write_text("new work too\n")
+  report = _step(ws)
+  assert {o.path for o in report.published} == {f"{folder}/{name}.txt" for name in ("early", "late", "rewritten")}
+  assert report.kept_private == [f"{folder}/draft.txt"] and not (root / folder / "draft.txt").exists()
+
+
+@pytest.mark.parametrize("rule, ignored, later, folder", _HIDDEN_AT_UPGRADE)
+@pytest.mark.parametrize("draft", ["private draft\n", "shared page\n"])
+def test_a_shared_file_moved_onto_an_old_draft_is_not_lost(client, auth, db, rule, ignored, later, folder, draft):
+  # Also when the draft held the very text the project already shares.
+  root, ws = _upgraded_while_hidden(client, auth, db, rule, ignored, folder, {"page.txt": draft})
+  (ws.folder / "page.txt").replace(ws.folder / folder / "page.txt")
+  (root / ".gitignore").write_text(later)
+  report = _step(ws)
+  assert report.kept_private == [] and not (root / "page.txt").exists()
+  assert (root / folder / "page.txt").read_text() == "shared page\n"
+
+
+@pytest.mark.parametrize("missed", ["unreadable", "past the file cap"])
+def test_a_hidden_file_the_upgrade_could_not_look_at_may_still_be_a_draft(client, auth, db, monkeypatch, missed):
+  from app import project_scan
+  drafts = {"draft.txt": "private draft\n", "other.txt": "another draft\n"}
+  with monkeypatch.context() as patch:
+    if missed == "unreadable":
+      read = project_scan.workspace_files.file_revision
+
+      def unreadable(target):
+        if target.name in drafts:
+          raise PermissionError(target)
+        return read(target)
+      patch.setattr(project_scan.workspace_files, "file_revision", unreadable)
+    else:
+      patch.setattr(project_scan, "MAX_TRACKED_FILES", 3)  # the three files the project shares
+    root, ws = _upgraded_while_hidden(client, auth, db, 1, "build/\n", "build", drafts)
+  (root / ".gitignore").write_text("")
+  (ws.folder / "page.txt").rename(ws.folder / "build" / "page.txt")
+  report = _step(ws)
+  assert report.kept_private == ["build/draft.txt", "build/other.txt"]
+  assert not (root / "build" / "draft.txt").exists()
+  # A shared file moved there is still not taken for one: the project has its text.
+  assert (root / "build" / "page.txt").read_text() == "shared page\n" and not (root / "page.txt").exists()
+  (ws.folder / "build" / "draft.txt").write_text("private draft, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["build/draft.txt"] and report.kept_private == ["build/other.txt"]
 
 
 # -- what the agent is told ----------------------------------------------------------

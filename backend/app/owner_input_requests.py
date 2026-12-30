@@ -25,7 +25,7 @@ import logging
 from sqlalchemy import and_, event, func, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from app import models, platform_edit_mode
 from app.timeutil import now_naive_utc
@@ -248,13 +248,19 @@ def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
 
 # What a GitHub approval says it will send or allow, in the platform's own
 # labels (routes/contribution_owner_grants), whenever it was asked.
-_SENDS_RE = re.compile(r"^(Asking|Note, exactly as posted|Test files added): ", re.MULTILINE)
+_SENDS_RE = re.compile(
+  r"^(Asking|Note, exactly as posted|Review, exactly as posted|Test files added|Screenshots added|Commits pushed"
+  r"|(?:Comment|Reply in review thread \d+|Description), (?:exactly as posted|as posted with screenshot links)"
+  r"|Title, exactly as posted): ",
+  re.MULTILINE)
 
 
 def shown_whole(spec: dict[str, Any]) -> bool:
-  """Whether the owner must see all of a request's context before a tick: a
-  GitHub approval that sends or allows something of its own."""
-  return bool(spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or ""))
+  """Whether the owner must see all of a request's context before a tick: an
+  installed app's approval (app_approvals), or a GitHub approval that sends or
+  allows something of its own."""
+  return bool(spec.get("app_approval")
+              or (spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or "")))
 
 
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -454,15 +460,34 @@ def normalize_blocks(raw: Any, *, task_ids: set[str] | None = None) -> dict[str,
   return {**({"tasks": tasks} if tasks else {}), **({"work": work} if work else {})}
 
 
-def open_requests(db: Session, chat_id: str) -> list[models.OwnerInputRequest]:
+def _agent_requests(db: Session, chat_id: str) -> Query:
+  """The chat's requests its agent may know of: all, but in a shared project's
+  room only those the room's own turns made. The ones before it may hold what
+  an agent read with the owner's whole reach; the owner still sees and
+  settles them."""
+  from app.project_agent_access import room_runs
+
+  query = db.query(models.OwnerInputRequest).filter(models.OwnerInputRequest.chat_id == chat_id)
+  runs = room_runs(db, chat_id)
+  return query if runs is None else query.filter(
+    models.OwnerInputRequest.created_by_run_id.in_(runs))
+
+
+def open_requests(
+  db: Session, chat_id: str, *, for_agent: bool = False,
+) -> list[models.OwnerInputRequest]:
+  """The chat's open requests; ``for_agent``, only those its agent may know of."""
+  query = _agent_requests(db, chat_id) if for_agent else (
+    db.query(models.OwnerInputRequest).filter(models.OwnerInputRequest.chat_id == chat_id))
   return (
-    db.query(models.OwnerInputRequest)
-    .filter(models.OwnerInputRequest.chat_id == chat_id,
-            models.OwnerInputRequest.status == "open")
+    query.filter(models.OwnerInputRequest.status == "open")
     .order_by(models.OwnerInputRequest.created_at.asc(),
               models.OwnerInputRequest.id.asc())
     .all()
   )
+
+
+_BEFORE_ROOM = "a request from before this project was shared, which only the owner can see"
 
 
 def find_open(db: Session, chat_id: str, ref: str) -> models.OwnerInputRequest:
@@ -471,20 +496,13 @@ def find_open(db: Session, chat_id: str, ref: str) -> models.OwnerInputRequest:
   Keys are unique among a chat's open requests. A request that is no longer
   open is named with what closed it, so an edit that lost a race with an
   answer says so."""
-  matches = models.OwnerInputRequest.key == ref
-  row = (
-    db.query(models.OwnerInputRequest)
-    .filter(models.OwnerInputRequest.chat_id == chat_id,
-            models.OwnerInputRequest.status == "open", matches)
-    .first()
-  )
+  known = _agent_requests(db, chat_id).filter(models.OwnerInputRequest.key == ref)
+  row = known.filter(models.OwnerInputRequest.status == "open").first()
   if row is not None:
     return row
-  closed = (
-    db.query(models.OwnerInputRequest)
-    .filter(models.OwnerInputRequest.chat_id == chat_id, matches)
-    .order_by(models.OwnerInputRequest.updated_at.desc()).first()
-  )
+  if open_request_by_key(db, chat_id, ref) is not None:
+    raise RequestError(f"{ref!r} is taken by {_BEFORE_ROOM}; use another key")
+  closed = known.order_by(models.OwnerInputRequest.updated_at.desc()).first()
   if closed is not None:
     raise RequestError(
       f"{closed.key!r} is no longer open: it was {closed.status}; list to see "
@@ -497,7 +515,7 @@ def _require_distinct_prompt(
   db: Session, chat_id: str, spec: dict[str, Any], *, except_id: str | None,
 ) -> None:
   """Two open requests with one prompt would read as one question to the owner."""
-  for row in open_requests(db, chat_id):
+  for row in open_requests(db, chat_id, for_agent=True):
     if row.id != except_id and (row.spec_json or {}).get("prompt") == spec["prompt"]:
       raise RequestError(
         f"the open request {row.key!r} already asks this; revise it or reword this one"
@@ -526,10 +544,14 @@ def require_can_add(db: Session, chat_id: str, spec: dict[str, Any]) -> None:
     raise RequestError(f"this chat already has an open {kind} request")
   _require_distinct_prompt(db, chat_id, spec, except_id=None)
   if len(rows) >= MAX_OPEN_REQUESTS:
-    raise RequestError(
-      f"this chat already has {MAX_OPEN_REQUESTS} open requests; "
-      "withdraw or merge some before adding another"
-    )
+    own = len(open_requests(db, chat_id, for_agent=True))
+    way_out = "withdraw or merge some before adding another"
+    if own < len(rows):
+      way_out = (
+        f"{len(rows) - own} of them are from before this project was shared and only the "
+        "owner can answer those, so ask them to" + (f", or {way_out}" if own else "")
+      )
+    raise RequestError(f"this chat already has {MAX_OPEN_REQUESTS} open requests; {way_out}")
 
 
 # Results an edit names. An identical re-add or update is `unchanged`.
@@ -1071,6 +1093,24 @@ def _forget_changed(session: Session, transaction) -> None:
     session.info.pop(_CHANGED_CHATS, None)
 
 
+def owner_approved(row: models.OwnerInputRequest) -> bool:
+  """Whether the owner chose this approval's first option, at the wording it has now."""
+  return (row.status == "answered" and row.answered_by in OWNER_APPROVERS
+          and row.answered_revision == row.revision and (row.answer_json or {}).get("selected") == ["0"])
+
+
+def stage_approval_spent(db: Session, row: models.OwnerInputRequest) -> bool:
+  """Use an answered approval once, in the caller's transaction; False when it already was.
+
+  The conditional write decides a race. A caller commits it before the action
+  it allows, so a lost response can never start that action a second time.
+  """
+  return db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.outcome_json.is_(None)).update(
+      {models.OwnerInputRequest.outcome_json: {"status_effect": "spent"}}, synchronize_session=False) == 1
+
+
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
   """Completing an action this chat asked its owner to approve needs the
   owner's chosen option.
@@ -1092,8 +1132,10 @@ def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
     return
   state = ("is still open" if row.status == "open"
            else f"was {row.status} without the owner choosing an option")
+  known = _agent_requests(db, chat_id).filter(models.OwnerInputRequest.id == row.id).first()
+  asked = f"the approval request {row.key!r}" if known else _BEFORE_ROOM
   raise RequestError(
-    f"the approval request {row.key!r} for this action {state}; complete it "
+    f"{asked} for this action {state}; complete it "
     "only after the owner chooses an option, or release the claim"
   )
 
@@ -1172,7 +1214,7 @@ def _summary(row: models.OwnerInputRequest) -> dict[str, Any]:
 
 def open_snapshot(db: Session, chat_id: str) -> dict[str, Any]:
   """The complete open list, as every tool result carries it."""
-  return {"open": [_summary(row) for row in open_requests(db, chat_id)]}
+  return {"open": [_summary(row) for row in open_requests(db, chat_id, for_agent=True)]}
 
 
 # ---- What was settled since the agent's last turn ----------------------------
@@ -1190,9 +1232,14 @@ def _naive_utc(value: Any) -> Any:
 
 
 def _last_completed_turn_start(db: Session, chat_id: str) -> Any:
-  """When the chat's most recent successfully completed turn started."""
+  """When the chat's most recent successfully completed turn started.
+
+  A turn parked before its provider started also ends "completed", but no
+  agent saw what it carried, so it does not count.
+  """
   return _naive_utc(db.query(func.max(models.ChatRun.started_at)).filter(
     models.ChatRun.chat_id == chat_id, models.ChatRun.status == "completed",
+    models.ChatRun.provider_execution_admitted.is_not(False),
   ).scalar())
 
 
@@ -1260,10 +1307,7 @@ def settled_since_last_turn(db: Session, chat_id: str) -> list[dict[str, Any]]:
   that started after it closed completes, newest last, at most
   SETTLED_SHOWN of them.
   """
-  query = db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.chat_id == chat_id,
-    models.OwnerInputRequest.status != "open",
-  )
+  query = _agent_requests(db, chat_id).filter(models.OwnerInputRequest.status != "open")
   since = _last_completed_turn_start(db, chat_id)
   if since is not None:
     query = query.filter(models.OwnerInputRequest.updated_at > since)
@@ -1652,8 +1696,10 @@ def require_tasks_not_waiting_on_owner(
   """
   rows = [row for row in open_requests(db, goal.chat_id)
           if row.goal_id in (goal.id, None)]
+  known = {row.id for row in open_requests(db, goal.chat_id, for_agent=True)}
+  names = {row.id: row.key if row.id in known else _BEFORE_ROOM for row in rows}
   waiting = {
-    task: row.key for row in rows for task in (row.blocks_json or {}).get("tasks", [])
+    task: names[row.id] for row in rows for task in (row.blocks_json or {}).get("tasks", [])
   }
   for edit in edits:
     if edit.get("status") == "completed" and edit.get("id") in waiting:
@@ -1666,14 +1712,19 @@ def require_tasks_not_waiting_on_owner(
     return
   task_ids = goal_task_ids(db, goal.id) or set()
   fencing = [
-    row.key for row in rows
+    row for row in rows
     if row.goal_id == goal.id
     and task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
   ]
   if fencing:
+    listed = ", ".join(names[row.id] for row in fencing[:5])
     raise RequestError(
-      f"this Goal's tasks still wait on open owner requests ({', '.join(fencing[:5])}); "
-      "withdraw the ones that no longer matter before completing the Goal"
+      f"this Goal's tasks still wait on open owner requests ({listed}); " + (
+        "withdraw the ones that no longer matter before completing the Goal"
+        if all(row.id in known for row in fencing) else
+        "the owner has to answer those from before this project was shared before "
+        "the Goal can be completed, so ask them to"
+      )
     )
 
 
@@ -1777,6 +1828,50 @@ def requests_need_owner(requests: list[dict[str, Any]]) -> bool:
   """Whether a projection's entries need the owner now (attention: a muted
   entry does not); the projection-side twin of `needs_owner`."""
   return any(not entry.get("muted") for entry in requests)
+
+
+# How a barring card of an earlier release is named among a chat's open
+# request identities: its id is the chat's ``pending_question_id``.
+LEGACY_CARD_KIND = "question_card"
+
+
+def open_request_identities(db: Session, chats: list[models.Chat]) -> dict[str, list[dict[str, Any]]]:
+  """What `owner_requests` offers each of these chats, as identities only.
+
+  One read for every chat, oldest first per chat: each entry is ``{id, kind,
+  revision}`` (plus ``muted`` when the owner muted it), never a prompt,
+  context, option, answer or secret label. A chat whose barring card of an
+  earlier release is pending offers that card alone, as ``{id, kind:
+  "question_card", revision: None}``. ``chats`` carry ``id`` and
+  ``pending_question_id``; every chat gets a list.
+  """
+  out: dict[str, list[dict[str, Any]]] = {chat.id: [] for chat in chats}
+  unbarred = []
+  for chat in chats:
+    if chat.pending_question_id is not None:
+      out[chat.id].append({"id": chat.pending_question_id, "kind": LEGACY_CARD_KIND,
+                           "revision": None})
+    else:
+      unbarred.append(chat.id)
+  if not unbarred:
+    return out
+  rows = (
+    _shown_open(db)
+    .filter(models.OwnerInputRequest.chat_id.in_(unbarred))
+    .with_entities(models.OwnerInputRequest.id, models.OwnerInputRequest.chat_id,
+                   models.OwnerInputRequest.revision,
+                   models.OwnerInputRequest.shown_revision,
+                   models.OwnerInputRequest.muted_revision,
+                   models.OwnerInputRequest.spec_json)
+    .order_by(models.OwnerInputRequest.created_at.asc(), models.OwnerInputRequest.id.asc())
+    .all()
+  )
+  for row in rows:
+    out[row.chat_id].append({
+      "id": row.id, "kind": request_kind(row.spec_json),
+      "revision": row.revision, **({"muted": True} if is_muted(row) else {}),
+    })
+  return out
 
 
 def _entry(row: models.OwnerInputRequest, receipt: str | None,
@@ -2172,8 +2267,8 @@ def press_record_cid(db: Session, chat: models.Chat, request_id: str) -> str | N
   pressed: the record of the answers sent from the same block just before,
   when that is still the conversation's latest input (its turn may be
   running, the block drawn right after it), and lists this restart as not
-  answered there. None when the press stands alone: the record of its
-  restart is then the activation continuation that reports it.
+  answered there. None when the press stands alone: it then gets a record of
+  its own (`stage_press_record`).
   """
   from app import transcript_rows
   from app.chat_writer import cid_of
@@ -2187,6 +2282,24 @@ def press_record_cid(db: Session, chat: models.Chat, request_id: str) -> str | N
         latest = message
         break
   return cid_of(latest) if _lists_unanswered(latest, request_id) else None
+
+
+def stage_press_record(
+  db: Session, chat: models.Chat, row: models.OwnerInputRequest, wait: models.ChatWait, site: str | None,
+) -> str:
+  """Write the record of a Restart now pressed alone, in the press's commit,
+  and return its cid. It lists the restart as the record of answers would, so
+  `project_restart_records` shows it pressed, then restarted, in one place: a
+  reload or a second tab before the restart draws the same card, not nothing.
+  It carries no text, so it is never taken for input to deliver."""
+  from app import transcript_rows
+
+  record = owner_record(
+    site, answers=[], unanswered=[asked_entry(_entry(row, None, wait))],
+    cid=f"restart-press:{row.id}", reason="restart_press",
+  )
+  transcript_rows.append(db, chat, record)
+  return record["cid"]
 
 
 def _pressed_restart(answer: Any) -> bool:
@@ -2208,13 +2321,13 @@ def _restart_record_item(row: models.OwnerInputRequest, asked: dict[str, Any]) -
 def project_restart_records(db: Session, chat_id: str, messages: list[dict]) -> list[dict]:
   """Show each Restart now press where it was pressed, as it stands now.
 
-  A press starts no turn, so it leaves no answer record of its own. The
-  record of the answers sent from the same block just before it, which
-  listed the restart as not answered there, shows it as answered instead
-  (`press_record_cid`); a press made alone is shown on the activation
-  continuation that reports its restart. Either way it reads "requested"
-  until the restart happened and "restarted" after. Display only: the saved
-  rows are not changed.
+  The record that listed the restart as not answered there shows it as
+  answered instead: the record of the answers sent from the same block just
+  before it (`press_record_cid`), or the press's own (`stage_press_record`).
+  It reads "requested" until the restart happened and "restarted" after.
+  Display only: the saved rows are not changed. A press made alone before
+  presses wrote their own record is shown on the activation continuation that
+  reported its restart.
   """
   from app.chat_writer import cid_of
 
@@ -2338,12 +2451,23 @@ class AnswerInvalid(RequestError):
   code = "answer_invalid"
 
 
+class OwnerSessionRequired(RequestError):
+  """A guarded yes from a session that does not prove the owner's hand."""
+
+  code = "owner_session_required"
+
+  def __init__(self):
+    super().__init__(
+      "An app created this conversation, so approve this in your own signed-in Möbius. Nothing was sent."
+    )
+
+
 MAX_ANSWER_CHARS = 20_000
 
 
 def stage_owner_answers(
   db: Session, chat: models.Chat, items: Any, *, owner: bool, guest: bool = False,
-  files: dict[str, list[str]] | None = None,
+  owner_session: bool = False, files: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
   """Record answers to some of the chat's requests, all or none.
 
@@ -2358,10 +2482,16 @@ def stage_owner_answers(
   text or files is refused, so a reply never rides along with a grant. A participant other
   than the owner (``owner`` False) may answer only a question, and a
   shared-browser guest (``guest``, the submission's grant lineage) never
-  answers an edit mode request: it decides an installation setting. ``files``
+  answers an edit mode request, which decides an installation setting, nor an
+  approval used as the owner's own word: an app's or a GitHub action's. ``files``
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
-  secret takes none.
+  secret takes none. ``owner_session`` says the submission is the owner's own
+  signed-in shell (``deps.is_owner_typed_principal``). An app may show a
+  conversation it created in its own frame, so there a guarded pull-request
+  card takes a yes only from that shell (`OwnerSessionRequired`). It is refused
+  here, not when applied: erasing the app clears the chat's attribution, and a
+  stored yes would then pass for the owner's.
 
   Returns, per item, what the owner is reported to have answered (labels,
   text and file names, and the picked option ids as ``chosen``), in the
@@ -2385,6 +2515,10 @@ def stage_owner_answers(
   files = files or {}
   answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [])
              for row, item in zip(rows, items)]
+  if chat.created_by_app_id is not None and not owner_session and any(
+      row.spec_json.get("platform_status") and answer.get("selected") == ["0"]
+      for row, (answer, _settles) in zip(rows, answers)):
+    raise OwnerSessionRequired()
   reports = []
   for row, (answer, settles) in zip(rows, answers):
     field = (row.spec_json.get("fields") or [{}])[0]
@@ -2437,8 +2571,8 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid("a secret is entered through its own sealed form")
   if not owner and kind != QUESTION:
     raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
-  if guest and kind == EDIT_MODE:
-    raise AnswerInvalid("only the installation owner answers an edit_mode request")
+  if guest and (kind == EDIT_MODE or row.spec_json.get("app_approval") or row.spec_json.get("platform_status")):
+    raise AnswerInvalid(f"only the installation owner answers this {kind} request")
   if kind in _CHOICE_KINDS and len(selected) > 1:
     raise AnswerInvalid(f"{row.key!r}: {article(kind)} {kind} request takes exactly one option")
   if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):
@@ -2458,10 +2592,15 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
   return answer, kind not in _CHOICE_KINDS or bool(selected)
 
 
-def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
+def answers_message(reports: list[dict[str, Any]], *, owner: bool, by: dict | None = None) -> str:
   """The continuation's provider text: what was picked and what was typed,
-  apart, so typed text can never read as a choice."""
-  answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
+  apart, so typed text can never read as a choice. ``by`` names a shared
+  chat's guest who answered (chat_authors), never as the owner."""
+  from app.chat_authors import is_guest_author, name
+  if is_guest_author(by):
+    answerer = f"{name(by)}, a guest in this shared chat (not the owner),"
+  else:
+    answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
   lines = [f"{answerer} answered open requests:"]
   for report in reports:
     lines.append(f"- {report['key']} ({report['kind']}): {report['prompt']}")
@@ -2483,6 +2622,50 @@ def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
       "its request (owner_input op update)."
     )
   return "\n".join(lines)
+
+
+_WITHHELD_ANSWER = (
+  "The owner answered a request from before this project was shared. What it "
+  "asked and what they answered stay private to them, so you were given "
+  "neither: do not guess it or act on it. Say so in your visible reply and "
+  "ask them to write here whatever you need to know."
+)
+
+
+def answer_for_agent(db: Session, chat_id: str, message: dict[str, Any]) -> dict[str, Any]:
+  """An answer's continuation as the chat's agent now may read it; any other
+  message as it is.
+
+  A shared project's room gets the answers to its own turns' requests, with
+  their files; one to a request from before it (`_agent_requests`) only as
+  that it was given. The stored message stays whole for the owner and an agent
+  they trust again.
+  """
+  if message.get("continuation_reason") != "question_answer":
+    return message
+  from app.project_agent_access import room_runs
+  runs = room_runs(db, chat_id)
+  if runs is None:
+    return message
+  answers = message.get("owner_answers")
+  if not answers:  # a turn-ending card, whose answer names the turn that asked
+    own = db.query(models.ChatRun.id).filter(
+      models.ChatRun.id == message.get("source_work_id"), models.ChatRun.id.in_(runs)).first()
+    return message if own else {**message, "content": _WITHHELD_ANSWER, "attachments": []}
+  asked = [(answer.get("asked") or {}).get("id") for answer in answers]
+  known = {request_id for (request_id,) in _agent_requests(db, chat_id).filter(
+    models.OwnerInputRequest.id.in_(asked)).with_entities(models.OwnerInputRequest.id)}
+  given = [answer for answer, request_id in zip(answers, asked) if request_id in known]
+  if len(given) == len(answers):
+    return message
+  _own_text, files, listing = (message.get("content") or "").rpartition(
+    "\n\n[Files in this session:")
+  return {**message, "content": "\n\n".join(filter(None, (
+    answers_message(given, owner=not any(answer.get("by") for answer in given)) if given else "",
+    _WITHHELD_ANSWER,
+  ))) + files + (listing if files else ""), "attachments": [
+    file for file in message.get("attachments") or [] if file.get("request_id") in known
+  ]}
 
 
 # ---- Following a request from another chat ----------------------------------

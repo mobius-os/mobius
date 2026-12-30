@@ -73,6 +73,7 @@ SEND_AGENT_MESSAGE_TOOL = _CONTRACT.SEND_AGENT_MESSAGE_TOOL
 CLAIM_AGENT_WORK_TOOL = _CONTRACT.CLAIM_AGENT_WORK_TOOL
 FINISH_AGENT_WORK_TOOL = _CONTRACT.FINISH_AGENT_WORK_TOOL
 NOTIFY_OWNER_TOOL = _CONTRACT.NOTIFY_OWNER_TOOL
+REMEMBER_FOR_PROJECT_TOOL = _CONTRACT.REMEMBER_FOR_PROJECT_TOOL
 OPEN_ITEM_TOOL = _CONTRACT.OPEN_ITEM_TOOL
 OWNER_INPUT_TOOL = _CONTRACT.OWNER_INPUT_TOOL
 LIST_APPS_TOOL = _CONTRACT.LIST_APPS_TOOL
@@ -456,6 +457,7 @@ def _available_tool_names() -> tuple[str, ...]:
   return _PLATFORM_TOOLS.expected_control_tool_names(
     top_level=_offered_as_owner(),
     coordination_enabled=_run_environ().get("MOBIUS_COORDINATION_ENABLED") != "0",
+    in_project=bool(_run_environ().get(_PLATFORM_TOOLS.PROJECT_ENV)),
     app_agent_tools=_app_agent_tools(),
     app_tools_on_demand=_run_environ().get(_PLATFORM_TOOLS.APP_TOOLS_ON_DEMAND_ENV) == "1",
   )
@@ -1232,24 +1234,16 @@ def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str |
   connection = connections[provider]
   if not isinstance(connection, dict) or not connection.get("configured"):
     raise RuntimeError(f"{provider.title()} is not connected.")
-  config = capability.get("config") or {}
-  prefs = config.get("providers") if isinstance(config, dict) else None
-  pref = prefs.get(provider, {}) if isinstance(prefs, dict) else {}
-  if not isinstance(pref, dict):
-    pref = {}
-  # An explicit provider is an intentional one-off override of a pause.
-  paused = pref.get("enabled") is False if isinstance(prefs, dict) else (
-    provider == "codex" and bool(config) and config.get("enabled") is False
-  )
-  if paused and not arguments.get("provider"):
+  pref = (capability.get("helpers") or {}).get(provider) or {}
+  # An explicit provider is an intentional one-off override of the switch.
+  if pref.get("enabled") is False and not arguments.get("provider"):
     raise RuntimeError(
-      f"{provider.title()} helpers are paused in the Subagents app; pass "
+      f"{provider.title()} helpers are turned off in Settings; pass "
       "a provider explicitly if the owner asked for it."
     )
   same_provider = provider == _run_environ().get("MOBIUS_AGENT_PROVIDER")
-  legacy_model = config.get("default") if provider == "codex" and not isinstance(prefs, dict) else None
   wanted = (
-    arguments.get("model") or pref.get("default_model") or legacy_model
+    arguments.get("model") or pref.get("model")
     or (_run_environ().get("MOBIUS_AGENT_MODEL") if same_provider else None)
     or (capability.get("defaults") or {}).get(provider)
   )
@@ -1259,15 +1253,12 @@ def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str |
     if provider == "claude":
       wanted = _RETIRED_MODELS.get(wanted, wanted)
   models = (capability.get("models") or {}).get(provider) or []
-  aliases = (capability.get("aliases") or {}).get(provider) or {}
   if wanted:
     key = str(wanted).strip().lower()
     exact = [row.get("id") for row in models if str(row.get("id", "")).lower() == key]
     matches = exact or [
       row.get("id") for row in models
-      if any(key == str(value).strip().lower() for value in (
-        row.get("name"), *(aliases.get(row.get("id"), []) or [])
-      ) if value)
+      if key == str(row.get("name") or "").strip().lower()
     ]
     if len(matches) == 1:
       wanted = matches[0]
@@ -1277,7 +1268,7 @@ def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str |
       available = ", ".join(str(row.get("id")) for row in models if row.get("id"))
       raise ValueError(f"Model {wanted!r} is not in the current {provider} registry. Available: {available}.")
   effort = (
-    arguments.get("effort") or pref.get("default_effort")
+    arguments.get("effort") or pref.get("effort")
     or (_run_environ().get("MOBIUS_AGENT_EFFORT") if same_provider else None)
   )
   return provider, wanted, effort
@@ -1506,6 +1497,21 @@ def _call_notify_owner(arguments: dict[str, Any]) -> str:
   payload = {"source_id": chat_id, "target": f"/shell/?chat={chat_id}", **arguments}
   _agent_api_call("POST", "/api/notifications/send", payload)
   return f"Sent. Tapping it opens {payload['target']}."
+
+
+def _call_remember_for_project(arguments: dict[str, Any]) -> str:
+  saved = _agent_api_call("POST", "/api/agent/project-facts", {"fact": arguments["fact"]})
+  answer = (
+    "Saved for this project. Its other chats see it from their next message, "
+    "and it is filed into the project's notes overnight."
+  )
+  if saved["changed"]:
+    answer += (
+      f" What looked like a key was taken out: {saved['saved']!r}. If it was no secret "
+      "but a link, an id or a long path, write it in a project file and save a fact "
+      "that names the file."
+    )
+  return answer
 
 
 class _PageText(HTMLParser):
@@ -1993,6 +1999,7 @@ _TOOL_HANDLERS = {
   CLAIM_AGENT_WORK_TOOL: _call_claim_agent_work,
   FINISH_AGENT_WORK_TOOL: _call_finish_agent_work,
   NOTIFY_OWNER_TOOL: _call_notify_owner,
+  REMEMBER_FOR_PROJECT_TOOL: _call_remember_for_project,
   OPEN_PAGE_TOOL: _call_open_page,
   APP_SCREENSHOT_TOOL: _call_app_screenshot,
   REQUEST_DELETION_CONFIRMATION_TOOL: _call_request_deletion_confirmation,

@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react'
 import { api, setToken } from '../../api/client.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
-import { MOBIUS_LOGO_URL } from '../../lib/publicFile.js'
+import { rememberSignInReturn } from '../../lib/mobiusSignIn.js'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 import './LoginForm.css'
 
 export default function LoginForm({ onLogin, authMode = 'local' }) {
@@ -51,7 +52,7 @@ export default function LoginForm({ onLogin, authMode = 'local' }) {
   return (
     <div className="login" data-auth-surface="login">
       <div className="login__card">
-        <img src={MOBIUS_LOGO_URL} alt="Möbius" className="login__logo" />
+        <MobiusLogo alt="Möbius" className="login__logo" />
         <h1 className="login__title">Möbius</h1>
         <p className="login__tagline">Your AI. Your apps. Your server.</p>
         {expired && (
@@ -61,7 +62,11 @@ export default function LoginForm({ onLogin, authMode = 'local' }) {
           // Either/or: in mobius mode the password form is never shown. The
           // start endpoint is a plain GET that 303-redirects into the PKCE
           // flow, so a normal link is all that is needed.
-          <a className="login__btn" href={api.auth.mobius.startUrl()}>
+          <a
+            className="login__btn"
+            href={api.auth.mobius.startUrl()}
+            onClick={() => rememberSignInReturn(window.location)}
+          >
             Sign in with mobius.you
           </a>
         ) : (

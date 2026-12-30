@@ -74,10 +74,10 @@ test('People lists everyone with access: the owner, and members with no role to 
     invites: [{ id: 'i1', invitee_name: null, role: 'editor' }],
   }]])
   assert.match(markup, /aria-label="Their Möbius @handle"/)
-  assert.match(markup, /Owner<em>You<\/em>[^]*share-people__role">Owner</)
-  assert.match(markup, /Sam<\/strong><small>Joined [^<]+<\/small>[^]*share-people__role">Member</)
+  assert.match(markup, /<span>Owner<\/span><em>You<\/em>[^]*share-people__role">Owner</)
+  assert.match(markup, /Sam<\/span><\/strong><small>Joined [^<]+<\/small>[^]*share-people__role">Member</)
   assert.doesNotMatch(markup, /Role for Sam|<select/)
-  assert.match(markup, /Invite link<\/strong><small>Not joined yet[^]*Pending/)
+  assert.match(markup, /Invite link<\/span><\/strong><small>Not joined yet[^]*Pending/)
   assert.match(markup, /Other ways to share[^]*Create an invite link[^]*Send a copy[^]*Work together with GitHub/)
 })
 
@@ -142,7 +142,7 @@ test('a member gets Settings too, with what agents know and a read-only People p
   assert.match(list, row('Instructions'))
   assert.match(list, row('People'))
   assert.doesNotMatch(list, /settings-item__title">(Name|History and GitHub|Delete project)</)
-  assert.match(render(page({ project: remote, membership, section: 'people' })), /Ana · You/)
+  assert.match(render(page({ project: remote, membership, section: 'people' })), /<span>Ana<\/span><em>You<\/em>/)
 })
 
 test('People offers a link member Leave, by name, and no one else', () => {

@@ -1,11 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { QueryClient } from '@tanstack/react-query'
+import { api } from '../../api/client.js'
+import { chatListKey, chatListReads } from '../../hooks/chatListQuery.js'
 import {
   canonicalChatStamp,
   chatListCursorPosition,
   chatListPagingAfter,
   EMPTY_CHAT_LIST_SEGMENT,
+  fillAbsentRows,
   mergeChatListPage,
+  readFirstPages,
 } from '../chatListPages.js'
 
 const chat = (id, minute, extra = {}) => ({
@@ -127,6 +132,22 @@ test('a first read names stale always-shown rows outside its page for a scoped r
   assert.deepEqual(ids(rows), ['boundary', 'finished', 'pin', 'quiet'])
 })
 
+test('a shared chat claims every first read, so one missing from it is checked', () => {
+  const boundary = chat('boundary', 30)
+  const sharedElsewhere = chat('shared', 2, { shared: true })
+  const archivedShared = chat('archived-shared', 3, { shared: true, archived_at: '2026-01-01T00:00:00' })
+
+  const { unverified } = mergeChatListPage([boundary, sharedElsewhere, archivedShared], {
+    segment: 'recents',
+    after: null,
+    next: chatListCursorPosition(cursorAt(boundary)),
+    rows: [boundary],
+    alwaysShown: true,
+  })
+
+  assert.deepEqual(unverified, ['shared'])
+})
+
 test('paging advances from the deepest loaded page, and a first read never rewinds it', () => {
   let recents = chatListPagingAfter(EMPTY_CHAT_LIST_SEGMENT, { first: true, nextCursor: 'c1' })
   assert.deepEqual(recents, { depth: 1, next: 'c1', exhausted: false, loading: false, error: false })
@@ -143,4 +164,75 @@ test('paging advances from the deepest loaded page, and a first read never rewin
     first: true, nextCursor: 'c1',
   })
   assert.equal(during.loading, true, 'a first read leaves an in-flight page load alone')
+})
+
+const PAST_DEADLINE_MS = 30_001
+const callerSignal = () => new AbortController().signal
+const settled = () => new Promise(resolve => setImmediate(resolve))
+const untilAborted = ({ signal }) => new Promise((resolve, reject) => {
+  signal?.addEventListener('abort', () => reject(signal.reason))
+})
+
+test('a list read that never answers ends at its deadline and stops holding row refreshes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(api.chats, 'list', untilAborted)
+  // The list query always passes a signal of its own.
+  const read = readFirstPages({ signal: callerSignal() })
+  assert.equal(chatListReads.listReadInFlight(), true)
+  t.mock.timers.tick(PAST_DEADLINE_MS)
+  await assert.rejects(read, { name: 'TimeoutError' })
+  assert.equal(chatListReads.listReadInFlight(), false)
+})
+
+test("a list read stalled in its body still ends at the deadline and on the caller's abort", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => new Response(new ReadableStream({
+    start(body) {
+      body.enqueue(new TextEncoder().encode('[{"id":'))
+      signal.addEventListener('abort', () => body.error(signal.reason))
+    },
+  })))
+  // `timeoutMs` covers the wait for headers only, and those have arrived.
+  const abandoned = readFirstPages({ signal: callerSignal(), timeoutMs: 5_000 })
+  await settled()
+  t.mock.timers.tick(PAST_DEADLINE_MS)
+  await assert.rejects(abandoned, { name: 'TimeoutError' })
+
+  const caller = new AbortController()
+  const replaced = readFirstPages({ signal: caller.signal, timeoutMs: 5_000 })
+  await settled()
+  caller.abort()
+  await assert.rejects(replaced, { name: 'AbortError' })
+  assert.equal(chatListReads.listReadInFlight(), false)
+})
+
+test('list reads work without AbortSignal.any, which iOS has only from 17.4', async (t) => {
+  const { any } = AbortSignal
+  t.after(() => { AbortSignal.any = any })
+  AbortSignal.any = undefined
+  t.mock.method(api.chats, 'list', async () => Response.json([chat('a', 1)]))
+  const rows = await readFirstPages({ signal: callerSignal() })
+  assert.deepEqual(rows.map(row => row.id), ['a'])
+})
+
+test('an absent chat whose read never answers can be asked for again', async (t) => {
+  const deadlines = []
+  t.mock.method(AbortSignal, 'timeout', () => {
+    deadlines.push(new AbortController())
+    return deadlines.at(-1).signal
+  })
+  const reads = t.mock.method(api.chats, 'rows', (ids, options) => untilAborted(options))
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  client.setQueryData(chatListKey, [])
+
+  const abandoned = fillAbsentRows(client, ['absent'])
+  await fillAbsentRows(client, ['absent'])
+  assert.equal(reads.mock.callCount(), 1, 'one read at a time')
+  assert.equal(deadlines.length, 1, 'the read has a deadline')
+  deadlines[0].abort()
+  await abandoned
+  reads.mock.mockImplementation(async () => Response.json([chat('absent', 1)]))
+  await fillAbsentRows(client, ['absent'])
+  assert.deepEqual(client.getQueryData(chatListKey).map(row => row.id), ['absent'])
 })

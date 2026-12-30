@@ -683,7 +683,7 @@ def test_app_token_can_only_submit_bounded_work_under_its_own_child(
     "/api/delegations/capabilities", headers=child_auth,
   )
   assert capabilities.status_code == 200, capabilities.text
-  assert capabilities.json()["app_id"] == app_id
+  assert capabilities.json()["helpers"] == {}
   assert capabilities.json()["models"]["codex"][0]["id"] == "gpt-5.6-sol"
   nested = client.post("/api/delegations", json={
     **body,
@@ -3867,25 +3867,6 @@ def test_settle_gate_includes_final_stops_and_excludes_resumable_or_non_durable(
     chat_queue.TerminalDisposition.DRAINED_FOR_RESTART,
   ):
     assert excluded not in _DELEGATION_SETTLED_DISPOSITIONS
-
-
-def test_migration_adds_wake_columns_idempotently(tmp_path):
-  from sqlalchemy import create_engine, inspect as sa_inspect, text
-
-  from app.schema_migrations import _add_delegation_parent_wake
-
-  eng = create_engine(f"sqlite:///{tmp_path / 'before-wake.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE delegations (id TEXT PRIMARY KEY)"))
-    conn.execute(text("INSERT INTO delegations VALUES ('older')"))
-  _add_delegation_parent_wake(eng)
-  _add_delegation_parent_wake(eng)
-  cols = {c["name"] for c in sa_inspect(eng).get_columns("delegations")}
-  assert {"notify_parent_on_complete", "parent_woken_at"} <= cols
-  with eng.begin() as conn:
-    assert conn.execute(text(
-      "SELECT notify_parent_on_complete, parent_woken_at FROM delegations"
-    )).one() == (0, None)
 
 
 def test_helper_result_admitted_to_a_live_parent_run_no_longer_shows_waiting(db):

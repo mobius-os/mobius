@@ -23,7 +23,7 @@ test('a held Goal uses the existing expandable panel with one continuation actio
   assert.match(html, /Goal · On hold/)
   assert.match(html, /Continue this work/)
   assert.match(html, /aria-expanded="false"/)
-  assert.match(html, /chat__panel-chevron/)
+  assert.doesNotMatch(html, /chevron/)
   assert.doesNotMatch(html, /chat__handoff|role="alert"/)
   assert.equal(goalContinuationHandoff({ ...goal, resumable: false }), null)
 })
@@ -136,7 +136,7 @@ test('a Wait row is one line that stops from its own two-tap ×, while blocked d
   // Beside the composer a wait stays one line: the summary, then a compact ×
   // like the Goal's that acts only on a second tap. No labelled Stop button.
   assert.match(html, /<div class="chat__wait-line"><button[^>]+chat__wait-summary[\s\S]*?<\/button><button type="button" class="chat__row-dismiss" aria-label="Stop waiting: Deployment ready"/)
-  assert.doesNotMatch(html, /chat__wait-action|chat__wait-cancel|<dl/)
+  assert.doesNotMatch(html, /chat__wait-action|chat__wait-cancel|<dl|chevron/)
   const expanded = render(h(WaitCard, { ...props, expanded: true, wait }))
   assert.equal((expanded.match(/Stop waiting/g) || []).length, 2, 'the × label and its title, no second Stop in the details')
   assert.doesNotMatch(expanded, /chat__wait-cancel/)
@@ -171,6 +171,22 @@ test('helper, condition and resource handoffs all use the established bordered W
   }
 })
 
+test('a held resource row names the owner\'s move and links to it, on one line', async () => {
+  const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
+  const row = (kind) => render(h(WaitingChip, {
+    resourcePause: { pause: { kind: 'memory' } }, handoff: { kind }, onRevealRecovery: () => {}, onRevealQuestion: () => {},
+  }))
+  const question = row('owner_input')
+  assert.match(question, /Paused until you answer/)
+  assert.match(question, />View question</)
+  assert.doesNotMatch(question, /View recovery|Waiting for free RAM|chat__wait-meta/,
+    'a chat that needs an answer does not also say it waits for RAM, or trail words onto a second line')
+  const recovery = row('recovery')
+  assert.match(recovery, /Paused while RAM was full/)
+  assert.match(recovery, />View recovery</)
+  assert.doesNotMatch(recovery, /Waiting for free RAM|chat__wait-meta/)
+})
+
 test('one or many helpers start folded and reveal individually openable conversations', async () => {
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
   const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
@@ -188,6 +204,7 @@ test('one or many helpers start folded and reveal individually openable conversa
   const asking = row({ delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' })
   persistDisclosureOpen('parent-chat', 'foot-handoffs', false)
   assert.match(html, /class="chat__wait-card chat__helper-list"/)
+  assert.doesNotMatch(html, /chevron|chat__subagent-open"/, 'neither the summary nor a helper row carries an arrow')
   assert.equal((html.match(/chat__helper-row/g) || []).length, 1)
   // Status only: the projection has no live step or start time to tick from.
   assert.match(html, /aria-label="review-copy: Claude · Working\. Open its conversation"/)
@@ -232,7 +249,7 @@ test('dozens of helpers fold into one summary line that opens into groups', asyn
   const { persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
   persistDisclosureOpen('summary-chat', 'foot-handoffs', true)
   const open = renderWithModels(h(WaitingChip, props))
-  assert.match(open, /chat__handoffs--open/)
+  assert.match(open, /chat__handoff-list[\s\S]*chat__handoff-summary/, 'the list opens above its line')
   assert.match(open, /aria-expanded="true"/)
   assert.equal((open.match(/chat__helper-row/g) || []).length, 13)
   const order = ['>Working</p>', '>Waiting</p>'].map(label => open.indexOf(label))
@@ -247,7 +264,7 @@ test('Waiting panel preserves expanded evidence, action and Stop errors and disa
     ariaLabel: 'handoff details', onToggle: () => {}, rows: [{ label: 'Handled by', value: 'Deployment service' }],
     action: { label: 'View recovery', onClick: () => {}, disabled: true, error: 'Please try again.' },
   }))
-  assert.match(html, /chat__wait-card--expanded/)
+  assert.match(html, /chat__wait-details/)
   assert.match(html, /aria-expanded="true"/)
   assert.match(html, /Deployment service/)
   assert.match(html, /class="chat__wait-cancel" disabled=""/)
@@ -259,8 +276,7 @@ test('Waiting panel preserves expanded evidence, action and Stop errors and disa
     dismiss: { label: 'Stop follow-up', confirmLabel: 'Confirm stop follow-up', onConfirm: () => {}, disabled: true, error: 'Could not stop this follow-up.' },
   }))
   assert.match(stop, /class="chat__row-dismiss"[^>]*disabled=""/)
-  // The Stop error sits under the row, visible whether or not the details are open.
-  assert.match(stop, /aria-label="Stop follow-up"[\s\S]*View recovery[\s\S]*role="alert">Could not stop this follow-up\.[\s\S]*chat__wait-details/)
+  assert.match(stop, /role="alert">Could not stop this follow-up\.[\s\S]*aria-label="Stop follow-up"/)
 })
 
 test('settled waits remain read-only transcript records after the active Waiting block is gone', async () => {

@@ -5,7 +5,7 @@
    that is not a live copy. A member of someone else's project sees what its
    agents know, and who is in it. */
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
@@ -20,9 +20,12 @@ import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { roleAllows } from '../../lib/projectMembership.js'
 import SettingsSubhead from '../SettingsView/SettingsSubhead.jsx'
 import Button from '../ui/Button.jsx'
+import GeneralMemorySwitch from './GeneralMemorySwitch.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
+import PersonRow, { PeopleList, presenceLine } from './PersonRow.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { draftName, knowledgeQuery } from './ProjectInstructions.jsx'
+import { isNotePath } from './notes/notesModel.js'
 import '../SettingsView/settingsButtons.css'
 import '../SettingsView/SettingsView.css'
 import '../SettingsView/SettingsPage.css'
@@ -32,7 +35,7 @@ import './ProjectSettings.css'
 // and the line under its name.
 const PAGES = {
   instructions: { Icon: FileText, title: 'Instructions', copy: 'Agents always follow these.' },
-  memory: { Icon: BookOpen, title: 'Memory', copy: 'Shared notes agents add to.' },
+  memory: { Icon: BookOpen, title: 'Memory', copy: 'Notes agents add as they work here.' },
   skills: { Icon: Sparkles, title: 'Skills', copy: 'An agent uses one when its description fits the task.' },
   people: { Icon: Users, title: 'People', copy: COLLABORATOR_INTRO },
   'version-control': { Icon: GitBranch, title: 'History and GitHub', copy: 'Nothing is sent to GitHub on its own.' },
@@ -177,23 +180,14 @@ function ConfirmRow({ Icon, title, ask, sub, action, busyLabel, onConfirm }) {
   </>
 }
 
-function initials(name) { return String(name || '?').replace(/^@/, '').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
-
-// A member's read-only view of who is in the project, and (for a link
-// member) the way to leave it, which asks first.
+// A member's read-only view of who is in the project, and the way to leave it,
+// which asks first.
 function MemberPeople({ people, onLeave = null }) {
   return <>
-    {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <div className="settings-list">
-      {people.map(person => (
-        <div key={person.id} className="settings-item settings-item--icon-row">
-          <span className="settings-item__icon settings-item__icon--round" aria-hidden="true">{initials(person.display_name)}</span>
-          <span className="settings-item__body">
-            <span className="settings-item__title">{person.you ? `${person.display_name} · You` : person.display_name}</span>
-            <span className="settings-item__sub">{`${person.role === 'owner' ? 'Owner' : 'Member'}${person.online ? ' · online' : ''}`}</span>
-          </span>
-        </div>
-      ))}
-    </div>}
+    {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <PeopleList label="People with access">
+      {people.map(person => <PersonRow key={person.id} name={person.display_name} you={person.you}
+        line={presenceLine(person)} online={person.online} role={person.role === 'owner' ? 'Owner' : 'Member'} />)}
+    </PeopleList>}
     {onLeave && <Group title="Leave">
       <Row Icon={LogOut} title="Leave project" sub="You’ll need a new invitation to come back.">
         <Button variant="outline" color="danger" size="sm" className="settings__btn settings__btn--sm" onClick={onLeave}>Leave</Button>
@@ -216,12 +210,16 @@ export default function ProjectSettings({
   onSection,
   onRename = null,
   onDelete = null,
-  // A link member leaving the project (it asks first): People offers it.
+  // A member leaving the project (it asks first): People offers it.
   onLeave = null,
   // People and GitHub belong to the project's own owner, not a live copy.
   canShare = true,
   // GitHub: a contribution chat opens beside Settings.
   onOpenChat = null,
+  // Its tab is in front: what a page opens over the project closes with it.
+  shown = true,
+  // Starts a chat about one memory note; null for who cannot chat here.
+  onDiscussNote = null,
   // A member's view of someone else's project (ProjectWorkspace).
   membership = null,
 }) {
@@ -230,7 +228,14 @@ export default function ProjectSettings({
   const page = pages.includes(section) ? section : ''
   const PageIcon = PAGES[page]?.Icon
   const copy = page === 'people' && member ? `The owner decides who is in ${project.name}.` : PAGES[page]?.copy
+  const queryClient = useQueryClient()
   const knowledge = useQuery(knowledgeQuery(project.id)).data
+  // A refresh that began before the save would bring the old choice back.
+  const saveKnowledge = async value => {
+    const { queryKey } = knowledgeQuery(project.id)
+    await queryClient.cancelQueries({ queryKey, exact: true })
+    queryClient.setQueryData(queryKey, value)
+  }
   // Editors holding unsaved text, by file, with the name the question uses.
   const [unsaved, setUnsaved] = useState(() => new Map())
   const onDirtyChange = useCallback((path, name) => setUnsaved(current => {
@@ -240,11 +245,8 @@ export default function ProjectSettings({
     return next
   }), [])
   const unsavedNames = [...unsaved.values()]
-  const isUnsaved = {
-    instructions: unsavedNames.includes('Instructions'),
-    memory: unsavedNames.includes('Memory'),
-    skills: unsavedNames.some(name => name !== 'Instructions' && name !== 'Memory'),
-  }
+  const unsavedPages = new Set([...unsaved].map(([path, name]) => (
+    name === 'Memory' || isNotePath(path) ? 'memory' : name === 'Instructions' ? 'instructions' : 'skills')))
 
   // A page opens at its top with its Back in reach of the keyboard, and Back
   // returns to the row that opened it, where the list was.
@@ -264,17 +266,21 @@ export default function ProjectSettings({
   }, [page])
   const openPage = id => { listTopRef.current = scrollRef.current?.scrollTop || 0; onSection(id) }
   const [actionsNode, setActionsNode] = useState(null)
-  const row = (id, sub) => <Row data-page={id} Icon={PAGES[id].Icon} title={PAGES[id].title} sub={isUnsaved[id] ? 'Unsaved changes' : KNOWLEDGE_PAGES.includes(id) && knowledge?.review_pending ? 'Off until the owner turns it on' : sub} onClick={() => openPage(id)} />
+  const row = (id, sub) => <Row data-page={id} Icon={PAGES[id].Icon} title={PAGES[id].title} sub={unsavedPages.has(id) ? 'Unsaved changes' : KNOWLEDGE_PAGES.includes(id) && knowledge?.review_pending ? 'Off until the owner turns it on' : sub} onClick={() => openPage(id)} />
 
   return (
     <div className="project-settings">
-      <div ref={scrollRef} className="settings" tabIndex={-1}>
+      <div ref={scrollRef} className={page === 'memory' ? 'settings memory-page' : 'settings'} tabIndex={-1}>
         <div className="settings__content">
           {page ? (
             <SettingsSubhead
               title={PAGES[page].title}
               logo={<PageIcon strokeWidth={1.75} />}
-              status={copy}
+              // Only the owner's own view says whether general memory is on; the
+              // switch then says who can see the notes.
+              status={page === 'memory' && knowledge?.general_memory
+                ? <GeneralMemorySwitch key={project.id} project={project} value={knowledge.general_memory} onSaved={saveKnowledge} />
+                : page === 'memory' && (member || project.shared) ? `${copy} Everyone in this project can see them.` : copy}
               onBack={() => onSection('')}
               actions={<div ref={setActionsNode} className="project-settings__actions" />}
             />
@@ -304,6 +310,8 @@ export default function ProjectSettings({
               readOnly={member && !roleAllows(membership.role, 'editor')}
               onDirtyChange={onDirtyChange}
               view={page}
+              shown={shown}
+              onDiscuss={onDiscussNote}
               actionsNode={actionsNode}
             />
           </div>

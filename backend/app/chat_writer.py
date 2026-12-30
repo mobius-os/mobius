@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import chat_archive, models, owner_typed_messages, schemas, transcript_rows
+from app import chat_archive, chat_authors, models, owner_typed_messages, schemas, transcript_rows
 from app.chat_message_identity import assistant_message_run_id
 from app.owner_input_requests import set_pending_question_id
 from app.app_chat_scopes import ScopedStartRefused, admit_scoped_first_turn
@@ -76,6 +76,7 @@ from app.events import (
   TOOL_OUTPUT_INLINE_THRESHOLD,
   build_assistant_message,
   excerpt_tool_output,
+  blocks_have_renderable_content,
   finalize_blocks,
   question_block_key,
 )
@@ -102,7 +103,49 @@ def _replace_pending(chat: models.Chat, pending: list) -> int:
   """
   chat.pending_messages = pending
   chat.pending_revision += 1
+  _announce_queue_change_on_commit(chat)
   return chat.pending_revision
+
+
+def _announce_queue_change_on_commit(chat: models.Chat) -> None:
+  """In a chat shared with other people, each person's open view learns that
+  the queue changed once the change commits: someone else's waiting message
+  shows, and an edited or removed one changes for everyone. A chat nobody
+  else is in announces nothing; its one person's own view already shows its
+  own writes."""
+  from sqlalchemy import event
+  from sqlalchemy.orm import object_session
+  from app import chat_shares
+  db = object_session(chat)
+  if db is None:
+    return
+  with db.no_autoflush:  # a read here must not flush the write in progress
+    if not chat_shares.live_members(db, chat.id):
+      return
+  changed = db.info.setdefault("shared_queue_changed", set())
+  changed.add(chat.id)
+  if db.info.get("shared_queue_listening"):
+    return
+  db.info["shared_queue_listening"] = True
+
+  def announce(session):
+    for chat_id in session.info.pop("shared_queue_changed", set()):
+      try:
+        from app.broadcast import get_system_broadcast
+        # The event every view of a chat (shell, embedded, relayed) already
+        # answers by re-reading the runtime, which carries the queue.
+        get_system_broadcast().publish({
+          "type": "chat_wait_changed", "chatId": chat_id, "chat_id": chat_id,
+          "source": "queue",
+        })
+      except Exception:  # noqa: BLE001 - a notification never undoes a commit
+        log.debug("queue change announcement failed", exc_info=True)
+
+  def forget(session):
+    session.info.pop("shared_queue_changed", None)
+
+  event.listen(db, "after_commit", announce)
+  event.listen(db, "after_rollback", forget)
 
 # Child of `moebius.chat` (NOT a sibling `moebius.chat_writer`) so the actor's
 # records PROPAGATE to the RotatingFileHandler that `chat_logging.get_logger`
@@ -450,6 +493,9 @@ class PrepareChatStop(_Command):
   actor: str | None = None
   actor_id: str | None = None
   source_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+  # A shared chat's guest interrupts the turn running now and nothing else:
+  # a linked activation (the Goal's next step) is left as it is.
+  keep_activations: bool = False
 
 
 @dataclass(frozen=True)
@@ -782,6 +828,9 @@ class StartTurn(_Command):
   # (deps.is_owner_typed_principal): the writer stamps the stored message as
   # citable provenance (owner_typed_messages). None for every other sender.
   owner_typed_by: int | None = None
+  # Who sent it, from the authenticated session (chat_authors.author_for):
+  # the writer stamps it as ``_author`` and strips any a caller supplied.
+  author: dict | None = None
   resume_goal_id: str | None = None
   resume_goal_revision: int | None = None
   # (app_id, scope) when POST /api/app-chats/start sent this turn: see
@@ -905,15 +954,14 @@ def recover_start_continuation(
     if not expected_control:
       return None
     from app.continuations import continuation_protocol_source, undelivered_input
+    carried = undelivered_input(db, chat, db.get(models.ChatRun, supersedes_run_token))
     source = continuation_protocol_source(
       reason=reason,
       control_id=continuation_id,
       run_token=physical.id,
       source_work_id=control.get("source_work_id"),
       goal_id=control.get("goal_id"),
-      undelivered=undelivered_input(
-        db, chat, db.get(models.ChatRun, supersedes_run_token),
-      ),
+      undelivered=carried,
     )
     messages = transcript_rows.read_all(db, chat)
     for key in ("viewport", "timezone"):
@@ -931,6 +979,7 @@ def recover_start_continuation(
       ]
       history.append(schemas.ChatMessage(
         role="user", content=source["content"],
+        cid=cid_of(carried[0]) if carried else None,
       ))
     except Exception:
       return None
@@ -1061,6 +1110,8 @@ class AppendPending(_Command):
   owner_input: bool = False
   # As on StartTurn: the owner's id for a message they typed themselves.
   owner_typed_by: int | None = None
+  # As on StartTurn: who sent it (chat_authors).
+  author: dict | None = None
   front: bool = False
   require_answer_match: bool = False
   restore_archived: bool = False
@@ -1070,6 +1121,9 @@ class AppendPending(_Command):
   # recorded in the same commit that queues this continuation.
   owner_answers: list | None = None
   answer_site_run_id: str | None = None
+  # The answers come from the owner's own signed-in shell
+  # (deps.is_owner_typed_principal); never stamps the carrier as typed words.
+  owner_session: bool = False
 
 
 @dataclass
@@ -1094,16 +1148,15 @@ class AppendSteeredUserMessage(_Command):
   continuation as a fresh assistant rather than merging it into the
   pre-steer text. The `ts` is made unique against both the transcript and
   the pending queue so it can't collide with a sibling message's React key.
-  Returns `{"stored", "stored_messages", "pending"}` — the last stored
-  message for legacy callers, every stored message with final unique ts, and
-  the remaining pending queue after any consumed queued messages are removed.
+  Returns `{"stored_messages", "pending", "pending_revision"}` — every stored
+  message with final unique ts, and the remaining pending queue after any
+  consumed queued messages are removed.
   """
 
   chat_id: str = ""
   run_token: str = ""
   # Placement only; the steer command intentionally keeps run_token empty.
   reply_segment_id: str | None = None
-  user_msg: dict = field(default_factory=dict)
   user_msgs: list[dict] = field(default_factory=list)
   consume_pending_cids: list[str] = field(default_factory=list)
   active_model: str | None = None
@@ -1183,6 +1236,8 @@ class CancelPending(_Command):
   chat_id: str = ""
   run_token: str = ""
   cid: str = ""
+  # Who asks; a guest may cancel only their own row (`refused` otherwise).
+  author: dict | None = None
 
 
 @dataclass
@@ -1218,6 +1273,8 @@ class UpdatePending(_Command):
   owner_input: bool = False
   # As on StartTurn: the owner's id when they typed the new words themselves.
   owner_typed_by: int | None = None
+  # As on StartTurn: who wrote the new words; the latest editor is the author.
+  author: dict | None = None
   # The guest grant a browser guest's own send would stamp; a non-owner may
   # only rewrite a row carrying exactly this grant (None: no guest's row).
   browser_grant_id: str | None = None
@@ -1465,10 +1522,20 @@ class PrepareRestartIntents(_Command):
   in-process token owner, commits every accepted stamp in one transaction, and
   returns only the accepted pairs. Invalid/stale pairs are ordinary skips so
   one turn finishing during preparation cannot block the other live turns.
+
+  ``starting_chat_ids`` are chats whose turn has no attached provider, so the
+  process cannot name its run and has fenced it from sending its prompt. The
+  actor stamps the chat's latest running row; a chat without one (not committed
+  yet, or already stopped) is skipped. A row that had crossed the provider-entry
+  boundary without any output is moved back before it, because its input never
+  arrived: the continuation must carry that input. A row with output is an
+  older attempt that did run, and keeps its record. A prompt already on its
+  way to Codex at that moment may arrive twice, which beats losing it.
   """
 
   restart_nonce: str = ""
   runs: list[dict[str, str]] = field(default_factory=list)
+  starting_chat_ids: list[str] = field(default_factory=list)
   previous_restart_nonce: str = ""
 
 
@@ -2186,8 +2253,11 @@ class ChatWriterActor:
           # serving.  For a coalesced `_SnapshotReady`, `cmd.ack` is the
           # marker's None ack — the ack a caller awaits is the popped
           # snapshot's (`_inflight_ack`), so fail that too.
+          from app.chat_shares import AccessEnded
           from app.owner_input_requests import RequestChanged
-          if isinstance(exc, ScopedStartRefused):
+          if isinstance(exc, AccessEnded):
+            log.info("chat writer refused %s: the guest's access ended", type(cmd).__name__)
+          elif isinstance(exc, ScopedStartRefused):
             # An expected outcome the caller maps, not a writer failure.
             log.info("chat writer refused a scoped start: %s", exc)
           elif isinstance(exc, CommitDropped):
@@ -3867,6 +3937,11 @@ class ChatWriterActor:
       # provider again.
       for row in existing:
         if row.get("role") == "user" and cid_of(row) == incoming_cid:
+          if not chat_authors.retry_of(row, cmd.author):
+            if chat_authors.is_guest_author(cmd.author):
+              db.rollback()
+              raise _PersistFailed("StartTurn: that message id belongs to someone else")
+            continue
           return {
             "duplicate": True,
             "duplicate_location": "transcript",
@@ -3878,6 +3953,11 @@ class ChatWriterActor:
       # gate keeps that path from turning a queued retry into a second run.
       for row in pending:
         if cid_of(row) == incoming_cid:
+          if not chat_authors.retry_of(row, cmd.author):
+            if chat_authors.is_guest_author(cmd.author):
+              db.rollback()
+              raise _PersistFailed("StartTurn: that message id belongs to someone else")
+            continue
           return {
             "duplicate": True,
             "duplicate_location": "pending",
@@ -3966,29 +4046,36 @@ class ChatWriterActor:
       for m in existing
     ]
     provider_source = cmd.user_msg
+    carried: list[dict] = []
     if resuming:
       from app.continuations import continuation_protocol_source, undelivered_input
+      carried = undelivered_input(db, chat, prior)
       provider_source = continuation_protocol_source(
         reason="manual",
         control_id=incoming_cid or cmd.run_token,
         run_token=cmd.run_token,
         goal_id=prior.goal_id if prior is not None else None,
-        undelivered=undelivered_input(db, chat, prior),
+        undelivered=carried,
       )
       # Explicit null keeps an unrelated reply's recovery goal-less.
       provider_source["goal_id"] = prior.goal_id if prior is not None else None
     history.append(schemas.ChatMessage(
       role=provider_source.get("role", "user"),
       content=provider_source.get("content", "") or "",
+      cid=cid_of(carried[0]) if carried else None,
     ))
     # Same monotonic-display-ts guarantee as every other append path: the
     # client's batch insert/dedup still key ORDERING on ts, so a same-ms
     # collision with the last transcript row must bump, never collide
     # (identity is the cid and is untouched by the bump).
     if not resuming:
-      # Only this writer stamps owner-typed provenance, never message data.
+      # Only this writer stamps provenance, never message data.
+      _stamp_sender(cmd.user_msg, cmd)
       ensure_user_cid(cmd.user_msg)
       owner_typed_messages.stamp(cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
+      chat_authors.stamp(cmd.user_msg, cmd.author)
+      # The provider's copy names its sender (chat_authors.for_agent).
+      history[-1].content = chat_authors.for_agent(cmd.user_msg) or history[-1].content
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
       history[-1].cid = cid_of(cmd.user_msg)
@@ -4009,7 +4096,8 @@ class ChatWriterActor:
       "ts": next_message_ts(existing + pending),
     }
     chat.active_assistant_message_id = cmd.run_token
-    if not resuming and len(existing) == 1:
+    # A guest's words never name the owner's chat (as `first_user_message_title`).
+    if not resuming and len(existing) == 1 and not chat_authors.is_guest(cmd.user_msg):
       _name_chat_from_first_message(chat, cmd.title_source)
     started_at = datetime.now(UTC)
     chat.updated_at = datetime.now(UTC)
@@ -4058,6 +4146,10 @@ class ChatWriterActor:
       goal_objective=goal_objective,
       goal_id=goal_id,
       owner_input_at=started_at if cmd.owner_input else None,
+      started_by_guests=(
+        not resuming and goal_id is None and grant_id is None and cmd.initiated_by_app_id is None
+        and chat_authors.started_by_guests([cmd.user_msg])
+      ),
       continuation_json=(
         continuation_control_envelope(
           reason="manual",
@@ -4075,6 +4167,7 @@ class ChatWriterActor:
       self._remember_admitted_owner_model_use(
         db, (coerce_agent_settings(chat.agent_settings_json) or {}).get("model"),
       )
+    _require_guest_access(db, chat, cmd.author)
     if not _commit_or_rollback(db):
       raise _PersistFailed("StartTurn did not persist")
     if goal_id is not None:
@@ -4323,15 +4416,17 @@ class ChatWriterActor:
             "StartContinuation: continuation cid exists without its ChatRun"
           )
 
+    carried: list[dict] = []
     if control_only:
       from app.continuations import continuation_protocol_source, undelivered_input
+      carried = undelivered_input(db, chat, superseded)
       source = continuation_protocol_source(
         reason=cmd.reason,
         control_id=cmd.cid,
         run_token=cmd.run_token,
         source_work_id=cmd.source_work_id,
         goal_id=superseded.goal_id if superseded is not None else None,
-        undelivered=undelivered_input(db, chat, superseded),
+        undelivered=carried,
       )
       source["goal_id"] = superseded.goal_id if superseded is not None else None
       source["ts"] = next_message_ts(existing + pending)
@@ -4429,7 +4524,7 @@ class ChatWriterActor:
       ]
       history.append(schemas.ChatMessage(
         role="user", content=agent_message.get("content", "") or "",
-        cid=cid_of(stored_rows[0]) if stored_rows else None,
+        cid=next((cid_of(row) for row in stored_rows or carried), None),
       ))
     except Exception as exc:
       raise _PersistFailed(
@@ -5036,11 +5131,11 @@ class ChatWriterActor:
       raise RestartCardActionConflict(str(exc)) from exc
     now = now_naive_utc()
     wait.action_approved_at = now
+    site = requests.validated_answer_site(db, chat, cmd.answer_site_run_id)
+    recorded_in = (requests.press_record_cid(db, chat, row.id)
+                   or requests.stage_press_record(db, chat, row, wait, site))
     if not requests.stage_answered(
-      db, row, requests.press_answer(
-        requests.press_record_cid(db, chat, row.id),
-        block_run_id=requests.validated_answer_site(db, chat, cmd.answer_site_run_id)),
-      revision=cmd.revision,
+      db, row, requests.press_answer(recorded_in, block_run_id=site), revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
       raise RestartCardStateChanged("Restart request: changed while it was pressed")
@@ -5143,25 +5238,17 @@ class ChatWriterActor:
     }:
       raise _PersistFailed("AppendPending: dependency result is no longer receivable")
     new_msg = dict(cmd.user_msg)
-    # Only the authenticated route may supply this provenance, never message data.
-    new_msg.pop("_browser_grant_id", None)
     _require_browser_grant(db, cmd.browser_grant_id)
-    if cmd.browser_grant_id is not None:
-      new_msg["_browser_grant_id"] = cmd.browser_grant_id
+    _stamp_sender(new_msg, cmd)
     new_msg.pop("_owner_input_at", None)
-    new_msg.pop("_agent_input", None)
     _stamp_past_owner_requests(db, cmd.chat_id, new_msg, cmd.owner_input)
     if cmd.owner_input:
       new_msg["_owner_input_at"] = datetime.now(UTC).isoformat()
-    elif (cmd.initiated_by_app_id is None and cmd.browser_grant_id is None
-          and not new_msg.get("hidden")):
-      # A visible row neither the owner, an app nor a guest sent: an agent's.
-      # Stop drops it, and it never releases the owner's held rows.
-      new_msg["_agent_input"] = True
     ensure_user_cid(new_msg)
     # Only this writer stamps owner-typed provenance, never message data; an
     # agent-queued row (`_agent_input`) is never stamped.
     owner_typed_messages.stamp(cmd.chat_id, new_msg, cmd.owner_typed_by)
+    chat_authors.stamp(new_msg, cmd.author)
     incoming_cid = new_msg.get("cid")
     existing_message = None
     if incoming_cid is not None:
@@ -5173,6 +5260,14 @@ class ChatWriterActor:
         seq = transcript_rows.client_message_seq(db, chat, incoming_cid)
         if seq is not None:
           existing_message = transcript_rows.at(db, chat, seq)
+      # A cid repeat is a retry only from the same sender (`retry_of`). A
+      # guest whose id names someone else's row is refused; anyone else's row
+      # is never dropped because a guest's row holds its id.
+      if existing_message is not None and not chat_authors.retry_of(existing_message, cmd.author):
+        if chat_authors.is_guest_author(cmd.author):
+          db.rollback()
+          raise _PersistFailed("AppendPending: that message id belongs to someone else")
+        existing_message = None
 
     edit_mode_turned_on = False
     if cmd.owner_answers is not None:
@@ -5237,6 +5332,7 @@ class ChatWriterActor:
     chat_archive.restore_on_accepted_input(
       chat, cmd.restore_archived, typed=not applied and is_owner_typed(new_msg),
     )
+    _require_guest_access(db, chat, cmd.author)
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendPending did not persist")
     if edit_mode_turned_on:
@@ -5266,8 +5362,6 @@ class ChatWriterActor:
         "AppendSteeredUserMessage: chat not found or deleted"
       )
     raw_user_msgs = list(cmd.user_msgs or [])
-    if not raw_user_msgs and cmd.user_msg:
-      raw_user_msgs = [cmd.user_msg]
     if not raw_user_msgs:
       raise _PersistFailed("AppendSteeredUserMessage had no user messages")
 
@@ -5310,7 +5404,6 @@ class ChatWriterActor:
       new_msg = dict(raw_msg)
       new_msg.pop("_owner_authored", None)
       new_msg.pop("_owner_input_at", None)
-      new_msg.pop("_agent_input", None)
       # Framed when it was steered; a later turn did not start with it.
       new_msg.pop("_past_request_card", None)
       new_msg.pop("held", None)
@@ -5326,7 +5419,12 @@ class ChatWriterActor:
         # bodies (or every row's metadata) to deduplicate one steer.
         # Rows store cid_of(body), so a cid-less legacy row's derived
         # legacy-<ts> identity matches here too.
-        if transcript_rows.client_message_seq(db, chat, key) is not None:
+        seq = transcript_rows.client_message_seq(db, chat, key)
+        # Only the same sender's earlier row makes this a re-delivery: a
+        # row is never dropped because a guest's row holds its id.
+        if seq is not None and chat_authors.retry_of(
+          transcript_rows.at(db, chat, seq), chat_authors.of(new_msg),
+        ):
           seen_cids.add(key)
       if key is not None and key in seen_cids:
         log.warning(
@@ -5346,6 +5444,13 @@ class ChatWriterActor:
       cmd.chat_id, cmd.reply_segment_id, stored_messages,
     )
     transcript_rows.append_many(db, chat, stored_messages)
+    if any(not chat_authors.is_guest(row) for row in stored_messages):
+      # The turn now carries someone else's words, so it stops being one a
+      # guest's Stop may end (`chat.guest_may_stop`).
+      from app.run_state import latest_run
+      run = latest_run(db, cmd.chat_id)
+      if run is not None and run.started_by_guests:
+        run.started_by_guests = False
     # The cut, not the fast-forwarding POST, owns delivery. Prefer the current
     # durable row's provenance. Stop may have removed it after the route's
     # queue selection but before this deferred cut: only for a selected cid
@@ -5395,7 +5500,6 @@ class ChatWriterActor:
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendSteeredUserMessage did not persist")
     return {
-      "stored": stored_messages[-1] if stored_messages else None,
       "stored_messages": stored_messages,
       "pending": list(chat.pending_messages or []),
       "pending_revision": chat.pending_revision,
@@ -5840,12 +5944,22 @@ class ChatWriterActor:
     pending = examined
     rejected = [row for row in pending if row.get("delivery_status") == "rejected"]
     from app.chat_waits import wait_result_message_blocker
+    from app.continuations import DELEGATION_RESULT_MESSAGE_KIND
     from app.goal_dependencies import dependency_result_message_blocker
+    from app.project_agent_access import holds_background_results
+    # Like a Wait's, a helper's queued result leaves the queue of a chat that
+    # now runs in a shared project's room; it stays owed on its own row.
+    held_results = holds_background_results(db, cmd.chat_id)
+    from app.agent_coordination import without_carriers_kept_from_room
+    from app.chat_shares import may_still_run
     runnable = [
-      row for row in pending
+      row for row in without_carriers_kept_from_room(db, cmd.chat_id, pending)
       if row.get("delivery_status") != "rejected"
+      if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)
       if not dependency_result_message_blocker(db, cmd.chat_id, row)
+      # A removed guest's row never runs, even before `drop_queued` takes it.
+      if may_still_run(db, chat, row)
       if not goal_clear_requested(str(row.get("content") or ""))
       and not is_retired_goal_handoff(row)
     ]
@@ -5991,7 +6105,11 @@ class ChatWriterActor:
     # Restart recovery can route the first send through PromotePending instead
     # of StartTurn, but both paths share the same naming precedence.
     if not existing and stored_messages:
-      _name_chat_from_first_message(chat, agent_pending.get("content", ""))
+      # Named from the words as typed, not their sender envelope, and from
+      # the first row that is not a guest's: a guest never names the chat.
+      namer = next((row for row in promoted_group if not chat_authors.is_guest(row)), None)
+      if namer is not None:
+        _name_chat_from_first_message(chat, str(namer.get("content") or ""))
       chat.activity_at = datetime.now(UTC)
     # The prior turn finished (the queue had more) and hands off to this
     # continuation. Close its run record and open the continuation's in the
@@ -6051,6 +6169,10 @@ class ChatWriterActor:
       owner_input_at=owner_input_at,
       goal_objective=goal_objective,
       goal_id=goal_id,
+      started_by_guests=(
+        goal_id is None and grant_id is None and initiated_by_app_id is None
+        and owner_input_at is None and chat_authors.started_by_guests(promoted_group)
+      ),
     )
     # This group's own provenance, not the POST that happened to wake a stale
     # queue, decides whether it records owner use. Freeze the resolved model
@@ -6317,6 +6439,8 @@ class ChatWriterActor:
     if chat is None:
       raise _PersistFailed("CancelPending: chat not found")
     pending = list(chat.pending_messages or [])
+    if any(cid_of(m) == cmd.cid and not chat_authors.may_change_queued(m, cmd.author) for m in pending):
+      return {"pending": pending, "pending_revision": chat.pending_revision, "refused": True}
     remaining = [m for m in pending if cid_of(m) != cmd.cid]
     revision = chat.pending_revision
     if len(remaining) != len(pending):
@@ -6354,10 +6478,11 @@ class ChatWriterActor:
     next_pending = []
     for message in pending:
       if not updated and cid_of(message) == cmd.cid:
-        if not cmd.owner_input and (
+        if (not cmd.owner_input and (
           message.get("held")
           or message.get("_browser_grant_id") != cmd.browser_grant_id
-        ):
+          or not chat_authors.may_change_queued(message, cmd.author)
+        )) or not chat_authors.may_edit_queued(message, cmd.author):
           return {
             "updated": False, "refused": True, "pending": pending,
             "pending_revision": chat.pending_revision,
@@ -6384,10 +6509,12 @@ class ChatWriterActor:
             replacement.pop("_owner_input_at", None)
             if (replacement.get("_initiated_by_app_id") is None
                 and replacement.get("_browser_grant_id") is None
-                and not replacement.get("hidden")):
+                and not replacement.get("hidden")
+                and not _from_chat_guest(cmd.author)):
               replacement["_agent_input"] = True
           # Owner-typed only when the owner typed both the queued text and the edit.
           owner_typed_messages.restamp_edit(cmd.chat_id, message, replacement, cmd.owner_typed_by)
+          chat_authors.stamp(replacement, cmd.author)
           next_pending.append(replacement)
           changed = True
       else:
@@ -6442,7 +6569,9 @@ class ChatWriterActor:
         if (message.get("kind") != DELEGATION_RESULT_MESSAGE_KIND
             and not is_retired_goal_handoff(message)):
           kept.append(message)
-      elif is_owner_typed(message):
+      elif is_owner_typed(message) or chat_authors.is_guest(message):
+        # A shared chat's guest is a person: their row waits too, but it is
+        # never the owner's input (continuations.release_holds).
         kept.append({**message, "held": True})
       # An app's request or a browser guest's message goes with the Stop.
     held = sum(1 for message in kept if message.get("held"))
@@ -6483,6 +6612,9 @@ class ChatWriterActor:
       # A caller-supplied transcript cannot revive a dropped owner-typed row.
       cmd.messages = owner_typed_messages.keep_only_stored_stamps(
         transcript_rows.iterate(db, chat), cmd.messages)
+      # Nor attribute words to anyone (chat_authors).
+      cmd.messages = chat_authors.keep_only_stored_authors(
+        transcript_rows.iterate(db, chat), cmd.messages)
       stage_replace_decisions(db, chat, cmd.messages, _tail_open_question_id(cmd.messages))
       transcript_rows.replace_all(db, chat, cmd.messages)
       chat.live_assistant = None
@@ -6521,7 +6653,7 @@ class ChatWriterActor:
     if latest is not None and latest.status == "running":
       # A server that is killed before this turn settles must not continue it.
       latest.restart_nonce = None
-    count = _cancel_activation_owners(db, chat)
+    count = 0 if cmd.keep_activations else _cancel_activation_owners(db, chat)
     if not _commit_or_rollback(db):
       raise _PersistFailed("PrepareChatStop did not persist")
     _publish_goal_runtime_changed(db, cmd.chat_id)
@@ -6651,7 +6783,7 @@ class ChatWriterActor:
     should_retire_surface = not cmd.run_token or (run_changed and touches_chat)
     if should_retire_surface:
       from app.models import Chat, ProjectWorkClaim
-      from app.project_activity import append_project_change
+      from app.project_activity import PROJECT_AGENT, append_project_change
 
       chat = db.query(Chat).filter(Chat.id == cmd.chat_id).first()
       if cmd.terminal_status == "stopped":
@@ -6712,6 +6844,19 @@ class ChatWriterActor:
         if chat.active_assistant_message_id is not None:
           chat.active_assistant_message_id = None
           changed = True
+      # Finalize writes no reply when there is nothing to show (a Stop during a
+      # compaction that opened the turn), so nothing else retires the snapshot
+      # and it would read as an empty reply.
+      live = chat.live_assistant if chat is not None else None
+      if (
+        isinstance(live, dict)
+        and live.get("blocks")
+        and not blocks_have_renderable_content(live["blocks"])
+        and (not cmd.run_token
+             or assistant_message_run_id(live.get("id")) == cmd.run_token)
+      ):
+        chat.live_assistant = None
+        changed = True
       if (
         chat is not None
         and chat.project_id is not None
@@ -6735,7 +6880,7 @@ class ChatWriterActor:
           prior_path=None,
           revision=None,
           actor_key=f"agent:{chat.id}",
-          display_name=chat.title or "Project agent",
+          display_name=PROJECT_AGENT,
         )
         changed = True
     if (
@@ -7046,7 +7191,15 @@ class ChatWriterActor:
     accepted: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     changed = False
-    for item in cmd.runs:
+    starting = {
+      run.id: run for run in db.query(ChatRun).filter(
+        ChatRun.chat_id.in_(cmd.starting_chat_ids),
+        ChatRun.status == "running",
+      )
+    } if cmd.starting_chat_ids else {}
+    for item in [*cmd.runs, *(
+      {"chat_id": run.chat_id, "run_token": run.id} for run in starting.values()
+    )]:
       chat_id = str(item.get("chat_id") or "")
       run_token = str(item.get("run_token") or "")
       key = (chat_id, run_token)
@@ -7070,6 +7223,16 @@ class ChatWriterActor:
         continue
       if run.restart_nonce != cmd.restart_nonce:
         run.restart_nonce = cmd.restart_nonce
+        changed = True
+      live = chat.live_assistant or {}
+      if (
+        run_token in starting and run.provider_execution_admitted
+        and live.get("id") == run_token and not live.get("blocks")
+      ):
+        run.provider_execution_admitted = False
+        run.admitted_wait_results_json = []
+        run.admitted_dependency_results_json = []
+        run.peer_message_delivery_pending = False
         changed = True
       accepted.append({"chat_id": chat_id, "run_token": run_token})
 
@@ -7744,6 +7907,29 @@ def _ensure_unique_ts(new_msg: dict, others: list) -> None:
     new_msg["ts"] = max_ts + 1
 
 
+def _from_chat_guest(author: dict | None) -> bool:
+  """Whether the route found this send to be a shared chat's guest: a person,
+  so never an agent's row, yet never the owner's input (chat_authors)."""
+  return isinstance(author, dict) and author.get("role") == "guest"
+
+
+def _stamp_sender(message: dict, cmd: StartTurn | AppendPending) -> None:
+  """Mark a shared browser's row and an agent's row, replacing any mark the
+  message itself carried: only the authenticated route says who sent it.
+
+  An agent's row is a visible one that neither the owner, an app, a browser
+  guest nor a shared chat's guest sent. While queued, Stop drops it and it
+  never releases the owner's held rows; saved, it keeps the mark, so a shared
+  chat never shows its words as the owner's."""
+  message.pop("_browser_grant_id", None)
+  message.pop("_agent_input", None)
+  if cmd.browser_grant_id is not None:
+    message["_browser_grant_id"] = cmd.browser_grant_id
+  elif (not cmd.owner_input and cmd.initiated_by_app_id is None
+        and not message.get("hidden") and not _from_chat_guest(cmd.author)):
+    message["_agent_input"] = True
+
+
 def _combine_pending_messages(pending: list[dict]) -> dict:
   """Return the provider-facing user message for pending follow-ups.
 
@@ -7767,7 +7953,8 @@ def _combine_pending_messages(pending: list[dict]) -> dict:
     if content:
       if not isinstance(content, str):
         raise _PersistFailed("PromotePending: malformed queue content")
-      contents.append(content)
+      # Each person's row keeps its own sender envelope in the batch.
+      contents.append(chat_authors.for_agent(msg))
     for att in msg.get("attachments") or []:
       key = (
         att.get("name") or att.get("filename") or "",
@@ -7783,6 +7970,13 @@ def _combine_pending_messages(pending: list[dict]) -> dict:
     **first,
     "role": "user",
     "content": "\n".join(contents),
+    # Commands are read from the owner's own words, never from envelopes or
+    # a guest's rows (chat_authors.command_text). Private: never stored.
+    chat_authors.COMMAND_TEXT: "\n".join(
+      msg["content"] for msg in pending
+      if isinstance(msg.get("content"), str) and msg.get("content")
+      and not chat_authors.is_guest(msg)
+    ),
     "ts": first.get("ts"),
     "_consumed_cids": [
       cid_of(msg) for msg in pending if cid_of(msg) is not None
@@ -7795,8 +7989,10 @@ def _combine_pending_messages(pending: list[dict]) -> dict:
   # unfinished Goal merely because the owner added useful context while the
   # provider was parked.
   from app.continuations import is_continuation_message
+  # A guest's row is never a controller continuation (guest_requests).
   continuation = next(
-    (msg for msg in reversed(pending) if is_continuation_message(msg)),
+    (msg for msg in reversed(pending)
+     if is_continuation_message(msg) and not chat_authors.is_guest(msg)),
     None,
   )
   if continuation is not None:
@@ -7834,7 +8030,6 @@ def _pending_messages_for_transcript(
     # owner-steer marker; strip it so it never reaches the transcript.
     msg.pop("_owner_authored", None)
     msg.pop("_owner_input_at", None)
-    msg.pop("_agent_input", None)
     msg.pop("held", None)
     # Preserve an explicit cid, or stamp the legacy fallback before changing
     # ts so queue identity stays byte-identical across promotion.
@@ -7893,21 +8088,27 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
   answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input,
-    guest=cmd.browser_grant_id is not None, files=files,
+    guest=cmd.browser_grant_id is not None, owner_session=cmd.owner_session, files=files,
   )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
   # Each answer keeps what it answered, so the transcript can show the
   # block where it was asked; the history row names a participant other
   # than the owner as such.
+  guest = cmd.author if chat_authors.is_guest_author(cmd.author) else None
   answers = [{**report, "asked": shown[row.id],
-              **({} if cmd.owner_input else {"by": "participant"})}
+              **({} if cmd.owner_input else {"by": "participant"}),
+              **({"author": guest.get("handle")} if guest else {})}
              for report, row in zip(reports, rows)]
+  if guest:
+    # Who answered, kept on the carrier (not an `_author` stamp: a carrier is
+    # not a person's row) so history and exports can name them.
+    new_msg["_answered_by"] = dict(guest)
   # The rest of that block, still open: kept folded under the answers.
   unanswered = [entry for request_id, entry in shown.items()
                 if request_id not in {row.id for row in rows}]
   owner_record(answer_site, answers=answers, unanswered=unanswered, rows=rows, into=new_msg,
                content="\n\n".join(part for part in (
-                 answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
+                 answers_message(reports, owner=cmd.owner_input, by=cmd.author), new_msg.get("content"),
                ) if part))
   return turns_on_edit_mode(reports)
 
@@ -7947,6 +8148,18 @@ def _require_browser_grant(db, grant_id: str | None) -> None:
     raise _PersistFailed("Invalid browser grant lineage") from exc
   if not is_live(db, browser, db.query(models.Owner.id).scalar()):
     raise _PersistFailed("Browser grant is no longer active")
+
+
+def _require_guest_access(db, chat: models.Chat, author: dict | None) -> None:
+  """Refuse a shared chat's guest whose access ended after the route let their
+  request in. Called last before the commit that accepts their message."""
+  if not _from_chat_guest(author):
+    return
+  from app.chat_shares import AccessEnded, guest_may_enter
+  db.flush()  # Takes the write lock, so no removal lands before the commit.
+  db.expire_all()
+  if not guest_may_enter(db, chat, author["member"]):
+    raise AccessEnded()
 
 
 def _root_browser_lineage(db, root_run_id: str) -> str | None:

@@ -217,6 +217,41 @@ test('context compaction survives live promotion as its own block', () => {
   }, [item, { type: 'text', content: 'continued' }]), true)
 })
 
+test('a marker for steps only the owner is sent survives promotion and matches its saved copy', () => {
+  const items = [{ type: 'work' }, { type: 'text', content: 'Here it is.' }, { type: 'work', minor: true }]
+  assert.deepEqual(streamItemsToAssistantPayload(items).blocks, items)
+  assert.equal(assistantStreamCoversMessage({ role: 'assistant', blocks: items.slice(0, 1) }, items), true)
+  assert.equal(messageCoversAssistantStream({ role: 'assistant', blocks: items }, items), true)
+  // Nothing but the marker on both sides still names one reply, not two.
+  assert.notDeepEqual(chooseActiveAssistantSurface({ role: 'assistant', blocks: items.slice(0, 1) }, items.slice(0, 1)),
+    { hideMessage: false, suppressStream: false })
+})
+
+test('a compaction the end of its reply cut off leaves no marker', () => {
+  const running = { type: 'context_compaction', provider: 'claude', status: 'running' }
+  const pause = { type: 'error', message: 'Paused for a platform update.' }
+  const text = { type: 'text', content: 'Carrying on.' }
+  const kept = items => promoteAssistantStream([], { items })[0].blocks.map(block => block.type)
+  assert.deepEqual(kept([running, pause]), ['error'])
+  assert.deepEqual(kept([text, running]), ['text'])
+  assert.deepEqual(kept([running, text]), ['context_compaction', 'text'], 'later work proves it ended')
+  assert.deepEqual(kept([{ ...running, status: undefined }, pause]), ['context_compaction', 'error'])
+  assert.equal(streamItemsHaveRenderableContent([running]), false)
+})
+
+test('a reply that held only a cut-off compaction leaves no row', () => {
+  const items = [{ type: 'context_compaction', provider: 'claude', status: 'running' }]
+  const asked = { role: 'user', ts: 1, content: 'Go on.' }
+  const later = { role: 'user', ts: 9, content: 'Later.' }
+  const saved = { role: 'assistant', id: 'run-1', ts: 2, blocks: items }
+  assert.deepEqual(promoteAssistantStream([asked], { items, assistantMessageId: 'run-1' }), [asked])
+  assert.deepEqual(promoteAssistantStream([asked, saved], { items, assistantMessageId: 'run-1' }), [asked])
+  const next = { role: 'user', ts: 5, content: 'Next.' }
+  assert.deepEqual(promoteAssistantStreamWithFollowingMessages([asked, saved, later], {
+    items, assistantMessageId: 'run-1', followingMessages: [next],
+  }), [asked, next, later])
+})
+
 test('source switch preserves the active answer block key namespace', () => {
   const dbBlocks = [
     { type: 'text', content: 'Inspecting' },

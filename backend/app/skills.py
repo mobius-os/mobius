@@ -131,6 +131,24 @@ def installed_skill_files(skills_dir: Path, *, limit: int) -> str:
   )
 
 
+# The served checkout's platform-skill reconciler. It runs at every start
+# (startup._start_platform_skills_reconcile) and, for one released name, when
+# an uninstalled app gives a platform basename back (app_skills).
+PLATFORM_SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
+
+
+def platform_skills_follow_image() -> bool:
+  """Whether this container's image still reconciles platform skills itself.
+
+  An image built before the served reconciler took over runs its own from the
+  entrypoint with its baked seeds; running the served one too would let the
+  older one retire and revert what this checkout adds on every restart.
+  """
+  from app.config import _read_build_info
+
+  return "backend/scripts/init_skills.py" in (_read_build_info().get("image_inputs") or {})
+
+
 def _seed_names() -> set[str]:
   """Skill base-names present in the baked seed tree (`<stem>`)."""
   for candidate in _SEED_CANDIDATES:
@@ -161,21 +179,7 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
   the recovery-adjacent import path. A file without a well-formed frontmatter
   block returns ({}, original-text).
   """
-  if not text.startswith("---"):
-    return {}, text
-  # The opening fence must be its own line (`---` then newline).
-  first_nl = text.find("\n")
-  if first_nl == -1 or text[:first_nl].strip() != "---":
-    return {}, text
-  rest = text[first_nl + 1 :]
-  end = rest.find("\n---")
-  if end == -1:
-    return {}, text
-  block = rest[:end]
-  # Body starts after the closing fence line.
-  after = rest[end + 1 :]
-  body_nl = after.find("\n")
-  body = after[body_nl + 1 :] if body_nl != -1 else ""
+  block, body = split_frontmatter(text)
   scalars: dict = {}
   for line in block.splitlines():
     if not line.strip() or line.lstrip().startswith("#"):
@@ -188,6 +192,26 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
     if key and value:
       scalars[key] = value
   return scalars, body
+
+
+def split_frontmatter(text: str) -> tuple[str, str]:
+  """(the frontmatter's own lines, the body), or ("", text) without one."""
+  if not text.startswith("---"):
+    return "", text
+  # The opening fence must be its own line (`---` then newline).
+  first_nl = text.find("\n")
+  if first_nl == -1 or text[:first_nl].strip() != "---":
+    return "", text
+  rest = text[first_nl + 1 :]
+  end = rest.find("\n---")
+  if end == -1:
+    return "", text
+  block = rest[:end]
+  # Body starts after the closing fence line.
+  after = rest[end + 1 :]
+  body_nl = after.find("\n")
+  body = after[body_nl + 1 :] if body_nl != -1 else ""
+  return block, body
 
 
 def _fallback_description(body: str) -> str:

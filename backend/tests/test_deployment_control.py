@@ -995,6 +995,43 @@ async def test_reviewed_rebuild_selects_managed_handoff_and_checks_source_off_ev
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("channel, asked", [("stable", True), ("main", False)])
+async def test_a_hosted_stable_release_is_proved_again_before_the_server_drains(
+  tmp_path, monkeypatch, channel, asked,
+):
+  from app import restart_ledger
+
+  _install_managed_cutover_marker(tmp_path, monkeypatch)
+  settings = type("S", (), {"data_dir": str(tmp_path)})()
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  monkeypatch.setattr(dc.platform_update, "followed_channel", lambda: channel)
+  monkeypatch.setattr(dc, "get_settings", lambda: settings)
+  monkeypatch.setattr(dc, "_managed_request", lambda *_a: {
+    "operation_id": "replace_12345678", "handoff_nonce": "nonce-secret",
+    "state": "awaiting_handoff", "expected_sha": "a" * 40,
+    "image_digest": _TEST_DIGEST,
+  })
+  monkeypatch.setattr(restart_ledger, "current_boot_id", lambda: "boot-12345678")
+  monkeypatch.setattr(
+    restart_ledger, "request_managed_cutover",
+    lambda **_kw: pytest.fail("a withdrawn release must not start a cutover"),
+  )
+  admitted = {}
+
+  def withdrawn(_target, _operation, *, require_followed_release, image_digest, **_kw):
+    admitted.update(followed=require_followed_release, digest=image_digest)
+    raise dc.platform_update.PlatformUpdateError("update_plan_stale")
+
+  monkeypatch.setattr(dc.platform_update, "bind_update_operation", withdrawn)
+
+  with pytest.raises(dc.DeploymentControlError) as refused:
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+
+  assert refused.value.code == "update_plan_stale"
+  assert admitted == {"followed": asked, "digest": _TEST_DIGEST}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
   ("error_code", "restart_count", "reconcile_count"),
   [("controller_rejected", 1, 0), ("controller_unavailable", 0, 1),
@@ -1385,6 +1422,48 @@ async def test_a_self_hosted_rebuild_installs_the_image_its_release_proved(
   if accepted:
     assert (await request)["state"] == "queued"
     assert sent == [posted]
+  else:
+    with pytest.raises(dc.DeploymentControlError) as refused:
+      await request
+    assert refused.value.code == "update_plan_invalid"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proven, accepted", [
+  ("sha256:" + "d" * 64, True), ("sha256:" + "e" * 64, False), (None, False),
+])
+async def test_a_hosted_rebuild_on_stable_installs_only_the_image_its_release_proved(
+  monkeypatch, proven, accepted,
+):
+  posted = "sha256:" + "d" * 64
+  _install_reviewed_image_plan(monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  monkeypatch.setattr(dc.platform_update, "followed_channel", lambda: "stable")
+  monkeypatch.setattr(dc.platform_update, "release_image_digest", lambda sha, *a: proven)
+  sent = []
+
+  async def ready_status():
+    return {"supported": True, "state": "idle"}
+
+  async def prepared(**plan):
+    return _prepared_record()
+
+  async def start(expected_sha, expected_digest, *, final_check):
+    sent.append((expected_sha, expected_digest))
+    return {"state": "queued"}
+
+  monkeypatch.setattr(dc, "read_rebuild_status", ready_status)
+  monkeypatch.setattr(dc.platform_update, "prepare_platform_update", prepared)
+  monkeypatch.setattr(dc, "_request_managed_rebuild", start)
+
+  request = dc.request_reviewed_rebuild(
+    db=SimpleNamespace(), plan_id="a" * 64, current_sha="1" * 40,
+    target_sha="b" * 40, image_digest=posted,
+  )
+  if accepted:
+    assert (await request)["state"] == "queued"
+    assert sent == [("b" * 40, posted)]
   else:
     with pytest.raises(dc.DeploymentControlError) as refused:
       await request

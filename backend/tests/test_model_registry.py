@@ -50,6 +50,7 @@ def test_known_models_fallback_lists_current_claude_and_codex():
   for model_id in (
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
@@ -62,15 +63,18 @@ def test_known_models_fallback_lists_current_claude_and_codex():
     "claude-haiku-4-5-20251001",
   ):
     assert model_id in claude, f"{model_id} missing from KNOWN_MODELS[claude]"
-  assert claude[:5] == [
+  assert claude[:6] == [
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
   ]
   # Current Codex family — each canonical id present by name.
   for model_id in (
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -80,7 +84,63 @@ def test_known_models_fallback_lists_current_claude_and_codex():
     "gpt-5.3-codex-spark",
   ):
     assert model_id in codex, f"{model_id} missing from KNOWN_MODELS[codex]"
-  assert codex[0] == "gpt-5.6-sol", "gpt-5.6-sol must be the Codex default"
+  assert codex[0] == providers.DEFAULT_MODELS["codex"]
+  # A default outside the offline list would not resolve before the first read.
+  for defaults in (providers.DEFAULT_MODELS, providers.DEFAULT_BACKGROUND_MODELS):
+    assert defaults["claude"] in claude and defaults["codex"] in codex
+
+
+def _list_codex(monkeypatch, *model_ids):
+  monkeypatch.setitem(
+    providers._model_registry_cache, "codex",
+    (time.monotonic(), [{"id": model_id} for model_id in model_ids]),
+  )
+
+
+def test_retired_default_moves_to_the_newest_model_of_its_family(monkeypatch):
+  monkeypatch.setitem(providers.DEFAULT_MODELS, "codex", "gpt-5.6-sol")
+  monkeypatch.setitem(providers.DEFAULT_BACKGROUND_MODELS, "codex", "gpt-5.6-terra")
+  _list_codex(
+    monkeypatch, "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+  )
+  assert providers.default_model("codex") == "gpt-6.2-sol"
+  assert providers.default_model("codex", background=True) == "gpt-6.1-terra"
+
+
+def test_default_model_stays_put_when_listed_unknown_or_without_a_family(monkeypatch):
+  monkeypatch.setitem(providers.DEFAULT_MODELS, "codex", "gpt-5.6-sol")
+  _list_codex(monkeypatch, "gpt-6.2-sol", "gpt-5.6-sol")
+  assert providers.default_model("codex") == "gpt-5.6-sol"
+  # Never a different family: the run fails and says why.
+  _list_codex(monkeypatch, "gpt-6.3-astra", "gpt-6-luna")
+  assert providers.default_model("codex") == "gpt-5.6-sol"
+  monkeypatch.delitem(providers._model_registry_cache, "codex")
+  assert providers.default_model("codex") == "gpt-5.6-sol"
+
+
+def test_saved_background_default_follows_a_retirement_and_a_real_pick_does_not(
+  tmp_path, monkeypatch,
+):
+  from app.background_agents import resolve_background_agents
+
+  def saved(model):
+    providers.write_agent_settings(str(tmp_path), {"background_agents": {"providers": [
+      {"provider": "codex", "model": model, "effort": "high", "enabled": True},
+    ]}})
+    shown = providers.background_agent_settings(str(tmp_path), "codex")["providers"]
+    run = resolve_background_agents(str(tmp_path))["primary"]["model"]
+    assert next(row for row in shown if row["provider"] == "codex")["model"] == run
+    return run
+
+  # Settings saved this one itself when Codex was connected.
+  monkeypatch.delitem(providers._model_registry_cache, "codex", raising=False)
+  assert saved("gpt-5.6-terra") == providers.DEFAULT_BACKGROUND_MODELS["codex"]
+  _list_codex(monkeypatch, "gpt-7-terra", "gpt-6.3-astra")
+  assert saved("gpt-5.6-terra") == "gpt-7-terra"
+  assert saved(providers.DEFAULT_BACKGROUND_MODELS["codex"]) == "gpt-7-terra"
+  assert saved("gpt-6-sol") == "gpt-6-sol"
+  _list_codex(monkeypatch, "gpt-7-terra", "gpt-5.6-terra")
+  assert saved("gpt-5.6-terra") == "gpt-5.6-terra"
 
 
 def test_default_model_visibility_is_curated_until_owner_saves_preferences():

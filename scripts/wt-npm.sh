@@ -19,6 +19,18 @@ if ! command -v flock >/dev/null 2>&1 \
   exit 1
 fi
 
+# A command owns the checkout's dependency path until it has finished and any
+# temporary loan has been released. This prevents two agents in the same
+# worktree from unlinking node_modules out from under each other.
+lock_path="$(git rev-parse --path-format=absolute --git-path mobius-wt-npm.lock)" || exit 1
+# Append mode never truncates a file if an abandoned or hostile symlink exists
+# at this predictable Git-admin path. flock owns coordination; it writes no
+# lock payload.
+exec 9>>"$lock_path" || {
+  echo "wt-npm: cannot open worktree dependency lock" >&2
+  exit 1
+}
+
 # Heavy-run admission, always on. A script that fans out over
 # MOBIUS_TEST_CONCURRENCY (the full and coverage suites) takes the
 # container-wide heavy-run lock shared with wt-pytest.sh and gets its
@@ -31,8 +43,9 @@ fi
 # The tool is found in a checkout, not beside this script: pre-push runs a copy
 # of this file from the Git hooks directory. The checkout under test comes
 # first, then the main checkout (for an older branch that predates the tool).
-# Admission runs before the worktree dependency lock below, so a heavy run
-# waiting here never blocks focused runs.
+# Admission takes the worktree dependency lock itself: after waiting for the
+# heavy-run lock, so a waiting heavy run never blocks focused runs, and before
+# reserving memory, so a run queued behind another one here reserves none.
 admission_tool="$ROOT/backend/scripts/heavy_test_admission.py"
 if [ ! -f "$admission_tool" ]; then
   main_checkout="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
@@ -44,7 +57,10 @@ if [ -f "$admission_tool" ]; then
     echo "wt-npm: cannot open the heavy-run lock $HEAVY_TEST_LOCK" >&2
     exit 1
   }
-  test_concurrency="$(python3 "$admission_tool" npm \
+  # The run belongs to this wrapper: room held for its start is freed when it
+  # exits, and all it starts inherits the per-process ceiling set on it.
+  test_concurrency="$(MOBIUS_TEST_RUN_PID=$$ MOBIUS_TEST_TURN_FD=9 \
+    python3 "$admission_tool" npm \
     --lock-fd 8 --frontend-dir "$FRONTEND" -- "$@")" || exit $?
   if [ -n "$test_concurrency" ]; then
     # Held on descriptor 8 by this wrapper and npm until they exit.
@@ -56,17 +72,7 @@ else
   echo "wt-npm: heavy-run admission skipped (no heavy_test_admission.py in this or the main checkout)" >&2
 fi
 
-# A command owns the checkout's dependency path until it has finished and any
-# temporary loan has been released. This prevents two agents in the same
-# worktree from unlinking node_modules out from under each other.
-lock_path="$(git rev-parse --path-format=absolute --git-path mobius-wt-npm.lock)" || exit 1
-# Append mode never truncates a file if an abandoned or hostile symlink exists
-# at this predictable Git-admin path. flock owns coordination; it writes no
-# lock payload.
-exec 9>>"$lock_path" || {
-  echo "wt-npm: cannot open worktree dependency lock" >&2
-  exit 1
-}
+# Already held by an admitted test run; every other command takes it here.
 flock 9 || {
   echo "wt-npm: cannot acquire worktree dependency lock" >&2
   exit 1
@@ -76,6 +82,12 @@ borrowed_modules=""
 borrowed_temp=""
 borrowed_owner=""
 borrowed_link_identity=""
+root_borrowed_modules=""
+root_borrowed_temp=""
+root_borrowed_owner=""
+root_borrowed_link_identity=""
+borrowed_proof=""
+root_borrowed_proof=""
 npm_pid=""
 pending_signal_name=""
 pending_signal_status=""
@@ -84,35 +96,84 @@ symlink_identity() {
   stat -c '%d:%i' "$1" 2>/dev/null || true
 }
 
-release_borrowed_modules() {
-  local current_identity current_target
+# A loan is one temporary node_modules symlink, tracked in four variables
+# named by its prefix: <prefix>_modules (the lent tree), <prefix>_temp,
+# <prefix>_owner and <prefix>_link_identity. "borrowed" lends frontend/;
+# "root_borrowed" lends the repository root's, which holds the browser-test
+# package.
+release_loan() {
+  local prefix="$1" link="$2" current_identity current_target
+  local modules_var="${prefix}_modules" temp_var="${prefix}_temp"
+  local owner_var="${prefix}_owner" identity_var="${prefix}_link_identity"
+  local modules="${!modules_var}" temp="${!temp_var}"
+  local owner="${!owner_var}" identity="${!identity_var}"
 
   # The temporary name is unique to this process. It can remain only when a
   # signal arrived before the atomic rename.
-  if [ -n "$borrowed_temp" ] && [ -L "$borrowed_temp" ]; then
-    current_target="$(readlink -f "$borrowed_temp" 2>/dev/null || true)"
-    if [ "$current_target" = "$borrowed_modules" ]; then
-      unlink "$borrowed_temp"
+  if [ -n "$temp" ] && [ -L "$temp" ]; then
+    current_target="$(readlink -f "$temp" 2>/dev/null || true)"
+    if [ "$current_target" = "$modules" ]; then
+      unlink "$temp"
     fi
   fi
 
   # Delete only the exact symlink inode installed by this process. Checking
   # both identity and target avoids removing a later agent's replacement.
-  if [ -n "$borrowed_link_identity" ] && [ -L "$FRONTEND/node_modules" ]; then
-    current_identity="$(symlink_identity "$FRONTEND/node_modules")"
-    current_target="$(readlink -f "$FRONTEND/node_modules" 2>/dev/null || true)"
-    if [ "$current_identity" = "$borrowed_link_identity" ] \
-        && [ "$current_target" = "$borrowed_modules" ]; then
-      unlink "$FRONTEND/node_modules"
+  if [ -n "$identity" ] && [ -L "$link" ]; then
+    current_identity="$(symlink_identity "$link")"
+    current_target="$(readlink -f "$link" 2>/dev/null || true)"
+    if [ "$current_identity" = "$identity" ] \
+        && [ "$current_target" = "$modules" ]; then
+      unlink "$link"
     fi
   fi
 
   # This private hard link pins the borrowed symlink's inode, preventing an
   # unlink-and-recreate replacement from receiving the same inode number (ABA).
-  if [ -n "$borrowed_owner" ] && [ -L "$borrowed_owner" ] \
-      && [ "$(symlink_identity "$borrowed_owner")" = "$borrowed_link_identity" ]; then
-    unlink "$borrowed_owner"
+  if [ -n "$owner" ] && [ -L "$owner" ] \
+      && [ "$(symlink_identity "$owner")" = "$identity" ]; then
+    unlink "$owner"
   fi
+}
+
+release_borrowed_modules() {
+  release_loan borrowed "$FRONTEND/node_modules"
+  release_loan root_borrowed "$ROOT/node_modules"
+}
+
+# lend_modules PREFIX LINK MODULES: install LINK -> MODULES for this command
+# only, atomically and without replacing anything already at LINK. On failure
+# nothing is left behind and the loan's variables are cleared.
+lend_modules() {
+  local prefix="$1" link="$2" modules="$3" attempt temp identity
+  printf -v "${prefix}_modules" '%s' "$modules"
+  for attempt in 1 2 3 4 5; do
+    temp="$(dirname "$link")/.node_modules.borrow.${BASHPID:-$$}.$RANDOM.$attempt"
+    printf -v "${prefix}_temp" '%s' "$temp"
+    if ln -s "$modules" "$temp" 2>/dev/null; then
+      identity="$(symlink_identity "$temp")"
+      printf -v "${prefix}_link_identity" '%s' "$identity"
+      printf -v "${prefix}_owner" '%s' "$temp.owner"
+      if [ -n "$identity" ] && ln -P "$temp" "$temp.owner" 2>/dev/null; then
+        if mv -Tn "$temp" "$link" \
+            && [ "$(symlink_identity "$link")" = "$identity" ]; then
+          printf -v "${prefix}_temp" '%s' ""
+          return 0
+        fi
+        break
+      fi
+      unlink "$temp"
+      printf -v "${prefix}_link_identity" '%s' ""
+      printf -v "${prefix}_owner" '%s' ""
+    fi
+    printf -v "${prefix}_temp" '%s' ""
+  done
+  release_loan "$prefix" "$link"
+  printf -v "${prefix}_modules" '%s' ""
+  printf -v "${prefix}_temp" '%s' ""
+  printf -v "${prefix}_owner" '%s' ""
+  printf -v "${prefix}_link_identity" '%s' ""
+  return 1
 }
 
 forward_signal() {
@@ -155,60 +216,73 @@ trap 'forward_signal HUP 129' HUP
 trap 'forward_signal INT 130' INT
 trap 'forward_signal TERM 143' TERM
 
-status="$(mobius_frontend_deps_status "$FRONTEND")"
-if [ "$status" = "missing" ]; then
-  # Git's registered worktrees are the bounded candidate set, primary first.
-  # Reviews on a different lock can reuse a sibling's proven install instead
-  # of each allocating another ~500 MiB. Never discover candidates by walking
-  # the data volume or borrow a semver-only match. The normal loan lifetime
-  # and before/after proof below remain identical for every candidate.
-  shared_modules=""
+# find_exact_lock_install DIR [PACKAGE]: borrow candidates for DIR (this
+# checkout's frontend/ or its root) are the same path in Git's registered
+# worktrees, primary first. Sets exact_lock_install to the canonical
+# node_modules of the first whose package-lock.json is byte-identical to DIR's
+# and whose install is proven built from it (mobius_frontend_deps_status), and
+# install_seen_in to the first that has PACKAGE (default: any node_modules).
+# Reviews on a different lock can reuse a sibling's proven install instead of
+# each allocating another ~500 MiB. Never discover candidates by walking the
+# data volume or borrow a semver-only match. Every loan gets the same
+# before/after proof (record_dependency_proof).
+find_exact_lock_install() {
+  local dir="$1" package="${2:-}" sub field other
+  sub="${dir#"$ROOT"}"
+  exact_lock_install=""
+  install_seen_in=""
   while IFS= read -r -d '' field; do
     case "$field" in
-      "worktree "*) shared_frontend="${field#worktree }/frontend" ;;
+      "worktree "*) other="${field#worktree }$sub" ;;
       *) continue ;;
     esac
-    [ "$shared_frontend" != "$FRONTEND" ] || continue
-    [ -f "$FRONTEND/package-lock.json" ] || break
-    [ -f "$shared_frontend/package-lock.json" ] || continue
-    cmp -s "$FRONTEND/package-lock.json" \
-      "$shared_frontend/package-lock.json" || continue
-    [ "$(mobius_frontend_deps_status "$shared_frontend")" = "ready" ] || continue
-    shared_modules="$(readlink -f "$shared_frontend/node_modules" 2>/dev/null || true)"
-    [ -n "$shared_modules" ] && break
+    [ "$other" != "$dir" ] || continue
+    [ -e "$other/node_modules${package:+/$package}" ] \
+      && install_seen_in="${install_seen_in:-${field#worktree }}"
+    [ -f "$dir/package-lock.json" ] || break
+    [ -f "$other/package-lock.json" ] || continue
+    cmp -s "$dir/package-lock.json" "$other/package-lock.json" || continue
+    [ "$(mobius_frontend_deps_status "$other")" = "ready" ] || continue
+    exact_lock_install="$(readlink -f "$other/node_modules" 2>/dev/null || true)"
+    [ -n "$exact_lock_install" ] && return 0
   done < <(git worktree list --porcelain -z)
-  if [ -n "$shared_modules" ]; then
-    borrowed_modules="$shared_modules"
-    for attempt in 1 2 3 4 5; do
-      borrowed_temp="$FRONTEND/.node_modules.borrow.${BASHPID:-$$}.$RANDOM.$attempt"
-      if ln -s "$borrowed_modules" "$borrowed_temp" 2>/dev/null; then
-        borrowed_link_identity="$(symlink_identity "$borrowed_temp")"
-        borrowed_owner="$borrowed_temp.owner"
-        if [ -n "$borrowed_link_identity" ] \
-            && ln -P "$borrowed_temp" "$borrowed_owner" 2>/dev/null; then
-          break
-        fi
-        unlink "$borrowed_temp"
-        borrowed_link_identity=""
-        borrowed_owner=""
-      fi
-      borrowed_temp=""
-    done
-    if [ -n "$borrowed_temp" ] \
-        && [ -n "$borrowed_link_identity" ] \
-        && mv -Tn "$borrowed_temp" "$FRONTEND/node_modules" \
-        && [ "$(symlink_identity "$FRONTEND/node_modules")" = "$borrowed_link_identity" ]; then
-      borrowed_temp=""
-      status="$(mobius_frontend_deps_status "$FRONTEND")"
-      echo "wt-npm: borrowing exact-lock dependencies for this command" >&2
-    else
-      release_borrowed_modules
-      borrowed_modules=""
-      borrowed_link_identity=""
-      borrowed_owner=""
-      status="$(mobius_frontend_deps_status "$FRONTEND")"
-    fi
+  return 1
+}
+
+# dependency_proof DIR: what a linked install's validation rests on: the
+# canonical tree and its inode, both locks, and the install check. If any of
+# it changes while npm runs, a successful command is not a trustworthy
+# validation of this checkout.
+dependency_proof() {
+  local dir="$1" modules
+  modules="$(readlink -f "$dir/node_modules" 2>/dev/null || true)"
+  printf '%s|%s|%s|%s|%s\n' "$modules" \
+    "$(stat -Lc '%d:%i' "$modules" 2>/dev/null || true)" \
+    "$(sha256sum "$dir/package-lock.json" 2>/dev/null | awk '{print $1}')" \
+    "$(sha256sum "$(dirname "$modules")/package-lock.json" 2>/dev/null | awk '{print $1}')" \
+    "$(mobius_frontend_deps_status "$dir")"
+}
+
+# record_dependency_proof PREFIX DIR: keep DIR's proof in <PREFIX>_proof when
+# its node_modules is a link (lent, or linked by hand), for
+# dependency_proof_held after the command.
+record_dependency_proof() {
+  local proof=""
+  [ -L "$2/node_modules" ] && proof="$(dependency_proof "$2")"
+  printf -v "${1}_proof" '%s' "$proof"
+}
+
+dependency_proof_held() {
+  local proof_var="${1}_proof"
+  [ -z "${!proof_var}" ] || [ "$(dependency_proof "$2")" = "${!proof_var}" ]
+}
+
+status="$(mobius_frontend_deps_status "$FRONTEND")"
+if [ "$status" = "missing" ] && find_exact_lock_install "$FRONTEND"; then
+  if lend_modules borrowed "$FRONTEND/node_modules" "$exact_lock_install"; then
+    echo "wt-npm: borrowing exact-lock dependencies for this command" >&2
   fi
+  status="$(mobius_frontend_deps_status "$FRONTEND")"
 fi
 
 case "$status" in
@@ -235,20 +309,7 @@ case "$status" in
     ;;
 esac
 
-# Record the proof used by a linked dependency tree. If the canonical install
-# or either lock changes while npm is running, a successful command is not a
-# trustworthy validation of this checkout.
-proof_modules=""
-proof_modules_identity=""
-proof_review_lock=""
-proof_source_lock=""
-if [ -L "$FRONTEND/node_modules" ]; then
-  proof_modules="$(readlink -f "$FRONTEND/node_modules" 2>/dev/null || true)"
-  proof_source_frontend="$(dirname "$proof_modules")"
-  proof_modules_identity="$(stat -Lc '%d:%i' "$proof_modules" 2>/dev/null || true)"
-  proof_review_lock="$(sha256sum "$FRONTEND/package-lock.json" | awk '{print $1}')"
-  proof_source_lock="$(sha256sum "$proof_source_frontend/package-lock.json" | awk '{print $1}')"
-fi
+record_dependency_proof borrowed "$FRONTEND"
 
 command_scratch="$(mktemp -d /tmp/mobius-wt-npm.XXXXXX)" || {
   echo "wt-npm: could not create command scratch under /tmp" >&2
@@ -270,6 +331,38 @@ if [ -z "${CHROME_BIN:-}" ] && [ -r /app/agent-browser-config.json ]; then
     /app/agent-browser-config.json | head -n 1)"
   if [ -n "$managed_chrome" ] && [ -x "$managed_chrome" ]; then
     export CHROME_BIN="$managed_chrome"
+  fi
+fi
+
+# Mounted browser tests import @playwright/test from frontend/, which Node
+# resolves up to the repository root's node_modules, and skip without it or its
+# Chromium. MOBIUS_REQUIRE_BROWSER_TESTS makes each of them fail instead
+# (frontend/src/lib/__tests__/chromium.mjs). A checkout outside the main one (a
+# worktree, the update's merge copy) borrows the root install the way
+# frontend/node_modules is borrowed above. A caller that reports skipped tests
+# itself (the updater's local change comparison sets
+# MOBIUS_TEST_SKIPS_REPORTED=1) gets neither. Without a readable answer from
+# the admission tool a command counts as a test run.
+if [ "${MOBIUS_TEST_SKIPS_REPORTED:-}" != 1 ] \
+    && [ "$(python3 "$admission_tool" npm-runs-tests -- "$@" 2>/dev/null)" != no ]; then
+  export MOBIUS_REQUIRE_BROWSER_TESTS=1
+  # Asked with import, as the tests do: require would also search NODE_PATH.
+  if ! (cd "$FRONTEND" && node -e 'import("@playwright/test").catch(() => process.exit(1))') 2>/dev/null; then
+    if find_exact_lock_install "$ROOT" @playwright/test \
+        && [ ! -e "$ROOT/node_modules" ] && [ ! -L "$ROOT/node_modules" ] \
+        && lend_modules root_borrowed "$ROOT/node_modules" "$exact_lock_install"; then
+      echo "wt-npm: borrowing the browser-test package from $(dirname "$exact_lock_install")" >&2
+      record_dependency_proof root_borrowed "$ROOT"
+    elif [ -z "$install_seen_in" ]; then
+      # The image does not ship the package. With no install on this machine,
+      # failing would block every test run.
+      unset MOBIUS_REQUIRE_BROWSER_TESTS
+      echo "wt-npm: WARNING: @playwright/test is not installed in any checkout, so mounted" >&2
+      echo "  browser tests will be SKIPPED, not run; install it with: (cd \"$ROOT\" && npm ci)" >&2
+    else
+      echo "wt-npm: this checkout cannot use the @playwright/test installed in $install_seen_in, so" >&2
+      echo "  mounted browser tests cannot run; install it with: (cd \"$ROOT\" && npm ci)" >&2
+    fi
   fi
 fi
 
@@ -302,20 +395,10 @@ if [ -n "$pending_signal_status" ]; then
 fi
 npm_pid=""
 
-if [ "$npm_status" -eq 0 ] && [ -n "$proof_modules" ]; then
-  current_modules="$(readlink -f "$FRONTEND/node_modules" 2>/dev/null || true)"
-  current_modules_identity="$(stat -Lc '%d:%i' "$current_modules" 2>/dev/null || true)"
-  current_review_lock="$(sha256sum "$FRONTEND/package-lock.json" 2>/dev/null | awk '{print $1}')"
-  current_source_lock="$(sha256sum "$(dirname "$current_modules")/package-lock.json" 2>/dev/null | awk '{print $1}')"
-  current_status="$(mobius_frontend_deps_status "$FRONTEND")"
-  if [ "$current_modules" != "$proof_modules" ] \
-      || [ "$current_modules_identity" != "$proof_modules_identity" ] \
-      || [ "$current_review_lock" != "$proof_review_lock" ] \
-      || [ "$current_source_lock" != "$proof_source_lock" ] \
-      || [ "$current_status" != "ready" ]; then
-    echo "wt-npm: dependency proof changed while the command was running" >&2
-    exit 5
-  fi
+if [ "$npm_status" -eq 0 ] \
+    && ! { dependency_proof_held borrowed "$FRONTEND" && dependency_proof_held root_borrowed "$ROOT"; }; then
+  echo "wt-npm: dependency proof changed while the command was running" >&2
+  exit 5
 fi
 
 exit "$npm_status"

@@ -7,20 +7,26 @@
    the only knowledge-specific call. Memory and skills are ordinary project
    files too, edited the same way; reference files have no screen of their
    own. */
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { projectKnowledge } from '../../api/projectKnowledge.js'
 import { settingsQueries } from '../../hooks/queries.js'
 import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
 import { fromTextarea, toTextarea } from '../../lib/lineBreaks.js'
 import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { openSaves, saveTypedText, textRevision } from '../../lib/projectTextSave.js'
+import { knowledgeFileQuery, readKnowledgeFile } from '../../lib/projectKnowledgeFile.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import Button from '../ui/Button.jsx'
+import LoadError from './LoadError.jsx'
+import { errorText } from '../../lib/errorText.js'
 import Notice from '../ui/Notice.jsx'
+import ProjectNotes from './notes/ProjectNotes.jsx'
+import { isNotePath } from './notes/notesModel.js'
 import SteadyTextarea from './SteadyTextarea.jsx'
 import './ProjectInstructions.css'
 
@@ -31,16 +37,18 @@ const SAVED_NOTE_MS = 2500
 // whether an imported one still waits for the owner's review.
 export const knowledgeQuery = projectId => ({
   queryKey: ['projects', 'knowledge', String(projectId)],
-  queryFn: async ({ signal }) => jsonOrThrow(await api.projects.knowledge(projectId, { signal }), 'Instructions failed'),
+  queryFn: async ({ signal }) => jsonOrThrow(await projectKnowledge.read(projectId, { signal }), 'Instructions failed'),
   refetchInterval: 20_000,
 })
 
-async function readText(projectId, path) {
-  const response = await api.projects.readFile(projectId, path)
-  if (response.status === 404) return { content: '', revision: null }
-  const body = await jsonOrThrow(response, 'Could not open the file')
-  return { content: body?.content ?? '', revision: body?.revision ?? null }
-}
+// The project's memory as linked notes, for its graph and list. Its key is
+// under the manifest's, so whatever reads one again reads both.
+const notesQuery = projectId => ({
+  queryKey: [...knowledgeQuery(projectId).queryKey, 'notes'],
+  queryFn: async ({ signal }) => jsonOrThrow(await projectKnowledge.notes(projectId, { signal }), 'Could not open the notes'),
+  // Filing new facts into notes takes a minute or so; the page follows it.
+  refetchInterval: ({ state }) => (state.data?.filing ? 3_000 : 20_000),
+})
 
 // A draft is text that is not confirmed on the server: the text being typed
 // and the file as it stood when typing began ({ text, revision, base }). The
@@ -156,11 +164,7 @@ const fileSource = projectId => ({
 // page passes one, is where Save and Discard draw (its header, always in
 // view), and the text then is the page itself rather than a box on it.
 export function FileEditor({ projectId, path, placeholder, onSaved, label, name = label, onDirtyChange = null, rows = 12, draft: keptDraft = null, onDraft = null, readOnly = false, actionsNode }) {
-  const fileQuery = useQuery({
-    queryKey: ['projects', 'knowledge-file', String(projectId), path],
-    queryFn: () => readText(projectId, path),
-    staleTime: 5_000,
-  })
+  const fileQuery = useQuery(knowledgeFileQuery(projectId, path))
   const [ownDraft, setOwnDraft] = useState(null)
   const draft = onDraft ? keptDraft : ownDraft
   const setDraft = onDraft || setOwnDraft
@@ -212,7 +216,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     setBusy(true); setStatus('')
     setDraft(current => draftSaving(current && { ...current, saves }, saveId))
     try {
-      if (sent.began && (await readText(projectId, path)).revision === sent.began.revision) {
+      if (sent.began && (await readKnowledgeFile(projectId, path)).revision === sent.began.revision) {
         const back = ({ began, ...rest }) => ({ ...rest, ...began })
         sent = back(sent)
         setDraft(current => (current?.pending === saveId ? back(current) : current))
@@ -240,7 +244,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       const lost = (error.status == null && !error.code) || [502, 503, 504].includes(error.status)
       const message = lost ? UNCONFIRMED_MESSAGE
         : error.code === 'kept_changing' ? KEPT_CHANGING_MESSAGE
-          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : error.message
+          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : errorText(error, 'Could not save this file.')
       setDraft(current => draftAfterRefusal(current, saveId, message))
       // The file is gone: the refreshed read offers saving it as a new one.
       if (error.code === 'file_removed' || error.code === 'file_moved') void fileQuery.refetch()
@@ -252,7 +256,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // Only a file that never loaded blocks the editor: a failed refresh keeps
   // the text box, and with it any draft, and says so beside it.
   if (loaded == null) {
-    if (fileQuery.isError) return <div role="alert"><p className="projects-error">{fileQuery.error.message}</p><Button variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button></div>
+    if (fileQuery.isError) return <LoadError error={fileQuery.error} otherwise="Couldn’t load this file." onRetry={fileQuery.refetch} />
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   const refreshFailed = fileQuery.isError
@@ -269,7 +273,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     <div className={`knowledge__editor${isPage ? ' knowledge__editor--page' : ''}`}>
       {refreshFailed && (
         <div className="knowledge__refresh-error" role="alert">
-          <p className="projects-error">Couldn’t refresh this file: {fileQuery.error.message}</p>
+          <p className="projects-error">{errorText(fileQuery.error, 'Couldn’t refresh this file.')}</p>
           <Button size="sm" variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button>
         </div>
       )}
@@ -356,6 +360,7 @@ const skillFolderName = path => path.split('/').slice(-2, -1)[0] || 'skill'
 // loaded yet; the memory file's own place (project_knowledge.py) names it then.
 export function draftName(path, knowledge) {
   if (path === (knowledge?.paths.memory ?? '.mobius/memory.md')) return 'Memory'
+  if (isNotePath(path)) return `the ${path.split('/').pop().replace(/\.md$/, '')} note`
   if (!isSkillPath(path)) return 'Instructions'
   const skill = knowledge?.skills?.find(entry => entry.path === path)
   return `the ${skill?.name || skillFolderName(path)} skill`
@@ -402,7 +407,7 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
       setName('')
       setOpen(path)
       onChanged()
-    } catch (err) { setError(err.status === 409 || err.status === 412 ? 'A skill with that name already exists.' : err.message) } finally { setBusy(false) }
+    } catch (err) { setError(err.status === 409 || err.status === 412 ? 'A skill with that name already exists.' : errorText(err, 'Could not create the skill.')) } finally { setBusy(false) }
   }
 
   return (
@@ -434,10 +439,57 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
   )
 }
 
+// The project's memory: its linked notes over the whole page.
+function MemoryPage({ projectId, isOwner, knowledge, kept, readOnly, shown, actionsNode, onDiscuss }) {
+  const query = useQuery(notesQuery(projectId))
+  const { memory } = knowledge.paths
+  const draftPaths = Object.keys(kept.drafts).filter(path => path === memory || isNotePath(path)).sort().join('\n')
+  const drafts = useMemo(() => (draftPaths ? draftPaths.split('\n') : []), [draftPaths])
+  if (query.data == null) {
+    return query.isError
+      ? <LoadError error={query.error} otherwise="Couldn’t load the project’s memory." onRetry={query.refetch} />
+      : <p className="knowledge__muted" role="status">Loading…</p>
+  }
+  return (
+    <ProjectNotes
+      projectId={projectId}
+      data={query.data}
+      shown={shown}
+      draftPaths={drafts}
+      canEdit={!readOnly}
+      onFileFacts={isOwner ? async () => {
+        await jsonOrThrow(await projectKnowledge.fileFacts(projectId), 'Could not start filing')
+        await query.refetch()
+      } : null}
+      onRemoveFact={readOnly ? null : async fact => {
+        const response = await projectKnowledge.removeFact(projectId, fact.id)
+        try { if (!response.ok) await jsonOrThrow(response, 'Could not remove this fact') } finally { await query.refetch() }
+      }}
+      actionsNode={actionsNode}
+      renderEditor={note => (
+        <FileEditor
+          key={note.path}
+          projectId={projectId}
+          path={note.path}
+          label={note.title}
+          rows={16}
+          placeholder={note.path === memory ? '# Overview\n\nWhat matters most in this project, in a few lines.' : undefined}
+          onSaved={() => query.refetch()}
+          draft={kept.drafts[note.path] ?? null}
+          onDraft={kept.updaterFor(note.path)}
+          readOnly={readOnly}
+        />
+      )}
+      onDiscuss={onDiscuss}
+    />
+  )
+}
+
 // `view` is the page in front (instructions, memory or skills) and
-// `actionsNode` its header's place for Save. The three stay mounted together,
-// so their drafts, and a save still being sent, survive moving between them.
-export default function ProjectInstructions({ project, isOwner = true, readOnly = false, onDirtyChange = null, view = 'instructions', actionsNode }) {
+// `actionsNode` its header's place for Save, or for Memory's choice of view.
+// Every draft, and a save still being sent, is kept in the project's draft
+// store, so both survive moving between them.
+export default function ProjectInstructions({ project, isOwner = true, readOnly = false, onDirtyChange = null, view = 'instructions', shown = true, actionsNode, onDiscuss = null }) {
   const projectId = project.id
   const queryClient = useQueryClient()
   const query = useQuery(knowledgeQuery(projectId))
@@ -460,7 +512,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
   // typed for another file is kept: that draft stays on its own file until it
   // is saved or discarded, and the editor says which file it will write.
   const currentInstructions = knowledge?.paths.instructions
-  const shownInstructions = Object.keys(kept.drafts).find(path => path !== memoryPath && !isSkillPath(path)) ?? currentInstructions
+  const shownInstructions = Object.keys(kept.drafts).find(path => path !== memoryPath && !isNotePath(path) && !isSkillPath(path)) ?? currentInstructions
   // Only the page in front draws in the header; without a header (undefined)
   // every editor keeps its own buttons.
   const slot = id => (actionsNode === undefined ? undefined : view === id ? actionsNode : null)
@@ -469,14 +521,14 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
   // keeps the editors mounted, so their drafts and the leave warning survive,
   // and shows the error with Try again above them.
   if (knowledge == null) {
-    if (query.isError) return <div role="alert"><p className="projects-error">{query.error.message}</p><Button variant="outline" onClick={() => query.refetch()}>Try again</Button></div>
+    if (query.isError) return <LoadError error={query.error} otherwise="Couldn’t load what agents know." onRetry={query.refetch} />
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   return (
     <div className="knowledge knowledge__body">
       {query.isError && (
         <div className="knowledge__refresh-error" role="alert">
-          <p className="projects-error">Couldn’t refresh this: {query.error.message} Your unsaved text is kept.</p>
+          <p className="projects-error">{errorText(query.error, 'Couldn’t refresh this.')} Your unsaved text is kept.</p>
           <Button size="sm" variant="outline" onClick={() => void query.refetch()}>Try again</Button>
         </div>
       )}
@@ -487,7 +539,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
               : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</p>
           {isOwner && <Button size="sm" disabled={reviewBusy} onClick={async () => {
             setReviewBusy(true); setReviewError('')
-            try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
+            try { setKnowledge(await jsonOrThrow(await projectKnowledge.review(projectId), 'Could not turn them on')) } catch (error) { setReviewError(errorText(error, 'Could not turn them on.')) } finally { setReviewBusy(false) }
           }}>Use them</Button>}
           {reviewError && <p className="settings-message settings-message--error" role="alert">{reviewError}</p>}
         </Notice>
@@ -515,20 +567,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
         actionsNode={slot('instructions')}
       />
       </div>
-      <div hidden={view !== 'memory'}>
-      <FileEditor
-        key={knowledge.paths.memory}
-        projectId={projectId}
-        path={knowledge.paths.memory}
-        label="Memory"
-        placeholder={'# Notes\n\n- What we decided, and why.\n- What worked, what did not.'}
-        onSaved={() => query.refetch()}
-        draft={kept.drafts[knowledge.paths.memory] ?? null}
-        onDraft={kept.updaterFor(knowledge.paths.memory)}
-        readOnly={readOnly}
-        actionsNode={slot('memory')}
-      />
-      </div>
+      {view === 'memory' && <MemoryPage projectId={projectId} isOwner={isOwner} knowledge={knowledge} kept={kept} readOnly={readOnly} shown={shown} actionsNode={actionsNode} onDiscuss={onDiscuss} />}
       <div hidden={view !== 'skills'}>
       <SkillsSection projectId={projectId} knowledge={knowledge} onChanged={() => void query.refetch()} drafts={kept.drafts} draftFor={kept.updaterFor} readOnly={readOnly} />
       </div>

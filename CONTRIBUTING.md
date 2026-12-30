@@ -129,9 +129,10 @@ test suite.
 ## Stable releases
 
 `stable` is a protected branch that receives reviewed releases of `main`. A
-release is a version tag on it. New self-hosted installs follow Stable; the
-owner chooses Latest or Stable in Settings › Updates › Version. Instances on
-Railway follow `main`.
+release is a version tag on it. New installs follow Stable; a hosted one does
+when mobius.you starts it from the Stable image
+(`MOBIUS_NEW_INSTALL_CHANNEL=stable`). The owner chooses Latest or Stable in
+Settings › Updates › Version.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.
@@ -226,29 +227,34 @@ append-only function in `backend/app/schema_migrations.py`; never edit a
 function already registered in `_SCHEMA_MIGRATIONS`, because upgraded
 installations have recorded that exact history and will not run it again.
 Migration numbers strictly increase: after rebasing, renumber concurrent work
-rather than creating two entries with the same numeric prefix.
+rather than creating two entries with the same numeric prefix. Declare indexes
+and constraints on the model; schema SQLAlchemy cannot express (FTS tables,
+triggers) goes in `backend/app/schema_baseline.py` for new databases, plus a
+migration for existing ones.
 
-Test both a fresh database and an upgrade whose ledger already contains every
-earlier migration. `backend/tests/fixtures/schema_0013.sql` is deliberately
-frozen previous-release input; never regenerate it from current metadata,
-which would make a missing `ALTER TABLE` invisible. Advance that fixture only
-as an explicit release-baseline change. The upgrade contract runs production's
-`create_all` → migrations order twice, requires an idempotent ledger, and then
-requires `mapped_schema_gaps()` to be empty.
+Test both a fresh database and an upgrade from the upgrade floor.
+`backend/tests/fixtures/schema_v0_0_4.sql` is a real new database of the floor
+release with its ledger, deliberately frozen; never regenerate it from current
+metadata, which would make a missing `ALTER TABLE` invisible. It changes only
+when the floor is raised (COMPATIBILITY.md, "Raising the upgrade floor"). The
+upgrade contract runs production's `create_all` → migrations order twice,
+requires an idempotent ledger, and then requires `mapped_schema_gaps()` to be
+empty; `test_schema_baseline.py` requires a new database to match the upgraded
+one by meaning.
 
 The history gate compares migration-owned code with the target branch itself:
 published functions and their local helpers cannot change, and new versions
-can only append. New migrations must also be self-contained; importing mutable
-runtime ``app`` modules makes historical behavior drift with unrelated code.
-Three named legacy migrations predate that boundary and are grandfathered,
-but no new exception should be added. Before sharing any schema change, run
-the dependency-free history gate against the branch you will target and the
-fast contracts; before landing it, run the full backend suite:
+can only append. Only migrations whose IDs the target branch lists in
+`FLOOR_MIGRATIONS` may be deleted, and that list only grows. New migrations
+must also be self-contained; importing mutable runtime ``app`` modules makes
+historical behavior drift with unrelated code. Before sharing any schema
+change, run the dependency-free history gate against the branch you will
+target and the fast contracts; before landing it, run the full backend suite:
 
 ```bash
 python3 backend/scripts/check-schema-migrations.py --against origin/main
 scripts/test.sh --fast
-scripts/wt-pytest.sh backend/tests/test_db_migrations.py -q
+scripts/wt-pytest.sh backend/tests/test_db_migrations.py backend/tests/test_schema_baseline.py -q
 ```
 
 A boot whose migrations fail or whose mapped tables/columns remain incomplete
@@ -288,6 +294,12 @@ npm run test:coverage
 
 The two scripts can't be merged: `test:lib` rewrites `import.meta.env`; `test:hooks`
 aliases `react` to a hook-only shim (see `frontend/package.json` scripts).
+
+Some of these tests mount components in Chromium through the repository root's
+`@playwright/test`. Without that package or a Chromium they skip under a plain
+`npm test` and fail in CI. They also fail under `scripts/wt-npm.sh` and the
+pre-push hook once any checkout on the machine has the package. Run `npm ci` at
+the root, then set `CHROME_BIN` or run `npx playwright install chromium` there.
 
 Prefer behavioral assertions against the module that owns a transition.
 Source-text assertions are reserved for generated artifacts, packaging,
@@ -359,7 +371,7 @@ backend. For a rare local reproduction, first commit the exact revision, then
 run the host-only disposable wrapper from a Docker-capable host:
 
 ```bash
-npm ci && npx playwright install --with-deps chrome
+npm ci && npx playwright install --with-deps chrome chromium
 scripts/playwright-local.sh --allow-local-e2e tests/navigation.spec.mjs
 ```
 

@@ -506,6 +506,18 @@ export default function ActivityStretch({
       />
     )
   }
+  if (entries.length && entries.every(entry => entry?.item?.type === 'work')) {
+    // Someone else's agent: that it worked is all this screen is told.
+    return (
+      <div className={`chat__activity chat__activity--${live ? 'running' : 'done'}`}>
+        <ActivityLineHeader
+          text={live ? 'Working' : 'Worked'}
+          displayState={live ? 'running' : 'done'}
+          iconKind="work"
+        />
+      </div>
+    )
+  }
   const loneItem = entries[0]?.item
   const loneHasHelpers = loneItem?.type === 'tool' && agentHelperEntries(loneItem).length > 0
   // A lone ordinary activity needs no redundant parent. A lone delegation does:

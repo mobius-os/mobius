@@ -449,18 +449,20 @@ async def _pause_chats_for_host_stop() -> None:
 
   nonce = restart_ledger.new_nonce()
 
-  async def authorize() -> None:
-    if await chat.prepare_restart_intents(nonce):
+  async def authorize(stamping) -> None:
+    # Either stamp may be the only one that finds a turn: one still starting
+    # can commit its run after the first.
+    if await stamping:
       restart_ledger.request_host_stop_continuation(
         boot_id=restart_ledger.current_boot_id(), nonce=nonce,
       )
 
   results = await asyncio.gather(
-    authorize(),
-    chat.drain_all_for_restart(
+    authorize(chat.prepare_restart_intents(nonce)),
+    authorize(chat.drain_all_for_restart(
       restart_nonce=nonce, prepared_runs=[],
       message=chat.PAUSED_FOR_HOST_STOP_MESSAGE,
-    ),
+    )),
     return_exceptions=True,
   )
   for error in results:
@@ -531,12 +533,6 @@ async def restart_this_worker(
   if not _claim_in_process_restart():
     return None
 
-  # An approved restart of source that passed its startup check is an explicit
-  # retry: a commit that boot set aside for not finishing its start gets new
-  # boots.
-  from app.platform_boot import forget_unready_boots
-  forget_unready_boots()
-
   from app import chat
 
   pid = os.getpid()
@@ -549,6 +545,16 @@ async def restart_this_worker(
   )
   timer.daemon = True
   timer.start()
+
+  # An approved restart of source that passed its startup check is an explicit
+  # retry: a commit that boot set aside for not finishing its start gets new
+  # boots. Not from a server that never got ready itself, though: Restart is all
+  # a failed database update leaves the owner, and forgetting its failed starts
+  # would serve the same broken release again every time.
+  from app.main import service_readiness
+  from app.platform_boot import forget_unready_boots
+  if (await asyncio.to_thread(service_readiness))["ready"]:
+    forget_unready_boots()
 
   from app import restart_ledger
 

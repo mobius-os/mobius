@@ -59,6 +59,7 @@ export function streamItemToBlock(item, { finalize = true } = {}) {
     }
   }
   if (item.type === 'secure_input') return { ...item }
+  if (item.type === 'work') return { type: 'work', ...(item.minor ? { minor: true } : {}) }
   if (item.type === 'error') {
     // Carry the whitelisted extras (resumable drives the one-tap Resume; the
     // single `pause` descriptor — {kind, resets_at?} — drives the calm "Paused"
@@ -160,7 +161,7 @@ function streamBlocksCoverMessageBlocks(msgBlocks, streamBlocks) {
     } else if (msgBlock.type === 'context_compaction') {
       if ((msgBlock.provider || '') !== (streamBlock.provider || '')) return false
       if ((msgBlock.trigger || '') !== (streamBlock.trigger || '')) return false
-    } else {
+    } else if (msgBlock.type !== 'work') {
       return false
     }
   }
@@ -188,7 +189,7 @@ function blockWeight(block) {
       + (block.answers ? 20 : 0)
   }
   if (block.type === 'error') return 40 + normalizeMirrorText(block.message).length
-  if (block.type === 'context_compaction') return 20
+  if (block.type === 'context_compaction' || block.type === 'work') return 20
   return 0
 }
 
@@ -221,6 +222,7 @@ function blocksLookLikeSameTurn(a, b) {
   if (a.type === 'tool') return !!(a.tool && a.tool === b.tool)
   if (a.type === 'question') return questionKey(a) === questionKey(b)
   if (a.type === 'error') return (a.message || '') === (b.message || '')
+  if (a.type === 'work') return true
   if (a.type === 'context_compaction') {
     return (a.provider || '') === (b.provider || '')
       && (a.trigger || '') === (b.trigger || '')
@@ -289,7 +291,7 @@ export function messageCoversAssistantStream(msg, items) {
       return (msgBlock.provider || '') === (block.provider || '')
         && (msgBlock.trigger || '') === (block.trigger || '')
     }
-    return false
+    return block.type === 'work'
   })
 }
 
@@ -464,13 +466,24 @@ export function streamItemsToAssistantPayload(items, options) {
 // Sealing that produces a stray empty assistant bubble sitting before the
 // steered user row, which reads as an orphaned fragment. A single real token
 // ("I ") IS renderable and stays; only the empty/whitespace case is dropped.
-// Any non-text block (tool/question/error) is always renderable.
+// A compaction still running is dropped at the seal (withoutCutOffCompaction).
+// Any other non-text block (tool/question/error) is always renderable.
 export function streamItemsHaveRenderableContent(items) {
   if (!Array.isArray(items) || items.length === 0) return false
   return items.some(item => {
     if (item?.type === 'text') return !!String(item.content || '').trim()
-    return true
+    return !isRunningCompaction(item)
   })
+}
+
+const isRunningCompaction = item => item?.type === 'context_compaction' && item.status === 'running'
+
+/** A compaction the end of its reply cut off never took effect, so it leaves no
+ *  marker; work after it proves it ended. Same rule as the saved reply
+ *  (_drop_cut_off_compaction in events.py). */
+function withoutCutOffCompaction(items) {
+  const last = items.findLastIndex(item => item?.type !== 'error')
+  return isRunningCompaction(items[last]) ? items.filter((_, index) => index !== last) : items
 }
 
 export function carryDurableBlockState(blocks, existingBlocks = []) {
@@ -575,7 +588,8 @@ export function promoteAssistantStream(
   { items, assistantMessageId = null, bridgeTs = null, runEndedTs = null },
 ) {
   if (!Array.isArray(items) || items.length === 0) return messages
-  const { content, blocks } = streamItemsToAssistantPayload(items)
+  const kept = withoutCutOffCompaction(items)
+  const { content, blocks } = streamItemsToAssistantPayload(kept)
   const ended = runEndedTs != null ? { run_ended_ts: runEndedTs } : {}
   // A message sent mid-run cuts one run into several rows, and the server
   // stamps its end on all of them. The earlier rows take it here too, or their
@@ -591,6 +605,9 @@ export function promoteAssistantStream(
     bridgeTs,
   })
   const bridgedMsg = bridgeIdx >= 0 ? messages[bridgeIdx] : null
+
+  // Nothing but a cut-off compaction: there is no reply to keep.
+  if (kept.length === 0) return withEnd(messages.filter(row => row !== bridgedMsg))
 
   if (bridgedMsg) {
     const merged = {
@@ -664,7 +681,8 @@ export function promoteAssistantStreamWithFollowingMessages(
   // With no bridge, promoteAssistantStream appends the completed assistant and
   // it is the boundary. With a bridge, preserve every newer local suffix row
   // but place the continuation before it.
-  const insertAt = bridgeIdx >= 0 ? bridgeIdx + 1 : promoted.length
+  const newerRows = bridgeIdx >= 0 ? source.length - bridgeIdx - 1 : 0
+  const insertAt = promoted.length - newerRows
   return [
     ...promoted.slice(0, insertAt),
     ...unseen,

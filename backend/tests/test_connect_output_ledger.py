@@ -32,7 +32,7 @@ async def test_full_output_survives_memory_reset_and_pages(client, auth):
   rid = 'a' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='echo yes', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task
@@ -63,7 +63,7 @@ async def test_late_upload_and_archived_retry(client, auth):
   rid = 'b' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='true', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task
@@ -80,11 +80,11 @@ async def test_late_upload_and_archived_retry(client, auth):
   connect._channels.clear()
   retry = await connect.exec_on_host(
     host_id, connect.ExecBody(cmd='true', request_id=rid, stream=True),
-    _owner=object())
+    sender=connect.CommandSender())
   assert retry['state'] == 'finished'
   with pytest.raises(connect.HTTPException) as conflict:
     await connect.exec_on_host(host_id, connect.ExecBody(
-      cmd='false', request_id=rid, stream=True), _owner=object())
+      cmd='false', request_id=rid, stream=True), sender=connect.CommandSender())
   assert conflict.value.status_code == 409
 
 
@@ -93,7 +93,7 @@ async def test_expired_unseen_admission_never_enqueues(client, auth):
   host_id, _token, ch = host(client, auth)
   err = await connect.exec_on_host(host_id, connect.ExecBody(
     cmd='true', request_id='c' * 16, stream=True,
-    admission_deadline=time.time() - 1), _owner=object())
+    admission_deadline=time.time() - 1), sender=connect.CommandSender())
   assert err.status_code == 504
   assert b'command_expired' in err.body
   assert ch.queue.empty()
@@ -139,7 +139,7 @@ async def test_recent_history_survives_without_storing_command_text(client, auth
   rid = 'f' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='echo private-token', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task
@@ -152,6 +152,28 @@ async def test_recent_history_survives_without_storing_command_text(client, auth
   db_bytes = connect_output._path(host_id).read_bytes()
   assert b'private-token' not in db_bytes
   assert b'private-token' not in connect._host_path(host_id).read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_a_description_names_the_command_and_stays_out_of_its_result(client, auth):
+  host_id, _token, ch = host(client, auth)
+  rid = 'd' * 16
+  body = connect.ExecBody(cmd='echo private-token', request_id=rid, stream=True,
+                          description='  Check free\n disk space ')
+  task = asyncio.create_task(connect.exec_on_host(host_id, body, sender=connect.CommandSender()))
+  assert 'description' not in await ch.queue.get()
+  connect._mark_command_started(host_id, rid)
+  await task
+  assert connect._active_public(host_id)[0]['label'] == 'Check free disk space'
+  # A running command keeps its name across a restart, when its text is gone.
+  record = connect._find_command(host_id, rid).record()
+  assert connect._ActiveCommand.from_record(record).label == 'Check free disk space'
+  connect._runner_result(host_id, connect.ResultBody(request_id=rid))
+  recent = connect._public_host(connect._load_host(host_id))['recent_commands']
+  assert recent[0]['label'] == 'Check free disk space'
+  assert 'description' not in connect_output.finished(host_id, rid)['result']
+  assert 'description' not in connect_output.view(host_id, rid, 0)[0]['result']
+  assert b'private-token' not in connect_output._path(host_id).read_bytes()
 
 
 def test_conflicting_seq_replay_is_rejected_without_partial_append(tmp_path, monkeypatch):
@@ -176,7 +198,7 @@ async def test_ledger_read_failure_is_explicit_503(client, auth, monkeypatch):
   rid = '1' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='true', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task

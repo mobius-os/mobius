@@ -1,0 +1,138 @@
+/* A project's Memory page: Settings' own header, then the notes
+   across the whole tab, drawn as the Memory app draws them
+   (mobius-os/app-memory, theme.js and constants.js; the mg- classes are its
+   graph's own). */
+.memory-page.settings { display: flex; flex-direction: column; overflow-x: hidden; padding-bottom: 0; scrollbar-gutter: auto; }
+.memory-page > .settings__content, .memory-page > .settings__content > :last-child, .memory-page .knowledge { flex: 1 0 auto; display: flex; flex-direction: column; }
+.memory-page .settings-subhead { margin-bottom: 18px; }
+/* Out of the column of settings, to both edges of the tab. */
+.notes { flex: 1 0 300px; display: flex; flex-direction: column; margin-inline: calc(50% - 50cqi); }
+
+/* A choice of view, as Settings draws one (CustomizationPage.css). */
+.notes__toggle { flex: none; display: flex; box-sizing: border-box; height: 44px; padding: var(--m-seg-pad, 3px); border: 1px solid var(--m-seg-line, var(--border)); border-radius: var(--m-radius-seg, 8px); background: var(--m-seg-fill, var(--bg)); }
+.notes__toggle button { display: grid; place-items: center; min-width: 40px; height: 100%; padding: 0 12px; border: 0; border-radius: var(--m-radius-seg-thumb, 5px); background: transparent; color: var(--muted); font: 14px var(--font); cursor: pointer; }
+.notes__toggle button[aria-pressed="true"] { background: var(--m-seg-thumb, var(--surface-2)); color: var(--text); }
+
+.notes__view { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.notes__fill { position: absolute; inset: 0; }
+.notes__muted { margin: 0; color: var(--muted); font-size: 13.5px; }
+.notes > .notes__muted { padding: 10px 14px; border-bottom: 1px solid var(--border); }
+/* In line with the page's header. */
+.notes-waiting { flex: none; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; box-sizing: border-box; width: min(660px, 100% - 44px); margin: 0 auto; padding: 0 0 10px; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+.notes-waiting details { flex: 1 1 240px; min-width: 0; }
+.notes-waiting summary { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; list-style: none; }
+.notes-waiting summary::-webkit-details-marker { display: none; }
+.notes-waiting summary svg { flex: none; width: 14px; height: 14px; transform: rotate(-90deg); transition: transform .16s ease; }
+.notes-waiting details[open] summary svg { transform: none; }
+.notes-waiting ul { max-height: 34vh; overflow-y: auto; margin: 0; padding: 0 0 4px 22px; list-style: none; }
+.notes-waiting li { display: flex; align-items: flex-start; gap: 8px; padding: 7px 0; border-top: 1px solid var(--border-light, var(--border)); color: var(--text); overflow-wrap: anywhere; }
+.notes-waiting li > div { flex: 1; min-width: 0; }
+/* The margins only widen where a tap counts. */
+.notes-waiting li button { flex: none; display: grid; place-items: center; width: 44px; height: 44px; margin-block: -12px; padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+.notes-waiting li button svg { width: 16px; height: 16px; }
+.notes-waiting li p { margin: 2px 0 0; color: var(--muted); }
+.notes-waiting > p { flex-basis: 100%; margin: 0; }
+.notes__dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.notes__unsaved { color: var(--warning-text); font-size: 12px; font-weight: 400; }
+
+/* The graph sizes itself to this; its mg- parts are styled here. */
+.notes-graph { position: absolute; inset: 0; overflow: hidden; }
+.mg-graph-canvas { display: block; cursor: grab; outline: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+.mg-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.notes-graph__hint { position: absolute; top: 12px; left: 50%; max-width: 92%; box-sizing: border-box; margin: 0; padding: 4px 12px; overflow: hidden; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 11px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; opacity: .92; transform: translateX(-50%); transition: opacity .35s ease, transform .35s ease; pointer-events: none; }
+.notes-graph__hint.is-dismissed { opacity: 0; transform: translate(-50%, -6px); }
+.notes-graph__hint-touch { display: none; }
+.mg-graph-controls { position: absolute; right: 12px; bottom: calc(12px + var(--shell-bottom-inset, 0px)); display: flex; overflow: hidden; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); box-shadow: 0 8px 28px rgb(0 0 0 / 24%); }
+.mg-graph-control { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; background: transparent; color: var(--text); cursor: pointer; touch-action: manipulation; }
+.mg-graph-control + .mg-graph-control { border-left: 1px solid var(--border); }
+.mg-graph-control svg { width: 18px; height: 18px; }
+
+.notes-legend { position: absolute; left: 12px; bottom: calc(12px + var(--shell-bottom-inset, 0px)); display: flex; flex-direction: column; width: 230px; max-width: calc(100% - 24px); max-height: 62%; overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: 0 8px 28px rgb(0 0 0 / 30%); }
+.notes-legend__toggle { flex: none; display: flex; align-items: center; gap: 8px; width: 100%; height: 44px; padding: 0 11px 0 13px; border: 0; background: color-mix(in srgb, var(--surface-2) 56%, transparent); color: var(--text); font: 700 11.5px var(--font); text-align: left; cursor: pointer; touch-action: manipulation; }
+.notes-legend__toggle > span:first-child { flex: 1; }
+.notes-legend__count { display: grid; place-items: center; box-sizing: border-box; min-width: 23px; height: 23px; padding-inline: 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.notes-legend__toggle svg { width: 16px; height: 16px; color: var(--muted); transition: transform .16s ease; }
+.notes-legend.is-open .notes-legend__toggle svg { transform: rotate(180deg); }
+.notes-legend__body { overflow-y: auto; overscroll-behavior: contain; padding: 3px 8px 8px; border-top: 1px solid var(--border); scrollbar-width: none; }
+.notes-legend__row { display: flex; align-items: center; gap: 9px; box-sizing: border-box; width: 100%; min-height: 44px; margin: 0; padding: 8px 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: 12px var(--font); text-align: left; }
+button.notes-legend__row { cursor: pointer; }
+.notes-legend__row > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notes-legend .notes__dot { width: 11px; height: 11px; box-shadow: 0 0 0 3px var(--surface-2); }
+
+.notes-list { overflow-y: auto; padding-bottom: calc(24px + var(--shell-bottom-inset, 0px)); }
+/* In line with the page's header, like every list in Settings. */
+.notes-list table { width: min(660px, 100%); margin: 0 auto; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+.notes-list th { position: sticky; top: 0; z-index: 1; padding: 11px 12px; border-bottom: 1px solid var(--border); background: var(--bg); color: var(--muted); font-size: 11.5px; font-weight: 650; text-align: left; white-space: nowrap; }
+.notes-list th button { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.notes-list th button span { margin-left: 5px; color: var(--accent); }
+.notes-list tbody tr { border-bottom: 1px solid var(--border-light, var(--border)); cursor: pointer; }
+.notes-list td { padding: 10px 12px; color: var(--text); }
+.notes-list__note button { display: flex; align-items: center; gap: 9px; max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: 600 13px var(--font); text-align: left; cursor: pointer; }
+.notes-list th.notes-list__note button { display: inline; font: inherit; }
+.notes-list__note button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notes-list__note .notes__unsaved { display: block; margin: 3px 0 0 18px; }
+.notes-list :is(th, td).notes-list__type { width: 82px; }
+.notes-list :is(th, td).notes-list__links { width: 76px; text-align: right; }
+.notes-list :is(th, td).notes-list__updated { width: 104px; text-align: right; }
+.notes-list td:is(.notes-list__links, .notes-list__updated) { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.notes-list__type span { padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 10.5px; font-weight: 600; }
+td.notes-list__type .is-hub { border-color: transparent; background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent-text, var(--accent)); }
+
+.notes-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 28px; text-align: center; }
+.notes-empty h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.notes-empty p { max-width: 340px; margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+
+/* One note, over the right of its pane; on a phone, over all of it. */
+.note-reader { z-index: 1000; display: flex; justify-content: flex-end; background: rgb(0 0 0 / 50%); overscroll-behavior: contain; animation: note-reader-fade .2s ease; }
+.note-reader__panel { position: relative; display: flex; flex-direction: column; box-sizing: border-box; width: min(980px, 96%); height: 100%; border-left: 1px solid var(--border); background: var(--bg); box-shadow: -12px 0 40px rgb(0 0 0 / 35%); color: var(--text); font-family: var(--font); animation: note-reader-in .22s cubic-bezier(.22, 1, .36, 1); }
+.note-reader__head { flex: none; display: flex; align-items: flex-start; gap: 8px; padding: 15px 16px 10px; }
+.note-reader__icon { flex: none; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 8px; background: var(--surface-2); color: var(--text); cursor: pointer; }
+.note-reader__icon:disabled { color: var(--muted); opacity: .4; cursor: default; }
+.note-reader__icon svg { width: 18px; height: 18px; }
+.note-reader__title { flex: 1; min-width: 0; padding-left: 3px; }
+.note-reader__title h2 { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.18; overflow-wrap: anywhere; }
+.note-reader__title p { display: flex; flex-wrap: wrap; gap: 2px 8px; margin: 5px 0 0; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.note-reader__head .notes__toggle button { padding: 0; }
+.note-reader__head .notes__toggle svg { width: 15px; height: 15px; }
+.note-reader__around { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 12px; border-block: 1px solid var(--border); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.note-reader__graph { flex: 1; min-height: 0; position: relative; background: var(--bg); }
+.note-reader__graph .mg-graph-controls { bottom: 12px; }
+.note-reader__scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 16px 20px; font-size: 14px; line-height: 1.62; }
+.note-reader__summary { margin: 0 0 22px; padding: 0 0 18px; border-bottom: 1px solid var(--border); }
+.note-reader__summary h3 { margin: 0 0 7px; font-size: 13px; font-weight: 700; line-height: 1.3; }
+.note-reader__summary p { max-width: 72ch; margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.6; }
+/* The panel already gives the page its edges. */
+.note-reader__scroll .file-document { max-width: 72ch; margin: 0; padding: 0; }
+.note-reader__foot { flex: none; display: flex; justify-content: flex-end; gap: 10px; padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); }
+
+:is(.notes, .note-reader, .notes__toggle) button:not(:where(.m-btn)):focus-visible { outline: 2px solid var(--focus-edge, var(--accent)); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) {
+  .notes-list tbody tr:hover, button.notes-legend__row:hover, .mg-graph-control:hover { background: var(--surface-2); }
+  .notes-list th button:hover, .notes__toggle button:hover, .notes-waiting li button:hover { color: var(--text); }
+  .note-reader__icon:not(:disabled):hover { background: var(--border); }
+}
+@media (pointer: coarse) {
+  .notes-graph__hint-mouse { display: none; }
+  .notes-graph__hint-touch { display: inline; }
+}
+/* The side padding Settings has at this width. */
+@container settings (max-width: 400px) {
+  .notes-waiting { width: calc(100% - 28px); }
+}
+@container settings (max-width: 640px) {
+  .notes-legend:not(.is-open) { width: min(174px, calc(100% - 178px)); }
+  .notes-legend.is-open { width: min(238px, calc(100% - 24px)); }
+  .notes__fill:has(.notes-legend.is-open) .mg-graph-controls { bottom: auto; top: 12px; }
+  .notes__fill:has(.notes-legend.is-open) .notes-graph__hint { display: none; }
+  .notes-list :is(.notes-list__type, .notes-list__links) { display: none; }
+}
+@media (max-width: 640px) {
+  .note-reader__panel { width: 100%; border-left: 0; box-shadow: none; }
+  .note-reader__head { padding: 11px 12px 8px; }
+}
+@keyframes note-reader-fade { from { opacity: 0; } }
+@keyframes note-reader-in { from { transform: translateX(20px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .note-reader, .note-reader__panel { animation: none; }
+  .notes-graph__hint, .notes-legend__toggle svg { transition: none; }
+}

@@ -5,13 +5,12 @@
 // pointer, rather than read from the CSS text.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 
-const root = resolve(import.meta.dirname, '../../../..')
 const STYLES = [
   'index.css',
   'components/ChatView/QuestionCard.css',
@@ -25,8 +24,7 @@ let browser, css, viteCache
 before(async () => {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'card-action-vite-'))
-  const vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+  const vite = await createPageTestServer(viteCache)
   try {
     const sheets = await Promise.all(STYLES.map(file => vite.ssrLoadModule(`/src/${file}?inline`)))
     css = sheets.map(sheet => sheet.default).join('\n')

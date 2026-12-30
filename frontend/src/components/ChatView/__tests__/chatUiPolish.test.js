@@ -17,7 +17,7 @@ function stripComments(css) {
 
 test('an empty chat keeps the Möbius brand anchor above its prompt', () => {
   assert.match(chatView, /<div className="chat__empty">\s*<ChatLandingGreeting onSuggestion=\{restoreComposerText\} draft=\{input\} \/>/)
-  assert.match(chatLandingGreeting, /src=\{MOBIUS_LOGO_URL\}/)
+  assert.match(chatLandingGreeting, /<MobiusLogo className=\"chat__empty-glyph\"/)
   assert.match(chatLandingGreeting, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
   assert.match(chatCss, /\.chat__empty-glyph\s*\{[\s\S]*?width:\s*76px/)
 })
@@ -96,7 +96,7 @@ test('primary actions reuse one mounted glyph stack', () => {
   assert.match(
     chatInputBar,
     /<ArrowRight className="chat__action-glyph chat__action-glyph--send" width=\{24\} height=\{24\} \/>/,
-    'Send keeps its established 24px SDK glyph scale',
+    'Send keeps its 24px drawing attributes; the composer tokens set the drawn size',
   )
   assert.match(
     chatInputBar,
@@ -213,6 +213,13 @@ test('held References: closed ones are unseen, an open list stays shown', () => 
     'an open held list is never hidden, so it leaves no list-sized gap')
 })
 
+test('a glyph larger than its box cannot push the primary action icons off centre', () => {
+  const rule = stripComments(chatCss).match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
+  assert.match(rule, /grid-template:\s*100% \/ 100%/,
+    'the shared cell must stay the size of its box when desktop density shrinks it')
+  assert.match(rule, /place-items:\s*center/)
+})
+
 test('transitions into Stop are sequential while Send to Steer stays immediate', () => {
   const css = stripComments(chatCss)
   const glyphStackRule = css.match(/\.chat__action-glyphs\s*\{[^}]*\}/)?.[0] || ''
@@ -240,24 +247,10 @@ test('transitions into Stop are sequential while Send to Steer stays immediate',
     'reduced-motion users should skip the staged handoff')
 })
 
-test('running activity uses a masked solid-text sweep, not gradient-clipped text', () => {
-  const css = stripComments(chatCss)
-  const sweepRules = css
-    .match(/\.chat__activity-label-sweep\s*\{[^}]*\}/g)
-    ?.join('\n') || ''
-
-  assert.match(sweepRules, /mask-image:\s*linear-gradient/,
-    'the bright band should be revealed by a moving mask over solid text')
-  assert.doesNotMatch(sweepRules, /background-clip:\s*text/,
-    'the activity label must not use gradient-clipped text')
-  assert.doesNotMatch(sweepRules, /-webkit-text-fill-color:\s*transparent/,
-    'the base or sweep text must never depend on transparent text fill')
-})
-
 test('queued row actions are compact and evenly spaced in send · edit · cancel order', () => {
   const css = stripComments(chatCss)
   const trayRule = css.match(/\.queued\s*\{[^}]*\}/)?.[0] || ''
-  const rowRule = css.match(/\.queued__row\s*\{[^}]*\}/)?.[0] || ''
+  const rowRule = css.match(/\.queued__line\s*\{[^}]*\}/)?.[0] || ''
   const toggleRule = css.match(/\.queued__toggle\s*\{[^}]*\}/)?.[0] || ''
   const actionRule = css.match(/\.queued__action\s*\{[^}]*\}/)?.[0] || ''
   const focusRule = css.match(/\.queued__action:focus-visible\s*\{[^}]*\}/)?.[0] || ''
@@ -275,10 +268,9 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(actionRule, /width:\s*var\(--foot-row-control\)/)
   assert.match(actionRule, /height:\s*var\(--foot-row-control\)/)
   assert.match(actionRule, /border:\s*0/)
-  // With only a mouse the row is slimmer, and the message's own padding must
-  // not hold it at the taller height. Touch keeps 32px.
+  // With only a mouse the row is slimmer. Touch keeps 32px.
   assert.match(trayRule, /--foot-row-control:\s*32px/)
-  assert.match(css, /not \(any-pointer: coarse\)\) \{\s*\.queued \{ --foot-row-h: 28px; --foot-row-control: 28px;[^}]*\}\s*\.queued__toggle \{ padding-block: 4px; \}/)
+  assert.match(css, /not \(any-pointer: coarse\)\) \{\s*\.queued \{ --foot-row-h: 28px; --foot-row-control: 28px;/)
   assert.doesNotMatch(css, /\.queued__action \+ \.queued__action/,
     'the shared hit area is the only spacing between actions')
 
@@ -305,9 +297,9 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
     /queued__steer[\s\S]*?queued__edit[\s\S]*?queued__cancel/,
     'DOM order is send · edit · cancel',
   )
-  assert.match(queuedMessages, /<DoubleChevronRight width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /<Pencil width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /iconSize=\{16\}/)
+  assert.match(queuedMessages, /<DoubleChevronRight width=\{15\} height=\{15\}/)
+  assert.match(queuedMessages, /<Pencil width=\{15\} height=\{15\}/)
+  assert.match(queuedMessages, /iconSize=\{15\}/)
 })
 
 // Splits CSS into the text inside `@media (hover: hover) and (pointer: fine)`
@@ -342,15 +334,14 @@ test('queued tray hover fills never stick after a touch expand or collapse', () 
   assert.doesNotMatch(ungated, /\.queued[\w-]*(?:[.:][\w-]+|\([^)]*\))*:hover/,
     'queued tray :hover rules must live inside (hover: hover) and (pointer: fine)')
 
-  // A hovered row must neither sink to --bg (a hole in the tray) nor take the
-  // action wells' own fill, which would erase the send/edit/cancel buttons.
-  const fill = (rule) => rule.match(/background:\s*([^;]+);/)?.[1].trim()
-  const rowFill = fill(gated.match(/\.queued__row:hover\s*\{[^}]*\}/)?.[0] || '')
-  const actionFill = fill(ungated.match(/\.queued__action\s*\{[^}]*\}/)?.[0] || '')
-  assert.ok(rowFill, 'hovered queued rows have a fill')
-  assert.ok(actionFill, 'queued action wells have a resting fill')
-  assert.notEqual(rowFill, actionFill, 'hovered row fill must differ from the action wells')
-  assert.doesNotMatch(rowFill, /var\(--bg\)/)
+  // The highlight every row above the message box shares follows the same rule.
+  assert.doesNotMatch(ungated, /\.chat__(?:wait-line|wait-summary|handoff-summary|progress-step)[\w-]*:hover/)
+
+  // Header and rows share one wash over the card's own fill; a fixed colour
+  // disappeared, or read as a hole, on some themes' cards.
+  const rowHover = gated.match(/[^{}]*\.queued__row:hover[^{}]*\{[^}]*\}/)?.[0] || ''
+  assert.match(rowHover, /\.queued__bar:hover/)
+  assert.match(rowHover, /--foot-row-wash:\s*color-mix\(in srgb, var\(--text\) 5%, transparent\)/)
 
   // Press feedback stays available to touch.
   assert.match(ungated, /\.queued__cancel:not\(:disabled\):active\s*\{[^}]*var\(--danger\)/)
@@ -358,26 +349,15 @@ test('queued tray hover fills never stick after a touch expand or collapse', () 
 
 test('queued message content participates in native text selection', () => {
   const css = stripComments(chatCss)
-  const toggleRule = css.match(/\.queued__toggle\s*\{[^}]*\}/)?.[0] || ''
-
-  assert.match(toggleRule, /user-select:\s*text/,
-    'desktop drag selection should include queued user text')
-  assert.match(toggleRule, /-webkit-user-select:\s*text/,
-    'WebKit should not inherit the global button selection lock')
-  assert.match(toggleRule, /-webkit-touch-callout:\s*default/,
-    'touch selection should keep the native action menu')
-  assert.match(queuedMessages, /const MessageSurface = needsTruncation \? 'button' : 'div'/,
-    'a non-disclosure queued message should be ordinary selectable content')
-  assert.match(
-    queuedMessages,
-    /event\.detail !== 0[\s\S]*pointerSelectionChangedWithin\([\s\S]*event\.currentTarget[\s\S]*\) return[\s\S]*toggle\(key\)/,
-    'selecting a long queued message must not also toggle its disclosure',
-  )
-  assert.doesNotMatch(
-    queuedMessages,
-    /className="queued__toggle"[\s\S]{0,160}onPointerDown=\{\(e\) => e\.preventDefault\(\)/,
-    'the queued message surface must not cancel selection at pointer-down',
-  )
+  // A message shown whole in its line, and the full text of an opened one, are
+  // ordinary text; only a line that opens something is a button.
+  for (const rule of ['queued__toggle--static', 'queued__full-text']) {
+    const body = css.match(new RegExp(`\\.${rule}\\s*\\{[^}]*\\}`))?.[0] || ''
+    assert.match(body, /[^-]user-select:\s*text/, `${rule}: desktop drag selection`)
+    assert.match(body, /-webkit-user-select:\s*text/, `${rule}: WebKit's global button selection lock`)
+    assert.match(body, /-webkit-touch-callout:\s*default/, `${rule}: the native touch menu`)
+  }
+  assert.match(queuedMessages, /const Line = canOpen \? 'button' : 'div'/)
 })
 
 test('the history strip\'s back control keeps a 26px well with a 44px tap target', () => {
@@ -401,4 +381,77 @@ test('Customization: Large text and Wide chat scale the existing lengths, never 
   assert.match(chatCss, /\.chat__input \{[^}]*font-size: calc\(16px \* var\(--m-chat-text-scale, 1\)\)/)
   assert.match(chatCss, /\.chat__list \{[^}]*max-width: calc\(768px \* var\(--m-chat-width-scale, 1\)\)/)
   assert.match(chatCss, /\.chat__form \{[^}]*max-width: calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
+})
+
+test('an armed ✓ lights up in the × footprint without a box, under a pointer too', () => {
+  const css = stripComments(chatCss)
+  const { gated } = splitFinePointerHover(css)
+  // Goal and Waiting rows: the × only changes colour under a pointer, and the
+  // ✓ it turns into is the same glyph slot in the text colour.
+  const armed = css.match(/\n\.chat__row-dismiss--armed \{([^}]*)\}/)?.[1] || ''
+  assert.match(armed, /color: var\(--text\);/)
+  assert.doesNotMatch(armed, /background/, 'the armed ✓ paints no tinted box')
+  assert.doesNotMatch(css, /\.chat__row-dismiss[^{]*\{[^}]*background: (?!transparent)/,
+    'no rest, armed or hover state gives the dismiss a fill')
+  assert.match(gated, /\.chat__row-dismiss:not\(:disabled\):hover \{\s*color: var\(--text\);\s*\}/)
+  // Queued messages: the armed Discard ✓ looks the same, whatever its hover does.
+  const queued = css.match(/\.queued__cancel\[data-armed\]:not\(:disabled\) \{([^}]*)\}/)?.[1] || ''
+  assert.match(queued, /color: var\(--text\);/)
+  assert.match(queued, /background: transparent;/)
+  // Stopping…, disabled and keyboard focus keep their own treatment.
+  assert.match(css, /\.chat__row-dismiss-text \{\s*padding: 0 4px;\s*\}/)
+  assert.match(css, /\.chat__row-dismiss:disabled \{\s*cursor: default;\s*opacity: 0\.6;\s*\}/)
+  assert.match(css, /\.chat__row-dismiss:focus-visible \{\s*outline: 2px solid var\(--accent\);\s*outline-offset: -2px;\s*\}/)
+})
+
+test('the Goal and Waiting cards and the queued messages share the composer panel', () => {
+  const css = stripComments(chatCss)
+  for (const selector of ['.chat__progress-rail', '.chat__wait-card', '.queued']) {
+    const body = [...css.matchAll(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`, 'g'))].map(m => m[1]).join('')
+    assert.match(body, /background: var\(--composer-panel\);/, `${selector}: the Brain menu's opaque panel`)
+    assert.match(body, /border: 1px solid color-mix\(in srgb, var\(--text\) 10%, transparent\);/, `${selector}: a faint text edge`)
+    assert.doesNotMatch(body, /backdrop-filter/, `${selector}: opaque, so nothing to blur`)
+  }
+  assert.doesNotMatch(css, /\.chat__progress-rail:has\([^)]*\) \{\s*background/, 'an open Goal keeps the same panel')
+  assert.doesNotMatch(css, /\.chat__handoffs \.chat__wait-card \{[^}]*background/, 'grouped waits keep the same panel')
+})
+
+test('inside the foot cards, lines and the edited row are drawn from the text, and grey text darkens on a lit row', () => {
+  const css = stripComments(chatCss)
+  const foot = css.match(/\n\.chat__foot \{([^}]*)\}/)?.[1] || ''
+  assert.match(foot, /--foot-card-line: color-mix\(in srgb, var\(--text\) 12%, transparent\);/)
+  assert.match(foot, /--foot-row-muted: color-mix\(in srgb, var\(--muted\) 70%, var\(--text\)\);/)
+  // Lines and outlines on the cards take the text tint in the foot and keep the
+  // theme's hairline where the same parts render outside it (saved Goal cards).
+  const line = 'var\\(--foot-card-line, var\\(--border-light\\)\\)'
+  for (const [selector, side] of [['.chat__wait-details', 'border-bottom'], ['.chat__goal-plan', 'border-bottom'],
+    ['.chat__progress-text', 'border-bottom'], ['.chat__archived-restore', 'border'], ['.chat__wait-cancel', 'border'],
+    ['.chat__goal-execution', 'border-top'], ['.chat__goal-helper-question', 'border-left']]) {
+    const body = css.match(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`))?.[1] || ''
+    assert.match(body, new RegExp(`${side}: 1px solid ${line};`), `${selector}: a text-tint line with a fallback`)
+  }
+  assert.doesNotMatch(css, /var\(--foot-card-line\)/, 'every use falls back outside the foot')
+  const edited = css.match(/\n\.queued__row--in-composer \{([^}]*)\}/)?.[1] || ''
+  assert.match(edited, /background-color: color-mix\(in srgb, var\(--text\) 10%, transparent\);/)
+  assert.match(edited, /--muted: var\(--foot-row-muted\);/)
+  // Opened as well, the edited row keeps its stronger tint over the opened row's.
+  assert.match(css, /\n\.queued__row--in-composer:has\(> \.chat__foot-rise\) \{\s*background-color: color-mix\(in srgb, var\(--text\) 10%, transparent\);/)
+  // The Waiting card's helper rows darken their grey text when open or hovered.
+  assert.match(css, /\n\.chat__helper-list \.chat__subagent\[aria-expanded="true"\] \{\s*--muted: var\(--foot-row-muted\);/)
+  assert.match(css, /\.chat__helper-list \.chat__subagent--openable:hover \{ --muted: var\(--foot-row-muted\); \}/)
+  assert.match(css, /\n\.queued__row:has\(> \.chat__foot-rise\) \{\s*--muted: var\(--foot-row-muted\);/)
+  const { gated } = splitFinePointerHover(css)
+  assert.match(gated, /--foot-row-wash: [^;]+;\s*--muted: var\(--foot-row-muted\);/, 'a hovered row darkens its grey text')
+  assert.doesNotMatch(css, /\.chat__wait-card:has\(> \.chat__foot-rise\) \{\s*border-color/, 'opening a wait keeps its edge')
+  // Small error text on the cards uses the theme's readable danger text colour.
+  assert.match(css, /\n\.chat__progress-error \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
+  assert.match(css, /\n\.chat__wait-error \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
+  assert.match(css, /\n\.queued__rejection \{[^}]*color: var\(--danger-text, var\(--danger\)\);/)
+})
+
+test('send, stop and mic stay centred on one line, even with Large text, and bottom-align only beside a tall draft', () => {
+  const css = stripComments(chatCss)
+  const action = css.match(/\n\.chat__action \{([^}]*)\}/)?.[1] || ''
+  assert.doesNotMatch(action, /align-self/)
+  assert.match(css, /\[data-composer-tall\] \.chat__input-line \{\s*align-items: flex-end;\s*\}/)
 })

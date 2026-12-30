@@ -64,7 +64,7 @@ function mountHiddenEntry() {
   const messages = [{ role: 'user', cid: 'user', content: 'Prompt' }, { role: 'assistant', id: 'a', content: 'Answer' }]
   hook = renderHook(value => useScrollMode(value), {
     chatId: 'entry-reveal', scrollRef: { current: scroll }, spacerRef: { current: spacer },
-    lastUserMsgRef: { current: user }, chatRef: { current: chat }, footRef: { current: { offsetHeight: 80 } },
+    lastUserMsgRef: { current: user }, chatRef: { current: chat }, footRef: { current: { offsetHeight: 80, querySelectorAll: () => [] } },
     messages, messagesRef: { current: messages }, initialEntryPhase: 'ready', ownsReadingPosition: true,
   })
   // Fires every currently scheduled timer with this delay, as the browser

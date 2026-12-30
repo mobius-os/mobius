@@ -1,5 +1,4 @@
-import { useId } from 'react'
-import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import { lazy, Suspense, useId } from 'react'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import LifecycleIcon from './LifecycleIcon.jsx'
@@ -8,8 +7,19 @@ import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
 import { useMinuteNow } from './countdownClock.js'
 import { providerInfoFor } from './providerRegistry.jsx'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import Notice from '../ui/Notice.jsx'
+
+// Few chats ever reach a provider limit, so its switch (and the library behind it)
+// downloads when one does. If it can't, the browser's own does the same.
+const Switch = lazy(() => import('@openai/apps-sdk-ui/components/Switch').then(
+  ({ Switch: SdkSwitch }) => ({ default: SdkSwitch }),
+  () => ({ default: PlainSwitch }),
+))
+function PlainSwitch({ onCheckedChange, ...props }) {
+  return <input type="checkbox" role="switch" onChange={onCheckedChange} {...props} />
+}
 
 // The single renderer for the error/pause/park card family. MsgContent consumes
 // both persisted blocks and the converted live stream, so source selection
@@ -36,7 +46,7 @@ export function errorCardViewModel(block) {
   // The provider's safety check declined this conversation on this model.
   // Time does not change that outcome, so it is never presented as a retry.
   const providerRefusal = block.pause?.kind === 'provider_refusal'
-  const { checkAt, resetAt } = pauseTiming(block.pause)
+  const { checkAt } = pauseTiming(block.pause)
   const parked = isProviderLimitPause(block.pause) || (!!checkAt && !block.pause?.kind)
   // Old saved handoff notes lacked the pause descriptor. Recognize only
   // that exact producer's prefix; unrelated resumable errors remain errors.
@@ -70,15 +80,18 @@ export function errorCardViewModel(block) {
     className: `chat__text--error${benign ? ' chat__text--parked' : ''}`,
     label: settlementRecovery ? 'Work interrupted' : credits ? 'Credits needed' : goalHandoff ? 'Goal paused' : providerRefusal ? 'Model declined' : modelCapacityExhausted ? 'Model still busy' : modelCapacity ? 'Model busy' : parked ? 'Rate limit' : (resourceWait ? 'Waiting' : (block.pause ? 'Paused' : 'Error')),
     checkLabel: formatResetTime(checkAt),
-    resetLabel: parked ? formatResetTime(resetAt) : null,
   }
 }
 
 // Credits belong to the provider account, which may be a shared workspace
-// someone else manages, so name it and offer both routes to a refill.
-function creditsCopy(provider) {
+// someone else manages, so name it and offer both routes to a refill, or none
+// where Möbius may not point to buying credits.
+export function creditsCopy(provider, forSale = canBuyCredits()) {
   const where = provider ? `Your ${providerInfoFor(provider).label} workspace` : 'Your workspace'
-  return `${where} is out of credits. Your progress is saved. Add credits, or ask whoever manages that workspace, then Resume.`
+  const next = forSale
+    ? 'Add credits, or ask whoever manages that workspace, then Resume.'
+    : 'Resume once it has credits again.'
+  return `${where} is out of credits. Your progress is saved. ${next}`
 }
 
 // The refusal card names only the moves this viewer is actually offered: the
@@ -110,43 +123,42 @@ export function refusalActionSentence({ switchModel = false, freshSession = fals
   return ''
 }
 
-// The next retry, read at a glance: the bare clock when it is today, the day
-// and clock otherwise ("Tomorrow 09:00", "11th Sep 2026, 13:40").
-export function retryClockLabel(iso) {
-  const label = formatResetTime(iso)
-  if (!label) return null
-  if (label.startsWith('today at ')) return label.slice('today at '.length)
-  if (label.startsWith('tomorrow at ')) return `Tomorrow ${label.slice('tomorrow at '.length)}`
-  return label
+// All a provider-limit card says about time: when the provider resets, and the
+// next check when that is a different moment. A check is not proof of a reset,
+// so an unknown reset is named as unknown and a passed one is never a promise.
+export function LimitTimes({ pause, autoResume = false }) {
+  // "tomorrow at 09:00" becomes "today at 09:00" at midnight, and nothing else
+  // re-renders an idle chat.
+  const now = useMinuteNow(true)
+  const { checkAt, resetAt } = pauseTiming(pause)
+  const reset = formatResetTime(resetAt)
+  const check = formatResetTime(checkAt)
+  const showCheck = check && check !== reset && new Date(checkAt) > now && (autoResume || !reset)
+  return (
+    <div className="chat__recovery-copy chat__limit-times">
+      {reset
+        ? <span>{new Date(resetAt) > now ? 'Resets' : 'Was due to reset'} <b>{reset}</b></span>
+        : <span>Reset time unknown</span>}
+      {showCheck && <>{' '}<span>{autoResume ? 'Next retry' : 'Next check'} <b>{check}</b></span></>}
+    </div>
+  )
 }
 
-// The next retry of a queued card on one line: when, and the auto-continue
-// policy that acts on it.
-export function RetryNextRow({ retryAt, autoResumeControl }) {
-  // "Tomorrow 09:00" becomes "09:00" at midnight, and nothing else re-renders
-  // an idle chat.
-  useMinuteNow(!!retryAt)
-  const switchId = useId()
+// The auto-continue policy: the chat menu's switch, with its label before it.
+function AutoContinue({ control }) {
+  const id = useId()
   return (
-    <div className="chat__retry-next">
-      <div className="chat__retry-next-when">
-        <span className="chat__retry-next-label">Next retry</span>{' '}
-        <span className="chat__retry-next-time">{retryClockLabel(retryAt) || 'Automatic'}</span>
-      </div>
-      {autoResumeControl && (
-        <div className="chat__retry-auto">
-          <label className="chat__retry-next-label" htmlFor={switchId}>
-            {autoResumeControl.saving ? 'Saving…' : 'Auto-continue'}
-          </label>
-          <Switch
-            className="chat-policy-switch"
-            id={switchId}
-            checked={!!autoResumeControl.enabled}
-            onCheckedChange={() => autoResumeControl.onToggle()}
-            disabled={!!autoResumeControl.saving}
-          />
-        </div>
-      )}
+    <div className="chat__auto-continue">
+      <label htmlFor={id}>{control.saving ? 'Saving…' : 'Auto-continue'}</label>
+      <Suspense fallback={<span className="chat__auto-continue-space" />}>
+        <Switch
+          className="chat-policy-switch"
+          id={id}
+          checked={!!control.enabled}
+          onCheckedChange={() => control.onToggle()}
+          disabled={!!control.saving || !!control.disabled}
+        />
+      </Suspense>
     </div>
   )
 }
@@ -162,9 +174,9 @@ export default function ErrorCard({
   resetElapsed = false,
   recoveryCredit = null,
   refusalActions = null,
-  // The auto-continue policy of a queued retry ({ enabled, saving, error,
-  // onToggle }), shown beside the next retry time it governs. Only the owner
-  // of the tail card gets it; the action bar then leaves it out.
+  // The auto-continue policy of a provider-limit card ({ enabled, saving,
+  // disabled, error, onToggle }). It shares the Technical details row, in the
+  // same place on or off. Only the owner of the tail card gets it.
   autoResumeControl = null,
   cardRef,
   children,
@@ -189,27 +201,12 @@ export default function ErrorCard({
     ? !manualRecovery
       ? 'Your work is safe. Möbius will retry with increasing pauses, up to five times. If the model stays busy, you can choose another model and Resume.'
       : 'Automatic model recovery is unavailable. Choose another model and Resume your saved work.'
-    : vm.parked
-    ? autoResume
-      // The scheduler retries at a check time, which can come before the provider
-      // has reset (or with no known reset at all), so promise a retry, not a result.
-      ? 'Your work is saved. Möbius will retry automatically; the provider may still be limited.'
-      : resetElapsed
-        ? 'Your work is safe. You can retry now; the provider may still be limited.'
-        : recoveryCredit?.label
-          ? `Your work is safe. ${recoveryCredit.label}. Continuing now may use it.`
-          : 'Your work is safe. Turn on auto-continue, or try again manually.'
+    // A provider limit needs only its times (LimitTimes), plus a warning when
+    // continuing could spend paid usage.
+    : vm.parked && recoveryCredit?.label
+    ? `${recoveryCredit.label}.${autoResume ? '' : ' Continuing now may use it.'}`
     : null
-  // A queued retry names the check time once, in its retry row. The copy adds
-  // only what that row cannot say: the credit note, an unknown reset, or a
-  // provider reset that differs from that check.
   const queued = vm.parked && autoResume
-  const queuedNote = queued ? [
-    recoveryCredit?.label ? `${recoveryCredit.label}.` : null,
-    !vm.resetLabel
-      ? 'Provider reset time unknown.'
-      : vm.resetLabel !== vm.checkLabel ? `Provider reports the limit resets ${vm.resetLabel}.` : null,
-  ].filter(Boolean).join(' ') : ''
   const technicalDetails = block.message && (
     <details className="chat__recovery-details">
       <summary>
@@ -231,8 +228,7 @@ export default function ErrorCard({
       tone={vm.tone}
       className={vm.className + (vm.parked ? ' chat__text--limit' : '') + (queued ? ' chat__text--queued' : '')}
       noticeRef={cardRef}
-      // A queued provider-limit card carries the warning mark, not a clock:
-      // its retry row is where the time lives. Every other card keeps the
+      // A queued provider-limit card carries the warning mark. Every other card keeps the
       // shared Notice icons.
       icon={<LifecycleIcon>{queued
         ? <ExclamationMarkCircle width={18} height={18} />
@@ -251,14 +247,9 @@ export default function ErrorCard({
         {vm.parked || vm.modelCapacity || vm.providerRefusal ? (
           <>
             <div className="chat__recovery-title">{recoveryTitle}</div>
-            <div className="chat__recovery-copy">
-              {queuedNote ? `${recoveryCopy} ${queuedNote}` : recoveryCopy}
-            </div>
-            {!queued && vm.parked && <div className="chat__recovery-copy">
-              {vm.resetLabel ? `Provider reports the limit resets ${vm.resetLabel}.` : 'Provider reset time unknown.'}
-              {vm.checkLabel ? ` Next retry check ${vm.checkLabel}.` : ''}
-            </div>}
-            {!queued && technicalDetails}
+            {vm.parked && <LimitTimes pause={block.pause} autoResume={autoResume} />}
+            {recoveryCopy && <div className="chat__recovery-copy">{recoveryCopy}</div>}
+            {!vm.parked && technicalDetails}
           </>
         ) : vm.benign ? (
           <>
@@ -305,20 +296,17 @@ export default function ErrorCard({
           </>
         )}
       </div>
-      {/* The one time to watch, named once, with the policy that acts on it.
-          Outside the status body: its toggle is interactive. */}
-      {queued && (
-        <RetryNextRow
-          retryAt={pauseTiming(block.pause).checkAt}
-          autoResumeControl={autoResumeControl}
-        />
+      {/* Outside the status body: the details and the policy are interactive. */}
+      {vm.parked && (technicalDetails || autoResumeControl) && (
+        <div className="chat__limit-options">
+          {technicalDetails}
+          {autoResumeControl && <AutoContinue control={autoResumeControl} />}
+        </div>
       )}
-      {queued && autoResumeControl?.error && (
+      {vm.parked && autoResumeControl?.error && (
         <span className="chat__recovery-action-error" role="alert">{autoResumeControl.error}</span>
       )}
       {children}
-      {/* A queued retry keeps its details last, under the actions. */}
-      {queued && technicalDetails}
     </Notice>
   )
 }

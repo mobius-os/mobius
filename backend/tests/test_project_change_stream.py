@@ -53,6 +53,21 @@ def test_a_save_reaches_an_open_stream_without_polling(client, auth):
   assert pushed["cursor"] == change["id"] > first["cursor"]
 
 
+def test_a_member_is_never_told_the_title_of_the_chat_an_agent_worked_in(client, auth, db):
+  """A change recorded before agents lost their chat's title still holds it."""
+  project, _member, mo_token = _shared(client, auth)
+  db.add(models.ProjectChange(
+    project_id=project, kind="agent_run_completed", actor_key="agent:private", display_name="Selling the shop",
+  ))
+  db.commit()
+  page = client.get(f"/api/projects/{project}/changes?after=0", headers={"Authorization": f"Bearer {mo_token}"})
+  with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
+    ws.send_text(json.dumps({"type": "hello", "token": mo_token, "after": 0}))
+    pushed = json.loads(ws.receive_text())
+  for changes in (page.json()["changes"], pushed["changes"]):
+    assert (changes[-1]["kind"], changes[-1]["display_name"]) == ("agent_run_completed", "Project agent")
+
+
 def test_a_reconnecting_stream_catches_up_from_its_cursor(client, auth):
   project, _member, mo_token = _shared(client, auth)
   mo = {"Authorization": f"Bearer {mo_token}"}

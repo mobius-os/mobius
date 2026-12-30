@@ -14,7 +14,7 @@ import {
   pointerSelectionChangedWithin,
   textSelectionSnapshot,
 } from '../../lib/selectableTextControl.js'
-import { formatRelativeTime, iconKindForSource, mergeNotificationRows } from './notificationsModel.js'
+import { formatRelativeTime, iconKindForSource, mergeNotificationRows, notificationButtons, notificationProgress } from './notificationsModel.js'
 import ApprovalsScreen, { ApprovalsLine } from './ApprovalsScreen.jsx'
 import './NotificationsView.css'
 
@@ -24,6 +24,26 @@ const ICONS = {
   chat: Chat,
   app: Grid,
   default: Bell,
+}
+
+// Whether focus is still the panel's to move once a press is done: in it, or
+// dropped to the page with the button that had it. A tap leaves it in the
+// chat's draft on purpose while the keyboard is up (NotificationCenter).
+function panelHasFocus() {
+  const active = document.activeElement
+  return !active || active === document.body || Boolean(active.closest('#notification-preview'))
+}
+
+// Where running work stands. It sits inside the row's own button, so it is
+// spans, and a screen reader hears one sentence instead of every step.
+function Progress({ steps, current }) {
+  return (
+    <span className="notifications__steps" role="img" aria-label={`Step ${current} of ${steps.length}: ${steps[current - 1]}`}>
+      {steps.map((step, index) => (
+        <span key={index} className={index + 1 < current ? 'is-done' : index + 1 === current ? 'is-now' : undefined}>{step}</span>
+      ))}
+    </span>
+  )
 }
 
 // A deliberately small shell preview, not a new navigation world. TRUST:
@@ -47,7 +67,7 @@ export default function NotificationsView({
 }) {
   const queryClient = useQueryClient()
   const {
-    data, isLoading, isError, hasNextPage, fetchNextPage, isFetchingNextPage,
+    data, isLoading, isError, isFetching, hasNextPage, fetchNextPage, isFetchingNextPage,
     isFetchNextPageError,
   } = notificationQueries.list.useQuery({ enabled: active })
   const historyRows = data?.pages.flat() ?? []
@@ -63,7 +83,8 @@ export default function NotificationsView({
   const [markAllError, setMarkAllError] = useState(false)
   const [dismissState, setDismissState] = useState({})
   const [recoveryState, setRecoveryState] = useState({})
-  // Null, or how the approvals screen was last opened or left: a key press moves focus with it.
+  // Null, or how the approvals screen was last opened or left: `focus` when
+  // focus moves with it, and `sent` is what it closed itself after sending.
   const [approvals, setApprovals] = useState(null)
 
   // Relative labels are live information, not a one-time formatting pass.
@@ -80,8 +101,9 @@ export default function NotificationsView({
   }, [active])
 
   useEffect(() => {
+    // Paging during a refresh would cancel it and append to the old pages.
     if (
-      !active || !hasNextPage || isFetchingNextPage || isFetchNextPageError
+      !active || !hasNextPage || isFetching || isFetchNextPageError
       || !contentRef.current || !paginationRef.current
       || typeof IntersectionObserver === 'undefined'
     ) return undefined
@@ -90,7 +112,7 @@ export default function NotificationsView({
     }, { root: contentRef.current, rootMargin: '120px 0px', threshold: 0 })
     observer.observe(paginationRef.current)
     return () => observer.disconnect()
-  }, [active, fetchNextPage, hasNextPage, isFetchNextPageError, isFetchingNextPage])
+  }, [active, fetchNextPage, hasNextPage, isFetchNextPageError, isFetching])
 
   const handleClearAll = async () => {
     if (!rows.length || isClearing || !confirmClear) return
@@ -155,8 +177,9 @@ export default function NotificationsView({
   if (approvals?.open) {
     return (
       <section id="notification-preview" className="notifications notifications--approvals" aria-labelledby="notification-preview-title">
-        <ApprovalsScreen focusBack={approvals.byKey} onOpenTarget={onOpenTarget}
-          onBack={event => setApprovals({ open: false, byKey: event.detail === 0 })} />
+        <ApprovalsScreen focusBack={approvals.focus} onOpenTarget={onOpenTarget}
+          onSent={sent => setApprovals({ open: false, focus: panelHasFocus(), sent })}
+          onBack={event => setApprovals({ open: false, focus: event.detail === 0 })} />
       </section>
     )
   }
@@ -196,7 +219,7 @@ export default function NotificationsView({
         </span>
       </div>
       <div className="notifications__content" ref={contentRef} aria-busy={isLoading || undefined}>
-        <ApprovalsLine focusLine={approvals?.byKey} onOpen={event => setApprovals({ open: true, byKey: event.detail === 0 })} />
+        <ApprovalsLine focusLine={approvals?.focus} sent={approvals?.sent} onOpenTarget={onOpenTarget} onOpen={event => setApprovals({ open: true, focus: event.detail === 0 })} />
         {confirmClear && (
           <div className="notifications__clear-confirm" role="group" aria-label="Confirm clear notifications">
             <div className="notifications__clear-confirm-copy">
@@ -272,6 +295,8 @@ export default function NotificationsView({
           {rows.map((n) => {
             const nav = parseNotificationTarget(n.target)
             const recovery = notificationRecoveryAction(n)
+            const progress = notificationProgress(n)
+            const buttons = notificationButtons(n)
             const recoveryStatus = recoveryState[n.id]
             const unavailableLabel = recovery && (
               recoveryStatus === 'done' ? 'Restored' : (
@@ -301,6 +326,7 @@ export default function NotificationsView({
                   {n.body ? (
                     <span className="notifications__row-body">{n.body}</span>
                   ) : null}
+                  {progress ? <Progress {...progress} /> : null}
                   {n.sessionAction || n.actionStatus || n.actionError ? (
                     <span className="notifications__recovery">
                       {n.sessionAction ? (
@@ -353,6 +379,9 @@ export default function NotificationsView({
                 </span>
               </>
             )
+            const markOpened = () => {
+              if (!n.read_at && onMarkRead) void onMarkRead(n.id).catch(() => {})
+            }
             return (
               <li key={n.id} className={`notifications__row-item${!n.read_at ? ' notifications__row-item--unread' : ''}`}>
                 <div className="notifications__row-shell">
@@ -373,7 +402,7 @@ export default function NotificationsView({
                             event.currentTarget,
                           )
                         ) return
-                        if (!n.read_at && onMarkRead) void onMarkRead(n.id).catch(() => {})
+                        markOpened()
                         onOpenTarget?.(nav)
                       }}
                     >
@@ -382,6 +411,14 @@ export default function NotificationsView({
                   ) : (
                     <div className={`notifications__row${n.variant === 'error' ? ' notifications__row--error' : ''}`}>{body}</div>
                   )}
+                  {buttons.length ? (
+                    <div className="notifications__buttons">
+                      {buttons.map((button, index) => (
+                        <button key={index} type="button" className="notifications__recovery-action"
+                          onClick={() => { markOpened(); onOpenTarget?.(button.nav) }}>{button.title}</button>
+                      ))}
+                    </div>
+                  ) : null}
                   <button
                     type="button"
                     className="notifications__dismiss"

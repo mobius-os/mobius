@@ -382,6 +382,28 @@ def test_replace_dist_attics_outgoing_generation(fw_dirs):
   assert (gens[0] / "index.html").is_file()  # index retained per generation
 
 
+def test_outgoing_files_are_retained_before_they_leave_dist(fw_dirs, monkeypatch):
+  dist, nxt, old, attic = (
+    fw_dirs["dist"], fw_dirs["next"], fw_dirs["old"], fw_dirs["attic"]
+  )
+  _fw_build(dist, "g1")
+  _fw_build(nxt, "g2")
+  real_rename = Path.rename
+  retained_at_swap = []
+
+  def observed_rename(path, target):
+    if path == dist and Path(target) == old:
+      retained_at_swap.append(
+        [p.name for p in attic.glob("gen-*/assets/index-g1.js")]
+      )
+    return real_rename(path, target)
+
+  monkeypatch.setattr(Path, "rename", observed_rename)
+  fw._replace_dist()
+
+  assert retained_at_swap == [["index-g1.js"]]
+
+
 def test_first_build_has_no_outgoing_generation(fw_dirs):
   dist, nxt, attic = fw_dirs["dist"], fw_dirs["next"], fw_dirs["attic"]
   _fw_build(nxt, "g1")  # no existing dist -> nothing to attic
@@ -433,6 +455,42 @@ def test_attic_prunes_to_bounded_rapid_edit_window(fw_dirs):
   ).is_file()
   assert not (attic / "gen-1").exists()
   assert not (attic / "gen-2").exists()
+
+
+def _publish_generation(fw_dirs, marker):
+  """Build and publish a generation that shares one unchanged chunk."""
+  _fw_build(fw_dirs["staging"], marker)
+  (fw_dirs["staging"] / "assets" / "shared-abc.js").write_text(
+    "// unchanged", encoding="utf-8",
+  )
+  assert fw._publish_built_dir(fw_dirs["staging"], marker) is True
+
+
+def test_unchanged_chunks_are_stored_once_across_retained_generations(fw_dirs):
+  for marker in ("g1", "g2", "g3", "g4"):
+    _publish_generation(fw_dirs, marker)
+
+  gens = sorted(fw_dirs["attic"].glob("gen-*"), key=fw._attic_gen_num)
+  assert len(gens) == 3
+  shared = [gen / "assets" / "shared-abc.js" for gen in gens]
+  assert len({path.stat().st_ino for path in shared}) == 1
+  # Dropping the generation that stored it first leaves the others complete.
+  fw.shutil.rmtree(gens[0])
+  assert [path.read_text() for path in shared[1:]] == ["// unchanged"] * 2
+
+
+def test_same_named_chunk_with_other_bytes_keeps_its_own_copy(fw_dirs):
+  for marker in ("g1", "g2", "g3"):
+    _fw_build(fw_dirs["staging"], marker)
+    (fw_dirs["staging"] / "assets" / "fixed-name.js").write_text(
+      f"// from {marker}", encoding="utf-8",
+    )
+    fw._publish_built_dir(fw_dirs["staging"], marker)
+
+  gens = sorted(fw_dirs["attic"].glob("gen-*"), key=fw._attic_gen_num)
+  assert [
+    (gen / "assets" / "fixed-name.js").read_text() for gen in gens
+  ] == ["// from g1", "// from g2"]
 
 
 def test_publish_reads_only_the_staging_generation(fw_dirs):

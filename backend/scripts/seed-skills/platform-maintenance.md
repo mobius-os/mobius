@@ -182,7 +182,14 @@ cached, and the Python install it runs from are what a pass can give back.
 
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
 the platform's own warnings, such as slow requests. The container's
-raw stdout is not stored anywhere an agent can read.
+raw stdout is not stored anywhere an agent can read. It also holds the
+browser's side of slow chat openings: each opening that took 2 seconds or more
+in a visible page writes a `Slow chat open:` line saying when the chat request
+was sent and answered, how much shell code was downloaded, how long the main
+thread was busy, and whether the saved copy or the server supplied the
+transcript. Read these before blaming the server for an opening the owner
+reports as slow; lines marked `in agent test browser` came from an agent's
+capture, not the owner's device.
 
 `sleep-status` answers "could this instance have slept right now, and what falls
 due next?" without sleeping or stopping anything: the verdict, what blocks it
@@ -240,9 +247,10 @@ because `/data/platform` is the persistent served clone. The baked
 - A bad import keeps the edited tree from serving. Boot import-probes the
   persistent clone and falls back to the baked backend, leaving the local tree
   intact for repair. Always run `python3 -m py_compile <file>` before a restart.
-  A commit that imports but crashes or hangs while the server starts is set
-  aside the same way after two such boots in a row; `/data/logs/platform-boot.jsonl`
-  records an `admit` refusal. A new commit or an approved restart tries it again.
+  A commit that imports but whose server never gets ready is set aside the same
+  way after two such boots in a row; `/data/logs/platform-boot.jsonl` records an
+  `admit` refusal. The database or a full disk can cause this too: read "Database
+  readiness" below before you edit source, and for the way back.
 - A local fix is persistent but not upstream. Startup preserves installed source and local changes without fetching newer
   code. Explicit updates reconcile local changes onto the reviewed release;
   they can still conflict, and another installation will not receive a local fix. Ask
@@ -321,6 +329,16 @@ writer, reconciliation, cron, and database supervisors. Recovery repairs the
 database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
+
+After two starts in a row that never got ready, the next one sets the running
+version aside (an `admit` refusal in `/data/logs/platform-boot.jsonl`): it goes
+back to the version before a just-installed update, or else serves the built-in
+copy without the partner's local changes. A damaged database or a full disk
+causes this as well as a bad version, so check `/api/ready`, free space and the
+database before editing any source. When the source was not at fault, change
+nothing in it: once the version now running is ready, one more approved restart
+tries the one that was set aside. An update that was returned has to be
+installed again.
 
 Deleting chats, or a migration that drops data, leaves free pages in the
 database file. A database created since this was added returns them by itself, in

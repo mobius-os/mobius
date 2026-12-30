@@ -11,12 +11,15 @@ import { withoutViews } from './markdown/replyViews.js'
  * hidden interruptions of one reply. Everything else keeps its own decided
  * visual block and is a boundary: prose, owner-input cards (questions, secure
  * input), errors and recovery, generated files, and the message-level Goal,
- * Wait, and continuation-cause cards. */
+ * Wait, and continuation-cause cards. `work` stands for a run of steps only the
+ * chat's owner is sent (backend reply_view.py): a guest sees that the agent
+ * worked, never on what. */
 export function isAgentWorkBlock(item) {
   return item?.type === 'tool'
     || item?.type === 'thinking'
     || item?.type === 'activity'
     || item?.type === 'helper_result'
+    || item?.type === 'work'
 }
 
 // Within one stretch, compact activity is merged separately and distinctive
@@ -132,11 +135,16 @@ export function staysOutsideReplyFold(item) {
 }
 
 export function foldsIntoReplyLine(item) {
+  if (item?.type === 'context_compaction') return true
   if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item)) return false
-  // The server ends a compact run at such a call (chat_transcript._stands_alone).
+  // The server ends a compact run at such a call (chat_transcript.stands_alone).
   // A run cached before it did stays as it is.
   return item.type !== 'activity' || !(item.entries || []).some(entry => staysOutsideReplyFold(entry?.item))
 }
+
+/** What an opened reply line lists. A `work` marker has nothing to open. */
+export const listsInReplyLine = item => item?.type !== 'work'
+  && (item?.reply_folded === true || foldsIntoReplyLine(item))
 
 // What a text block says: a view is a control, not prose, though it
 // keeps its place like anything else shown.
@@ -148,7 +156,7 @@ const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|live)|^\s*\[[^\]]*\]\(\S
 // Closing up after an answer: thinking, saves, plans, and Goal, Wait, request and
 // claim calls. None of it makes the prose before it a progress note.
 const BOOKKEEPING = new Set([
-  'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'MemoryControl', 'NoteControl', 'TodoWrite',
+  'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'NoteControl', 'TodoWrite',
 ])
 
 /** Another agent's message as the chat's activity shows it, not a tool call. */
@@ -160,6 +168,7 @@ export const isTimelineMail = item => item?.type === 'tool' && item.tool === 'Pe
 const isArrival = item => item.type === 'helper_result' || isTimelineMail(item)
 
 function isBookkeeping(item) {
+  if (item.type === 'work') return item.minor === true
   if (item.type === 'activity') {
     // A saved run lists every kind of step it holds, though not every step.
     return !item.positioned_entries?.length && !!item.entries?.length
@@ -174,7 +183,9 @@ function isBookkeeping(item) {
 const FULL_PARAGRAPH = 160
 const isFuller = (text, last) => text.length > last.length && (text.length >= FULL_PARAGRAPH || text.includes('\n'))
 
+// How many steps an item stands for; null when the chat's owner keeps that.
 function foldSteps(item) {
+  if (item.type === 'work') return null
   if (isArrival(item)) return 0
   if (item.type !== 'activity') return 1
   const entries = item.entries || []
@@ -212,10 +223,16 @@ export function foldFinishedReply(rows) {
   let last = ''
   let message = null
   let steps = 0
+  let withheld = false
   seq.forEach(({ block, boundary }, i) => {
     if (boundary) message = null
+    // A timeline marker travels with the work but neither counts as a step
+    // nor separates prose into progress and answer.
+    else if (block?.type === 'context_compaction') return
     else if (foldsIntoReplyLine(block)) {
-      steps += foldSteps(block)
+      const counted = foldSteps(block)
+      if (counted === null) withheld = true
+      else steps += counted
       if (message && !isArrival(block) && !isBookkeeping(block)) message.workAfter = true
     } else if (proseOf(block).trim()) {
       if (message?.workAfter) {
@@ -228,12 +245,12 @@ export function foldFinishedReply(rows) {
       message.shows ||= prose !== block.content
       message.text = `${message.text}\n${prose}`.trim()
       last = message.text
-    } else if (block?.type === 'context_compaction' || (block?.type === 'goal_history' && message?.workAfter)) {
-      // Nothing leads into a compaction marker; a note already followed by work
+    } else if (block?.type === 'goal_history' && message?.workAfter) {
+      // A note already followed by work
       // led to that work, not to the Goal card that closed it.
     } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
   })
-  if (!steps) return null
+  if (!steps && !withheld) return null
   const marked = new Map()
   for (const { at, text, shows } of notes) {
     if (shows || SHOWS_SOMETHING.test(text) || isFuller(text, last)) continue
@@ -247,7 +264,9 @@ export function foldFinishedReply(rows) {
   return {
     rows: rows.map((row, at) => marked.has(at)
       ? { ...row, message: { ...row.message, blocks: marked.get(at) } } : row),
-    steps,
+    // Without the steps there is nothing to count, and only notes to open.
+    steps: withheld ? null : steps,
+    opens: !withheld || marked.size > 0,
     startedAt: rows.find(row => !row.message.hidden).message.ts,
     endedAt: rows.at(-1).message.run_ended_ts,
   }
@@ -262,11 +281,12 @@ function workedFor(ms) {
   return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ''}`
 }
 
-/** "Worked for 2 min · 12 steps"; without both times, "Worked · 12 steps". */
+/** "Worked for 2 min · 12 steps"; without both times, "Worked · 12 steps".
+ *  Someone who isn't sent the steps reads "Worked for 2 min". */
 export function replyFoldLabel({ steps, startedAt, endedAt }) {
-  const count = `${steps} ${steps === 1 ? 'step' : 'steps'}`
+  const count = steps === null ? '' : ` · ${steps} ${steps === 1 ? 'step' : 'steps'}`
   const timed = Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt > startedAt
-  return timed ? `Worked for ${workedFor(endedAt - startedAt)} · ${count}` : `Worked · ${count}`
+  return `Worked${timed ? ` for ${workedFor(endedAt - startedAt)}` : ''}${count}`
 }
 
 // Fold adjacent thinking/tool entries into the exact activity stretches shared

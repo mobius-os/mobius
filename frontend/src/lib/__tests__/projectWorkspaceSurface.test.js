@@ -18,6 +18,8 @@ after(() => vite.close())
 
 // A file the shell asks to open (search, a link) opens as the project's tab.
 const OPEN_FILE = { tab: 'file:notes.md', key: 1 }
+// A project of one person heads its one list of chats plainly.
+const CHATS_HEADING = '<span>Chats</span></h2>'
 // The shell asking the project to show its Results page.
 const RESULTS = { requestedTab: { tab: 'results', key: 1 } }
 
@@ -66,13 +68,13 @@ function renderWorkspace(props = {}, status, projectFields = {}) {
 
 test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside the Artifacts page', () => {
   const markup = renderWorkspace({ onBack() {} })
-  // No project tabs open yet; the only tabs are the chat lists' toggle.
+  // No project tabs open yet, and nobody else's chats to tell apart.
   assert.doesNotMatch(markup, /aria-label="Project tabs"/)
   const sidebar = sidebarOf(markup)
-  // Back stands where the project's icon was, then its name.
-  assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"[^]*?<\/button><div class="project-nav__name"><button type="button" class="project-nav__title"[^>]*>Research notes</)
+  // The way out of the project is the chevron alone, beside the project's name.
+  assert.match(sidebar, /class="project-nav__header"><div class="back-title"><button type="button" class="back-link" aria-label="Back to Projects"><svg(?:(?!<span)[^])*?<\/svg><\/button><button type="button" class="project-nav__title"[^>]*>Research notes</)
   assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('project-nav__track')), /project-identity-icon/)
-  const order = ['>New chat<', '>Files<', 'Artifacts<span class="icon-strip__count">', 'My chats</span></button>'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', 'Artifacts<span class="icon-strip__count">', CHATS_HEADING].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
@@ -81,7 +83,7 @@ test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside t
   const page = markup.slice(markup.indexOf('</nav>'))
   assert.match(page, /What&#x27;s on your mind\?/)
   assert.doesNotMatch(page, /role="tablist"|project-finder/)
-  assert.doesNotMatch(renderWorkspace(), /aria-label="All projects"/)
+  assert.doesNotMatch(renderWorkspace(), /back-link/)
 })
 
 test('the project shows its chats, artifacts, Files and the Artifacts page as its own tabs', () => {
@@ -103,11 +105,17 @@ test('the project shows its chats, artifacts, Files and the Artifacts page as it
   assert.match(sidebarOf(results), /class="drawer__apps-card-open" aria-current="page"[^]*?>Artifacts</)
 })
 
+test('open project settings leave their sidebar row without a highlight', () => {
+  const sidebar = sidebarOf(renderWorkspace({ requestedTab: { tab: 'settings', key: 1 } }))
+  assert.match(sidebar, /class="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-current="page"/)
+  assert.doesNotMatch(sidebar, /--active/)
+})
+
 test('Files steps the sidebar into the project\'s files, and an open file is one of its tabs', () => {
   const markup = renderWorkspace({ requestedTab: OPEN_FILE })
-  // One level in: its name, which steps back, then where the tree draws.
+  // One level in is only where the tree draws; the header above names it.
   const inside = markup.slice(markup.indexOf('project-nav__level--in'))
-  assert.match(inside, /<h2><button type="button" class="project-nav__back"[^>]*aria-label="Files, back"[^]*?<span>Files<\/span><\/button><\/h2>[^]*?class="project-nav__files"/)
+  assert.match(inside, /^project-nav__level--in"[^>]*><div class="project-nav__sub"><div class="project-nav__files"/)
   const strip = markup.slice(markup.indexOf('<div class="shell__tabstrip project-tabs__strip"'), markup.indexOf('project-tabs__body'))
   assert.match(strip, /class="shell__tab shell__tab--active" data-kind="file"[^]*?>notes.md</)
   // The open file is the Finder's pane; its tree is not on the page.
@@ -116,6 +124,20 @@ test('Files steps the sidebar into the project\'s files, and an open file is one
   assert.doesNotMatch(markup, /project-workspace__header|project-workspace__bar/)
   assert.doesNotMatch(markup, /Actions for Research notes/)
   assert.doesNotMatch(markup, /project-build-button/)
+})
+
+test('in Files and Changes the sidebar has one way back, a step at a time', () => {
+  const header = files => {
+    const saved = JSON.stringify({ tabs: [], activeTab: '', files })
+    globalThis.sessionStorage = { getItem: () => saved, setItem() {}, removeItem() {} }
+    try {
+      const markup = renderWorkspace({ onBack() {} })
+      assert.equal(markup.match(/back-link/g).length, 1)
+      return markup.slice(markup.indexOf('project-nav__header'), markup.indexOf('project-nav__track'))
+    } finally { delete globalThis.sessionStorage }
+  }
+  assert.match(header('files'), /aria-label="Back to Research notes"[^]*<strong>Files<\/strong>/)
+  assert.match(header('changes'), /aria-label="Back to Files"[^]*<strong>Changes<\/strong>/)
 })
 
 test('a file explorer on a page of its own keeps filtering and creation in one row above the tree', () => {
@@ -169,7 +191,7 @@ test('pinned chats have their own section under Artifacts, in pin order, and lea
   const titles = markup => [...markup.matchAll(/project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1])
   // An archived chat stays in the list even while pinned; other projects' pins are not this one's.
   const sidebar = render(['saving', 'elsewhere', 'first', 'second', 'filed'])
-  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf('My chats</span></button>')]
+  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf(CHATS_HEADING)]
   assert.ok(sidebar.indexOf('Artifacts<span') < start && start < end)
   assert.match(sidebar.slice(start, end), /class="drawer__label drawer__label--section"[^]*?<span>Pinned<\/span><span class="drawer__section-count">3<\/span>/)
   assert.deepEqual(titles(sidebar.slice(start, end)), ['second', 'first', 'saving'])
@@ -187,11 +209,11 @@ test('a project\'s chats sit under the Möbius sidebar\'s date headings, newest 
     pinnedChatIds: new Set(['pinned']),
     chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
   }))
-  const list = sidebar.slice(sidebar.indexOf('My chats</span></button>'))
+  const list = sidebar.slice(sidebar.indexOf(CHATS_HEADING))
   const order = [...list.matchAll(/drawer__date-toggle-text">([^<]*)<|project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1] || match[2])
   assert.deepEqual(order, ['Today', 'revived', 'Yesterday', 'yesterday', 'This week', 'week', 'Earlier', 'old'])
   // Pinned chats have no date headings.
-  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('My chats</span></button>')), /drawer__date-label/)
+  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf(CHATS_HEADING)), /drawer__date-label/)
 })
 
 test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading with its count and one row of icon tiles', () => {
@@ -387,7 +409,7 @@ test('main-pane diff failures and binary changes have honest states', async () =
   const { ProjectFileDiff } = await vite.ssrLoadModule('/src/components/Projects/ProjectChangeDiff.jsx')
   const render = props => renderToStaticMarkup(React.createElement(ProjectFileDiff, props))
   assert.match(render({ query: {}, changed: false }), /No saved changes against HEAD/)
-  assert.match(render({ query: { isError: true }, changed: true }), /Retry diff/)
+  assert.match(render({ query: { isError: true }, changed: true }), /Try again/)
   assert.match(render({ query: { data: { binary: true } }, changed: true }), /Binary file changed/)
 })
 
@@ -557,7 +579,7 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.match(sidebar, /drawer__item-text">Files<\/span>/)
   assert.match(sidebar, /aria-label="Project settings"/)
   // Its name alone, as the owner's sidebar reads: no owner or role under it.
-  assert.match(sidebar, /project-nav__title">Garden</)
+  assert.match(sidebar, /<strong>Garden<\/strong>/)
   assert.doesNotMatch(sidebar, /’s project|· Member/)
   // Renaming, sharing and the GitHub connection are the owner's.
   assert.doesNotMatch(markup, /aria-label="Rename Garden"/)
@@ -648,7 +670,17 @@ test('the project has one search, in its header', () => {
 
 test('the owner files an existing chat under the project from its Chats heading', () => {
   const sidebar = sidebarOf(renderWorkspace())
-  assert.match(sidebar, /class="project-nav__chats-head"><div class="drawer__label drawer__tabs" role="tablist"[^]*?<\/div><button type="button" class="project-nav__chats-add" aria-label="Add an existing chat"/)
+  assert.match(sidebar, /class="project-nav__chats-head"><h2 class="drawer__label drawer__label--section">[^]*?<span>Chats<\/span><\/h2><button type="button" class="project-nav__chats-add" aria-label="Add an existing chat"/)
+})
+
+test('Shared chats appear once a project is shared, and its people stay in Settings alone', () => {
+  const alone = sidebarOf(renderWorkspace())
+  assert.doesNotMatch(alone, /Shared chats|role="tab/)
+  const shared = sidebarOf(renderWorkspace({}, undefined, { shared: true }))
+  assert.match(shared, /My chats<\/span><\/button>[^]*?Shared chats<\/span><\/button>[^]*?<\/div><button type="button" class="project-nav__chats-add"/)
+  assert.match(shared, /role="tabpanel" aria-labelledby="project-chats-project-1-tab-mine"/)
+  assert.doesNotMatch(shared, /see its people/)
+  assert.match(shared, /aria-label="Project settings"/)
 })
 
 // A project whose blank chat is in front, its greeting drawn as the chat

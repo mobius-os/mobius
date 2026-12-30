@@ -9,7 +9,9 @@ sees every chat completely. No updater, deployment controller or database
 
 Both releases have shipped: release 1 (migration 0087) below is kept as the
 record of how a database reaches release 2 (migration 0123), whose section
-ends this document and describes the current code.
+ends this document and describes the current code. Both migrations are below
+the upgrade floor (v0.0.4) and their code is deleted; a new database gets the
+same search table and triggers from `backend/app/schema_baseline.py`.
 
 ## Release 1 (migration 0087)
 
@@ -142,17 +144,11 @@ the additions. Its own search tables are left to it; it reconciles them from
   FTS5) is maintained by triggers on `chat_messages` and `chats.title` for
   every writer. Search reads entry text as bytes and decodes with
   replacement, so an escaped lone surrogate cannot fail a query.
-- Boot checks the transcript triggers (`schema_migrations.TRANSCRIPT_TRIGGERS`,
-  one `sqlite_master` read) while `chats.messages` exists and reinstalls any
-  that are missing from 0087's frozen DDL, logging it. When the detection
-  trigger itself was missing, the same transaction clears every conversion
-  marker, so each chat reads from and re-converts from `chats.messages`,
-  which is exact in every case (this release's mirror or the previous
-  release's newer write): a later table rebuild would otherwise silently
-  stop detecting the previous release's writes. The repair also removes the
-  rows, entries, damage copies and markers of chats deleted while
-  `chats_deleted` was missing, and rebuilds every title entry. A test
-  applies every migration and asserts the triggers remain.
+- Every boot checks the transcript triggers
+  (`schema_baseline.ensure_transcript_triggers`, one `sqlite_master` read) and
+  reinstalls any that are missing, logging it. The repair also removes the
+  rows, entries and damage copies of chats deleted while `chats_deleted` was
+  missing, and rebuilds every title entry.
   Search only reads, applying drawer visibility at query time.
 
 ### The next release's database
@@ -176,8 +172,8 @@ Release 2 removes it.
 
 ### The migration
 
-`schema_migrations._retire_transcript_mirror`, self-contained like every
-migration, is resumable at each step:
+`_retire_transcript_mirror` (in `schema_migrations.py` up to v0.0.4),
+self-contained like every migration, is resumable at each step:
 
 1. Every chat without a conversion marker is converted, one chat per
    transaction, exactly as release 1's `convert` did (frozen projection, the
@@ -217,17 +213,18 @@ skip, the `ChatTranscriptState` model, the search marker filter and the
 that read it are gone. The commit hook
 updates only `has_messages` and `updated_at`. `TRANSCRIPT_TRIGGERS` no longer
 names `chats_messages_written`; boot checks the permanent triggers always and
-repairs a missing one by rerunning 0087's DDL and then the idempotent 0123.
-`chat_transcript_damage` rows stay. `reflection-evidence.py` counts rows.
+reinstalls a missing one from `schema_baseline`, then rebuilds the derived rows.
+`chat_transcript_damage` rows stay. The evidence bundle (now the Memory app's
+`evidence.py`) counts rows.
 
 ### Rollback
 
 Release 1 serves a database without the column from its rows alone
 (`legacy_present` is false), so rolling back one release stays safe; its
 `create_all` recreates an empty marker table, which it then never consults.
-`scripts/test-transcript-previous-code.py <release-1 ref>` proves this with
-release 1's own code, and the image proof `scripts/test-transcript-rollback.sh`
-does it across real images. A release before 0087 maps the column; its own
+The image proof `scripts/test-transcript-rollback.sh` checks rollback across
+real images. Release 1 is older than the upgrade floor, so it is no longer a
+rollback target for this version. A release before 0087 maps the column; its own
 schema check names it as missing and every chat query fails, so it cannot
 write a chat: it is no longer a rollback target.
 

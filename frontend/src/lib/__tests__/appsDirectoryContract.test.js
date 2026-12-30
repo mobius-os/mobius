@@ -8,6 +8,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const src = resolve(here, '../..')
 const drawer = readFileSync(resolve(src, 'components/Drawer/Drawer.jsx'), 'utf8')
 const appsStrip = readFileSync(resolve(src, 'components/Drawer/DrawerAppsStrip.jsx'), 'utf8')
+const stripScroll = readFileSync(resolve(src, 'components/ui/useIconStripScroll.js'), 'utf8')
 const directory = readFileSync(resolve(src, 'components/Drawer/AppsDirectory.jsx'), 'utf8')
 const css = readFileSync(resolve(src, 'components/Drawer/AppsDirectory.css'), 'utf8')
 const drawerCss = readFileSync(resolve(src, 'components/Drawer/Drawer.css'), 'utf8')
@@ -41,7 +42,8 @@ test('Apps-row icons share the sidebar press-and-hold and drag owner', () => {
   assert.match(appsStrip, /data-drawer-key=\{gestureKey\}/)
   assert.match(appsStrip, /registry\.set\(gestureKey, gestureHandlerRef\)/)
   assert.match(appsStrip, /useItemMenuGestures\(openMenuAt\)/)
-  assert.match(appsStrip, /suppressReleaseClick\?\.\(\)/)
+  assert.match(appsStrip, /useIconStripScroll\(rowRef, \{[^}]*inDrawer: true, suppressReleaseClick,/)
+  assert.match(stripScroll, /suppressReleaseClick\?\.\(\)/)
   assert.doesNotMatch(appsStrip, /HOLD_MS = |suppressClickRef|clickGuard/)
   assert.match(drawer, /<DrawerAppsStrip[\s\S]*?drawerRowGesturesRef=\{drawerRowGesturesRef\}[\s\S]*?suppressReleaseClick=\{suppressReleaseClick\}/)
 })
@@ -68,9 +70,9 @@ test('phone and web share one searchable launcher tab', () => {
   const dragImports = itemMenuGestures.match(
     /import \{([\s\S]*?)\} from '\.\.\/Shell\/dragController\.js'/,
   )?.[1] || ''
-  assert.match(dragImports, /PRESS_MENU_HOLD_MS/)
+  assert.match(dragImports, /PRESS_HOLD_MS/)
   assert.match(dragImports, /PRE_HOLD_MOVE_PX/)
-  assert.match(itemMenuGestures, /setTimeout\(\(\) => \{[\s\S]*?openMenuAtRef\.current[\s\S]*?PRESS_MENU_HOLD_MS\)/)
+  assert.match(itemMenuGestures, /setTimeout\(\(\) => \{[\s\S]*?openMenuAtRef\.current[\s\S]*?PRESS_HOLD_MS\)/)
   assert.doesNotMatch(drawer, /520/)
   assert.match(drawer, /placement=\{menu\?\.placement\}/)
   assert.match(itemActionMenu, /placeContextMenu/)
@@ -80,7 +82,7 @@ test('phone and web share one searchable launcher tab', () => {
   )?.[0] || ''
   assert.match(phoneMenu, /drawer__item-action-menu[\s\S]*?width:\s*224px/)
   assert.doesNotMatch(phoneMenu, /\n\s*bottom:|backdrop-filter|drawer-item-sheet-in/)
-  assert.match(shell, /id="main-content"[\s\S]*?inert=\{modalDrawerOpen\}/)
+  assert.match(shell, /id="main-content"[\s\S]*?data-behind-drawer=""\s+aria-hidden=\{modalDrawerOpen \|\| undefined\}/)
 })
 
 test('chat and app rows share one placed action menu contract', () => {

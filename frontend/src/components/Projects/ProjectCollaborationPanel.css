@@ -4,8 +4,6 @@
 .project-sharing__github a { color: var(--text); text-underline-offset: 3px; overflow-wrap: anywhere; }
 .project-sharing__github label { display: grid; gap: 7px; }
 .project-sharing__github .m-btn { justify-self: start; }
-.project-sharing__github details { font-size: 14px; line-height: 1.55; }
-.project-sharing__github summary { cursor: pointer; }
 .project-sharing__github ol { padding-inline-start: 22px; }
 
 /* Project settings › People: invite by @handle, everyone with access in one
@@ -48,55 +46,12 @@
 .share-way__body .project-copy > section:first-child { padding-top: 14px; }
 .share-way__body .project-copy__boundary { margin-top: 0; font-size: 13px; }
 .share-way > .settings-message { margin: 0 16px 14px; }
-/* People with access: one card, a divider between people */
-.share-card { margin-top: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
-[data-theme="dark"] .share-card { background: var(--bg); }
-.share-card > * + * { border-top: 1px solid var(--border); }
 .share-card .share-way { border: 0; border-radius: 0; background: transparent; }
 .share-card > .share-way + .share-way { border-top: 1px solid var(--border); }
-.share-people { display: grid; margin: 14px 0 0; padding: 0; list-style: none; }
-.share-people > li {
-  min-height: 66px; box-sizing: border-box; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center; gap: 12px; padding: 12px 16px;
-}
-.share-people__end { display: flex; align-items: center; gap: 4px; }
-.share-people__role { color: var(--muted); font-size: 13px; }
-.share-people__remove { opacity: 0; transition: opacity .12s; }
-.share-people > li:hover .share-people__remove, .share-people__remove:focus-visible { opacity: 1; }
-@media (hover: none) {
-  .share-people__remove { opacity: 1; }
-}
-.share-avatar {
-  position: relative; width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto;
-  border-radius: 50%; color: var(--text); background: var(--share-raised);
-  font-size: 12px; font-weight: 600; letter-spacing: .02em;
-}
-.share-avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
-.share-avatar--pending { color: var(--muted); background: transparent; border: 1px dashed color-mix(in srgb, var(--muted) 60%, transparent); }
-.share-people__who { min-width: 0; display: grid; gap: 2px; }
-.share-people__who strong { display: flex; align-items: center; gap: 7px; overflow: hidden; font-size: 14px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
-.share-people__who em {
-  padding: 1px 7px; border-radius: 999px; color: var(--muted); background: var(--share-raised);
-  font-size: 11px; font-style: normal; font-weight: 600;
-}
-.share-people__who small { overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
-.share-people > li.is-pending .share-people__who strong { color: color-mix(in srgb, var(--text) 80%, var(--muted)); }
-/* A person's new link, under their row. */
-.share-people__link { grid-column: 1 / -1; min-width: 0; }
-.share-people__link .share-link { margin-top: 0; }
-.share-people__link .share-note { justify-content: space-between; margin-top: 4px; }
-.share-icon-button {
-  width: 34px; height: 34px; display: grid; place-items: center; padding: 0; flex: 0 0 auto;
-  border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer;
-}
-.share-icon-button:hover:not(:disabled) { color: var(--text); background: var(--share-raised); }
 .share-link { display: flex; gap: 8px; margin-top: 10px; }
 .share-link .m-input { flex: 1; color: var(--muted); font-size: 13px; text-overflow: ellipsis; }
 .share-link .m-input:focus { color: var(--text); }
 .share-panel :is(button:not(:where(.m-btn)), summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (pointer: coarse) {
-  .share-icon-button { width: 44px; height: 44px; }
-}
 @media (max-width: 520px) {
   .share-invite { flex-wrap: wrap; }
   .share-invite > .m-btn { flex: 1 1 100%; }
@@ -104,4 +59,3 @@
 /* Once private again, the owner trusts a project that has been shared. */
 .share-trust { display: grid; gap: 8px; justify-items: start; }
 .share-trust p { margin: 0; }
-.share-people__who small.is-online { color: var(--green-text); }

@@ -9,7 +9,7 @@ import {
   createSpeechProvider,
 } from '../capabilityProviders.js'
 import { createDeviceStorageProvider, purgeDeviceStorage } from '../deviceStorage.js'
-import { SCREEN_CONTROL } from '../screenControlHost.js'
+import { SCREEN_CONTROL, getScreenControlState } from '../screenControlHost.js'
 import { createCapabilityHost } from '../capabilityHost.js'
 import { startMicrophoneCapture } from '../microphoneCapture.js'
 
@@ -579,7 +579,7 @@ test('screen control provider binds the app chat, survives detach, and reattache
         sent.push(payload)
         return { sessionId: 'session-1', expiresAt: 12345 }
       },
-      makeClient(options) {
+      loadClient: async () => options => {
         clientOptions = options
         return { async stop() { stopCalls += 1 } }
       },
@@ -618,4 +618,25 @@ test('screen control provider binds the app chat, survives detach, and reattache
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(stopCalls, 1)
   assert.deepEqual(resumedMessages.at(-1), ['result', { reason: 'owner' }])
+})
+
+test('screen control asks for the screen before anything it loads, and a failed load ends the share', async () => {
+  const steps = []
+  const { [SCREEN_CONTROL]: provider } = builtInCapabilityProviders({
+    screenControl: {
+      appId: 91,
+      requestCapture() {
+        steps.push('asked')
+        return Promise.resolve({ stream: { getTracks: () => [{ stop() { steps.push('share stopped') } }] } })
+      },
+      async loadClient() { throw new Error('offline') },
+      async startSession() { steps.push('session started') },
+    },
+  })
+  const opening = provider.open({ input: { chatId: 'chat-1' }, channel: {} })
+  // Asked in the same task as the tap: the browser refuses a later request.
+  assert.deepEqual(steps, ['asked'])
+  await assert.rejects(opening, /offline/)
+  assert.deepEqual(steps, ['asked', 'share stopped'])
+  assert.equal(getScreenControlState().phase, 'idle')
 })

@@ -108,6 +108,14 @@ export default function DrawerItemActionMenu({
     return () => document.removeEventListener('keydown', closeFromKeyboard, true)
   }, [open, onClose])
 
+  // The item reads as selected for as long as its menu is up.
+  const trigger = open ? placement?.trigger : null
+  useLayoutEffect(() => {
+    if (!trigger) return undefined
+    trigger.setAttribute('data-menu-open', '')
+    return () => trigger.removeAttribute('data-menu-open')
+  }, [trigger])
+
   useLayoutEffect(() => {
     if (!open || !menuRef.current) return
     const root = document.documentElement
@@ -348,7 +356,7 @@ export default function DrawerItemActionMenu({
                   className="drawer__item-action-item"
                   onClick={() => run(onShare, { restoreFocus: false })}
                 >
-                  Share app
+                  {itemKind === 'chat' ? 'Share chat' : 'Share app'}
                 </button>
               )}
               {projectActionLabel && (

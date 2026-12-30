@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
-  isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
+  isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds, recordedSettlements,
   closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts, pickOrReply, replySetAside, takesFiles,
-  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt,
+  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, pressOutcomes, withPressesInRecords, savedAnswerRecords, withSavedAnswerRecords, recordPlaces,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -364,11 +364,28 @@ test('an answer on its way is drawn by its record alone once a read brings it be
   local = reduce(local, submitting(all, local))
   const record = { hidden: true, cid: local.cid, owner_answers: [{ key: 'tone', kind: 'question', text: 'Casual',
     asked: { id: tone.id, kind: 'question', prompt: tone.prompt, options: [] } }] }
-  const recorded = new Set(recordedSettlementIds([record]))
+  const recorded = new Set(recordedSettlements([record]))
   const rest = all.filter(request => request !== tone)
   assert.equal(view(rest, local, recorded, new Set([tone.id])).entries.find(entry => entry.id === tone.id), undefined)
   assert.equal(view(all, local, recorded, new Set([tone.id])).entries.find(entry => entry.id === tone.id), undefined,
     'nor again as open, on a list that has not caught up with the record')
+})
+
+// A reply typed to an approval leaves it open, and its record names the same
+// request. The approval sent later is still on its way until its own record.
+test('a record of an earlier reply never stands for the answer on its way, nor closes the request', () => {
+  const answered = (cid, more) => ({ role: 'user', hidden: true, kind: 'continuation', cid,
+    owner_answers: [{ key: 'publish', kind: 'approval', asked: { id: publish.id, kind: 'approval', prompt: publish.prompt }, ...more }] })
+  const earlier = answered('replied-1', { text: 'Who gets the email?', left_open: true })
+  let local = run([{ type: 'pick', request: publish, optionId: '0' }])
+  local = reduce(local, submitting([publish], local))
+  const state = (requests, records) => view(requests, local, new Set(recordedSettlements(records)), new Set([publish.id])).entries[0]?.state
+  assert.equal(state([publish], [earlier]), 'sending')
+  assert.equal(state([], [earlier]), 'sending', 'also once the newer list closed it')
+  assert.equal(state([], [earlier, answered(local.cid, { selected: ['Publish'] })]), undefined, 'its own record takes its place')
+  assert.deepEqual(recordedSettlementIds([earlier]), [])
+  const closed = new Map([[publish.id, publish]])
+  assert.equal(withoutRecorded(closed, [earlier]), closed, 'its trace keeps a source until the record that closed it lands')
 })
 
 // A projection without messages (a runtime read, the stream's event) can close
@@ -479,4 +496,81 @@ test('a pull request the prompt names is linked in it, and every other link is l
   const code = { prompt: 'Run `gh pr merge acme/notes#12`?', links: [pull('acme/notes', 12)] }
   assert.deepEqual(linkedPrompt(code), code)
   assert.deepEqual(linkedPrompt({}), { prompt: '', links: [] })
+})
+
+// One Submit with an answer and Restart now is two requests, but one act: the
+// restart is drawn as pressed from the Submit on, and goes back with it.
+test('Restart now picked beside an answer reads as pressed from the Submit, and a refused Submit offers both again', () => {
+  const drafted = run([
+    { type: 'type', request: tone, text: 'Casual' }, { type: 'pick', request: restart, optionId: 'restart' },
+  ])
+  const sent = reduce(drafted, submitting(all, drafted))
+  assert.equal(stateOf(all, sent, tone.id), 'sending')
+  assert.equal(stateOf(all, sent, restart.id), 'restart_pressing')
+  const refused = reduce(sent, { type: 'submit_refused', code: 'failed' })
+  assert.equal(stateOf(all, refused, tone.id), 'drafted')
+  assert.equal(stateOf(all, refused, restart.id), 'drafted', 'the pick is kept, not sent')
+  // Accepted, the press's own request follows; it still names its Submit.
+  const accepted = reduce(sent, { type: 'submit_ok' })
+  const pressing = reduce(accepted, { type: 'press', entry: entryOf(all, drafted, restart.id) })
+  assert.deepEqual(heldPresses(pressing.held), [{ id: restart.id, cid: 'cid-1', status: 'restart_pressing' }])
+})
+
+test('the record of the answers a press went out with shows it, before the server does', () => {
+  const asked = { id: restart.id, kind: 'restart', prompt: restart.prompt, options: [] }
+  const other = { id: publish.id, kind: 'approval', prompt: publish.prompt, options: [] }
+  const record = { role: 'user', hidden: true, cid: 'cid-1', owner_answers: [{ kind: 'question' }], owner_unanswered: [other, asked] }
+  const press = { id: restart.id, cid: 'cid-1', status: 'restart_pressing' }
+  const [shown] = withPressesInRecords([record], [press])
+  assert.deepEqual(shown.owner_unanswered, [other])
+  assert.deepEqual([shown.owner_answers[1].restart, shown.owner_answers[1].asked.id], ['restart_pressing', restart.id])
+  // The server's own projection, and records of other Submits, are left alone.
+  const served = { ...record, owner_unanswered: [other], owner_answers: [...record.owner_answers, { kind: 'restart', restart: 'activated', asked }] }
+  const earlier = { ...record, cid: 'cid-0' }
+  const messages = [earlier, served]
+  assert.equal(withPressesInRecords(messages, [press]), messages)
+  // Something written between the two gave the press its own record: drawn there only.
+  const own = { role: 'user', hidden: true, cid: `restart-press:${restart.id}`, owner_answers: [{ kind: 'restart', restart: 'restart_requested', asked }] }
+  assert.deepEqual(withPressesInRecords([record, own], [press]), [record, own])
+})
+
+test('the record of a press made alone waits only while the block still asks at that reply', () => {
+  const asked = { id: restart.id, kind: 'restart', prompt: restart.prompt, options: [] }
+  const record = { role: 'user', hidden: true, cid: `restart-press:${restart.id}`, owner_block_run_id: 'run-1',
+    owner_answers: [{ kind: 'restart', restart: 'activated', asked }] }
+  const press = { id: restart.id, status: 'restart_requested' }
+  assert.equal(withPressesInRecords([record], [press], { openAt: 'run-1' })[0].owner_answers, undefined)
+  for (const openAt of [undefined, 'run-2']) {
+    assert.deepEqual(withPressesInRecords([record], [press], { openAt }), [record], `openAt ${openAt}`)
+  }
+  assert.deepEqual(pressOutcomes([record], [press]), { [restart.id]: { restartStatus: 'activated', restartReason: undefined } })
+})
+
+test('a saved answer record is held until a newer whole read has neither its queue row nor its saved one', () => {
+  const row = { role: 'user', hidden: true, cid: 'answer-1', ts: 5, owner_block_run_id: 'run-a', owner_answers: [{ kind: 'approval', asked: { id: 'r1' } }] }
+  const typed = { role: 'user', cid: 'typed-1', ts: 6, content: 'And the summary?' }
+  const none = new Map()
+  const waiting = savedAnswerRecords(none, { pending_messages: [row, typed] })
+  assert.deepEqual([...waiting.keys()], ['answer-1'], 'only answers, never a queued message')
+  // A read of the queue alone cannot tell started from gone.
+  assert.equal(savedAnswerRecords(waiting, { pending_messages: [] }), waiting)
+  assert.equal(savedAnswerRecords(waiting, { requests: [] }), waiting, 'a value with no rows says nothing')
+  assert.equal(savedAnswerRecords(waiting, { pending_messages: [], messages: [{ ...row }] }), waiting, 'saved: kept against an older read')
+  assert.equal(savedAnswerRecords(waiting, { pending_messages: [], messages: [typed] }).size, 0, 'gone from both')
+  assert.equal(savedAnswerRecords(none, { pending_messages: [], messages: [row] }), none, 'the transcript owns its own records')
+})
+
+test('a saved answer record is drawn once, after the last row, and only where its reply is loaded', () => {
+  const rootOf = msg => (msg?.role === 'assistant' ? msg.id : null)
+  const row = { role: 'user', hidden: true, cid: 'answer-1', ts: 5, owner_block_run_id: 'run-a', owner_answers: [{ kind: 'approval', asked: { id: 'r1' } }] }
+  const saved = new Map([['answer-1', row]])
+  const messages = [{ role: 'assistant', id: 'run-a' }, { role: 'assistant', id: 'run-b' }]
+  assert.deepEqual(withSavedAnswerRecords(messages, saved, { rootOf }), [...messages, row])
+  assert.equal(recordPlaces(withSavedAnswerRecords(messages, saved, { rootOf }), { rootOf }).get(2), 0, 'placed at the reply it answered')
+  const elsewhere = [{ role: 'assistant', id: 'run-b' }, { role: 'user', id: 'u' }]
+  assert.equal(recordPlaces(withSavedAnswerRecords(elsewhere, saved, { rootOf }), { rootOf, savedCount: 2 }).get(2), 1, 'after the last row when its reply is not loaded')
+  const has = [...messages, { ...row }]
+  assert.equal(withSavedAnswerRecords(has, saved, { rootOf }), has, 'never twice')
+  const older = [{ role: 'assistant', id: 'run-0' }]
+  assert.equal(withSavedAnswerRecords(older, saved, { rootOf, hasUnloadedNewer: true }), older, 'not in a window of older history')
 })

@@ -7,6 +7,7 @@ from urllib.parse import unquote, urlparse
 import posixpath
 import re
 import shlex
+from typing import Any, Literal
 
 # One Store listing image (icon, banner or screenshot). Small enough that a
 # full listing upload (icon, banner and every screenshot, base64-encoded)
@@ -32,6 +33,7 @@ BOOLEAN_PERMISSIONS = (
   "channels_manage",
   "store_review",
   "helper_activity_read",
+  "use_devices",
   "location_history_read",
 )
 # What an app's service may pay for from the owner's credits, as
@@ -128,6 +130,36 @@ _AGENT_TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 class ManifestContractError(ValueError):
   pass
+
+
+class MobiusMismatchError(ManifestContractError):
+  """A sound manifest this Möbius cannot honour, because one side is behind.
+
+  ``code`` says which side has to act, for a surface to offer the right step:
+  ``needs_newer_mobius`` (the owner updates Möbius) or ``app_outdated`` (the
+  app's maker updates it). The App Store reads these codes; a Möbius without
+  them sent only the messages, whose openings it still recognizes.
+  """
+
+  def __init__(
+    self, code: Literal["needs_newer_mobius", "app_outdated"], message: str,
+  ):
+    super().__init__(message)
+    self.code = code
+
+
+def mobius_mismatch(manifest: Mapping[str, Any]) -> MobiusMismatchError | None:
+  """The mismatch install would refuse ``manifest`` for, or None.
+
+  Another fault in the manifest is not a mismatch; install reports it itself.
+  """
+  try:
+    validate_manifest_contract(manifest)
+  except MobiusMismatchError as exc:
+    return exc
+  except (ValueError, TypeError, RecursionError):
+    pass
+  return None
 
 
 def is_folder_skill_member(name: str) -> bool:
@@ -645,14 +677,15 @@ def validate_agent_tools(tools, *, has_service: bool) -> None:
       {"name", "description", "input_schema"} <= set(tool)
       <= {
         "name", "description", "input_schema", "always_load", "routine",
-        "result_independent",
+        "owner_approval", "result_independent",
       }
     ):
       _fail(
         f"Manifest `{field}` must contain `name`, `description`, and "
-        "`input_schema`, and optionally `always_load` and `routine`."
+        "`input_schema`, and optionally `always_load`, `routine` and "
+        "`owner_approval`."
       )
-    for flag in ("always_load", "routine"):
+    for flag in ("always_load", "routine", "owner_approval"):
       if not isinstance(tool.get(flag, False), bool):
         _fail(f"Manifest `{field}.{flag}` must be true or false.")
     # Retired: `result_independent` once routed calls through a hidden reply
@@ -776,6 +809,74 @@ def canonical_model_row(entry: Mapping) -> dict:
   return {key: value for key, value in entry.items() if value is not None}
 
 
+def _refuse_mobius_mismatch(manifest: Mapping) -> None:
+  """Refuse a manifest that this Möbius is too old, or too new, to honour.
+
+  Runs before the feature validators: a release built for a newer Möbius is the
+  likeliest to use a value they do not know, and their message would hide that
+  Möbius is what has to change. A removed permission goes first, because
+  updating Möbius does not help an app that uses one.
+  """
+  permissions = manifest.get("permissions", {})
+  if not isinstance(permissions, Mapping):
+    _fail("Manifest `permissions` must be an object.")
+  removed_job_permissions = {
+    "background_agent", "job_authority",
+  }.intersection(permissions)
+  if removed_job_permissions:
+    names = ", ".join(
+      f"`permissions.{name}`" for name in sorted(removed_job_permissions)
+    )
+    raise MobiusMismatchError(
+      "app_outdated",
+      f"Manifest permission {names} has been removed; server-side app jobs "
+      "run as ordinary Möbius processes.",
+    )
+  if "job_secret_read" in permissions:
+    raise MobiusMismatchError(
+      "app_outdated",
+      "Manifest permission `permissions.job_secret_read` has been removed; apps "
+      "never read key values. Ask for a key with POST /api/keys/requests and "
+      "use it through /api/keys/use (see 'Keys' in the building-apps guide).",
+    )
+
+  # Required platform capabilities fail loudly on older Möbius builds rather
+  # than installing an app whose essential grant can never become effective.
+  requires = manifest.get("requires", [])
+  if not isinstance(requires, list) or not all(
+    isinstance(name, str) for name in requires
+  ):
+    _fail("Manifest `requires` must be a list of capability names.")
+  unmet = [name for name in requires if name not in RECOGNIZED_CAPABILITIES]
+  if unmet:
+    raise MobiusMismatchError(
+      "needs_newer_mobius",
+      "This app requires capabilities this Möbius build does not provide: "
+      + ", ".join(sorted(set(unmet)))
+      + ". Update Möbius, then install.",
+    )
+
+  from app.app_capabilities import RUNTIME_CAPABILITY_DEFINITIONS
+  declared = manifest.get("capabilities")
+  if not isinstance(declared, Mapping):
+    return
+  for name in sorted(declared):
+    definition = RUNTIME_CAPABILITY_DEFINITIONS.get(name)
+    if definition is None:
+      raise MobiusMismatchError(
+        "needs_newer_mobius",
+        f"Unknown capability `{name}`. An app that uses it needs a newer "
+        "Möbius.",
+      )
+    asked = declared[name]
+    version = asked.get("version") if isinstance(asked, Mapping) else None
+    if type(version) is int and version > definition["version"]:
+      raise MobiusMismatchError(
+        "needs_newer_mobius",
+        f"Capability `{name}` version {version} needs a newer Möbius.",
+      )
+
+
 def validate_manifest_contract(manifest) -> None:
   """Validate every manifest shape/path rule enforced before installation."""
   if not isinstance(manifest, Mapping):
@@ -793,6 +894,7 @@ def validate_manifest_contract(manifest) -> None:
 
   mid = manifest["id"]
   validate_slug_field(mid, "id")
+  _refuse_mobius_mismatch(manifest)
   model_provider = manifest.get("model_provider")
   if model_provider is not None:
     if not isinstance(model_provider, Mapping):
@@ -926,8 +1028,6 @@ def validate_manifest_contract(manifest) -> None:
     _fail(str(exc))
 
   permissions = manifest.get("permissions", {})
-  if not isinstance(permissions, Mapping):
-    _fail("Manifest `permissions` must be an object.")
   for field in ("cross_app_access", "share_with_apps", "shared_memory"):
     if permissions.get(field, "none") not in ("none", "read", "write"):
       _fail(f"Manifest `permissions.{field}` must be one of none/read/write.")
@@ -937,23 +1037,6 @@ def validate_manifest_contract(manifest) -> None:
     _fail(
       "Manifest `permissions.chat_log_access` must be one of "
       "none/summary/summary_with_deleted."
-    )
-  removed_job_permissions = {
-    "background_agent", "job_authority",
-  }.intersection(permissions)
-  if removed_job_permissions:
-    names = ", ".join(
-      f"`permissions.{name}`" for name in sorted(removed_job_permissions)
-    )
-    _fail(
-      f"Manifest permission {names} has been removed; server-side app jobs "
-      "run as ordinary Möbius processes."
-    )
-  if "job_secret_read" in permissions:
-    _fail(
-      "Manifest permission `permissions.job_secret_read` has been removed; apps "
-      "never read key values. Ask for a key with POST /api/keys/requests and "
-      "use it through /api/keys/use (see 'Keys' in the building-apps guide)."
     )
   targets = permissions.get("spend_credits", [])
   if (
@@ -1138,30 +1221,16 @@ def validate_manifest_contract(manifest) -> None:
         )
         validate_repo_relative_path(rendered_output, f"{artifact_field}.output")
 
-  # Required platform capabilities fail loudly on older Möbius builds rather
-  # than installing an app whose essential grant can never become effective.
-  requires = manifest.get("requires", [])
-  if not isinstance(requires, list) or not all(
-    isinstance(name, str) for name in requires
-  ):
-    _fail("Manifest `requires` must be a list of capability names.")
-  unmet = [name for name in requires if name not in RECOGNIZED_CAPABILITIES]
-  if unmet:
-    _fail(
-      "This app requires capabilities this Möbius build does not provide: "
-      + ", ".join(sorted(set(unmet)))
-      + ". Update Möbius, then install."
-    )
-
   # Runtime capabilities are normalized by the same canonical registry used
   # to build the owner-reviewable install contract. Keep a single definition
   # of names, versions, limits, and failure semantics.
-  from app.app_capabilities import normalize_public_access
+  from app.app_capabilities import (
+    normalize_public_access, normalize_runtime_capabilities,
+  )
   try:
     normalize_public_access(dict(manifest))
   except ValueError as exc:
     _fail(str(exc))
-  from app.app_capabilities import normalize_runtime_capabilities
   try:
     normalize_runtime_capabilities(dict(manifest))
   except ValueError as exc:

@@ -103,13 +103,21 @@ export function resourcePausePresentation(block, handoff = null) {
   const automatic = handoff?.kind === 'automatic' && handoff.reason === kind
   const blocked = handoff && handoff.kind !== 'automatic'
   const manual = !!blocked || ((kind === 'model_capacity' || limit) && !automatic)
+  const answerNeeded = handoff?.kind === 'owner_input'
+  const summary = resource ? resource.summary
+    : limit ? 'Provider usage limit' : 'Model capacity'
+  const cause = manual && resource ? resource.paused : summary
   return {
     manual,
-    summary: resource ? resource.summary
-      : limit ? 'Provider usage limit' : 'Model capacity',
-    next: handoff?.kind === 'owner_input' ? 'answer needed'
-      : manual
-      ? 'manual recovery' : next ? `checks again ${next}` : 'checks again automatically',
+    answerNeeded,
+    summary,
+    // What a held row says is the owner's move, and its title what stopped it,
+    // never what it would otherwise wait for: "Needs you" beside "Waiting for
+    // free RAM" reads as neither.
+    rowText: answerNeeded ? 'Paused until you answer' : cause,
+    cause,
+    // The row's trailing words: when a wait that runs by itself checks again.
+    next: manual ? null : next ? `checks again ${next}` : 'checks again automatically',
     owner: resource ? 'Möbius resource monitor' : 'Provider availability',
     pressure: resource ? resource.pressure
       : limit ? 'Provider usage limit reached' : 'Model capacity unavailable',
@@ -128,12 +136,16 @@ export function resourcePausePresentation(block, handoff = null) {
   }
 }
 
+/** A shared project's agent gets no result the owner's own agent asked for. */
+export const KEPT_WHILE_SHARED = 'kept until the project is private and trusted again'
+
 const RESUME_BLOCKERS = {
   owner_input: ['waiting for your answer', 'Answer the saved card in this chat; the result remains saved until then'],
   restart: ['waiting for restart', 'Use the pending Restart card; a ready restart releases this follow-up'],
   provider_park: ['waiting for agent availability', 'The existing agent recovery hold must clear before this chat can resume'],
   manual_resume: ['waiting for Resume', 'Resume this chat to release its manual recovery hold'],
   live_turn: ['waiting for current turn', 'The result is saved while this chat finishes its current turn'],
+  project_shared: ['held while the project is shared', `The result is ${KEPT_WHILE_SHARED}`],
   resume_failed: ['follow-up needs attention', 'The follow-up could not start successfully; resume this chat to inspect the saved result'],
 }
 

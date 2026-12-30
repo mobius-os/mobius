@@ -14,8 +14,8 @@ from starlette.background import BackgroundTask
 from starlette.responses import Response
 from sqlalchemy.orm import Session, object_session
 
-from app import transcript_rows
-from app import activity, chat_archive, models, questions, schemas
+from app import guest_requests, guest_responses, transcript_rows
+from app import activity, chat_archive, chat_authors, chat_shares, models, questions, schemas
 from app.broadcast import create_broadcast, get_broadcast, get_system_broadcast
 from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_event_sink import active_sink_stream_snapshot
@@ -76,12 +76,15 @@ from app.memory_observability import record_memory_checkpoint_once
 from app.goal_commands import goal_clear_requested
 from app import connector_confirmations
 from app.owner_input import publish_owner_input_changed
-from app.upload_lifecycle import attachment_names, is_draft, sweep_expired_uploads, upload_file
+from app.upload_lifecycle import (
+  UPLOADED_BY, attachment_names, guest_attachments, is_draft, sweep_expired_uploads, upload_file,
+)
 from app.deps import (
-  Principal, get_chat_view_principal, get_owner_or_chat_embed_principal,
+  Principal, get_chat_view_principal,
+  get_chat_view_principal_with_guests, get_owner_chat_embed_or_guest_principal,
   get_current_owner, reject_cross_site,
   chat_embed_session_is_active, require_chat_embed_operation,
-  is_owner_input_principal, is_owner_typed_principal, require_nondelegated_owner_control,
+  is_chat_guest, is_owner_input_principal, is_owner_typed_principal, require_nondelegated_owner_control,
   revocable_browser_stream,
 )
 from app.resource_access import (
@@ -273,12 +276,17 @@ _OWNER_HELPER_REFUSALS = {
   "helper_stopped": "This helper was stopped. Ask its parent chat to start a new one.",
   "helper_cannot_resume": "This helper can't continue. Ask its parent chat to start a new one.",
   "parent_helper_stopped": (
-    "The helper that started this one was stopped. Resume that helper's chat "
-    "first, then message this one."
+    "The helper that started this one was stopped. Open that helper from the "
+    "parent chat and resume it first, then message this one."
   ),
   "helper_awaiting_parent": (
     "This helper is waiting for its parent chat to answer a question. "
     "Message it once that is answered, or stop it."
+  ),
+  "project_shared": (
+    "This helper started before the project was shared, so its result can't "
+    "go to its parent chat. Message it once the project is private and "
+    "trusted again."
   ),
   "followup_owner_unavailable": (
     "This helper's original work has ended, so a new result would have "
@@ -553,8 +561,11 @@ def _message_persist_unavailable(exc: Exception, *, chat_id: str) -> HTTPExcepti
 
   The writer is the durability boundary for both fresh and queued messages. If
   it is dead or cannot acquire a DB connection, the request is retryable service
-  unavailability—not an opaque route-specific 500.
+  unavailability—not an opaque route-specific 500. A guest removed while their
+  message was on its way gets what every later request of theirs gets.
   """
+  if isinstance(exc, chat_shares.AccessEnded):
+    return HTTPException(401, chat_shares.ACCESS_ENDED)
   log.warning("message persistence unavailable chat_id=%s: %r", chat_id, exc)
   return HTTPException(
     status_code=503,
@@ -567,9 +578,16 @@ def _sse(data: dict) -> str:
   return f"data: {json.dumps(data)}\n\n"
 
 
+UPLOAD_NOTICE = "[Files in this session:"
+
+
+def _is_shared(chat: models.Chat) -> bool:
+  return object_session(chat).get(models.ChatShare, chat.id) is not None
+
+
 def _content_with_uploads(
   chat: models.Chat, content: str, attachments: list[dict] | None = None,
-  *, exclude: set[str] = frozenset(),
+  *, exclude: set[str] = frozenset(), typed: bool = True,
 ) -> str:
   """Returns message content with the session upload notice appended.
 
@@ -583,9 +601,13 @@ def _content_with_uploads(
   # rows already include this hidden upload manifest; appending it again makes
   # steered multi-message turns look duplicated/newline-heavy in the client and
   # changes what the provider sees. If the body already carries the manifest,
-  # leave it as-is.
-  if "[Files in this session:" in content:
-    return content
+  # leave it as-is. In a shared chat only that resend (``typed=False``, the
+  # owner's own queue rows) may carry it: a look-alike a person types is
+  # defused, so it can neither stand in for the real list nor hide it.
+  if UPLOAD_NOTICE in content:
+    if not typed or not _is_shared(chat):
+      return content
+    content = content.replace(UPLOAD_NOTICE, "[Files in this session (as typed):")
   if chat.uploads:
     own = attachment_names(attachments)
     safe_entries = []
@@ -674,6 +696,7 @@ async def _append_to_pending(
   chat: models.Chat, body: schemas.SendMessage, db: Session,
   *, initiated_by_app_id: int | None = None, owner_input: bool = False,
   owner_typed_by: int | None = None,
+  author: dict | None = None,
   browser_grant_id: str | None = None,
   front: bool = False,
   require_answer_match: bool = False,
@@ -703,7 +726,7 @@ async def _append_to_pending(
       selected_options=body.selected_options, question_id=body.question_id,
       initiated_by_app_id=initiated_by_app_id,
       browser_grant_id=browser_grant_id,
-      owner_input=owner_input, owner_typed_by=owner_typed_by,
+      owner_input=owner_input, owner_typed_by=owner_typed_by, author=author,
       front=front, require_answer_match=require_answer_match,
       restore_archived=restore_archived,
       scoped_start=body._scoped_start,
@@ -778,8 +801,32 @@ def _queued_response(
   )
 
 
+CID_TAKEN = "That message id is already in use. Send it again."
+
+
+def _refuse_taken_cid(author: dict | None) -> None:
+  """A guest whose message id names someone else's row gets 409; anyone
+  else's send goes on (that row is not theirs to be a retry of)."""
+  if chat_authors.is_guest_author(author):
+    raise HTTPException(status_code=409, detail=CID_TAKEN)
+
+
+def _refuse_cid_of_another(chat: models.Chat, cid: str | None, author: dict | None) -> None:
+  """409 when a guest's message id already names another sender's row."""
+  if not cid or not chat_authors.is_guest_author(author):
+    return
+  db = object_session(chat)
+  db.refresh(chat, attribute_names=["pending_messages"])
+  rows = [row for row in chat.pending_messages or [] if cid_of(row) == cid]
+  seq = transcript_rows.client_message_seq(db, chat, cid)
+  if seq is not None:
+    rows.append(transcript_rows.at(db, chat, seq))
+  if any(not chat_authors.retry_of(row, author) for row in rows):
+    _refuse_taken_cid(author)
+
+
 def _duplicate_send_response(
-  chat_id: str, chat: models.Chat, cid: str | None,
+  chat_id: str, chat: models.Chat, cid: str | None, author: dict | None = None,
 ) -> JSONResponse | None:
   """Acknowledge a durable cid before any provider-side send effect.
 
@@ -793,6 +840,10 @@ def _duplicate_send_response(
   pending = list(chat.pending_messages or [])
   for position, row in enumerate(pending, start=1):
     if cid_of(row) == cid:
+      # A repeat is a retry only from the same sender (`retry_of`).
+      if not chat_authors.retry_of(row, author):
+        _refuse_taken_cid(author)
+        continue
       if row.get("delivery_status") == "rejected":
         return JSONResponse(status_code=200, content={
           "status": "rejected", "message": row, "running": is_chat_running(chat_id),
@@ -806,6 +857,9 @@ def _duplicate_send_response(
       return None
   db = object_session(chat)
   seq = transcript_rows.client_message_seq(db, chat, cid)
+  if seq is not None and not chat_authors.retry_of(transcript_rows.at(db, chat, seq), author):
+    _refuse_taken_cid(author)
+    seq = None
   if seq is not None:
     return JSONResponse(
       status_code=200,
@@ -827,7 +881,7 @@ def _user_message_from_body(
   """Builds the durable user message payload for a send request."""
   user_msg = {
     "role": "user",
-    "content": _content_with_uploads(chat, body.content, body.attachments),
+    "content": _content_with_uploads(chat, body.content, body.attachments, typed=not body.force_steer),
     "ts": int(time.time() * 1000),
   }
   # Carry the client-minted identity when present; API clients may omit it, so
@@ -1036,9 +1090,12 @@ def _user_messages_from_pending(
 async def send_message(
   body: schemas.SendMessage,
   chat_id: str,
-  principal: Principal = Depends(get_chat_view_principal),
+  principal: Principal = Depends(get_chat_view_principal_with_guests),
   db: Session = Depends(get_db),
 ):
+  if is_chat_guest(principal):
+    # A guest's send is rebuilt from the allow-list (guest_requests).
+    body = guest_requests.allow_only(body, guest_requests.SEND_ALLOWED, guest_requests.SEND_DROPPED)
   # The writer joins restoration to the first accepted owner-input commit.
   # This route only publishes the committed drawer change on the event loop;
   # the actor must never touch ChatBroadcast.
@@ -1059,7 +1116,8 @@ async def send_message(
     if helper is not None:
       return await send_owner_message_to_helper(db, helper, body, principal)
   try:
-    return await _send_message_impl(body, chat_id, principal, db, restore)
+    response = await _send_message_impl(body, chat_id, principal, db, restore)
+    return guest_responses.sent(response) if is_chat_guest(principal) else response
   finally:
     if was_archived:
       db.rollback()  # See the writer's committed row, including on a later 410.
@@ -1300,6 +1358,7 @@ async def _send_message_impl(
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
           owner_typed_by=_owner_typed_by(principal),
+          author=chat_authors.author_for(db, principal, chat_id),
           front=True, require_answer_match=True,
         )
         from app.chat_event_sink import get_active_sink
@@ -1444,6 +1503,7 @@ async def _send_message_impl(
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
           owner_typed_by=_owner_typed_by(principal),
+          author=chat_authors.author_for(db, principal, chat_id),
           front=True,
           require_answer_match=True,
         )
@@ -1540,9 +1600,16 @@ async def _send_message_locked(
 ):
   """Handle a normal send while holding the per-chat transition lock."""
 
-  duplicate = _duplicate_send_response(chat_id, chat, body.cid)
+  duplicate = _duplicate_send_response(
+    chat_id, chat, body.cid, chat_authors.author_for(db, principal, chat_id),
+  )
   if duplicate is not None:
     return duplicate
+  if is_chat_guest(principal) and body.attachments:
+    # Only their own uploads, rebuilt from what is stored, never as sent.
+    body = body.model_copy(update={
+      "attachments": guest_attachments(chat, body.attachments, principal.chat_guest),
+    })
   await sweep_expired_uploads(db, chat, attachment_names(body.attachments))
 
   managing_parent = _delegation_manages_chat(db, chat_id)
@@ -1657,6 +1724,7 @@ async def _send_message_locked(
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
       owner_typed_by=_owner_typed_by(principal),
+      author=chat_authors.author_for(db, principal, chat_id),
     )
     db.expire(chat)
     return _queued_response(
@@ -1685,12 +1753,19 @@ async def _send_message_locked(
     # Each live handle admits those rows immediately, then owns provider
     # settlement and the eventual transcript cut outside this queue lock.
     provider = chat.provider or "claude"
+    # A guest's direct steer is honoured only where the owner would let a
+    # plain send steer (the chat's steering is on) and nothing but guests'
+    # rows is queued, held or not; otherwise their message queues.
+    direct_steer = body.direct_steer and (
+      not is_chat_guest(principal)
+      or (_steer_enabled(chat) and all(chat_authors.is_guest(row) for row in chat.pending_messages or []))
+    )
     if (
       is_chat_running(chat_id)
       and not questions.is_waiting(chat_id)
       and (
         body.force_steer
-        or body.direct_steer
+        or direct_steer
         # Hidden sends are product control carriers, not owner-authored course
         # corrections.  They must keep their queue boundary even when the
         # owner has enabled automatic steering; explicit internal direct/force
@@ -1699,7 +1774,7 @@ async def _send_message_locked(
       )
       and (
         body.force_steer
-        or body.direct_steer
+        or direct_steer
         # Held rows count here on purpose: steering past them would never
         # release them, while a queued owner message releases them at its turn.
         or not chat.pending_messages
@@ -1720,7 +1795,10 @@ async def _send_message_locked(
           selected_force_pending or [], user_msg,
         )
         consume_cids = list(body.consume_pending_cids or [])
-        steer_content = user_msg["content"]
+        # Each forced row reaches the agent in its own sender envelope.
+        steer_content = "\n".join(
+          chat_authors.for_agent(row) for row in user_msgs if row.get("content")
+        ) if any(chat_authors.of(row) for row in user_msgs) else user_msg["content"]
         reserved = None
       else:
         reserved = await _append_to_pending(
@@ -1729,12 +1807,16 @@ async def _send_message_locked(
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
           owner_typed_by=_owner_typed_by(principal),
+          author=chat_authors.author_for(db, principal, chat_id),
         )
         db.expire(chat)
         reserved_cid = cid_of(reserved)
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
-        steer_content = reserved.get("content", "")
+        # The provider's copy names its sender (chat_authors.for_agent).
+        steer_content = chat_authors.for_agent(reserved)
+      from app.room_files import steered_into_room
+      steer_content = steered_into_room(db, chat_id, user_msgs, steer_content)
       if body._helper_owner_message:
         # The provider's copy puts the owner's words in the owner block.
         steer_content = owner_message_for_helper(steer_content)
@@ -1798,6 +1880,7 @@ async def _send_message_locked(
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
       owner_typed_by=_owner_typed_by(principal),
+      author=chat_authors.author_for(db, principal, chat_id),
     )
     started_message = None
 
@@ -1883,6 +1966,7 @@ async def _send_message_locked(
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
       owner_typed_by=_owner_typed_by(principal),
+      author=chat_authors.author_for(db, principal, chat_id),
     )
     return _queued_response(
       new_msg, len(chat.pending_messages), chat.pending_revision,
@@ -1945,6 +2029,7 @@ async def _send_message_locked(
         restore_archived=restore_archived,
         owner_input=is_owner_input_principal(principal),
         owner_typed_by=_owner_typed_by(principal),
+        author=chat_authors.author_for(db, principal, chat_id),
         resume_run_id=body.resume_run_id,
         resume_goal_id=body.resume_goal_id,
         resume_goal_revision=body.resume_goal_revision,
@@ -2055,12 +2140,20 @@ def _request_changed(exc) -> HTTPException:
   })
 
 
-def _owner_projection_now(db: Session, chat) -> dict:
+def _receipt_for(principal: Principal, payload: dict) -> dict:
+  """What a queue change or an answer returns, with a guest's rows as they
+  are sent them."""
+  return guest_responses.receipt(payload) if is_chat_guest(principal) else payload
+
+
+def _owner_projection_now(db: Session, chat, *, guest: bool = False) -> dict:
   """The owner's block after this route's commit (`owner_projection`: the
-  version read before the rows, so a response never tears)."""
+  version read before the rows, so a response never tears); a shared chat's
+  guest gets its questions only."""
   from app.owner_input_requests import owner_projection
 
-  return owner_projection(db, chat)
+  projection = owner_projection(db, chat)
+  return guest_responses.questions_only(projection) if guest else projection
 
 
 @router.post(
@@ -2071,7 +2164,7 @@ def _owner_projection_now(db: Session, chat) -> dict:
 async def answer_owner_requests(
   body: schemas.OwnerRequestAnswers,
   chat_id: str,
-  principal: Principal = Depends(get_chat_view_principal),
+  principal: Principal = Depends(get_chat_view_principal_with_guests),
   db: Session = Depends(get_db),
 ):
   """Answer some or all of the chat's open requests, by id and revision.
@@ -2084,6 +2177,8 @@ async def answer_owner_requests(
   owner settles an approval or a restart. A retry with the same ``cid`` is
   acknowledged without a second answer.
   """
+  if is_chat_guest(principal):
+    body = guest_requests.allow_only(body, guest_requests.ANSWERS_ALLOWED)
   require_chat_embed_operation(principal, "chat:send")
   owner = is_owner_input_principal(principal)
   restore = principal.scope == "owner" and owner
@@ -2106,9 +2201,11 @@ async def answer_owner_requests(
     **({"attachments": attachments} if attachments else {}),
   }
   ensure_user_cid(user_msg)
-  from app.owner_input_requests import RequestError
+  from app.owner_input_requests import OwnerSessionRequired, RequestError
   try:
     async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
+      guest_author = chat_authors.author_for(db, principal, chat_id) if is_chat_guest(principal) else None
+      _refuse_cid_of_another(chat, cid_of(user_msg), guest_author)
       running = is_chat_running(chat_id)
       if not running and not await _model_available_for_queued_start(chat):
         raise _model_selection_required_conflict()
@@ -2119,8 +2216,11 @@ async def answer_owner_requests(
           answer_site_run_id=body.answer_site_run_id,
           initiated_by_app_id=principal.app_id,
           browser_grant_id=principal.browser_grant_id,
-          owner_input=owner, restore_archived=restore,
+          owner_input=owner, owner_session=is_owner_typed_principal(principal),
+          restore_archived=restore, author=guest_author,
         )))
+      except OwnerSessionRequired as exc:
+        raise HTTPException(403, detail={"code": exc.code, "message": str(exc)}) from exc
       except RequestError as exc:
         raise _request_changed(exc) from exc
       except Exception as exc:
@@ -2139,12 +2239,12 @@ async def answer_owner_requests(
       chat = get_active_chat_for_principal(db, chat_id, principal)
       if chat.archived_at is None:
         chat_archive.publish_archive_changed(chat)
-  return JSONResponse(status_code=202, content={
+  return JSONResponse(status_code=202, content=_receipt_for(principal, {
     "status": "duplicate" if result.get("duplicate") else "started" if started else "queued",
     "answer_turn": "none" if result.get("duplicate") else "new" if started else "queued",
     "message": started or result["stored"],
-    **_owner_projection_now(db, chat),
-  })
+    **_owner_projection_now(db, chat, guest=is_chat_guest(principal)),
+  }))
 
 
 @router.post(
@@ -2248,7 +2348,7 @@ async def mute_owner_requests(
 async def cancel_pending_message(
   chat_id: str,
   cid: str,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Removes a queued (not-yet-started) user message from the pending
@@ -2276,12 +2376,17 @@ async def cancel_pending_message(
   # lock as admission, upload and discard while the writer commits.
   async with chat_queue.get_lock(chat_id):
     result = await await_ack(get_writer().submit(
-      CancelPending(chat_id=chat_id, run_token="", cid=cid)
+      CancelPending(
+        chat_id=chat_id, run_token="", cid=cid,
+        author=chat_authors.author_for(db, principal, chat_id),
+      )
     ))
-  return {
+  if result.get("refused"):
+    raise HTTPException(status_code=403, detail="Only the owner can remove another person's queued message.")
+  return _receipt_for(principal, {
     "pending_messages": result["pending"],
     "pending_revision": result["pending_revision"],
-  }
+  })
 
 
 @router.patch(
@@ -2293,7 +2398,7 @@ async def update_pending_message(
   chat_id: str,
   cid: str,
   body: schemas.PendingMessageUpdate,
-  principal: Principal = Depends(get_owner_or_chat_embed_principal),
+  principal: Principal = Depends(get_owner_chat_embed_or_guest_principal),
   db: Session = Depends(get_db),
 ):
   """Edit a still-queued row's text and attached files, in place.
@@ -2303,6 +2408,8 @@ async def update_pending_message(
   `remove_attachments` names them; a name no longer attached is ignored, so a
   retried edit is safe.
   """
+  if is_chat_guest(principal):
+    body = guest_requests.allow_only(body, guest_requests.PENDING_UPDATE_ALLOWED)
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
   require_chat_embed_operation(principal, "chat:send")
@@ -2315,17 +2422,18 @@ async def update_pending_message(
     )
     row = next((m for m in chat.pending_messages or [] if cid_of(m) == cid), None)
     if row is None:
-      return {
+      return _receipt_for(principal, {
         "updated": False,
         "pending_messages": chat.pending_messages or [],
         "pending_revision": chat.pending_revision,
-      }
+      })
     content = body.content.strip()
     saved = list(row.get("attachments") or [])
     removing = set(body.remove_attachments)
     attachments = [item for item in saved if item.get("name") not in removing]
     existing = attachment_names(attachments)
-    uploads = {item.get("name"): item for item in (chat.uploads or [])}
+    uploads = {item.get("name"): item for item in (chat.uploads or [])
+               if not is_chat_guest(principal) or item.get(UPLOADED_BY) == principal.chat_guest}
     for name in dict.fromkeys(body.add_attachments):
       upload = uploads.get(name)
       if upload is None or upload_file(chat_id, name) is None:
@@ -2347,6 +2455,7 @@ async def update_pending_message(
           is_owner_input_principal(principal) and principal.browser is None
         ),
         owner_typed_by=_owner_typed_by(principal),
+        author=chat_authors.author_for(db, principal, chat_id),
         browser_grant_id=principal.browser_grant_id,
       )
     ))
@@ -2355,11 +2464,11 @@ async def update_pending_message(
       status_code=403,
       detail="Only the owner can edit a held queued message or another sender's.",
     )
-  return {
+  return _receipt_for(principal, {
     "updated": result["updated"],
     "pending_messages": result["pending"],
     "pending_revision": result["pending_revision"],
-  }
+  })
 
 
 @router.get("/{chat_id}/stream")
@@ -2367,7 +2476,7 @@ async def stream_chat(
   request: Request,
   chat_id: str,
   snapshot: bool = Header(False, alias="X-Mobius-Stream-Snapshot"),
-  principal: Principal = Depends(get_chat_view_principal),
+  principal: Principal = Depends(get_chat_view_principal_with_guests),
   db: Session = Depends(get_db),
 ):
   """SSE endpoint: subscribes to the chat's broadcast and streams events.
@@ -2391,6 +2500,11 @@ async def stream_chat(
   embed_session_id = (
     principal.embed_session_id if principal.scope == "chat_embed" else None
   )
+  guest_stream = guest_responses.Stream() if is_chat_guest(principal) else None
+
+  def shown(event: dict) -> dict | None:
+    """The event as this reader is sent it, or None if it isn't a guest's."""
+    return guest_stream.event(event) if guest_stream is not None else event
 
   # Release the DB connection before the stream loop. Like the shell SSE
   # in notify.py, this StreamingResponse would otherwise pin a pooled
@@ -2447,11 +2561,12 @@ async def stream_chat(
       if not embed_session_active():
         return
       if snapshot_state is not None:
-        yield _sse({"type": "stream_snapshot", **snapshot_state})
+        yield _sse(shown({"type": "stream_snapshot", **snapshot_state}))
       # Send all events buffered before this client connected.
       has_done = False
       for event in catch_up:
-        yield _sse(event)
+        if (sent := shown(event)) is not None:
+          yield _sse(sent)
         if event.get("type") == "done":
           has_done = True
 
@@ -2495,7 +2610,8 @@ async def stream_chat(
         if event is None:
           break
 
-        yield _sse(event)
+        if (sent := shown(event)) is not None:
+          yield _sse(sent)
 
         if event.get("type") == "done":
           break

@@ -914,7 +914,7 @@ def owner_github(signed_in, monkeypatch):
 
 
 def _caller(db, *, github_access: bool) -> dict[str, str]:
-  from app.auth import create_access_token
+  from test_app_fixtures import mint_app_token
 
   slug = "store-shaped" if github_access else "manage-apps-only"
   app = models.App(
@@ -925,9 +925,7 @@ def _caller(db, *, github_access: bool) -> dict[str, str]:
   )
   db.add(app)
   db.commit()
-  return {"Authorization": "Bearer " + create_access_token({
-    "sub": "test", "scope": "app", "app_id": app.id,
-  })}
+  return {"Authorization": "Bearer " + mint_app_token(app.id)}
 
 
 def test_an_app_with_only_manage_apps_cannot_tell_a_private_repository_from_a_missing_one(
@@ -1154,11 +1152,9 @@ def test_a_reviewed_update_to_the_installed_head_needs_no_confirmation(
 
 
 def _app_token(app_id: int) -> dict[str, str]:
-  from app.auth import create_access_token
+  from test_app_fixtures import mint_app_token
 
-  return {"Authorization": "Bearer " + create_access_token({
-    "sub": "test", "scope": "app", "app_id": app_id,
-  })}
+  return {"Authorization": "Bearer " + mint_app_token(app_id)}
 
 
 @pytest.mark.parametrize("route", ["update-check", "update-candidate-preview"])

@@ -3,20 +3,36 @@
 .composer-popover__section--artifacts {
   margin-top: 4px;
   padding-top: 4px;
-  border-top: 1px solid var(--border-light);
+  border-top: 1px solid var(--composer-popover-line);
 }
 
 .composer-popover__artifact-strip {
   position: relative;
   min-width: 0;
-  --icon-strip-base: var(--surface);
-  --icon-strip-hover: var(--surface-2);
+  /* The menu's own fill and hover, so the update dot's ring blends into the
+     menu and a hovered tile still stands out from it. */
+  --icon-strip-base: var(--composer-panel);
+  --icon-strip-hover: var(--composer-popover-hover);
 }
 
 .composer-popover__artifact-title {
   display: inline-flex;
   align-items: baseline;
 }
+
+/* A small muted section label rather than the drawer strip's bold title with
+   its icon, 10px in from the menu's edge on desktop too (a multiple of 1px,
+   which desktop density keeps). */
+.composer-popover .icon-strip__header { padding-left: calc(10 * 1px); }
+.composer-popover .composer-popover__artifact-title {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+}
+.composer-popover__artifact-title .icon-strip__title-icon { display: none; }
+.composer-popover__artifact-title .icon-strip__count { font: inherit; }
 
 .composer-popover__artifact-list {
   list-style: none;
@@ -49,7 +65,7 @@
   place-content: center;
   justify-items: center;
   gap: 1px;
-  background: var(--surface-2);
+  background: var(--composer-popover-tile);
   color: var(--text);
   font-size: 9px;
   font-weight: 600;
@@ -332,7 +348,11 @@
   flex: 1 1 0;
   min-width: 0;
   gap: 8px;
-  padding: 11px 6px;
+  padding: 5px 6px;
+}
+
+@media (pointer: coarse) {
+  .composer-popover__quick-row .composer-popover__quick { min-height: 44px; }
 }
 
 .composer-popover__quick .composer-popover__row-icon {

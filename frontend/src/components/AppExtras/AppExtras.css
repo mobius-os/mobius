@@ -11,9 +11,10 @@ button.app-extra-frame__start { color: var(--text); text-decoration: underline; 
 .app-extras-menu { position: relative; display: inline-flex; }
 .app-extras-menu__list { position: absolute; z-index: 5; top: calc(100% + 4px); left: -4px; display: flex; flex-direction: column; box-sizing: border-box; width: max-content; min-width: 180px; max-height: 35dvh; overflow-y: auto; padding: 4px; }
 .app-extras-menu__list.is-above { top: auto; bottom: calc(100% + 4px); }
-.app-extras-menu__row { display: flex; align-items: center; gap: 10px; flex: none; min-height: 36px; padding: 6px 12px 6px 8px; border: 0; background: none; color: var(--text); font: inherit; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; text-align: left; cursor: pointer; }
-.app-extras-menu__row:hover, .app-extras-menu__row:focus-visible { background: var(--surface-2); }
-@media (pointer: coarse) { .app-extras-menu__row { min-height: 44px; } }
+/* Two classes, so these win over the shared row's own (ui/Menu.css) in either order. */
+.app-extras-menu .app-extras-menu__row { display: flex; align-items: center; gap: 10px; flex: none; min-height: 36px; padding: 6px 12px 6px 8px; border: 0; background: none; color: var(--text); font: inherit; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; text-align: left; cursor: pointer; }
+.app-extras-menu .app-extras-menu__row:hover, .app-extras-menu .app-extras-menu__row:focus-visible { background: var(--surface-2); }
+@media (pointer: coarse) { .app-extras-menu .app-extras-menu__row { min-height: 44px; } }
 
 .app-extra-sheet { z-index: 60; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; background: rgba(8, 9, 10, .55); }
 .app-extra-sheet__card { display: flex; flex-direction: column; width: min(480px, 100%); max-height: 100%; overflow: hidden; color: var(--text); font-family: var(--font); }

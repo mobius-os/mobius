@@ -111,6 +111,8 @@ for (const [length, reply] of [['short', ''], ['half-screen', HALF_SCREEN]]) {
   test(`the second of two messages queued under a ${length} reply goes to the top when steered alone`, { skip }, () => pinnedWithKeyboard(async page => {
     await queue(page, NEXT)
     await queue(page, 'Mint too?')
+    await page.locator(`${chat} .queued__hdr`).tap()
+    await settled(page)
     await page.locator(`${chat} .queued__steer`).last().tap()
     await steered(page, 'Mint too?')
     await assertPinned(page, 'Mint too?')

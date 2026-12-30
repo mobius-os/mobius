@@ -171,7 +171,7 @@ function draftLeadsWithCommand(text) {
  *  button (queue-another) still wins over both.
  *
  *  Send, Steer, and Stop are states of the same primary action. They
- *  deliberately share the `primary` key so React preserves the 40px action
+ *  deliberately share the `primary` key so React preserves the action
  *  target. Its glyph stack stays mounted so CSS can finish the directional
  *  glyph before Stop appears, without timing state in React. Send → Steer
  *  remains immediate. Mic stays distinct as the idle input affordance. */
@@ -186,9 +186,9 @@ export function PrimaryActionGlyphs({ action }) {
 }
 
 export function PrimaryAction({
-  sending, listening, hasInput, hasUploading, showSteer, steerReady,
+  sending, stopReady = true, listening, hasInput, hasUploading, showSteer, steerReady,
   submissionBlocked, questionBlocked, savesQueued = false, queuedEditBlocked = false, resendsHistory = false,
-  onSubmit, onStop, onSteer, onToggleVoice,
+  stopOffered = true, onSubmit, onStop, onSteer, onToggleVoice,
 }) {
   // A queued message open in the chat box is saved in place. That edits the
   // queue rather than sending, so a running turn, a waiting question card, and
@@ -219,7 +219,9 @@ export function PrimaryAction({
   }
   // A pending question is a protocol barrier, not queueable work. Keep the
   // draft editable, but let Stop outrank Send until the card is answered.
-  if (!holdsQueuedEdit && (questionBlocked || (sending && !hasInput))) {
+  // A shared chat's guest is offered Stop only for a turn guests alone
+  // started (`stopOffered`); otherwise the slot falls through to Send/mic.
+  if (stopOffered && !holdsQueuedEdit && (questionBlocked || (sending && !hasInput))) {
     return (
       <button
         key="primary"
@@ -233,6 +235,8 @@ export function PrimaryAction({
         onTouchEnd={(e) => { e.preventDefault(); onStop() }}
         onClick={onStop}
         aria-label="Stop"
+        // A disabled button still gets touchend; the caller refuses it.
+        disabled={!stopReady}
       >
         <PrimaryActionGlyphs action="stop" />
       </button>
@@ -298,18 +302,22 @@ export function PrimaryAction({
  *                        second argument as onSubmit
  *   inputRef           — for caller to focus/blur (e.g. dismiss keyboard)
  *   sending            — agent is currently streaming
+ *   stopReady          — false while a returning chat checks its turn: Stop
+ *                        keeps its place but does not act yet
  *   listening          — voice input active
  *   listeningRef       — synchronous mirror of voice input state
  *   onManualVoiceEdit  — rebases live dictation onto an owner-edited value
  *   onToggleVoice      — mic button handler
  *   onStop             — stop button handler
+ *   stopOffered        — false hides Stop (a guest, for a turn they may not stop)
  *   onSteer            — fast-forward handler (steer queued msgs into the
  *                        live turn). Shown in place of Stop while a turn
  *                        is streaming AND `showSteer` is true.
  *   showSteer          — true as soon as queued work exists for a live turn;
  *                        drives the Steer-vs-Stop identity without waiting for
  *                        the queue persistence round-trip.
- *   steerReady         — false only while a steer tap is already in flight.
+ *   steerReady         — false while a steer tap is already in flight, or
+ *                        while a returning chat checks its turn.
  *   canRequestSteer    — true when the keyboard shortcut may ask the
  *                        existing steer handler to reconcile/steer queued
  *                        messages, even before the visual fast-forward gate
@@ -375,11 +383,13 @@ function ChatInputBar({
   onSubmitSteer,
   inputRef,
   sending,
+  stopReady = true,
   listening,
   listeningRef,
   onManualVoiceEdit,
   onToggleVoice,
   onStop,
+  stopOffered = true,
   onSteer,
   onSendQueue,
   canSteer,
@@ -1049,6 +1059,7 @@ function ChatInputBar({
             {rightButtons}
             <PrimaryAction
               sending={sending}
+              stopReady={stopReady}
               listening={listening}
               hasInput={hasInput}
               hasUploading={hasBlockingFiles}
@@ -1061,6 +1072,7 @@ function ChatInputBar({
               resendsHistory={composerHistory.browsing}
               onSubmit={handleSubmit}
               onStop={onStop}
+              stopOffered={stopOffered}
               onSteer={onSteer}
               onToggleVoice={onToggleVoice}
             />

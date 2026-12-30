@@ -358,18 +358,24 @@ test('foreground reconciliation collapses stale empty-editor geometry', async ({
 })
 
 // Controls retain their own column; text rows never wrap around the action button.
-for (const width of [390, 900]) {
+// The field and Brain share one height: 44px on a phone, 36px wider (the same
+// in the desktop shell, whose density step leaves these sizes alone).
+for (const { width, field, pad, action, brainGlyph } of [
+  { width: 390, field: '44px', pad: '3px', action: '36px', brainGlyph: '34px' },
+  { width: 900, field: '36px', pad: '1px', action: '32px', brainGlyph: '30px' },
+]) {
   test(`original single-row composer keeps controls beside the text at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 })
     const editor = await open(page)
     const pill = page.locator('.chat__pill')
     await expect(editor).toHaveCSS('font-size', '16px')
-    await expect(pill).toHaveCSS('height', '50px')
-    await expect(pill).toHaveCSS('padding-top', '4px')
-    await expect(pill).toHaveCSS('padding-bottom', '4px')
-    await expect(page.locator('.chat__action')).toHaveCSS('width', '40px')
-    await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', '48px')
-    await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', '38px')
+    await expect(pill).toHaveCSS('height', field)
+    await expect(pill).toHaveCSS('padding-top', pad)
+    await expect(pill).toHaveCSS('padding-bottom', pad)
+    await expect(page.locator('.chat__action')).toHaveCSS('width', action)
+    await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', field)
+    await expect(page.locator('.chat__brain-usage')).toHaveCSS('height', field)
+    await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', brainGlyph)
     await page.keyboard.insertText('A longer draft that wraps beside the action button. '.repeat(8))
     const layout = await editor.evaluate(element => {
       const action = element.closest('.chat__input-line').querySelector('.chat__action').getBoundingClientRect()
@@ -392,10 +398,50 @@ for (const width of [390, 900]) {
     expect(layout.right).toBeLessThan(layout.actionLeft)
     for (let i = 1; i < layout.tops.length; i++) expect(layout.tops[i] - layout.tops[i-1]).toBeCloseTo(23.2, 1)
     await page.evaluate(() => window.composerFixture.replace(''))
-    await expect(pill).toHaveCSS('height', '50px')
+    await expect(pill).toHaveCSS('height', field)
   })
 }
 
+
+// Large text makes one line taller than the 32px action slot wider than a phone,
+// yet still short of the tall state; the action stays centred on that line.
+test('send stays centred beside one line of Large text wider than a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 844 })
+  await open(page)
+  await page.evaluate(() => document.documentElement.style.setProperty('--m-chat-text-scale', '1.15'))
+  await page.keyboard.insertText('One line')
+  const { line, action } = await page.evaluate(() => {
+    const centre = element => { const r = element.getBoundingClientRect(); return r.top + r.height / 2 }
+    return { line: centre(document.querySelector('.chat__input-line')), action: centre(document.querySelector('.chat__action')) }
+  })
+  await expect(page.locator('[data-composer-tall]')).toHaveCount(0)
+  expect(Math.abs(action - line)).toBeLessThan(0.5)
+})
+
+// The empty editor's caret is as tall as the letters: its line box is 1.1em,
+// the rest of the leading is padding, and the placeholder lends its full
+// leading back, so nothing moves and the field keeps its height. All of it
+// stays in flow, so a multi-line insert into the empty editor adds no line.
+test('the empty editor draws a short caret without moving the placeholder, the field or the text', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await open(page)
+  const empty = await page.evaluate(() => {
+    const line = document.querySelector('.cm-line')
+    const placeholder = line.querySelector('.cm-placeholder')
+    const box = element => element.getBoundingClientRect()
+    return { lineHeight: getComputedStyle(line).lineHeight, line: box(line).height, lineTop: box(line).top,
+      placeholderTop: box(placeholder).top, placeholder: box(placeholder).height,
+      positioned: [line, placeholder, line.querySelector('.cm-widgetBuffer')].map(element => getComputedStyle(element).position) }
+  })
+  expect(empty.lineHeight).toBe('17.6px')
+  expect(empty.line).toBeCloseTo(23.2, 1)
+  expect(empty.placeholder).toBeCloseTo(23.2, 1)
+  expect(empty.placeholderTop).toBeCloseTo(empty.lineTop, 1)
+  expect(empty.positioned).toEqual(['static', 'static', 'static'])
+  await page.keyboard.insertText('first\nsecond')
+  expect(await text(page)).toBe('first\nsecond')
+  expect(await page.locator('.cm-line').first().evaluate(line => getComputedStyle(line).lineHeight)).toBe('23.2px')
+})
 
 // Each at its card's floor: a phone's is 40px, any wider view's 24px.
 for (const { width: viewport, room, budget, floor } of [

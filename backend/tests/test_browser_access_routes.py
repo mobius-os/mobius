@@ -5,7 +5,7 @@ import pytest
 from app import auth as tokens, models
 from app.config import get_settings
 from app.database import SessionLocal
-from tests.browser_access_fixtures import link_grant
+from tests.browser_access_fixtures import link_grant, sign_in
 
 ROOT = "/api/connect/browser-access"
 ACCOUNT_OWNER_ONLY = "Only the installation owner can use this account."
@@ -22,22 +22,13 @@ def https(client, monkeypatch):
 
 
 def invite(client, label="Alice"):
-  """Redeem a link issued before link invitations were retired."""
+  """Sign this browser in as a link grant redeemed before links were retired."""
   with SessionLocal() as db:
-    grant, secret = link_grant(db, db.query(models.Owner).one(), label)
-    grant_id = grant.id
-  response = client.post(ROOT + "/session/redeem", json={"invite": secret})
-  assert response.status_code == 200, response.text
-  # Only signing in writes the refresh cookie; its lifetime is fixed and long.
-  cookie = response.headers["set-cookie"].lower()
-  assert "httponly" in cookie and "secure" in cookie and "samesite=strict" in cookie
-  assert "max-age=34560000" in cookie
-  assert response.json()["grant"]["id"] == grant_id
-  return grant_id, response.json()["access_token"], secret
+    return sign_in(client, db, label)
 
 
 def test_invite_session_and_descendant_app_credentials_revoke_together(https, auth, db, monkeypatch):
-  grant_id, token, invitation = invite(https)
+  grant_id, token, _ = invite(https)
   guest = {"Authorization": "Bearer " + token}
   assert https.get("/api/chats", headers=guest).status_code == 200
   renewed = https.post(ROOT + "/session")
@@ -202,7 +193,6 @@ def test_guest_cannot_act_on_github_as_the_owner_whatever_access_they_hold(
   pull = {"repo": "mobius-os/mobius", "number": 1}
   writes = [f"{base}/assign-review", f"{base}/update-stack", f"{base}/submit-stack",
             f"{base}/land-stack", f"{base}/review-runs", "/api/github/review-runs",
-            f"/api/github/reviewer/{contribute.id}/comment",
             f"{relay}/rec_probe/submit", f"{relay}/rec_probe/withdraw",
             "/api/projects/project_probe/git/push"]
   writes += [f"{base}/rec_probe/{action}" for action in (
@@ -318,9 +308,7 @@ def test_session_cookie_cannot_be_used_from_sibling_origin(https, auth):
     assert https.post(ROOT + "/session", headers={"Origin": origin}).status_code == 403
 
 
-def test_invite_replay_fails_and_plain_http_cannot_share(https, auth, monkeypatch):
-  _, _, secret = invite(https)
-  assert https.post(ROOT + "/session/redeem", json={"invite": secret}).status_code == 401
+def test_plain_http_cannot_share(https, auth, monkeypatch):
   monkeypatch.setattr(get_settings(), "frontend_origin", "http://shared.example")
   refused = https.post(ROOT + "/accounts", json={"recipient_handle": "sam-person"}, headers=auth)
   assert refused.status_code == 409 and "HTTPS" in refused.json()["detail"]
@@ -353,12 +341,12 @@ def test_logout_revokes_minted_frame_and_media_tokens(https, auth, db):
 
 @pytest.mark.asyncio
 async def test_open_browser_event_stream_stops_before_next_revoked_event(db):
-  from app.browser_access import BrowserLineage, redeem_invitation, revoke_grant
+  from app.browser_access import BrowserLineage, renew_session, revoke_grant
   from app.deps import Principal, revocable_browser_stream
   owner = models.Owner(username="stream-owner", hashed_password="unused")
   db.add(owner); db.commit()
   grant, secret = link_grant(db, owner, "Guest")
-  _, session, _, _ = redeem_invitation(db, secret)
+  _, session, _ = renew_session(db, secret)
   # The request's ORM session commits and closes before the stream runs.
   request_db = SessionLocal()
   request_owner = request_db.get(models.Owner, owner.id)
@@ -381,12 +369,12 @@ async def test_open_browser_event_stream_stops_before_next_revoked_event(db):
 
 
 def _guest_stream_fixture(db, name):
-  from app.browser_access import BrowserLineage, redeem_invitation
+  from app.browser_access import BrowserLineage, renew_session
   from app.deps import Principal
   owner = models.Owner(username=name, hashed_password="unused")
   db.add(owner); db.commit()
-  grant, invitation = link_grant(db, owner, "Guest")
-  secret, session, _, _ = redeem_invitation(db, invitation)
+  grant, secret = link_grant(db, owner, "Guest")
+  _, session, _ = renew_session(db, secret)
   principal = Principal(owner=owner, app_id=None, browser=BrowserLineage(grant.id, session.id))
   return owner, grant, secret, principal
 
@@ -477,8 +465,9 @@ def test_switching_person_retires_only_previous_cookie_session(https, auth):
 def test_retired_link_routes_refuse_cleanly_and_existing_link_grants_stay_listed(https, auth):
   grant, token, _ = invite(https)
   # An older Connect app may still call these; they answer, never crash.
-  for path in [ROOT, ROOT + f"/{grant}/invitation"]:
-    refused = https.post(path, json={"label": "Bob"}, headers=auth)
+  for path, body in [(ROOT, {"label": "Bob"}), (ROOT + f"/{grant}/invitation", {"label": "Bob"}),
+                     (ROOT + "/session/redeem", {"invite": "retired-link-secret-long-enough"})]:
+    refused = https.post(path, json=body, headers=auth)
     assert refused.status_code == 404 and refused.headers["content-type"] == "application/json"
   listed = https.get(ROOT, headers=auth).json()["grants"]
   assert [(row["id"], row["kind"], row["status"]) for row in listed] == [(grant, "invitation", "active")]
@@ -542,10 +531,11 @@ async def test_revocation_cancels_only_attributed_service_queue(db, monkeypatch)
   assert grant.id not in app_services._browser_calls
 
 
-def test_invalid_invitation_attempts_are_rate_limited(https):
+def test_invalid_account_sign_ins_are_rate_limited(https):
+  finalize = ROOT + "/session/account/finalize"
   for _ in range(10):
-    assert https.post(ROOT + "/session/redeem", json={"invite": "invalid-but-long-enough"}).status_code == 401
-  assert https.post(ROOT + "/session/redeem", json={"invite": "invalid-but-long-enough"}).status_code == 429
+    assert https.post(finalize, json={"pending_id": "invalid-but-long-enough"}).status_code == 401
+  assert https.post(finalize, json={"pending_id": "invalid-but-long-enough"}).status_code == 429
 
 
 def test_revoke_reports_unconfirmed_work_without_claiming_stop(https, auth, monkeypatch):

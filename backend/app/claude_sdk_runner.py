@@ -214,7 +214,7 @@ async def _await_control_mcp_ready(
 # appended AFTER the constitution, never substituted for it.
 # Waiting guidance names shell patterns, not Claude tool names: the bundled CLI
 # retires tools between releases (TaskOutput went in 2.1.x), and a register that
-# names a missing tool sends every agent into a blocked `sleep` instead.
+# names a missing tool sends every agent into guessed `sleep` waits instead.
 _CONCISE_REGISTER = r"""# Concise register
 
 Keep replies proportionate: lead with the result and skip preamble. Match length to what the partner needs: brief for simple answers, complete for findings, decisions, and anything they must act on. Brevity never drops substance: a required citation, the escaped `\$` for currency, a screenshot embedded before you describe it, the detail the chat's saved summary or a future continuation needs, or the deliberate speech acts the constitution requires (the one-sentence intent opener, making non-obvious findings explicit, clarifying-question cards, destructive-op and restart confirmations, and the turn closeout).
@@ -228,9 +228,9 @@ finishes within the Bash timeout in the foreground. To join longer work in
 this turn, start it so it records its own exit
 (`cmd > "$TMPDIR/job.log" 2>&1; echo $? > "$TMPDIR/job.exit"`), then wait in
 the foreground with `until [ -e "$TMPDIR/job.exit" ]; do sleep 5; done` and
-read the log; an output file alone is not completion, and a bare leading
-`sleep N` is refused. For an external condition that must outlive this turn,
-declare a durable Möbius Wait and confirm its saved receipt. Never end with
+read the log; an output file alone is not completion. For an external
+condition that must outlive this turn, declare a durable Möbius Wait and
+confirm its saved receipt. Never end with
 "I'm waiting" on a Bash task, an output file, or ListAgents. Workflow work
 is also turn-local; join and synthesize it. Helpers started with the Möbius
 `spawn_agent` tool are durable: their results reach this chat by themselves,
@@ -2719,7 +2719,7 @@ async def run_claude_sdk_turn(
     # Durable delegated children need the same provider-neutral network tools as
     # their parent.
     control_server_enabled = True
-    from app.platform_tools import expected_control_tool_names
+    from app.platform_tools import PROJECT_ENV, expected_control_tool_names
     if reused:
       client = warm_process.client
       warm_process.router.bind(callbacks)
@@ -2861,6 +2861,7 @@ async def run_claude_sdk_turn(
                 else expected_control_tool_names(
                   top_level=run_policy is None,
                   coordination_enabled=coordination_enabled,
+                  in_project=PROJECT_ENV in base_env,
                 )
               ),
             )

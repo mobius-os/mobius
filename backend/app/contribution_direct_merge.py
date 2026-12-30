@@ -41,6 +41,8 @@ UNFINISHED = ("An earlier merge of this exact version is not confirmed yet, so i
               "Check the pull request on GitHub.")
 ALREADY_ATTEMPTED = ("An earlier review already attempted this exact merge. "
                      "Follow its saved result; no request was repeated.")
+IDENTITY_CHANGED = ("The repository, pull request, merge method or connected GitHub account changed. "
+                    "Nothing was sent.")
 # Unlike a refusal, an unconfirmed write may have been applied: say so, never retry it.
 UNCONFIRMED = {"code": "merge_unconfirmed",
                "message": "GitHub may have merged it. Check the pull request before trying again."}
@@ -86,11 +88,17 @@ def _require_not_queued(target: dict, checks: dict) -> None:
     raise HTTPException(409, machine.IN_MERGE_QUEUE)
 
 
+def merge_refusal(target: dict, repo: dict, pull: dict, checks: dict, facts: dict) -> str | None:
+  """Why the merge guard refuses this exact head on the facts just read, in its own words, or None."""
+  if reviews.queue_entry(checks, target):
+    return machine.IN_MERGE_QUEUE
+  return reviews.merge_blocker(target, repo, pull, checks) or machine.action_blocker(facts, "merge") or None
+
+
 def _require_clear(target: dict, repo: dict, pull: dict, checks: dict, facts: dict) -> None:
-  _require_not_queued(target, checks)
-  blocker = reviews.merge_blocker(target, repo, pull, checks) or machine.action_blocker(facts, "merge")
-  if blocker:
-    raise HTTPException(409, blocker)
+  refusal = merge_refusal(target, repo, pull, checks, facts)
+  if refusal:
+    raise HTTPException(409, refusal)
 
 
 def _read_mergeable_pull(gh, cwd, body) -> tuple[dict, dict, dict, dict, dict]:
@@ -116,6 +124,19 @@ def _read_mergeable_pull(gh, cwd, body) -> tuple[dict, dict, dict, dict, dict]:
   return target, repo, pull, checks, facts
 
 
+def waiting_test_runs(gh, cwd, body) -> list[str]:
+  """Names of the workflow runs GitHub holds on this version until a person starts them (a PR opened by a bot, or a
+  first-time contributor). Their checks are not registered yet, so the check result reads as "none" and a required
+  one is only missed when GitHub refuses the merge. A note for the owner, never a gate: an unreadable list is none."""
+  try:
+    answer = _read_object(gh, cwd, f"repos/{body.repo}/actions/runs?head_sha={body.head_sha}&status=action_required&per_page=20")
+  except _READ_FAILURES:
+    return []
+  runs = answer.get("workflow_runs")
+  names = [run.get("name") for run in runs if isinstance(run, dict)] if isinstance(runs, list) else []
+  return sorted({name for name in names if isinstance(name, str) and name})
+
+
 def merge_identity(gh, cwd, target: dict, method: str | None) -> tuple[dict, dict]:
   """What an approval made on a later turn names: the pull request, the method sent (None: the queue)
   and the connected GitHub account; and that account."""
@@ -123,7 +144,12 @@ def merge_identity(gh, cwd, target: dict, method: str | None) -> tuple[dict, dic
     actor = _read_object(gh, cwd, "user")
   except _READ_FAILURES as exc:
     raise HTTPException(404, UNREADABLE) from exc
-  return {"repo": target["repo"], "pr_id": target["pr_id"], "method": method, "actor_id": actor.get("id")}, actor
+  return pinned_identity(target, method, actor), actor
+
+
+def pinned_identity(target: dict, method: str | None, actor: dict) -> dict:
+  """The identity a merge approval pins, for the method sent and the connected account given."""
+  return {"repo": target["repo"], "pr_id": target["pr_id"], "method": method, "actor_id": actor.get("id")}
 
 
 def _method_to_send(requested: str | None, repo: dict, checks: dict) -> str | None:
@@ -192,8 +218,7 @@ async def _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identi
     if expected_identity is not None:
       identity, _actor = await asyncio.to_thread(merge_identity, gh, cwd, target, method)  # unsettled: read-only (connected GitHub account)
       if identity != expected_identity:
-        raise HTTPException(409, "The repository, pull request, merge method or connected GitHub account changed. "
-                                 "Nothing was sent.")
+        raise HTTPException(409, IDENTITY_CHANGED)
     # The agent job is local, so GitHub's reads cannot show it change: ask for it now, after every wait,
     # and keep review admission out until the merge is sent.
     async with pr_job() as job_now:

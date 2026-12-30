@@ -12,7 +12,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
-from app import memory, models, questions, schema_migrations
+from app import memory, models, questions
 from app.pending_questions import PendingQuestion
 from app.recovery_notifications import recovery_resource_generation
 from sqlalchemy import event
@@ -870,16 +870,14 @@ def test_chat_list_projects_summaries_without_hydrating_transcripts(
   assert created.status_code == 200
 
   hydrated_chat_ids = []
-  drawer_selects = []
+  statements = []
 
   def on_load(chat, _context):
     hydrated_chat_ids.append(chat.id)
 
-  def capture_sql(_conn, _cursor, statement, parameters, _context, _many):
-    if "FROM chats" in statement:
-      drawer_selects.append((statement, parameters))
+  def capture_sql(_conn, _cursor, statement, _parameters, _context, _many):
+    statements.append(statement)
 
-  schema_migrations._add_chat_archive(db.get_bind())
   event.listen(models.Chat, "load", on_load)
   event.listen(db.get_bind(), "before_cursor_execute", capture_sql)
   try:
@@ -894,19 +892,8 @@ def test_chat_list_projects_summaries_without_hydrating_transcripts(
   assert hydrated_chat_ids == [], (
     "the drawer list must not instantiate Chat objects and decode messages"
   )
-  drawer_query, drawer_parameters = next(
-    (statement, parameters) for statement, parameters in drawer_selects
-    if "ORDER BY" in statement and "chats.has_messages" in statement
-  )
-  assert "chats.messages AS" not in drawer_query, (
-    "the drawer list must not read the transcript blob"
-  )
-  plan = db.connection().exec_driver_sql(
-    f"EXPLAIN QUERY PLAN {drawer_query}", drawer_parameters,
-  ).fetchall()
-  assert any("COVERING INDEX ix_chats_drawer_v2" in row[-1] for row in plan), (
-    "every drawer column must come from ix_chats_drawer_v2; SQLite stores the "
-    "transcript inline, so reading the chat row walks its whole history"
+  assert not any("chat_messages" in statement for statement in statements), (
+    "the drawer list must not read any transcript"
   )
 
 
@@ -1473,6 +1460,46 @@ def test_detail_carries_when_each_reply_run_ended_without_changing_row_identity(
   assert [row["ts"] for row in rows] == [1, 2, 3, 4, 5, 6], "row identity is untouched"
   stored = transcript_rows.at(db, db.get(models.Chat, "run-ended"), 1)
   assert "run_ended_ts" not in stored, "the field is read-side only"
+
+
+def test_restart_pause_time_survives_the_resumed_run_updating_its_end(client, auth, db):
+  paused = datetime(2026, 11, 14, 9, 30)
+  resumed = paused + timedelta(minutes=3)
+  error = {"type": "error", "resumable": True, "pause": {"kind": "restart"}}
+  db.add(create_chat(id="parked-chat", messages=[
+    {"role": "assistant", "id": "parked-run", "blocks": [{"type": "text", "content": "Working."}], "ts": 1},
+    {"role": "assistant", "id": "parked-run:assistant:1", "blocks": [error], "ts": 2},
+  ]))
+  run = models.ChatRun(
+    id="parked-run", chat_id="parked-chat", status="parked",
+    park_reason="restart", ended_at=paused,
+  )
+  db.add(run)
+  db.commit()
+  run.status = "completed"
+  run.ended_at = resumed
+  db.commit()
+  response = client.get("/api/chats/parked-chat", headers=auth)
+  assert response.status_code == 200
+  first, second = response.json()["messages"]
+  assert "restart_paused_ts" not in first
+  assert second["restart_paused_ts"] == round(paused.replace(tzinfo=UTC).timestamp() * 1000)
+  assert second["run_ended_ts"] == round(resumed.replace(tzinfo=UTC).timestamp() * 1000)
+
+
+def test_a_restart_park_found_at_startup_reports_when_it_was_recorded(client, auth, db):
+  error = {"type": "error", "resumable": True, "pause": {"kind": "restart"}}
+  db.add(create_chat(id="startup-parked", messages=[
+    {"role": "assistant", "id": "startup-run", "blocks": [error], "ts": 1},
+  ]))
+  # Startup recovery parks a restart run without recording an end.
+  db.add(models.ChatRun(
+    id="startup-run", chat_id="startup-parked", status="parked", park_reason="restart",
+  ))
+  db.commit()
+  recorded = db.query(models.ChatRunUpdate.observed_at).filter_by(chat_run_id="startup-run").scalar()
+  [row] = client.get("/api/chats/startup-parked", headers=auth).json()["messages"]
+  assert row["restart_paused_ts"] == round(recorded.replace(tzinfo=UTC).timestamp() * 1000)
 
 
 def test_detail_end_times_skip_runs_closed_by_recovery_and_follow_branches(client, auth, db):

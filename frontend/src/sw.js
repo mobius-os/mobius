@@ -46,7 +46,7 @@ import {
   addPlugins,
 } from 'workbox-precaching'
 import { registerRoute, setCatchHandler } from 'workbox-routing'
-import { LiveShellList } from './sw-shell-lists.js'
+import { LiveShellList, reuseUnchangedList } from './sw-shell-lists.js'
 import { pinnedProxyImageStrategy, trimCachePlugin } from './sw-cache-strategies.js'
 import {
   CacheFirst, StaleWhileRevalidate, NetworkFirst, NetworkOnly,
@@ -183,13 +183,14 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting()
 })
 
-// PDF.js's worker plus KaTeX's stylesheet/fonts are the other deliberate URL
-// assets left after the compiler began embedding app dependency graphs. Runtime
-// CacheFirst alone only helps after each URL has been requested online, which
-// makes a first offline open render an empty PDF or unstyled math. Install them
-// with the shell SW so every offline-capable app can use the complete retained
-// runtime on its first open. Stable aliases have revisions; versioned URLs are
-// immutable. See sw-precache-assets.js for the single versioned inventory.
+// PDF.js's worker plus KaTeX's stylesheet/fonts are URL assets rather than
+// parts of a compiled bundle. Runtime CacheFirst alone only helps after each
+// URL has been requested online, which makes a first offline open render an
+// empty PDF or unstyled math. Install them with the shell SW so the shell's PDF
+// viewer and chat math work on their first offline use. Opaque app frames are
+// not controlled by this worker, so an app's own request for them never reaches
+// this cache. Stable aliases have revisions; versioned URLs are immutable. See
+// sw-precache-assets.js for the single versioned inventory.
 
 // Inject point — Workbox replaces `self.__WB_MANIFEST` with the precache
 // manifest derived from the Vite build's content-hashed assets. All releases
@@ -602,7 +603,7 @@ registerRoute(
 // ordinary offline list. Keep this before the fallback-capable viewing route.
 registerRoute(
   ({ url, request }) => url.origin === self.location.origin && !isSharedBrowserRequest(request) && requiresLiveShellList(request),
-  new LiveShellList({ cacheName: SHELL_DATA_CACHE }),
+  new LiveShellList({ cacheName: SHELL_DATA_CACHE, plugins: [reuseUnchangedList(SHELL_DATA_CACHE)] }),
 )
 
 // `/api/chats` — same cache bucket as above (one logical
@@ -644,6 +645,7 @@ registerRoute(
     // so there's no load-speed reason to shorten this; the correctness risk
     // wins.
     networkTimeoutSeconds: 5,
+    plugins: [reuseUnchangedList(SHELL_DATA_CACHE)],
   }),
 )
 

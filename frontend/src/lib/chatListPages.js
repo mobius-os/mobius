@@ -22,6 +22,7 @@
  * state and read bookkeeping this module writes.
  */
 import { api } from '../api/client.js'
+import { followAborts } from './followAborts.js'
 import {
   chatListKey,
   chatListPagingKey,
@@ -33,6 +34,9 @@ const CHAT_LIST_NEXT_CURSOR_HEADER = 'X-Chat-List-Next-Cursor'
 const PAGE_RETRY_MS = 10_000
 // The server's `ids=` bound (`_MAX_CHAT_SUMMARY_IDS`).
 const MAX_ROW_IDS_PER_READ = 200
+// Row refreshes wait for a list read in flight, so one that never settles (a
+// request that died while the phone slept) must not hold them forever.
+const LIST_READ_TIMEOUT_MS = 30_000
 
 /** A segment's paging before any page of it loaded. */
 export const EMPTY_CHAT_LIST_SEGMENT = Object.freeze({
@@ -101,6 +105,8 @@ function answerWouldListRow(page, row) {
 export function chatRowClaimsAlwaysShown(row) {
   return Boolean(
     (row?.pinned_at && !row.archived_at)
+    // Shared chats have their own tab, so every first read lists them all.
+    || (row?.shared && !row.archived_at)
     || row?.running
     || row?.waiting
     || row?.owner_input_kind != null
@@ -194,8 +200,13 @@ function writePaging(client, segment, update) {
   })
 }
 
-// Number a list read as it starts; `landed(ids)` records the rows it answered.
-async function asListRead(run) {
+// Number a list read as it starts; `landed(ids)` records the rows it answered,
+// and `signal` ends it when the caller's does or at the deadline.
+async function asListRead(run, callerSignal) {
+  const { controller, release } = followAborts([callerSignal])
+  const deadline = setTimeout(() => {
+    controller.abort(new DOMException('Chat list read timed out', 'TimeoutError'))
+  }, LIST_READ_TIMEOUT_MS)
   const read = ++listReads.started
   listReads.inFlight += 1
   try {
@@ -203,34 +214,42 @@ async function asListRead(run) {
       for (const id of ids) {
         if ((listReads.coveredBy.get(id) ?? 0) < read) listReads.coveredBy.set(id, read)
       }
-    })
+    }, controller.signal)
   } finally {
     listReads.inFlight -= 1
+    clearTimeout(deadline)
+    release()
   }
 }
 
-async function listRows(res, label) {
+// `signal` belongs to this read. With `timeoutMs`, apiFetch stops relaying an
+// abort once the headers are in, so a body that stalls has to be left here.
+async function listRows(res, label, signal) {
   if (!res.ok) throw new Error(`${label} ${res.status}`)
-  const data = await res.json()
+  signal.throwIfAborted()
+  const aborted = new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  })
+  const data = await Promise.race([aborted, res.json()])
   return Array.isArray(data) ? data : []
 }
 
-async function fetchChatListPage({ cursor = null, archived = false } = {}, options = {}) {
+async function fetchChatListPage({ cursor = null, archived = false }, options) {
   const query = new URLSearchParams()
   if (cursor) query.set('cursor', cursor)
   if (archived) query.set('archived', 'true')
   const res = await api.chats.list(options, query.toString())
-  const rows = await listRows(res, 'chats fetch failed:')
+  const rows = await listRows(res, 'chats fetch failed:', options.signal)
   return { rows, nextCursor: res.headers?.get?.(CHAT_LIST_NEXT_CURSOR_HEADER) || null }
 }
 
-async function fetchChatRowsById(ids, { signal, timeoutMs } = {}) {
+async function fetchChatRowsById(ids, { signal, timeoutMs }) {
   const rows = []
   for (let at = 0; at < ids.length; at += MAX_ROW_IDS_PER_READ) {
     const res = await api.chats.rows(ids.slice(at, at + MAX_ROW_IDS_PER_READ), {
       signal, timeoutMs, cache: 'no-store',
     })
-    rows.push(...await listRows(res, 'chat rows fetch failed:'))
+    rows.push(...await listRows(res, 'chat rows fetch failed:', signal))
   }
   return rows
 }
@@ -247,7 +266,9 @@ function firstPage(segment, { rows, nextCursor }) {
 
 /** `fetchChatList`: the first pages, merged into `client`'s cached rows. */
 export function readFirstPages(context) {
-  return asListRead(landed => readFirstPagesOnce(context, landed))
+  return asListRead(
+    (landed, signal) => readFirstPagesOnce({ ...context, signal }, landed), context?.signal,
+  )
 }
 
 async function readFirstPagesOnce({ client, signal, timeoutMs, cache } = {}, landed) {
@@ -318,7 +339,9 @@ export async function readNextPage(client, segment, { reconcile = rows => rows }
   if (segment === 'recents' && state.depth === 0) return
   writePaging(client, segment, current => ({ ...current, loading: true, error: false }))
   try {
-    await asListRead(landed => readNextPageOnce(client, segment, state, reconcile, landed))
+    await asListRead((landed, signal) => (
+      readNextPageOnce(client, segment, state, reconcile, landed, signal)
+    ))
   } catch {
     writePaging(client, segment, current => ({ ...current, loading: false, error: true }))
     setTimeout(() => writePaging(client, segment, current => (
@@ -327,9 +350,9 @@ export async function readNextPage(client, segment, { reconcile = rows => rows }
   }
 }
 
-async function readNextPageOnce(client, segment, state, reconcile, landed) {
+async function readNextPageOnce(client, segment, state, reconcile, landed, signal) {
   const cursor = state.depth > 0 ? state.next : null
-  const page = await fetchChatListPage({ cursor, archived: segment === 'archived' })
+  const page = await fetchChatListPage({ cursor, archived: segment === 'archived' }, { signal })
   let covered = new Set()
   client.setQueryData(chatListKey, current => {
     const merged = mergeChatListPage(current, {
@@ -367,7 +390,10 @@ export async function fillAbsentRows(client, refs) {
   if (wanted.length === 0) return
   for (const id of wanted) asked.add(id)
   try {
-    const fresh = await fetchChatRowsById(wanted)
+    // A read that never settles would leave these ids asked for good.
+    const fresh = await fetchChatRowsById(wanted, {
+      signal: AbortSignal.timeout(LIST_READ_TIMEOUT_MS),
+    })
     client.setQueryData(chatListKey, current => {
       if (!Array.isArray(current)) return current
       const have = new Set(current.map(row => String(row?.id)))

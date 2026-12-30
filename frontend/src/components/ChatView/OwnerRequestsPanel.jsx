@@ -1,6 +1,6 @@
 /* The chat's open owner requests as one block in the conversation, and the read-only record of it an answer leaves where it was asked. */
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUpRight, ChevronDown, Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
@@ -19,7 +19,7 @@ import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
-  isApproved, isEditable, isRestartPress, linkedPrompt, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
+  isApproved, isEditable, isRestartPress, linkedPrompt, ownerRequestsView, rescuedDrafts, retriedCid, sentPart, shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -27,6 +27,7 @@ import './OwnerRequestsPanel.css'
 // The panel row's transcript key: never a message id or cid.
 export const OWNER_REQUESTS_ROW_KEY = 'owner-requests'
 const NONE = []
+const NO_OUTCOMES = {}
 // Fixed copy only: server text never reaches the panel.
 export const SUBMIT_ERRORS = {
   request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
@@ -81,7 +82,8 @@ export function newCid() {
 }
 
 /**
- * `requests` is the chat's shown `owner_requests`. `onSubmitAnswers({answers, attachments, cid})` and
+ * `requests` is the chat's shown `owner_requests`. `onSubmitAnswers({answers, attachments, cid}, {fold, pressing})`
+ * (`pressing`: the ids of the restarts picked in the same Submit) and
  * `onPressRestart(entry)` reach the server and throw on failure;
  * `onPressRestart` reads the chat once after a failure and throws with
  * `pressOutcome` set to what that read showed; after a lost response
@@ -135,21 +137,34 @@ export function newCid() {
  * the owner is still in an unanswered entry.
  *
  * `recorded` lists the requests an answer record in the transcript shows
- * settled (recordedSettlementIds): an answer, a Restart now press or a secure
- * input. This tab's own settlement of them, or its answers still on their way
+ * settled, and each Submit it holds (recordedSettlements): an answer, a
+ * Restart now press or a secure input. This tab's own settlement of them, or its answers still on their way
  * when a read brought their record first, is then no longer drawn, so it is
  * never drawn twice.
+ *
+ * `pressed` is what became of a Restart now press the block still draws
+ * beside open questions (pressOutcomes), by request id.
  *
  * `onMute({ muted, requests })` mutes or unmutes the open requests at the
  * revisions shown and throws on failure: they stop (or start again) needing
  * the owner, and nothing about them changes here. Each request says whether
  * it is muted (`request.muted`); a new or reworded one is not.
+ *
+ * `suggestion` (`{ requestId, label, by }`), from an app the owner answers
+ * through (ownerRequestAnswer.js), tags that request's option with that
+ * label as suggested by `by`. It only marks the row: nothing is picked.
+ * `submitGate(event)`, from a surface that raises the card over something
+ * else (OwnerRequestAnswerSheet's answer guard), says whether the press or
+ * key behind a Submit counts; both Submit and a reply box's Enter ask it.
+ * `onlyListed`, from a surface that shows some of the chat's requests (that
+ * sheet), draws nothing the chat's shared record holds of any other.
  */
 export default function OwnerRequestsPanel({
   chatId, requests, authoritative = false, hidden = false, offscreen = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onEngagedChange, onSubmitAccepted, onDrawsChange, onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
-  recorded = NONE,
+  recorded = NONE, pressed = NO_OUTCOMES,
+  suggestion = null, submitGate = null, onlyListed = false,
 }) {
   const [local, dispatch] = useOwnerRequestsLocal(chatId)
   const rescuing = () => ownerRequestsRescuing(chatId)
@@ -340,7 +355,16 @@ export default function OwnerRequestsPanel({
     if (!engagedRef.current || pressRef.current || typeof document === 'undefined') return
     if (!rowRef.current?.contains?.(document.activeElement)) reportEngaged()
   })
-  const view = ownerRequestsView(requests, local, new Set(recorded), new Set(presentation?.sending || NONE))
+  // A press made alone leaves the block for good once its record is drawn; one
+  // sent with answers is let be, since their record may show it only through
+  // this tab (withPressesInRecords).
+  const recordedPress = Object.values(local.held)
+    .find(held => held.status === RESTART_REQUESTED && !held.cid && recorded.includes(held.request.id))?.request.id
+  useEffect(() => {
+    if (recordedPress) dispatch({ type: 'press_recorded', id: recordedPress })
+  }, [recordedPress, dispatch])
+  const drawn = onlyListed ? { ...local, held: heldOf(requests, local.held) } : local
+  const view = ownerRequestsView(requests, drawn, new Set(recorded), new Set(presentation?.sending || NONE))
   const { submit } = view
 
   // The server bounds one submission's files: count those of open entries,
@@ -399,14 +423,21 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => () => onDrawsChange?.(false), []) // eslint-disable-line react-hooks/exhaustive-deps -- unmount draws nothing
   if (placementHidden || !draws) return null
 
+  // Submit and a reply box's Enter: the one way in, through the gate.
+  const submitFrom = event => {
+    if (submitGate && !submitGate(event)) return
+    void submitAnswers()
+  }
+
   async function submitAnswers() {
     if (!submit.ready) return
     const drafted = entries.filter(entry => entry.state === DRAFTED)
     const presses = drafted.filter(isRestartPress)
     const sending = drafted.filter(entry => !isRestartPress(entry))
-    if (sending.length && !await sendAnswers(sending)) return
     // A picked Restart now is pressed through its own endpoint, once, and
-    // only after the answers sent with it were accepted.
+    // only after the answers sent with it were accepted; it is drawn as going
+    // out with them, so the block stays one block throughout.
+    if (sending.length && !await sendAnswers(sending, presses)) return
     for (const entry of presses) void pressRestart(entry)
   }
 
@@ -417,14 +448,15 @@ export default function OwnerRequestsPanel({
     return Boolean(id) && !sending.some(sent => sent.id === id) && view.entries.some(entry => entry.id === id)
   }
 
-  async function sendAnswers(sending) {
-    const cid = local.cid || newCid()
+  async function sendAnswers(sending, presses) {
+    const cid = retriedCid(local, sending) || newCid()
     // The owner still in an unanswered entry keeps the block live;
     // otherwise it minimises on this press.
-    const fold = !inUnansweredEntry(sending)
-    dispatch({ type: 'submit', entries: sending, cid })
+    const fold = !inUnansweredEntry([...sending, ...presses])
+    dispatch({ type: 'submit', entries: [...sending, ...presses], cid })
     try {
-      await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid }, { fold })
+      await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid },
+        { fold, pressing: presses.map(entry => entry.id) })
     } catch (error) {
       // A lost response whose answers the chat then found recorded is an
       // accepted Submit: never shown unsent, nor resent.
@@ -444,7 +476,7 @@ export default function OwnerRequestsPanel({
     releaseFiles(getFiles().filter(file => sent.has(file.id)))
     restoreFiles(getFiles().filter(file => !sent.has(file.id) && !moved.has(file.id)))
     dispatch({ type: 'submit_ok' })
-    completed(sending)
+    completed([...sending, ...presses])
     moveAside(aside)
     return true
   }
@@ -502,7 +534,7 @@ export default function OwnerRequestsPanel({
     </span>
   )
   const submitControl = showSubmit && (
-    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitAnswers}>
+    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitFrom}>
       {sentOnly ? 'Submitted' : submit.label}
     </button>
   )
@@ -539,12 +571,12 @@ export default function OwnerRequestsPanel({
             {entry.request.kind === 'secret'
               ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
               : (checklist.includes(entry) ? checklistEntry : answerEntry)({
-                  entry,
+                  entry: { ...entry, ...pressed[entry.id] },
                   details,
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
                   dispatch,
-                  onSubmitShortcut: submitAnswers,
+                  onSubmitShortcut: (_card, event) => submitFrom(event),
                   canSubmit: submit.ready,
                   onInternalNav,
                   chatId,
@@ -554,6 +586,7 @@ export default function OwnerRequestsPanel({
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
                   withFiles: takesFiles(entry.request),
+                  suggested: suggestion?.requestId === entry.id ? suggestion : null,
                 })}
           </div>,
         ])}
@@ -579,6 +612,9 @@ export default function OwnerRequestsPanel({
 const sentFileChips = files => (files || []).map((file, index) => ({
   ...file, id: file.id || `sent-${index}-${file.name}`, status: 'done',
 }))
+
+// Of what this tab sent or pressed (`held`), only what answers `requests`.
+const heldOf = (requests, held) => Object.fromEntries((requests || []).filter(({ id }) => held[id]).map(({ id }) => [id, held[id]]))
 
 /** An entry still open, which a block stepped aside folds into its line. */
 
@@ -698,7 +734,7 @@ export function checklistEntry(props) {
       </div>
       <div className="owner-requests__check-body">
         {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
-        {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
+        {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{contextText(request)}</div>}
         <div className="owner-requests__check-foot">
           {requestChanges(request)}
           {requestLinks(links, onInternalNav)}
@@ -717,6 +753,16 @@ export function checklistEntry(props) {
       </div>
     </>
   )
+}
+
+/** The context as drawn. One the platform wrote whole states a fact a line, so
+ * each line hangs: where a long one wraps, its rest stays indented and cannot
+ * pass for a line of its own. */
+function contextText({ context, whole }) {
+  if (!whole) return context
+  return context.split('\n').map((line, index, lines) => (
+    <span key={index} className="owner-requests__fact">{index < lines.length - 1 ? `${line}\n` : line}</span>
+  ))
 }
 
 /** How much a GitHub approval changes: files, then lines added and removed. */
@@ -751,7 +797,7 @@ function requestLinks(links, onInternalNav) {
 // prompt, the context and the links.
 export function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
-  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
+  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles, suggested = null,
 }) {
   const { request, state, answer, files } = entry
   const { prompt, links } = linkedPrompt(request)
@@ -761,7 +807,7 @@ export function answerEntry({
   // A pressed restart says so in its option's place, so nothing moves.
   const restartOption = {
     ...RESTART_OPTION,
-    ...(state === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
+    ...(state === RESTART_PRESSING || entry.restartStatus === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
     ...(state === RESTART_REQUESTED || entry.restartStatus === RESTART_REQUESTED
       ? { description: 'Requested. Restarts once work finishes.' } : {}),
     ...(restartedNote(entry) ? { description: restartedNote(entry) } : {}),
@@ -776,7 +822,7 @@ export function answerEntry({
     <>
       {!nested && entryHead(entry)}
       {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} /></div>}
-      {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
+      {!nested && request.context && <div className="owner-requests__context">{contextText(request)}</div>}
       {!nested && requestChanges(request)}
       {!nested && requestLinks(links, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,
@@ -789,11 +835,15 @@ export function answerEntry({
         <div className="qcard__opts" role={role === 'checkbox' ? 'group' : 'radiogroup'} aria-labelledby={textId}>
           {options.map((option, index) => {
             const shown = shownOptionLabel(option.label)
+            const tags = [
+              shown.recommended && 'Recommended',
+              suggested && [option.label, shown.label].includes(suggested.label) && `Suggested by ${suggested.by || 'the app'}`,
+            ].filter(Boolean)
             return optionRow({
               rowKey: option.id,
               rowClass: 'owner-requests__opt',
               label: shown.label,
-              tag: shown.recommended ? 'Recommended' : '',
+              tag: tags.join(' · '),
               number: index + 1,
               description: option.description,
               descriptionId: `${textId}-opt${option.id}`,
@@ -929,9 +979,10 @@ export function SecretEntry({ chatId, entry, onDone }) {
  * marked, the typed reply in its box, the files under it). The rest of the
  * block is not drawn here; each unanswered question keeps its one trace at the
  * reply that first asked it. `answers` and `attachments` are a hidden request
- * continuation's `owner_answers` and `attachments`.
+ * continuation's `owner_answers` and `attachments`. Memoized: a chat with many
+ * answers holds many of these, and the chat renders on every written word.
  */
-export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav }) {
+export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav }) {
   const baseId = useId()
   const selectionRef = useRef(null)
   const details = useChecklistDetails(chatId)
@@ -984,7 +1035,7 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
       )}
     </section>
   )
-}
+})
 
 const TRACE_KIND_NAMES = { approval: 'Approval', restart: 'Restart', secret: 'Secure input' }
 
@@ -1019,6 +1070,10 @@ export function MessageApprovalRecord({ chatId, rowKey, answers }) {
   )
 }
 
+// The chat collects these per render; only what they say counts.
+const sameAsked = (a, b) => a === b || (a?.length === b?.length
+  && a.every((item, i) => item.id === b[i].id && item.kind === b[i].kind && item.prompt === b[i].prompt))
+
 /**
  * The quiet, read-only mark a question leaves at the reply that first asked
  * it, once its open block is no longer drawn there: one short line per prompt
@@ -1028,7 +1083,7 @@ export function MessageApprovalRecord({ chatId, rowKey, answers }) {
  * `asked` is a list of askedItem values; `rowKey` keys it among the
  * transcript's rows.
  */
-export function AsideTrace({ chatId, rowKey, asked }) {
+export const AsideTrace = memo(function AsideTrace({ chatId, rowKey, asked }) {
   const [open, setOpen] = useDisclosureState(chatId, rowKey)
   const detailId = useId()
   if (!asked?.length) return null
@@ -1055,4 +1110,5 @@ export function AsideTrace({ chatId, rowKey, asked }) {
       </div>
     </li>
   )
-}
+}, (before, after) => before.chatId === after.chatId && before.rowKey === after.rowKey
+  && sameAsked(before.asked, after.asked))

@@ -6,6 +6,7 @@ import { appInitials } from '../appIcon.js'
 import {
   IconStripToggle, updateIconStripEdges, useIconStripTooltip,
 } from '../ui/IconStrip.jsx'
+import useIconStripScroll from '../ui/useIconStripScroll.js'
 import { formatRelativeTime } from '../../lib/relativeTime.js'
 
 function artifactSubtitle(item) {
@@ -45,6 +46,7 @@ function ArtifactStrip({ artifacts, expanded, onToggle, onOpenArtifact }) {
   const headingId = useId()
   const rowId = useId()
   const { showTip, hideTip, tooltip } = useIconStripTooltip(sectionRef, rowRef)
+  const { rowProps, rollToStart } = useIconStripScroll(rowRef, { expanded })
 
   useLayoutEffect(() => {
     if (expanded) return
@@ -73,7 +75,8 @@ function ArtifactStrip({ artifacts, expanded, onToggle, onOpenArtifact }) {
           itemsLabel="artifacts"
           onToggle={() => {
             hideTip()
-            onToggle()
+            if (expanded) onToggle()
+            else rollToStart(onToggle)
           }}
         />
       </div>
@@ -85,6 +88,7 @@ function ArtifactStrip({ artifacts, expanded, onToggle, onOpenArtifact }) {
           hideTip()
           updateIconStripEdges(rowRef.current)
         }}
+        {...rowProps}
       >
         {artifacts.map(artifact => (
           <li key={artifact.key}>

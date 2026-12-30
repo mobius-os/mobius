@@ -40,7 +40,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSoc
 from sqlalchemy.orm import Session
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from app import auth, models
+from app import agent_relay, auth, models, remote_project_access, settled
 from app.agent_roles import AgentKey
 from app.database import SessionLocal, get_db
 from app.deps import get_current_owner, reject_cross_site, resolve_project_principal
@@ -94,7 +94,7 @@ def remote_for(db: Session, invite_id: str) -> Remote:
     raise HTTPException(409, f"@{row.from_handle}’s Möbius doesn’t offer remote projects yet.")
   token = _unseal(row.access_token_sealed)
   if not token or (row.access_expires_at is not None and row.access_expires_at <= now_naive_utc()):
-    raise HTTPException(410, f"Your access expired. Ask @{row.from_handle} to invite you again.")
+    raise HTTPException(410, remote_project_access.ended_message(row.from_handle))
   return Remote(row.from_host, str(row.remote_project_id), row.from_handle, token)
 
 
@@ -127,6 +127,9 @@ async def _forward(request: Request, remote: Remote, invite_id: str, path: str) 
     raise HTTPException(413, "That is too large to send.")
   headers = {name: request.headers[name] for name in _REQUEST_HEADERS if name in request.headers}
   headers["Authorization"] = f"Bearer {remote.token}"
+  if path.split("/", 1)[0] == "guest-chats":
+    # The owner's chats there run on this Möbius's subscription.
+    await agent_relay.ensure_registered(invite_id)
   try:
     answer = await federation_request(
       request.method, remote.base + suffix, params=list(request.query_params.multi_items()) or None,
@@ -137,7 +140,8 @@ async def _forward(request: Request, remote: Remote, invite_id: str, path: str) 
     log.info("remote project %s unreachable: %s", invite_id, type(exc).__name__)
     raise HTTPException(502, f"Couldn’t reach @{remote.handle}’s Möbius. Try again soon.") from exc
   if answer.status_code == 401:
-    raise HTTPException(403, "Your access to this project ended.")
+    await settled.run_settled(remote_project_access.end_access, invite_id)
+    raise HTTPException(403, remote_project_access.ended_message(remote.handle))
   kept = {name: answer.headers[name] for name in _RESPONSE_HEADERS if name in answer.headers}
   kept.setdefault("cache-control", "no-store")
   return Response(content=answer.content, status_code=answer.status_code, headers=kept)

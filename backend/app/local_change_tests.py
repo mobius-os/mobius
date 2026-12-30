@@ -53,6 +53,10 @@ RUNNER = "scripts/wt-pytest.sh"
 # Borrows the served checkout's exact-lock frontend dependencies, so a release
 # that changes them yields no frontend evidence rather than a false verdict.
 FRONTEND_RUNNER = "scripts/wt-npm.sh"
+# Tells that runner this comparison reports skipped tests itself (compare()
+# names them): mounted browser tests that cannot start Chromium skip instead of
+# failing, and the updater never borrows an install to start it.
+FRONTEND_SKIPS_REPORTED = {"MOBIUS_TEST_SKIPS_REPORTED": "1"}
 # The npm scripts that define which files each frontend suite runs and with
 # which module loader. Reading them keeps package.json the one definition.
 FRONTEND_SUITES = ("test:lib", "test:hooks")
@@ -256,7 +260,8 @@ def _read_report(report: Path, exit_code: int) -> LocalTestRun:
   return LocalTestRun(frozenset(passed), frozenset(failed), frozenset(skipped))
 
 
-def _run_process(repo: Path, argv: list[str], runtime: Path, deadline: float) -> int | str:
+def _run_process(repo: Path, argv: list[str], runtime: Path, deadline: float,
+                 extra_env: dict[str, str] | None = None) -> int | str:
   """Run one test command in its own process group; return its exit or why not.
 
   Its output is discarded: runner output may contain private local code or
@@ -266,6 +271,10 @@ def _run_process(repo: Path, argv: list[str], runtime: Path, deadline: float) ->
   if timeout <= 0:
     return "local tests had no time left in the check's budget"
   env = {key: value for key, value in os.environ.items() if key not in _SCRUBBED_ENV}
+  env.update(extra_env or {})
+  # A run waiting for RAM spends this check's budget, which the other suites
+  # share, so it waits less than an agent's own run would.
+  env.setdefault("MOBIUS_HEAVY_TEST_WAIT", "30")
   # Contain the runner's runtime directories too: SIGKILL cannot run its trap.
   env["TMPDIR"] = str(runtime)
   marker = _PROCESS_MARKER.get()
@@ -386,7 +395,7 @@ def _run_frontend_suite(repo: Path, loader: str, files: list[str], deadline: flo
       "node", "--disable-warning=ExperimentalWarning", f"--loader={loader}",
       "--test", "--test-concurrency=1", "--test-reporter=junit",
       f"--test-reporter-destination={report}", *sorted(files),
-    ], Path(tmp), deadline)
+    ], Path(tmp), deadline, extra_env=FRONTEND_SKIPS_REPORTED)
     if isinstance(exit_code, str):
       return LocalTestRun(unavailable=exit_code)
     if not report.is_file():

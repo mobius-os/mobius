@@ -11,6 +11,7 @@ import {
   fetchGoogleConnection,
   signInCompleted,
 } from '../../lib/googleConnection.js'
+import useSavedRow from '../../hooks/useSavedRow.js'
 import GoogleEmailStyle from './GoogleEmailStyle.jsx'
 import Button from '../ui/Button.jsx'
 
@@ -225,12 +226,14 @@ export default function GoogleConnection({ active = true, expanded, onToggle, on
     ? (missing.every(service => missingLabel(service) === 'Sign in again') ? 'Sign in again'
       : signedOut ? 'Connect' : 'Grant access')
     : canAdd ? 'Add access' : null
+  // The account's email address is never saved, so it joins once it is read.
+  const row = useSavedRow('google', status ? { state: connected ? 'connected' : signedOut ? 'signed_out' : 'none' } : null)
   const subtitle = query.isError ? 'Status unavailable'
-    : !status ? 'Checking…'
-      : connected ? (status.account || 'Connected')
-        : signedOut ? 'Signed out' : 'Not connected'
-  const badge = status && !query.isError && !connected
-    ? <Button as="span" variant="outline" size="sm" className="settings-item__cta">{signedOut ? 'Sign in' : 'Connect'}</Button>
+    : !row ? 'Checking…'
+      : row.state === 'connected' ? (status?.account || 'Connected')
+        : row.state === 'signed_out' ? 'Signed out' : 'Not connected'
+  const badge = row && !query.isError && row.state !== 'connected'
+    ? <Button as="span" variant="outline" size="sm" className="settings-item__cta">{row.state === 'signed_out' ? 'Sign in' : 'Connect'}</Button>
     : null
   const note = message ? <p className="settings-message settings-message--error" role="status">{message}</p> : null
 

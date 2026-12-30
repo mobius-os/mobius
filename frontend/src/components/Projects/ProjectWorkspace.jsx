@@ -5,7 +5,6 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 // Möbius sidebar draws the same heading.
 import { Pin } from '@openai/apps-sdk-ui/components/Icon'
 import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
@@ -13,6 +12,7 @@ import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
+import useProjectPresence from '../../hooks/useProjectPresence.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { mintNewChatIntentId, reusableProjectEmptyChat } from '../Shell/newChatPolicy.js'
@@ -39,6 +39,7 @@ import ProjectFinder from './ProjectFinder.jsx'
 import { ProjectVersionList, ProjectVersionView, useVersionUndo } from './ProjectHistory.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
+import { BackTitle } from './BackLink.jsx'
 import { knowledgeQuery } from './ProjectInstructions.jsx'
 import ProjectSettings, { settingsMayClose } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
@@ -116,14 +117,12 @@ export default function ProjectWorkspace({
   // The project is the focused view, covering the content area (Shell.jsx).
   inFront = false,
   onBack,
-  // What Back says: a link member's tab leaves the project instead.
-  backLabel = 'All projects',
   startRenaming = false,
   onRename,
   onRenameEnd,
   membership = null,
   onDelete,
-  // A link member's way out (SharedProjectWorkspace), offered in Settings › People.
+  // A member's way out, offered in Settings › People.
   onLeave = null,
 }) {
   const member = membership != null
@@ -262,8 +261,13 @@ export default function ProjectWorkspace({
     queryFn: async () => jsonOrThrow(
       await api.projects.collaboration(project.id), 'Project access failed:',
     ),
-    enabled: Boolean(chatActions?.onRemoveFromProject),
+    enabled: !member,
   })
+  // Someone else is in it. The project itself says so until its people load.
+  const people = member ? membership.members : collaborationQuery.data?.members
+  const shared = member || (people ? people.length > 1 : !!project.shared)
+  // A member's presence is their screen's own (MemberProject).
+  useProjectPresence(project.id, !member && shared && visible)
   // Set only while this shared project has more files than Möbius follows.
   const fileCap = member ? membership.fileCap : collaborationQuery.data?.file_cap
   const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
@@ -363,8 +367,6 @@ export default function ProjectWorkspace({
     if (!startRenaming) return
     setRenameValue(project.name)
     setRenaming(true)
-    const frame = requestAnimationFrame(() => renameInputRef.current?.select())
-    return () => cancelAnimationFrame(frame)
   }, [project.id, project.name, startRenaming])
 
   function openTab(id) {
@@ -554,6 +556,8 @@ export default function ProjectWorkspace({
         value={renameValue}
         maxLength={256}
         aria-label="Project name"
+        autoFocus
+        onFocus={event => event.target.select()}
         disabled={renameBusy}
         onChange={event => setRenameValue(event.target.value)}
         onBlur={() => void saveProjectName()}
@@ -675,16 +679,20 @@ export default function ProjectWorkspace({
       {chatList(pinnedChats)}
     </section>
   )
+  // Chats members shared stay readable after the last of them has gone.
+  const chatTabs = shared || memberShared.length > 0
+  const shownChats = chatTabs ? chatsTab : 'mine'
   const chatsSection = (
     <section className="project-nav__chats" aria-label="Chats">
       <ProjectChatTabs
         id={`project-chats-${project.id}`}
+        single={!chatTabs}
         tab={chatsTab}
         onTab={setChatsTab}
-        extra={!member && chatsTab === 'mine' && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={openChatLinker}><Plus size={14} aria-hidden="true" /></button>}
+        extra={!member && shownChats === 'mine' && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={openChatLinker}><Plus size={14} aria-hidden="true" /></button>}
       />
-      <div id={`project-chats-${project.id}-panel`} role="tabpanel" aria-labelledby={`project-chats-${project.id}-tab-${chatsTab}`}>
-        {chatsTab === 'mine' ? (
+      <div id={`project-chats-${project.id}-panel`} {...(chatTabs ? { role: 'tabpanel', 'aria-labelledby': `project-chats-${project.id}-tab-${chatsTab}` } : {})}>
+        {shownChats === 'mine' ? (
           <>
             {listState(chatsQuery) || (member ? (
               // A member's chats live on the owner's Möbius and open in their own tab.
@@ -694,7 +702,7 @@ export default function ProjectWorkspace({
                 activeChatId={activeChatId}
                 onOpenChat={openListedChat}
                 onError={setError}
-                empty={<p className="project-nav__empty">{canEdit ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'You can read the chats others share with the project.'}</p>}
+                empty={<p className="project-nav__empty">{canEdit ? `Ask your assistant about this project. Only you see your chats unless you share them. They’re kept on ${membership?.ownerName ? `${membership.ownerName}’s` : 'the owner’s'} Möbius.` : 'You can read the chats others share with the project.'}</p>}
               />
             ) : listedChats.length === 0 ? (
               <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
@@ -716,25 +724,34 @@ export default function ProjectWorkspace({
     </section>
   )
 
-  // Back, the project's name and its one search, where Möbius keeps its own:
-  // the top of the sidebar, or a phone's bar, which also says what is in front.
-  // A phone's Back takes one step at a time: what is open, then the project's
-  // own list, then out of the project.
+  // Back is a link named after where it goes, above the name of what it leaves.
+  // It takes one step at a time: on a phone, where it is the project's bar,
+  // from what is open to the project's list; in both, from Changes to Files to
+  // the list, and from there out of the project, where the chevron alone stands
+  // beside the project's name. What titles itself (a phone's Files and Settings)
+  // is not named again.
+  const inList = compact ? drawerOpen : filesIn
+  const inChanges = inList && filesIn && filesView === 'changes'
+  const filesBack = !compact && filesIn ? () => (inChanges ? setFilesView('files') : setFilesIn(false)) : null
+  const step = stepBack || filesBack
+  const backTo = !step ? 'Projects'
+    : inChanges ? 'Files'
+      : compact && !drawerOpen && activeTab === 'settings' && settingsSection ? 'Settings'
+        : project.name
+  const filesTitle = filesView === 'changes' ? 'Changes' : 'Files'
+  const filesAside = <div ref={setFilesAsideNode} className="project-nav__aside" />
   const named = ['chat:', 'shared:', 'artifact:', 'file:', 'version:'].some(kind => activeTab.startsWith(kind))
-  const goBack = stepBack || onBack
-  const goBackLabel = !stepBack ? backLabel
-    : drawerOpen && filesView === 'changes' ? 'Back to Files'
-      : !drawerOpen && activeTab === 'settings' && settingsSection ? 'Back to Settings'
-        : `Back to ${project.name}`
+  const title = renaming && !member ? renameForm
+    : compact && step ? named && !drawerOpen && <strong>{tabTitle(activeTab)}</strong>
+      : !compact && filesIn ? <strong>{filesTitle}</strong>
+        : compact || member ? <strong>{project.name}</strong> : (
+          <button type="button" className="project-nav__title" title="Rename project" aria-label={`Rename ${project.name}`} onClick={() => { setRenameValue(project.name); setRenaming(true) }}>{project.name}</button>
+        )
   const header = (
     <>
-      {goBack && <button type="button" className="project-nav__icon project-nav__home" aria-label={goBackLabel} title={goBackLabel} onClick={goBack}><ArrowLeft size={compact ? 20 : 18} aria-hidden="true" /></button>}
-      <div className="project-nav__name">
-        {renaming && !member ? renameForm : compact || member ? <span className="project-nav__title">{project.name}</span> : (
-          <button type="button" className="project-nav__title" title="Rename project" aria-label={`Rename ${project.name}`} onClick={() => { setRenameValue(project.name); setRenaming(true) }}>{project.name}</button>
-        )}
-        {compact && named && !drawerOpen && !renaming && <small className="project-nav__in-front">{tabTitle(activeTab)}</small>}
-      </div>
+      {/* A name being typed keeps its place, beside the chevron alone. */}
+      <BackTitle to={backTo} named={!!step && title !== renameForm} onBack={step || onBack}>{title}</BackTitle>
+      {!compact && filesIn && filesAside}
       <button type="button" className="project-nav__icon" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={openQuickOpen}><Search size={compact ? 20 : 18} aria-hidden="true" /></button>
     </>
   )
@@ -743,9 +760,10 @@ export default function ProjectWorkspace({
     <ProjectNav
       project={project}
       header={compact ? null : header}
-      // Settings sits where the Möbius sidebar keeps it: the bottom row.
+      // Settings sits where the Möbius sidebar keeps it: the bottom row. It is
+      // never highlighted; only assistive tech hears that it is the open page.
       footer={(
-        <button type="button" className={`drawer__item drawer__item--settings project-nav__settings${activeTab === 'settings' ? ' drawer__item--active' : ''}`} aria-label="Project settings" aria-current={activeTab === 'settings' ? 'page' : undefined} onClick={() => openSettings()}>
+        <button type="button" className="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-current={activeTab === 'settings' ? 'page' : undefined} onClick={() => openSettings()}>
           <span className="drawer__item-icon" aria-hidden="true"><SettingsNavIcon /></span>
           <span className="drawer__item-text">Settings</span>
         </button>
@@ -780,14 +798,12 @@ export default function ProjectWorkspace({
       ]}
       chats={chatsSection}
       sub={filesView === 'changes' ? {
-        title: 'Changes',
-        aside: <div ref={setFilesAsideNode} className="project-nav__aside" />,
-        onBack: () => setFilesView('files'),
+        title: filesTitle,
+        aside: filesAside,
         content: <div ref={setFilesNode} className="project-nav__files" />,
       } : {
-        title: 'Files',
-        aside: <div ref={setFilesAsideNode} className="project-nav__aside" />,
-        onBack: () => setFilesIn(false),
+        title: filesTitle,
+        aside: filesAside,
         note: fileCap ? `This project has more than ${fileCap.toLocaleString()} files, more than Möbius follows while it’s shared. Files that agents add or change may not reach everyone. Move what the project doesn’t need out of it, or list it in .gitignore.` : null,
         items: recorded || changedFiles ? [{ id: 'changes', label: 'Changes', Icon: GitBranch, end: <>{changedFiles || null}<ChevronRight size={14} aria-hidden="true" /></>, onClick: () => setFilesView('changes') }] : [],
         content: <div ref={setFilesNode} className="project-nav__files" />,
@@ -853,6 +869,7 @@ export default function ProjectWorkspace({
               <div className="project-tabs__panel" hidden={activeTab !== 'settings'}>
                 <ProjectSettings
                   project={project}
+                  shown={activeTab === 'settings'}
                   section={settingsSection}
                   onSection={setSettingsSection}
                   canShare={!member}
@@ -861,6 +878,7 @@ export default function ProjectWorkspace({
                   onDelete={onDelete}
                   onLeave={onLeave}
                   onOpenChat={onOpenChat}
+                  onDiscussNote={canEdit ? note => newChat({ prompt: `About the project note “${note.title}” (${note.path}): ` }) : null}
                 />
               </div>
             )}

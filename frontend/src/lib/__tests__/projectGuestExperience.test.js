@@ -1177,7 +1177,7 @@ test('a guest can leave a project that was deleted, from the screen that cannot 
   const leave = () => {}
   const screen = props => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(MemberProject, { projectId, ...props })))
-  assert.match(screen({ onBack: leave, backLabel: 'Leave' }), /Try again<\/button><button type="button"[^>]*>Leave<\/button>/)
+  assert.match(screen({ onLeave: leave }), /Try again<\/button><button type="button"[^>]*>Leave project<\/button>/)
   assert.doesNotMatch(screen({}), /Leave/)
 })
 
@@ -1219,6 +1219,31 @@ test('leaving with unsaved Settings text offers it to copy and keeps nothing beh
     reportUnsavedKnowledge('guest-editor', [])
     drafts.clear()
     page.close()
+  }
+})
+
+test('Copy on the end screen says so only when the text was copied', async () => {
+  const drafts = [{ path: 'notes.md', label: 'File', text: 'my last words' }]
+  const view = renderHook(() => UnsavedTextToCopy({ drafts, onDone() {} }))
+  const all = () => elementsOf(view.result.current)
+  const button = label => all().find(element => element.props.children === label)
+  const alert = () => all().find(element => element.props.role === 'alert')
+  // Nothing in Node can copy.
+  button('Copy').props.onClick()
+  await flush()
+  assert.match(alert().props.children, /Couldn’t copy/)
+  assert.ok(button('Copy'), 'the button does not claim it')
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => {} } })
+  try {
+    button('Copy').props.onClick()
+    await flush()
+    assert.ok(button('Copied'))
+    assert.equal(alert(), undefined)
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else delete navigator.clipboard
+    view.unmount?.()
   }
 })
 

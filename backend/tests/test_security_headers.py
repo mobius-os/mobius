@@ -86,11 +86,11 @@ def test_speech_worker_revalidates_so_its_csp_cannot_go_stale():
   # stub dir conftest seeds. Provide the worker there so the serving path — not a
   # 404 — is exercised.
   static = Path(os.environ["MOBIUS_BAKED_STATIC_DIR"])
-  worker = static / "speech" / "pocket-tts-worker.js"
+  worker = static / "speech" / "phonon-tts-worker.js"
   worker.parent.mkdir(parents=True, exist_ok=True)
   if not worker.exists():
     worker.write_text("// test stub speech worker\n", encoding="utf-8")
-  r = TestClient(app).get("/speech/pocket-tts-worker.js")
+  r = TestClient(app).get("/speech/phonon-tts-worker.js")
   assert r.status_code == 200
   assert r.headers.get("cache-control") == "no-cache, must-revalidate"
   assert "'wasm-unsafe-eval'" in (r.headers.get("content-security-policy") or "")
@@ -530,7 +530,7 @@ def test_shell_document_and_platform_workers_run_under_the_shell_policy(
   )
   for rel in (
     "sw.js", "sw-push.js", "vendor/pdfjs/pdf.worker.mjs",
-    "speech/pocket-tts-worker.js", "speech/soundtouch-processor.js",
+    "speech/phonon-tts-worker.js", "speech/soundtouch-processor.js",
     "assets/worker-3f2a9c1b.js",
   ):
     (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -538,7 +538,7 @@ def test_shell_document_and_platform_workers_run_under_the_shell_policy(
   monkeypatch.setattr(main, "_resolve_static_dir", lambda: tmp_path)
   for path in (
     "/", "/shell/", "/shell/?chat=c1", "/sw.js", "/sw-push.js",
-    "/vendor/pdfjs/pdf.worker.mjs", "/speech/pocket-tts-worker.js",
+    "/vendor/pdfjs/pdf.worker.mjs", "/speech/phonon-tts-worker.js",
     "/speech/soundtouch-processor.js", "/assets/worker-3f2a9c1b.js",
     "/api/browser-bootstrap",
   ):

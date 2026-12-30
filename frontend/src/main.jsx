@@ -11,8 +11,10 @@ import ReactDOM from 'react-dom/client'
 import './components/ui/Button.css'
 import App from './App.jsx'
 import { installGlobalErrorHandlers } from './lib/errorLog.js'
+import { reportBootFailure } from './lib/bootFailure.js'
 import { installFocusRings } from './lib/focusRings.js'
 import { SHELL_BUILD } from './lib/buildInfo.js'
+import { noteChatOpening, receiveChatOpenNotes } from './lib/chatOpenNotes.js'
 import {
   redeemInstalledShellSession,
   startShellInstallSessionLifecycle,
@@ -24,7 +26,16 @@ import './index.css'
 // unhandled promise rejections) so no failure white-screens or vanishes
 // without a trace.
 installGlobalErrorHandlers()
+reportBootFailure()
 installFocusRings()
+
+// Times how long chats take to open. The timer loads apart from the code the
+// first paint needs, so what it must not miss is noted from here on; if it
+// cannot load, nothing reads the notes and none are kept.
+document.addEventListener('visibilitychange', () => noteChatOpening('visibilityChanged'))
+import('./lib/chatOpenTiming.js')
+  .then(timing => timing.startChatOpenTimer())
+  .catch(() => receiveChatOpenNotes(() => {}))
 
 // Surface the shell build marker once at startup. This also keeps
 // SHELL_BUILD referenced so the bundler can't tree-shake it away — its

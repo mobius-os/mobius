@@ -123,12 +123,15 @@ def test_mobius_ui_kit_compiles_into_the_app_with_one_react(tmp_path):
   output = tmp_path / "kit-app.js"
   report_path = tmp_path / "kit-app-meta.json"
   entry.write_text(
-    """import { AppShell, AppHeader, Button, ContentContainer, Section } from '@mobius/ui'
+    """import { AppShell, AppHeader, Button, Card, SearchField, ListRow, List, EmptyState } from '@mobius/ui'
 
 export default function KitFixture() {
   return (
     <AppShell header={<AppHeader title="Kit" actions={<Button>New</Button>} />}>
-      <ContentContainer><Section title="Section">Body</Section></ContentContainer>
+      <SearchField label="Search" />
+      <Card title="Card">Body</Card>
+      <List><ListRow title="Row" /></List>
+      <EmptyState title="Empty" />
     </AppShell>
   )
 }
@@ -289,6 +292,41 @@ export default function MarkedFixture() {
   inputs = json.loads(report_path.read_text())["inputs"]
   assert any(path.endswith("/marked/lib/marked.esm.js") for path in inputs)
   assert not any(path.endswith("/marked/lib/marked.umd.js") for path in inputs)
+
+
+def test_an_app_draws_the_shells_memory_graph_with_one_react(tmp_path):
+  """Projects and apps share one graph, from the shell's own source."""
+  graph = REPO_ROOT / "frontend" / "src" / "memoryGraph"
+  entry = tmp_path / "graph-app.jsx"
+  output = tmp_path / "graph-app.js"
+  report_path = tmp_path / "graph-app-meta.json"
+  entry.write_text(
+    """import { MemoryGraphRenderer } from '@mobius/memory-graph'
+
+export default function GraphFixture() {
+  return <MemoryGraphRenderer graphData={{ nodes: [], links: [] }} width={400} height={300} />
+}
+"""
+  )
+
+  completed = _compile(entry, output, report=report_path)
+  assert completed.returncode == 0, completed.stderr
+  report = json.loads(report_path.read_text())
+  assert str(graph / "render.jsx") in report["inputs"]
+  react = [path for path in report["inputs"] if path.endswith("/react/index.js")]
+  assert react == [str((runtime_node_path() / "react" / "index.js").resolve())]
+
+
+def test_an_app_cannot_reach_the_rest_of_the_shell_through_the_memory_graph(tmp_path):
+  entry = tmp_path / "app.jsx"
+  entry.write_text(
+    f"""import '{REPO_ROOT / "frontend" / "src" / "memoryGraph" / ".." / "App.jsx"}'
+export default function Fixture() {{ return null }}
+"""
+  )
+  completed = _compile(entry, tmp_path / "app.js")
+  assert completed.returncode != 0
+  assert "Refused" in completed.stderr
 
 
 def test_app_hosts_have_no_runtime_import_map_or_static_module_imports():

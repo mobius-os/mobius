@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { sameMessageList } from '../chatMessageList.js'
+import { keepUnchangedMessages } from '../chatMessageList.js'
 import { ownsRecoveryAction } from '../recoveryCard.js'
 
 // The one-tap Resume affordance (design §2.2): a turn paused by a drain-gated
@@ -165,10 +165,22 @@ test('ChatView wires the shared live/saved recovery surface to the separate Resu
 
 test('Resume button clears the 44px touch floor with press feedback', () => {
   const block = css.match(/\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
-  assert.match(block, /min-height:\s*32px/,
-    'the Resume button is drawn at the shared row-action size')
-  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__recovery-action::after \{[^}]*inset: -7px 0;/,
-    'a thumb still gets 44px (touch floor): 30px inside the border plus 7px on each side')
+  // Drawn at the card action height; on a touch screen its tap area reaches
+  // past the drawn edge above and below, so a thumb still gets 44px.
+  assert.match(block, /min-height:\s*var\(--card-action-height\)/,
+    'the Resume button is drawn at the shared card action height')
+  assert.match(block, /position:\s*relative/, 'the tap area is placed against the button')
+  // Outlined: its band is placed from the padding box, inside the 1px
+  // border, so it reaches one border further (cardActionSize.test.js
+  // measures the 44px in Chromium).
+  assert.match(css, /@media \(any-pointer: coarse\) \{\s*\.chat__recovery-action::after \{\s*content: "";\s*position: absolute;\s*(?:\/\*[^*]*\*\/\s*)?inset: calc\(-1 \* var\(--card-action-outlined-reach\)\) 0;/,
+    'on a touch screen the Resume tap area reaches past the drawn button and its border')
+  const tokens = readFileSync(new URL('../../../index.css', import.meta.url), 'utf8')
+  const px = name => Number(tokens.match(new RegExp(`--${name}:\\s*(\\d+)px`))?.[1])
+  assert.ok(px('card-action-height') + 2 * px('card-action-touch-reach') >= 44,
+    'the drawn height plus the reach above and below is at least the 44px touch floor')
+  assert.match(tokens, /--card-action-outlined-reach:\s*calc\(var\(--card-action-touch-reach\) \+ 1px\)/,
+    'an outlined action reaches one 1px border further')
   assert.match(block, /background:\s*var\(--btn-fill\b/,
     'Resume carries the neutral button fill so it reads as the primary action')
   assert.match(block, /font-weight:\s*6\d\d/,
@@ -192,25 +204,25 @@ test('ChatView routes both offscreen attention nudges through the controller', (
   assert.match(chatView, /Ready to retry — availability unconfirmed/,
     'an elapsed manual park offers a retry without claiming restored quota')
   assert.match(
-    openingTagWithClass(chatView, 'chat__question-nudge'),
+    openingTagWithClass(chatView.slice(chatView.indexOf('{questionNudgeShown && (')), 'chat__question-nudge'),
     /revealPendingQuestion\(pendingQuestionEl\)/,
     'the question nudge reveals the card from its top through the scroll controller',
   )
   assert.match(
-    openingTagWithClass(chatView, 'chat__resume-nudge'),
+    openingTagWithClass(chatView, 'chat__question-nudge chat__resume-nudge'),
     /revealConversationTail/,
     'the resume nudge routes through the scroll controller',
   )
   assert.doesNotMatch(chatView, /scrollIntoView/,
     'nearest-element scrolling can strand either primary action behind the composer')
-  assert.match(css, /\.chat__resume-nudge/,
-    'the resume nudge reuses the question-nudge visual style')
+  assert.doesNotMatch(css, /\.chat__resume-nudge[^{}]*\{/,
+    'the resume nudge is drawn as the question nudge, with no look of its own')
 })
 
 test('floating composer controls share the keyboard-safe activation contract', () => {
   const controls = [
-    ['chat__question-nudge', /revealPendingQuestion\(pendingQuestionEl\)/],
-    ['chat__resume-nudge', /revealConversationTail/],
+    ['chat__question-nudge', /revealPendingQuestion\(/],
+    ['chat__question-nudge chat__resume-nudge', /revealConversationTail/],
     ['chat__jump-latest', /followLatest/],
   ]
   for (const [className, action] of controls) {
@@ -228,8 +240,12 @@ test('viewport-derived nudges never participate in footer geometry', () => {
   const layer = sliceElement(chatView, '<div className="chat__offscreen-nudges">')
   assert.match(layer, /className="chat__question-nudge"/,
     'the question cue belongs to the geometry-neutral layer')
-  assert.match(layer, /className="chat__resume-nudge"/,
+  assert.match(layer, /className="chat__question-nudge chat__resume-nudge"/,
     'the resume cue shares the same geometry owner')
+  const order = ['jumpToLatestVisible', 'resumeNudgeShown', 'blockNudgeShown', 'questionNudgeShown', 'ownerRequestNudgeShown']
+    .map(shown => layer.indexOf(`{${shown} && (`))
+  assert.ok(order[0] >= 0 && order.every((at, i) => i === 0 || at > order[i - 1]),
+    'the question cues sit last, nearest the composer')
 
   const layerCss = css.match(/\.chat__offscreen-nudges\s*\{[\s\S]*?\}/)?.[0] ?? ''
   assert.doesNotMatch(layerCss, /position:\s*absolute|bottom:/,
@@ -244,12 +260,12 @@ test('viewport-derived nudges never participate in footer geometry', () => {
     'the shared parent keeps every cue outside measured footer geometry')
   assert.match(
     stackCss,
-    /bottom:\s*calc\(100% \+ var\(--chat-foot-card-gap\)\)/,
-    'the transient stack stays geometry-neutral and clear of the composer',
+    /bottom:\s*calc\(100% - var\(--chat-foot-pad-block\) \+ var\(--chat-foot-card-gap\)\)/,
+    'the transient stack stays geometry-neutral, one gap above the foot’s first row',
   )
 
   const nudgeCss = css.match(
-    /\.chat__question-nudge,\s*\n\.chat__resume-nudge\s*\{[\s\S]*?\}/,
+    /\n\.chat__question-nudge\s*\{[\s\S]*?\}/,
   )?.[0] ?? ''
   assert.match(nudgeCss, /margin:\s*0 auto/,
     'the absolute lane, not a flow margin, owns nudge placement')
@@ -268,11 +284,11 @@ test('both attention nudges observe a node published by the card, not a lookup',
     'neither nudge may locate its card by query')
   assert.match(chatView, /const \[pendingQuestionEl, pendingQuestionRef\] = useNudgeTargetRef\(\)/,
     'the pending question card publishes its node through a callback ref')
-  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, hasPendingQuestion, pendingQuestionEl,/,
+  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, !hidden && hasPendingQuestion, pendingQuestionEl,/,
     'the question nudge observes the published node')
   assert.match(chatView, /const \[resumeCardEl, resumeCardRef\] = useNudgeTargetRef\(\)/,
     'the resume card publishes its node the same way — no parallel mechanism')
-  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, hasPendingResume, resumeCardEl,/,
+  assert.match(chatView, /useOffscreenNudge\(\s*scrollRef, !hidden && hasPendingResume, resumeCardEl,/,
     'the resume nudge observes the published node')
 
   // BOTH render paths must publish through the SAME ref so the live→durable
@@ -336,15 +352,18 @@ test('message equality compares the error-card fields (stale-red-card guard)', (
       pause: { kind: 'rate_limit', resets_at: '2026-07-15T00:00:00Z' },
     }],
   }]
-  assert.equal(sameMessageList(oldRows, recoveredRows), false)
+  assert.equal(keepUnchangedMessages(oldRows, recoveredRows), recoveredRows)
 })
 
 
-test('Resume keeps the shared recovery action compact inside the status grid', () => {
+test('Resume stays compact at the trailing edge of its card, like a question Submit', () => {
   assert.match(resumeButton, /className="chat__resume chat__recovery-action"/)
-  const layout = css.match(/\.chat__resume\s*\{[\s\S]*?\}/)?.[0] ?? ''
-  assert.match(layout, /justify-self:\s*start/)
-  assert.match(layout, /max-width:\s*100%/)
+  const bar = css.match(/\n\.chat__recovery-actionbar\s*\{[\s\S]*?\}/)?.[0] ?? ''
+  assert.match(bar, /display:\s*flex/, 'a flex row never stretches the button across the card')
+  assert.match(bar, /justify-content:\s*flex-end/)
+  const action = css.match(/\n\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
+  assert.match(action, /min-width:\s*var\(--card-action-min-width\)/)
+  assert.match(action, /max-width:\s*100%/)
 })
 
 test('runtime-only refresh waits for Resume acknowledgement without blocking transcript reconciliation', () => {

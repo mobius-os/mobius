@@ -117,8 +117,9 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
   `backend/app/schema_migrations.py`; never edit a migration already in the
-  ledger. Test both a fresh database and the frozen previous-release upgrade
-  fixture.
+  ledger. Declare indexes on the model; what it cannot express (triggers, FTS
+  tables) also goes in `schema_baseline.py` for new databases. Test both a
+  fresh database and the frozen v0.0.4 upgrade fixture.
 - **Pane overlays.** A dialog, sheet, preview or viewer opened inside a
   workspace pane belongs to that pane: it mounts in the pane host
   (`frontend/src/components/ui/PaneHost.jsx`: `useOverlayHost()`, `PanePortal`),
@@ -176,14 +177,18 @@ reason to hide or skip validation. Inside Möbius:
   plans cap at about 1 GB (exceeding it redeploys the service): on those
   plans run only focused tests, never a full suite or coverage. When the
   browser test dependencies are installed, `wt-npm.sh` uses the image's
-  managed Chromium unless you set `CHROME_BIN` yourself;
+  managed Chromium unless you set `CHROME_BIN` yourself, lends a worktree the
+  root `node_modules` that holds them, and makes a mounted browser test that
+  cannot start Chromium fail, naming the install it needs, instead of skip.
+  When no checkout has the package it only warns, and those tests skip;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
   Build the shell only through `npm run build` (it caps the heap and takes the
   build lock); never call `vite` directly. Run focused tests first; a full or
   multi-worker suite is fine whenever the runner admits it. `wt-pytest.sh` and
-  `wt-npm.sh` measure the free memory, keep a reserve for the owner, choose the
+  `wt-npm.sh` measure the free memory, count what runs still starting may grow
+  by, keep a reserve for the owner (waiting up to 90 seconds for room), choose the
   worker count themselves (`-n auto` or `-n N` is capped, not passed through)
   and run one heavy suite at a time across all chats, so never set
   `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
@@ -191,10 +196,12 @@ reason to hide or skip validation. Inside Möbius:
   report, not retry harder; never detach a run with `nohup` or `setsid` to
   outlive a stop. Stop only processes you started, by exact PID: a broad
   `pkill -f` pattern such as `pytest`, `node` or `vite` also kills other
-  chats' runs in the same container. A component test that
-  renders through Vite creates its server with `createSsrRenderServer` from
-  `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
-  directly;
+  chats' runs in the same container. One process of a test run may hold about
+  3 GB; `allocation failed` means that test ran away, so fix the test. A
+  component test that renders through Vite creates its server with
+  `createSsrRenderServer` from `frontend/src/lib/__tests__/ssrRenderServer.mjs`,
+  and one that loads the app in Chromium with `createPageTestServer` from
+  `pageTestServer.mjs` beside it, never with `createServer` directly;
 - if the worktree runner says the checkout lock differs from the image runtime,
   treat those results as useful but not dependency-authoritative and use a
   lock-matched environment or hosted checks for that contract. When it refuses
@@ -217,6 +224,18 @@ affect, and the merge queue runs both in full. Neither runs the browser suite:
 a browser test covers, or edits one, start that workflow on its branch before
 merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
+
+Before any public step on a pull request (update, ready, merge, re-review),
+run `scripts/pr-snapshot.sh <owner/repo> <pr-number>` (`--json` for fields)
+instead of rebuilding its state by hand. It asks this Möbius's read-only
+snapshot route (`GET /api/github/pulls/snapshot`), which answers with the
+guarded routes' own rules, and prints what GitHub and this Möbius record about
+the pull request, ending with a next-step line. That line is guidance only: it
+grants no approval, says unknown when a read failed, and the guarded routes
+still decide. When it blocks or names an approval, the lines above it show
+why. It exits 0 when it printed a snapshot, 1 when it could read none (a
+Möbius older than the route needs an update and restart), and 2 on a usage
+error.
 
 ## Preparing a change for upstream
 

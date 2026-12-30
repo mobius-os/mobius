@@ -4,31 +4,7 @@
 .project-git { display: flex; flex-direction: column; color: var(--text); }
 .project-git__body { display: grid; gap: 0; padding: 0; }
 .project-git__body > section { padding: 0; }
-.project-git__body > section + section { margin-top: 30px; }
-
-/* Status card at the top. */
-.project-git__summary {
-  display: flex !important; align-items: flex-start; gap: 12px !important;
-  padding: 14px 16px !important;
-  border: 1px solid var(--border); border-radius: 12px; background: transparent;
-}
-.project-git__summary > span {
-  width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto;
-  border-radius: 9px; color: var(--text); background: var(--surface-2);
-}
-.project-git__summary > div { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.project-git__summary strong { font-size: 14px; font-weight: 500; }
-.project-git__summary p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
-.project-git__summary > a {
-  width: 32px; height: 32px; display: grid; place-items: center; flex: 0 0 auto;
-  border-radius: 9px; color: var(--muted);
-}
-.project-git__summary > a:hover { color: var(--text); background: var(--surface-2); }
-.project-git__summary.is-ready { border-color: color-mix(in srgb, var(--green) 28%, var(--border-light)); background: color-mix(in srgb, var(--green) 7%, transparent); }
-.project-git__summary.is-ready > span { color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); }
-.project-git__summary.is-warn { border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 32%, var(--border-light)); background: color-mix(in srgb, var(--warning-fill, var(--warning)) 7%, transparent); }
-.project-git__summary.is-warn > span { color: var(--bg); background: var(--warning); }
-.project-git__summary.is-info > span { color: var(--accent-fg); background: var(--accent); }
+.project-git__body > section:not(:first-child) { margin-top: 30px; }
 
 /* Section headings with a small tag on the right. */
 .project-git__section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
@@ -46,29 +22,18 @@
 .project-git__connect label { grid-column: 1 / -1; font-size: 13px; font-weight: 600; line-height: 1.3; }
 .project-git__boundary { margin: 10px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 
-/* The connected repository and its branch. */
-.project-git__repo { min-height: 50px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; }
-.project-git__repo > span {
-  width: 36px; height: 36px; display: grid; place-items: center;
-  border-radius: 10px; color: var(--text); background: var(--surface);
-}
-.project-git__repo > div { display: grid; gap: 2px; min-width: 0; }
-.project-git__repo strong { overflow: hidden; font-size: 14px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.project-git__repo small { color: var(--muted); font-size: 13px; }
-.project-git__repo > a { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 9px; color: var(--muted); }
-.project-git__repo > a:hover { color: var(--text); background: var(--surface); }
+/* The connected repository's link out, at the end of its row. */
+.project-git__open { width: 34px; height: 34px; display: grid; place-items: center; flex: none; border-radius: 9px; color: var(--muted); }
+.project-git__open:hover { color: var(--text); background: var(--surface-2); }
 
 /* Outgoing and incoming counts, then direct branch sync folded away. */
-.project-git__counts { display: flex; gap: 8px; margin-top: 12px; }
+.project-git__counts { display: flex; gap: 8px; margin-block: 12px; }
 .project-git__counts > span {
   flex: 1; display: flex; align-items: center; gap: 6px; padding: 10px 12px;
   border: 1px solid var(--border-light); border-radius: 10px; color: var(--muted); font-size: 13px;
 }
 .project-git__counts strong { color: var(--text); font-size: 14px; font-weight: 600; }
-.project-git__body details { margin-top: 12px; }
-.project-git__body details > summary { padding: 8px 0; color: var(--muted); font-size: 14px; font-weight: 500; cursor: pointer; }
-.project-git__body details > summary:hover { color: var(--text); }
-.project-git__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.project-git__actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* The push a person confirms: destination, then Cancel or Push. */
 .project-git__push-review {
@@ -88,7 +53,6 @@
 .project-git__review-note { margin: 10px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 
 .project-git__empty { margin: 0; padding: 18px 0; color: var(--muted); font-size: 14px; }
-.project-git__empty .m-btn { margin-top: 10px; }
 
 /* Narrow screens: field and button stack, buttons stay finger-sized. */
 @media (max-width: 520px) {

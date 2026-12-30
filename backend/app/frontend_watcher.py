@@ -559,29 +559,49 @@ def _prune_attic() -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def _same_bytes(a: Path, b: Path) -> bool:
+  try:
+    return filecmp.cmp(a, b, shallow=False)
+  except OSError:
+    return False
+
+
 def _attic_generation(gen_dir: Path) -> None:
   """Hardlink an outgoing generation's assets + index into the attic.
 
   Invariant: after a swap ``dist`` holds only the NEW generation's content-
   hashed chunks, but an unreloaded tab can still request OLD chunks. Retaining
   the outgoing generation lets request-time ``/assets`` resolution answer those
-  on a ``dist`` miss. Best-effort: publication has already happened, so attic
-  failure must not fail the swap.
+  on a ``dist`` miss. Best-effort: attic failure must not fail the swap.
+
+  Every build writes its own copy of every chunk, though most chunks do not
+  change between builds. Linking to the copy an earlier generation already
+  retains stores each distinct file once, however many generations hold it.
   """
   assets_src = gen_dir / "assets"
   if not assets_src.is_dir():
     return
   _ATTIC_DIR.mkdir(parents=True, exist_ok=True)
-  existing = [p for p in _ATTIC_DIR.glob("gen-*") if p.is_dir()]
+  existing = sorted(
+    (p for p in _ATTIC_DIR.glob("gen-*") if p.is_dir()), key=_attic_gen_num,
+  )
+  # Newest last, so its copy wins: it outlives the older ones.
+  retained = {
+    path.relative_to(gen / "assets"): path
+    for gen in existing
+    for path in (gen / "assets").rglob("*") if path.is_file()
+  }
   next_n = 1 + max((_attic_gen_num(p) for p in existing), default=0)
   dest = _ATTIC_DIR / f"gen-{next_n}"
   dest_assets = dest / "assets"
   dest_assets.mkdir(parents=True, exist_ok=True)
   for src in assets_src.rglob("*"):
     if src.is_file():
-      link = dest_assets / src.relative_to(assets_src)
+      name = src.relative_to(assets_src)
+      link = dest_assets / name
       link.parent.mkdir(parents=True, exist_ok=True)
-      _hardlink(src, link)
+      kept = retained.get(name)
+      _hardlink(kept if kept and _same_bytes(kept, src) else src, link)
   index_src = gen_dir / "index.html"
   if index_src.is_file():
     _hardlink(index_src, dest / "index.html")
@@ -594,6 +614,13 @@ def _replace_dist() -> None:
     shutil.rmtree(_OLD_DIST_DIR)
   old_moved = False
   if _DIST_DIR.exists():
+    # Retain the outgoing files BEFORE they leave ``dist``: a page that read the
+    # old index just before the swap is still requesting them, and a 404 for
+    # one of its modules fails that whole launch.
+    try:
+      _attic_generation(_DIST_DIR)
+    except Exception:
+      log.exception("attic hardlink of outgoing generation failed")
     _DIST_DIR.rename(_OLD_DIST_DIR)
     old_moved = True
   try:
@@ -602,11 +629,6 @@ def _replace_dist() -> None:
     if old_moved and not _DIST_DIR.exists() and _OLD_DIST_DIR.exists():
       _OLD_DIST_DIR.rename(_DIST_DIR)
     raise
-  if old_moved and _OLD_DIST_DIR.is_dir():
-    try:
-      _attic_generation(_OLD_DIST_DIR)
-    except Exception:
-      log.exception("attic hardlink of outgoing generation failed")
   if _OLD_DIST_DIR.exists():
     try:
       shutil.rmtree(_OLD_DIST_DIR)
@@ -763,7 +785,9 @@ def _copy_vendor(dest: Path) -> None:
   checked into the source tree. Those two inputs are complementary: the baked
   tree may fill absent paths, but source-owned public files must win when a
   path exists in both. Replacing the directory here used to erase every newly
-  added public vendor asset at the final publish boundary.
+  added public vendor asset at the final publish boundary. Stable aliases
+  such as ``katex`` are symlinks to a versioned folder and are copied as
+  links: ``rglob`` does not descend into them.
   """
   vendor = _BAKED_VENDOR_DIR
   if not vendor.is_dir():
@@ -772,15 +796,21 @@ def _copy_vendor(dest: Path) -> None:
   vendor_dest.mkdir(parents=True, exist_ok=True)
   for source in vendor.rglob("*"):
     target = vendor_dest / source.relative_to(vendor)
-    if source.is_dir():
+    if source.is_symlink():
+      if not target.exists() and not target.is_symlink():
+        target.symlink_to(os.readlink(source))
+    elif source.is_dir():
       target.mkdir(parents=True, exist_ok=True)
     elif not target.exists():
       target.parent.mkdir(parents=True, exist_ok=True)
       shutil.copy2(source, target)
 
 
-def _prepare_next_from(source_dir: Path) -> None:
-  """Copy a complete build tree into ``.dist-next`` for validation/swap."""
+def _prepare_next_from(source_dir: Path) -> tuple[tuple[str, int, int], ...]:
+  """Copy a complete build tree into ``.dist-next`` for validation/swap.
+
+  Returns the signature of the tree that was copied.
+  """
   if _NEXT_DIST_DIR.exists():
     shutil.rmtree(_NEXT_DIST_DIR)
   before = _tree_signature(source_dir)
@@ -804,6 +834,17 @@ def _prepare_next_from(source_dir: Path) -> None:
       "vite build did not produce index.html, assets/, sw.js, and "
       "manifest.webmanifest"
     )
+  return before
+
+
+def _discard_published(
+  source_dir: Path, published: tuple[tuple[str, int, int], ...],
+) -> None:
+  """Delete build output ``dist`` now holds, instead of keeping a second copy
+  on the owner's disk until the next build. Output a newer build has started
+  writing there no longer matches ``published`` and stays."""
+  if _tree_signature(source_dir) == published:
+    shutil.rmtree(source_dir, ignore_errors=True)
 
 
 def _content_identical(a: Path, b: Path) -> bool:
@@ -852,13 +893,14 @@ def _publish_built_dir(source_dir: Path, reason: str) -> bool:
     with open(lock_path, "w") as lock_fh:
       fcntl.flock(lock_fh, fcntl.LOCK_EX)
       try:
-        _prepare_next_from(source_dir)
+        copied = _prepare_next_from(source_dir)
         if _content_identical(_NEXT_DIST_DIR, _DIST_DIR):
           shutil.rmtree(_NEXT_DIST_DIR, ignore_errors=True)
           log.info(
             "frontend publish skipped (%s): built tree is identical to the "
             "served dist", reason,
           )
+          _discard_published(source_dir, copied)
           return False
         try:
           _validate_built_globals(_NEXT_DIST_DIR)
@@ -868,6 +910,7 @@ def _publish_built_dir(source_dir: Path, reason: str) -> bool:
           shutil.rmtree(_NEXT_DIST_DIR, ignore_errors=True)
           raise
         _replace_dist()
+        _discard_published(source_dir, copied)
         return True
       finally:
         fcntl.flock(lock_fh, fcntl.LOCK_UN)
@@ -1198,8 +1241,10 @@ class _FrontendHandler(FileSystemEventHandler):
             "frontend conflict-marker preflight cleared; resuming build",
           )
         _ensure_node_modules()
-        if _STAGING_DIST_DIR.exists():
-          shutil.rmtree(_STAGING_DIST_DIR)
+        # A publish still finishing on another thread deletes this folder too.
+        with _PUBLISH_LOCK:
+          if _STAGING_DIST_DIR.exists():
+            shutil.rmtree(_STAGING_DIST_DIR)
         cmd = _vite_build_cmd(_STAGING_DIST_DIR)
         proc: subprocess.Popen | None = None
         rc: int | None = None

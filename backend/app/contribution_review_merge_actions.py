@@ -8,6 +8,8 @@ from app import contribution_pr_facts as pr_facts, contribution_pr_machine as ma
 from app.contribution_review_effects import DispatchResult, NotDispatched, classify_dispatch_error
 from app.github_connection import _github_connection_transaction
 
+ACCOUNT_CHANGED = "The connected GitHub account changed. Approve a new review selection."
+
 
 async def dispatch_merge(gh, cwd, target, repo, checks, authorize, method=None, still_clear=None, on_abandoned=None):
   """Authority refusal precedes dispatch; a received remote fact survives Stop.
@@ -142,7 +144,7 @@ async def merge_reviewed_target(db, row, target, outcome, repo, pull, principal,
     if str(actor.get("id") or "") != row.github_actor_id:
       authorize()
       reviews.save_outcome(db, row, reviews.key(target), {**outcome, "state": "needs_you",
-        "summary": "The connected GitHub account changed. Approve a new review selection."})
+        "summary": ACCOUNT_CHANGED})
       return
     await asyncio.to_thread(reviews.assert_current_base, gh, cwd, target)  # unsettled: read-only (GitHub target base)
     # The gates and the job were answered before the waits for the connection and this run's lock, and an

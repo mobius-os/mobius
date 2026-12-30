@@ -75,28 +75,10 @@ def close_pull(gh, cwd, target, _body) -> str | None:
   return (pull.get("head") or {}).get("sha") if pull.get("state") == "closed" else None
 
 
-# gh prints GitHub's own sentence, then the status: "gh: Reviews may only be requested from collaborators. (HTTP 422)".
-_GITHUB_422 = re.compile(r"(?im)^gh:\s*(.+?)\s*\(HTTP\s+422\)\s*$")
-
-
-def _github_422_reason(exc: ContributionSubmitError) -> str | None:
-  """GitHub's own sentence for a 422 (a bot, or someone who is not a collaborator), unless it said only "Validation Failed"."""
-  match = _GITHUB_422.search(str(exc))
-  reason = match.group(1).strip() if match else ""
-  return f"GitHub refused: {reason}" if reason and reason.lower() != "validation failed" else None
-
-
 def request_reviewers(gh, cwd, target, body) -> str | None:
-  try:
-    response = gh(cwd, "api", "--method", "POST",
-                  f"repos/{target['repo']}/pulls/{target['number']}/requested_reviewers", "--input", "-",
-                  input_text=json.dumps({"reviewers": body.reviewers}))
-  except ContributionSubmitError as exc:
-    # A 422 is proof that nothing was asked, and GitHub's sentence says why: say it instead of the bare status.
-    reason = _github_422_reason(exc)
-    if reason:
-      raise NotDispatched(reason) from exc
-    raise
+  response = gh(cwd, "api", "--method", "POST",
+                f"repos/{target['repo']}/pulls/{target['number']}/requested_reviewers", "--input", "-",
+                input_text=json.dumps({"reviewers": body.reviewers}))
   pull = _answer_object(response.stdout)
   requested = {str(user.get("login") or "").lower() for user in pull.get("requested_reviewers") or []
                if isinstance(user, dict)}
@@ -282,6 +264,9 @@ def _read_pull_facts(gh, cwd, body) -> tuple[dict, dict, dict]:
   return target, pull, facts
 
 
+IDENTITY_CHANGED = "The repository, pull request or connected GitHub account changed. Nothing was sent."
+
+
 def status_identity(target) -> dict:
   """Stable target and connected account for an approval spent on a later turn."""
   return {key: target[key] for key in ("repo", "pr_id", "actor_id")}
@@ -325,7 +310,7 @@ async def _change(gh, cwd, change: StatusChange, body, authorize, pr_job, expect
   async with _github_connection_transaction():
     target, pull, facts = await asyncio.to_thread(_read_pull_facts, gh, cwd, body)  # unsettled: read-only (GitHub account, pull request, reviews and checks)
     if expected_identity is not None and status_identity(target) != expected_identity:
-      raise HTTPException(409, "The repository, pull request or connected GitHub account changed. Nothing was sent.")
+      raise HTTPException(409, IDENTITY_CHANGED)
     # The write's own GitHub read waits too, so it comes before the job is asked for.
     await _prepare(change, gh, cwd, target, body)
     # The agent job is local, so GitHub's reads cannot show it change: ask for it now, after every wait,

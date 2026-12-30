@@ -901,6 +901,34 @@ tile and the shell's prompt and indicator, and closes the call's audio
 context. A call cancelled while a device prompt is open asks for no further
 device.
 
+### Paired devices are allowed one at a time
+
+An app may use a device the owner paired through Connect (a laptop, a server)
+without managing Connect. `permissions.use_devices: true` lets it list the
+devices' names and whether they are online, nothing more. The owner then
+allows one device for one app on the shell's confirm sheet (owner grant
+`device`); the answer is stored on the device's own record under the app's
+installation id. A withdrawal, unpairing the device, taking back the app's
+access or deleting the app ends it, and an app restored from the trash must be
+allowed again. Source:
+`backend/app/routes/app_devices.py`.
+
+- **Only the reviewed service runs commands.** `POST /api/connect/hosts/{id}/exec`
+  and that command's `output` and `cancel` routes accept the app's private
+  service token on an allowed device. The app's frame, its jobs, a public
+  request, a delegated helper and a shared-browser guest are refused, so page
+  code can only ask for what the service's own routes offer. The owner's agents
+  and the app's own agent may call the service like the page, with the same
+  limit.
+- **Only its own commands.** Each command records the installation that started
+  it; the service cannot read, stop or list anyone else's. Pairing, renaming,
+  unpairing and every other Connect route stay with `connect_manage`.
+- **Ending access takes effect at once.** After any of these, the next command
+  is refused and the running ones are asked to stop. The same happens when an
+  update pauses the app for review or drops the permission, but there the
+  owner's answers stay: once the app is accepted, or declares the permission
+  again, it finds the same devices allowed.
+
 ## First-open consent for Store apps
 
 A Store-installed app is dormant until the owner accepts what it asks for, once,
@@ -1083,6 +1111,8 @@ Add primitives only after a real app needs them. Likely families are:
 - `notifications.request`, `share.open`
 - `device.midi`, `device.serial`, `device.bluetooth`
 - `display.fullscreen`, `display.wake_lock`
+- `chat.owner-requests.answer` (the owner answers another chat's request over
+  the app)
 
 The current `workspace.screen-control` provider is intentionally narrower than
 a general DOM or browser-debugging bridge. Only an app-owned support chat can
@@ -1199,6 +1229,65 @@ session API; the app remains responsible for presentation, interpretation, and
 licensing of the bytes. A `read` consumer sends `control('next')` after taking
 ownership of every `chunk` event, so neither message port accumulates a whole
 large package in memory.
+
+### Answering a chat's request from an app
+
+`chat.owner-requests.answer` lets an app that lists decisions waiting in the
+owner's chats let the owner answer one without leaving the app. The app never
+answers: it asks the owner's own shell to show that chat's open question or
+approval on the chat's own card (`OwnerRequestsPanel`) in a sheet over the
+app, and only the owner's tap there answers it.
+
+```json
+"capabilities": {
+  "chat.owner-requests.answer": {
+    "version": 1,
+    "reason": "Answer waiting decisions without leaving the app."
+  }
+}
+```
+
+```js
+// Inside the click handler: the sheet opens only in answer to a live tap.
+const { outcome } = await window.mobius.capabilities.invoke('chat.owner-requests.answer', {
+  chatId, requestId, revision, suggested: 'Merge',
+})
+// outcome: 'answered' | 'dismissed' | 'stale' | 'not_found' | 'refused'
+```
+
+- **Authority is unchanged.** The shell reads the chat and submits the
+  owner's answer with the owner's own session through the chat's ordinary
+  answer route (`POST /api/chats/{id}/input-requests/answers`), so the chat
+  access check and the request's exact id and revision
+  (`owner_input_requests.offered`) stay the boundary. There is no new token,
+  grant or answer role; the app learns only the outcome, never the answer.
+- **Who and when.** Only the owner's own shell serves it: a shared browser, a
+  chat block, a standalone app page or a public app gets `unavailable`. The
+  shell also requires its own document's transient user activation (a tap in
+  the frame activates its ancestors), so an app cannot raise the sheet
+  unprompted (`denied`); a browser that cannot report activation does not
+  block. One sheet at a time in the owner's whole shell, whichever app pane
+  asks (`busy`); hiding the app or detaching its frame takes the sheet down
+  (`aborted`).
+- **Which request.** `chatId` and `requestId` name one request the chat
+  currently shows the owner (its `owner_requests` entry). Anything else,
+  including a chat the owner cannot read, resolves `not_found` without a
+  sheet. Restart and secret requests resolve `refused` without a sheet: a
+  restart is pressed in its chat and a secret goes to its sealed form, so open
+  the chat instead. When the optional `revision` differs from the request's
+  current one, the sheet shows the current wording with a notice and without
+  the app's suggestion.
+- **The suggestion.** `suggested` is an option label as the request offers
+  it. The card only tags that option "Suggested by <app>"; nothing is picked,
+  and Submit, like on the shell's other sheets over an app, wakes only after
+  the sheet has been seen still for a moment.
+- **Outcomes.** `answered` once the server accepted the owner's answer here;
+  `dismissed` when the owner closed the sheet without sending an answer (once
+  an answer is on its way, the sheet stays until the server settles it);
+  `stale` when the owner's Submit found that the request had closed, or its
+  chat had been deleted or become unreadable, since the sheet opened (what
+  the owner typed reaches that chat's message box when it is next opened);
+  `refused` as above, or when the server refused the owner's answer.
 
 ### Phone location tracking
 

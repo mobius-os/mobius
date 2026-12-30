@@ -34,8 +34,15 @@ See CLAUDE.md "Codex `_approval_handler` patch — known fragility" for
 the broader context.
 """
 
+import contextlib
+import functools
 import inspect
 import json
+import os
+import shutil
+import signal
+import subprocess
+import threading
 
 import pytest
 
@@ -529,3 +536,115 @@ def test_image_prompt_known_only_at_completion_becomes_the_bounded_step_input():
   # Whitespace collapses and the alt text stays a description, not a page.
   assert len(backfill['input']) == 200 and backfill['input'].endswith('…')
   assert backfill['input'].startswith('A red fox curled up in fresh snow.')
+
+
+def _codex_on_a_scratch_home(tmp_path):
+  """The installed Codex, and an environment that holds no sign-in: nothing
+  but PATH is inherited, because Codex uses an API key it finds there."""
+  codex_bin = shutil.which("codex")
+  if codex_bin is None or shutil.which("setsid") is None:
+    pytest.skip("needs the Codex CLI and setsid")
+  home = tmp_path / "codex-home"
+  home.mkdir(exist_ok=True)
+  return codex_bin, {"PATH": os.environ["PATH"], "HOME": str(home), "CODEX_HOME": str(home)}
+
+
+def _start_codex(tmp_path, overrides):
+  """Launch the app-server as a chat turn does: its reply to the handshake and
+  what it logged. No model is called."""
+  from app.codex_sdk_runner import _codex_app_server_launch_args
+
+  codex_bin, env = _codex_on_a_scratch_home(tmp_path)
+  log = tmp_path / "codex.log"
+  with log.open("w") as stderr, subprocess.Popen(
+    _codex_app_server_launch_args(codex_bin, overrides),
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+    text=True, cwd=tmp_path, env=env,
+  ) as server:
+    # The launch command leads its own process group; stop all of it.
+    stop = functools.partial(os.killpg, server.pid, signal.SIGKILL)
+    hung = threading.Timer(60, stop)
+    hung.start()
+    try:
+      # Input stays open until the reply: Codex drops a request it has not
+      # answered when its input closes.
+      with contextlib.suppress(BrokenPipeError):
+        server.stdin.write(json.dumps({"id": 1, "method": "initialize", "params": {
+          "clientInfo": {"name": "mobius-contract", "version": "1"},
+        }}) + "\n")
+        server.stdin.flush()
+      reply = server.stdout.readline()
+    finally:
+      hung.cancel()
+      with contextlib.suppress(ProcessLookupError):
+        stop()
+  return reply, log.read_text(encoding="utf-8")
+
+
+def _mobius_model_overrides(tmp_path):
+  from app.providers import get_provider
+
+  codex_bin, env = _codex_on_a_scratch_home(tmp_path)
+  catalog = tmp_path / "catalog.json"
+  catalog.write_text(subprocess.run(
+    [codex_bin, "debug", "models", "--bundled"], env=env,
+    capture_output=True, text=True, timeout=60, check=True,
+  ).stdout, encoding="utf-8")
+  return get_provider("mobius").codex_config_overrides(catalog)
+
+
+def _app_model_overrides(tmp_path, monkeypatch):
+  from app import providers
+
+  monkeypatch.setattr(providers.AppModelProvider, "_runtime_home", lambda self, _data_dir: tmp_path)
+  provider = providers.AppModelProvider(4242, {
+    "name": "Example", "default_model": "example/flash",
+    "models": [{"id": "example/flash", "label": "Flash"}],
+  })
+  providers._write_responses_catalog(provider._catalog_path(), provider.declaration)
+  return provider.codex_config_overrides()
+
+
+def _confined_agent_overrides(tmp_path):
+  from app.agent_roles import AgentRole, Room
+  from app.codex_sdk_runner import _codex_goal_brief_hook_override, _codex_owner_card_hook_override
+
+  room = Room.for_run(
+    AgentRole("tools", ("web",), "Looks things up."), chat_dir=tmp_path,
+    scratch=tmp_path, storage_dir=tmp_path, outbox=tmp_path,
+  )
+  return [
+    *room.codex_overrides([]),
+    _codex_owner_card_hook_override(), _codex_goal_brief_hook_override(),
+  ]
+
+
+@pytest.mark.parametrize("launch", [
+  "chat", "mobius_chat", "app_model_chat", "confined_agent", "tools_off",
+])
+def test_codex_starts_with_every_setting_mobius_passes(launch, tmp_path, monkeypatch):
+  """Codex refuses to start on one setting it does not know, so a release that
+  renames or drops any of these stops every turn, not just that feature."""
+  from app.codex_sdk_runner import _codex_config_overrides, _codex_platform_hook_overrides
+  from app.providers import CODEX_NATIVE_HELPERS_OFF, CODEX_TOOLS_OFF
+
+  if launch == "tools_off":
+    overrides = [*CODEX_NATIVE_HELPERS_OFF, *CODEX_TOOLS_OFF]
+  elif launch == "confined_agent":
+    overrides = [*_codex_config_overrides(), *_confined_agent_overrides(tmp_path)]
+  else:
+    overrides = [*_codex_config_overrides(), *_codex_platform_hook_overrides()]
+    if launch == "mobius_chat":
+      overrides += _mobius_model_overrides(tmp_path)
+    elif launch == "app_model_chat":
+      overrides += _app_model_overrides(tmp_path, monkeypatch)
+  reply, log = _start_codex(tmp_path, overrides)
+  assert '"userAgent"' in reply, log
+
+
+def test_codex_refuses_to_start_on_a_setting_it_does_not_know(tmp_path):
+  # What makes the test above able to fail. If Codex goes back to ignoring
+  # unknown settings, a renamed switch turns silently into a no-op instead.
+  reply, log = _start_codex(tmp_path, ["features.mobius_no_such_feature=false"])
+  assert reply == ""
+  assert "mobius_no_such_feature" in log

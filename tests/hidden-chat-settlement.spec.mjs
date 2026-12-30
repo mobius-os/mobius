@@ -79,7 +79,8 @@ test('returning to a retained hidden chat settles a missed terminal stream event
   }, a.id)
   expect(await page.evaluate(() => Boolean(window.retainedSettlementRoot))).toBe(true)
   await page.locator('[data-pane-strip="p1"]').getByRole('button', { name: 'Focus pane' }).click()
-  await expect(surface).toBeHidden()
+  // The wrapper keeps its box; the browser skips what is in it.
+  await expect(surface.locator('.chat')).toBeHidden()
 
   // Freeze interval recovery: only the observed finish + reveal can settle this
   // test, not a later runtime polling tick masking broken event wiring.

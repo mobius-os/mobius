@@ -3,11 +3,19 @@
 // distinction at the URL boundary so galleries, lightboxes, and downloads all
 // continue to receive the original without rebuilding query strings.
 
+import { workspaceFilePath } from '../../../lib/workspaceFile.js'
+
 const CHAT_MEDIA_PATH_RE = /^(?:.*)?\/api\/chats\/([^/]+)\/(uploads|media|generated-files)\//
 
 export function getMediaChatId(src) {
   const match = String(src || '').match(CHAT_MEDIA_PATH_RE)
   return match ? match[1] : null
+}
+
+// A public chat's picture (routes/chat_public.py). Its address alone opens it,
+// so it needs no token and is never given one.
+export function isPublicChatMedia(path) {
+  return /\/api\/public-chats\/[^/]+\/media\/[^/]+$/.test(path)
 }
 
 // A plain link to this instance's chat media needs the signed-in viewer: a new
@@ -45,10 +53,22 @@ export function previewSrcForChatMedia(src) {
   }
 }
 
+// Markdown percent-encodes what it reads, so a path arrives as an address.
+function dataFilePath(src) {
+  try {
+    return workspaceFilePath(decodeURIComponent(src))
+  } catch {
+    return null
+  }
+}
+
 /** The picture reference (toolImageResult.js) an embedded image's checked
- * address names: this instance's chat media by file, anything else by URL. */
+ * address names: this instance's chat media by file, a picture the agent named
+ * by its path under /data, anything else by URL. */
 export function pictureReferenceForSrc(src) {
   if (!src) return null
+  const path = dataFilePath(src)
+  if (path) return { kind: 'file', src: path }
   const { pathname } = new URL(src, 'https://mobius.local')
   const match = pathname.match(CHAT_MEDIA_PATH_RE)
   if (!match) return { kind: 'url', src }

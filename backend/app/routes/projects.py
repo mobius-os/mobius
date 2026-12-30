@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -35,7 +36,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  app_consent, app_contributions, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
   project_drawer, project_git, project_history, project_search, providers, questions, settled, workspace_files,
@@ -188,6 +189,8 @@ class ProjectImport(BaseModel):
 
   kind: Literal["artifact", "app"]
   source_id: str = Field(min_length=1, max_length=128)
+  # For an ``artifact``: the app whose declared creations hold it.
+  catalog_app_id: int | None = Field(default=None, ge=1)
   name: str | None = Field(default=None, max_length=256)
   recovery_request_id: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -503,6 +506,8 @@ def _project_response(
     "updated_at": project.updated_at,
     "last_opened_at": getattr(project, "last_opened_at", None),
     "pinned_at": getattr(project, "pinned_at", None),
+    # Someone else is in it (``project_drawer``), for the owner's own list.
+    "shared": bool(getattr(project, "shared", False)),
     "chats": [_project_chat_response(chat, str(chat.id) in shared) for chat in (chats or [])],
     # Its results rebuild by themselves after any saved change
     # (``project_autobuild``). A member's Möbius reaching an older host,
@@ -1230,92 +1235,109 @@ def _installed_template(
   )
 
 
-def _artifact_catalog_app(db: Session) -> models.App | None:
-  return db.query(models.App).options(
+def _creation_apps(db: Session, app_id: int | None = None) -> list[tuple[models.App, dict[str, Any]]]:
+  """Live apps whose creations declaration names a folder of editable sources."""
+  query = db.query(models.App).options(
     defer(models.App.jsx_source),
     defer(models.App.icon_png),
     defer(models.App.icon_override_png),
-  ).filter(
-    # Local slug is "pages"; the upstream catalog identity remains "artifacts".
-    models.App.slug == "pages",
-    models.App.deleted_at.is_(None),
-  ).first()
+  ).filter(models.App.deleted_at.is_(None))
+  if app_id is not None:
+    query = query.filter(models.App.id == app_id)
+  found = []
+  for app in query.order_by(models.App.id).all():
+    creations = app_contributions.active(app)["creations"]
+    if isinstance(creations, dict) and creations.get("sources"):
+      found.append((app, creations))
+  return found
 
 
-def _artifact_catalog_root(app: models.App) -> Path:
+def _creation_storage_root(app: models.App) -> Path:
   root = Path(get_settings().data_dir) / "apps" / str(app.id)
   if not root.is_dir() or root.is_symlink():
-    raise HTTPException(409, "Artifact storage is unavailable.")
+    raise HTTPException(409, "The app's storage is unavailable.")
   return root.resolve()
 
 
-def _read_artifact_records(db: Session) -> list[tuple[models.App, Path, dict[str, Any]]]:
-  app = _artifact_catalog_app(db)
-  if app is None:
-    return []
-  try:
-    root = _artifact_catalog_root(app)
-  except HTTPException:
-    # A missing Pages catalog must not hide independently usable app sources.
-    return []
-  catalog = root / "artifacts"
-  if not catalog.is_dir() or catalog.is_symlink():
-    return []
-  rows: list[tuple[models.App, Path, dict[str, Any]]] = []
-  for path in sorted(catalog.glob("*.json")):
-    if path.is_symlink() or not path.is_file():
-      continue
+def _read_artifact_records(
+  db: Session, app_id: int | None = None,
+) -> list[tuple[models.App, dict[str, Any], Path, dict[str, Any]]]:
+  """Creation records that can name builder source, newest first.
+
+  Each app's records come only from its own storage, from the folder its
+  accepted declaration names; a record is the app's data, never trusted.
+  """
+  rows: list[tuple[models.App, dict[str, Any], Path, dict[str, Any]]] = []
+  for app, creations in _creation_apps(db, app_id):
     try:
-      if path.stat().st_size > 1024 * 1024:
+      root = _creation_storage_root(app)
+    except HTTPException:
+      # One app's missing storage must not hide other usable work.
+      continue
+    catalog = root / creations["records"]
+    if not catalog.is_dir() or catalog.is_symlink():
+      continue
+    for path in sorted(catalog.glob("*.json")):
+      if path.is_symlink() or not path.is_file():
         continue
-      record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-      continue
-    if not isinstance(record, dict):
-      continue
-    artifact_id = str(record.get("id") or "")
-    version = record.get("current_version")
-    if (
-      artifact_id != path.stem
-      or not _PROJECT_SOURCE_ID_RE.fullmatch(artifact_id)
-      or not isinstance(version, int)
-      or version < 1
-    ):
-      continue
-    version_path = root / "versions" / artifact_id / f"v{version}.html"
-    if not version_path.is_file() or version_path.is_symlink():
-      continue
-    rows.append((app, root, record))
+      try:
+        if path.stat().st_size > 1024 * 1024:
+          continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+      except (OSError, UnicodeError, json.JSONDecodeError):
+        continue
+      if not isinstance(record, dict):
+        continue
+      artifact_id = str(record.get("id") or "")
+      version = record.get("current_version")
+      if (
+        artifact_id != path.stem
+        or not _PROJECT_SOURCE_ID_RE.fullmatch(artifact_id)
+        or isinstance(version, bool)
+        or not isinstance(version, int)
+        or version < 1
+      ):
+        continue
+      rows.append((app, creations, root, record))
   rows.sort(
-    key=lambda item: str(item[2].get("updated_at") or item[2].get("created_at") or ""),
+    key=lambda item: str(item[3].get("updated_at") or item[3].get("created_at") or ""),
     reverse=True,
   )
   return rows
 
 
 def _artifact_import_source(
-  db: Session, artifact_id: str,
-) -> tuple[models.App, Path, dict[str, Any]]:
-  for row in _read_artifact_records(db):
-    if row[2].get("id") == artifact_id:
+  db: Session, app_id: int, artifact_id: str,
+) -> tuple[models.App, dict[str, Any], Path, dict[str, Any]]:
+  for row in _read_artifact_records(db, app_id):
+    if row[3].get("id") == artifact_id:
       return row
   raise HTTPException(404, "Artifact not found.")
 
 
+def _artifact_source_root(storage_root: Path, creations: dict[str, Any], artifact_id: str) -> Path | None:
+  """The item's source folder, or None when links lead out of this app's storage or nowhere."""
+  locator = storage_root / creations["sources"] / artifact_id
+  try:
+    root = locator.resolve()
+  except (OSError, RuntimeError):  # a link that loops
+    return None
+  return None if locator.is_symlink() or not root.is_relative_to(storage_root) else root
+
+
 def _linked_artifact_source(
-  db: Session, storage_root: Path, record: dict[str, Any],
+  db: Session, storage_root: Path, creations: dict[str, Any], record: dict[str, Any],
 ) -> tuple[Path, dict, models.App | None]:
-  """Resolve declared builder source in place; a rendered Page is not provenance."""
+  """Resolve declared builder source in place; a rendered item is not provenance."""
   metadata = record.get("project_import")
   template_id = metadata.get("template_id") if isinstance(metadata, dict) else None
   if not isinstance(template_id, str) or not template_id:
-    raise HTTPException(409, "This Page has no identifiable builder source.")
+    raise HTTPException(409, "This work has no identifiable builder source.")
   template_row = _installed_template(db, template_id)
   if template_row is None:
     raise HTTPException(409, "Install this work's builder before adding it to Projects.")
-  source_locator = storage_root / "sources" / str(record["id"])
-  root = source_locator.resolve()
-  if source_locator.is_symlink() or not root.is_dir() or not root.is_relative_to(storage_root):
+  root = _artifact_source_root(storage_root, creations, str(record["id"]))
+  if root is None or not root.is_dir():
     raise HTTPException(409, "This work's editable source is unavailable.")
   files = metadata.get("files")
   if not isinstance(files, list) or not files:
@@ -1365,8 +1387,15 @@ def _declared_source_project(db: Session, app: models.App) -> models.Project | N
   that names no live Project here (another instance, a deleted Project) is
   ignored and the app imports as ordinary app source.
   """
-  project_id = app_project_chats.declared_source_project_id(app)
-  if project_id is None:
+  locator = Path(app.source_dir) / "mobius.json"
+  if locator.is_symlink() or not locator.is_file():
+    return None
+  try:
+    manifest = json.loads(locator.read_text(encoding="utf-8"))
+  except (OSError, UnicodeError, json.JSONDecodeError):
+    return None
+  project_id = manifest.get("source_project") if isinstance(manifest, dict) else None
+  if not isinstance(project_id, str) or not project_id:
     return None
   project = db.get(models.Project, project_id)
   return project if project is not None and project.deleted_at is None else None
@@ -1699,11 +1728,11 @@ def list_project_import_sources(
   }
   roots = {_project_root(project) for project in projects}
   artifacts = []
-  for _catalog_app, storage_root, record in _read_artifact_records(db):
-    if ("artifact", str(record["id"])) in imported:
-      continue
+  # A creation is already managed when a Project owns its source folder; ids
+  # are only unique within one app, so the folder is the identity.
+  for _catalog_app, creations, storage_root, record in _read_artifact_records(db):
     try:
-      root, snapshot, _builder = _linked_artifact_source(db, storage_root, record)
+      root, snapshot, _builder = _linked_artifact_source(db, storage_root, creations, record)
     except HTTPException:
       # Ineligible records do not hide unrelated, usable work.
       continue
@@ -1773,7 +1802,9 @@ async def import_project_source(
         raise HTTPException(422, "App source_id must be a number.") from exc
       app = db.get(models.App, app_id)
     else:
-      app = _artifact_catalog_app(db)
+      if body.catalog_app_id is None:
+        raise HTTPException(422, "Name the app that holds this work.")
+      app = db.get(models.App, body.catalog_app_id)
     if app is None or app.deleted_at is not None:
       raise HTTPException(404, "The source app is no longer installed.")
     async with fs_locks.app_storage_lock(app.id), fs_locks.source_dir_lock(app.source_dir):
@@ -1791,17 +1822,28 @@ def _import_project_source(body: ProjectImport, db: Session):
       if generated is not None and generated.deleted_at is None:
         if (owner_project := _declared_source_project(db, generated)) is not None:
           return _project_response(owner_project, _live_project_chat_rows(db, owner_project.id))
-    existing = _source_project(db, body.kind, body.source_id)
-    if existing is not None:
-      if existing.deleted_at is not None:
-        raise HTTPException(409, "This work already has a deleted Project; recover it first.")
-      return _project_response(existing, _live_project_chat_rows(db, existing.id))
+    if body.kind == "artifact":
+      catalog_app, creations, storage_root, record = _artifact_import_source(
+        db, int(body.catalog_app_id), body.source_id,
+      )
+      # The source folder is this work's identity: a Project that already
+      # manages it is returned, before the builder source is checked again.
+      source_root = _artifact_source_root(storage_root, creations, str(record["id"]))
+      if source_root is not None and (existing := _project_at_root(db, source_root)):
+        if existing.deleted_at is not None:
+          raise HTTPException(409, "This work already has a deleted Project; recover it first.")
+        return _project_response(existing, _live_project_chat_rows(db, existing.id))
+    else:
+      existing = _source_project(db, body.kind, body.source_id)
+      if existing is not None:
+        if existing.deleted_at is not None:
+          raise HTTPException(409, "This work already has a deleted Project; recover it first.")
+        return _project_response(existing, _live_project_chat_rows(db, existing.id))
 
     if body.kind == "artifact":
-      _catalog_app, storage_root, record = _artifact_import_source(db, body.source_id)
-      root, snapshot, template_app = _linked_artifact_source(db, storage_root, record)
+      root, snapshot, template_app = _linked_artifact_source(db, storage_root, creations, record)
       imported_from = {
-        "kind": "artifact", "id": str(record["id"]),
+        "kind": "artifact", "id": str(record["id"]), "app_id": catalog_app.id,
         "version": int(record["current_version"]),
         "title": str(record.get("title") or "Untitled artifact"),
         "management": "linked",
@@ -1854,11 +1896,8 @@ def _import_project_source(body: ProjectImport, db: Session):
       # Source pre-existed this operation and is never ours to clean up.
       raise
     db.refresh(project)
-    if body.kind == "app":
-      # The chats that already worked on this app belong with its Project.
-      if app_project_chats.file_app_chats(db, project, source_app):
-        db.commit()
-      return _project_response(project, _live_project_chat_rows(db, project.id))
+    # No chat moves in by itself, not even one that built this app: only the
+    # owner files a chat in a project (``link_project_chat``).
     return _project_response(project)
 
 
@@ -2294,10 +2333,61 @@ def revoke_project_invite(
   if invite is None:
     raise HTTPException(404, "Invitation not found.")
   invite.revoked_at = now_naive_utc()
+  # Every invitation still open to that @handle, not only the one shown.
+  withdraw_handle_invites(db, project_id, invite.invitee_name)
   db.commit()
   from app import project_feed
   project_feed.touch(project_id, "members")
   return Response(status_code=204)
+
+
+def withdraw_handle_invites(
+  db: Session, project_id: str, invitee_name: str | None, *, before: datetime | None = None,
+) -> int:
+  """Staged in the caller's transaction: the unused invitations to one
+  @handle stop working (``before``: only older ones). Returns how many. The
+  names on links are not identities, so those are left alone."""
+  if not (invitee_name or "").startswith("@"):
+    return 0
+  open_invites = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.project_id == project_id,
+    models.ProjectInvite.invitee_name == invitee_name,
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.revoked_at.is_(None),
+  )
+  if before is not None:
+    open_invites = open_invites.filter(models.ProjectInvite.created_at < before)
+  return open_invites.update({models.ProjectInvite.revoked_at: now_naive_utc()}, synchronize_session=False)
+
+
+def live_handle_members(db: Session, project_id: str, handle: str | None):
+  """The project's live memberships of one @handle, the newest first: one at
+  most, except where someone accepted two invitations before the second
+  replaced the place they already had."""
+  return db.query(models.ProjectMember).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.handle.isnot(None),
+    models.ProjectMember.handle == handle,
+    models.ProjectMember.revoked_at.is_(None),
+  ).order_by(models.ProjectMember.joined_at.desc(), models.ProjectMember.id.desc())
+
+
+def member_host(member: models.ProjectMember) -> str | None:
+  """The Möbius a member joined from, once it has registered here as their
+  relay (``project_agent_relay``). It is the member's own word: only an
+  invitation delivered there shows that it is theirs."""
+  return urlsplit(member.relay_url).netloc.lower() if member.relay_url else None
+
+
+def other_places(db: Session, member: models.ProjectMember) -> set[str]:
+  """The other live memberships of the same person: their @handle, from the
+  same Möbius. Only for a member whose Möbius an invitation was delivered to
+  (``member_host``)."""
+  host = member_host(member)
+  return {
+    str(row.id) for row in live_handle_members(db, member.project_id, member.handle)
+    if row.id != member.id and host is not None and member_host(row) == host
+  }
 
 
 def _retire_member_chats(member_id: str, *, removed: bool) -> None:
@@ -2414,17 +2504,19 @@ def notify_member_change(
   db: Session, owner: models.Owner, project: models.Project, member: models.ProjectMember,
   *, change: Literal["joined", "returned", "left"],
 ) -> None:
-  """Tell the owner someone joined her project by link, came back with the
-  new link she made them, or left it: nothing else tells her while she is
-  elsewhere. A link member names themselves, so the name is quoted as theirs.
-  A failed notice never undoes the change, and the guest's answer never waits
-  for its delivery: a joining guest holds the only way in, already spent, and
-  a leaving one gives up after a while."""
-  name, project_name = _quoted(member.display_name), _quoted(project.name)
+  """Tell the owner someone joined her project, came back with the new link
+  she made them, or left it: nothing else tells her while she is elsewhere. A
+  link member names themselves, so the name is quoted as theirs. A failed
+  notice never undoes the change, and the guest's answer never waits for its
+  delivery: a joining guest holds the only way in, already spent, and a
+  leaving one gives up after a while."""
+  name = f"@{member.handle}" if member.handle else _quoted(member.display_name)
+  project_name = _quoted(project.name)
   title, body = {
     "joined": (
-      f"Someone joined {project_name} by link as {name}",
-      "They can edit its files and use its chats. See or remove people in the project’s Settings › People.",
+      f"{name} joined {project_name}" if member.handle else f"Someone joined {project_name} by link as {name}",
+      "They can see and edit all its files. Your chats stay private unless you share them. "
+      "See or remove people in the project’s Settings › People.",
     ),
     "returned": (
       f"{name} opened {project_name} with their new link",
@@ -2449,24 +2541,45 @@ def notify_member_change(
     log.exception("telling the owner about member %s failed", member.id)
 
 
-def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> bool:
-  """End one membership, whether the owner removed the person or they left
-  (``project_member_access``). False when it had already ended meanwhile, by
-  another tab or the other of the two: that one ended it, and said so. From a
-  synchronous route."""
-  # Every token the membership was ever given, renewals included, stops
-  # working at once (``deps.resolve_project_principal``).
-  ended = db.query(models.ProjectMember).filter(
-    models.ProjectMember.id == member.id, models.ProjectMember.revoked_at.is_(None),
-  ).update({
-    models.ProjectMember.revoked_at: now_naive_utc(),
-    models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
-  }, synchronize_session=False)
+def end_project_membership(
+  db: Session, project_id: str, member: models.ProjectMember, *, by_owner: bool = True,
+) -> bool:
+  """End one person's membership: the owner removed them, which also ends any
+  other way in their @handle has (a second membership, an invitation not used
+  yet), or they left (``project_member_access``), which ends only this one:
+  a leave can arrive long after they left, and the owner may have invited them
+  again since. False when it had already ended meanwhile, by another tab, the
+  other of the two or their coming back: that one ended it, and said so. From
+  a synchronous route."""
+  places = {str(member.id)}
+  if by_owner and member.handle:
+    places |= {str(row.id) for row in live_handle_members(db, project_id, member.handle)}
+    withdraw_handle_invites(db, project_id, f"@{member.handle}")
+  ended = stage_end_places(db, places)
   _revoke_member_links(db, str(member.id))
   db.commit()
   db.refresh(member)
   if not ended:
     return False
+  places_ended(project_id, places)
+  return True
+
+
+def stage_end_places(db: Session, places: set[str]) -> int:
+  """Staged in the caller's transaction: these memberships end. Every token
+  one was ever given, renewals included, stops working at once
+  (``deps.resolve_project_principal``). Returns how many were still live."""
+  return db.query(models.ProjectMember).filter(
+    models.ProjectMember.id.in_(places), models.ProjectMember.revoked_at.is_(None),
+  ).update({
+    models.ProjectMember.revoked_at: now_naive_utc(),
+    models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
+  }, synchronize_session=False)
+
+
+def places_ended(project_id: str, places: set[str]) -> None:
+  """After ``stage_end_places`` is committed: what these members still had
+  open closes. From a synchronous route."""
   # Their open change streams check access when woken, and close now; so
   # do their co-editing connections, told directly.
   from app import project_feed
@@ -2475,12 +2588,12 @@ def end_project_membership(db: Session, project_id: str, member: models.ProjectM
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
-  _retire_member_chats(str(member.id), removed=True)
+  for place in places:
+    _retire_member_chats(place, removed=True)
   # The project may have just become private. It stays confined until the
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
   project_agent_access.sharing_changed(project_id)
-  return True
 
 
 @router.post(
@@ -2789,7 +2902,9 @@ def _file_chat_in_project(project_id: str, chat_id: str) -> tuple[dict, str | No
     if was_shared and previous:
       from app import project_feed
       project_feed.touch(str(previous), "chats")
-    return _project_chat_response(chat), previous, True
+    view = _project_chat_response(chat)
+  project_agent_access.cancel_waits(project_id, chat_id)
+  return view, previous, True
 
 
 @router.delete(
@@ -2805,9 +2920,8 @@ async def unlink_project_chat(
   """Take one of the owner's chats out of this project; the chat is kept.
 
   It returns to her ordinary chats, its next turn runs without the project,
-  and deleting the project no longer deletes it. A chat filed by
-  ``app_project_chats`` is never filed again. A member's own chat is theirs,
-  so to the owner it is not in the project. A turn in progress keeps the
+  and deleting the project no longer deletes it. A member's own chat is
+  theirs, so to the owner it is not in the project. A turn in progress keeps the
   project it started with, so a running chat is refused until it stops. A
   shared (confined) project keeps all its chats.
   """
@@ -3766,12 +3880,28 @@ def push_project_git_remote(
     }
 
 
-def _knowledge_view(project: models.Project) -> dict[str, Any]:
-  from app import project_knowledge
+class ProjectGeneralMemory(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  enabled: bool
+
+
+def _knowledge_view(
+  db: Session, project: models.Project, *, for_owner: bool,
+) -> dict[str, Any]:
+  from app import general_memory, project_agent_access, project_knowledge
   knowledge = project_knowledge.read(
     Path(get_settings().data_dir), project, _project_root(project),
   )
-  return project_knowledge.view(knowledge)
+  view = project_knowledge.view(knowledge)
+  if for_owner:
+    # What the owner's memory may be used for is theirs to see and set. A
+    # locked-down project's agents never get it, whatever is chosen here.
+    view["general_memory"] = {
+      "enabled": general_memory.chosen(project.id),
+      "locked": project_agent_access.is_confined(db, project),
+    }
+  return view
 
 
 @router.get("/{project_id}/knowledge")
@@ -3784,7 +3914,34 @@ def get_project_knowledge(
   (``project_knowledge``). Content edits use the ordinary file endpoints;
   only the owner's review of an outside project is knowledge-specific."""
   project = _project_for(db, project_id, principal, "viewer")
-  return _knowledge_view(project)
+  return _knowledge_view(db, project, for_owner=principal.is_owner)
+
+
+@router.get("/{project_id}/knowledge/notes")
+def get_project_notes(
+  project_id: str,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """The project's shared memory as linked notes (``project_notes``), and the
+  facts agents saved that are not filed into them yet. The notes' text is read
+  and edited as ordinary project files. Facts left out of the notes are the
+  owner's to see only: one may have been left out for being private."""
+  from app import project_facts, project_filing, project_knowledge
+  project = _project_for(db, project_id, principal, "viewer")
+  waiting = project_facts.waiting(db, project.id)
+  return {
+    **project_knowledge.notes_view(project_knowledge.read(
+      Path(get_settings().data_dir), project, _project_root(project),
+    )),
+    "waiting": [{"id": fact.id, "text": fact.text} for fact in waiting],
+    "left_out": [
+      {"id": fact.id, "text": fact.text, "why": fact.why}
+      for fact in (project_facts.left_out(db, project.id) if principal.is_owner else ())
+    ],
+    "filing": project_filing.running(project.id),
+    "filing_failed": project_filing.failed(db, project.id),
+  }
 
 
 @router.post(
@@ -3802,7 +3959,27 @@ def review_project_knowledge(
   from app import project_knowledge
   project = _live_project(db, project_id)
   project_knowledge.mark_reviewed(Path(get_settings().data_dir), project.id)
-  return _knowledge_view(project)
+  return _knowledge_view(db, project, for_owner=True)
+
+
+@router.put(
+  "/{project_id}/knowledge/general-memory", dependencies=[Depends(reject_cross_site)],
+)
+def set_project_general_memory(
+  project_id: str,
+  body: ProjectGeneralMemory,
+  _: models.Owner = Depends(get_current_owner_for_owner_input),
+  db: Session = Depends(get_db),
+):
+  """The owner lets this project's agents use what Möbius knows from outside
+  it, or not (``general_memory``). Their own input only: an agent told to work
+  without it must not turn it back on."""
+  from app import project_knowledge
+  project = _live_project(db, project_id)
+  project_knowledge.set_general_memory(
+    Path(get_settings().data_dir), project.id, body.enabled,
+  )
+  return _knowledge_view(db, project, for_owner=True)
 
 
 @router.put(

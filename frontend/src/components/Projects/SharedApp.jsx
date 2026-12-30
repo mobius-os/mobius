@@ -1,18 +1,26 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
+import Check from 'lucide-react/dist/esm/icons/check.mjs'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
+import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
+import X from 'lucide-react/dist/esm/icons/x.mjs'
 import {
   api, BASE, beginEphemeralAuth, clearEphemeralAuthSession, getToken, jsonOrThrow,
   setEphemeralAuthSession,
 } from '../../api/client.js'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
+import { BackLink } from './BackLink.jsx'
 import Button from '../ui/Button.jsx'
+import SettingsFold from '../SettingsView/SettingsFold.jsx'
+import PersonRow, { PeopleList } from './PersonRow.jsx'
 import SharedAppFrame from './SharedAppFrame.jsx'
+import useMenuKeys from './useMenuKeys.js'
 import './SharedApp.css'
 
 
@@ -37,6 +45,31 @@ function releaseSplash() {
   window.setTimeout(() => splash.remove(), 400)
 }
 
+const ROLES = { editor: 'Can edit', viewer: 'Can view' }
+
+// What one person may do, picked from Möbius's own menu.
+function RoleMenu({ person, onChange }) {
+  const id = `role-${useId().replace(/\W/g, '')}`
+  const [open, setOpen] = useState(false)
+  const popoverRef = useRef(null)
+  const close = useCallback(() => popoverRef.current?.hidePopover(), [])
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
+  return <>
+    <button type="button" className="shared-app__role" style={{ anchorName: `--${id}` }} popoverTarget={id} aria-haspopup="menu" aria-expanded={open} aria-label={`Role for ${person.display_name}: ${ROLES[person.role]}`}>
+      {ROLES[person.role]}<ChevronDown size={14} aria-hidden="true" />
+    </button>
+    <div ref={popoverRef} id={id} popover="auto" className="m-menu shared-app__role-menu" style={{ positionAnchor: `--${id}` }} onToggle={event => setOpen(event.newState === 'open')}>
+      <div ref={menuRef} role="menu" aria-label={`Role for ${person.display_name}`} onKeyDown={onKeyDown}>
+        {Object.entries(ROLES).map(([role, label]) => (
+          <button key={role} type="button" className="m-menu__row" role="menuitemradio" aria-checked={person.role === role} onClick={() => { close(); if (role !== person.role) onChange(role) }}>
+            <span>{label}</span>{person.role === role && <Check size={16} aria-hidden="true" />}
+          </button>
+        ))}
+      </div>
+    </div>
+  </>
+}
+
 export default function SharedApp() {
   const initialId = routeInstanceId()
   const [phase, setPhase] = useState('boot')
@@ -52,7 +85,6 @@ export default function SharedApp() {
   const [copyState, setCopyState] = useState('')
   const [notice, setNotice] = useState('')
   const [publishing, setPublishing] = useState(false)
-  const [confirmMemberId, setConfirmMemberId] = useState(null)
 
   useEffect(() => {
     if (!initialId) {
@@ -197,16 +229,12 @@ export default function SharedApp() {
     } catch (cause) { setError(cause?.message || 'Could not update this person.') }
   }
 
-  async function removeMember(memberId) {
-    if (confirmMemberId !== memberId) {
-      setConfirmMemberId(memberId)
-      return
-    }
+  async function removeMember(memberId, name) {
+    if (!(await confirmDialog({ title: `Remove ${name} from this app?`, message: 'They lose access straight away. You can invite them again later.', confirmLabel: 'Remove', tone: 'danger' }))) return
     setError('')
     try {
       const response = await api.sharedApps.removeMember(instanceId, memberId)
       if (!response.ok) throw new Error(`Remove failed (${response.status}).`)
-      setConfirmMemberId(null)
       await peopleQuery.refetch()
     } catch (cause) { setError(cause?.message || 'Could not remove this person.') }
   }
@@ -240,7 +268,7 @@ export default function SharedApp() {
   const isOwner = instance.role === 'owner'
   return <main className="shared-app" data-mobius-visual-state="settled">
     <header className="shared-app__header">
-      {isOwner && instance.project_id && <button type="button" className="shared-app__icon-button" aria-label="Back to project" onClick={() => window.location.assign(`${BASE}/shell/?project=${encodeURIComponent(instance.project_id)}`)}><ArrowLeft size={19} /></button>}
+      {isOwner && instance.project_id && <BackLink to="Project" onClick={() => window.location.assign(`${BASE}/shell/?project=${encodeURIComponent(instance.project_id)}`)} />}
       <div className="shared-app__identity"><span>Live shared app</span><h1>{instance.name}</h1></div>
       <span className="shared-app__people"><Users size={15} />{people.length || 1}</span>
       {isOwner && <Button className="shared-app__publish" aria-label={publishing ? 'Publishing…' : 'Publish latest'} disabled={publishing} onClick={publishLatest}><RefreshCw size={15} />{publishing ? 'Publishing…' : 'Publish latest'}</Button>}
@@ -250,20 +278,17 @@ export default function SharedApp() {
       <input className="m-input" value={inviteName} maxLength="128" placeholder="Collaborator name (optional)" aria-label="Collaborator name" onChange={event => setInviteName(event.target.value)} />
       <Button size="lg" onClick={createInvite}>Invite</Button>
       {invite?.join_url && <div className="shared-app__invite-link"><input className="m-input" readOnly value={invite.join_url} aria-label="App invitation link" onFocus={event => event.currentTarget.select()} /><Button size="lg" variant="outline" onClick={copyInvite}><Copy size={14} />{copyState || 'Copy'}</Button></div>}
-      <details className="shared-app__access">
-        <summary>Access · {Math.max(0, people.length - 1)} {people.length === 2 ? 'person' : 'people'}</summary>
-        {people.filter(person => person.id !== 'owner').map(person => <div key={person.id} className="shared-app__access-row">
-          <span>{person.display_name}{person.you ? ' · you' : ''}</span>
-          <select value={person.role} aria-label={`Role for ${person.display_name}`} onChange={event => changeMemberRole(person.id, event.target.value)}>
-            <option value="editor">Can edit</option><option value="viewer">Can view</option>
-          </select>
-          <Button size="sm" variant="outline" color={confirmMemberId === person.id ? 'danger' : undefined} onClick={() => removeMember(person.id)}><Trash2 size={14} />{confirmMemberId === person.id ? 'Confirm remove' : 'Remove'}</Button>
-        </div>)}
-        {(peopleQuery.data?.invites || []).map(pending => <div key={pending.id} className="shared-app__access-row">
-          <span>{pending.invitee_name || 'Invitation'} · pending</span>
-          <Button size="sm" variant="outline" onClick={() => revokeInvite(pending.id)}>Revoke</Button>
-        </div>)}
-      </details>
+      <div className="settings-list shared-app__access"><SettingsFold title={`People · ${people.length}`}>
+        <PeopleList label="People with access" bare>
+          {people.map(person => <PersonRow key={person.id} name={person.display_name} you={person.you}
+            role={person.id === 'owner' ? 'Owner' : <RoleMenu person={person} onChange={role => changeMemberRole(person.id, role)} />}
+            actions={person.id !== 'owner' && <button type="button" className="share-icon-button share-people__remove" aria-label={`Remove ${person.display_name}`} title="Remove access" onClick={() => removeMember(person.id, person.display_name)}><Trash2 size={15} /></button>} />)}
+          {(peopleQuery.data?.invites || []).map(pending => <PersonRow key={pending.id} pending
+            name={pending.invitee_name || 'Invite link'} mark={pending.invitee_name ? null : <Link2 size={14} aria-hidden="true" />}
+            line="Not joined yet" role="Pending"
+            actions={<button type="button" className="share-icon-button share-people__remove" aria-label={`Revoke invitation for ${pending.invitee_name || 'invite link'}`} title="Revoke invitation" onClick={() => revokeInvite(pending.id)}><X size={15} /></button>} />)}
+        </PeopleList>
+      </SettingsFold></div>
     </section>}
     {notice && <p className="shared-app__notice" role="status">{notice}</p>}
     {error && <p className="shared-app__error" role="alert">{error}</p>}

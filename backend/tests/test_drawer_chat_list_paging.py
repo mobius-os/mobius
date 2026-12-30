@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import event, text
 
-from app import models, schema_migrations
+from app import models
 from app import owner_input_requests as requests
 from app.chat_writer import create_chat
 from app.routes.chats import CHAT_LIST_NEXT_CURSOR_HEADER
@@ -108,8 +108,7 @@ def test_unseen_failures_on_hidden_chats_stay_out_of_the_first_read(client, auth
   # Helper chats collect unseen failures the owner never opens, so only the
   # normally shown ones are added to the first read; the value itself is
   # reported for every chat.
-  assert chat_failure_activity.drawer_unseen_chat_ids(db) == {shown}
-  assert chat_failure_activity.unseen_versions(db) == {hidden: 1, shown: 1}
+  assert chat_failure_activity.all_unseen(db) == ({hidden: 1, shown: 1}, {shown})
   assert chat_failure_activity.unseen_versions(db, [hidden]) == {hidden: 1}
   first, _ = _page(client, auth, limit=5)
   assert first == [shown]
@@ -219,14 +218,14 @@ def test_the_app_roster_stays_complete_and_unpaged(client, auth, db):
   assert CHAT_LIST_NEXT_CURSOR_HEADER not in response.headers
 
 
-def test_drawer_page_reads_only_the_covering_index(client, auth, db):
+def test_a_recents_page_is_read_in_order_from_its_own_index(client, auth, db):
+  """Sorting every chat for each page would cost more with every chat."""
   for minute in range(5):
     _chat(db, minutes=minute)
-  schema_migrations._add_chat_archive(db.get_bind())
   statements = []
 
   def capture(_conn, _cursor, statement, parameters, _context, _many):
-    if "FROM chats" in statement and "ORDER BY" in statement:
+    if "AS sort_at" in statement:
       statements.append((statement, parameters))
 
   event.listen(db.get_bind(), "before_cursor_execute", capture)
@@ -241,9 +240,10 @@ def test_drawer_page_reads_only_the_covering_index(client, auth, db):
     plan = db.connection().exec_driver_sql(
       f"EXPLAIN QUERY PLAN {statement}", parameters,
     ).fetchall()
-    assert any("COVERING INDEX ix_chats_drawer_v2" in row[-1] for row in plan), (
+    assert any("COVERING INDEX ix_chats_recents" in row[-1] for row in plan), (
       statement, plan,
     )
+    assert not any("FOR ORDER BY" in row[-1] for row in plan), (statement, plan)
 
 
 def test_every_runner_handle_writer_holds_the_lock_the_drawer_reads_under():

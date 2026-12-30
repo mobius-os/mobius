@@ -3,27 +3,13 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
+import { click, fire, mount, unmountAll } from './mountedRender.js'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
-// `?hook-shim` loads a second copy of the tray whose `react` is the hook shim,
-// so a test can collapse it the way the header tap does and render the result.
-// Server rendering never resolves a bare `react` through plugins, so the
-// import is rewritten.
-const SHIM = '/src/components/ChatView/hooks/__tests__/react-hook-shim.mjs'
-const vite = await createSsrRenderServer({
-  plugins: [{
-    name: 'queued-tray-hook-shim',
-    enforce: 'pre',
-    transform: (code, id) => (
-      id.endsWith('/QueuedMessages.jsx?hook-shim') ? code.replace("from 'react'", `from '${SHIM}'`) : null
-    ),
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: QueuedMessages } = await vite.ssrLoadModule('/src/components/ChatView/QueuedMessages.jsx')
-const { renderHook } = await vite.ssrLoadModule(SHIM)
-const { default: ShimTray } = await vite.ssrLoadModule('/src/components/ChatView/QueuedMessages.jsx?hook-shim')
 const { PrimaryAction } = await vite.ssrLoadModule('/src/components/ChatView/ChatInputBar.jsx')
 const { composerDraftPreview, composerHistoryKeyHint } = await vite.ssrLoadModule('/src/components/ChatView/ComposerHistoryStrip.jsx')
 
@@ -32,23 +18,74 @@ const items = [
   { cid: 'q2', content: 'Also update the changelog' },
 ]
 
+const markup = node => node.nodeType === 3 ? node.textContent : `<${node.tagName.toLowerCase()}${
+  [...node.attributes].map(([name, value]) => ` ${name}="${value}"`).join('')}>${
+  node.childNodes.map(markup).join('')}</${node.tagName.toLowerCase()}>`
+// Several messages start as one line; this is the tray with its list opened.
+function openedList(props) {
+  const { container } = mount(createElement(QueuedMessages, props))
+  click(container.querySelector('.queued__hdr'))
+  const html = container.childNodes.map(markup).join('')
+  unmountAll()
+  return html
+}
+
+test('several queued messages start as one line, and a second one closes the list', () => {
+  const view = mount(createElement(QueuedMessages, { items: [items[0]], turnActive: true }))
+  const rows = () => view.container.querySelectorAll('[role="listitem"]').length
+  const header = () => view.container.querySelector('.queued__hdr')
+  const show = shown => view.rerender(createElement(QueuedMessages, { items: shown, turnActive: true }))
+  assert.equal(rows(), 1, 'one message shows itself')
+  show(items)
+  assert.equal(rows(), 0)
+  assert.match(header().textContent, /2 queued/)
+  assert.equal(header().getAttribute('aria-expanded'), 'false')
+  click(header())
+  assert.equal(rows(), 2, 'a tap lists them')
+  show([...items, { cid: 'q3', content: 'And publish it' }])
+  assert.equal(rows(), 3, 'a list the owner opened stays open as more arrive')
+  show([])
+  show(items)
+  assert.equal(rows(), 0, 'the next queue starts closed again')
+  unmountAll()
+})
+
 test('the queued message open in the chat box offers Stop editing instead of the pencil', () => {
-  const html = renderToStaticMarkup(createElement(QueuedMessages, { items, inComposerCid: 'q2' }))
+  const html = openedList({ items, inComposerCid: 'q2' })
   assert.match(html, /queued__row queued__row--in-composer[^>]*>[\s\S]*Also update the changelog[\s\S]*<button[^>]*class="queued__in-composer"[^>]*>Stop editing<\/button>/)
   assert.equal(html.match(/aria-label="Edit queued message"/g)?.length, 1,
     'only the other row keeps its pencil')
 })
 
+test('a shared chat names someone else\'s queued message and offers its controls only to whoever may use them', () => {
+  const shared = [
+    { cid: 'g1', content: 'From alice', _author: { role: 'guest', handle: '@alice', member: 'm1' } },
+    { cid: 'o1', content: 'From the owner', _author: { role: 'owner', handle: '@sam', member: null } },
+  ]
+  const asBob = openedList({ items: shared, viewer: { role: 'guest', handle: '@bob' } })
+  assert.match(asBob, /class="queued__author">@alice<\/span>/)
+  assert.match(asBob, /class="queued__author">@sam<\/span>/)
+  assert.doesNotMatch(asBob, /Edit queued message|Cancel queued message/)
+  const asOwner = openedList({ items: shared })
+  assert.match(asOwner, /class="queued__author">@alice<\/span>/)
+  assert.equal(asOwner.match(/aria-label="Edit queued message"/g)?.length, 1, 'only her own row has a pencil')
+  assert.equal(asOwner.match(/aria-label="Cancel queued message"/g)?.length, 2)
+  // Only the owner sends queued rows into the running turn; a guest never does.
+  const steering = { items: shared, steerActive: true }
+  assert.equal(openedList(steering)
+    .match(/aria-label="Send this queued message now"/g)?.length, 2)
+  assert.doesNotMatch(openedList({ ...steering, viewer: { role: 'guest', handle: '@alice' } }),
+    /Send this queued message now/)
+})
+
 test('the tray never renders its own editor', () => {
-  const html = renderToStaticMarkup(createElement(QueuedMessages, { items }))
+  const html = openedList({ items })
   assert.doesNotMatch(html, /<textarea/)
   assert.equal(html.match(/aria-label="Edit queued message"/g)?.length, 2)
 })
 
 test('the row open in the chat box offers no Send now, which would skip the edit there', () => {
-  const html = renderToStaticMarkup(createElement(QueuedMessages, {
-    items, inComposerCid: 'q2', steerActive: true,
-  }))
+  const html = openedList({ items, inComposerCid: 'q2', steerActive: true })
   assert.equal(html.match(/aria-label="Send this queued message now"/g)?.length, 1,
     'only the other row can be sent now')
   assert.match(html, /queued__row--in-composer(?:(?!queued__row ).)*Stop editing/s)
@@ -82,6 +119,14 @@ test('an open queued message can be saved while a question waits or the draft up
     'a draft still waits for the question card')
   assert.match(primaryButton({ hasUploading: true }), /aria-label="Send"[^>]*disabled/,
     'a draft still waits for its uploads')
+})
+
+test('a guest is offered Stop only for a turn guests alone started', () => {
+  const stop = /aria-label="Stop"/
+  assert.match(primaryButton({ sending: true, hasInput: false }), stop)
+  assert.doesNotMatch(primaryButton({ sending: true, hasInput: false, stopOffered: false }), stop)
+  assert.doesNotMatch(primaryButton({ questionBlocked: true, stopOffered: false }), stop)
+  assert.match(primaryButton({ sending: true, hasInput: false, stopOffered: false }), /aria-label="Voice input"/)
 })
 
 test('a held queue is sent from its tray while the empty composer keeps the mic', () => {
@@ -128,26 +173,13 @@ test('screen readers learn that ↑ browses history, and how to move and leave o
 })
 
 
-test('a queued preview never cuts an emoji in half', async () => {
-  const { queuedPreview } = await import('../queuedPreview.js')
-  const text = `a${'😀'.repeat(40)}`
-  const { preview, needsTruncation } = queuedPreview(text)
-
-  assert.equal(needsTruncation, true)
-  assert.ok(preview.endsWith('😀…'), preview)
-  assert.equal(preview.isWellFormed(), true)
-})
-
-
-test('a queued preview keeps short and multi-line text readable', async () => {
+test('a queued preview is the first line of the text, and says when more follows', async () => {
   const { queuedPreview } = await import('../queuedPreview.js')
 
-  assert.deepEqual(queuedPreview('hi'), { preview: 'hi', needsTruncation: false })
-  assert.deepEqual(
-    queuedPreview('first\nsecond'),
-    { preview: 'first …', needsTruncation: true },
-  )
-  assert.equal(queuedPreview('x'.repeat(81)).preview, `${'x'.repeat(80)}…`)
+  assert.deepEqual(queuedPreview('hi'), { preview: 'hi', multiline: false })
+  assert.deepEqual(queuedPreview('first\nsecond'), { preview: 'first …', multiline: true })
+  assert.deepEqual(queuedPreview('\nfirst\n'), { preview: 'first', multiline: false }, 'blank edges are not more text')
+  assert.equal(queuedPreview('x'.repeat(300)).preview.length, 300, 'the row cuts it to its own width')
 })
 
 
@@ -192,7 +224,7 @@ test('a queued message without files shows no file label', async () => {
   assert.equal(queuedFilesLabel([]), '')
   assert.equal(queuedFilesLabel([{ name: 'one.pdf' }]), 'one.pdf')
   assert.doesNotMatch(
-    renderToStaticMarkup(createElement(QueuedMessages, { items })),
+    openedList({ items }),
     /queued__files/,
   )
 })
@@ -232,36 +264,30 @@ test('a queued edit shows the strip only after a failed save, and speaks through
     'a title that ends its own sentence gets no second period')
 })
 
-function findByClass(node, className) {
-  if (Array.isArray(node)) return node.map(child => findByClass(child, className)).find(Boolean)
-  if (!node?.props) return undefined
-  if (node.props.className === className) return node
-  return findByClass(node.props.children, className)
-}
-
 test('a collapsed tray still shows the row open in the chat box and its Stop editing', () => {
   const stops = []
-  const props = { items, inComposerCid: null, onStopEditing: fromKeyboard => stops.push(fromKeyboard) }
-  const tray = renderHook(() => ShimTray(props))
-  const html = () => renderToStaticMarkup(tray.result.current)
-  findByClass(tray.result.current, 'queued__hdr').props.onClick()
-  assert.doesNotMatch(html(), /role="listitem"/, 'collapsing hides the rows')
+  const tray = inComposerCid => createElement(QueuedMessages, {
+    items, inComposerCid, onStopEditing: fromKeyboard => stops.push(fromKeyboard),
+  })
+  const view = mount(tray(null))
+  const rows = () => view.container.querySelectorAll('[role="listitem"]')
+  const header = () => view.container.querySelector('.queued__hdr')
+  assert.equal(rows().length, 0, 'several start closed')
 
-  props.inComposerCid = 'q2'
-  tray.rerender()
-  assert.match(html(), /aria-expanded="false"/, 'the tray stays collapsed')
-  assert.match(html(), /showing only the message in the chat box/, 'and says what it still shows')
-  assert.equal(html().match(/role="listitem"/g)?.length, 1, 'only the row in the chat box')
-  assert.match(html(), /queued__row--in-composer[\s\S]*Also update the changelog[\s\S]*>Stop editing</)
-  const stop = findByClass(tray.result.current, 'queued__in-composer').props
-  stop.onClick({ detail: 1 })
-  stop.onClick({ detail: 0 })
+  view.rerender(tray('q2'))
+  assert.equal(header().getAttribute('aria-expanded'), 'false', 'the tray stays collapsed')
+  assert.match(header().textContent, /showing only the message in the chat box/, 'and says what it still shows')
+  assert.equal(rows().length, 1, 'only the row in the chat box')
+  assert.match(rows()[0].textContent, /Also update the changelog[\s\S]*Stop editing/)
+  const stop = view.container.querySelector('.queued__in-composer')
+  fire(stop, 'onClick', { detail: 1 })
+  fire(stop, 'onClick', { detail: 0 })
   assert.deepEqual(stops, [false, true],
     'reachable while collapsed; only a keyboard press asks for focus back')
 
-  props.inComposerCid = null
-  tray.rerender()
-  assert.doesNotMatch(html(), /role="listitem"/, 'the owner’s collapse holds after the edit')
+  view.rerender(tray(null))
+  assert.equal(rows().length, 0, 'it is closed again after the edit')
+  unmountAll()
 })
 
 test('while its save runs, the row says Saving… and Stop editing is disabled', () => {
@@ -281,6 +307,9 @@ test('one ordinary queued message is a single row; a wait the owner must know ab
   assert.doesNotMatch(single, /queued__hdr/)
   assert.match(single, /class="chat__sr-only">Sends after this turn: <\/span>/, 'the reason is still spoken')
   assert.match(tray({ items }), /queued__hdr[\s\S]*2 queued/)
+  const opens = openedList({ items: [{ ...items[0], attachments: [{ name: 'a.png' }] }, items[1]] })
+  assert.match(opens, /<button[^>]*class="queued__toggle"/)
+  assert.doesNotMatch(opens, /chevron/, 'neither a message that opens nor the header carries an arrow')
   assert.match(tray({ turnActive: false, online: false }), /queued__hdr[\s\S]*Will send when you reconnect/)
   assert.match(tray({ items: [{ ...items[0], held: true }] }), /queued__hdr[\s\S]*Waiting for you/)
 })

@@ -1,5 +1,5 @@
 /* @mobius/ui — the Möbius UI Kit for mini-apps.
-   `import { AppShell, AppHeader, Button, Card, ListRow, EmptyState } from '@mobius/ui'`
+   `import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } from '@mobius/ui'`
    The compiler bundles this module into every app that imports it (it is an
    alias, like `mobius-runtime`), so the frame never fetches code. Colours come
    from the live theme variables Möbius writes into the frame, so a theme
@@ -11,15 +11,17 @@ ensureStyles()
 
 export { VERSION, ensureStyles }
 export { KIT_CSS } from './styles.js'
-export { AppShell, AppHeader, PageHeader, ContentContainer, Section, Stack, Grid } from './layout.jsx'
-export { Button, IconButton } from './controls.jsx'
-export { Card, List, ListRow, AppIcon, Badge, StatusIndicator } from './content.jsx'
-export { Alert, Spinner, EmptyState, ErrorState, LoadingState } from './feedback.jsx'
+export { AppShell, AppHeader, PageHeader, ContentContainer, Section, Stack, Grid, SplitPane, Toolbar, BottomNavigation } from './layout.jsx'
+export { Button, IconButton, Field, Input, Textarea, SearchField, Select, Checkbox, RadioGroup, Radio, Switch, Slider, SegmentedControl, Tabs, Tab, TabPanel } from './controls.jsx'
+export { Card, List, ListRow, Avatar, AppIcon, Badge, StatusIndicator, Divider, Table, CodeBlock, FilePreview } from './content.jsx'
+export { Modal, BottomSheet, ConfirmDialog, Popover, DropdownMenu, ContextMenu, Tooltip } from './overlays.jsx'
+export { Toast, ToastProvider, useToast, Banner, Alert, Spinner, Skeleton, ProgressBar, EmptyState, ErrorState, LoadingState } from './feedback.jsx'
 
 /* The component list, for a catalogue and checks. */
 export const COMPONENTS = {
-  layout: ['AppShell', 'AppHeader', 'PageHeader', 'ContentContainer', 'Section', 'Stack', 'Grid'],
-  controls: ['Button', 'IconButton'],
-  content: ['Card', 'List', 'ListRow', 'AppIcon', 'Badge', 'StatusIndicator'],
-  feedback: ['Alert', 'Spinner', 'EmptyState', 'ErrorState', 'LoadingState'],
+  layout: ['AppShell', 'AppHeader', 'PageHeader', 'ContentContainer', 'Section', 'Stack', 'Grid', 'SplitPane', 'BottomNavigation', 'Toolbar'],
+  controls: ['Button', 'IconButton', 'Field', 'Input', 'Textarea', 'SearchField', 'Select', 'Checkbox', 'RadioGroup', 'Radio', 'Switch', 'Slider', 'SegmentedControl', 'Tabs'],
+  content: ['Card', 'List', 'ListRow', 'Avatar', 'AppIcon', 'Badge', 'StatusIndicator', 'Divider', 'Table', 'CodeBlock', 'FilePreview'],
+  overlays: ['Modal', 'ConfirmDialog', 'BottomSheet', 'Popover', 'DropdownMenu', 'ContextMenu', 'Tooltip'],
+  feedback: ['Toast', 'Banner', 'Alert', 'Spinner', 'Skeleton', 'ProgressBar', 'EmptyState', 'ErrorState', 'LoadingState'],
 }

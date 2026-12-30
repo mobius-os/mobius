@@ -47,11 +47,12 @@ import {
 } from '../../lib/mobiusAccount.js'
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { showsCreditsRow, walletGlance } from '../../lib/creditsWallet.js'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
 import LauncherSideSection from './LauncherSideSection.jsx'
 import useLauncherSide from './useLauncherSide.js'
 import Spinner from '../ui/Spinner.jsx'
-import { MOBIUS_LOGO_URL } from '../../lib/publicFile.js'
+import MobiusLogo from '../ui/MobiusLogo.jsx'
 import './SettingsPage.css'
 import './MobiusAccountPage.css'
 
@@ -614,7 +615,7 @@ export function MobiusModelAccess({ onSignIn = null }) {
  * The account page points to its own Credits page, with the balance on the
  * row. Figures read like the wallet headline: "£2.25 in credits available".
  */
-export function CreditsLink({ summary, onOpen }) {
+export function CreditsLink({ summary, updating = false, onOpen, forSale = canBuyCredits() }) {
   if (!onOpen || !showsCreditsRow(summary)) return null
   const glance = walletGlance(summary)
   const label = glance?.kind === 'balance'
@@ -625,16 +626,16 @@ export function CreditsLink({ summary, onOpen }) {
     <section className="settings-group" aria-labelledby="mobius-account-credits-link">
       <GroupHead id="mobius-account-credits-link" title="Credits" />
       <div className="settings-list">
-        <button type="button" className="settings-item" onClick={onOpen} aria-label={`Credits wallet${label}`}>
+        <button type="button" className="settings-item" onClick={onOpen} aria-label={`Credits wallet${label}${updating && glance ? ', updating' : ''}`}>
           <span className="settings-item__icon"><Credits width={18} height={18} aria-hidden="true" /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Credits wallet</span>
-            <span className="settings-item__sub">Buy credits, see activity and withdraw earnings</span>
+            <span className="settings-item__sub">{forSale ? 'Buy credits, see activity and withdraw earnings' : 'See activity and withdraw earnings'}</span>
           </span>
           {(glance?.kind === 'balance' || glance?.kind === 'owed') && (
             <span className={`mobius-account__balance${glance.kind === 'owed' ? ' mobius-account__balance--owed' : ''}`} aria-hidden="true">
               <span className="mobius-account__balance-figure">{glance.figure}</span>
-              <span className="mobius-account__balance-unit">{glance.kind === 'owed' ? 'owed in credits' : 'in credits'}</span>
+              <span className="mobius-account__balance-unit">{updating ? 'updating…' : glance.kind === 'owed' ? 'owed in credits' : 'in credits'}</span>
             </span>
           )}
           {glance?.kind === 'unconnected' && (
@@ -844,7 +845,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
   return (
     <div className="mobius-account__deployment">
       <div className={`settings-item${environment ? ' mobius-account__row--tagged' : ''}`}>
-        <span className="settings-item__icon mobius-account__deploy-mark"><img src={MOBIUS_LOGO_URL} alt="" /></span>
+        <span className="settings-item__icon mobius-account__deploy-mark"><MobiusLogo alt="" /></span>
         <span className="settings-item__body">
           <span className="settings-item__title">{name}</span>
           <span className="settings-item__sub">
@@ -1203,9 +1204,10 @@ function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard 
  * hidden. The parent owns the page header (see useMobiusAccountSummary).
  * `onOpenCredits` opens the owner's Credits page; its row sits between Profile
  * and Möbius models and does not depend on the account, so it shows in every state.
- * `creditsSummary` is the wallet summary the Credits page shares (useWallet).
+ * `creditsSummary` is the wallet summary the Credits page shares (useWallet),
+ * the last one read while `creditsUpdating`.
  */
-export default function MobiusAccountPage({ active = true, creditsSummary = null, onOpenCredits = null, onOpenModels = null }) {
+export default function MobiusAccountPage({ active = true, creditsSummary = null, creditsUpdating = false, onOpenCredits = null, onOpenModels = null }) {
   const queryClient = useQueryClient()
   const identityQuery = mobiusAccountQueries.identity.useQuery()
   const identity = identityQuery.data
@@ -1242,7 +1244,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
         <div className="mobius-account" aria-busy="true">
           <span className="mobius-account__sr-only" role="status">Loading your Möbius account…</span>
           <section className="settings-group"><SkeletonList rows={3} /></section>
-          <CreditsLink summary={creditsSummary} onOpen={onOpenCredits} />
+          <CreditsLink summary={creditsSummary} updating={creditsUpdating} onOpen={onOpenCredits} />
         </div>
       )
     }
@@ -1252,7 +1254,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
           <GroupHead id="mobius-account-error" title="We couldn’t check your account" desc="This Möbius is still working. Your account details will appear once it can reach the account service." />
           <ErrorMessage error={identityQuery.error} onRetry={() => identityQuery.refetch()} />
         </section>
-        <CreditsLink summary={creditsSummary} onOpen={onOpenCredits} />
+        <CreditsLink summary={creditsSummary} updating={creditsUpdating} onOpen={onOpenCredits} />
         <ModelsLink onOpenModels={onOpenModels} />
       </div>
     )
@@ -1284,7 +1286,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
 
       {mode === 'signed_out' && <SignInSection onSignedIn={signedIn} reconnecting={intent === 'signin-again'} />}
       {editable && <ProfileSection identity={identity} />}
-      <CreditsLink summary={creditsSummary} onOpen={onOpenCredits} />
+      <CreditsLink summary={creditsSummary} updating={creditsUpdating} onOpen={onOpenCredits} />
       <ModelsLink onOpenModels={onOpenModels} />
       <DeploymentsSection
         identity={identity}

@@ -1639,7 +1639,7 @@ def test_old_transport_is_rejected_but_keeps_the_update_path(client, auth):
   )
 
   assert response.status_code == 426
-  assert "Update it in Connect" in response.json()["detail"]
+  assert "Update it in Settings › Devices" in response.json()["detail"]
   public = client.get("/api/connect/hosts", headers=auth).json()["hosts"][0]
   assert public["online"] is False
   assert public["runner_protocol"] == 3
@@ -1698,7 +1698,7 @@ async def test_current_stream_rotates_without_losing_running_command(
     connect_routes.ExecBody(
       cmd="printf rotating", timeout=30, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   assert (await first.queue.get())["request_id"] == request_id
   connect_routes._mark_command_started(pairing["id"], request_id)
@@ -1764,7 +1764,7 @@ async def test_reconnect_keeps_one_command_and_returns_its_result(client, auth):
     connect_routes.ExecBody(
       cmd="printf durable", timeout=30, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await first.queue.get()
   assert event["request_id"] == request_id
@@ -1791,7 +1791,7 @@ async def test_reconnect_keeps_one_command_and_returns_its_result(client, auth):
     connect_routes.ExecBody(
       cmd="printf durable", timeout=30, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   )
   assert retry == response
   with pytest.raises(connect_routes.HTTPException) as reused:
@@ -1800,7 +1800,7 @@ async def test_reconnect_keeps_one_command_and_returns_its_result(client, auth):
       connect_routes.ExecBody(
         cmd="different work", timeout=30, request_id=request_id,
       ),
-      _owner=object(),
+      sender=connect_routes.CommandSender(),
     )
   assert reused.value.status_code == 409
   assert "different command" in reused.value.detail
@@ -1818,7 +1818,7 @@ async def test_exec_correlates_the_runner_result(client, auth):
     connect_routes.ExecBody(
       cmd="printf ready", cwd="/tmp", timeout=7, request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
   assert event["type"] == "exec"
@@ -1865,7 +1865,7 @@ async def test_protocol_four_carries_a_literal_script_separately(
       timeout=7,
       request_id=request_id,
     ),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
 
@@ -1954,7 +1954,7 @@ async def test_offline_cancel_is_delivered_when_current_runner_reconnects(
   connect_routes._persist_commands(pairing["id"])
 
   response = await connect_routes.cancel_host_command(
-    pairing["id"], request_id, _owner=object(),
+    pairing["id"], request_id, sender=connect_routes.CommandSender(),
   )
   assert response["state"] == "canceling"
   channel = connect_routes._Channel()
@@ -1977,7 +1977,7 @@ async def test_exec_caps_large_output_and_reports_runner_timeout(client, auth):
   request = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="large command", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
   connect_routes._mark_command_started(pairing["id"], request_id)
@@ -2024,14 +2024,14 @@ async def test_busy_host_rejects_work_instead_of_queueing_it(client, auth):
   first = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="first", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
 
   blocked = await connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="must not queue", request_id="d" * 16),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   )
   assert blocked.status_code == 409
   assert b"busy" in blocked.body and b"host_busy" in blocked.body
@@ -2057,13 +2057,13 @@ async def test_cancel_keeps_host_busy_until_runner_confirms_exit(client, auth):
   running = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="long task", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
   connect_routes._mark_command_started(pairing["id"], request_id)
 
   canceled = await connect_routes.cancel_host_command(
-    pairing["id"], request_id, _owner=object(),
+    pairing["id"], request_id, sender=connect_routes.CommandSender(),
   )
   assert canceled["state"] == "canceling"
   assert await asyncio.wait_for(channel.queue.get(), timeout=1) == {
@@ -2136,7 +2136,7 @@ async def test_unacknowledged_dispatch_expires_and_sends_cancel(
   request = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="must expire", request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   dispatched = await asyncio.wait_for(channel.queue.get(), timeout=1)
   # The deliberately tiny deadline may pass while a busy test worker resumes
@@ -2167,12 +2167,12 @@ async def test_cancel_before_start_finishes_canceled_at_once(client, auth, strea
   caller = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="never starts", request_id=request_id, stream=stream),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   assert (await asyncio.wait_for(channel.queue.get(), timeout=1))["type"] == "exec"
 
   canceled = await connect_routes.cancel_host_command(
-    pairing["id"], request_id, _owner=object(),
+    pairing["id"], request_id, sender=connect_routes.CommandSender(),
   )
 
   assert canceled["state"] == "finished"
@@ -2209,14 +2209,14 @@ async def test_removing_a_host_answers_every_waiting_caller(client, auth):
   running = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="long task", request_id=running_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
   connect_routes._mark_command_started(pairing["id"], running_id)
   starting = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(cmd="not yet started", request_id=starting_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   await asyncio.wait_for(channel.queue.get(), timeout=1)
 
@@ -3526,7 +3526,7 @@ async def test_large_script_crosses_admission_and_executes_through_runner_stdin(
   request = asyncio.create_task(connect_routes.exec_on_host(
     pairing["id"],
     connect_routes.ExecBody(script=script, shell="bash", timeout=10, request_id=request_id),
-    _owner=object(),
+    sender=connect_routes.CommandSender(),
   ))
   event = await asyncio.wait_for(channel.queue.get(), timeout=1)
   assert event["script"] == script

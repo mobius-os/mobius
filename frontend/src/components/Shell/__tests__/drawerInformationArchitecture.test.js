@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
-import { abandonStaleMouseRowDrag, endRowDragSession, mouseRowMoveIntent, rowReleaseVelocity, workspaceOwnsMouseRowGesture } from '../../Drawer/DrawerAppsStrip.jsx'
+import { abandonStaleMouseRowDrag, endRowDragSession, mouseRowMoveIntent, rowReleaseVelocity, workspaceOwnsMouseRowGesture } from '../../ui/useIconStripScroll.js'
 
 import {
   appTileLabel,
@@ -47,7 +47,7 @@ test('mounted Apps tile admits ordinary and keyboard clicks but not a chord rele
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
           + '\nexport { DrawerAppTile }\n'
       }
-      if (id.endsWith('/useItemMenuGestures.js')) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+      if (/\/(useItemMenuGestures|heldTouchPan)\.js$/.test(id)) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
     },
   }] })
   t.after(() => vite.close())
@@ -245,6 +245,40 @@ test('an ordinary waiting chat keeps its usual Pinned or Recents place', () => {
   assert.deepEqual(result.recents.map(row => row.item.id), ['recent'])
 })
 
+test('a shared chat lists under Shared instead of Chats, newest activity first', () => {
+  const plain = { id: 'plain', has_messages: true, activity_at: '2026-12-20T09:00:00' }
+  const olderShared = { id: 'older-shared', has_messages: true, shared: true, activity_at: '2026-12-19T09:00:00' }
+  const newerShared = { id: 'newer-shared', has_messages: true, shared: true, activity_at: '2026-12-21T09:00:00' }
+
+  const result = buildDrawerSections([plain, olderShared, newerShared], [], [])
+
+  assert.deepEqual(result.recents.map(row => row.item.id), ['plain'])
+  assert.deepEqual(result.shared.map(row => row.item.id), ['newer-shared', 'older-shared'])
+})
+
+test('archiving wins over sharing and a pinned shared chat stays pinned', () => {
+  const archivedShared = {
+    id: 'archived-shared', has_messages: true, shared: true, archived_at: '2026-12-20T08:00:00',
+  }
+  const pinnedShared = {
+    id: 'pinned-shared', has_messages: true, shared: true, pinned_at: '2026-12-01T08:00:00',
+  }
+
+  const result = buildDrawerSections([archivedShared, pinnedShared], [], [])
+
+  assert.deepEqual(result.shared, [])
+  assert.deepEqual(result.recents, [])
+  assert.deepEqual(result.archived.map(row => row.item.id), ['archived-shared'])
+  assert.deepEqual(result.pinned.map(row => row.item.id), ['pinned-shared'])
+})
+
+test('a chat whose sharing stopped returns to Chats', () => {
+  const row = { id: 'was-shared', has_messages: true, shared: false }
+  const result = buildDrawerSections([row], [], [])
+  assert.deepEqual(result.recents.map(entry => entry.item.id), ['was-shared'])
+  assert.deepEqual(result.shared, [])
+})
+
 test('an empty archive is an empty Archived section', () => {
   const result = buildDrawerSections([{ id: 'a', has_messages: true }], [], [])
   assert.deepEqual(result.archived, [])
@@ -433,7 +467,7 @@ test('mounted Apps row owns a cancelled non-pannable drag until release, but not
   const vite = await createSsrRenderServer({ plugins: [{
     name: 'apps-row-cancel-hooks', enforce: 'pre',
     transform(code, id) {
-      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx') || id.endsWith('/ui/useIconStripScroll.js')) {
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
       }
     },
@@ -535,7 +569,7 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
     name: 'apps-strip-test-hooks', enforce: 'pre',
     transform(code, id) {
       // The strip's shared tooltip hook lives in ui/IconStrip.jsx.
-      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx') || id.endsWith('/ui/useIconStripScroll.js')) {
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
       }
     },
@@ -651,7 +685,7 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
     name: 'apps-wheel-hooks', enforce: 'pre',
     transform(code, id) {
       // The strip's shared tooltip hook lives in ui/IconStrip.jsx.
-      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx') || id.endsWith('/ui/useIconStripScroll.js')) {
         return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
       }
     },
@@ -699,7 +733,10 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
   // installs its native wheel handler (the hook shim does not mount DOM refs).
   const toggle = () => children().find(child => child?.props?.className === 'icon-strip__header')
     .props.children.find(child => typeof child?.props?.onToggle === 'function')
+  const isExpanded = () => toggle().props.expanded
+  row.scrollLeft = 0
   toggle().props.onToggle()
+  assert.equal(isExpanded(), true, 'a row already at its start expands at once')
   toggle().props.onToggle()
   assert.equal(typeof rowListeners.get('wheel'), 'function')
   const wheel = (deltaY, extra = {}) => {
@@ -712,6 +749,21 @@ test('mounted Apps wheel handler reverses pending travel at either edge and hand
     frames.clear()
     pending.forEach(callback => callback(now))
   }
+  // Expanding a scrolled row rolls it back first, so nothing jumps.
+  row.scrollLeft = 200
+  toggle().props.onToggle()
+  assert.equal(isExpanded(), false, 'a scrolled row does not expand in place')
+  flush(performance.now() + 100)
+  assert.ok(row.scrollLeft > 0 && row.scrollLeft < 200, 'it rolls back over several frames')
+  assert.equal(wheel(120), true, 'leftover wheel momentum cannot strand the roll')
+  assert.equal(isExpanded(), false)
+  flush(performance.now() + 1000)
+  assert.equal(row.scrollLeft, 0)
+  assert.equal(isExpanded(), true, 'it expands once the first icon is back')
+  assert.equal(frames.size, 0)
+  toggle().props.onToggle()
+  assert.equal(isExpanded(), false)
+
   row.scrollLeft = 0
   assert.equal(wheel(-120), false, 'at the start, outward wheel without pending travel is native')
   assert.equal(wheel(120), true, 'inward notch at the start is owned')

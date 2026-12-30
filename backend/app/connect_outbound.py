@@ -121,7 +121,7 @@ def parse_pairing_command(command: str) -> tuple[str, str]:
   match = _COMMAND_RE.fullmatch(str(command or ""))
   if match is None:
     raise OutboundConnectError(
-      "Paste the complete command from the other person’s Connect app.",
+      "Paste the complete command from the other person’s Settings › Devices.",
     )
   try:
     base_url = connect_runner._validated_base_url(match.group("base"))

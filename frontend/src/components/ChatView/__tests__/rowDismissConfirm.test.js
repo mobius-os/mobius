@@ -79,6 +79,7 @@ test('a queued message goes only on the second tap, and only the one tapped twic
     items: [{ cid: 'q1', content: 'Check the dark theme' }, { cid: 'q2', content: 'Update the changelog' }],
     onCancel: cid => cancelled.push(cid),
   }))
+  click(view.container.querySelector('.queued__hdr'))
   const [first, second] = view.container.querySelectorAll('.queued__cancel')
   click(first)
   assert.deepEqual(cancelled, [], 'one tap only arms it')

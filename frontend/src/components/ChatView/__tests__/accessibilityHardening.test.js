@@ -11,7 +11,6 @@ test('InstallSheet uses the shared modal focus contract', () => {
   assert.match(source, /ref=\{cardRef\}/)
   assert.match(hook, /event\.key === 'Escape'/)
   assert.match(hook, /event\.key !== 'Tab'/)
-  assert.match(hook, /element\.inert = true/)
   assert.match(hook, /previouslyFocused\?\.focus/)
   assert.match(hook, /bodyScrollLockCount/)
   assert.match(hook, /closeOnEscapeRef\.current/)
@@ -71,9 +70,8 @@ test('Chat Changes is a modeless panel whose outside press reaches its destinati
   const changes = read('../ChatDiffViewer.jsx')
   const css = read('../ChatWork.css')
   const focus = read('../../../hooks/useDialogFocus.js')
-  const outsideDismiss = read('../../../hooks/useContextMenuOutsideDismiss.js')
 
-  assert.match(changes, /useContextMenuOutsideDismiss\(\{[\s\S]*?menuRef: dialogRef,[\s\S]*?onDismiss: dismissFromOutside/)
+  assert.match(changes, /useContextMenuOutsideDismiss\(\{[\s\S]*?menuRef: dialogRef,[\s\S]*?onDismiss: dismissFromOutside,\s+modeless: true/)
   assert.match(changes, /restoreFocusGuardRef\.current = false[\s\S]*?onClose\?\.\(\)/,
     'the destination keeps focus when its press dismisses Changes')
   assert.match(changes, /shouldRestoreFocus = useCallback\([\s\S]*?restoreFocusGuardRef\.current !== false/)
@@ -81,9 +79,7 @@ test('Chat Changes is a modeless panel whose outside press reaches its destinati
   assert.doesNotMatch(changes, /aria-modal="true"/)
   assert.match(css, /\.chat-work__overlay\s*\{[\s\S]*?pointer-events:\s*none/)
   assert.match(css, /\.chat-work\s*\{[\s\S]*?pointer-events:\s*auto/)
-  assert.match(outsideDismiss, /document\.addEventListener\('pointerdown', dismissFromOutsidePointer, true\)/)
   assert.match(focus, /if \(modal\) return dialogSiblingElements\(container\)/)
-  assert.match(focus, /blocked\.elements\.forEach\(holdInert\)/)
   assert.match(focus, /event\.key !== 'Tab' \|\| !modal/)
   assert.doesNotMatch(changes, /elementFromPoint|dispatchEvent|\.click\(\)/,
     'outside activation must remain the browser’s real pointer sequence, not a replayed synthetic click')

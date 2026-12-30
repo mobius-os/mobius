@@ -119,16 +119,12 @@ def test_a_small_body_needs_no_login_to_be_read_by_the_route():
   assert _cap("POST", "/api/chats/c1/messages", None, declared=2048) == limits.BodyLimit(64 * MIB)
 
 
-def test_a_host_token_only_needs_to_be_present_for_connect_output():
-  assert _cap("POST", "/api/connect/result", "Bearer any-host-token") == limits.BodyLimit(64 * MIB)
-  assert _cap("POST", "/api/connect/result", None).signed_out
-
-
 def test_raw_body_routes_and_public_services_do_not_ask_for_a_login():
   # They read their own body after login (or serve anonymous visitors), with
   # their own cap; the limit here is only the outer ceiling.
   assert _cap("POST", "/api/app-services/notes/x", None) == limits.BodyLimit(64 * MIB)
   assert _cap("PUT", "/api/storage/apps/7/a.bin", None) == limits.BodyLimit(64 * MIB)
+  assert _cap("POST", "/api/connect/result", "Bearer any-host-token") == limits.BodyLimit(64 * MIB)
 
 
 @pytest.mark.parametrize(
@@ -184,7 +180,9 @@ def test_no_limit_rule_exceeds_the_global_ceiling():
 
 # --- the table matches the app, in both directions ---------------------------
 
-_HIDDEN_FROM_OPENAPI = {r"^/api/model-relay/"}
+# The shared-chat relay's upload is one suffix of its catch-all ``{path}``
+# route, which OpenAPI shows only as ``/api/chat-invites/x1/x1/x1``.
+_HIDDEN_FROM_OPENAPI = {r"^/api/model-relay/", r"^/api/chat-invites/[^/]+/[^/]+/chats/[^/]+/uploads$"}
 
 
 def _concrete(path: str) -> str:
@@ -236,6 +234,19 @@ def _declared_size(schema: dict, components: dict, seen: frozenset = frozenset()
     fields = [_declared_size(s, components, seen) for s in (schema.get("properties") or {}).values()]
     branches.append(sum(max(size, _BYTES_PER_UNBOUNDED_FIELD) for size in fields))
   return max(branches, default=0)
+
+
+def test_no_route_parses_a_big_body_before_its_login():
+  """A path whose big limit needs no login must read its own body: FastAPI
+  parses a declared one before the route can check who is calling."""
+  parsed_for_anyone = [
+    f"{method.upper()} {path}"
+    for path, operations in fastapi_app.openapi()["paths"].items()
+    for method, operation in operations.items()
+    if operation.get("requestBody")
+    and _cap(method.upper(), _concrete(path), "Bearer made-up").max_bytes > limits.DEFAULT_BODY_BYTES
+  ]
+  assert parsed_for_anyone == []
 
 
 def test_no_route_schema_declares_a_body_bigger_than_its_path_may_send():
