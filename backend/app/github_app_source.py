@@ -33,8 +33,18 @@ GITHUB_API = "https://api.github.com"
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 
 
-def github_api_client(token: str, *, timeout: float = 30) -> httpx.AsyncClient:
-  """A client for the GitHub REST API signed in as the owner; never redirects."""
+def github_api_client(
+  token: str, *, timeout: float = 30, before_write: Callable[[], None] | None = None,
+) -> httpx.AsyncClient:
+  """A client for the GitHub REST API signed in as the owner; never redirects.
+
+  ``before_write`` runs right before each request that can change GitHub;
+  what it raises stops that request.
+  """
+  async def ask(request: httpx.Request) -> None:
+    if before_write is not None and request.method != "GET":
+      before_write()
+
   return httpx.AsyncClient(
     base_url=GITHUB_API,
     headers={
@@ -44,6 +54,7 @@ def github_api_client(token: str, *, timeout: float = 30) -> httpx.AsyncClient:
     },
     follow_redirects=False,
     timeout=timeout,
+    event_hooks={"request": [ask]},
   )
 
 

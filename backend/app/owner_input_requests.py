@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 import logging
 
-from sqlalchemy import and_, event, func, or_, select
+from sqlalchemy import and_, event, exists, func, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
@@ -733,9 +733,9 @@ def owner_record(
   Restart now press drawn on the record that shows it
   (`project_restart_records`).
 
-  ``site`` is the reply it is drawn at (`owner_block_run_id`; None is the end
-  of the conversation) and ``unanswered`` the rest of the block then, kept
-  as its trace (`owner_unanswered`). ``rows`` are the requests it settles:
+  ``site`` is the latest finished reply then (`owner_block_run_id`; None is
+  the end of the conversation) and ``unanswered`` the rest of the block then
+  (`owner_unanswered`). ``rows`` are the requests it settles:
   their Goal and source when they share one. ``into`` is the message that
   carries it (an answer's continuation the route built, or a projected one),
   whose own fields are kept; otherwise a new one is made with ``reason``.
@@ -763,7 +763,7 @@ def owner_record(
 
 
 def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRequest) -> None:
-  """Keep a shown request's non-owner closure as a durable, safe trace."""
+  """Keep a shown request's non-owner closure as a durable, safe record."""
   if row.shown_revision is None:
     return
   from app import transcript_rows
@@ -1005,7 +1005,7 @@ def stage_platform_withdrawn(
   db: Session, chat_id: str, row: models.OwnerInputRequest, reason: str,
 ) -> bool:
   """Withdraw an open request the platform can no longer offer as asked, in
-  the caller's transaction, with its reason and a durable unanswered trace.
+  the caller's transaction, with its reason and a durable unanswered record.
 
   Conditional, like an owner's answer: one the owner committed since the
   caller read it stays answered. False when it was no longer open.
@@ -1319,17 +1319,49 @@ def settled_since_last_turn(db: Session, chat_id: str) -> list[dict[str, Any]]:
   How the agent learns what the owner answered, and that a
   request it asked was withdrawn by the platform: the rows, not the
   continuation's prose, are the record. A request is reported until a turn
-  that started after it closed completes, newest last, at most
-  SETTLED_SHOWN of them.
+  that started after it closed, or that its answer joined
+  (`stage_answers_joined`), completes, newest last, at most SETTLED_SHOWN of
+  them.
   """
   query = _agent_requests(db, chat_id).filter(models.OwnerInputRequest.status != "open")
   since = _last_completed_turn_start(db, chat_id)
   if since is not None:
     query = query.filter(models.OwnerInputRequest.updated_at > since)
+  # An answer that joined a running turn closed after that turn started, but
+  # the turn that completed had it.
+  joined = models.OwnerInputRequest.answer_json["joined_run_id"].as_string()
+  query = query.filter(or_(joined.is_(None), ~exists().where(
+    models.ChatRun.id == joined, models.ChatRun.status == "completed",
+  )))
   rows = query.order_by(
     models.OwnerInputRequest.updated_at.desc(), models.OwnerInputRequest.id.desc(),
   ).limit(SETTLED_SHOWN).all()
   return [_settled_report(row) for row in reversed(rows)]
+
+
+def goal_joined_answers_resume(
+  db: Session, run: models.ChatRun, message: dict[str, Any],
+) -> tuple[bool, models.ChatGoal | None]:
+  """Whether these answers may join the running turn, and the open Goal that
+  turn takes on with them.
+
+  Answers resume the Goal that asked. A turn outside any Goal takes it on,
+  exactly as the turn the answers would have started; a turn working on
+  another Goal never does, so they start their own once it ends.
+  """
+  goal = db.get(models.ChatGoal, message["goal_id"]) if message.get("goal_id") else None
+  if goal is None or goal.chat_id != run.chat_id or goal.status != "open" or goal.id == run.goal_id:
+    return True, None
+  return run.goal_id is None, goal
+
+
+def stage_answers_joined(db: Session, run: models.ChatRun, message: dict[str, Any]) -> None:
+  """Record, in the cut's transaction, that this turn received these answers,
+  so no later turn is told of them again (`settled_since_last_turn`)."""
+  for answer in message.get("owner_answers") or []:
+    row = db.get(models.OwnerInputRequest, (answer.get("asked") or {}).get("id") or "")
+    if row is not None and row.chat_id == run.chat_id and row.status == "answered":
+      row.answer_json = {**(row.answer_json or {}), "joined_run_id": run.id}
 
 
 def list_snapshot(db: Session, chat_id: str) -> dict[str, Any]:
@@ -1900,9 +1932,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   entry: dict[str, Any] = {
     "id": row.id, "key": row.key, "kind": kind, "revision": row.revision,
     **({"muted": True} if is_muted(row) else {}),
-    # The run that asked owns the question's one trace mark. A row from before
-    # creators were recorded has none; its view falls back to the record's
-    # site.
+    # The run that asked. A row from before creators were recorded has none.
     **({"asking_run_id": row.created_by_run_id} if row.created_by_run_id else {}),
   }
   if kind == SECRET:

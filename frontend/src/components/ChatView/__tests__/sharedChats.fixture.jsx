@@ -45,12 +45,12 @@ const chat = (id, title, offset, extra = {}) => ({
   running: false, has_messages: true, provider: 'claude', model: null, agent_settings_json: { model: 'test-model' }, ...extra,
 })
 const chats = [
-  chat('trip', 'Weekend in Lisbon', 60000, { shared: true }),
+  chat('trip', 'Weekend in Lisbon', 60000, { shared: true, shared_with: ['@alice', '@bob'] }),
   chat('notes', 'Meeting notes', 120000),
-  chat('budget', 'Household budget', 180000, { shared: true }),
-  chat('garden', 'Garden plan', 240000, { shared: true, pinned_at: iso(900000) }),
+  chat('budget', 'Household budget', 180000, { shared: true, shared_with: [] }),
+  chat('garden', 'Garden plan', 240000, { shared: true, shared_with: ['@alice'], pinned_at: iso(900000) }),
   chat('reading', 'Reading list', 300000),
-  chat('old', 'Old tax questions', 400000, { shared: true, archived_at: iso(100000) }),
+  chat('old', 'Old tax questions', 400000, { shared: true, shared_with: ['@dana'], archived_at: iso(100000) }),
 ]
 if (params.has('many')) {
   for (let i = 1; i <= 60; i += 1) chats.push(chat(`many-${i}`, `Everyday chat ${i}`, i * 7200000))
@@ -58,7 +58,7 @@ if (params.has('many')) {
 const received = params.has('received')
   ? {
       invitations: [{ id: 'i-1', from_handle: '@dana', chat_title: 'Kitchen plans' }],
-      shared_with_me: [{ id: 'i-2', chat_id: 'far', from_handle: '@alice', chat_title: 'Book club' }],
+      shared_with_me: [{ id: 'i-2', chat_id: 'far', from_handle: '@alice', chat_title: 'Book club', activity_at: iso(200000) }],
     }
   : { invitations: [], shared_with_me: [] }
 const owner = { role: 'owner', handle: '@sam', member: null }
@@ -123,7 +123,7 @@ const detail = id => ({
   run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: null, handoff: null,
   ...(live && id === 'trip' ? { running: true, run_id: 'a4', run_status: 'running', active_assistant_message_id: 'a4' } : {}),
   // A shared chat's queue holds the owner's next message and a guest's.
-  pending_messages: id === 'trip' && !card && !live && !unwritten ? [
+  pending_messages: id === 'trip' && !card && !live && !unwritten && !params.has('sending') ? [
     { role: 'user', cid: 'q-owner', ts: now - 2000, content: 'Then book the guesthouse.', _author: owner },
     { role: 'user', cid: 'q-alice', ts: now - 1000, content: 'And find a fado bar for Friday.', _author: alice },
   ] : [],
@@ -150,6 +150,7 @@ const share = {
 let linkTurns = 1
 const sheet = () => ({ chat_id: 'trip', ...share, listed_as_shared: share.people.length > 0 || share.link.on })
 window.shareCalls = []
+window.invitesDown = params.has('invites-down')
 
 function serveShares(path, method, body) {
   if (path === '/api/chat-shares/trip' && method === 'GET') return json(sheet())
@@ -233,7 +234,7 @@ function serveGrant(path, headers) {
 }
 // What the frame of a shared chat says once it can take its grant.
 window.frameReady = () => {
-  const frame = document.querySelector('.chat-guest__frame iframe')
+  const frame = document.querySelector('.chat-guest__frame iframe, .received-chat__frame iframe')
   window.dispatchEvent(new MessageEvent('message', {
     data: { type: 'moebius:chat-embed:bootstrap-ready' }, origin: location.origin, source: frame.contentWindow,
   }))
@@ -251,9 +252,29 @@ window.fetch = async (input, options = {}) => {
 
 async function serve(path, method, body) {
   if (path === '/api/events/system') return system.open()
+  // The chat's own Möbius has not answered the message yet.
+  if (params.has('sending') && path === '/api/chats/trip/messages') return new Promise(() => {})
   if (path === '/api/chats') return json(chats)
-  if (path === '/api/chat-invites') return json(received)
+  if (path === '/api/chat-invites') return window.invitesDown ? json({ detail: 'Off' }, 500) : json(received)
+  if (path === '/api/chat-invites/i-2' && method === 'DELETE') {
+    received.shared_with_me = []
+    return new Response(null, { status: 204 })
+  }
+  if (path === '/api/chat-invites/i-2/open' && window.hostDown) return json({ detail: "Couldn't reach @alice's Möbius. Try again soon." }, 502)
   if (path === '/api/chat-invites/i-2/open') return json({ detail: 'Your access to this chat has ended. Ask @alice to invite you again.' }, 410)
+  // @alice publishes a picture; everyone else shows their initial.
+  if (/\/(people|handles)\/alice\/picture$/.test(path)) {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 64, height: 64 })
+    const paint = canvas.getContext('2d')
+    paint.fillStyle = '#c86b4a'
+    paint.fillRect(0, 0, 64, 64)
+    paint.fillStyle = '#f3d9b8'
+    paint.arc(32, 28, 13, 0, 7)
+    paint.ellipse(32, 62, 24, 18, 0, 0, 7)
+    paint.fill()
+    return new Response(await new Promise(done => canvas.toBlob(done)), { headers: { 'content-type': 'image/png' } })
+  }
+  if (path.endsWith('/picture')) return json({ detail: 'No picture.' }, 404)
   let match = path.match(/^\/api\/chats\/([^/]+)$/)
   if (match) return transcripts[match[1]] ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
   match = path.match(/^\/api\/chats\/([^/]+)\/runtime$/)

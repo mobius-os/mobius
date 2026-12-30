@@ -29,7 +29,7 @@ export function shouldAutoRevealActiveChat({
 }) {
   return !!open
     && !!persistent
-    && activeView === 'chat'
+    && (activeView === 'chat' || activeView === 'remote-chat')
     && activeChatId != null
 }
 

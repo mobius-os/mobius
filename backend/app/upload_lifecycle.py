@@ -62,6 +62,14 @@ def guest_view(entries: list[dict] | None, member_id: str) -> list[dict]:
   ]
 
 
+def file_unavailable(name) -> HTTPException:
+  """The refusal of a message or answer naming a file the chat no longer has."""
+  label = name if isinstance(name, str) and name else "An attached file"
+  return HTTPException(409, detail={
+    "code": "file_unavailable", "message": f"{label} is no longer available. Remove it and attach it again.",
+  })
+
+
 def guest_attachments(chat, attachments: list | None, member_id: str) -> list[dict] | None:
   """A guest's attachments rebuilt from the uploads they made themselves
   (name, size, type), never as sent: anything else is refused (409)."""
@@ -74,8 +82,7 @@ def guest_attachments(chat, attachments: list | None, member_id: str) -> list[di
     name = attachment.get("name") if isinstance(attachment, dict) else None
     entry = mine.get(name) if isinstance(name, str) else None
     if entry is None or upload_file(chat.id, name) is None:
-      raise HTTPException(409, detail=f"{name if isinstance(name, str) and name else 'An attached file'} "
-                                      "is not available. Attach it again.")
+      raise file_unavailable(name)
     rebuilt.setdefault(name, {key: entry[key] for key in ("name", "size", "mime_type") if key in entry})
   return list(rebuilt.values())
 

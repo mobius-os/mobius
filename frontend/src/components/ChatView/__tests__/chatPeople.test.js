@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chatPeople, messageAuthorship, queuedAuthorship, samePerson } from '../chatPeople.js'
+import { authorMark, chatPeople, messageAuthorship, queuedAuthorship, samePerson } from '../chatPeople.js'
 import { otherPeople, peopleLineText } from '../peopleLine.js'
 import { ownerMessageBatch } from '../chatRuntimeState.js'
 
@@ -21,9 +21,9 @@ test('a chat names authors once anyone but the owner has written', () => {
 })
 
 test('the owner sees their own messages on the right and a guest’s on the left', () => {
-  assert.deepEqual(messageAuthorship(owner('x')), { own: true, label: '@sam' })
-  assert.deepEqual(messageAuthorship(plain('x'), undefined, '@sam'), { own: true, label: '@sam' })
-  assert.deepEqual(messageAuthorship(guest('x')), { own: false, label: '@alice' })
+  assert.deepEqual(messageAuthorship(owner('x')), { own: true, handle: '', label: '' })
+  assert.deepEqual(messageAuthorship(plain('x'), undefined, '@sam'), { own: true, handle: '', label: '' })
+  assert.deepEqual(messageAuthorship(guest('x')), { own: false, handle: '@alice', label: '' })
 })
 
 test('a guest sees their own messages on the right and everyone else’s on the left', () => {
@@ -31,7 +31,17 @@ test('a guest sees their own messages on the right and everyone else’s on the 
   assert.equal(messageAuthorship(guest('x'), viewer).own, true)
   assert.equal(messageAuthorship(guest('x', '@bob'), viewer).own, false)
   assert.equal(messageAuthorship(owner('x'), viewer).own, false)
-  assert.equal(messageAuthorship(plain('x'), viewer, '@sam').own, false)
+  assert.deepEqual(messageAuthorship(plain('x'), viewer, '@sam'), { own: false, handle: '@sam', label: '' })
+})
+
+test('a message still on its way is already the viewer’s own', () => {
+  const alice = { role: 'guest', handle: '@Alice' }
+  const sending = { ...plain('x'), ...authorMark(alice) }
+  assert.deepEqual(messageAuthorship(sending, alice, '@sam'), { own: true, handle: '', label: '' })
+  assert.equal(samePerson(sending, guest('x')), true)
+  assert.equal(samePerson(sending, plain('the owner’s')), false)
+  assert.equal(queuedAuthorship(sending, alice).mayEdit, true)
+  assert.deepEqual(authorMark(), {})
 })
 
 test('a guest whose handle is unknown never claims another person’s message', () => {
@@ -46,8 +56,8 @@ test('a message nobody in the chat wrote names its sender, never the owner', () 
     [{ _agent_input: true }, 'Another agent'],
   ]) {
     const sent = { ...plain('x'), ...mark }
-    assert.deepEqual(messageAuthorship(sent, undefined, '@sam'), { own: false, label })
-    assert.deepEqual(messageAuthorship(sent, alice, '@sam'), { own: false, label })
+    assert.deepEqual(messageAuthorship(sent, undefined, '@sam'), { own: false, handle: '', label })
+    assert.deepEqual(messageAuthorship(sent, alice, '@sam'), { own: false, handle: '', label })
     assert.equal(samePerson(sent, owner('y')), false)
     assert.equal(samePerson(sent, sent), true)
     // In the queue it is not a guest's to change. The owner keeps both.
@@ -86,8 +96,8 @@ test('a queued row offers its changes only to whoever may make them', () => {
   assert.deepEqual(queuedAuthorship(owner('hi')), { label: '', mayEdit: true, mayCancel: true })
 })
 
-test('a guest sees the owner named above her rows written before sharing', () => {
+test('a guest sees the owner’s picture by her rows written before sharing', () => {
   // ChatView passes the session's owner handle when no stamped owner row names her.
   assert.deepEqual(messageAuthorship(plain('from before'), { role: 'guest', handle: '@alice' }, '@sam'),
-    { own: false, label: '@sam' })
+    { own: false, handle: '@sam', label: '' })
 })

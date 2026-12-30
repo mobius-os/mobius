@@ -43,6 +43,7 @@ export default function DrawerItemActionMenu({
   onInstall,
   onShare,
   onDelete,
+  onLeave,
   onDeleteData,
   // Project chats: `{ label, onClick }` in Archive's place (Share with
   // project, Stop sharing). An action without its handler is left out.
@@ -372,7 +373,7 @@ export default function DrawerItemActionMenu({
               {extras.length > 0 && <div className="drawer__item-action-separator" role="separator" />}
               <ExtraRows extras={extras} className="drawer__item-action-item drawer__item-action-item--icon"
                 onChoose={extra => run(() => onOpenExtra(extra), { restoreFocus: false })} />
-              {(shareAction || onArchive || onDelete) && <div className="drawer__item-action-separator" role="separator" />}
+              {(shareAction || onArchive || onDelete || onLeave) && <div className="drawer__item-action-separator" role="separator" />}
               {shareAction && (
                 <button
                   type="button"
@@ -402,6 +403,16 @@ export default function DrawerItemActionMenu({
                   onClick={handleDeleteAction}
                 >
                   Delete
+                </button>
+              )}
+              {onLeave && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="drawer__item-action-item drawer__item-action-item--danger"
+                  onClick={() => run(onLeave, { restoreFocus: false })}
+                >
+                  Leave
                 </button>
               )}
               {itemKind === 'app' && (

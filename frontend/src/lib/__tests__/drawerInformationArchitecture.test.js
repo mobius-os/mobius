@@ -55,6 +55,23 @@ test('ordinary chat order follows owner activity rather than generic row updates
   )
 })
 
+test('a chat someone else shared lists among Chats by when the owner last wrote there', () => {
+  const sections = buildDrawerSections([
+    { id: 'newer', has_messages: true, activity_at: '2026-07-29T09:00:00Z' },
+    { id: 'older', has_messages: true, activity_at: '2026-07-27T09:00:00Z' },
+    { id: 'mine-shared', has_messages: true, shared: true, activity_at: '2026-07-30T09:00:00Z' },
+  ], [], [
+    { id: 'received:quiet', name: 'Quiet', activity_at: '2026-07-01T09:00:00Z' },
+    { id: 'received:trip', name: 'Trip', activity_at: '2026-07-28T09:00:00Z' },
+  ])
+
+  assert.deepEqual(sections.recents.map(entry => [entry.kind, entry.item.id]), [
+    ['chat', 'newer'], ['remote-chat', 'received:trip'], ['chat', 'older'], ['remote-chat', 'received:quiet'],
+  ])
+  assert.deepEqual(sections.received.map(entry => entry.item.id), ['received:trip', 'received:quiet'])
+  assert.deepEqual(sections.shared.map(entry => entry.item.id), ['mine-shared'])
+})
+
 test('app opens outrank bundle updates without changing catalogue order', () => {
   const sections = buildDrawerSections([], [
     {

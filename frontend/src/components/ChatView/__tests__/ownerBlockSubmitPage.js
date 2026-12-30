@@ -7,17 +7,15 @@ import assert from 'node:assert/strict'
 import { settled } from './ownerMountHarness.js'
 
 export const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1280, height: 900 }, false]]
-// The owner's phone and desktop sizes for the fold contract.
-export const FOLD_SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
+// The owner's phone and desktop sizes.
+export const OWNER_SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 
 /** `openAndAnswer(page, query, options)` for `shell`: open the chat at its bottom and
  * answer the block (every entry, or only the approval). `follow` first scrolls up and
  * back down, so the reader follows the bottom as one who read the question there does. */
 export function submitPages(shell) {
-  return async function openAndAnswer(page, query, { every, follow = false, requireScroll = true, clock = false }) {
+  return async function openAndAnswer(page, query, { every, follow = false, requireScroll = true }) {
     page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-    // The page's clock, for a test that runs out the 30-second grace.
-    if (clock) await page.clock.install()
     await page.goto(`${shell.origin}/shell/?chat=asks&${query}`)
     await page.waitForSelector('.owner-requests-row .qcard__submit', { timeout: 60000 })
     // The open settles (scroll restoration, the stream-open reconcile).
@@ -57,8 +55,8 @@ export function submitPages(shell) {
   }
 }
 
-// The frame Submit folded the unanswered entries in (r-tone is one of them).
-export const foldFrame = frames => frames.findIndex(frame => !frame.toneVisible)
+// The frame the answers became their record in (r-publish is one of them): Submit's press.
+export const pressFrame = frames => frames.findIndex(frame => frame.record)
 // Every frame from `from` (inclusive) to `to` (exclusive) has one value of `key`.
 export const stillFrom = (frames, key, from, to = frames.length) => {
   const values = [...new Set(frames.slice(from, to).map(frame => frame[key]))]
@@ -68,4 +66,12 @@ export const stillFrom = (frames, key, from, to = frames.length) => {
   assert.deepEqual(values, [frames[from][key]], `${key} stays still from frame ${from}: ${runs}`)
 }
 
-export const describeFrames = frames => frames.map(frame => `${frame.top}${frame.footer ? 'F' : ''}${frame.thinking ? 'T' : ''}${frame.text ? 'X' : ''}`).join(' ')
+export const describeFrames = frames => frames.map(frame => `${frame.publishTop}/${frame.openTop}/${frame.scrollTop}/${frame.bottomGap}/${frame.mode}${frame.arrow ? 'A' : ''}${frame.record ? 'R' : ''}${frame.toneMark ? 'M' : ''}${frame.footer ? 'F' : ''}${frame.thinking ? 'T' : ''}${frame.text ? 'X' : ''}`)
+  .reduce((runs, item) => (runs.at(-1)?.[0] === item ? (runs.at(-1)[1] += 1, runs) : [...runs, [item, 1]]), []).map(([item, n]) => `${item}x${n}`).join(' ')
+
+/** Whether the running reply's latest words are above the message box. */
+export const replyInView = page => page.evaluate(() => {
+  const reply = [...document.querySelectorAll('.chat__reply')].findLast(node => node.textContent.includes('Publishing the notes now'))
+  const foot = [...document.querySelectorAll('.chat__foot')].find(node => node.offsetParent)
+  return !!reply && reply.getBoundingClientRect().bottom <= foot.getBoundingClientRect().top + 2
+})

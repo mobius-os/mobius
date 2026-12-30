@@ -1,11 +1,13 @@
-/* The small line above a shared chat naming who else is in it. For the owner
-   it opens the sharing sheet; a guest sees the same names, read only. */
+/* The small line above a shared chat with the pictures of who else is in it.
+   For the owner it opens the sharing sheet, which names them; a guest sees the
+   same pictures, read only. */
 import { useQuery } from '@tanstack/react-query'
 import { Members } from '@openai/apps-sdk-ui/components/Icon'
 import { jsonOrThrow } from '../../api/client.js'
 import { chatShares } from '../../api/chatSharing.js'
 import { chatShareKey } from '../ChatShare/chatShareKey.js'
-import { otherPeople, peopleLineText } from './peopleLine.js'
+import { PeoplePictures } from '../ui/PersonPicture.jsx'
+import { otherPeople, peopleLineText, uniquePeople } from './peopleLine.js'
 import './SharedChatPeopleLine.css'
 
 export default function SharedChatPeopleLine({ chatId, shared, people, viewer, onOpen }) {
@@ -18,11 +20,17 @@ export default function SharedChatPeopleLine({ chatId, shared, people, viewer, o
     staleTime: 30_000,
   })
   const invited = (sheet.data?.people || []).map(person => person.handle)
-  const names = peopleLineText(otherPeople([...people.handles, ...invited], viewer, people.ownerHandle))
+  const others = uniquePeople(otherPeople(
+    [...(viewer?.ownerHandle ? [viewer.ownerHandle] : []), ...people.handles, ...invited], viewer, people.ownerHandle,
+  ))
+  const names = peopleLineText(others)
   const text = names || (sheet.data?.link?.on ? 'Public link is on' : 'Shared')
   const content = <>
-    <Members className="chat__people-icon" width={16} height={16} aria-hidden="true" />
-    <span className="chat__people-text">{text}</span>
+    {/* The people's pictures say it is shared; without any, the symbol and words do. */}
+    {others.length ? <PeoplePictures people={others} chatId={chatId} /> : <>
+      <Members className="chat__people-icon" width={16} height={16} aria-hidden="true" />
+      <span className="chat__people-text">{text}</span>
+    </>}
   </>
   return (
     <div className="chat__people">

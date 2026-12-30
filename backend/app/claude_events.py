@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -75,12 +76,14 @@ class NativeContinuationTracker:
   plain in-flight set is empty at that boundary and makes the runner reap the
   CLI one result too early. Remember that ordering and defer exactly that next
   result; tasks already observed across a result need no extra deferral because
-  their eventual result is the parent continuation itself. A root assistant
-  message after completion proves the parent already reacted and closes the
+  their eventual result is the parent continuation itself, unless they settle
+  while the parent is busy with something else. A root assistant message whose
+  request began after completion proves the parent already reacted and closes the
   provisional deferral.
 
   Ordinary background shells can run forever, so they never own turn
-  completion here.
+  completion here. Work a person's message moved to the background does: the
+  agent was waiting for it, and ending the turn would stop it.
 
   A resumed session can also report a task its previous CLI process started
   and never settled (the process was stopped mid-task, for example by a
@@ -95,6 +98,14 @@ class NativeContinuationTracker:
   _started_tasks: set[str] = field(default_factory=set)
   _finished_tasks: set[str] = field(default_factory=set)
   _inherited_notification: bool = False
+  _task_by_tool: dict[str, str] = field(default_factory=dict)
+  _moved_tools: set[str] = field(default_factory=set)
+  # Whether Claude is working, as against idle after a result, and whether a
+  # task settled after its latest model request, which so knows nothing of it.
+  # Without reported requests every later message counts as having read it.
+  _busy: bool = True
+  _requests_reported: bool = False
+  _settled_since_request: bool = False
 
   @property
   def helpers_running(self) -> bool:
@@ -113,8 +124,18 @@ class NativeContinuationTracker:
     if not task_id:
       return
     self._started_tasks.add(task_id)
-    if task_type in DEFERRING_TASK_TYPES:
+    if tool_use_id:
+      self._task_by_tool[tool_use_id] = task_id
+    if task_type in DEFERRING_TASK_TYPES or tool_use_id in self._moved_tools:
       self._active_tasks.add(task_id)
+
+  def keep_moved_work(self, tool_use_ids: Iterable[str]) -> None:
+    """Hold the turn for running tools a message is moving to the background."""
+    for tool_use_id in tool_use_ids:
+      self._moved_tools.add(tool_use_id)
+      task_id = self._task_by_tool.get(tool_use_id)
+      if task_id and task_id not in self._finished_tasks:
+        self._active_tasks.add(task_id)
 
   @property
   def left_tasks_running(self) -> bool:
@@ -133,9 +154,15 @@ class NativeContinuationTracker:
     if not task_id or task_id not in self._active_tasks:
       return
     self._active_tasks.discard(task_id)
-    if task_id not in self._tasks_seen_at_result:
+    if self._busy or task_id not in self._tasks_seen_at_result:
       self._settled_before_result = True
+      self._settled_since_request = self._requests_reported
     self._tasks_seen_at_result.discard(task_id)
+
+  def request_started(self) -> None:
+    """A model request begins; it carries every completion so far."""
+    self._busy = self._requests_reported = True
+    self._settled_since_request = False
 
   def root_continuation_observed(self) -> None:
     """Mark a pre-result completion as already consumed by its parent.
@@ -143,9 +170,11 @@ class NativeContinuationTracker:
     Task bookkeeping alone cannot distinguish a completion that will wake a
     parent after the next result from one the parent has already synthesized.
     A later root AssistantMessage is that missing boundary signal: its result
-    closes the continuation instead of opening another one.
+    closes the continuation instead of opening another one. A message whose
+    request was already out when the task settled proves nothing.
     """
-    self._settled_before_result = False
+    if not self._settled_since_request:
+      self._settled_before_result = False
 
   def is_inherited_notification_result(
     self, num_turns: int | None, is_error: bool,
@@ -163,6 +192,7 @@ class NativeContinuationTracker:
 
   def observe_result(self) -> bool:
     """Record one result; return whether it is not yet the run boundary."""
+    self._busy = self._settled_since_request = False
     if self._active_tasks:
       self._tasks_seen_at_result.update(self._active_tasks)
       # This result also covers any task that settled just before it. Other
@@ -520,6 +550,11 @@ def dispatch_sdk_message(
     return current_session_id, None
 
   if isinstance(sdk_msg, SystemMessage):
+    if (
+      native_work is not None and sdk_msg.subtype == "status"
+      and (sdk_msg.data or {}).get("status") == "requesting"
+    ):
+      native_work.request_started()
     if isinstance(sdk_msg, TaskStartedMessage):
       # tool_use_id ties this sub-task back to the parent turn's tool call that
       # spawned it, so an observer can nest task events under their tool block.

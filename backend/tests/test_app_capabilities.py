@@ -795,7 +795,7 @@ def test_runtime_capability_rejects_unknown_name_version_and_limits():
     ({"media.microphone.capture": {"version": 2}}, "requires version 1"),
     ({
       "media.microphone.capture": {
-        "version": 1, "limits": {"max_duration_ms": 60_001},
+        "version": 1, "limits": {"max_duration_ms": 4 * 60 * 60_000 + 1},
       },
     }, "must be between"),
   ):

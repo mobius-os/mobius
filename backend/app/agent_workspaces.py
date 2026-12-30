@@ -71,7 +71,7 @@ import os
 import shutil
 import subprocess
 import weakref
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -99,6 +99,9 @@ SHARING_RULE = 4
 # folders, the eight files in ``meta`` before its agent starts, and what Git
 # writes in a fresh clone (for a member's, also where its history begins).
 _RECORD_FILES = 17
+# What an empty Git folder with its first commit takes, at most: Git's sample
+# hooks and settings, its folders, and the commit's own records.
+_NEW_GIT_BLOCKS = 40
 
 
 def workspaces_root() -> Path:
@@ -669,7 +672,6 @@ def _seed(ws: Workspace) -> None:
   ws.meta.mkdir(parents=True, exist_ok=True)
   if has_git:
     _clone(ws, ws.folder)
-    _match_index(ws)
   else:
     ws.folder.mkdir(parents=True, exist_ok=True)
   large = {}
@@ -684,6 +686,8 @@ def _seed(ws: Workspace) -> None:
         large[path] = {"copy": _evidence(os.stat(target, follow_symlinks=False))}
         if _evidence(os.stat(source, follow_symlinks=False)) == _evidence(copied_from):
           large[path]["project"] = _evidence(copied_from)  # unchanged while it was copied
+  if has_git:
+    _match_index(ws)
   bases, executable = _agree_bases(ws)
   _write_bases(ws, bases)
   _write_executable(ws, executable, bases)
@@ -698,9 +702,10 @@ def _git(*args: str, check: bool = True, timeout: int = 300) -> int:
 
 def _clone(ws: Workspace, folder: Path) -> None:
   """The copy's own Git in ``folder``, nothing checked out. A member's agent
-  gets the current branch's commits since the member joined (at least the
-  latest one, which holds the files as they stand): older commits and other
-  branches can hold what was taken out before anyone was invited. Git ends the
+  gets the current branch's commits since the member joined: older commits and
+  other branches can hold what was taken out before anyone was invited, and so
+  can the latest one while no other was made since. Without any, their copy's
+  history starts with the files as they stand (``_match_index``). Git ends the
   history at a merge that brings in an older commit, so commits made since then
   but before such a merge are left out too."""
   if ws.joined_at is None:
@@ -717,13 +722,25 @@ def _clone(ws: Workspace, folder: Path) -> None:
   recent = ["clone", "--quiet", "--no-local", "--no-checkout", "--single-branch", "--no-tags"]
   since = f"--shallow-since={ws.joined_at:%Y-%m-%dT%H:%M:%S}Z"
   if _git(*recent, since, str(source), str(folder), check=False):  # no commit since
-    _git(*recent, "--depth=1", str(source), str(folder))
+    _, on_branch, branch = (source / "HEAD").read_text().strip().partition("ref: refs/heads/")
+    _git("init", "--quiet", "-b", branch if on_branch else "main", str(folder))
   shutil.rmtree(source, ignore_errors=True)
   _write_meta_json(ws, "git.json", {"bytes": agent_folders.disk_bytes(folder)})
 
 
-def _match_index(ws: Workspace) -> None:
-  _git("-C", str(ws.folder), "reset", "--quiet", check=False, timeout=120)
+def _match_index(ws: Workspace, published: Iterable[str] = (".",)) -> None:
+  """The copy's index as its last commit has it. A member's copy without one
+  gets its first here, of the ``published`` files as they stand in it."""
+  git = ("-C", str(ws.folder))
+  if ws.joined_at is None or not _git(*git, "rev-parse", "--quiet", "--verify", "HEAD", check=False):
+    _git(*git, "reset", "--quiet", check=False, timeout=120)
+    return
+  paths = "\0".join(path for path in published if (ws.folder / path).exists())
+  subprocess.run(["git", "--literal-pathspecs", *git, "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                 input=os.fsencode(paths), capture_output=True, timeout=300)
+  _git(*git, "-c", "user.name=Möbius", "-c", "user.email=owner@mobius.local", "-c", "commit.gpgSign=false",
+       "commit", "--quiet", "--allow-empty", "--message", "The project when this copy was made", check=False)
+  _write_meta_json(ws, "git.json", {"bytes": agent_folders.disk_bytes(ws.folder / ".git")})
 
 
 def _forget_older_history(ws: Workspace) -> None:
@@ -741,10 +758,10 @@ def _forget_older_history(ws: Workspace) -> None:
   if fresh.exists():
     os.rename(fresh / ".git", held)
     shutil.rmtree(fresh, ignore_errors=True)
-    _match_index(ws)
+    _match_index(ws, _read_bases(ws))
   # Only this changed: under which sharing rule its files were judged stays as
   # it was, so what an earlier rule kept private is still recognised.
-  storage_io.atomic_write(_identity_path(ws), json.dumps({**_recorded(ws), "since_joined": True}), mode=0o600)
+  storage_io.atomic_write(_identity_path(ws), json.dumps({**_recorded(ws), "own_start": True}), mode=0o600)
 
 
 def _evidence(info: os.stat_result) -> list[int]:
@@ -928,7 +945,7 @@ def _to_make_ready(ws: Workspace) -> Callable[[Workspace], None] | None:
   """What the copy still needs before an agent may work in it, if anything."""
   if _needs_seeding(ws):
     return _make_copy
-  if ws.joined_at is not None and not _recorded(ws).get("since_joined"):
+  if ws.joined_at is not None and not _recorded(ws).get("own_start"):
     return _forget_older_history
   return None
 
@@ -940,18 +957,44 @@ def _counted(project_id: str) -> project_scan.RevisionCache:
   return project_scan.RevisionCache()
 
 
+def _git_bytes(ws: Workspace, sizes: dict[str, int]) -> int:
+  """At most what the copy's own Git takes (``_clone``) with files of these
+  sizes in it: no more than the project's, except in a member's copy whose
+  history starts with the files as they stand (``_match_index``)."""
+  whole = _tree_bytes(ws.root / ".git")
+  if ws.joined_at is None or not whole:
+    return whole
+  folders = {parent for path in sizes for parent in Path(path).parents}
+  names = sum(len(os.fsencode(path)) + 80 for path in sizes)
+  first_commit = (
+    # Each file compressed, which can make it slightly larger.
+    sum(storage_io.on_volume(size + size // 1000 + 64) for size in sizes.values())
+    # Every folder's list of names, and the index of them all.
+    + len(folders) * storage_io.BLOCK_BYTES + 2 * storage_io.on_volume(names)
+    # Git spreads what it stores over up to 256 folders.
+    + min(len(sizes) + len(folders) + 1, 256) * storage_io.BLOCK_BYTES
+    + _NEW_GIT_BLOCKS * storage_io.BLOCK_BYTES
+  )
+  return max(whole, first_commit)
+
+
 def bytes_to_copy(chat_id: str) -> int:
-  """At most what the chat's next run puts on the volume to make its own copy
-  before its agent starts (``_seed``): the files and Git history copied, the
-  versions of them this project does not keep yet, and what the copy records
-  about them. A member's copy gets less history than is counted (``_clone``).
-  0 when the chat has its copy already or needs none. Turn admission
+  """At most what the chat's next run puts on the volume before its agent
+  starts. To make its own copy (``_seed``): the files and Git history copied,
+  the versions of them this project does not keep yet, and what the copy
+  records about them. To put a member's older copy right
+  (``_forget_older_history``): its new Git. 0 when the copy is ready or none is
+  needed. Turn admission
   holds it to the same free-space line as every other turn
   (``agent_admission``), so starting, retrying and Continue anyway all get
   one answer."""
   ws = _workspace_for(chat_id)
-  if ws is None or not _needs_seeding(ws):
+  to_make_ready = _to_make_ready(ws) if ws is not None else None
+  if to_make_ready is None:
     return 0
+  if to_make_ready is _forget_older_history:
+    held = {path: _stat_file(ws.folder, path) for path in _read_bases(ws)}
+    return _git_bytes(ws, {path: info.st_size for path, info in held.items() if info is not None})
   rules = project_scan.IgnoreRules.for_root(ws.root)
   sizes = _seed_files(ws.root, rules)
   kept = _scan_published(ws.root, rules, _counted(ws.project_id)).files
@@ -960,7 +1003,7 @@ def bytes_to_copy(chat_id: str) -> int:
   return (
     sum(storage_io.on_volume(size) for size in sizes.values())
     + len(folders) * storage_io.BLOCK_BYTES
-    + _tree_bytes(ws.root / ".git")
+    + _git_bytes(ws, sizes)
     + project_versions.keeping_bytes(
       ws.project_id, {revision: sizes[path] for path, revision in kept.items() if path in sizes})
     + storage_io.on_volume(records) + _RECORD_FILES * storage_io.BLOCK_BYTES
@@ -1017,8 +1060,8 @@ def _recorded_project(ws: Workspace) -> str | None:
 def _write_identity(ws: Workspace) -> None:
   storage_io.atomic_write(_identity_path(ws), json.dumps({
     "project_id": ws.project_id, "sharing_rule": SHARING_RULE,
-    # Its Git holds only commits since the member joined (``_clone``).
-    "since_joined": ws.joined_at is not None,
+    # Its Git holds nothing from before the member joined (``_clone``).
+    "own_start": ws.joined_at is not None,
   }), mode=0o600)
 
 

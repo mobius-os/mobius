@@ -17,7 +17,7 @@ import { CHAT_EMBED_SHIM, chatEmbedDriver, fakeDocument, mediaRule } from './cha
 
 const vite = await createSsrRenderServer({ plugins: [shimHooksFor(CHAT_EMBED_SHIM)] })
 const openChatEmbed = await chatEmbedDriver(vite)
-const { DESKTOP, PROJECT_CHAT_EMBED_ID } = await vite.ssrLoadModule('/src/lib/chatEmbed.js')
+const { DESKTOP, PROJECT_CHAT_EMBED_ID, RECEIVED_CHAT_EMBED_ID, isShellChatInstance } = await vite.ssrLoadModule('/src/lib/chatEmbed.js')
 after(() => vite.close())
 
 test('the frame’s 1024px rules follow the window’s decision, in place, and go back on stop', () => {
@@ -132,7 +132,17 @@ async function mountRuntimeChat(appId, { wide }) {
   }
 }
 
-test('only a project’s chat is told the window’s decision, and keeps hearing it', async () => {
+test('a chat shared with the owner is told the window’s decision too', async () => {
+  const received = await mountRuntimeChat(RECEIVED_CHAT_EMBED_ID, { wide: true })
+  try {
+    assert.equal(received.posted[0].desktop, true)
+    // The frame reads the same id from its own copy of the rule.
+    assert.equal(isShellChatInstance(received.handle.instanceId), true)
+    assert.equal(isShellChatInstance('chat-guest:1:1700000000000'), false)
+  } finally { received.close() }
+})
+
+test('an app’s chat is never told the window’s decision; a project’s is told it, and keeps hearing it', async () => {
   const project = await mountRuntimeChat(PROJECT_CHAT_EMBED_ID, { wide: true })
   try {
     const [init] = project.posted

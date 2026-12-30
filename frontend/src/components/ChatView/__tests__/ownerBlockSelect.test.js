@@ -6,8 +6,6 @@
 // (ownerBlockQuiet.fixture.jsx), in the dark theme.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
 
 const shell = await mountedShell(url => (url.includes('chat=asks') ? 'ownerBlockSubmit.fixture.jsx' : 'ownerBlockQuiet.fixture.jsx'), 'the mounted selection test')
@@ -232,58 +230,3 @@ test('a hovered answer reads bolder without moving (desktop)', { skip }, async (
     }
   })
 })
-
-// The line a block leaves for questions asked at a reply but not shown there:
-// its prompts read in the UI font, grey and on one line, inside the tool row
-// (whose "Asked a question" header this does not restyle).
-for (const [device, viewport, mobile] of SIZES) {
-  test(`a question trace reads in the UI font (${device})`, { skip }, async () => {
-    await withPage({ viewport, mobile, scale: mobile ? 3 : 1, query: 'chat=asks&oldMark=1' }, async page => {
-      const trace = page.locator('.owner-requests-row--aside').first()
-      await trace.waitFor()
-      const toggle = trace.locator('button.chat__tool-header')
-      const list = trace.locator('.owner-requests__trace-list')
-      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
-      assert.equal(await list.isVisible(), false)
-      await toggle.click()
-      await list.waitFor({ state: 'visible' })
-      // Captured first, so a build without the change still leaves its picture.
-      if (process.env.QA_SHOTS_DIR) {
-        await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
-        await trace.evaluate(node => {
-          const scroller = node.closest('.chat__scroll')
-          scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }))
-          scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 160
-        })
-        await page.mouse.move(0, 0)
-        await settled(page)
-        await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${process.env.QA_SHOTS_PREFIX || 'trace'}-${device}.png`) })
-      }
-      const facts = await trace.evaluate(row => {
-        const item = row.querySelector('.owner-requests__trace-list li')
-        const style = getComputedStyle(item)
-        const root = getComputedStyle(document.documentElement)
-        return {
-          text: item.textContent, family: style.fontFamily, size: style.fontSize, color: style.color,
-          whiteSpace: style.whiteSpace, overflow: style.textOverflow,
-          font: root.getPropertyValue('--font').trim(), mono: root.getPropertyValue('--mono').trim(),
-          muted: getComputedStyle(row).getPropertyValue('--muted').trim(),
-        }
-      })
-      assert.match(facts.text, /Who is the audience\?/)
-      const family = value => value.replaceAll("'", '"').replace(/\s*,\s*/g, ',')
-      assert.equal(family(facts.family), family(facts.font), 'the prompts use the UI font, not the tool font')
-      assert.notEqual(family(facts.family), family(facts.mono))
-      // The context's reading size: 14px, 13px at desktop density.
-      assert.equal(facts.size, mobile ? '14px' : '13px')
-      assert.equal(facts.whiteSpace, 'nowrap')
-      assert.equal(facts.overflow, 'ellipsis')
-      const muted = await page.evaluate(value => { const probe = document.createElement('i'); probe.style.color = value; document.body.append(probe); const rgb = getComputedStyle(probe).color; probe.remove(); return rgb }, facts.muted)
-      assert.equal(facts.color, muted, 'the prompts are grey')
-      await toggle.press('Enter')
-      await list.waitFor({ state: 'hidden' })
-      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
-      assert.equal(await block(page).isVisible(), true, 'the open requests remain actionable')
-    })
-  })
-}

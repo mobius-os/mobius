@@ -441,6 +441,14 @@ def describe_schedule(cron: Any) -> str:
   return f"on the schedule \u201c{text}\u201d"
 
 
+def _duration_text(milliseconds: float) -> str:
+  # Exact, in the largest unit that fits whole: rounding would hide part of a raised limit.
+  for size, unit in ((3_600_000, "hours"), (60_000, "minutes")):
+    if milliseconds >= 2 * size and milliseconds % size == 0:
+      return f"{milliseconds // size:g} {unit}"
+  return f"{milliseconds / 1000:.10g} seconds"
+
+
 def _runtime_text(capability: str, declaration: dict[str, Any]) -> str:
   """A runtime capability's wording with its reviewed limits and reason, so
   raising a limit changes what the owner reads."""
@@ -448,7 +456,7 @@ def _runtime_text(capability: str, declaration: dict[str, Any]) -> str:
   duration = limits.pop("max_duration_ms", None)
   text = str(declaration.get("description") or capability)
   if isinstance(duration, (int, float)) and not isinstance(duration, bool):
-    text = f"{text.rstrip('.')} for up to {round(duration / 1000, 1):g} seconds per request."
+    text = f"{text.rstrip('.')} for up to {_duration_text(duration)} per request."
   origins = declaration.get("origins")
   if isinstance(origins, list) and origins:
     text += " Sites: " + ", ".join(

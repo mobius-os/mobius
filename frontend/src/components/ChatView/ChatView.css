@@ -202,6 +202,11 @@
 
 /* ── Scroll area ───────────────────────────────────── */
 
+/* The row above a shared chat naming who is in it (SharedChatPeopleLine.jsx).
+   Its height is kept here, so the conversation below never moves when the
+   line's own code arrives. */
+.chat__people { flex: 0 0 auto; height: 36px; background: var(--bg); }
+
 .chat__scroll {
   flex: 1;
   width: calc(100% + 32px);
@@ -480,9 +485,9 @@
 .chat__msg:focus { outline: none; }
 
 .chat__msg--user { align-items: flex-end; }
-/* A shared chat with more than one person: each person's message names its
-   author above the bubble, and someone else's sits on the left in an outlined
-   bubble (the reply side), so it never reads as one's own. */
+/* A shared chat with more than one person: someone else's message sits on the
+   left in an outlined bubble (the reply side) beside their picture, so it
+   never reads as one's own. A sender without a picture is named above it. */
 .chat__author {
   max-width: min(85%, 75ch);
   overflow: hidden;
@@ -494,6 +499,8 @@
   white-space: nowrap;
 }
 .chat__msg--user.chat__msg--others { align-items: flex-start; }
+.chat__msg--pictured { position: relative; padding-left: 36px; }
+.chat__author-picture { --person-size: 28px; position: absolute; left: 0; bottom: 0; }
 .chat__msg--others .chat__text--user {
   border-radius: 18px 18px 18px 5px;
   background: transparent;
@@ -579,6 +586,8 @@
   pointer-events: none;
   transition: opacity 0.15s ease, visibility 0s linear 0.15s;
 }
+/* Someone else's message sits on the left, and so does its row. */
+.chat__msg--pictured > .chat__msg-meta { align-self: flex-start; }
 /* Each complete answer's footer is its own line under its last reply, not
    an overlay in the conversation gap: it keeps its space while the agent
    works, so settling fills that line instead of adding one (collapsed
@@ -5983,7 +5992,10 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex: 1;
   min-width: 0;
 }
-/* Someone else's queued message in a shared chat names them first. */
+/* Someone else's queued message in a shared chat starts with their picture,
+   or names a sender who has none. */
+.queued__summary:has(.queued__author-picture) { display: flex; gap: 6px; align-items: center; }
+.queued__author-picture { --person-size: 18px; }
 .queued__summary:has(.queued__author) {
   display: flex;
   gap: 6px;
@@ -5998,7 +6010,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.queued__summary:has(.queued__author) .queued__text { flex: 1; min-width: 0; }
+.queued__summary:has(.queued__author, .queued__author-picture) .queued__text { flex: 1; min-width: 0; }
 /* A steered message's row has the text alone (SteerSending). */
 .queued--sending .queued__text { flex: 1; min-width: 0; }
 
