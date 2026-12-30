@@ -616,6 +616,11 @@ def latest_number(released: list[str]) -> tuple[int, ...]:
     return max(filter(None, map(version_number, released)), default=(0, 0, 0))
 
 
+def is_newer(repo: str, version: str) -> bool:
+    """Whether owners on Stable would see this version as a step up."""
+    return version_number(version) > latest_number(released_versions(repo))
+
+
 def branched_versions() -> set[str]:
     """The versions that have a release branch on GitHub, merged or not."""
     refs = git("ls-remote", "origin", "refs/heads/release/*").splitlines()
@@ -660,7 +665,7 @@ def open_release(repo: str) -> dict | None:
     if not found:
         return None
     version = version_branch(repo, found[0])
-    if remote_tag_commit(version) or version_number(version) <= latest_number(released_versions(repo)):
+    if remote_tag_commit(version) or not is_newer(repo, version):
         raise Refused(
             f"#{found[0]['number']} is open for {version}, which is already tagged or not newer than the last "
             "release. Close it, then run this again."
@@ -713,7 +718,17 @@ def require_nothing_only_on_stable(commit: str) -> None:
     on. A fix made only on stable would be lost in it, so it goes to main first.
     """
     merged = run("git", "merge-tree", "--write-tree", "origin/stable", commit, check=False)
-    if merged.returncode != 0 or merged.stdout.split()[0] != git("rev-parse", f"{commit}^{{tree}}"):
+    if merged.returncode == 1:
+        # Git cannot tell a fix that main lacks from one that main has and changed again.
+        raise Refused(
+            "Stable and main changed the same lines, so check by hand that main has every fix of stable. "
+            f"`git cherry -v {commit} origin/stable` marks the ones it surely has with a minus; look at the others, "
+            "and bring a missing one to main first. When main has them all, make a branch from stable, run "
+            "`git merge -X theirs <commit>` on it with main's newest commit of those fixes, and merge the branch into "
+            "stable. That releases nothing. Then run this again."
+        )
+    merged.check_returncode()
+    if merged.stdout.split()[0] != git("rev-parse", f"{commit}^{{tree}}"):
         raise Refused("Stable has changes that main lacks. Bring them to main first, so that this release keeps them.")
 
 
@@ -790,6 +805,8 @@ def propose(repo: str, version: str, commit: str) -> None:
     pull = open_release(repo)
     if pull is not None and pull["head"]["ref"] != branch:
         raise Refused(f"#{pull['number']} was opened meanwhile. Merge or close it first, then run this again.")
+    if not is_newer(repo, version):
+        raise Refused(f"A release as new as {version} was made meanwhile. Run this again for the next version.")
     # Written before anything is created, so a failure here leaves nothing behind.
     title, body = f"Stable release {version}", pull_body(repo, version, commit, owner_text((pull or {}).get("body")))
     if pull is None:
@@ -854,6 +871,11 @@ def tag(repo: str, sha: str) -> None:
         return
     named = remote_tag_commit(version)
     if named is None:
+        if not is_newer(repo, version):
+            raise Refused(
+                f"{version} was merged, but it is not newer than the last release, so nothing is released. "
+                f"To release this commit, push a tag with a higher version for it: git tag v1.2.3 {sha}"
+            )
         gh_api(f"repos/{repo}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{version}", "-f", f"sha={sha}")
     elif named != sha:
         raise Refused(f"{version} already names {named}, not this merge.")

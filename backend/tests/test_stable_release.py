@@ -1106,6 +1106,82 @@ def test_a_change_made_only_on_stable_during_the_tests_stops_the_proposal(github
   assert github.writes == []
 
 
+def _write(origin: Path, branch: str, text: str) -> str:
+  """Replace the same line of the same file, as a fix and its follow-up do."""
+  _git(origin, "checkout", "-q", branch)
+  (origin / "app.txt").write_text(text)
+  _git(origin, "add", "-A")
+  _git(origin, "commit", "-q", "-m", text.strip())
+  return _git(origin, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("only_on_stable", [False, True])
+def test_a_picked_fix_that_main_changed_again_is_cleared_by_merging_mains_fix(github, only_on_stable):
+  origin = github.origin
+  fix = _write(origin, "main", "fix\n")
+  _write(origin, "stable", "fix\n")
+  github.images[fix] = "success"
+  assert release.choose(REPO, "")["commit"] == fix
+  newest = _write(origin, "main", "fix, changed again\n")
+  github.images[newest] = "success"
+  with pytest.raises(release.Refused, match="changed the same lines") as refusal:
+    release.choose(REPO, "")
+  assert "git merge -X theirs <commit>" in str(refusal.value)
+  assert newest in str(refusal.value)
+
+  if only_on_stable:
+    _change(origin, "hotfix", branch="stable")
+  _git(origin, "checkout", "-q", "stable")
+  _git(origin, "merge", "-q", "--no-ff", "-X", "theirs", "-m", "main's fix", fix)
+
+  if only_on_stable:
+    # The way out never drops a change that main does not have.
+    with pytest.raises(release.Refused, match="Stable has changes that main lacks"):
+      release.choose(REPO, "")
+  else:
+    assert _run_release_to_stable() == {"commit": newest, "version": "v0.0.6"}
+
+
+def _release_by_hand(github, version: str) -> None:
+  """An urgent fix, brought to main as well, released while a run is under way."""
+  _write(github.origin, "main", "urgent\n")
+  github.publish(version, _write(github.origin, "stable", "urgent\n"))
+
+
+def test_a_merged_version_older_than_a_release_made_meanwhile_is_not_tagged(github):
+  _run_release_to_stable()
+  _release_by_hand(github, "v0.1.0")
+  merged = github.merge(github.pulls[0]["number"])
+  github.started.clear()
+
+  with pytest.raises(release.Refused, match="v0.0.6 was merged, but it is not newer than the last release"):
+    release.tag(REPO, merged)
+
+  assert _git(github.origin, "tag", "--list", "v0.0.6") == "" and github.started == []
+
+
+def test_a_started_release_continues_after_a_newer_one(github):
+  _run_release_to_stable()
+  merged = github.merge(github.pulls[0]["number"])
+  release.tag(REPO, merged)
+  github.publish("v0.1.0", merged)
+
+  release.tag(REPO, merged)
+
+  assert github.started[-1] == ("stable-release.yml", "v0.0.6")
+
+
+def test_a_version_overtaken_during_the_tests_is_not_proposed(github):
+  _write(github.origin, "main", "urgent\n")
+  github.images[_git(github.origin, "rev-parse", "main")] = "success"
+  chosen = release.choose(REPO, "")
+  github.publish("v0.1.0", _write(github.origin, "stable", "urgent\n"))
+
+  with pytest.raises(release.Refused, match="A release as new as v0.0.6 was made meanwhile"):
+    release.propose(REPO, chosen["version"], chosen["commit"])
+  assert github.writes == []
+
+
 def test_starting_a_workflow_waits_for_a_ref_made_a_moment_ago(github):
   waits = []
   github.refused_starts = 2

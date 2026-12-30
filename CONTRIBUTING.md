@@ -167,6 +167,13 @@ branch that is not named `release/v1.2.3` releases nothing by itself: push the
 tag for the commit that got the image, `git tag v1.2.3 <commit>` and
 `git push origin v1.2.3`.
 
+When `main` later changes the lines of such a fix again, Release to Stable stops
+because Git cannot tell whether `main` still has it. Check that `main` has every
+fix of `stable`: `git cherry -v origin/main origin/stable` marks the ones it
+surely has with a minus; look at the others. Then make a branch from `stable`, run
+`git merge -X theirs <commit>` on it with `main`'s newest commit of those fixes,
+and merge it into `stable`. That releases nothing, and the next run works again.
+
 The tag offers the version, not the merge. Tags are released in order, one
 at a time. A tag that is not newer than every recorded release is refused. So
 is a tag on a commit that got no image; a version tag cannot be moved, so tag
