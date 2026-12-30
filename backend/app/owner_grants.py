@@ -12,8 +12,8 @@ declares: each action a grant covers writes to GitHub under the owner's
 account or allows one of the owner's connections or devices. Only the owner's
 own session needs none (``is_owner_hands``). An app that has not added the
 confirm call yet is refused with ``OWNER_GRANT_REQUIRED``, which it already
-shows; it detects the call by its capability (``owner_confirm``, and
-``publish_confirm`` for publishing).
+shows; it detects the call by its capability (``owner_confirm``,
+``publish_confirm`` for publishing, ``store_confirm`` for the Store's changes).
 
 Whatever did not match (no grant, another target, expired, already spent, an
 app that was reinstalled, a sign-out everywhere) is refused with the same
