@@ -4,7 +4,7 @@ import {
   PROVIDER_AVAILABILITY_PHASE,
   configuredProviderOrder,
   configuredProviderSet,
-  mobiusOutOfCredit,
+  mobiusCreditProblem,
   providerAvailabilityNeedsAttention,
   resolveProviderAvailability,
   visibleProviderModels,
@@ -76,9 +76,17 @@ test('attention means status failure or no configured provider, not optional dis
 })
 
 test('Möbius is out of credit only when its balance says nothing is spendable', () => {
-  assert.equal(mobiusOutOfCredit({ trial: { balance: { spendable_units: 0 } } }), true)
-  assert.equal(mobiusOutOfCredit({ trial: { balance: { spendable_units: 1_250_000 } } }), false)
+  assert.equal(mobiusCreditProblem({ trial: { balance: { spendable_units: 0 } } }), 'Out of credits')
+  assert.equal(mobiusCreditProblem({ trial: { balance: { spendable_units: 1_250_000 } } }), '')
+  const empty = { spendable_units: 0 }
+  assert.equal(mobiusCreditProblem({ trial: { balance: empty, credits: { bought_micro: 0 } } }), 'Out of credits')
+  // Bought credits nobody could read are not used-up ones.
+  assert.equal(mobiusCreditProblem({ trial: { balance: empty, credits: { bought_micro: null } } }), '')
+  // A dispute can hold all of them: nothing was used up.
+  const held = { bought_micro: 0, restriction: 'a card payment is disputed' }
+  assert.equal(mobiusCreditProblem({ trial: { balance: empty, credits: held } }), 'Credits on hold')
+  assert.equal(mobiusCreditProblem({ trial: { balance: { spendable_units: 5 }, credits: held } }), '')
   // No balance (signed out, app caller, broker unreachable) is not a verdict.
-  assert.equal(mobiusOutOfCredit({ trial: null }), false)
-  assert.equal(mobiusOutOfCredit(undefined), false)
+  assert.equal(mobiusCreditProblem({ trial: null }), '')
+  assert.equal(mobiusCreditProblem(undefined), '')
 })

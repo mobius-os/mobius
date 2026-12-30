@@ -23,6 +23,15 @@ test('offers a deliberate early continuation only for a reported paid allowance'
   })
 })
 
+test('Möbius credits are offered only while they can pay', () => {
+  const held = { state: 'ready', windows: [], credit_balance: '5000 credits' }
+  assert.deepEqual(limitRecoveryCredit('mobius', { ...held, credit_spendable: true }), {
+    label: 'You have credits left',
+    actionLabel: 'Continue with your credits',
+  })
+  assert.equal(limitRecoveryCredit('mobius', { ...held, credit_spendable: false }), null)
+})
+
 test('does not infer a paid recovery path from a limit alone', () => {
   assert.equal(limitRecoveryCredit('claude', {
     state: 'ready', extra_usage: { enabled: false, available: false },

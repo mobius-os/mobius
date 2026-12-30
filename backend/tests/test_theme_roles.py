@@ -422,7 +422,12 @@ def _composed_states():
   keys_danger = _rule("components/SettingsView/KeysSection.css", ".settings__btn.settings-keys__danger")
   # The provider sign-in action is the shell's one Button, filled.
   pa_btn = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
-  amount_on = _rule("components/SettingsView/WalletSection.css", ".settings__btn.credits__amount-choice--on")
+  # The credits screens: a pack and the chosen one, the balance card (whose
+  # gradient is brightest where it starts), and their one main action.
+  credits = "components/SettingsView/WalletSection.css"
+  pack_price = _prop(_rule(credits, ".credits-pack__price"), "color")
+  card_glow = re.search(r"color-mix\((?:[^()]|\([^()]*\))*\)", _prop(_rule(credits, ".credits-hero"), "background")).group(0)
+  credits_main = _rule(credits, ".settings__btn.credits__main")
   # A model picker's row (chat and Settings' sheets): ui/ModelOption.css.
   model_row = _rule("components/ui/ModelOption.css", ".model-option")
   model_selected = _rule("components/ui/ModelOption.css", ".model-option--selected")
@@ -512,12 +517,11 @@ def _composed_states():
     ("user bubble", _prop(user, "color"), _prop(user, "background"), "var(--bg)"),
     ("settings primary button", _prop(settings_btn, "color"), _prop(settings_btn, "background"), "var(--surface)"),
     ("settings primary button hover", _prop(settings_btn, "color"), _prop(settings_hover, "background"), "var(--surface)"),
-    ("chosen wallet amount", _prop(amount_on, "color"), _prop(amount_on, "background"), "var(--surface)"),
-    ("chosen wallet amount hover", _prop(amount_on, "color"),
-     _prop(_rule("components/SettingsView/WalletSection.css",
-                 '.settings__btn.credits__amount-choice--on:hover:not(:disabled):not([aria-disabled="true"])'),
-           "background"),
-     "var(--surface)"),
+    ("credit pack price", pack_price, _prop(_rule(credits, ".credits-pack"), "background"), "var(--bg)"),
+    ("chosen credit pack price", pack_price, _prop(_rule(credits, ".credits-pack--on"), "background"), "var(--bg)"),
+    ("balance card text", _prop(_rule(credits, ".credits-hero__sub"), "color"), card_glow, "var(--bg)"),
+    ("credits main button", _prop(credits_main, "--btn-ink"), _prop(credits_main, "--btn-fill"), "var(--bg)"),
+    ("credits main button hover", _prop(credits_main, "--btn-ink"), _prop(credits_main, "--btn-fill-hover"), "var(--bg)"),
     ("keys delete-for-good hover", _prop(keys_danger, "color"),
      _prop(_rule("components/SettingsView/KeysSection.css",
                  '.settings__btn.settings-keys__danger:hover:not(:disabled):not([aria-disabled="true"])'),

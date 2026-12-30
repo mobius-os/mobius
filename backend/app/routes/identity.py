@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import math
 import re
 import secrets
@@ -33,20 +34,26 @@ from app.config import get_settings
 from app.database import get_db
 from app.local_metrics import collect_local_metrics
 from app.deps import (
+  Principal,
+  get_credits_reader,
   get_current_owner,
   get_handle_directory_reader,
   get_identity_reader,
   get_owner_or_app_with_identity_manage,
   get_owner_or_app_with_railway_manage,
+  get_principal,
   require_nondelegated_owner_or_app_control,
   reject_cross_site,
 )
+from app.provider_usage import bought_credits_unusable, provider_allowance_changed
 from app.providers import mobius_account_changed
 from app.runtime_identity import (
   broker_async_client,
   broker_request as runtime_identity_broker_request,
 )
 from app.timeutil import now_naive_utc
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(
   prefix="/api/identity",
@@ -293,6 +300,79 @@ def _agent_contract(payload: object) -> dict:
       "notice": retention["notice"],
     },
   }
+
+
+def _agent_credits(payload: object) -> dict | None:
+  """The one credit balance the model gateway reports.
+
+  None when the gateway does not count in credits: an older one, or one whose
+  models credits do not pay for. A balance that could not be read is
+  ``{"unreadable": True}`` instead, so no screen takes it for an empty one.
+  Amounts are micro-credits: ``model_only_micro`` pays for models only (the
+  trial), ``bought_micro`` is what the credits service keeps (None while that
+  service cannot be read), and ``bought_unusable`` says that none of those can
+  pay for models now. ``on_hold`` says that a disputed or refunded payment stops
+  them, also when it left none to count.
+  """
+  unreadable = {"unreadable": True}
+  if not isinstance(payload, dict):
+    return unreadable
+  source = payload.get("credits")
+  if source is None:
+    return None
+  if not isinstance(source, dict):
+    return unreadable
+
+  def amount(name: str) -> int | None:
+    value = source.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+      return None
+    return value if 0 <= value <= 9_007_199_254_740_991 else None
+
+  try:
+    usd_per_credit = float(source.get("usd_per_credit"))
+  except (TypeError, ValueError):
+    return unreadable
+  model_only, owed = amount("model_only_micro"), amount("owed_micro")
+  if (
+    not math.isfinite(usd_per_credit) or usd_per_credit <= 0
+    or model_only is None or owed is None
+  ):
+    return unreadable
+  expires_at = source.get("model_only_expires_at")
+  return {
+    "usd_per_credit": usd_per_credit,
+    "model_only_micro": model_only,
+    "model_only_expires_at": expires_at if isinstance(expires_at, str) else None,
+    "bought_micro": amount("bought_micro"),
+    "owed_micro": owed,
+    "bought_unusable": bought_credits_unusable(payload),
+    "on_hold": bool(source.get("restriction")),
+  }
+
+
+def _may_see_credits(
+  principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+) -> bool:
+  """Whether model access may include the credit balance: the credits routes'
+  own rule, which ``identity_manage`` never implies."""
+  try:
+    get_credits_reader(principal, db)
+  except HTTPException:
+    return False
+  return True
+
+
+async def _with_agent_credits(remote: dict, may_see_credits: bool) -> dict:
+  """Model access with the owner's credit balance, which only the gateway knows."""
+  if not may_see_credits:
+    return {"agent_access": "available", **remote, "credits": None}
+  try:
+    payload = await runtime_identity_broker_request("GET", "/v1/balance", timeout=5.0)
+  except Exception as exc:  # the models and prices still show without it
+    log.warning("Möbius credit balance unavailable: %s", exc)
+    payload = None
+  return {"agent_access": "available", **remote, "credits": _agent_credits(payload)}
 
 
 def _remote_avatar_url(payload: dict | None) -> str | None:
@@ -738,6 +818,7 @@ async def owner_handle(db: Session, owner: models.Owner) -> str | None:
 @router.get("/agent")
 async def read_agent_access(
   owner: models.Owner = Depends(get_owner_or_app_with_identity_manage),
+  may_see_credits: bool = Depends(_may_see_credits),
   db: Session = Depends(get_db),
 ):
   try:
@@ -760,7 +841,7 @@ async def read_agent_access(
       "trial": {},
       "retention": {},
     }
-  return {"agent_access": "available", **remote}
+  return await _with_agent_credits(remote, may_see_credits)
 
 
 @router.post(
@@ -769,6 +850,7 @@ async def read_agent_access(
 )
 async def activate_agent_trial(
   owner: models.Owner = Depends(get_owner_or_app_with_identity_manage),
+  may_see_credits: bool = Depends(_may_see_credits),
   db: Session = Depends(get_db),
 ):
   try:
@@ -776,9 +858,10 @@ async def activate_agent_trial(
   finally:
     # Activation may have granted credit even when its response is lost.
     mobius_account_changed()
+    provider_allowance_changed("mobius", get_settings().data_dir)
   if remote is None:
     raise HTTPException(409, "Sign in to activate Möbius model access.")
-  return {"agent_access": "available", **remote}
+  return await _with_agent_credits(remote, may_see_credits)
 
 
 @router.patch(

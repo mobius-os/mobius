@@ -4,6 +4,7 @@
  * mobius.you that is not connected yet), then the whole history last, in a
  * scrolling window.
  *
+ * `credits` is what the model gateway knows of the balance (creditBalance.js).
  * `wallet` is useWallet's state. Settings owns it rather than this page, so a
  * Stripe checkout is still watched, and the payment confirmed, when the owner
  * steps back to the account page meanwhile. The caller renders this for the
@@ -13,7 +14,7 @@ import { creditsSection } from '../../lib/creditsWallet.js'
 import ActivityWindow, { RecentActivity } from './ActivityWindow.jsx'
 import WalletSection, { WalletConnect } from './WalletSection.jsx'
 
-export default function AccountCredits({ wallet }) {
+export default function AccountCredits({ wallet, credits = null, onAdd }) {
   // The last wallet read stands in until this visit's read lands: its figures
   // are shown as updating, and nothing can be bought or moved with them.
   const summary = wallet.summary || wallet.previous
@@ -21,7 +22,7 @@ export default function AccountCredits({ wallet }) {
   const section = creditsSection(summary)
 
   if (section === 'connect') {
-    return <WalletConnect busy={wallet.busy} refusal={wallet.refusal} onConnect={wallet.pairWithAccount} />
+    return <WalletConnect credits={credits} busy={wallet.busy} refusal={wallet.refusal} onConnect={wallet.pairWithAccount} />
   }
   if (!summary) return <p className="settings-message" role="status">Loading your credits…</p>
   if (section !== 'wallet' && summary.mode !== 'unknown') {
@@ -34,12 +35,13 @@ export default function AccountCredits({ wallet }) {
       ) : (
         <WalletSection
           summary={summary}
+          credits={credits}
           terms={wallet.terms}
           busy={wallet.busy}
           updating={updating}
           notice={wallet.notice}
           refusal={wallet.refusal}
-          onBuy={wallet.buy}
+          onAdd={onAdd}
           onReconnect={wallet.pairWithAccount}
           earnings={{
             busy: updating ? 'updating' : wallet.earningsBusy,

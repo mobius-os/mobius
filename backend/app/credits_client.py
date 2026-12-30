@@ -562,6 +562,17 @@ def purchase_terms() -> dict:
   return {**_call("GET", "purchase-terms", credentials), "pairing": credentials["pairing"]}
 
 
+def creators_can_be_paid(pairing: str) -> bool:
+  """False only when the credits service says its creator market is off. When
+  it can't say, the payment goes on and the service decides."""
+  credentials = _payment_credentials(pairing)
+  try:
+    terms = _call("GET", "purchase-terms", credentials)
+  except CreditsUnavailable:
+    return True
+  return terms.get("creator_market_enabled") is not False
+
+
 def transactions(limit: int = 50, before: str | None = None,
                  pairing: str | None = None) -> dict:
   """One page of the wallet's history, newest first. ``before`` is the

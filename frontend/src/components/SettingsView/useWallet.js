@@ -21,6 +21,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
+import { authQueries, settingsQueries } from '../../hooks/queries.js'
 import { mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import { restartHistory } from '../../lib/creditsActivity.js'
 import {
@@ -89,10 +90,13 @@ export function useWallet({ queryClient, active }) {
       next = { mode: 'unknown', pairing: previous }
     }
     if (!mounted.current) return
+    next = { ...next, read_at: Date.now() }
     const nextPairing = next?.pairing ?? null
     // Any summary read, even a superseded one, can settle or reverse a
     // payment without moving the spendable balance. Read history AFTER it.
     if (nextPairing) void restartHistory(queryClient, nextPairing)
+    // The balance shown adds what the model gateway knows, so both are read.
+    void queryClient.invalidateQueries({ queryKey: mobiusAccountQueries.agent.key })
     if (mine !== generation.current) return
     pairing.current = nextPairing
     mobiusAccountQueries.wallet.remember(queryClient, next)
@@ -162,6 +166,14 @@ export function useWallet({ queryClient, active }) {
     // window) brings a new summary, so terms that failed to load are read again.
   }, [active, summary, currentPairing, terms, load])
 
+  // Möbius models can run again: the pickers and their page say so too.
+  const creditsAdded = useCallback(() => {
+    void authQueries.provider.statuses.invalidate(queryClient)
+    void settingsQueries.providerUsage.invalidate(queryClient, 'mobius')
+  }, [queryClient])
+
+  const clearRefusal = useCallback(() => setRefusal(null), [])
+
   const buy = useCallback(async ({ amountCents, waiverAccepted }) => {
     if (!mounted.current || checkout.current) return
     setRefusal(null)
@@ -217,9 +229,15 @@ export function useWallet({ queryClient, active }) {
       if (!current()) return
       // A purchase held for review was paid but not yet credited: same advice
       // as a slow one. A cancelled checkout charged nothing, so say nothing.
-      setNotice(status === 'paid' ? 'paid'
-        : status === 'pending' || status === 'needs_review' ? 'late' : null)
-      void load()
+      if (status === 'paid') {
+        creditsAdded()
+        // Said beside the balance that already has them.
+        await load()
+        if (current()) setNotice('paid')
+      } else {
+        setNotice(status === 'pending' || status === 'needs_review' ? 'late' : null)
+        void load()
+      }
     } catch (error) {
       if (!current()) return
       popup.close()
@@ -232,7 +250,7 @@ export function useWallet({ queryClient, active }) {
         if (mounted.current) setBusy(false)
       }
     }
-  }, [terms, load])
+  }, [creditsAdded, terms, load])
 
   const currency = summary?.activityCurrency || terms?.currency
 
@@ -264,13 +282,14 @@ export function useWallet({ queryClient, active }) {
         ? payoutUncertain(action)
         : { refusal: error?.message || 'That could not be done just now.' }
     }
+    if (action === 'convert' && !outcome.refusal) creditsAdded()
     if (!mounted.current || pairing.current !== shownUnder) return
     if (action !== 'convert' && outcome.provisional) unsettled.current = shownUnder
     const receipt = { ...request, ...outcome }
     setEarningsResult(current => current === request ? receipt : current)
     // Even an interrupted request may have moved money.
     await refreshAfterAction(receipt)
-  }, [refreshAfterAction, currency])
+  }, [creditsAdded, refreshAfterAction, currency])
 
   const result = earningsResult?.pairing === summary?.pairing ? earningsResult : null
 
@@ -305,7 +324,7 @@ export function useWallet({ queryClient, active }) {
   }, [load])
 
   return {
-    summary, previous: summary ? null : mobiusAccountQueries.wallet.last(queryClient), terms, busy, notice, refusal, buy, pairWithAccount,
+    summary, previous: summary ? null : mobiusAccountQueries.wallet.last(queryClient), terms, busy, notice, refusal, clearRefusal, buy, pairWithAccount,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
     checkWithdrawal,
     quoteWithdrawal: ({ pairing: shown, amount_minor, destination_ref }) => (
