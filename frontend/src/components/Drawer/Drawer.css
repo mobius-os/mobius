@@ -586,7 +586,8 @@
    less the 2px top and bottom gutters is 10px across and 8px down, so the
    rim and the pigment are one rounded shape without a second contour. */
 .drawer__item:is(.drawer__item--active, [data-menu-open]):not(.drawer__row--project-owned > .drawer__item)::before,
-.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open]))::before {
+.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open]))::before,
+.drawer__item.drawer__item--editing:has(> .drawer__chat-rename:focus)::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -980,7 +981,34 @@
 
 /* ── Inline rename ─────────────────────────────────── */
 
-.drawer__item--editing {
+/* The chat row itself is the field. Keep its title inset and 40px slot. */
+.drawer__item--editing:has(> .drawer__chat-rename) {
+  position: relative;
+  isolation: isolate;
+  cursor: text;
+}
+
+.drawer__item.drawer__item--editing:has(> .drawer__chat-rename:focus)::before {
+  border-color: var(--focus-edge, var(--accent));
+}
+
+.drawer__item--editing > .drawer__chat-rename {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+
+.drawer__item--active .drawer__chat-rename {
+  -webkit-text-stroke: 0.6px currentColor;
+}
+
+.drawer__item--editing:has(> .drawer__rename-input) {
   padding: 4px 6px;
 }
 

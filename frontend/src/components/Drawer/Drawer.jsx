@@ -1701,7 +1701,7 @@ const DrawerRow = memo(function DrawerRow({
   if (renaming) {
     const editor = (
       <InlineRenameInput
-        className="drawer__rename-input"
+        className={kind === 'chat' ? 'drawer__chat-rename' : 'drawer__rename-input'}
         initialValue={name}
         maxLength={drawerNameMaxLength(kind)}
         ariaLabel={variant === 'card' ? 'Rename app' : `Rename ${kind}`}
