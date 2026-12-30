@@ -1,48 +1,13 @@
 /* The first tray import can be delayed or fail; neither fallback displays notices. */
 import assert from 'node:assert/strict'
-import { after, before, test } from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { createServer } from 'vite'
-import { findChromium } from '../../../lib/__tests__/chromium.mjs'
+import { test } from 'node:test'
+import { servedPages } from '../../../lib/__tests__/servedPages.mjs'
 
-const root = resolve(import.meta.dirname, '../../../..')
-const fixture = '/src/components/NotificationsView/__tests__/notificationTray.fixture.jsx'
-const { skip, launch } = await findChromium('the lazy notification tray test')
-let vite, browser, cacheDir, origin
-
-before(async () => {
-  if (skip) return
-  cacheDir = await mkdtemp(join(tmpdir(), 'notification-tray-vite-'))
-  vite = await createServer({
-    root, cacheDir, configLoader: 'runner', appType: 'custom', logLevel: 'error',
-    server: { host: '127.0.0.1', port: 0, hmr: false, ws: false, watch: { ignored: () => true } },
-    plugins: [{
-      name: 'notification-tray-fixture',
-      configureServer(server) {
-        server.middlewares.use(async (req, res, next) => {
-          if (req.url !== '/tray-test') return next()
-          res.setHeader('content-type', 'text/html')
-          res.end(await server.transformIndexHtml(req.url,
-            `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${fixture}"></script></body></html>`))
-        })
-      },
-    }],
-  })
-  await vite.listen()
-  origin = `http://127.0.0.1:${vite.httpServer.address().port}`
-  browser = await launch()
-})
-
-after(async () => {
-  await browser?.close()
-  await vite?.close()
-  if (cacheDir) await rm(cacheDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
+const served = await servedPages(() => '/src/components/NotificationsView/__tests__/notificationTray.fixture.jsx', 'the lazy notification tray test', { at: '/tray-test' })
+const { skip } = served
 
 async function visit(t, mode, history = () => []) {
-  const context = await browser.newContext({ viewport: { width: 390, height: 797 } })
+  const context = await served.browser.newContext({ viewport: { width: 390, height: 797 } })
   const page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   const release = Promise.withResolvers()
@@ -60,7 +25,7 @@ async function visit(t, mode, history = () => []) {
     if (current === 'fail') await route.abort()
     else await route.continue()
   })
-  await page.goto(`${origin}/tray-test`)
+  await page.goto(`${served.origin}/tray-test`)
   await page.getByRole('button', { name: 'Notifications, 2 new', exact: true }).waitFor({ timeout: 15_000 })
   const bell = page.locator('.notification-bell')
   const panel = page.getByRole('region', { name: 'Notifications' })
@@ -129,8 +94,8 @@ test('the first open paints the tray and its newest notifications at once, witho
   let rows = [row('Before')]
   const { page, bell } = await visit(t, 'allow', () => rows)
   // The idle download; importing it again waits until it has run.
-  await page.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('/NotificationsView.jsx')))
-  await page.evaluate(() => import('/src/components/NotificationsView/NotificationsView.jsx'))
+  const code = await page.waitForFunction(() => performance.getEntriesByType('resource').find(entry => entry.name.includes('/NotificationsView.jsx'))?.name)
+  await page.evaluate(url => import(url), await code.jsonValue())
   // An arrival while the tray is closed is there on opening too.
   rows = [row('Arrived while closed'), ...rows]
   const refreshed = page.waitForResponse(async response => new URL(response.url()).pathname === '/api/notifications'

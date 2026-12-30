@@ -2,48 +2,18 @@
 // covers and what it leaves in view are both out of reach by touch, keyboard,
 // screen reader and text selection, and opening it costs the same however much
 // is behind it.
-import { test, before, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createPageTestServer } from '../../lib/__tests__/pageTestServer.mjs'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { findChromium } from '../../lib/__tests__/chromium.mjs'
+import { servedPages } from '../../lib/__tests__/servedPages.mjs'
 import { restyledBy } from '../../lib/__tests__/restyled.mjs'
 
-const FIXTURE = '/src/hooks/__tests__/dialogReach.fixture.jsx'
-let vite, http, browser, viteCache, origin
-
-const { skip, launch } = await findChromium('the mounted dialog tests')
-
-before(async () => {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'dialog-reach-vite-'))
-  vite = await createPageTestServer(viteCache)
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/shell/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await launch()
-})
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
+const served = await servedPages(() => '/src/hooks/__tests__/dialogReach.fixture.jsx', 'the mounted dialog tests', { bodyStyle: 'margin:0' })
+const { skip } = served
 
 async function open({ rows = 30, top = 0, more = '' } = {}) {
-  const page = await browser.newPage({ viewport: { width: 400, height: 700 }, hasTouch: true })
+  const page = await served.browser.newPage({ viewport: { width: 400, height: 700 }, hasTouch: true })
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-  await page.goto(`${origin}/shell/?rows=${rows}&top=${top}${more}`)
+  await page.goto(`${served.origin}/shell/?rows=${rows}&top=${top}${more}`)
   await page.getByText('Open', { exact: true }).waitFor({ timeout: 60000 })
   return page
 }

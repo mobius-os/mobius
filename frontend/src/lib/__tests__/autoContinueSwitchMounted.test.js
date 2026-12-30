@@ -8,6 +8,14 @@ const { skip, open } = await mountedFixture('autoContinueSwitch.fixture.jsx')
 
 const SWITCH_CODE = /components[_/]Switch/
 
+// Shows the card, once its switch has asked for its code: the route must have
+// matched, or the code was never held or refused.
+async function show(page) {
+  const asked = page.waitForRequest(SWITCH_CODE)
+  await page.evaluate(() => window.show())
+  await asked
+}
+
 async function turnsOff(page) {
   const control = page.getByRole('switch', { name: 'Auto-continue' })
   await control.waitFor()
@@ -21,7 +29,7 @@ test('the row keeps its shape when the switch arrives, and the switch works', { 
   let release
   const released = new Promise(done => { release = done })
   await page.route(SWITCH_CODE, async route => { await released; await route.continue() })
-  await page.evaluate(() => window.show())
+  await show(page)
   const label = page.getByText('Auto-continue')
   await label.waitFor()
   assert.equal(await page.getByRole('switch').count(), 0, 'its code is still on the way')
@@ -34,7 +42,7 @@ test('the row keeps its shape when the switch arrives, and the switch works', { 
 test('a switch whose code fails to download is the browser’s own', { skip }, async () => {
   const page = await open()
   await page.route(SWITCH_CODE, route => route.abort())
-  await page.evaluate(() => window.show())
+  await show(page)
   await turnsOff(page)
 })
 
