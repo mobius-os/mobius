@@ -1803,6 +1803,9 @@ export const api = {
   // apps only read status through their own github_connect grant.
   github: {
     status: (options = {}) => apiFetch('/github/status', options),
+    // A set card in a chat (PullSetCard): its record's view, and the owner's Stop.
+    pullSet: id => apiFetch(`/github/pulls/set-approval/${encodeURIComponent(id)}`),
+    stopPullSet: id => apiFetch(`/github/pulls/set-approval/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
     connectStart: (privateRepos, options = {}) => apiFetch('/github/connect/start', {
       ...options, method: 'POST', body: JSON.stringify({ private_repos: !!privateRepos }),
     }),

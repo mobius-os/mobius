@@ -445,6 +445,32 @@ still needs its own approval, spent once. Older notes that recorded a
 standing approval in a file (such as `/data/shared/standing-approvals.md`)
 are reminders only: cite the owner's message in this chat.
 
+When the owner wants several of their own pull requests merged, ask once with
+a set card instead of a card per step: POST
+`{"pulls":[{"repo":"owner/repo","number":123},{"record_id":"<prepared record>"}]}`
+(1 to 20 pull requests: open ones the connected account opened, or ones
+Contribute prepared here that are not open yet) to
+`/api/github/pulls/set-approval`, then end the turn. The owner unticks any they
+want to leave out; the answer names the card (`set_card`) and the ticked ones.
+While it stands (until each ticked one is merged or closed, seven days pass,
+or the owner presses Stop), this conversation may, for the ticked ones only,
+add `"set_card": "<id>"` beside `action` and `payload` in step 1 for
+`request-review`, `request-reviewers` or `merge` (saved already approved,
+`state: "approved_by_set_card"`; continue at step 3), and to Contribute's
+`submit` or `update-existing` body to push a reviewed version. It does not
+replace the other cards or a cited message: closing, draft or ready, reviews,
+replies, verdicts, repairs and following keep their own approvals. A merge
+still needs green checks on the exact head and a passing review of that head
+(an approval by another account with write access or, while the pull request
+is in this conversation's own review run, that run's all-clear) with no
+outstanding change request; a push needs the prepared change's review all
+clear for its exact head and diff. The tick fixes everything else about a
+prepared pull request: its repository, branch, title, description, labels and
+screenshots must stay as they were when you asked, and its branch must not
+exist on GitHub yet; it may open as a draft or ready for review. An update
+under the card sends code only: a changed title, description, label or
+screenshot, or a branch replaced after its parent merged, needs its own approval.
+
 1. Read the current PR head. POST to `/api/github/pulls/status-approval` with
    `{"action":"close","payload":{"repo":"owner/repo","number":123,"head_sha":"<full SHA>"}}`.
    Other action names are `draft`, `request-review`, `request-reviewers` (re-review),

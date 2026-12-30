@@ -15,6 +15,7 @@ lost response or a cancelled caller finds it and sends nothing until the pull
 request shows it landed or the dispatch window has passed.
 """
 import asyncio
+import inspect
 import logging
 import subprocess
 
@@ -212,8 +213,8 @@ async def _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identi
   authorize()
   async with _github_connection_transaction():
     target, repo, pull, checks, facts = await asyncio.to_thread(_read_mergeable_pull, gh, cwd, body)  # unsettled: read-only (GitHub pull request, reviews, checks and base tip)
-    if guard is not None:
-      guard(target, pull, checks)
+    if guard is not None and inspect.isawaitable(checked := guard(target, pull, checks)):
+      await checked
     method = _method_to_send(body.method, repo, checks)
     if expected_identity is not None:
       identity, _actor = await asyncio.to_thread(merge_identity, gh, cwd, target, method)  # unsettled: read-only (connected GitHub account)
@@ -254,7 +255,7 @@ async def merge_exact_pull(gh, cwd, body, authorize, db, owner_id: int, *, pr_jo
   `expected_identity` (merge_identity) it was shown and is refused when GitHub
   now names another. `guard(target, pull, checks)`, when given, runs on the
   facts read for the write and raises to refuse (an approval with conditions
-  of its own, such as a cited owner message). Raises HTTPException: 404 when GitHub cannot be read, 409
+  of its own, such as a cited owner message); an async guard is awaited. Raises HTTPException: 404 when GitHub cannot be read, 409
   for a refusal that changed nothing and 502 when the write's outcome is
   unconfirmed. Logs one line per attempt.
   """

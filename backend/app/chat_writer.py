@@ -1124,6 +1124,7 @@ class AppendPending(_Command):
   answer_site_run_id: str | None = None
   # The answers come from the owner's own signed-in shell
   # (deps.is_owner_typed_principal); never stamps the carrier as typed words.
+  # Only that shell answers a set card.
   owner_session: bool = False
 
 

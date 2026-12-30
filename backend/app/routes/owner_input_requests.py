@@ -98,7 +98,7 @@ def edit_input_requests(
     return requests.list_snapshot(db, chat_id)
   # Status approvals are platform-authored, exact-payload requests. An agent
   # cannot replace their words, choose their answer, or recycle their key.
-  if body.op != "withdraw" and (body.key or "").startswith("pr-status-"):
+  if body.op != "withdraw" and (body.key or "").startswith(("pr-status-", "pull-set-")):
     raise HTTPException(403, "This status approval is controlled by the platform.")
   # A shown request the agent withdrew, resolved or reworded changes the
   # owner's block at once (its commit publishes that); a new request waits

@@ -415,6 +415,11 @@ def _card_refusal(db, owner, row, action, method, found) -> str | None:
       if not isinstance(cited, dict):
         return "This approval keeps no record of the message that gave it."
       routes._recheck_owner_message(db, applier, cited)
+    set_card = routes.pull_set_approval.step_card(row)
+    if set_card is not None and found and "body" in found:
+      # A step a set card approved: apply refuses once that card no longer covers it.
+      routes.pull_set_approval.require_step(db, row.chat_id, set_card["id"], found["body"].repo, found["body"].number,
+                                            ((row.spec_json or {}).get("github_identity") or {}).get("actor_id"))
     if not found or "target" not in found or action not in HEAD_ACTIONS:
       return None
     target, identity = found["target"], (row.spec_json or {}).get("github_identity")
