@@ -703,7 +703,7 @@ def test_the_claude_hook_table_routes_only_file_writes_to_the_guard():
   callbacks = claude_warm.TurnCallbacks(**{name: (lambda *a, name=name: calls.setdefault(name, a))
                                           for name in ("can_use_tool", "user_prompt_submit",
                                                        "before_card", "before_platform_write",
-                                                       "before_app_tool",
+                                                       "before_movable_tool",
                                                        "after_tool", "after_card_failure", "precompact", "session_start",
                                                        "stop", "stderr")})
   table = claude_sdk_runner._sdk_hooks(callbacks, turn_identity=False)
