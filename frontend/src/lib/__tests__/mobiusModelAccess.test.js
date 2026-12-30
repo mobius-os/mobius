@@ -164,6 +164,14 @@ test('models show the one credit balance and their prices in credits, never doll
   const freeLeft = page({ credits: { ...credits, bought_unusable: true } })
   assert.match(freeLeft, />2,400 credits</)
   assert.match(freeLeft, /Includes 2,400 free credits for Möbius models\. 5,000 credits you bought can’t be spent right now\./)
+
+  // A dispute that holds all of them leaves none to count: they were not used up.
+  const allHeld = { ...bought, bought_micro: 0, on_hold: true }
+  const heldPage = page({ credits: allHeld }, { onOpenCredits: () => {} })
+  assert.match(heldPage, /Credits you bought are on hold after a disputed or refunded payment\./)
+  assert.match(heldPage, />See credits<\/button>/)
+  assert.doesNotMatch(heldPage, /used all your credits|Out of credits|>Add credits</)
+  assert.match(page({ credits: { ...allHeld, model_only_micro: 2_400_000 } }), />2,400 credits<.*Includes 2,400 free credits for Möbius models\. Credits you bought are on hold/)
 })
 
 test('a balance that could not be read is never shown as used up', () => {

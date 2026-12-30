@@ -12,6 +12,7 @@ CASES = [
   ("Your workspace is out of credits. Add credits to continue.", "Add credits"),
   ("insufficient_quota", "Add credits"),
   ("insufficient_credits", "Add credits"),
+  ("credits_restricted", "on hold"),
   ("You've hit your weekly limit · resets Jan 1, 12am (UTC)", "allowance"),
   ("usage_limit_reached", "allowance"),
   ("rate_limit_exceeded", "allowance"),

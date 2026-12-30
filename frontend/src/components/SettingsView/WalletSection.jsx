@@ -11,7 +11,7 @@ import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/componen
 import CreditCoin from '../ui/CreditCoin.jsx'
 import { creditsFigure, creditsText } from '../../lib/creditsMoney.js'
 import { creditBalance, freeCreditsNote, unusableCreditsNote } from '../../lib/creditBalance.js'
-import { activityAmount, activityLabel, canReconnect, showsEarnings } from '../../lib/creditsWallet.js'
+import { activityAmount, activityLabel, canReconnect, paymentDisputed, showsEarnings } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import EarningsPanel from './EarningsPanel.jsx'
 import './WalletSection.css'
@@ -37,7 +37,7 @@ export default function WalletSection({
   const loading = updating || Boolean(total ? total.freeLoading : credits?.loading)
   const owed = balance?.owed_micro > 0
   const held = balance?.held_micro > 0
-  const disputed = held || (balance?.restriction && !owed)
+  const disputed = paymentDisputed(balance)
   const reconnect = !balance && canReconnect(summary)
   const canBuy = forSale && Boolean(balance && terms?.amounts_cents?.length)
   const creators = terms?.creator_market_enabled !== false

@@ -26,6 +26,11 @@ function pause(ms, signal) {
 }
 
 
+/** Whether an open dispute stops bought credits. A debt alone does not count: buying pays it. */
+export function paymentDisputed(balance) {
+  return Boolean(balance?.held_micro > 0 || (balance?.restriction && !(balance.owed_micro > 0)))
+}
+
 /**
  * Wait for a purchase to settle after Stripe's window closes.
  *

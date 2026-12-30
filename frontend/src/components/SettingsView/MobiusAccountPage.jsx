@@ -534,7 +534,9 @@ function ModelAccessSection({ account, creditsSummary = null, onSignIn = null, o
     // credits people buy do not pay for models.
     const addCredits = credits ? onOpenCredits : null
     const balance = creditBalance(null, credits)
+    // A dispute can hold everything that was bought, which then counts as none.
     const unusable = unusableCreditsNote(balance)
+      || (credits?.on_hold ? 'Credits you bought are on hold after a disputed or refunded payment.' : '')
     const available = credits ? balance && creditsText(balance.micro) : formatCredit(access.balance.available_units)
     // Credits bought before the trial is started pay for models all the same,
     // so they are shown beside the offer.

@@ -665,6 +665,12 @@ def _provider_compaction_failure(
       "The provider is out of credits. Add credits for that provider, "
       "then try again." + unchanged
     )
+  if kind is ProviderErrorKind.CREDITS_ON_HOLD:
+    return (
+      "Your Möbius credits are on hold because of a disputed or refunded "
+      "payment. Buying more may not help. Use another provider, or try again "
+      "when that is settled." + unchanged
+    )
   if kind is ProviderErrorKind.USAGE_LIMIT:
     return (
       "The provider has reached a usage or rate limit. "

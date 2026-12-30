@@ -424,6 +424,21 @@ test('buying while owing says the debt comes out first', () => {
   assert.doesNotMatch(form(''), /owe/)
 })
 
+test('buying during a dispute says the new credits have to wait', () => {
+  const form = balance => renderToStaticMarkup(createElement(AddCredits, {
+    wallet: { summary: { ...SUMMARY, balance: { ...SUMMARY.balance, ...balance } }, terms: { currency: 'usd', amounts_cents: [1000] }, buy: () => {}, clearRefusal: () => {} },
+    onDone: () => {}, forSale: true,
+  }))
+  const warning = /can’t spend credits you buy now until that’s settled/
+  assert.match(form({ available_micro: 0, held_micro: 10_000_000, restriction: 'disputed' }), warning)
+  assert.match(form({ held_micro: 0, restriction: 'disputed' }), warning)
+  // A debt alone is paid by buying, so it only says that.
+  const owing = form({ held_micro: 0, owed_micro: 1_380_000, restriction: 'credits are owed' })
+  assert.doesNotMatch(owing, warning)
+  assert.match(owing, /1,380 credits you owe/)
+  assert.doesNotMatch(form({}), warning)
+})
+
 test('settling stops at the first settled status and survives a failed read', async () => {
   const answers = [new Error('busy'), { status: 'pending' }, { status: 'paid' }, { status: 'never read' }]
   let reads = 0

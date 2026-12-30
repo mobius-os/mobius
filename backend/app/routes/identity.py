@@ -311,7 +311,8 @@ def _agent_credits(payload: object) -> dict | None:
   Amounts are micro-credits: ``model_only_micro`` pays for models only (the
   trial), ``bought_micro`` is what the credits service keeps (None while that
   service cannot be read), and ``bought_unusable`` says that none of those can
-  pay for models now.
+  pay for models now. ``on_hold`` says that a disputed or refunded payment stops
+  them, also when it left none to count.
   """
   unreadable = {"unreadable": True}
   if not isinstance(payload, dict):
@@ -346,6 +347,7 @@ def _agent_credits(payload: object) -> dict | None:
     "bought_micro": amount("bought_micro"),
     "owed_micro": owed,
     "bought_unusable": bought_credits_unusable(payload),
+    "on_hold": bool(source.get("restriction")),
   }
 
 

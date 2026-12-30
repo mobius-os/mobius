@@ -8,6 +8,7 @@
 import { useEffect, useState } from 'react'
 import CreditCoin from '../ui/CreditCoin.jsx'
 import { creditsFigure, creditsText, money } from '../../lib/creditsMoney.js'
+import { paymentDisputed } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { radioKeys } from './radioKeys.js'
 import { creditsUse, WalletNotices } from './WalletSection.jsx'
@@ -36,13 +37,13 @@ export default function AddCredits({ wallet, credits = null, onDone, forSale = c
     <>
       {/* A choice or waiver for one service never carries over to another. */}
       <CreditPacks key={terms.pairing} terms={terms} use={creditsUse(wallet.summary.payouts_url ? credits : null, terms)} busy={busy} onBuy={buy} onCancel={onDone}
-        owed={balance.owed_micro > 0 ? creditsText(balance.owed_micro) : ''} />
+        owed={balance.owed_micro > 0 ? creditsText(balance.owed_micro) : ''} disputed={paymentDisputed(balance)} />
       <WalletNotices notice={notice === 'paid' ? null : notice} refusal={wallet.refusal} />
     </>
   )
 }
 
-export function CreditPacks({ terms, use, owed = '', busy, onBuy, onCancel }) {
+export function CreditPacks({ terms, use, owed = '', disputed = false, busy, onBuy, onCancel }) {
   const amounts = terms.amounts_cents
   const [cents, setCents] = useState(amounts[0])
   const [waiver, setWaiver] = useState(false)
@@ -72,6 +73,11 @@ export function CreditPacks({ terms, use, owed = '', busy, onBuy, onCancel }) {
         ))}
       </div>
       {owed && <p className="credits-packs__text">{`The ${owed} you owe come out of it first.`}</p>}
+      {disputed && (
+        <p className="credits-packs__text credits-packs__text--hold">
+          One of your card payments is being disputed. You can’t spend credits you buy now until that’s settled.
+        </p>
+      )}
       {terms.waiver_required && (
         <label className="credits__waiver credits-packs__text">
           <input

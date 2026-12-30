@@ -82,6 +82,7 @@
 .credits-pack__count { font-size: 19px; font-weight: 700; line-height: 1.35; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
 .credits-pack__price { color: var(--muted); font-size: 14px; line-height: 1.4; }
 .credits-packs__text { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.credits-packs__text--hold { color: var(--text); font-weight: 500; }
 .credits-packs__foot { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.45; text-align: center; }
 
 .credits__waiver {

@@ -479,11 +479,17 @@ def test_agent_credits_keeps_only_a_readable_balance():
     "bought_micro": 5_000_000, "owed_micro": 0,
   }
   assert _agent_credits({"credits": {**credits, "route": "hidden"}}) == {
-    **credits, "usd_per_credit": 0.5, "bought_unusable": False,
+    **credits, "usd_per_credit": 0.5, "bought_unusable": False, "on_hold": False,
   }
   # Only the free credit pays for models: a payment is disputed.
   held = {"available_units": 1_200_000, "debt_units": 0, "spendable_units": 1_200_000}
   assert _agent_credits({"credits": credits, "balance": held})["bought_unusable"] is True
+  # A dispute that holds everything bought leaves none to count, and says why.
+  disputed = _agent_credits({
+    "credits": {**credits, "bought_micro": 0, "restriction": "a card payment is disputed"},
+    "balance": {"available_units": 0, "debt_units": 0, "spendable_units": 0},
+  })
+  assert disputed["on_hold"] is True and disputed["bought_unusable"] is False
   # The credits service was unreachable: the rest still stands.
   assert _agent_credits({"credits": {**credits, "bought_micro": None}})["bought_micro"] is None
   # This gateway does not count in credits.
