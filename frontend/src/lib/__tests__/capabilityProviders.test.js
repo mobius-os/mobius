@@ -226,6 +226,40 @@ test('live sound ends when the page itself is hidden, a kept recording does not'
   }
 })
 
+test('live sound asked for or granted around a hidden page never starts', async () => {
+  for (const when of ['before asking', 'while the browser asks', 'refused']) {
+    const page = Object.assign(new EventTarget(), { hidden: when === 'before asking' })
+    let listening = 0
+    for (const [name, step] of [['addEventListener', 1], ['removeEventListener', -1]]) {
+      const native = page[name].bind(page)
+      page[name] = (...args) => { listening += step; native(...args) }
+    }
+    let asked = 0
+    let cancels = 0
+    let answer
+    const provider = createMicrophoneProvider({
+      page,
+      startCapture: () => {
+        asked += 1
+        return new Promise((resolve, reject) => { answer = { resolve, reject } })
+      },
+    })
+    const opened = provider.open({ input: { stream: true }, declaration: {}, channel: { ready() {} } })
+    if (when !== 'before asking') {
+      for (const hidden of [true, false]) {
+        page.hidden = hidden
+        page.dispatchEvent(new Event('visibilitychange'))
+      }
+    }
+    if (when === 'refused') answer.reject(new DOMException('no', 'NotAllowedError'))
+    else answer?.resolve({ ready: Promise.resolve(), done: new Promise(() => {}), stop() {}, cancel() { cancels += 1 } })
+    await assert.rejects(opened, { name: when === 'refused' ? 'NotAllowedError' : 'AbortError' })
+    assert.equal(asked, when === 'before asking' ? 0 : 1)
+    assert.equal(cancels, when === 'while the browser asks' ? 1 : 0)
+    assert.equal(listening, 0)
+  }
+})
+
 test('microphone capture can be cancelled while waiting for its first audio frame', async () => {
   let rejectReady
   let rejectDone

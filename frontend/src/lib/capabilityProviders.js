@@ -80,20 +80,40 @@ export function createMicrophoneProvider({
         Number.isFinite(requestedMax) ? requestedMax : declaredMax,
       ))
       const live = input?.stream === true
-      const capture = await startCapture({
-        maxSeconds: maxDurationMs / 1000,
-        onLevel(level) { channel.event('level', level) },
-        onSamples: live
-          ? (samples) => channel.event('samples', samples, [samples.buffer])
-          : undefined,
-        keepEcho: input?.keepEcho === true,
-      })
       // Live sound can last hours, so it also ends when the page itself is
       // hidden (another phone app, a locked screen), not only this app's pane.
-      const endWhenHidden = () => { if (page?.hidden) capture.stop() }
+      // Hiding while the browser still asks for the microphone counts too:
+      // coming back must not start sound nobody asked for again.
+      let capture
+      let wasHidden = false
+      const endWhenHidden = () => {
+        if (!page?.hidden) return
+        wasHidden = true
+        capture?.stop()
+      }
+      const stopWatching = () => page?.removeEventListener('visibilitychange', endWhenHidden)
       if (live) {
         page?.addEventListener('visibilitychange', endWhenHidden)
         endWhenHidden()
+      }
+      try {
+        if (!wasHidden) {
+          capture = await startCapture({
+            maxSeconds: maxDurationMs / 1000,
+            onLevel(level) { channel.event('level', level) },
+            onSamples: live
+              ? (samples) => channel.event('samples', samples, [samples.buffer])
+              : undefined,
+            keepEcho: input?.keepEcho === true,
+          })
+        }
+        if (wasHidden) {
+          capture?.cancel()
+          throw new DOMException('Live sound stopped because Möbius was hidden. Start it again.', 'AbortError')
+        }
+      } catch (error) {
+        stopWatching()
+        throw error
       }
       // Return the control surface before waiting for the first PCM frame, so
       // the app or lifecycle host can still cancel a stalled startup. The
@@ -108,7 +128,7 @@ export function createMicrophoneProvider({
           samples?.buffer ? [samples.buffer] : [],
         )
       }).catch((error) => channel.error(error))
-        .finally(() => page?.removeEventListener('visibilitychange', endWhenHidden))
+        .finally(stopWatching)
       return {
         control(action) {
           if (action === 'finish') capture.stop()

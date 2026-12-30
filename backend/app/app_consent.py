@@ -438,9 +438,10 @@ def describe_schedule(cron: Any) -> str:
 
 
 def _duration_text(milliseconds: float) -> str:
+  # Only whole hours or minutes: rounding would hide part of a raised limit.
   for size, unit in ((3_600_000, "hours"), (60_000, "minutes")):
-    if milliseconds >= 2 * size:
-      return f"{round(milliseconds / size, 1):g} {unit}"
+    if milliseconds >= 2 * size and milliseconds % size == 0:
+      return f"{milliseconds // size:g} {unit}"
   return f"{round(milliseconds / 1000, 1):g} seconds"
 
 
