@@ -584,7 +584,8 @@ def bought_credits_unusable(payload: dict[str, Any]) -> bool:
 def _mobius_credit_balance(payload: dict[str, Any]) -> str | None:
   """Everything the owner's credits can still pay for, as ``"3640.25 credits"``.
 
-  Unrounded: the screens round it as they round every credit amount. None while the credits they bought cannot be read.
+  Unrounded: the screens round it as they round every credit amount. None
+  while the credits they bought cannot be read.
   """
   parts = [_units(payload["credits"].get(name)) for name in (
     "bought_micro", "model_only_micro", "owed_micro")]

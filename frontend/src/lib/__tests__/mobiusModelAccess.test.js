@@ -143,7 +143,10 @@ test('models show the one credit balance and their prices in credits, never doll
   assert.match(spent, /used all your credits/)
   assert.match(spent, />Add credits<\/button>/)
   // Where credits cannot be bought, the page says where they can.
-  const elsewhere = page({ credits: { ...credits, model_only_micro: 0, bought_micro: 0 } })
+  const none = { credits: { ...credits, model_only_micro: 0, bought_micro: 0 } }
+  const elsewhere = page(none, { creditsSummary: { mode: 'unpaired' } })
+  // Until the wallet is read, nobody knows whether they can be bought here.
+  assert.doesNotMatch(page(none), /buy more/)
   assert.match(elsewhere, /You can buy more from a Möbius started on mobius\.you\./)
   assert.doesNotMatch(elsewhere, />Add credits</)
   assert.doesNotMatch(held + spent, /\$/)

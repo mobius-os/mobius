@@ -13,8 +13,11 @@ export const PROVIDER_AVAILABILITY_PHASE = Object.freeze({
 })
 
 // A linked Möbius account stays configured with nothing to spend (a trial
-// never activated or used up); the owner-only balance says so.
+// never activated or used up); the owner-only balance says so. While bought
+// credits cannot be read they are missing from it, so nothing is known then.
 export function mobiusOutOfCredit(info) {
+  const credits = info?.trial?.credits
+  if (credits && credits.bought_micro == null) return false
   const spendable = info?.trial?.balance?.spendable_units
   return typeof spendable === 'number' && spendable <= 0
 }

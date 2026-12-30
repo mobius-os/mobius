@@ -542,7 +542,7 @@ function ModelAccessSection({ account, creditsSummary = null, onSignIn = null, o
     const empty = credits ? balance?.micro === 0 && !unusable : access.balance.available_units <= 0
     const trialAmount = credits ? `${creditsFigure(rateMicro(TRIAL_USD, credits.usd_per_credit))} free credits` : `$${TRIAL_USD}`
     // A Möbius that sells none itself (self-hosted, unpaired) still has a next step.
-    const creditsHint = !addCredits && canBuyCredits() ? ' You can buy more from a Möbius started on mobius.you.' : ''
+    const creditsHint = creditsSummary && !addCredits && canBuyCredits() ? ' You can buy more from a Möbius started on mobius.you.' : ''
     const rate = price => (credits ? creditsFigure(rateMicro(price, credits.usd_per_credit)) : formatTokenRate(price))
     accessRows = <>
       {unread && (

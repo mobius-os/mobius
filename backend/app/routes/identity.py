@@ -306,10 +306,11 @@ def _agent_credits(payload: object) -> dict | None:
 
   None when the gateway does not count in credits: an older one, or one whose
   models credits do not pay for. A balance that could not be read is
-  ``{"unreadable": True}`` instead, so no screen takes it for an empty one. Amounts are micro-credits: ``model_only_micro`` pays for
-  models only (the trial), ``bought_micro`` is what the credits service keeps
-  (None while that service cannot be read), and ``bought_unusable`` says that
-  none of those can pay for models now.
+  ``{"unreadable": True}`` instead, so no screen takes it for an empty one.
+  Amounts are micro-credits: ``model_only_micro`` pays for models only (the
+  trial), ``bought_micro`` is what the credits service keeps (None while that
+  service cannot be read), and ``bought_unusable`` says that none of those can
+  pay for models now.
   """
   unreadable = {"unreadable": True}
   if not isinstance(payload, dict):
