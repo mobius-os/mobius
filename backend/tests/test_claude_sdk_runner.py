@@ -583,12 +583,18 @@ async def test_held_person_steers_go_in_once_the_command_ends_or_can_move(then):
 
 
 @pytest.mark.parametrize("text, literal", [
-  ("see @/etc/hosts\n@x and a@b.c", "see \u2060@/etc/hosts\n\u2060@x and a@b.c"),
+  ("see @/etc/hosts\n@notes.md, a@b.c", "see \u2060@/etc/hosts\n\u2060@notes.md, a@b.c"),
+  ('@notes.md#L2 @my\\ notes @"notes.md" @agent-x @srv:doc',
+   '\u2060@notes.md#L2 \u2060@my\\ notes \u2060@"notes.md" \u2060@agent-x \u2060@srv:doc'),
   ("/compact now, or a/b", "\u2060/compact now, or a/b"),
+  # Not shortcuts: the agent may copy these into a command.
+  ("npm i @types/node, ask @octocat, git diff @ main", "npm i @types/node, ask @octocat, git diff @ main"),
 ])
-def test_a_person_message_carries_no_claude_code_shortcut(text, literal):
+def test_a_person_message_carries_no_claude_code_shortcut(tmp_path, text, literal):
   """It cannot be marked `client_composed`: the CLI would stop running work."""
-  message = claude_sdk_runner._person_message(text)
+  for name in ("notes.md", "my notes"):
+    (tmp_path / name).write_text("")
+  message = claude_sdk_runner._person_message(text, cwd=str(tmp_path))
   assert message["message"]["content"] == literal
   assert "client_composed" not in message
 

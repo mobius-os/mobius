@@ -1086,14 +1086,30 @@ def _user_message(text: str, **extra: Any) -> dict[str, Any]:
   }
 
 
-def _person_message(text: str, **extra: Any) -> dict[str, Any]:
+def _names_claude_code_mention(mention: str, cwd: str) -> bool:
+  """Whether the CLI would act on ``@mention``: attach a file or folder that
+  exists, or read it as a quoted name, an agent or a `server:resource`."""
+  path = mention.replace("\\ ", " ").split("#", 1)[0]
+  return mention.startswith(('"', "agent-")) or ":" in mention or any(
+    os.path.exists(os.path.join(cwd, os.path.expanduser(name)))
+    for name in (path, path.rstrip(".,;!?)")) if name
+  )
+
+
+def _person_message(text: str, *, cwd: str, **extra: Any) -> dict[str, Any]:
   """A person's message that moves running work to the background.
 
   The CLI does that only for a human origin, and stops the work instead when
   the message is marked `client_composed`. Without that mark it would act on
   @file and a leading /command, so an invisible word joiner keeps both plain.
+  Any other @ (`npm install @types/node`) stays untouched: the agent could copy
+  the joiner into a command.
   """
-  literal = re.sub(r"(?<!\S)@|\A/", "\u2060\\g<0>", text)
+  literal = re.sub(
+    r"(?<!\S)@((?:[^\s\\]|\\ )+)|\A/",
+    lambda found: ("\u2060" if found[1] is None or _names_claude_code_mention(found[1], cwd) else "") + found[0],
+    text,
+  )
   message = _user_message(literal, origin={"kind": "human"}, **extra)
   del message["client_composed"]
   return message
@@ -1217,8 +1233,10 @@ class ActiveClaudeClient:
   def __init__(
     self, client: ClaudeSDKClient, chat_id: str, run_marker: str | None = None,
     *, sink=None, run_generation: int | None = None, model: str | None = None,
+    cwd: str = "",
   ):
     self.chat_id = chat_id
+    self._cwd = cwd
     self.model = model
     self.kind = RunnerKind.CLAUDE_SDK
     self._client = client
@@ -1406,10 +1424,11 @@ class ActiveClaudeClient:
           if self.native_work is not None:
             self.native_work.keep_moved_work(self.progress.running_tools())
         write_started = attempt.sent = True
-        compose = _person_message if attempt.from_person else _user_message
-        await self._client.query(_one_message(compose(
-          attempt.text, uuid=attempt.uuid, priority=attempt.priority,
-        )))
+        fields = {"uuid": attempt.uuid, "priority": attempt.priority}
+        await self._client.query(_one_message(
+          _person_message(attempt.text, cwd=self._cwd, **fields)
+          if attempt.from_person else _user_message(attempt.text, **fields)
+        ))
     except asyncio.CancelledError:
       self._native_queue_needs_cancel |= write_started
       self._reject_steer(attempt)
@@ -2821,7 +2840,7 @@ async def run_claude_sdk_turn(
     active_client = ActiveClaudeClient(
       client, chat_id=chat_id, run_marker=base_env.get(RUN_MARKER_ENV), sink=bc,
       run_generation=run_generation,
-      model=_model,
+      model=_model, cwd=cwd,
     )
     if reused:
       # Known already: a Stop during the control-tools check can end it.

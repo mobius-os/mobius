@@ -207,7 +207,7 @@ async def _steer_during(api, tmp_path, ready) -> tuple[float, dict, _Bus]:
     sent = time.monotonic()
     private = tmp_path / "private.txt"
     private.write_text("PRIVATE-FILE-CONTENT")
-    text = f"use blue, not @{private}"
+    text = f"use blue, not @{private} or @types/node"
     assert await steer_into_active_turn(
       CHAT_ID, text, [{"role": "user", "content": text, "cid": "one"}],
     )
@@ -223,6 +223,7 @@ async def _steer_during(api, tmp_path, ready) -> tuple[float, dict, _Bus]:
   assert result["error"] is None, result
   assert "use blue" in api.follow_up["text"]
   assert "PRIVATE-FILE-CONTENT" not in api.follow_up["text"]
+  assert " @types/node" in api.follow_up["text"]
   assert not [event for event in bus.events if event["type"] == "error"]
   # The turn stayed open for every answer the model was asked for.
   answers = [event for event in bus.events if event["type"] == "text"]
