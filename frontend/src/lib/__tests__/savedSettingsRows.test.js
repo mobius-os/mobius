@@ -29,7 +29,7 @@ test('Keys opens with its last count, and a vault that is down says so instead',
   const client = new QueryClient()
   assert.match(render(client, keys), /Checking…/)
   client.setQueryData(['settings', 'row', 'keys'], { count: 4, lastUsed: null, waiting: 1 })
-  assert.match(render(client, keys), /4 keys[\s\S]*Not used yet[\s\S]*1 needs you/)
+  assert.match(render(client, keys), /4 keys · not used yet[\s\S]*1 needs you/)
   client.setQueryData(KEYS_QUERY, { available: false, keys: [], requests: [] })
   const down = render(client, keys)
   assert.match(down, /The key vault isn’t running/)

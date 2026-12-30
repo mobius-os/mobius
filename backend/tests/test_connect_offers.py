@@ -5,7 +5,6 @@ back into the same app, so delivery, verification, acceptance and redemption
 all run their real endpoints. Only the runner process is simulated: it pairs
 by calling the recipient's real ``/api/connect/pair``.
 """
-from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 import httpx
@@ -109,7 +108,8 @@ def test_offer_is_verified_and_accepting_pairs_the_recipients_new_machine(client
   assert offer["from_handle"] == "ana" and offer["agent"] is True
   note = db.query(models.Notification).filter_by(source_id=offer["id"]).one()
   assert note.title == "@ana offered you access to their Möbius"
-  assert note.body == "Accept it to add it to your machines (full access)."
+  assert note.target == offers.DEVICES_TARGET == "/shell/?settings=devices"
+  assert note.body.startswith("Accept in Settings › Devices")
 
   peers["me"] = "bob"
   accepted = client.post(f"/api/connect/offers/received/{offer['id']}/accept", headers=auth)
@@ -117,7 +117,7 @@ def test_offer_is_verified_and_accepting_pairs_the_recipients_new_machine(client
   assert accepted.json()["status"] == "accepted"
   granted = db.query(models.Notification).filter(
     models.Notification.title == "@bob can now control this Möbius").one()
-  assert granted.body == "They accepted your offer of access. Revoke it any time."
+  assert granted.body == "They accepted your access offer. Revoke it any time in Settings › Devices."
 
   [(label, base_url, _code, agent)] = peers["paired"]
   assert (label, base_url, agent) == ("@bob", f"https://{HOST}", True)
@@ -130,6 +130,10 @@ def test_offer_is_verified_and_accepting_pairs_the_recipients_new_machine(client
   # Accepting again only repeats the answer.
   again = client.post(f"/api/connect/offers/received/{offer['id']}/accept", headers=auth)
   assert again.status_code == 200 and len(peers["paired"]) == 1
+  [connected] = db.query(models.Notification).filter(
+    models.Notification.title == "@bob can now control this Möbius").all()
+  assert connected.target == "/shell/?settings=devices"
+  assert "Settings › Devices" in connected.body
 
 
 def test_waiting_on_the_other_mobius_holds_no_connection(client, auth, peers, monkeypatch):
@@ -226,7 +230,9 @@ def test_declining_removes_the_offer(client, auth, peers):
 def test_sender_needs_a_handle_and_cannot_offer_to_themselves(client, auth, peers):
   assert send(client, auth, handle="@ana").status_code == 400
   peers["me"] = None
-  assert send(client, auth).status_code == 409
+  refused = send(client, auth)
+  assert refused.status_code == 409
+  assert "Settings › Accounts › Möbius" in refused.json()["detail"]
 
 
 def test_withdrawing_during_pairing_undoes_the_access(client, auth, peers):
@@ -351,26 +357,3 @@ def test_a_runner_sign_in_saved_before_a_crash_completes_the_profile(tmp_path, m
   # No saved sign-in: pairing never happened, so the profile is left to revoke.
   assert connect_outbound._complete_interrupted_pairing(unpaired) is False
   assert connect_outbound.profile_status(unpaired) == "connecting"
-
-
-def test_an_offer_opens_the_app_allowed_to_manage_computers(client, auth, db, peers):
-  """Whatever it is called: Möbius knows the app by its permission."""
-  def app(slug, name, manages, deleted=False):
-    row = models.App(
-      slug=slug, name=name, description="", jsx_source="x", compiled_path="",
-      source_dir=f"/tmp/mobius-tests/{slug}", connect_manage=manages,
-    )
-    if deleted:
-      row.deleted_at = datetime.now(UTC)
-    db.add(row)
-    db.commit()
-    return row
-
-  app("old-machines", "Old Machines", True, deleted=True)
-  app("connect", "Connect", False)
-  manager = app("my-computers", "My Computers", True)
-  assert send(client, auth).status_code == 200
-  [offer] = received(client, auth)
-  note = db.query(models.Notification).filter_by(source_id=offer["id"]).one()
-  assert note.body == "Accept it in My Computers to add it to your machines (full access)."
-  assert note.target == f"/shell/?app={manager.id}"
