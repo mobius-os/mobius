@@ -1104,6 +1104,7 @@ def test_every_catalog_limit_key_reads_in_plain_words():
   for duration, words in (
     (8_000, "8 seconds"), (300_000, "5 minutes"), (4 * 60 * 60_000, "4 hours"),
     (122 * 60_000, "122 minutes"), (7_379_000, "7379 seconds"),
+    (30_001, "30.001 seconds"), (4 * 60 * 60_000 - 1, "14399.999 seconds"),
   ):
     assert app_consent._runtime_text("media.microphone.capture", {
       "description": "Use the device microphone while this app is visible.",
