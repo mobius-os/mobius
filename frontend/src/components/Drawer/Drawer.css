@@ -981,22 +981,23 @@
 
 /* ── Inline rename ─────────────────────────────────── */
 
-/* The chat row itself is the field. Keep its title inset and 40px slot. */
+/* Fill the row inside its rim, leaving height and title inset to the row. */
 .drawer__item--editing:has(> .drawer__chat-rename) {
   position: relative;
   isolation: isolate;
-  cursor: text;
 }
 
 .drawer__item.drawer__item--editing:has(> .drawer__chat-rename:focus)::before {
   border-color: var(--focus-edge, var(--accent));
 }
 
-.drawer__item--editing > .drawer__chat-rename {
+.drawer__item.drawer__item--editing > .drawer__chat-rename {
+  position: absolute;
+  inset: 0;
   width: 100%;
-  min-width: 0;
-  height: 28px;
-  padding: 0;
+  height: 100%;
+  padding-block: 0;
+  padding-inline: inherit;
   border: 0;
   outline: none;
   background: transparent;
@@ -1008,7 +1009,7 @@
   -webkit-text-stroke: 0.6px currentColor;
 }
 
-.drawer__item--editing:has(> .drawer__rename-input) {
+.drawer__item--editing:where(:has(> .drawer__rename-input)) {
   padding: 4px 6px;
 }
 
