@@ -3,6 +3,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { click, fire, mount, unmountAll } from './mountedRender.js'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
@@ -23,7 +24,8 @@ const markup = node => node.nodeType === 3 ? node.textContent : `<${node.tagName
   node.childNodes.map(markup).join('')}</${node.tagName.toLowerCase()}>`
 // Several messages start as one line; this is the tray with its list opened.
 function openedList(props) {
-  const { container } = mount(createElement(QueuedMessages, props))
+  // A person's picture is read through the shell's query cache.
+  const { container } = mount(createElement(QueryClientProvider, { client: new QueryClient() }, createElement(QueuedMessages, props)))
   click(container.querySelector('.queued__hdr'))
   const html = container.childNodes.map(markup).join('')
   unmountAll()
@@ -57,17 +59,17 @@ test('the queued message open in the chat box offers Stop editing instead of the
     'only the other row keeps its pencil')
 })
 
-test('a shared chat names someone else\'s queued message and offers its controls only to whoever may use them', () => {
+test('a shared chat shows whose queued message is someone else\'s and offers its controls only to whoever may use them', () => {
   const shared = [
     { cid: 'g1', content: 'From alice', _author: { role: 'guest', handle: '@alice', member: 'm1' } },
     { cid: 'o1', content: 'From the owner', _author: { role: 'owner', handle: '@sam', member: null } },
   ]
   const asBob = openedList({ items: shared, viewer: { role: 'guest', handle: '@bob' } })
-  assert.match(asBob, /class="queued__author">@alice<\/span>/)
-  assert.match(asBob, /class="queued__author">@sam<\/span>/)
+  assert.match(asBob, /queued__author-picture" role="img" aria-label="@alice"/)
+  assert.match(asBob, /queued__author-picture" role="img" aria-label="@sam"/)
   assert.doesNotMatch(asBob, /Edit queued message|Cancel queued message/)
   const asOwner = openedList({ items: shared })
-  assert.match(asOwner, /class="queued__author">@alice<\/span>/)
+  assert.match(asOwner, /queued__author-picture" role="img" aria-label="@alice"/)
   assert.equal(asOwner.match(/aria-label="Edit queued message"/g)?.length, 1, 'only her own row has a pencil')
   assert.equal(asOwner.match(/aria-label="Cancel queued message"/g)?.length, 2)
   // Only the owner sends queued rows into the running turn; a guest never does.

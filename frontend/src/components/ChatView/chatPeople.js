@@ -9,6 +9,13 @@
 
 export const OWNER_VIEWER = Object.freeze({ role: 'owner', handle: '' })
 
+/** The author mark for a row the viewer just wrote, before the server's own
+ * stamp comes back. An unmarked row is the owner's, so without it a guest's
+ * message starts out on the owner's side. The owner's need no mark. */
+export function authorMark(viewer = OWNER_VIEWER) {
+  return viewer?.role === 'guest' ? { _author: { role: 'guest', handle: viewer.handle || '' } } : {}
+}
+
 function stampOf(message) {
   const author = message?._author
   if (!author || typeof author !== 'object') return null
@@ -60,15 +67,15 @@ export function chatPeople(messages, isPersonRow) {
 }
 
 /**
- * How one person's row reads for `viewer`: `{ own, label }`. `own` keeps it on
- * the right as one's own; anyone else's sits on the left. `label` is the
- * author's @handle (the owner's unstamped rows borrow the handle a stamped
- * owner row carries), the sender of a row nobody in the chat wrote, or ''
- * when there is nothing to name.
+ * How one person's row reads for `viewer`: `{ own, handle, label }`. `own`
+ * keeps it on the right as one's own, unnamed; anyone else's sits on the left.
+ * `handle` is whose picture goes beside it (the owner's unstamped rows borrow
+ * the handle a stamped owner row carries), and `label` names the sender of a
+ * row nobody in the chat wrote. Each is '' when there is none.
  */
 export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = '') {
   const sender = senderOf(message)
-  if (sender) return { own: false, label: sender }
+  if (sender) return { own: false, handle: '', label: sender }
   const stamp = stampOf(message)
   const role = stamp?.role || 'owner'
   const handle = stamp?.handle || (role === 'owner' ? ownerHandle : '')
@@ -76,7 +83,7 @@ export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = 
     ? viewer?.role !== 'guest'
     : viewer?.role === 'guest' && !!handle
       && handle.toLowerCase() === String(viewer.handle || '').toLowerCase()
-  return { own, label: handle }
+  return { own, handle: own ? '' : handle, label: '' }
 }
 
 /** Whether two rows come from the same person or sender, so they may share one bubble. */

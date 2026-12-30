@@ -1,7 +1,7 @@
 /* MessageMetaRow keeps a message's time and actions in one row: its time,
    Copy, and on an answer's reply footer (`side="start"`) Branch and any
    References (its children). Beside an owner message's bubble it is revealed
-   on tap; a reply footer reads how long ago the answer settled (or, until
+   on tap, after the `name` of whoever else wrote it; a reply footer reads how long ago the answer settled (or, until
    that is known, began), aligned with the reply's prose, and appears when the
    reply is tapped, keyboard-focused, or hovered with a fine pointer.
    `copy(button)` returns the clipboard payload (see MessageCopyButton), or
@@ -18,6 +18,7 @@ import { formatDateTime, formatRecentDateTime } from '../../lib/dateTimeFormat.j
 import { useMinuteNow } from './countdownClock.js'
 
 function MessageMetaRow({
+  name = '',
   timestamp,
   timeIsStart = false,
   copy: readCopy,
@@ -52,6 +53,7 @@ function MessageMetaRow({
     <div
       className={`chat__msg-meta chat__msg-meta--${side}${visible ? ' chat__msg-meta--visible' : ''}`}
     >
+      {name && <span className="chat__ts">{name}</span>}
       {time}
       {(copy || copyPending) && <MessageCopyButton read={copy} pending={copyPending} />}
       {branch && <MessageBranchButton branch={branch} />}

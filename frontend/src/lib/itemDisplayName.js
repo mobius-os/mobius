@@ -5,5 +5,5 @@
 export function itemDisplayName(kind, name) {
   const text = typeof name === 'string' ? name : String(name ?? '')
   if (text.trim()) return text
-  return kind === 'chat' ? 'Untitled chat' : 'Unnamed app'
+  return kind === 'chat' || kind === 'remote-chat' ? 'Untitled chat' : 'Unnamed app'
 }

@@ -33,6 +33,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.local_metrics import collect_local_metrics
 from app.deps import (
+  get_current_owner,
   get_handle_directory_reader,
   get_identity_reader,
   get_owner_or_app_with_identity_manage,
@@ -626,6 +627,14 @@ async def read_handle_hosts(
     "linked": hosts is not None,
     "hosts": hosts or [],
   }
+
+
+@router.get("/handles/{handle}/picture")
+async def read_handle_picture(handle: str, owner: models.Owner = Depends(get_current_owner)):
+  """The picture this person publishes (``people_pictures``), for the
+  sidebar's shared chats."""
+  from app.people_pictures import picture_response
+  return await picture_response(owner.id, handle)
 
 
 def _merge_local_deployment(payload: dict) -> dict:

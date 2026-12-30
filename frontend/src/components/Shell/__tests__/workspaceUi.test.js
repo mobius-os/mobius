@@ -989,7 +989,7 @@ test('large drawer lists memoize ordering and row actions without changing row o
   )
   assert.match(
     drawer,
-    /const projectedDrawerItems = pins\.projectedItems[\s\S]*?useMemo\(\(\) => buildDrawerSections\([\s\S]*?\), \[projectedDrawerItems\]\)/,
+    /const projectedDrawerItems = pins\.projectedItems[\s\S]*?useMemo\(\(\) => buildDrawerSections\([\s\S]*?\), \[projectedDrawerItems, receivedChats\]\)/,
   )
   assert.match(drawer, /const filteredApps = useMemo\(/)
   assert.match(drawer, /const rowActions = useMemo\(/)

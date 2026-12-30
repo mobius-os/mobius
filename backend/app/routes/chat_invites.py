@@ -47,10 +47,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (
-  chat_authors, chat_shares, federation_transport, frame_relay, handle_delivery, models, sealed_secrets, settled,
+  chat_authors, chat_shares, federation_transport, frame_relay, handle_delivery, models, people_pictures,
+  sealed_secrets, settled,
 )
 from app.database import SessionLocal, get_db
-from app.deps import Principal, get_current_owner, get_principal, reject_cross_site
+from app.deps import Principal, acts_for_guest, get_current_owner, get_principal, reject_cross_site
 from app.net_utils import rate_limit_client
 from app.request_body_limits import LARGEST_BODY_BYTES
 from app.timeutil import now_naive_utc
@@ -304,8 +305,12 @@ def _view(row: models.ReceivedChatInvite) -> dict:
   return {
     "id": row.id, "from_handle": row.from_handle, "chat_title": row.chat_title,
     "status": row.status, "received_at": _iso(row.received_at), "expires_at": _iso(row.expires_at),
-    # The host's chat id, which the frame checks its session against.
-    **({"chat_id": row.remote_chat_id} if row.status == "accepted" and row.remote_chat_id else {}),
+    # The host's chat id, which the frame checks its session against, and the
+    # owner's own last activity in it (joining, then writing): never the
+    # host's, so her chat list only moves for what she did.
+    **({
+      "chat_id": row.remote_chat_id, "activity_at": _iso(row.last_wrote_at or row.responded_at or row.received_at),
+    } if row.status == "accepted" and row.remote_chat_id else {}),
   }
 
 
@@ -318,7 +323,12 @@ def get_receiving_owner(principal: Principal = Depends(get_principal)) -> Princi
 
 
 @router.get("")
-def list_received(_: models.Owner = Depends(get_current_owner), db: Session = Depends(get_db)):
+def list_received(
+  _: models.Owner = Depends(get_current_owner), principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  if acts_for_guest(principal):
+    raise HTTPException(403, "Only the owner sees the chats shared with them.")
   now = now_naive_utc()
   rows = db.query(models.ReceivedChatInvite).filter(
     models.ReceivedChatInvite.status.in_(("pending", "accepted")),
@@ -559,6 +569,24 @@ def _carries_own_token(request: Request) -> bool:
   return any(token and decode_access_token(token) is not None for token in candidates)
 
 
+# The guest calls that are the owner writing in the chat: a message or answers.
+_WRITES = re.compile(r"/chats/[^/]+/(messages|input-requests/answers)")
+
+
+# A person's picture beside their messages (routes/chat_shares).
+_PICTURE = re.compile(r"/chats/[^/]+/people/([^/]+)/picture")
+
+
+def _wrote(invite_id: str) -> None:
+  with SessionLocal() as db:
+    row = db.get(models.ReceivedChatInvite, invite_id)
+    if row is None:  # left meanwhile
+      return
+    row.last_wrote_at = now_naive_utc()
+    db.commit()
+  _changed()
+
+
 @router.api_route("/{invite_id}/{key}/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def relay_chat_call(invite_id: str, key: str, path: str, request: Request, db: Session = Depends(get_db)):
   if not frame_relay.key_valid(RELAY_PURPOSE, invite_id, key):
@@ -571,17 +599,29 @@ async def relay_chat_call(invite_id: str, key: str, path: str, request: Request,
   suffix = _clean_path(path)
   if not relay_allowed(request.method, suffix, chat_id) or _carries_own_token(request):
     raise HTTPException(403, "Only the chat's owner can do this.")
+  owner_id = db.query(models.Owner.id).scalar()
   # A reply can stream for many minutes; hold no database connection.
   db.close()
+  if picture := _PICTURE.fullmatch(suffix):
+    # Whose picture it is, this Möbius finds out itself, so nobody's address
+    # book goes through the host, and it works with a host too old to answer.
+    return await people_pictures.picture_response(owner_id, picture[1])
   declared = request.headers.get("content-length", "")
   if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
     raise HTTPException(413, "That is too large to send.")
   body = await request.body()
   if len(body) > MAX_REQUEST_BYTES:
     raise HTTPException(413, "That is too large to send.")
-  return await frame_relay.forward(
+  answer = await frame_relay.forward(
     request, host=host, suffix=suffix, body=body,
     unreachable=HTTPException(502, f"Couldn't reach {sender}'s Möbius. Try again soon."),
     what=f"shared chat {invite_id}", stream=federation_transport.federation_stream,
     max_bytes=MAX_ANSWER_BYTES, stream_seconds=STREAM_SECONDS, attachments=True,
   )
+  if request.method == "POST" and answer.status_code < 300 and _WRITES.fullmatch(suffix):
+    # The message is already in the chat: a failed note of when never fails it.
+    try:
+      await settled.run_settled(_wrote, invite_id)
+    except Exception as exc:
+      log.warning("noting a write in shared chat %s failed: %s", invite_id, exc)
+  return answer

@@ -1,25 +1,14 @@
-/* The Shared tab's received part: invitations to answer, then chats other
-   people shared with the owner, each opening in her own Möbius. Every call
-   goes to this Möbius (routes/chat_invites); the other person's Möbius is
-   only ever reached from the server. */
+/* The Shared tab's received part: invitations to answer, then the chats other
+   people shared with the owner. Every call goes to this Möbius
+   (routes/chat_invites); the other person's Möbius is only ever reached from
+   the server. */
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
 import { chatInvites } from '../../api/chatSharing.js'
+import { RECEIVED_CHATS_KEY, receivedChatsQuery } from '../../lib/receivedChats.js'
 import Button from '../ui/Button.jsx'
 import './ReceivedChats.css'
-
-export const RECEIVED_CHATS_KEY = ['chat-invites']
-
-export const receivedChatsQuery = {
-  queryKey: RECEIVED_CHATS_KEY,
-  queryFn: async () => jsonOrThrow(await chatInvites.list(), 'Shared chats:'),
-  // New invitations arrive from elsewhere; look again now and then while
-  // the list is on screen, and whenever the window comes back.
-  refetchInterval: 60_000,
-  refetchOnWindowFocus: true,
-  staleTime: 10_000,
-}
 
 function Invitation({ invitation, onAnswered }) {
   const [busy, setBusy] = useState('')
@@ -32,7 +21,7 @@ function Invitation({ invitation, onAnswered }) {
         ? await chatInvites.accept(invitation.id)
         : await chatInvites.decline(invitation.id)
       const answered = await jsonOrThrow(response, kind === 'accept' ? 'Couldn’t join:' : 'Couldn’t decline:')
-      onAnswered(kind === 'accept' ? answered : null)
+      await onAnswered(kind === 'accept' ? answered : null)
     } catch (cause) {
       setProblem(cause?.message || 'That didn’t work. Try again.')
     } finally {
@@ -57,15 +46,14 @@ function Invitation({ invitation, onAnswered }) {
   )
 }
 
-// `onOpen(row)` opens a received chat; `activeId` marks the one on screen.
-// `ownBelow` names the owner's own shared rows when they follow this part.
-export default function ReceivedChats({ onOpen, activeId = null, ownBelow = false }) {
+// `rows` are the received chats' sidebar rows, drawn by the sidebar itself;
+// `onJoined(invite)` opens a chat just joined. `ownBelow` names the owner's own
+// shared rows when they follow this part.
+export default function ReceivedChats({ rows, onJoined, ownBelow = false }) {
   const queryClient = useQueryClient()
   const received = useQuery(receivedChatsQuery)
   const invitations = received.data?.invitations || []
-  const shared = received.data?.shared_with_me || []
-  if (!invitations.length && !shared.length) return null
-  const refresh = () => queryClient.invalidateQueries({ queryKey: RECEIVED_CHATS_KEY })
+  if (!invitations.length && !rows.length) return null
 
   return (
     <>
@@ -76,32 +64,19 @@ export default function ReceivedChats({ onOpen, activeId = null, ownBelow = fals
             <Invitation
               key={invitation.id}
               invitation={invitation}
-              onAnswered={joined => {
-                refresh()
-                if (joined) onOpen?.(joined)
+              onAnswered={async joined => {
+                // The chat's tab opens only once the list holds it.
+                await queryClient.invalidateQueries({ queryKey: RECEIVED_CHATS_KEY })
+                if (joined) onJoined?.(joined)
               }}
             />
           ))}
         </ul>
       )}
-      {shared.length > 0 && (
+      {rows.length > 0 && (
         <>
           <h3 className="drawer__label drawer__label--section received-chats__label">Shared with you</h3>
-          <ul className="received-chats__list">
-            {shared.map(row => (
-              <li key={row.id} className={`drawer__row${activeId === row.id ? ' drawer__row--active' : ''}`}>
-                <button
-                  type="button"
-                  className={`drawer__item${activeId === row.id ? ' drawer__item--active' : ''}`}
-                  onClick={() => onOpen?.(row)}
-                  title={`${row.chat_title || 'Shared chat'}, from ${row.from_handle}`}
-                >
-                  <span className="drawer__item-text">{row.chat_title || 'Shared chat'}</span>
-                  <span className="received-chats__from">{row.from_handle}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          {rows}
         </>
       )}
     </section>

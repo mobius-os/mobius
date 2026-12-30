@@ -1,9 +1,9 @@
 /* A shared chat's people line: one quiet row above the transcript, aligned
-   with its reading column (as a helper's header is). Theme tokens only. */
-.chat__people { flex: 0 0 auto; background: var(--bg); }
+   with its reading column (as a helper's header is). Its room (.chat__people)
+   is ChatView.css's. Theme tokens only. */
 .chat__people-inner {
   display: flex; align-items: center; max-width: 768px; margin: 0 auto;
-  padding: 4px 12px; box-sizing: border-box; min-height: 36px;
+  height: 100%; padding: 0 12px; box-sizing: border-box;
 }
 .chat__people-line {
   display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%;
@@ -14,6 +14,7 @@
 button.chat__people-line { cursor: pointer; }
 button.chat__people-line:hover { background: var(--surface-2); color: var(--text); }
 button.chat__people-line:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.chat__people-line .person-pictures { --person-size: 22px; }
 .chat__people-icon { flex: none; }
 .chat__people-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (pointer: coarse) {
