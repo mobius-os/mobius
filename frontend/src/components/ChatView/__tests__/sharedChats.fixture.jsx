@@ -7,7 +7,7 @@
 // `?received=1` an invitation and a chat shared with @sam. `?as=guest` is that chat as @alice sees it in
 // her chat-only session (the tree ChatEmbed renders once its grant is
 // exchanged); `?card=approval|key` ends it on a card only the owner may answer,
-// and `?alone=1` loads @alice's rows only. `?work=1` gives its second reply a
+// `?alone=1` loads only @alice's rows and `?new=1` none yet. `?work=1` gives its second reply a
 // note and steps on the way, which @alice is sent as bare markers, and
 // `?live=1` has a reply still being written, whose stream
 // `window.chatEvent(event)` publishes on. `?page=public` is the public
@@ -107,6 +107,11 @@ if (card) {
   })
 }
 if (params.has('alone')) transcripts.trip = transcripts.trip.slice(2, 4)
+const unwritten = params.has('new')
+if (unwritten) {
+  transcripts.trip = []
+  chats.find(entry => entry.id === 'trip').has_messages = false
+}
 for (const entry of chats) {
   transcripts[entry.id] ||= [
     { role: 'user', id: `${entry.id}-u`, cid: `${entry.id}-c`, ts: now - 500000, content: `About ${entry.title.toLowerCase()}.` },
@@ -118,7 +123,7 @@ const detail = id => ({
   run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: null, handoff: null,
   ...(live && id === 'trip' ? { running: true, run_id: 'a4', run_status: 'running', active_assistant_message_id: 'a4' } : {}),
   // A shared chat's queue holds the owner's next message and a guest's.
-  pending_messages: id === 'trip' && !card && !live ? [
+  pending_messages: id === 'trip' && !card && !live && !unwritten ? [
     { role: 'user', cid: 'q-owner', ts: now - 2000, content: 'Then book the guesthouse.', _author: owner },
     { role: 'user', cid: 'q-alice', ts: now - 1000, content: 'And find a fado bar for Friday.', _author: alice },
   ] : [],

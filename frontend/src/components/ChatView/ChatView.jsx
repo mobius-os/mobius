@@ -7478,6 +7478,19 @@ export default function ChatView({
         diffEntries={chatDiffEntries}
         changesReturnFocusRef={changesReturnFocusRef}
       />
+      {/* Above whichever body is showing: the welcome and the load error fill
+          the chat, so a line after them would end up behind the composer. */}
+      {!helperDelegationId && (people.several || listFacts?.shared) && (
+        <Suspense fallback={null}>
+          <SharedChatPeopleLine
+            chatId={chatId}
+            shared={!!listFacts?.shared}
+            people={people}
+            viewer={viewer}
+            onOpen={embedded ? null : () => showPanel('sharing')}
+          />
+        </Suspense>
+      )}
       {showEmpty && (
         <div className="chat__empty-wrap">
           {embedded && !embedGreeting ? (
@@ -7559,17 +7572,6 @@ export default function ChatView({
             </button>
           </div>
         </div>
-      )}
-      {!helperDelegationId && (people.several || listFacts?.shared) && (
-        <Suspense fallback={null}>
-          <SharedChatPeopleLine
-            chatId={chatId}
-            shared={!!listFacts?.shared}
-            people={people}
-            viewer={viewer}
-            onOpen={embedded ? null : () => showPanel('sharing')}
-          />
-        </Suspense>
       )}
       {!showEmpty && !showLoadError && (
       <div
@@ -7793,6 +7795,45 @@ export default function ChatView({
                       <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
                     </button>
                   )}
+                  {resumeNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge chat__resume-nudge"
+                      {...composerAdjacentActionProps(revealConversationTail, {
+                        activateOnTouchEnd: true,
+                      })}
+                    >
+                      {pendingLimitPark
+                        ? autoResumeEnabled
+                          ? (() => {
+                              const label = formatResetTime(pendingLimitCheckAt)
+                              return label
+                                ? `Queued to retry ${label}`
+                                : 'Queued to retry automatically'
+                            })()
+                          : limitResetElapsed
+                            ? 'Ready to retry — availability unconfirmed'
+                            : 'Provider limit reached — continuation available'
+                        : pendingResumeBlock?.pause?.kind === 'restart' && !pendingResumeBlock.pause.manual
+                          ? 'Paused for restart — continuing automatically'
+                          : pendingResumeBlock?.pause?.kind === 'provider_refusal'
+                            ? 'Model declined — choose how to continue'
+                            : 'Turn paused — tap to resume'}
+                    </button>
+                  )}
+                  {blockNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(waitingBlock.node),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      {waitingBlock.appName} is waiting for you — tap to view
+                    </button>
+                  )}
+                  {/* The question cues come last, nearest the composer. */}
                   {questionNudgeShown && (
                     <button
                       type="button"
@@ -7815,44 +7856,6 @@ export default function ChatView({
                       )}
                     >
                       Question waiting in chat — tap to view
-                    </button>
-                  )}
-                  {blockNudgeShown && (
-                    <button
-                      type="button"
-                      className="chat__question-nudge"
-                      {...composerAdjacentActionProps(
-                        () => revealPendingQuestion(waitingBlock.node),
-                        { activateOnTouchEnd: true },
-                      )}
-                    >
-                      {waitingBlock.appName} is waiting for you — tap to view
-                    </button>
-                  )}
-                  {resumeNudgeShown && (
-                    <button
-                      type="button"
-                      className="chat__resume-nudge"
-                      {...composerAdjacentActionProps(revealConversationTail, {
-                        activateOnTouchEnd: true,
-                      })}
-                    >
-                      {pendingLimitPark
-                        ? autoResumeEnabled
-                          ? (() => {
-                              const label = formatResetTime(pendingLimitCheckAt)
-                              return label
-                                ? `Queued to retry ${label}`
-                                : 'Queued to retry automatically'
-                            })()
-                          : limitResetElapsed
-                            ? 'Ready to retry — availability unconfirmed'
-                            : 'Provider limit reached — continuation available'
-                        : pendingResumeBlock?.pause?.kind === 'restart' && !pendingResumeBlock.pause.manual
-                          ? 'Paused for restart — continuing automatically'
-                          : pendingResumeBlock?.pause?.kind === 'provider_refusal'
-                            ? 'Model declined — choose how to continue'
-                            : 'Turn paused — tap to resume'}
                     </button>
                   )}
                 </div>

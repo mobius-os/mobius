@@ -54,7 +54,7 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
   { type: 'text', content: params.get('long') === '1' ? `${para.repeat(6)}\n\n`.repeat(6) : 'The notes are drafted. One thing is yours, below.' }] })
 
 const state = { open: itemCount ? items : params.get('approval') === '1' ? [publish] : params.get('restart') === '1' ? [tone, restartRequest] : [tone], queued: [], site: 'a-ask', version: 1,
-  running: false, runId: null, reply: '', asked: [], down: false, pressed: null }
+  running: false, runId: null, reply: '', asked: [], down: false, pressed: null, runUpdates: 13 }
 const lose = params.get('lose') === '1'
 // `withdrawn=1` (with `lose`): the answers never commit; meanwhile the agent
 // withdraws the question answered (its closure record written), and the
@@ -76,8 +76,12 @@ const runStream = () => eventStream(controller => {
     items: state.reply ? [{ type: 'text', content: state.reply, text_item_id: `t-${state.runId}` }] : [] }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
 })
+// `runUpdates` is the server's runtime_revision: the id of the chat's latest
+// run lifecycle row, written at every start and close, so it only rises. The
+// client keeps the newest revision it has read and drops an older one.
 const begin = id => {
   Object.assign(state, { running: true, runId: id, reply: '', asked: [] })
+  state.runUpdates += 1
   chat.running = true
   chat.updated_at = new Date().toISOString()
 }
@@ -90,6 +94,7 @@ const close = () => {
   state.site = state.runId
   state.version += 1
   state.running = false
+  state.runUpdates += 1
   chat.running = false
   chat.updated_at = new Date().toISOString()
   return reply
@@ -277,7 +282,7 @@ async function serve(path, method, options, query) {
   const detail = () => ({
     ...chat, ...page(),
     run_id: state.running ? state.runId : null, run_status: state.running ? 'running' : null,
-    runtime_revision: 10 + state.version * 2 + (state.running ? 0 : 1),
+    runtime_revision: state.runUpdates,
     active_assistant_message_id: state.running ? state.runId : null, goal: null, handoff: null, pending_messages: state.queued, pending_question_id: null,
     waits: [], background_helpers: [], owner_requests: state.open, owner_block_run_id: state.site,
     owner_requests_version: state.version,

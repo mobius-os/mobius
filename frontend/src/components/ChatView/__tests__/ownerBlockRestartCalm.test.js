@@ -117,3 +117,16 @@ test('the question still open steps aside for the resumed turn and comes back be
     assert.deepEqual(orders, ['r-tone r-restart', 'r-restart | r-tone', 'r-restart'], 'the restart’s card stays above, in one order')
   })
 })
+
+// The page can see Möbius back (its readiness check passed) while its event
+// stream is still waiting to reconnect, so the resumed turn's start event is
+// lost; the reconnect's read of the chat must still find the turn.
+test('a resumed turn that starts before the event stream reconnects still folds the question away (desktop)', { skip }, async () => {
+  await withPage(SIZES[1], async page => {
+    await press(page, { answer: false })
+    await page.evaluate(() => window.server.restart())
+    await page.evaluate(() => { window.server.up(); window.turn.start('resume-1') })
+    await page.waitForFunction(() => window.blockState().live === null, null, { timeout: 20000 })
+    assert.deepEqual((await frames(page)).at(-1).cards.map(card => card.entries), ['r-restart'])
+  })
+})
