@@ -23,7 +23,7 @@ const MICRO_PER_CENT = 10_000
 const WAIVER = 'I want my credits now, and understand I lose the right to cancel any I use.'
 
 /* What credits pay for. Only a gateway that takes them for models sends `credits`. */
-const creditsUse = models => (models ? 'For Möbius models and apps that charge per use.' : 'For apps that charge per use.')
+const creditsUse = models => (models && !models.loading ? 'For Möbius models and apps that charge per use.' : 'For apps that charge per use.')
 
 export default function WalletSection({
   summary, credits = null, terms, busy = false, updating = false, notice = null, refusal = null,
@@ -35,6 +35,7 @@ export default function WalletSection({
   useEffect(() => { if (notice === 'paid') setBuying(false) }, [notice])
   const balance = summary?.balance
   const total = creditBalance(summary, credits)
+  const loading = updating || Boolean(total ? total.freeLoading : credits?.loading)
   const owed = balance?.owed_micro > 0
   const held = balance?.held_micro > 0
   const canBuy = forSale && Boolean(balance && terms?.amounts_cents?.length)
@@ -51,7 +52,7 @@ export default function WalletSection({
         <div className="settings-group__head">
           <div className="settings-group__heading">
             <h2 className="settings-group__title" id="settings-credits-title">Balance</h2>
-            <p className="settings-group__desc">{creditsUse(credits && summary?.payouts_url)}</p>
+            <p className="settings-group__desc">{creditsUse(summary?.payouts_url ? credits : null)}</p>
           </div>
         </div>
         <div className="settings-list">
@@ -61,7 +62,7 @@ export default function WalletSection({
                 {total ? `${creditsText(total.micro)} available` : 'Balance unavailable'}
               </span>
               <span className="settings-item__sub settings-item__sub--wrap">
-                {updating ? 'Updating…' : total
+                {loading ? 'Updating…' : total
                   ? [
                     freeCreditsNote(total),
                     unusableCreditsNote(total),

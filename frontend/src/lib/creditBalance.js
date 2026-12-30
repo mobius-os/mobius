@@ -38,10 +38,21 @@ export function currentCredits(credits, readAt, summary) {
 }
 
 /**
- * `{ micro, freeMicro, freeUntil, unusableMicro, freeUnread }`, or null while
- * no part can be read. `micro` leaves out `unusableMicro`: bought credits that cannot be
- * spent now, such as while a payment is disputed. Nothing is added to a wallet
- * kept elsewhere.
+ * The gateway's `credits` from the account's model access query: `loading`
+ * until its first answer, `unreadable` when that failed or the account service
+ * is unavailable, and null only for a gateway that does not count in credits.
+ */
+export function gatewayCredits({ data, isError, dataUpdatedAt }, summary) {
+  if (data ? data.agent_access === 'unavailable' : isError) return { unreadable: true }
+  return data ? currentCredits(data.credits, dataUpdatedAt, summary) : { loading: true }
+}
+
+/**
+ * `{ micro, freeMicro, freeUntil, unusableMicro, freeLoading, freeUnread }`,
+ * or null while no part can be read. `micro` is only what was bought while the
+ * gateway's part is loading or unread. It leaves out `unusableMicro`: bought
+ * credits that cannot be spent now, such as while a payment is disputed.
+ * Nothing is added to a wallet kept elsewhere.
  */
 export function creditBalance(summary, credits = null) {
   const wallet = summary?.mode === 'customer' ? summary : null
@@ -53,6 +64,7 @@ export function creditBalance(summary, credits = null) {
   return {
     micro: Math.max(0, bought - unusableMicro + freeMicro - (models?.owed_micro || 0)),
     unusableMicro,
+    freeLoading: Boolean(models?.loading),
     freeUnread: Boolean(models?.unreadable),
     freeMicro,
     freeUntil: freeMicro > 0 ? models.model_only_expires_at : null,
@@ -77,14 +89,16 @@ export function freeCreditsNote(balance, locale = undefined) {
 /**
  * What the account page's Credits row shows at a glance: the balance, a debt,
  * or that credits are not connected yet. Null when there is nothing
- * trustworthy to show (still loading or unreadable).
+ * trustworthy to show (a part is still loading or could not be read): the
+ * Credits page then says which.
  */
 export function balanceGlance(summary, credits = null) {
   const owed = summary?.mode === 'customer' ? summary.balance?.owed_micro : 0
   if (owed > 0) return { kind: 'owed', micro: owed }
   const balance = summary ? creditBalance(summary, credits) : null
   if (creditsSection(summary) === 'connect' && !(balance?.micro > 0)) return { kind: 'unconnected' }
-  return balance && { kind: 'balance', micro: balance.micro }
+  if (!balance || balance.freeLoading || balance.freeUnread) return null
+  return { kind: 'balance', micro: balance.micro }
 }
 
 /** A model's US-dollar price per million tokens, in the micro units credits are counted in. */

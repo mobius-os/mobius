@@ -38,7 +38,7 @@ import AccountCredits from './AccountCredits.jsx'
 import AgentEditModeRow from './AgentEditModeRow.jsx'
 import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
-import { addsModelCredits, currentCredits } from '../../lib/creditBalance.js'
+import { addsModelCredits, gatewayCredits } from '../../lib/creditBalance.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import useHelperAgents from './useHelperAgents.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
@@ -287,7 +287,7 @@ export default function SettingsView({
   const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen || detailPage === 'mobius') })
   // The part of the same balance that only the model gateway knows.
   const modelAccess = mobiusAccountQueries.agent.useQuery({ enabled: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
-  const modelCredits = currentCredits(modelAccess.data?.credits, modelAccess.dataUpdatedAt, wallet.summary || wallet.previous)
+  const modelCredits = gatewayCredits(modelAccess, wallet.summary || wallet.previous)
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
   useEffect(() => {
     if (active) rememberSettingsPage(detailPage)

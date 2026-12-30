@@ -8,7 +8,7 @@ import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tansta
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
 import { creditsFigure, creditsMoney, creditsText } from '../creditsMoney.js'
-import { addsModelCredits, balanceGlance, creditBalance, currentCredits, freeCreditsNote, rateMicro } from '../creditBalance.js'
+import { addsModelCredits, balanceGlance, creditBalance, currentCredits, freeCreditsNote, gatewayCredits, rateMicro } from '../creditBalance.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
@@ -702,6 +702,34 @@ test('the one balance adds free credits only to Möbius’s own wallet, and need
   const unread = creditBalance(SUMMARY, { unreadable: true })
   assert.equal(unread.micro, 2_250_000)
   assert.match(freeCreditsNote(unread), /could not be read just now/)
+})
+
+test('a part of the balance that is loading or could not be read is never shown as the whole', () => {
+  const available = { agent_access: 'available', credits: FREE }
+  const read = query => gatewayCredits({ data: undefined, isError: false, dataUpdatedAt: 1_000, ...query }, SUMMARY)
+  const loading = read({})
+  const failed = read({ isError: true })
+  const down = read({ data: { agent_access: 'unavailable' } })
+  // The Credits page says the figure is not the final one.
+  assert.match(render({ credits: loading }), /2,250 credits available[\s\S]*Updating…/)
+  assert.doesNotMatch(render({ credits: loading }), /could not be read/)
+  for (const credits of [failed, down]) {
+    assert.match(render({ credits }), /2,250 credits available[\s\S]*Any free credits for Möbius models could not be read just now\./)
+  }
+  // Nothing bought must not read as an empty balance on the account page's row.
+  const nothingBought = { ...SUMMARY, balance: { ...SUMMARY.balance, available_micro: 0 } }
+  for (const credits of [loading, failed, down]) {
+    assert.equal(balanceGlance(SUMMARY, credits), null)
+    assert.equal(balanceGlance(nothingBought, credits), null)
+  }
+  // The wallet's part is missing too: still loading, not failed.
+  assert.match(render({ summary: { ...SUMMARY, balance: null }, credits: loading }), /Updating…/)
+  // An answer kept from before stands in when reading it again fails.
+  assert.equal(read({ data: available, isError: true }), FREE)
+  // Without credits at the gateway, or with a wallet kept elsewhere, the wallet has it all.
+  assert.equal(read({ data: { agent_access: 'available', credits: null } }), null)
+  assert.deepEqual(balanceGlance(SUMMARY, null), { kind: 'balance', micro: 2_250_000 })
+  assert.deepEqual(balanceGlance({ ...SUMMARY, payouts_url: null }, loading), { kind: 'balance', micro: 2_250_000 })
 })
 
 test('credits just bought count as soon as the wallet has them', () => {
