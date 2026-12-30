@@ -38,7 +38,7 @@ import AccountCredits from './AccountCredits.jsx'
 import AgentEditModeRow from './AgentEditModeRow.jsx'
 import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
-import { showsCreditsRow } from '../../lib/creditsWallet.js'
+import { addsModelCredits } from '../../lib/creditBalance.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import useHelperAgents from './useHelperAgents.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
@@ -1049,7 +1049,7 @@ export default function SettingsView({
           access={!ownerAccountProvider ? null : showOwnerAccounts ? (
             <MobiusModelAccess
               onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
-              onOpenCredits={canBuyCredits() && showsCreditsRow(wallet.summary || wallet.previous) ? () => openDetailPage(CREDITS_PAGE) : null}
+              onOpenCredits={canBuyCredits() && addsModelCredits(wallet.summary || wallet.previous) ? () => openDetailPage(CREDITS_PAGE) : null}
             />
           ) : !configured ? (
             <p className="settings__notice">Möbius models use the owner’s Möbius account, which only the owner can sign in to.</p>

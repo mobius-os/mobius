@@ -29,8 +29,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app import app_consent, credits_client, credits_confirmations, models
+from app.config import get_settings
 from app.database import get_db
 from app.deps import (
   app_manages_credits,
@@ -45,6 +47,7 @@ from app.deps import (
   spend_credits_targets,
   stable_creator_can_be_paid,
 )
+from app.provider_usage import provider_allowance_changed
 from app.providers import mobius_account_changed
 
 router = APIRouter(
@@ -169,15 +172,16 @@ def read_credits_purchase_terms(_owner: models.Owner = Depends(get_credits_reade
 
 
 @router.get("/topups/{topup_id}")
-def read_credits_topup(
+async def read_credits_topup(
   topup_id: str,
   _owner: models.Owner = Depends(get_credits_reader),
 ):
   """A purchase's state. Reading it after Stripe's page confirms payment."""
-  topup = _credits(credits_client.read_topup, topup_id)
+  topup = await run_in_threadpool(_credits, credits_client.read_topup, topup_id)
   if topup.get("status") == "paid":
-    # The credits also pay for Möbius models, whose held balance is now old.
+    # The credits also pay for Möbius models, whose held readings are now old.
     mobius_account_changed()
+    provider_allowance_changed("mobius", get_settings().data_dir)
   return topup
 
 

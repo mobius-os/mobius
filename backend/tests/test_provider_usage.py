@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from types import ModuleType, SimpleNamespace
@@ -230,6 +231,30 @@ def test_normalize_mobius_usage_reports_one_credit_balance(bought, model_only, o
   # What was bought is unknown, so no total is claimed.
   payload["credits"]["bought_micro"] = None
   assert normalize_mobius_usage(payload)["state"] == "unavailable"
+
+
+@pytest.mark.parametrize("status, reread", [("paid", True), ("pending", False)])
+def test_a_paid_topup_replaces_the_held_mobius_reading(client, auth, monkeypatch, status, reread):
+  from app import broadcast, credits_client, provider_usage
+  from app.config import get_settings
+  from app.routes import credits
+
+  data_dir = get_settings().data_dir
+  key = provider_usage._cache_key("mobius", data_dir)
+  now = time.monotonic()
+  monkeypatch.setitem(provider_usage._provider_usage_cache, key, provider_usage._CachedProviderUsage(
+    observed_at=now, next_check_at=now + 30, snapshot={"state": "ready", "credit_balance": "0 credits"}))
+  published, forgotten = [], []
+  monkeypatch.setattr(broadcast.get_system_broadcast(), "publish", published.append)
+  monkeypatch.setattr(credits, "mobius_account_changed", lambda: forgotten.append(True))
+  monkeypatch.setattr(credits_client, "read_topup", lambda _id: {"status": status})
+
+  answer = client.get("/api/identity/credits/topups/topup-1", headers=auth)
+
+  assert answer.status_code == 200 and answer.json() == {"status": status}
+  assert (key not in provider_usage._provider_usage_cache) is reread
+  assert forgotten == ([True] if reread else [])
+  assert published == ([{"type": "provider_usage_changed", "provider": "mobius"}] if reread else [])
 
 
 def test_normalize_mobius_usage_keeps_an_exhausted_grant_measurable():

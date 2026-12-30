@@ -9,19 +9,29 @@
  * wallet read earlier may still count credits that owed usage has just taken.
  */
 import { creditsText } from './creditsMoney.js'
-import { creditsSection } from './creditsWallet.js'
+import { creditsSection, showsCreditsRow } from './creditsWallet.js'
+
+/**
+ * Whether the wallet is kept by another operator's credits service, whose
+ * credits cannot pay for Möbius models: `payouts_url` is present only when
+ * the paired service is Möbius's own.
+ */
+function keptElsewhere(summary) {
+  return summary?.mode === 'customer' && !summary.payouts_url
+}
+
+/** Whether credits added on the Credits page would pay for Möbius models. */
+export function addsModelCredits(summary) {
+  return showsCreditsRow(summary) && !keptElsewhere(summary)
+}
 
 /**
  * `{ micro, freeMicro, freeUntil }`, or null while no part can be read.
- *
- * A wallet kept by another operator's credits service cannot pay for Möbius
- * models, so nothing is added to it: `payouts_url` is present only when the
- * paired service is Möbius's own.
+ * Nothing is added to a wallet kept elsewhere.
  */
 export function creditBalance(summary, credits = null) {
   const wallet = summary?.mode === 'customer' ? summary : null
-  const elsewhere = wallet !== null && !wallet.payouts_url
-  const models = elsewhere ? null : credits
+  const models = keptElsewhere(summary) ? null : credits
   const bought = models?.bought_micro ?? wallet?.balance?.available_micro ?? null
   if (bought === null) return null
   const freeMicro = models?.model_only_micro || 0

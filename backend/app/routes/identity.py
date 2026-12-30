@@ -41,6 +41,7 @@ from app.deps import (
   require_nondelegated_owner_or_app_control,
   reject_cross_site,
 )
+from app.provider_usage import provider_allowance_changed
 from app.providers import mobius_account_changed
 from app.runtime_identity import (
   broker_async_client,
@@ -819,6 +820,7 @@ async def activate_agent_trial(
   finally:
     # Activation may have granted credit even when its response is lost.
     mobius_account_changed()
+    provider_allowance_changed("mobius", get_settings().data_dir)
   if remote is None:
     raise HTTPException(409, "Sign in to activate Möbius model access.")
   return await _with_agent_credits(remote)

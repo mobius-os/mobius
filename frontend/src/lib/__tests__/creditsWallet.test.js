@@ -8,7 +8,7 @@ import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tansta
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
 import { creditsFigure, creditsMoney, creditsText } from '../creditsMoney.js'
-import { balanceGlance, creditBalance, freeCreditsNote, rateMicro } from '../creditBalance.js'
+import { addsModelCredits, balanceGlance, creditBalance, freeCreditsNote, rateMicro } from '../creditBalance.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
@@ -690,6 +690,15 @@ test('the one balance adds free credits only to Möbius’s own wallet, and need
   assert.equal(freeCreditsNote(creditBalance(SUMMARY, FREE), 'en-GB'),
     'Includes 2,400 free credits for Möbius models, until 12 January.')
   assert.equal(freeCreditsNote(creditBalance(SUMMARY, null)), '')
+})
+
+test('credits are offered for models only where the ones bought would pay for them', () => {
+  assert.equal(addsModelCredits(SUMMARY), true)
+  assert.equal(addsModelCredits({ mode: 'unpaired', can_pair_with_account: true }), true)
+  assert.equal(addsModelCredits({ mode: 'unknown' }), true)
+  assert.equal(addsModelCredits({ ...SUMMARY, payouts_url: null }), false)
+  assert.equal(addsModelCredits({ mode: 'unpaired', can_pair_with_account: false }), false)
+  assert.equal(addsModelCredits(null), false)
 })
 
 test('a model price reads in the credits it takes', () => {

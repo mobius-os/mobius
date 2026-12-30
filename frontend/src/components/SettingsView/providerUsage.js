@@ -227,8 +227,19 @@ function allowanceForKind(provider, snapshot, kind, now) {
   }
 }
 
-/** The allowance the brain's left lobe fills with. */
+// One balance to spend, not an allowance that fills: a figure and no gauge.
+function balanceOnly(provider, snapshot) {
+  if (snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows) || snapshot.windows.length) return ''
+  return formatCreditBalance(snapshot.credit_balance, provider)
+}
+
+/**
+ * The allowance the brain's left lobe fills with. Its `usedPercent` is null
+ * while unknown, and absent for a balance, which has no full to measure against.
+ */
 export function providerAllowance(provider, snapshot, now = new Date()) {
+  const balance = provider === 'mobius' && balanceOnly(provider, snapshot)
+  if (balance) return { kind: 'credits', label: balance, expiresAt: null }
   return allowanceForKind(provider, snapshot, gaugeKind(provider, snapshot), now)
 }
 
@@ -275,11 +286,8 @@ const ROW_USAGE = [
 /** The single usage figure for a provider's top-level Settings row, or null. */
 export function rowUsage(snapshot, now = new Date(), provider = '') {
   if (snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows)) return null
-  // One balance to spend, not an allowance that fills: the figure, no bar.
-  if (!snapshot.windows.length && snapshot.credit_balance) {
-    const balance = formatCreditBalance(snapshot.credit_balance, provider)
-    return { kind: 'credits', label: balance, percent: null, summary: `${balance} available` }
-  }
+  const balance = balanceOnly(provider, snapshot)
+  if (balance) return { kind: 'credits', label: balance, percent: null, summary: `${balance} available` }
   for (const { kind, label, noun } of ROW_USAGE) {
     const window = snapshot.windows.find(candidate => candidate?.kind === kind)
     const percent = currentUsedPercent(window, now)

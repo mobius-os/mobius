@@ -378,6 +378,9 @@ def test_linked_agent_access_and_trial_activation_are_proxied_without_credential
   from app.routes import identity as identity_routes
   forgotten = []
   monkeypatch.setattr(identity_routes, "mobius_account_changed", lambda: forgotten.append(True))
+  reread = []
+  monkeypatch.setattr(
+    identity_routes, "provider_allowance_changed", lambda provider, _dir: reread.append(provider))
 
   async def no_broker(*_args, **_kwargs):
     raise httpx.ConnectError("no broker")
@@ -388,6 +391,7 @@ def test_linked_agent_access_and_trial_activation_are_proxied_without_credential
   activation = client.post("/api/identity/agent/trial", headers=granted)
   # Activated credit must not hide behind a held zero balance.
   assert forgotten == [True]
+  assert reread == ["mobius"]
 
   assert status.status_code == activation.status_code == 200
   # Models and prices still show while the credit balance cannot be read.
