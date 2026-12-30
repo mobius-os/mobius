@@ -1167,10 +1167,6 @@ export default function Composer({ Original, app, ...props }) {
 - It runs in Möbius's page with the owner's full access, so only an app made on
   this Möbius can do it; a Store app's parts are left out. Never put code you
   have not read in one.
-- It counts as changing Möbius itself. While your turn says that is off, ask
-  with an `edit_mode` request before adding a part, or cite the owner's message
-  when they asked for this change. Keeping an existing one working needs no
-  asking.
 - Import `react` as usual, and `Button`, `Spinner` and `apiFetch(path, options)`
   (a signed-in `fetch` for `/api`) from `mobius/page`. There is no
   `window.mobius`; read the app's data with `apiFetch('/storage/apps/<id>/…')`.

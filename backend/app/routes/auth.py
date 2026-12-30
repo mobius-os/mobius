@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 
 from app import (
   app_consent, auth, models, owner_provision, platform_channel,
-  platform_edit_mode, runtime_identity, schemas, setup_code,
+  runtime_identity, schemas, setup_code,
 )
 from app.broadcast import get_system_broadcast
 from app.config import _validated_origin, get_settings
@@ -279,11 +279,9 @@ def _ensure_managed_owner(db: Session, settings=None):
     db.rollback()
     return db.query(models.Owner).first()
   db.refresh(owner)
-  # The managed instance's first owner: a new install, so its edit mode
-  # starts off and it takes its channel, as owner_provision does for the
-  # self-hosted doors.
-  platform_edit_mode.mark_new_install()
-  platform_channel.start_new_install(platform_edit_mode.platform_root())
+  # The managed instance's first owner: a new install, so it takes its
+  # channel, as owner_provision does for the self-hosted doors.
+  platform_channel.start_new_install()
   try:
     auth.write_service_token(owner.username, owner.token_epoch)
   except OSError as exc:

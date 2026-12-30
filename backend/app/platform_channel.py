@@ -108,7 +108,14 @@ def write_channel(channel: str, path: Path | None = None) -> None:
   atomic_write(path or STATE_PATH, json.dumps({"channel": channel}, indent=2), mode=0o600)
 
 
-def start_new_install(platform_repo: Path) -> None:
+def installed_repo() -> Path:
+  """This install's own Möbius clone, whose origin says what it follows."""
+  from app.config import get_settings
+
+  return Path(get_settings().data_dir) / "platform"
+
+
+def start_new_install() -> None:
   """A new install of official Möbius follows Stable. Called once its first
   owner exists. A choice already saved is kept.
 
@@ -124,7 +131,7 @@ def start_new_install(platform_repo: Path) -> None:
       and os.environ.get(NEW_INSTALL_CHANNEL_ENV, "").strip() != STABLE):
     return
   try:
-    if same_origin(origin_url(platform_repo), f"https://github.com/{PLATFORM_RELEASE_REPO}"):
+    if same_origin(origin_url(installed_repo()), f"https://github.com/{PLATFORM_RELEASE_REPO}"):
       write_channel(STABLE)
   except (OSError, subprocess.SubprocessError) as exc:
     log.warning("Could not start the new install on Stable: %s", exc)

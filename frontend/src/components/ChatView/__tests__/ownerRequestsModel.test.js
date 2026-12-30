@@ -471,18 +471,6 @@ test('Select all leaves a decline or a reply alone, and an old tick never covers
   assert.equal(canTick(view([one, two], run([])).entries[0]), true)
 })
 
-test('an edit mode request is settled by Turn on or Not now alone: a pick sets a typed reply aside, and it takes no files', () => {
-  const editMode = {
-    id: 'r-edit', key: 'edit-mode', kind: 'edit_mode', revision: 1, prompt: 'Let the agent change Möbius itself?',
-    context: 'Needed to: fix the sidebar', options: [{ id: '0', label: 'Turn on' }, { id: '1', label: 'Not now' }],
-  }
-  assert.equal(pickOrReply(editMode), true)
-  assert.equal(takesFiles(editMode), false)
-  assert.equal(replySetAside(editMode, { selected: ['0'], text: 'Why?' }), true)
-  const local = run([{ type: 'pick', request: editMode, optionId: '0' }])
-  assert.deepEqual(answerItems(view([editMode], local).entries), [{ request_id: 'r-edit', revision: 1, selected: ['0'] }])
-})
-
 test('a pull request the prompt names is linked in it, and every other link is left to list', () => {
   const pull = (repo, number) => ({ label: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}` })
   const doc = { label: 'The plan', url: 'https://example.com/plan' }
