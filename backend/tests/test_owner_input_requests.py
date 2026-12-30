@@ -1106,6 +1106,48 @@ async def test_an_answer_while_another_turn_runs_queues_its_continuation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [None, "queued", "restart"])
+async def test_an_answer_joins_the_running_turn_like_a_message(
+  client, auth, chat, db, run_auth, monkeypatch, blocked,
+):
+  """The agent learns an approval at its next step, not once its reply ends;
+  what it writes next then goes below the card. An answer leads the queue, so
+  other queued work does not hold it; an approved restart does."""
+  from app import chat as chat_mod, chat_steering, platform_restart
+  from app.chat_writer import AppendPending
+
+  _two_requests(db, chat)
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  inputs.start_turn(chat_id, "busy-turn")
+  if blocked == "queued":
+    get_writer().submit(AppendPending(chat_id=chat_id, user_msg={
+      "role": "user", "content": "One more thing", "cid": "typed-before"})).result(timeout=5)
+  if blocked == "restart":
+    monkeypatch.setattr(platform_restart, "activation_barrier_wait_id", lambda *_: "wait")
+  steered = []
+
+  async def steer(provider, steered_chat, content, rows, cids):
+    steered.append((content, cids, bool(rows[0]["owner_answers"])))
+    return True
+
+  monkeypatch.setattr("app.routes.chats_stream.is_chat_running", lambda _id: True)
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _id: True)
+  monkeypatch.setattr(chat_steering, "has_live_steerable_turn", lambda *_: True)
+  monkeypatch.setattr(chat_steering, "steer_into_active_turn", steer)
+
+  response = inputs.answer(client, auth, chat_id, inputs.item("release-target", selected=["0"]), cid="answer-1")
+
+  assert response.status_code == 202, response.text
+  # Queued until the runner takes it at its cut, whichever way it goes.
+  assert response.json()["answer_turn"] == "queued"
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id).pending_messages[0]
+  assert row["cid"] == "answer-1"
+  assert "release-target" in row["content"]
+  assert steered == ([] if blocked == "restart" else [(row["content"], ["answer-1"], True)])
+
+
+@pytest.mark.asyncio
 async def test_answering_a_request_revised_after_it_was_shown_is_refused_whole(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):

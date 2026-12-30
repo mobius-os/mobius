@@ -29,69 +29,47 @@ const row = page => page.locator('.owner-requests-row:not(.owner-requests-row--a
 const until = (page, fn, arg) => page.waitForFunction(fn, arg, { timeout: 20000 })
 const pick = (page, label) => row(page).locator('[role="radio"]').filter({ hasText: label }).click()
 
-// A resumed turn runs and ends: the block steps aside while it runs and follows it after.
+// A resumed turn runs and ends: the block as it writes, and after.
 async function resumedTurn(page, id, words) {
   await page.evaluate(id => window.turn.start(id), id)
-  // Waits on the outcome rather than a fixed time (a loaded machine is slow
-  // to attach the turn); a block that stays live fails after the wait.
-  await page.waitForFunction(() => window.blockState().live === null, null, { timeout: 5000 }).catch(() => {})
-  const running = await block(page)
-  await page.evaluate(words => { window.turn.text(words); window.turn.end() }, words)
+  await until(page, () => /Thinking/.test(document.body.textContent))
+  await page.evaluate(words => window.turn.text(words), words)
   await until(page, words => window.blockState().follows?.startsWith(words.slice(0, 20)), words).catch(() => {})
+  const running = await block(page)
+  await page.evaluate(() => window.turn.end())
+  await until(page, () => !document.querySelector('.chat__stop'))
   return { running, ended: await block(page) }
 }
 
 for (const [device, viewport, mobile] of SIZES) {
-  test(`D1: a Restart now press releases the block like Submit; the resumed turn hides it and its end moves it (${device})`, { skip }, async () => {
+  test(`D1: after a Restart now press the question still open comes back last, below what the resumed turn writes (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '&restart=1', async page => {
       await row(page).locator('[data-request-id="r-restart"]').getByText('Restart now', { exact: true }).click()
       await row(page).locator('.qcard__submit').click()
       await until(page, () => window.calls.restarts === 1)
       await page.waitForTimeout(300)
-      // Well within the 30 s grace a blur would start: the platform restarts
-      // and the activation's resume runs.
       const { running, ended } = await resumedTurn(page, 'wait-resume-1', 'Möbius restarted and the change is loaded. ')
-      assert.equal(running.live, null, `the block steps aside while the resumed turn runs: ${JSON.stringify(running)}`)
+      assert.equal(running.live, null, `aside while the resumed turn runs: ${JSON.stringify(running)}`)
+      assert.equal(ended.live, 'r-tone:offered', JSON.stringify(ended))
       assert.match(ended.follows || '', /^Möbius restarted/, `the block follows the resumed reply: ${JSON.stringify(ended)}`)
       assert.equal(ended.repliesAfter, 0, JSON.stringify(ended))
     })
   })
 }
 
-// On a phone, scrolling back through the chat often starts on the block.
-test('D2: a touch that becomes a scroll is no press: a turn that starts at once hides the block (phone)', { skip }, async () => {
-  await withPage(PHONE, true, '', async page => {
-    const box = await row(page).boundingBox()
-    const x = box.x + box.width / 2
-    const y = box.y + Math.min(60, box.height / 2)
-    const cdp = await page.context().newCDPSession(page)
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
-    for (let i = 1; i <= 8; i += 1) {
-      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y + i * 25 }] })
-      await page.waitForTimeout(16)
-    }
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-    await page.waitForTimeout(500)
-    const { running, ended } = await resumedTurn(page, 'helper-activity-1', 'The helper finished the link check. ')
-    assert.equal(running.live, null, `a scroll is not being in the block, so a running turn hides it: ${JSON.stringify(running)}`)
-    assert.match(ended.follows || '', /^The helper finished/, `the block follows the latest reply: ${JSON.stringify(ended)}`)
-  })
-})
-
-test('D2 control: a tap on an option is a press: the block stays live and in place through a turn that starts at once (phone)', { skip }, async () => {
+test('D2: an option tapped as a turn starts keeps its pick, and the block stays last (phone)', { skip }, async () => {
   await withPage(PHONE, true, '', async page => {
     await row(page).locator('[role="radio"]').filter({ hasText: 'Formal' }).tap()
-    await page.waitForTimeout(300)
-    await page.evaluate(() => window.turn.start('helper-activity-1'))
-    await page.waitForTimeout(800)
-    const running = await block(page)
-    assert.equal(running.live, 'r-tone:drafted', `engaged, the block stays: ${JSON.stringify(running)}`)
-    assert.match(running.follows || '', /^The notes are drafted/)
+    const { running, ended } = await resumedTurn(page, 'helper-activity-1', 'The helper finished the link check. ')
+    for (const seen of [running, ended]) {
+      assert.equal(seen.live, 'r-tone:drafted', JSON.stringify(seen))
+      assert.match(seen.follows || '', /^The helper finished/, JSON.stringify(seen))
+    }
   })
 })
 
 // The owner's report: Submit, then a restart that lost the response, so the
-// Submit never completed. The pin it left must not hold requests asked after.
+// Submit never completed. Requests asked after it still end the chat.
 test('a Submit whose response the restart lost, unread: the requests asked after the restart follow the latest reply (desktop)', { skip }, async () => {
   await withPage(DESKTOP, false, '&lose=1', async page => {
     await pick(page, 'Formal')
@@ -111,14 +89,14 @@ test('a Submit whose response the restart lost, unread: the requests asked after
       window.turn.ask({ id: 'r-publish', key: 'publish', kind: 'question', revision: 1, prompt: 'Publish the notes today?',
         options: [{ id: '0', label: 'Today' }, { id: '1', label: 'Tomorrow' }] })
     })
-    await page.waitForFunction(() => window.blockState().live === null, null, { timeout: 5000 }).catch(() => {})
-    const running = await block(page)
+    await until(page, () => window.turn.attached())
     await page.evaluate(() => { window.turn.text('Resumed after the restart; the notes read formally now. '); window.turn.end() })
     await until(page, () => window.blockState().live?.includes('r-publish'))
+    await until(page, () => window.blockState().follows?.startsWith('Resumed after the restart')).catch(() => {})
     const ended = await block(page)
-    assert.equal(running.live, null, `stepped aside while the resumed turn runs: ${JSON.stringify(running)}`)
     assert.match(ended.follows || '', /^Resumed after the restart/, `the new request follows the latest reply: ${JSON.stringify(ended)}`)
     assert.equal(ended.repliesAfter, 0, JSON.stringify(ended))
+    assert.equal(ended.error, null, 'the answers’ own record is drawn, so nothing says they weren’t sent')
   })
 })
 
@@ -190,10 +168,9 @@ test('a lost Submit whose answers the read found not saved moves the typed text 
   })
 })
 
-// Focus left in the block while the page is hidden (another app, the device
-// asleep) is no longer being in it; timers may pause meanwhile, so grace is
-// judged by the clock when the page is shown again.
-test('D4: a page hidden past the grace, with its timers paused, no longer holds the block; shown again, the block steps aside for the running turn (desktop)', { skip }, async () => {
+// A page left with focus in the block (another app, the device asleep) and
+// shown again while a turn runs: the draft and the block are as they were.
+test('D4: a page hidden for minutes and shown again mid-turn keeps the block, its focus and its draft (desktop)', { skip }, async () => {
   await withPage(DESKTOP, false, '', async page => {
     await page.clock.install()
     const textarea = row(page).locator('textarea')
@@ -207,29 +184,13 @@ test('D4: a page hidden past the grace, with its timers paused, no longer holds 
     await page.evaluate(() => window.setHidden(false))
     await page.clock.runFor(1000)
     const running = await block(page)
-    assert.equal(running.live, null, `stepped aside once the page is shown again: ${JSON.stringify(running)}`)
+    assert.equal(running.live, 'r-tone:drafted', JSON.stringify(running))
+    assert.equal(running.focused, true)
     await page.evaluate(() => { window.turn.text('The helper finished the link check. '); window.turn.end() })
     await page.clock.runFor(3000)
     const ended = await block(page)
-    assert.match(ended.follows || '', /^The helper finished/, `the block follows the latest reply: ${JSON.stringify(ended)}`)
-    assert.equal(await row(page).locator('textarea').inputValue(), 'Plainly', 'the draft is kept')
-  })
-})
-
-test('D4 control: shown again within the grace, focus still in the block keeps it live and in place (desktop)', { skip }, async () => {
-  await withPage(DESKTOP, false, '', async page => {
-    await page.clock.install()
-    const textarea = row(page).locator('textarea')
-    await textarea.focus()
-    await textarea.fill('Plainly')
-    await page.evaluate(() => window.setHidden(true))
-    await page.clock.setSystemTime(Date.now() + 10000)
-    await page.evaluate(() => window.setHidden(false))
-    await page.evaluate(() => window.turn.start('helper-activity-1'))
-    await page.clock.runFor(1000)
-    const running = await block(page)
-    assert.equal(running.live, 'r-tone:drafted', `engaged, the block stays: ${JSON.stringify(running)}`)
-    assert.equal(running.focused, true)
-    assert.match(running.follows || '', /^The notes are drafted/)
+    assert.match(ended.follows || '', /^The helper finished/, JSON.stringify(ended))
+    assert.equal(ended.focused, true)
+    assert.equal(await textarea.inputValue(), 'Plainly', 'the draft is kept')
   })
 })

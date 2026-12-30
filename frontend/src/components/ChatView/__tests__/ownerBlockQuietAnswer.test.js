@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
-import { SIZES, quietPages, live, trace, precedingReply, blurBlock, traceHeaders } from './ownerBlockQuietPage.js'
+import { SIZES, quietPages, live, askedMark, precedingReply, watchBlock, assertBlockStayed } from './ownerBlockQuietPage.js'
 
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted quiet-turn answer test')
 const { skip } = shell
@@ -16,6 +16,31 @@ test('a parked reply takes the block, which stays at the bottom (desktop)', { sk
     assert.match(await precedingReply(page), /^Parked partway/)
   })
 })
+
+for (const [device, viewport, mobile] of SIZES) {
+  test(`a message waiting for a provider limit to reset leaves the open question to answer (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '&onlyPublish=1&parked=limit', async page => {
+      assert.equal(await live(page).count(), 1)
+      const send = async (text, count) => {
+        await page.locator('.chat__input:visible').click()
+        await page.keyboard.type(text)
+        await page.locator('.chat__send:visible').click()
+        await page.waitForFunction(queued => window.queuedMessages?.length === queued, count)
+        await settled(page)
+      }
+      // Nothing runs, so the approval never leaves, in any frame.
+      await watchBlock(page)
+      await send('Also check the links.', 1)
+      await shot(page, `limit-queued-${device}.png`)
+      await send('And the dates.', 2)
+      await assertBlockStayed(page, 'r-publish')
+      await page.locator('.owner-requests-row [data-request-id="r-publish"] [role="radio"]').first().click()
+      await page.locator('.owner-requests-row .qcard__submit').click()
+      await page.waitForSelector('.owner-requests-record')
+      assert.equal(await live(page).count(), 0)
+    })
+  })
+}
 
 test('after a run failed before replying the block ends the conversation, below the owner\'s message (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '&ended=1&failedStart=1', async page => {
@@ -30,12 +55,14 @@ test('after a run failed before replying the block ends the conversation, below 
   })
 })
 
-test('a second tab derives the same latest block and one original mark (desktop)', { skip }, async () => {
+test('a second tab derives the same latest block (desktop)', { skip }, async () => {
   const context = await shell.browser.newContext({ viewport: SIZES[1][1] })
   try {
     const first = await context.newPage()
     await first.goto(`${shell.origin}/shell/?chat=quiet&ended=2`)
     await live(first).first().waitFor()
+    // The message box takes the focus as the chat opens; typing sooner lands there.
+    await first.waitForFunction(() => document.activeElement?.closest('.chat__input'))
     await first.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Shared draft')
     await first.waitForFunction(() => localStorage.getItem('qa-draft:quiet:owner-requests')?.includes('Shared draft'))
     const second = await context.newPage()
@@ -43,8 +70,6 @@ test('a second tab derives the same latest block and one original mark (desktop)
     await live(second).first().waitFor()
     assert.match(await precedingReply(first), /^Helper 2 reported/)
     assert.match(await precedingReply(second), /^Helper 2 reported/)
-    assert.equal(await traceHeaders(first), 1)
-    assert.equal(await traceHeaders(second), 1)
     assert.equal(await second.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').inputValue(), 'Shared draft')
   } finally { await context.close() }
 })
@@ -58,10 +83,8 @@ test('picks, typed text and completed answer files survive a run and reload (des
     assert.equal(await saved().locator('[data-request-id="r-publish"] textarea').inputValue(), 'Keep this text')
     assert.match(await saved().locator('[data-request-id="r-publish"]').textContent(), /PDFbrief/)
     await page.evaluate(() => window.turn.start())
-    await trace(page).first().waitFor()
-    assert.equal(await saved().count(), 0)
+    await page.waitForSelector('.chat__stop')
     await page.evaluate(() => window.turn.end())
-    await saved().first().waitFor()
     await page.goto(`${shell.origin}/shell/?chat=quiet&mixed=1&ended=1`)
     await saved().first().waitFor()
     assert.equal(await saved().locator('[data-request-id="r-tone"] [role="radio"][aria-checked="true"]').count(), 1)
@@ -81,25 +104,20 @@ test('picks, typed text and completed answer files survive a run and reload (des
   })
 })
 
-test('a later question joins a pinned block, then grace moves both to the latest reply (desktop)', { skip }, async () => {
+test('a later question joins the block at the turn’s end, and the box being typed in stays (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '', async page => {
-    await page.clock.install()
     const textarea = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible [data-request-id="r-tone"] textarea')
     await textarea.focus()
     await textarea.fill('Keep this draft')
-    const original = await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible').elementHandle()
+    await watchBlock(page)
     await page.evaluate(() => { window.turn.start(); window.turn.text('Helper finished. '); window.turn.ask(); window.turn.end() })
     await page.waitForFunction(() => document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id="r-publish"]'))
-    assert.equal(await original.evaluate(el => el.isConnected && el.contains(document.activeElement)), true)
-    assert.match(await precedingReply(page), /^The notes are drafted/)
+    await settled(page)
+    await assertBlockStayed(page, ['r-tone', 'r-tone,r-publish'])
+    assert.equal(await textarea.evaluate(el => document.activeElement === el), true)
     assert.equal(await textarea.inputValue(), 'Keep this draft')
-    await blurBlock(page)
-    await page.clock.fastForward(30001)
-    await page.waitForFunction(() => [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
-      .some(row => row.previousElementSibling?.textContent?.includes('Helper finished.')))
     assert.match(await precedingReply(page), /^Helper finished/)
-    assert.equal(await textarea.inputValue(), 'Keep this draft')
-    assert.equal(await trace(page).count(), 1, 'only the older question leaves a mark at its asking reply')
+    assert.equal(await askedMark(page).count(), 0, 'and neither leaves a mark at the reply that asked it')
   })
 })
 
@@ -148,53 +166,36 @@ test('answer at latest reply B stays at B after reload and in a second tab (desk
 
 // The answer's commit publishes before its 202, as the server does, and the
 // shell's runtime read it prompts carries the new list without the record.
-// The answered question stays the origin mark's source until its record
-// lands (closedAwaitingRecord); without it the mark had neither source for a
-// frame and returned lower as the view moved by as much.
-test('the answered question’s origin mark stays fixed from Submit at B through first text (desktop)', { skip }, async () => {
+// A mark of the ask once came and went in that gap, moving what is above.
+test('from Submit at B through first text no mark of the ask is drawn and nothing above moves (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '&ended=1&persist=1', async page => {
-    // The chat's scroller, whether the block or the record that replaces it is drawn.
-    const positions = () => page.evaluate(() => {
-      const scroller = document.querySelector('.owner-requests-row--aside')?.closest('.chat__scroll')
-      const mark = document.querySelector('.owner-requests-row--aside')
-      return { count: document.querySelectorAll('.owner-requests-row--aside').length,
-        markTop: mark && scroller ? Math.round(mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
-        scrollTop: scroller?.scrollTop ?? null }
-    })
-    await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Plain')
-    const before = await positions()
-    assert.equal(before.count, 1)
-    await shot(page, 'held-origin-before-desktop.png')
+    await page.locator('.owner-requests-row:visible textarea').fill('Plain')
+    await settled(page)
     await page.evaluate(() => {
-      window.heldOriginFrames = []
-      window.heldOriginSampling = true
+      window.askFrames = []
       const sample = () => {
-        if (!window.heldOriginSampling) return
-        const scroller = document.querySelector('.owner-requests-row--aside')?.closest('.chat__scroll')
-        const mark = document.querySelector('.owner-requests-row--aside')
-        window.heldOriginFrames.push({ count: document.querySelectorAll('.owner-requests-row--aside').length,
-          markTop: mark && scroller ? Math.round(mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
-          scrollTop: scroller?.scrollTop ?? null,
+        if (!window.askFrames) return
+        const scroller = [...document.querySelectorAll('.chat__scroll')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
+        const latest = [...scroller.querySelectorAll('.chat__text')].at(-1)?.textContent.trim() || ''
+        const asked = [...scroller.querySelectorAll('.chat__text')].find(node => node.textContent.includes('The notes are drafted'))
+        window.askFrames.push({ marks: document.querySelectorAll('.owner-requests-row--aside').length,
+          scrollTop: scroller.scrollTop, askedTop: asked ? Math.round(asked.getBoundingClientRect().top) : null,
           // The reply's own text, from its first revealed letters (it reveals a few a frame).
-          firstText: (latest => latest !== '' && (latest.startsWith('Answer') || 'Answer accepted.'.startsWith(latest)))(
-            [...(scroller?.querySelectorAll('.chat__text') || [])].at(-1)?.textContent.trim() || '') })
+          firstText: latest !== '' && (latest.startsWith('Answer') || 'Answer accepted.'.startsWith(latest)) })
         requestAnimationFrame(sample)
       }
-      requestAnimationFrame(sample)
+      sample()
     })
-    await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible .qcard__submit').click()
+    await page.locator('.owner-requests-row:visible .qcard__submit').click()
     await page.waitForFunction(() => JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')?.open?.length === 0)
-    assert.deepEqual(await positions(), before, 'acknowledgement keeps the origin mark and scroll in place')
-    await shot(page, 'held-origin-thinking-desktop.png')
+    await settled(page)
     await page.evaluate(() => window.turn.text('Answer accepted. '))
     await page.waitForFunction(() => document.body.textContent.includes('Answer accepted.'))
-    await shot(page, 'held-origin-text-desktop.png')
-    const frames = await page.evaluate(() => { window.heldOriginSampling = false; return window.heldOriginFrames })
+    const frames = await page.evaluate(() => { const list = window.askFrames; window.askFrames = null; return list })
     assert.ok(frames.some(frame => frame.firstText), 'the sampler reached first text')
-    assert.ok(frames.filter(frame => !frame.firstText).every(frame => frame.count === before.count
-      && frame.markTop === before.markTop && frame.scrollTop === before.scrollTop),
-    `the mark and reader stay still in every frame before first text: ${frames.map(frame => `${frame.count}/${frame.markTop}/${frame.scrollTop}${frame.firstText ? 'X' : ''}`).join(' ')}`)
-    assert.equal((await positions()).count, 1, 'first text still retains the original mark')
+    assert.ok(frames.every(frame => frame.marks === 0), 'no mark in any frame')
+    const still = frames.filter(frame => !frame.firstText).map(frame => `${frame.askedTop}/${frame.scrollTop}`)
+    assert.deepEqual([...new Set(still)], [still[0]], 'the asking reply and the view stay still until the reply has text')
   })
 })
 
@@ -260,22 +261,6 @@ test('a reader just above the bottom at the tail block follows the reply from it
   })
 })
 
-test('answer while pinned at A stays at A after a later reply finishes (desktop)', { skip }, async () => {
-  await withPage(SIZES[1][1], false, '&persist=1', async page => {
-    const textarea = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea')
-    await textarea.focus()
-    await textarea.fill('Plain')
-    await page.evaluate(() => { window.turn.start(); window.turn.text('Later reply. '); window.turn.end() })
-    assert.match(await precedingReply(page), /^The notes are drafted/)
-    await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible .qcard__submit').click()
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')?.open?.length === 0)
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('quiet-fixture-state')).messages.at(-1).owner_block_run_id), 'a-ask')
-    await page.goto(`${shell.origin}/shell/?chat=quiet&persist=1`)
-    await page.locator('.owner-requests-record:visible').waitFor()
-    assert.match(await recordReply(page), /^The notes are drafted/)
-  })
-})
-
 test('prepending older saved history does not move or remount a focused block (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '', async page => {
     const textarea = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea')
@@ -287,40 +272,6 @@ test('prepending older saved history does not move or remount a focused block (d
     await page.waitForFunction(() => document.body.textContent.includes('Earlier answer.'))
     assert.equal(await row.evaluate(el => el.isConnected && el.contains(document.activeElement)), true)
     assert.deepEqual(await textarea.evaluate(el => [el.selectionStart, el.selectionEnd]), [4, 4])
-    assert.match(await precedingReply(page), /^The notes are drafted/)
-  })
-})
-
-test('open file chooser owns the pin through a later reply and thirty seconds (desktop)', { skip }, async () => {
-  await withPage(SIZES[1][1], false, '', async page => {
-    await page.clock.install()
-    const textarea = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea')
-    await textarea.focus()
-    await textarea.fill('Keep this draft')
-    const row = await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible').elementHandle()
-    await page.evaluate(() => {
-      const label = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) .qcard__attach')
-      label.addEventListener('click', event => event.preventDefault(), { capture: true, once: true })
-      label.click()
-      document.activeElement?.blur()
-    })
-    await page.evaluate(() => window.turn.start())
-    await page.waitForFunction(() => document.body.textContent.includes('Thinking'))
-    await page.evaluate(() => { window.turn.text('Later reply. '); window.turn.end() })
-    await page.waitForFunction(() => document.body.textContent.includes('Later reply.'))
-    await page.clock.fastForward(31000)
-    assert.equal(await row.evaluate(el => el.isConnected), true)
-    assert.match(await precedingReply(page), /^The notes are drafted/)
-    assert.equal(await page.evaluate(() => document.body.textContent.includes('Later reply.')), true)
-    await page.evaluate(() => {
-      document.querySelector('[data-owner-answer-files]').dispatchEvent(new Event('cancel'))
-      document.activeElement?.blur()
-      window.dispatchEvent(new Event('focus'))
-    })
-    await page.getByRole('textbox', { name: 'Message Möbius…' }).first().focus()
-    await page.clock.runFor(2000)
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-    await page.clock.fastForward(31000)
     assert.match(await precedingReply(page), /^Later reply/)
   })
 })
@@ -332,7 +283,6 @@ test('an older detached window does not show the open block at its false tail (d
     await page.goto(`${shell.origin}/shell/?chat=quiet&detached=1&running=1`)
     await page.locator('.chat__list:visible').first().waitFor()
     assert.equal(await live(page).count(), 0)
-    assert.equal(await trace(page).count(), 0, 'the asking reply is outside this loaded window')
   } finally { await context.close() }
 })
 

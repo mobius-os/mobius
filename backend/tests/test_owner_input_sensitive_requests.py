@@ -1510,6 +1510,49 @@ async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_run
   assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone", "later-question"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepts,queued_first", [(True, False), (False, False), (True, True)])
+async def test_a_consumers_outcome_joins_the_turn_running_when_it_lands(
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, no_wake, accepts, queued_first,
+):
+  """The agent learns it at its next step. A turn that cannot take it
+  leaves it queued, to start the next one. It leads the queue, so other queued
+  work does not hold it."""
+  from app import chat as chat_mod, chat_steering, saved_secure_inputs
+  from app.chat_writer import AppendPending, ClaimSecureInput
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
+  inputs.start_run(db, chat.id, "answers-turn")
+  get_writer().submit(ClaimSecureInput(
+    chat_id=chat.id, request_id=entry["id"], revision=entry["revision"], owner_input=True,
+  )).result(timeout=5)
+  if queued_first:
+    get_writer().submit(AppendPending(chat_id=chat.id, user_msg={
+      "role": "user", "content": "One more thing", "cid": "typed-before"})).result(timeout=5)
+  steered = []
+
+  async def steer(provider, chat_id, content, rows, cids):
+    steered.append((content, [row["cid"] for row in rows], cids))
+    return True
+
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _chat_id: True)
+  from app.routes import chats_stream
+  monkeypatch.setattr(chats_stream, "is_chat_running", lambda _chat_id: True)
+  monkeypatch.setattr(chat_steering, "has_live_steerable_turn", lambda *_: accepts)
+  monkeypatch.setattr(chat_steering, "steer_into_active_turn", steer)
+
+  await saved_secure_inputs.finish(chat.id, entry["id"], "completed", "success")
+
+  cid = f"secure-input:{entry['id']}"
+  outcome = f"- Secure input (mail-key): {saved_secure_inputs.SAFE_OUTCOMES['success']}"
+  assert steered == ([(outcome, [cid], [cid])] if accepts else [])
+  with SessionLocal() as session:
+    pending = session.get(models.Chat, chat.id).pending_messages
+  assert [row["cid"] for row in pending] == [cid, *(["typed-before"] if queued_first else [])]
+
+
 # ---- Nothing is held; legacy cards still are ---------------------------------
 
 @pytest.mark.asyncio

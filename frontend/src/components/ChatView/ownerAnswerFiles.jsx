@@ -3,11 +3,11 @@
  *
  * On a phone the system chooser puts the page in the background: it is hidden
  * and shown again, focus and the keyboard go, and the chat reads itself again
- * on return. Meanwhile the block may step aside, move, or be drawn again from
+ * on return. Meanwhile the block may be drawn again from
  * scratch, so an input inside it can be gone when the file comes back, and its
  * change event then reaches nothing. This input lives as long as the chat
  * view, the entry it was opened for is held here by request id and revision,
- * and a file always lands: on that entry wherever the block now is, or, when
+ * and a file always lands: on that entry, or, when
  * the entry can no longer take it, in the message box, as a closed entry's
  * draft does.
  *
@@ -27,9 +27,6 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 
-// After the page is back, how long a chooser that reported neither a file nor
-// a cancel still counts as open (it holds the block where it is).
-export const CHOOSER_SETTLE_MS = 1500
 // A cancel sooner than this after the press, with no blur, was the browser's.
 export const CLOSED_AT_ONCE_MS = 300
 
@@ -58,8 +55,7 @@ const VISUALLY_HIDDEN = {
  * `attachControl(target, { disabled })`, the props that make an entry's
  * paperclip a label for it, for `{ requestId, revision }`; `pick(target)`, the
  * scripted way to open it (synchronously, inside the tap); `attachRef` for
- * the block to install its attach on; `picking`: a chooser opened from
- * the block is still open, so the owner is still in the block; and
+ * the block to install its attach on; and
  * `closedAtOnce`, the `{ requestId, revision }` whose chooser the browser
  * closed by itself, until a file is next chosen (or null).
  */
@@ -71,9 +67,8 @@ export default function useOwnerAnswerFiles({ onUnplaced }) {
   const onUnplacedRef = useRef(onUnplaced)
   onUnplacedRef.current = onUnplaced
   // The paperclip whose label activation is under way: focus the label hands
-  // the input goes back to it, so the owner is still in the block.
+  // the input goes back to it.
   const activatingRef = useRef(null)
-  const [picking, setPicking] = useState(false)
   // When the latest chooser was asked for, and whether the window has since
   // lost focus or been hidden (an open dialog normally takes focus).
   const openingRef = useRef(null)
@@ -81,7 +76,6 @@ export default function useOwnerAnswerFiles({ onUnplaced }) {
   const begin = useCallback(target => {
     targetRef.current = target
     openingRef.current = { target, at: Date.now(), left: false }
-    setPicking(true)
   }, [])
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
@@ -125,33 +119,12 @@ export default function useOwnerAnswerFiles({ onUnplaced }) {
     }
   }
 
-  // A chooser closed without a change or a cancel (some phones send
-  // neither) stops holding the block shortly after the page is back. The
-  // target stays, so a late file still finds its entry.
-  useEffect(() => {
-    if (!picking || typeof window === 'undefined') return undefined
-    let timer = null
-    const settle = () => {
-      if (document.visibilityState === 'hidden') return
-      clearTimeout(timer)
-      timer = setTimeout(() => setPicking(false), CHOOSER_SETTLE_MS)
-    }
-    window.addEventListener('focus', settle)
-    document.addEventListener('visibilitychange', settle)
-    return () => {
-      clearTimeout(timer)
-      window.removeEventListener('focus', settle)
-      document.removeEventListener('visibilitychange', settle)
-    }
-  }, [picking])
-
   const onChange = event => {
     const files = Array.from(event.target.files || [])
     event.target.value = ''
     const target = targetRef.current
     targetRef.current = null
     openingRef.current = null
-    setPicking(false)
     if (files.length) setClosedAtOnce(null)
     deliverAnswerFiles(target, files, attachRef.current, list => onUnplacedRef.current?.(list))
   }
@@ -168,7 +141,6 @@ export default function useOwnerAnswerFiles({ onUnplaced }) {
       const opening = openingRef.current
       openingRef.current = null
       targetRef.current = null
-      setPicking(false)
       if (opening && !opening.left && Date.now() - opening.at < CLOSED_AT_ONCE_MS) setClosedAtOnce(opening.target)
     }
     node.addEventListener('cancel', onCancel)
@@ -182,5 +154,5 @@ export default function useOwnerAnswerFiles({ onUnplaced }) {
     <input ref={bindInput} id={inputId} type="file" multiple data-owner-answer-files="" data-attach="owner-answer" tabIndex={-1} aria-hidden="true"
       aria-label="Attach files to your answer" style={VISUALLY_HIDDEN} onChange={onChange} onFocus={onFocus} />
   )
-  return { input, inputId, attachControl, pick, attachRef, picking, closedAtOnce }
+  return { input, inputId, attachControl, pick, attachRef, closedAtOnce }
 }

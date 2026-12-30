@@ -6,7 +6,10 @@ from __future__ import annotations
 from datetime import datetime
 from urllib.parse import urlsplit
 
+import pytest
+
 from app import models
+from app.chat_writer import create_chat
 from app.routes.projects import _issue_project_invite
 
 
@@ -121,6 +124,27 @@ def test_recovering_without_them_leaves_their_private_chats_deleted(client, auth
     assert db.get(models.Chat, private).deleted_at is not None
     assert db.get(models.Chat, shared).deleted_at is None
     assert db.get(models.ProjectMember, sam_id).revoked_at is not None
+
+
+@pytest.mark.parametrize("someone_stays", [False, True])
+def test_recovering_without_them_ends_the_owners_shares_with_the_last_person(client, auth, db, someone_stays):
+  """Whoever is invited later is not shown a chat shared with those who left."""
+  project = _project(client, auth)
+  _member(client, auth, project, "Sam")
+  if someone_stays:
+    bob_id, _bob = _member(client, auth, project, "Bob")
+    db.get(models.ProjectMember, bob_id).handle = "bob"
+  db.add(create_chat(id="owner-plan", title="Plan", messages=[], project_id=project))
+  db.flush()
+  db.add(models.ProjectSharedChat(chat_id="owner-plan"))
+  db.commit()
+  undo = _delete(client, auth, project)
+  recovered = client.post(f"/api/projects/{project}/recover?link_access=end", headers=auth, json=undo)
+  assert recovered.status_code == 200, recovered.text
+
+  _mo_id, mo = _member(client, auth, project, "Mo")
+  seen = [row["id"] for row in client.get(f"/api/projects/{project}/guest-chats", headers=mo).json()]
+  assert seen == (["owner-plan"] if someone_stays else [])
 
 
 def test_an_invitation_sent_to_a_handle_is_not_link_access(client, auth, db):

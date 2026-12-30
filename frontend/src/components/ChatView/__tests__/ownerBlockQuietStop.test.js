@@ -4,33 +4,29 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell, settled } from './ownerMountHarness.js'
-import { SIZES, quietPages, live } from './ownerBlockQuietPage.js'
+import { SIZES, quietPages, watchBlock, assertBlockSteppedAside } from './ownerBlockQuietPage.js'
 
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted quiet-turn Stop test')
 const { skip } = shell
 const withPage = quietPages(shell)
 
-// After Stop the block used to appear at the
-// previous reply, above the stopped one, for about a second. Stop answers
-// once the runner is gone, but the run row (and with it the block's site)
-// closes only when the runner's teardown does; until then the chat detail
-// still reads the turn as running.
+// Stop answers once the runner is gone, but the run row closes only when the
+// runner's teardown does; until then the chat detail still reads the turn as
+// running. The block comes back once, below the stopped reply.
 for (const [device, viewport, mobile] of SIZES) {
-  test(`after Stop the block returns only at the stopped reply, never at the previous one meanwhile (${device})`, { skip }, async () => {
+  test(`through Stop and the stopped run's close the block comes back once, below the stopped reply (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '', async page => {
+      await watchBlock(page)
       await page.evaluate(() => { window.turn.start('run-stopped'); window.turn.text('Checking every link in the notes. ') })
       await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
-      await page.getByRole('button', { name: 'Stop' }).waitFor()
-      await page.waitForFunction(() => !document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id]'))
       await page.evaluate(() => {
-        window.stopFrames = []
+        window.stopFollows = []
         const tick = () => {
-          if (!window.stopFrames) return
-          const row = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
-            .find(node => node.checkVisibility({ checkVisibilityCSS: true }) && node.querySelector('[data-request-id]'))
-          let before = row?.previousElementSibling
+          if (!window.stopFollows) return
+          let before = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')?.previousElementSibling
           while (before && !before.querySelector('.chat__text')) before = before.previousElementSibling
-          window.stopFrames.push({ block: !!row, follows: before?.querySelector('.chat__text')?.textContent.slice(0, 24) ?? null })
+          const follows = before?.querySelector('.chat__text')?.textContent.slice(0, 19)
+          if (follows && window.stopFollows.at(-1) !== follows) window.stopFollows.push(follows)
           requestAnimationFrame(tick)
         }
         requestAnimationFrame(tick)
@@ -40,15 +36,10 @@ for (const [device, viewport, mobile] of SIZES) {
       // The runner's teardown takes a while to close the run.
       await page.waitForTimeout(1200)
       await page.evaluate(() => window.turn.stopped())
-      await page.waitForFunction(() => window.stopFrames.some(frame => frame.block && frame.follows?.startsWith('Checking every link')), null, { timeout: 10000 }).catch(() => {})
+      await page.waitForFunction(() => !document.querySelector('.chat__stop'), null, { timeout: 10000 })
       await settled(page)
-      const frames = await page.evaluate(() => { const list = window.stopFrames; window.stopFrames = null; return list })
-      const runs = frames.map(frame => (frame.block ? frame.follows : '-'))
-        .reduce((list, item) => (list.at(-1)?.[0] === item ? (list.at(-1)[1] += 1, list) : [...list, [item, 1]]), [])
-        .map(([item, count]) => `${item}x${count}`).join(' ')
-      assert.ok(frames.filter(frame => frame.block).every(frame => frame.follows?.startsWith('Checking every link')),
-        `the block is drawn only after the stopped reply: ${runs}`)
-      assert.ok(frames.at(-1).block, `the block is back at the end: ${runs}`)
+      assert.deepEqual(await page.evaluate(() => { const list = window.stopFollows; window.stopFollows = null; return list }), ['Checking every link'])
+      await assertBlockSteppedAside(page)
     })
   })
 }
@@ -99,12 +90,11 @@ const SAVED_TAIL = 'The close saved this last sentence.'
 
 // A teardown slower than Stop's confirmation reads must not leave
 // the turn stuck as running. Past those reads the stop counts as done (the
-// server already said the run ended); only the block's new site is not taken
-// from them, so the block may sit at the previous reply until the close. The
+// server already said the run ended). The
 // close's own end signal then brings the saved reply, with or without a Goal
 // (a Goal's stream end reads the detail too, and must not bring Stop back).
 for (const [label, query] of [['', ''], [' in a Goal chat', '&goal=1']]) {
-  test(`a run that closes after Stop has stopped reading still ends the turn, and the block follows the close${label} (desktop)`, { skip }, async () => {
+  test(`a run that closes after Stop has stopped reading still ends the turn, and its saved reply comes${label} (desktop)`, { skip }, async () => {
     await withPage(SIZES[1][1], false, query, async page => {
       await page.evaluate(() => { window.turn.start('run-slow'); window.turn.text('Checking every link in the notes. ') })
       await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
@@ -114,10 +104,8 @@ for (const [label, query] of [['', ''], [' in a Goal chat', '&goal=1']]) {
       await stop.click()
       await page.waitForFunction(() => window.stopCalls > 0)
       // Stop has made every confirmation read (STOP_CLOSE_READS_MS) and the
-      // run is still closing: the stop counts as done, the turn is not running,
-      // and the block is back (at the previous reply, until the close).
-      await live(page).waitFor({ timeout: 20000 })
-      assert.equal(await page.locator('.chat__stop').count(), 0, 'the turn is not left running while the run closes')
+      // run is still closing: the stop counts as done, the turn is not running.
+      await page.waitForFunction(() => !document.querySelector('.chat__stop'), null, { timeout: 20000 })
       await page.evaluate(tail => window.turn.stopped(`Checking every link in the notes. ${tail}`), SAVED_TAIL)
       await followsPartial(page)
       await page.waitForFunction(tail => document.body.textContent.includes(tail), SAVED_TAIL, { timeout: 10000 })
