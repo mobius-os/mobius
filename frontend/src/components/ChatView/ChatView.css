@@ -104,6 +104,9 @@
    opaque. List bottom padding tracks the foot's measured height
    via the `--composer-h` CSS var. */
 .chat {
+  /* The composer and the rows above it share one lane, 32px past the
+     conversation on each side so a draft gets the room. */
+  --chat-footer-width: calc(832px * var(--m-chat-width-scale, 1));
   /* One attachment-card size for the whole chat: the composer's pending
      chips, the same image after it is sent, and the row the composer has to
      reserve for the chip tray when it caps its own growth. Changing it here
@@ -621,7 +624,6 @@
   min-height: 0;
   height: 24px;
   padding: 0 6px;
-  margin-left: 6px;
   grid-column: -2;
   justify-self: start;
 }
@@ -1189,7 +1191,7 @@
   gap: 8px;
   box-sizing: border-box;
   width: 100%;
-  max-width: calc(720px * var(--m-chat-width-scale, 1));
+  max-width: var(--chat-footer-width);
   margin: 0 auto 6px;
   padding: 4px 10px;
   font-size: 12px;
@@ -2070,13 +2072,13 @@
   white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 16px;
 }
 
 .chat__sources-count {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  line-height: 1;
+  line-height: 16px;
   opacity: .78;
 }
 
@@ -2983,7 +2985,7 @@
 /* The form is a transparent shell. File chips render above the
    input row when present; the `+` button and pill share the row. */
 .chat__form {
-  max-width: calc(720px * var(--m-chat-width-scale, 1));
+  max-width: var(--chat-footer-width);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -3314,7 +3316,8 @@
     ),
     280px
   );
-  padding: 4px 8px 4px 12px;
+  /* The gap and the action's clear border already keep the text off Send. */
+  padding: 4px 1px 4px 12px;
   overflow-y: auto;
   display: block;
   /* Suppress the Android Chrome / iOS Safari tap-highlight that
@@ -3544,7 +3547,7 @@
    Its parent stack owns the absolute position; this lane only orders nearby
    floating controls. */
 .chat__offscreen-nudges {
-  width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
+  width: min(100%, var(--chat-footer-width));
   margin: 0 auto;
   pointer-events: none;
 }
@@ -3638,11 +3641,80 @@
 }
 .chat__jump-latest:active { transform: scale(0.96); }
 
+/* One trailing slot is reserved, so the draft keeps the same width whether or
+   not Send, Steer or Stop is there. The mic slides over the text column. */
+.chat__input-actions {
+  --mic-shift: 0px;
+  --mic-slide-gap: 2px;
+  position: relative;
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  width: var(--composer-slot);
+  height: var(--composer-slot);
+}
+
+.chat__input-actions:has(> .chat__action + .chat__action) {
+  --mic-travel: calc(var(--composer-slot) + var(--mic-slide-gap));
+  --mic-shift: calc(-1 * var(--mic-travel));
+}
+
+.chat__input-actions:dir(rtl):has(> .chat__action + .chat__action) {
+  --mic-shift: var(--mic-travel);
+}
+
+/* Side by side, each touch target stops at its neighbour, so it is narrower
+   than the 44px a lone control gets. */
+.chat__input-actions:has(> .chat__action + .chat__action) > .chat__action::after {
+  width: calc(var(--composer-slot) + 2px);
+}
+
+/* Beside another action the mic lies over the draft, and it is taller than a
+   line. Only its part on the bottom line takes taps, so the line above still
+   places the caret. */
+[data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child) { pointer-events: none; }
+[data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child)::after {
+  top: calc(var(--composer-slot) - 26 * 1px);
+  bottom: calc(-4 * 1px);
+  height: auto;
+  transform: translateX(-50%);
+  pointer-events: auto;
+}
+
 /* ── Voice input ──────────────────────────────────── */
+.chat__input-actions > .chat__mic {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  translate: var(--mic-shift);
+}
+
+/* As the draft nears the quiet mic, it slides back behind the primary action
+   while fading, and returns the same way, without moving the editor.
+   Visibility removes its tap/focus target once it is there. A recording mic
+   always stays. */
+.chat__input-actions[data-mic-covered] > .chat__mic:not(.chat__mic--active) {
+  translate: 0px;
+  opacity: 0;
+  visibility: hidden;
+}
+
 .chat__mic {
   background: transparent;
   color: light-dark(var(--muted), var(--composer-ink)); /* CONTRACT: low-contrast text on opaque fill */
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat__input-actions > .chat__mic {
+    transition:
+      color 0.16s ease,
+      transform 0.08s ease,
+      translate 0.16s cubic-bezier(0.16, 1, 0.3, 1),
+      visibility 0.16s,
+      opacity 0.16s ease;
+  }
+}
+
 .chat__mic:hover { color: var(--text); /* CONTRACT: high-contrast text on opaque fill */ }
 
 .chat__mic--active {
@@ -4713,7 +4785,7 @@
    transform/opacity ONLY — the foot's ResizeObserver publishes --composer-h off
    its height, so a height animation would fight the composer clearance. */
 .chat__progress-rail {
-  max-width: calc(720px * var(--m-chat-width-scale, 1));
+  max-width: var(--chat-footer-width);
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   flex-wrap: wrap;
@@ -4935,7 +5007,7 @@
 /* Composer draft echo of the goal visual — same frosted card as the rail, shown
    while a `/goal ` draft is still being typed so the goal stays visible. */
 .chat__goal-draft {
-  max-width: calc(720px * var(--m-chat-width-scale, 1));
+  max-width: var(--chat-footer-width);
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   align-items: center;
@@ -4978,7 +5050,7 @@
 
 /* Waiting uses the same bordered surface as the Goal panel. */
 .chat__waits {
-  max-width: calc(720px * var(--m-chat-width-scale, 1));
+  max-width: var(--chat-footer-width);
   margin: 0 auto var(--chat-foot-rail-gap);
 }
 
@@ -5692,11 +5764,11 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   --queued-row-h: 40px;
   /* Hit area of every trailing control (the glyphs themselves are smaller). */
   --foot-row-control: 32px;
-  /* Same column as the composer/rail/CTA (720px) — the tray previously sat
+  /* Same column as the composer/rail/CTA — the tray previously sat
      48px wider than the pill it feeds (owner catch, 2026-07-17). */
   box-sizing: border-box;
   width: 100%;
-  max-width: calc(720px * var(--m-chat-width-scale, 1));
+  max-width: var(--chat-footer-width);
   margin: 0 auto var(--chat-foot-card-gap);
   overflow: clip;
   /* The Goal and Waiting cards' flat material (see .chat__progress-rail). */
@@ -6261,7 +6333,7 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   flex-direction: column;
   gap: var(--chat-foot-card-gap);
   width: 100%;
-  max-width: calc(720px * var(--m-chat-width-scale, 1));
+  max-width: var(--chat-footer-width);
   margin: 0 auto var(--chat-foot-card-gap);
   transform: translateY(var(--foot-hide));
 }
