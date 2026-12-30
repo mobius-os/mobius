@@ -8,8 +8,10 @@ freezes every request and stream; in a worker thread it only slows its own.
 import asyncio
 
 import pytest
+from sqlalchemy import event
 
-from app import delegations
+from app import chat_archive, delegations, saved_secure_inputs
+from app.database import engine
 from app.routes import apps as apps_routes
 
 
@@ -19,6 +21,27 @@ def _running_on_event_loop() -> bool:
   except RuntimeError:
     return False
   return True
+
+
+@pytest.mark.parametrize("check, table", [
+  (chat_archive.archive_finished_chats, "chats"),
+  (saved_secure_inputs.recover_interrupted, "saved_secure_inputs"),
+  (delegations.reconcile_unstarted_delegations, "delegations"),
+])
+def test_a_minute_check_searches_off_the_event_loop(fresh_db, check, table):
+  """Each reads a whole table every minute, usually to find nothing."""
+  seen = []
+
+  def note(_conn, _cursor, statement, _parameters, _context, _many):
+    if f"FROM {table}" in statement:
+      seen.append(_running_on_event_loop())
+
+  event.listen(engine, "before_cursor_execute", note)
+  try:
+    asyncio.run(check())
+  finally:
+    event.remove(engine, "before_cursor_execute", note)
+  assert seen and not any(seen)
 
 
 def test_dependency_sweep_selects_off_loop_after_reconciliation(monkeypatch):
