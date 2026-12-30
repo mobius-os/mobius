@@ -2375,12 +2375,14 @@ const AppCanvas = forwardRef(function AppCanvas({
               // `deviceorientation` events reach the app; unlike camera and
               // location they carry no shell-owned permission grant. `web-share *`
               // lets an app open the device share sheet from a tap; the browser
-              // still requires that user gesture and shows its own sheet. Pointer
+              // still requires that user gesture and shows its own sheet.
+              // `screen-wake-lock *` lets a visible app keep the screen on (a
+              // recipe, a spoken conversation); hiding it ends that. Pointer
               // lock is a sandbox flag in the frame's response CSP (backend
               // `app_frame_csp`), not a feature. `ownerOpened`: the press that
               // opened this frame was the owner asking for it, so it may start
               // its sound without a second tap inside.
-              allow={`clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *${ownerOpened ? '; autoplay *' : ''}`}
+              allow={`clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; screen-wake-lock *; web-share *${ownerOpened ? '; autoplay *' : ''}`}
               allowFullScreen
               onLoad={() => handleFrameLoad(v)}
             />
