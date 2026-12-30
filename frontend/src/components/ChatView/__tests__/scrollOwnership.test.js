@@ -254,7 +254,7 @@ test('automatic geometry owners and newer semantic actions share reader authorit
     'pagination must restore the captured coordinate in the same task after commit',
   )
   assert.ok(
-    chatViewSource.includes('loadOlderMessages(offset, { readerDriven: userDriven })'),
+    chatViewSource.includes('loadOlderMessages({ readerDriven: userDriven })'),
     'programmatic short-page fills must not inherit reader-driven recursive prefetch',
   )
   assert.ok(
@@ -365,7 +365,7 @@ test('no history page starts after Jump to latest has cancelled the pages in fli
     followupRafRef: h.scope.newerPageFollowupRafRef, retryRef: h.scope.newerHistoryRetryRef })
   cancelOlderPageWork({ pageRef: h.scope.olderPageRef, loadingRef: h.scope.loadingOlder,
     followupRafRef: h.scope.paginationFollowupRafRef, retryRef: h.scope.olderHistoryRetryRef })
-  h.loadOlderMessages(100, { readerDriven: true })
+  h.loadOlderMessages({ readerDriven: true })
   h.atBottom()
   h.loadNewerMessages({ readerDriven: true })
   assert.deepEqual(h.requests, [], 'rows for the abandoned window are never requested')
@@ -375,7 +375,7 @@ test('no history page starts after Jump to latest has cancelled the pages in fli
   h.view.messages = h.view.messages.slice(0, 20)
   h.scope.hasUnloadedNewerRef.current = false
   h.atTop()
-  h.loadOlderMessages(480, { readerDriven: true })
+  h.loadOlderMessages({ readerDriven: true })
   assert.deepEqual(h.newRequests(0), ['/api/chats/c?limit=20&before=480&compact=1'])
 })
 
@@ -383,7 +383,7 @@ test('a failed history page services the edge the reader moved to, and keeps its
   // Older page fails after the reader moved to the bottom.
   let h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
   h.atTop()
-  h.loadOlderMessages(100, { readerDriven: true })
+  h.loadOlderMessages({ readerDriven: true })
   h.atBottom()
   h.loadNewerMessages({ readerDriven: true })
   assert.equal(h.requests.length, 1, 'one page at a time')
@@ -402,17 +402,72 @@ test('a failed history page services the edge the reader moved to, and keeps its
   // A reader who stays at the failed edge waits for the backoff retry.
   h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
   h.atTop()
-  h.loadOlderMessages(100, { readerDriven: true })
+  h.loadOlderMessages({ readerDriven: true })
   await h.fail(h.requests[0])
   assert.equal(h.requests.length, 1, 'no immediate second request')
   h.timers[0].run()
   assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&before=100&compact=1'])
 })
 
+// A slow older page answered after the chat was refreshed or reopened used to
+// stack its rows on a window that already held some of them, and every redraw
+// of the two same-key rows left one more copy of the owner's message behind.
+test('a history page lands only on the window it was asked for', async () => {
+  const row = index => ({ role: index % 2 ? 'assistant' : 'user', id: `m${index}`, content: 'x' })
+  const page = (from, to) => ({ offset: from, total: 500, messages: Array.from({ length: to - from }, (_, i) => row(from + i)) })
+  const replaceWindow = (h, from, to) => { h.view.offset = from; h.view.messages = page(from, to).messages }
+  const ids = h => h.view.messages.map(message => message.id)
+  const contiguous = h => assert.deepEqual(ids(h), ids(h).map((_, i) => `m${h.view.offset + i}`), 'every row once, in order')
+
+  // Replaced while the answer was on its way.
+  let h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atTop()
+  h.loadOlderMessages({ readerDriven: true })
+  replaceWindow(h, 98, 119)
+  await h.answer(h.requests[0], page(80, 100))
+  contiguous(h)
+  assert.equal(h.view.offset, 98, 'the page for the replaced window is dropped')
+  assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&before=98&compact=1'], 'the reader still gets what is above')
+  await h.answer(h.requests[1], page(78, 98))
+  h.flushFrames()
+  contiguous(h)
+  assert.equal(h.view.offset, 78)
+
+  // Replaced between two batches of one page.
+  h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atTop()
+  h.loadOlderMessages({ readerDriven: true })
+  await h.answer(h.requests[0], page(80, 100))
+  replaceWindow(h, 90, 120)
+  h.flushFrames()
+  contiguous(h)
+  assert.equal(h.requests[1]?.url, '/api/chats/c?limit=20&before=90&compact=1')
+
+  // A quiet retry asks from where the window starts by then.
+  h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atTop()
+  h.loadOlderMessages({ readerDriven: true })
+  await h.fail(h.requests[0])
+  replaceWindow(h, 97, 119)
+  h.timers[0].run()
+  assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&before=97&compact=1'])
+
+  // A newer page, its window replaced between two batches.
+  h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atBottom()
+  h.loadNewerMessages({ readerDriven: true })
+  await h.answer(h.requests[0], page(120, 140))
+  assert.ok(h.view.messages.length > 20 && h.view.messages.length < 40, 'only the first batch is in')
+  replaceWindow(h, 100, 135)
+  h.flushFrames()
+  contiguous(h)
+  assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&after=135&compact=1'])
+})
+
 test('a finished history page still continues its own edge, then the other', async () => {
   const h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
   h.atTop()
-  h.loadOlderMessages(100, { readerDriven: true })
+  h.loadOlderMessages({ readerDriven: true })
   h.atBottom()
   await h.answer(h.requests[0], {
     offset: 80, total: 500,

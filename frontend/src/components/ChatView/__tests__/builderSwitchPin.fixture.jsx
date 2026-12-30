@@ -14,8 +14,10 @@
 // `window.outage(true)` makes the backend unreachable; `window.creates` lists
 // the ids New chat asked to create since the page loaded. A test may set, before
 // the page loads, `pin`'s `window.pinGoal`, `window.pinWaits` and
-// `window.pinExchanges` (its length), and at any time `window.readLatency`. All
-// content is invented.
+// `window.pinExchanges` (its length), and at any time `window.readLatency`. With
+// `window.paged` a read returns only a page of the chat, older ones after
+// `window.olderLatency`; `window.pinHelper` puts a helper's hidden result that
+// many rows before `pin`'s end. All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd } from './ownerFakeServer.js'
 
 const now = Date.now()
@@ -31,6 +33,7 @@ for (let i = 0; i < (window.pinExchanges ?? 8); i += 1) {
   transcripts.pin.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: (now - 3000000 + i * 60000), content: `Plan bed ${i + 1}, please.` })
   transcripts.pin.push({ role: 'assistant', id: `a${i}`, ts: (now - 2990000 + i * 60000), run_ended_ts: (now - 2980000 + i * 60000), blocks: [{ type: 'text', content: para + para }] })
 }
+if (window.pinHelper) transcripts.pin.splice(-window.pinHelper, 0, { role: 'user', id: 'helper', cid: 'helper', hidden: true, kind: 'delegation_result', steered: true, steered_owner: false, ts: transcripts.pin.at(-window.pinHelper).ts - 5, content: 'A helper finished.' })
 transcripts.other.push({ role: 'user', id: 'o-u0', cid: 'o-c0', ts: (now - 200000), content: 'Suggest three novels.' })
 transcripts.other.push({ role: 'assistant', id: 'o-a0', ts: (now - 190000), run_ended_ts: (now - 180000), blocks: [{ type: 'text', content: 'Here are three.' }] })
 
@@ -98,6 +101,15 @@ window.turn = {
     ownerChanged()
     window.turn.event({ type: 'answers_applied', question_id: 'q1', answers: asked.block.answers })
   },
+  // A whole exchange happens in `pin` from another device, unseen by this page.
+  elsewhere() {
+    const at = Date.now()
+    transcripts.pin.push({ role: 'user', id: `else-${at}`, cid: `else-${at}`, ts: at, content: 'And the path?' },
+      { role: 'assistant', id: `else-a-${at}`, ts: at + 1, run_ended_ts: at + 2, blocks: [{ type: 'text', content: 'Gravel.' }] })
+    turns += 1
+    chats.find(entry => entry.id === 'pin').updated_at = new Date().toISOString()
+  },
+  changed() { system.send({ type: 'chat_wait_changed', chatId: 'pin', chat_id: 'pin', source: 'timer' }) },
   end() {
     const { chatId, runId } = running
     const endedAt = Date.now()
@@ -131,10 +143,25 @@ window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
   if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
   if (offline) throw new TypeError('Failed to fetch')
-  return respond(() => serve(parsed.pathname, options), window.readLatency)
+  return respond(() => serve(parsed.pathname, options, parsed.searchParams), parsed.searchParams.has('before') ? window.olderLatency ?? window.readLatency : window.readLatency)
 }
 
-async function serve(path, options) {
+// With `window.paged`, a read returns the server's window of rows
+// (_chat_detail_window): the latest `limit`, those before a cursor, or those
+// from one row above a saved place.
+function windowed(value, params) {
+  if (!window.paged || !params?.has('limit')) return value
+  const limit = Number(params.get('limit'))
+  const total = value.messages.length
+  const key = params.get('anchor')
+  const at = key ? value.messages.findIndex(row => row.id === key || row.cid === key) : -1
+  const before = params.has('before') ? Math.min(Number(params.get('before')), total) : null
+  const start = at >= 0 ? Math.max(0, at - 1) : Math.max(0, (before ?? total) - limit)
+  const end = at >= 0 ? Math.min(total, at + limit) : before ?? total
+  return { ...value, messages: value.messages.slice(start, end), offset: start, total, ...(key ? { requested_anchor_found: at >= 0 } : {}) }
+}
+
+async function serve(path, options, params) {
   const method = (options.method || 'GET').toUpperCase()
   let match = path.match(/^\/api\/chats\/([^/]+)\/messages$/)
   if (match && method === 'POST' && transcripts[match[1]]) {
@@ -173,7 +200,7 @@ async function serve(path, options) {
   }
   if (path === '/api/chats') return json(chats.map(entry => ({ ...entry, running: running?.chatId === entry.id })))
   match = path.match(/^\/api\/chats\/([^/]+)$/)
-  if (match) return transcripts[match[1]] ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
+  if (match) return transcripts[match[1]] ? json(windowed(detail(match[1]), params)) : json({ detail: 'Not found' }, 404)
   match = path.match(/^\/api\/chats\/([^/]+)\/runtime$/)
   if (match && transcripts[match[1]]) return json(runtime(match[1]))
   match = path.match(/^\/api\/chats\/([^/]+)\/stream$/)

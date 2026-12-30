@@ -243,7 +243,7 @@ test('the chat footer stays quiet through transient trouble and shows only an ac
   assert.match(chatView, /\.catch\(failPage\)/,
     'network failures use the same quiet retry owner as the progressive page')
   assert.match(historyFailure,
-    /retry\.timer = setTimeout\([\s\S]{0,400}olderHistoryShouldLoad\(scrollEl, \{ userDriven: true \}\)[\s\S]{0,120}loadOlderMessages\(before, \{ readerDriven \}\)[\s\S]{0,80}olderHistoryRetryDelayMs\(retry\.attempts\)/,
+    /retry\.timer = setTimeout\([\s\S]{0,400}olderHistoryShouldLoad\(scrollEl, \{ userDriven: true \}\)[\s\S]{0,120}loadOlderMessages\(\{ readerDriven \}\)[\s\S]{0,80}olderHistoryRetryDelayMs\(retry\.attempts\)/,
     'a failed older page retries quietly while the reader still waits near the top')
   assert.match(chatView,
     /function loadOlderMessages\([^)]*\) \{[\s\S]{0,300}if \(olderHistoryRetryRef\.current\.timer\) return/,
