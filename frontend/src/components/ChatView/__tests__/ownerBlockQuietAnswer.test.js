@@ -17,6 +17,32 @@ test('a parked reply takes the block, which stays at the bottom (desktop)', { sk
   })
 })
 
+for (const [device, viewport, mobile] of SIZES) {
+  test(`a message waiting for a provider limit to reset leaves the open question to answer (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '&onlyPublish=1&parked=limit', async page => {
+      assert.equal(await live(page).count(), 1)
+      const send = async (text, count) => {
+        await page.locator('.chat__input:visible').click()
+        await page.keyboard.type(text)
+        await page.locator('.chat__send:visible').click()
+        await page.waitForFunction(queued => window.queuedMessages?.length === queued, count)
+        await settled(page)
+      }
+      await send('Also check the links.', 1)
+      assert.equal(await live(page).count(), 1, 'nothing runs, so the approval is still there')
+      await shot(page, `limit-queued-${device}.png`)
+      // A second one joins the queue; the approval never leaves.
+      await watchBlock(page)
+      await send('And the dates.', 2)
+      await assertBlockStayed(page, 'r-publish')
+      await page.locator('.owner-requests-row [data-request-id="r-publish"] [role="radio"]').first().click()
+      await page.locator('.owner-requests-row .qcard__submit').click()
+      await page.waitForSelector('.owner-requests-record')
+      assert.equal(await live(page).count(), 0)
+    })
+  })
+}
+
 test('after a run failed before replying the block ends the conversation, below the owner\'s message (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '&ended=1&failedStart=1', async page => {
     assert.equal(await live(page).count(), 1)

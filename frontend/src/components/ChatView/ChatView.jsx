@@ -4668,15 +4668,15 @@ export default function ChatView({
           }
           return true
         }
-        if (!result.started) {
-          settleSendIntent({
-            intent: freshPinIntent,
-            retireFollow: pin,
-            event: 'send:not-started-hold',
-          })
-          setSending(false)
-          setServerRunningState(false)
-        }
+        settleSendIntent({
+          intent: freshPinIntent,
+          retireFollow: pin,
+          event: 'send:not-started-hold',
+        })
+        const continues = result.running === true
+        setSending(false)
+        setServerRunningState(continues)
+        if (!continues) onStreamEndRef.current?.({ continues: false })
         return true
       }
       const startedMessages = startedMessagesFromResponse(result)
@@ -6823,11 +6823,12 @@ export default function ChatView({
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
   const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
   // A turn runs, the Submit on its way is about to start one, or a sent message
-  // waits for the next: until all of that ends the open questions step aside,
-  // unless the owner is answering, and no way down to them is offered.
+  // waits for the next (not for a provider limit to reset): until all of that
+  // ends the open questions step aside, unless the owner is answering, and no
+  // way down to them is offered.
   const ownerHeld = useOwnerRequestsHeld(chatId)
   const turnUnderway = ownerSending != null
-    || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages })
+    || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages, limitPaused: pendingLimitPark })
   const ownerBlockAside = useOwnerBlockAside({
     chatId, underway: turnUnderway, requests: shownOwnerRequests, held: ownerHeld, rowEl: ownerRequestEl,
     onStepAside: () => holdPlaceForQuestions({ bySubmit: ownerSending != null }),

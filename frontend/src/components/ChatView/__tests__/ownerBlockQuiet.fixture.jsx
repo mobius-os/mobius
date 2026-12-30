@@ -138,6 +138,7 @@ let reply = ''
 let tools = []
 let turns = 0
 let startedAt = 0
+let queued = []
 // Stop answered: the runner is gone from memory, but its run row stays
 // open until the runner's own teardown closes it (`window.turn.stopped()`),
 // as the server's Stop leaves it for a runner that was still working.
@@ -177,7 +178,8 @@ const detail = () => ({
   offset: 0, total: shownMessages().length,
   run_id: running ? runId : null, run_status: running ? 'running' : null,
   runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
-  active_assistant_message_id: running ? runId : null, goal: params.get('goal') === '1' ? goal : null, handoff: null, pending_messages: [], pending_question_id: null,
+  active_assistant_message_id: running ? runId : null, goal: params.get('goal') === '1' ? goal : null, handoff: null, pending_messages: queued, pending_question_id: null,
+  auto_resume_on_limit: params.get('parked') === 'limit',
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion,
 })
@@ -307,10 +309,15 @@ for (let i = 0; i < Number(params.get('ended') || 0); i += 1) {
 }
 // `?parked=1`: a later run parked on a limit after saving part of its reply.
 // A parked reply never grows (a resume is a new run), so the park moved the
-// server's block site to it.
-if (params.get('parked') === '1') {
+// server's block site to it. `?parked=limit`: its provider-limit card is
+// drawn too, and the chat continues by itself hours later, so a message sent
+// meanwhile waits in the queue.
+if (params.get('parked')) {
+  if (params.get('parked') === 'limit') chats[0].agent_settings_json = { model: 'test-model' }
   messages.push({ role: 'user', id: 'u-parked', cid: 'c-parked', ts: now - 200000, content: 'Check the screenshots too.' },
-    { role: 'assistant', id: 'run-parked', ts: now - 199000, blocks: [{ type: 'text', content: 'Parked partway through the screenshots.' }] })
+    { role: 'assistant', id: 'run-parked', ts: now - 199000, blocks: [{ type: 'text', content: 'Parked partway through the screenshots.' },
+      ...(params.get('parked') === 'limit' ? [{ type: 'error', message: 'Usage limit reached.', resumable: true,
+        pause: { kind: 'usage_limit', provider: 'claude', check_at: new Date(now + 3 * 3600000).toISOString() } }] : [])] })
   blockRunId = 'run-parked'
 }
 // `?failedStart=1`: the owner's next message started a run that failed before
@@ -415,6 +422,12 @@ async function serve(path, options) {
     requestsVersion += 1
     announceOwner()
     return json({ requests: open, block_run_id: blockRunId, requests_version: requestsVersion })
+  }
+  if (path === `/api/chats/${CHAT}/messages` && params.get('parked') === 'limit') {
+    const body = JSON.parse(options.body)
+    const row = { role: 'user', content: body.content, cid: body.cid, ts: Date.now() }
+    window.queuedMessages = queued = [...queued, row]
+    return json({ status: 'queued', running, pending_message: row, position: queued.length, ts: row.ts }, 202)
   }
   if (path === '/api/chat/stop' && (options.method || '').toUpperCase() === 'POST') {
     // The runner stops; Stop ends its stream and announces the run's end
