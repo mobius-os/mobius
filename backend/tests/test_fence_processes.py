@@ -151,3 +151,26 @@ def test_the_systems_entries_are_held_open_for_the_room(tmp_path):
     held = {os.readlink(entry) for entry in Path(f"/proc/{room.pid}/fd").iterdir()}
     room.stdin.close()
   assert {"/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/uptime", "/proc/sys"} <= held
+
+
+_POINTS_NOWHERE = """
+import ctypes, errno, os, socket
+libc = ctypes.CDLL(None, use_errno=True)
+def error(call, *args):
+  return errno.errorcode[ctypes.get_errno()] if call(*args) < 0 else None
+nowhere = ctypes.c_void_p(-1)
+sock = socket.socket()
+print(error(libc.open, nowhere, os.O_RDONLY), *{error(libc.connect, sock.fileno(), nowhere, 16) for _ in range(5)})
+print(open(__file__).readline() == "\\n")
+"""
+
+
+@pytest.mark.skipif(not _fence().availability()["available"], reason="host cannot build rooms")
+def test_a_call_with_an_invalid_address_fails_alone(tmp_path):
+  """Nobody would answer the room's next calls if it ended the one who does."""
+  (tmp_path / "nowhere.py").write_text(_POINTS_NOWHERE)
+  room = subprocess.run(
+    [sys.executable, str(FENCE), "--home", str(tmp_path), "--", sys.executable, str(tmp_path / "nowhere.py")],
+    capture_output=True, text=True, timeout=30,
+  )
+  assert room.stdout.splitlines() == ["EFAULT EACCES", "True"], room.stderr

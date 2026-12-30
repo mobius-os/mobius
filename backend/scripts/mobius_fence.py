@@ -688,6 +688,16 @@ def _open_door(listener: int, notif_id: int, pid: int, fd: int, address: tuple[s
   return 0
 
 
+def _caller_memory(pid: int, address: int, size: int) -> bytes:
+  """What a waiting program's call points at. The address is the program's own
+  and can be anything, also one no file offset can hold."""
+  with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+    try:
+      return os.pread(mem.fileno(), size, address)
+    except OverflowError:
+      raise OSError(errno.EFAULT, os.strerror(errno.EFAULT)) from None
+
+
 def _answer_connects(
   listener: int, doors: set[tuple[str, int]], pending: queue.Queue,
 ) -> None:
@@ -696,8 +706,7 @@ def _answer_connects(
     notif_id, pid, (fd, ptr, length) = pending.get()
     error = -errno.EACCES
     try:
-      with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
-        host, port = _parse_sockaddr(os.pread(mem.fileno(), min(length, 128), ptr))
+      host, port = _parse_sockaddr(_caller_memory(pid, ptr, min(length, 128)))
       # The request must still be pending, or the memory read may describe
       # another program reusing the thread id.
       if (
@@ -752,8 +761,7 @@ def _answer_open(listener: int, notif: _Notif, at: int, supervisor: int) -> None
   this read gains nothing."""
   notif_id, caller, flags = notif.id, notif.pid, notif.data.args[at + 1]
   try:
-    with open(f"/proc/{caller}/mem", "rb", buffering=0) as mem:
-      name = os.fsdecode(os.pread(mem.fileno(), 64, notif.data.args[at]).split(b"\0")[0])
+    name = os.fsdecode(_caller_memory(caller, notif.data.args[at], 64).split(b"\0")[0])
     if not name.startswith("/"):
       # A name in an open folder, as newer versions of ps use, or in the current
       # one. The folder only completes it; it is then checked like any other.
