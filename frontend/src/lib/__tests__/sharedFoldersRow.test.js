@@ -44,7 +44,7 @@ async function openRow(t, { saved, read }) {
 // The hook keeps the last answer for the page's lifetime, so the cases without one come first.
 test('a failed read with nothing saved does not claim that nothing is shared', async t => {
   const { client, label } = await openRow(t, { read: async () => failed() })
-  assert.equal(await label(), 'Shared folders: No folders on this browser')
+  assert.equal(await label(), 'Shared folders: No folders on this browser. Other browsers couldn’t be checked.')
   assert.equal(client.getQueryData(ROW), undefined)
 })
 
@@ -71,6 +71,6 @@ test('an answer overtaken by a read that fails is neither shown nor saved as an 
 
 test('the next answer replaces the counts', async t => {
   const { client, label } = await openRow(t, { saved: SAVED, read: async () => Response.json({ folders: [] }) })
-  assert.equal(await label(), 'Shared folders: No folders shared')
+  assert.equal(await label(), 'Shared folders: Let agents use files on your devices')
   assert.equal(client.getQueryData(ROW).elsewhere, 0)
 })

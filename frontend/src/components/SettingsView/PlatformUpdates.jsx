@@ -327,6 +327,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
           {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
         </div>
+        {automatic}
+        {versionRows}
         <div className="settings-item settings-item--icon-row">
           <span className="settings-item__icon" aria-hidden="true"><Reload width={18} height={18} /></span>
           <span className="settings-item__body">
@@ -341,8 +343,6 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         <div className="settings-item-panel platform-updates__notes">
           {confirmRestart === 'dedicated' && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
         </div>
-        {versionRows}
-        {automatic}
       </div>
       {review && (
         <UpdateReviewModal intent={review} platform={platform} rebuild={rebuild} onClose={closeReview}

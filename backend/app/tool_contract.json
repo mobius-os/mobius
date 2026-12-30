@@ -1,6 +1,6 @@
 {
- "revision": 9,
- "digest": "be612cb3631b9c64bff9d640efb73325ff32225dd77a52de5051ead0edb737aa",
+ "revision": 10,
+ "digest": "be9dc04c54592a7fe69e45178a0b6038381f03240acc7e251129e237db3e5566",
  "tools": [
   {
    "name": "spawn_agent",
@@ -636,7 +636,7 @@
   },
   {
    "name": "open_item",
-   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, customization (colors and layout, and whether the agent may change Möbius itself), github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page), mobius-models (Möbius credit and models) or updates (Möbius's own updates) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
+   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, customization (colors and layout, and whether the agent may change Möbius itself), devices (paired devices and Möbius-to-Möbius access), github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page), mobius-models (Möbius credit and models), shared-mobius (people with access to this Möbius and Möbius shared with you) or updates (Möbius's own updates) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,

@@ -8,12 +8,18 @@ at which helper and scheduled agent turns stop starting.
 A focused run (backend: explicit test files and no ``-n``; frontend: a test
 script that does not fan out over ``MOBIUS_TEST_CONCURRENCY``, or ``exec``/``x``
 running ``node --test``) takes no lock, so several run side by side. It
-measures once and starts when one worker's estimate fits under the line;
-otherwise it waits like a heavy run and is refused with exit 75. When memory
-cannot be measured it starts at once. A new run takes seconds to grow to its
-estimate, and runs that measure within that window cannot see one another:
-N focused runs starting together can overshoot the line by up to N-1 worker
-estimates. That is the price of not serialising them.
+starts when one worker's estimate fits under the line; otherwise it waits like
+a heavy run and is refused with exit 75. When memory cannot be measured it
+starts at once.
+
+A new run takes seconds to grow to its estimate, so measured memory alone
+would let runs that start together all see the same free room. Every admitted
+run is therefore recorded with its estimate (``StartingRuns``), and what it has
+not used yet counts as taken while it starts. After that, or once the wrapper
+process that owns the run (``$MOBIUS_TEST_RUN_PID``) has ended, only measured
+memory decides. npm runs in one worktree take turns, so such a run waits for its
+turn (the lock on descriptor ``$MOBIUS_TEST_TURN_FD``) before it is measured and
+recorded: one still queued uses nothing, and must hold no room.
 
 Every other run is heavy and must
 
@@ -22,7 +28,7 @@ Every other run is heavy and must
 2. fit its workers into the cgroup's headroom: the memory limit minus the
    unreclaimable working set (``cgroup_memory_snapshot``, the definition
    resource pressure uses) minus a reserve kept free for the owner's own
-   requests.
+   requests, minus what runs still starting may grow by.
 
 The worker count is ``min(requested or CPU quota, headroom // per-worker
 estimate)``, so a larger machine runs wider suites and a busy one runs
@@ -33,6 +39,11 @@ worker fits, or another heavy run holds the lock, the run waits up to
 ``MOBIUS_TEST_WORKERS=<n>`` is the explicit override for a human on a
 dedicated machine: it skips the memory measurement (focused runs then start at
 once) but a heavy run still takes the lock.
+
+Independently of admission, no single process of a test run may outgrow
+``PROCESS_DATA_LIMIT_BYTES``: the kernel refuses it more memory, so a runaway
+test fails by itself ("allocation failed") instead of filling the container
+until the OOM killer picks a victim.
 
 ``npm-runs-tests -- <npm arguments>`` admits nothing: it prints ``yes`` or
 ``no``, for ``wt-npm.sh`` to know whether a command runs tests.
@@ -46,9 +57,11 @@ import json
 import math
 import os
 import re
+import resource
 import sys
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 MIB = 1024 * 1024
@@ -59,10 +72,22 @@ GIB = 1024 * MIB
 # SQLite database and tmp tree).
 BACKEND_XDIST_WORKER_BYTES = 650 * MIB
 # A frontend `node --test` worker running a lib test needs about 100 MB, but one
-# rendering components through Vite reaches about 900 MB. Every concurrent
-# frontend suite mixes both kinds and any slot may draw a component file, so the
-# component figure is the honest per-slot estimate.
-FRONTEND_TEST_WORKER_BYTES = 900 * MIB
+# mounting the app in Chromium reaches about 970 MB, its dev server and browser
+# together. Every concurrent frontend suite mixes both kinds and any slot may
+# draw a mounted file, so that figure is the honest per-slot estimate.
+FRONTEND_TEST_WORKER_BYTES = 1000 * MIB
+
+# The most private writable memory one process of a test run may map
+# (RLIMIT_DATA). It counts address space, not use: a `node --test` child maps
+# about 2 GiB before its first test (V8 and its loader thread) and 3 GiB at the
+# 1 GB a mounted test uses, so this leaves a test about 3 GiB of real memory.
+PROCESS_DATA_LIMIT_BYTES = 5 * GIB
+
+# How long an admitted run holds the part of its estimate it does not use yet.
+# On a busy container a mounted test takes about a minute to reach its peak; a
+# run still below its estimate by then (a plain lib test uses a tenth of it)
+# must not keep free memory from others.
+STARTING_SECONDS = 90
 
 # Heavy test runs are background work: they may grow only up to the same line
 # at which helper and scheduled agent turns stop starting, so the owner's
@@ -72,7 +97,12 @@ from app.resource_pressure import background_memory_line_bytes  # noqa: E402
 
 WORKERS_OVERRIDE_ENV = "MOBIUS_TEST_WORKERS"
 WAIT_ENV = "MOBIUS_HEAVY_TEST_WAIT"
-DEFAULT_WAIT_SECONDS = 30
+RUN_PID_ENV = "MOBIUS_TEST_RUN_PID"
+TURN_FD_ENV = "MOBIUS_TEST_TURN_FD"
+# Long enough for a focused run ahead to finish, since a refusal costs an agent
+# another call, but short of the two minutes many agent shells give a command,
+# so a refusal still arrives with its reason.
+DEFAULT_WAIT_SECONDS = 90
 POLL_SECONDS = 5
 
 EXIT_REFUSED = 75  # EX_TEMPFAIL: nothing is wrong with the tests; retry later.
@@ -89,12 +119,15 @@ class Capacity:
   cpu_workers: int
   limit_bytes: int | None = None
   working_set_bytes: int | None = None
+  # What runs still starting may grow by (``StartingRuns.owed_bytes``).
+  owed_bytes: int = 0
 
   @property
   def headroom_bytes(self) -> int | None:
     if self.limit_bytes is None or self.working_set_bytes is None:
       return None
-    return max(0, background_memory_line_bytes(self.limit_bytes) - self.working_set_bytes)
+    line = background_memory_line_bytes(self.limit_bytes)
+    return max(0, line - self.working_set_bytes - self.owed_bytes)
 
 
 @dataclass(frozen=True)
@@ -134,9 +167,10 @@ def plan_workers(
   fit = headroom // per_worker_bytes
   workers = min(ceiling, fit)
   limit = capacity.limit_bytes or 0
+  owed = f" - {_gib(capacity.owed_bytes)} for runs still starting" if capacity.owed_bytes else ""
   reason = (
     f"background line {_gib(background_memory_line_bytes(limit))} of {_gib(limit)}"
-    f" - in use {_gib(capacity.working_set_bytes or 0)} = {_gib(headroom)} free,"
+    f" - in use {_gib(capacity.working_set_bytes or 0)}{owed} = {_gib(headroom)} free,"
     f" {per_worker_bytes // MIB} MiB per worker fits {fit}; {ceiling_reason}"
   )
   return WorkerPlan(workers, reason)
@@ -178,6 +212,108 @@ def measure_capacity() -> Capacity:
     cpu_count = os.cpu_count() or 1
   cpu = cpu_quota_workers(_read(_cgroup_dir() / "cpu.max"), cpu_count)
   return Capacity(cpu_workers=cpu, limit_bytes=limit, working_set_bytes=working_set)
+
+
+# --- runs still starting --------------------------------------------------
+
+
+def _process_table() -> dict[int, tuple[int, str]]:
+  """Every running process's parent and start time, or nothing where /proc is
+  absent. One that has exited keeps its entry until its parent collects it."""
+  table = {}
+  for entry in Path("/proc").glob("[0-9]*"):
+    # The command name is parenthesised and may itself hold spaces or ")".
+    fields = (_read(entry / "stat") or "").rpartition(")")[2].split()
+    if len(fields) > 19 and fields[0] not in "ZX":
+      table[int(entry.name)] = (int(fields[1]), fields[19])
+  return table
+
+
+def _anonymous_bytes(pid: int) -> int:
+  match = re.search(r"^RssAnon:\s+(\d+) kB", _read(Path(f"/proc/{pid}/status")) or "", re.MULTILINE)
+  return int(match[1]) * 1024 if match else 0
+
+
+def _tree_anonymous_bytes(root: int, table: dict[int, tuple[int, str]]) -> int:
+  """Anonymous memory of a process and everything it started. Private memory is
+  what the working set gains from a run; shared file pages are not its own."""
+  children: dict[int, list[int]] = {}
+  for pid, (parent, _start) in table.items():
+    children.setdefault(parent, []).append(pid)
+  total, pending = 0, [root]
+  while pending:
+    pid = pending.pop()
+    total += _anonymous_bytes(pid)
+    pending.extend(children.get(pid, ()))
+  return total
+
+
+class StartingRuns:
+  """The container's test runs still starting, and the memory each may take.
+
+  One file per run, named by its wrapper's pid and start time, written when the
+  run is admitted and holding its estimate. It is dropped once the run has had
+  ``STARTING_SECONDS`` to grow, or its process is gone (or its pid belongs to
+  another process), so nothing has to clean up after a crash. ``exclusive``
+  spans one measurement and the record it leads to, so two runs can never be
+  admitted into the same free room.
+  """
+
+  def __init__(self, directory: Path) -> None:
+    self._directory = directory
+
+  @contextmanager
+  def exclusive(self):
+    self._directory.mkdir(parents=True, exist_ok=True)
+    with open(self._directory / "lock", "a") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      yield
+
+  def owed_bytes(self) -> int:
+    """What the starting runs were promised and have not used yet."""
+    table = _process_table()
+    owed = 0
+    for record in self._directory.glob("*-*"):
+      pid, _, start = record.name.partition("-")
+      started = time.time() - record.stat().st_mtime > STARTING_SECONDS
+      if started or table.get(int(pid), (0, ""))[1] != start:
+        record.unlink(missing_ok=True)
+        continue
+      owed += max(0, int(_read(record) or 0) - _tree_anonymous_bytes(int(pid), table))
+    return owed
+
+  def record(self, pid: int, promised_bytes: int) -> None:
+    process = _process_table().get(pid)
+    if process is not None:
+      (self._directory / f"{pid}-{process[1]}").write_text(str(promised_bytes))
+
+
+def starting_runs_directory() -> Path:
+  """Beside the heavy-run lock: the same runs share both."""
+  lock = os.environ.get("MOBIUS_HEAVY_TEST_LOCK") or "/tmp/mobius-heavy-tests.lock"
+  return Path(f"{lock}.runs")
+
+
+def _from_wrapper(name: str) -> int | None:
+  """A number the wrapper passes; absent when one from an older checkout, or a
+  test, calls this tool."""
+  raw = os.environ.get(name, "")
+  return int(raw) if raw.isdigit() else None
+
+
+def limit_run_processes(pid: int) -> None:
+  """Cap each process of a run; what the wrapper starts next inherits it."""
+  if not hasattr(resource, "prlimit"):
+    return  # Not Linux: a developer's own machine, with no container to protect.
+  try:
+    _soft, hard = resource.prlimit(pid, resource.RLIMIT_DATA)
+    limit = PROCESS_DATA_LIMIT_BYTES
+    if hard != resource.RLIM_INFINITY:
+      limit = min(limit, hard)
+    resource.prlimit(pid, resource.RLIMIT_DATA, (limit, hard))
+  except OSError as error:
+    # A sandbox may refuse it; the run itself is still fine.
+    print(f"test-admission: no per-process memory ceiling ({error})", file=sys.stderr)
 
 
 # --- backend pytest -------------------------------------------------------
@@ -357,7 +493,9 @@ def admit_workers(
   requested: int | None, per_worker_bytes: int, *, measure, wait_seconds: float,
   clock=time.monotonic, sleep=time.sleep,
 ) -> WorkerPlan:
-  """Wait (bounded) until at least one worker fits, then return the plan."""
+  """Wait for the run's turn, then (bounded) until at least one worker fits;
+  record the run as starting and return the plan. The turn stays taken: like the
+  heavy lock, it belongs to the wrapper's open file."""
   override = os.environ.get(WORKERS_OVERRIDE_ENV, "").strip()
   if override:
     try:
@@ -365,12 +503,24 @@ def admit_workers(
     except ValueError:
       raise Refused(f"{WORKERS_OVERRIDE_ENV} must be a whole number, not {override!r}") from None
     return WorkerPlan(workers, f"{WORKERS_OVERRIDE_ENV}={workers} (memory not measured)")
+  starting = StartingRuns(starting_runs_directory())
+  run_pid, turn_fd = _from_wrapper(RUN_PID_ENV), _from_wrapper(TURN_FD_ENV)
+
+  def turn(operation: int) -> None:
+    if turn_fd is not None:
+      fcntl.flock(turn_fd, operation)
+
+  turn(fcntl.LOCK_EX)
   deadline = clock() + wait_seconds
   announced = False
   while True:
-    plan = plan_workers(requested, measure(), per_worker_bytes)
-    if plan.workers >= 1:
-      return plan
+    with starting.exclusive():
+      capacity = replace(measure(), owed_bytes=starting.owed_bytes())
+      plan = plan_workers(requested, capacity, per_worker_bytes)
+      if plan.workers >= 1:
+        if run_pid is not None:
+          starting.record(run_pid, plan.workers * per_worker_bytes)
+        return plan
     if clock() >= deadline:
       raise Refused(
         "free RAM below the background line is under one test worker"
@@ -385,7 +535,10 @@ def admit_workers(
         file=sys.stderr,
       )
       announced = True
+    # Waiting for room must not keep the worktree from a command that needs none.
+    turn(fcntl.LOCK_UN)
     sleep(min(POLL_SECONDS, max(0.0, deadline - clock())))
+    turn(fcntl.LOCK_EX)
 
 
 def _wait_seconds() -> float:
@@ -441,6 +594,10 @@ def main(argv: list[str], *, measure=measure_capacity) -> int:
     parser.error("pytest needs --backend-dir")
   if options.runner == "npm" and options.frontend_dir is None:
     parser.error("npm needs --frontend-dir")
+  run_pid = _from_wrapper(RUN_PID_ENV)
+  scripts = npm_scripts(options.frontend_dir) if options.runner == "npm" else {}
+  if run_pid is not None and (options.runner == "pytest" or npm_runs_tests(args, scripts)):
+    limit_run_processes(run_pid)
   try:
     if options.runner == "pytest":
       run = classify_pytest(args, options.backend_dir)
@@ -461,7 +618,6 @@ def main(argv: list[str], *, measure=measure_capacity) -> int:
       sys.stdout.write("".join(f"{arg}\0" for arg in out))
       return 0
 
-    scripts = npm_scripts(options.frontend_dir)
     if npm_script_is_concurrent(npm_script_name(args, scripts), scripts):
       remaining = _admit_heavy(options.lock_fd)
       plan = admit_workers(None, FRONTEND_TEST_WORKER_BYTES, measure=measure, wait_seconds=remaining)

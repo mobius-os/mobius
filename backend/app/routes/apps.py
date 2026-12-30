@@ -3828,7 +3828,7 @@ async def delete_app(
       )
     from app.app_skills import deactivate_app_skills
     try:
-      for warning in await deactivate_app_skills(app_id):
+      for warning in await deactivate_app_skills(app_id, uninstalled=True):
         log.warning("uninstall: %s", warning)
     except Exception:
       log.exception(
