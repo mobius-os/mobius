@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { fitShellToVisualViewport } from '../useShellVisualViewport.js'
+import { fitShellToVisualViewport, keepShellInVisualViewport } from '../useShellVisualViewport.js'
 
 function fakeShell(layoutHeight, zoom = 1) {
   const properties = new Map()
@@ -103,4 +103,160 @@ test('closing the keyboard or panning above it never leaves a stale composer ins
   assert.equal(fitShellToVisualViewport(root, { height: 860 }), false)
   assert.equal(root.property('--shell-bottom-inset'), undefined,
     'a closed keyboard falls back to the CSS safe-area value')
+})
+
+// iOS with the keyboard up: the page is panned until scrollTo returns it.
+function pannedPhone({ offsetTop = 301, focusInContent = true, scale = 1, field = {} } = {}) {
+  const viewport = Object.assign(new EventTarget(), { height: 511, offsetTop, scale })
+  const frames = []
+  const win = Object.assign(new EventTarget(), {
+    visualViewport: viewport,
+    document: { activeElement: field, body: {} },
+    getComputedStyle: el => ({ overflowY: el.overflowY || 'visible' }),
+    resets: 0,
+    requestAnimationFrame: callback => frames.push(callback),
+    cancelAnimationFrame: () => { frames.length = 0 },
+    scrollTo(_x, y) {
+      win.resets += 1
+      viewport.offsetTop = y
+      viewport.dispatchEvent(new Event('scroll'))
+    },
+  })
+  const root = fakeShell(812)
+  const stop = keepShellInVisualViewport({
+    root,
+    getContent: () => ({ contains: node => focusInContent && node === field }),
+    win,
+  })
+  return {
+    root, viewport, win, stop,
+    settle() {
+      for (let i = 0; frames.length; i += 1) {
+        assert.ok(i < 10, 'returning the page must not keep scheduling itself')
+        frames.shift()()
+      }
+    },
+    touch(type, count) {
+      win.dispatchEvent(Object.assign(new Event(type), { touches: Array(count).fill({}) }))
+    },
+    // Drags one finger over `target` through each [x, y]; returns which moves
+    // were refused.
+    drag(target, ...points) {
+      const send = (type, touches) => {
+        const event = new Event(type, { cancelable: type === 'touchmove' })
+        Object.defineProperty(event, 'target', { value: target })
+        win.dispatchEvent(Object.assign(event, { touches }))
+        return event.defaultPrevented
+      }
+      send('touchstart', [{ clientX: 0, clientY: 0 }])
+      const refused = points.map(([clientX, clientY]) => send('touchmove', [{ clientX, clientY }]))
+      send('touchend', [])
+      return refused
+    },
+  }
+}
+
+test('typing in refitted content returns the page iOS panned behind the keyboard', () => {
+  const phone = pannedPhone()
+  phone.settle()
+  assert.equal(phone.viewport.offsetTop, 0)
+  assert.equal(phone.win.resets, 1)
+  assert.equal(phone.root.property('top'), '0px')
+  assert.equal(phone.root.property('height'), '511px')
+})
+
+test('a field outside the refitted content keeps the pan that reveals it', () => {
+  const phone = pannedPhone({ focusInContent: false })
+  phone.settle()
+  assert.equal(phone.win.resets, 0)
+  assert.equal(phone.root.property('top'), '301px', 'the shell still follows the pan')
+})
+
+test('a pinch-zoomed page keeps its pan', () => {
+  const phone = pannedPhone({ scale: 1.5 })
+  phone.settle()
+  assert.equal(phone.win.resets, 0)
+})
+
+test('a drag is not fought: the page returns once the finger lifts', () => {
+  const phone = pannedPhone({ offsetTop: 0 })
+  phone.touch('touchstart', 1)
+  phone.viewport.offsetTop = 120
+  phone.viewport.dispatchEvent(new Event('scroll'))
+  phone.settle()
+  assert.equal(phone.win.resets, 0)
+  assert.equal(phone.root.property('top'), '120px')
+
+  phone.touch('touchend', 0)
+  phone.settle()
+  assert.equal(phone.viewport.offsetTop, 0)
+  assert.equal(phone.root.property('top'), '0px')
+})
+
+test('stopping releases the shell frame and every listener', () => {
+  const phone = pannedPhone()
+  phone.settle()
+  phone.stop()
+  assert.equal(phone.root.property('height'), undefined)
+  phone.viewport.offsetTop = 200
+  phone.viewport.dispatchEvent(new Event('scroll'))
+  phone.touch('touchend', 0)
+  phone.settle()
+  assert.equal(phone.root.property('top'), undefined)
+  assert.equal(phone.win.resets, 1)
+  assert.deepEqual(phone.drag(still, [0, -8]), [false])
+})
+
+const still = { scrollTop: 0, scrollHeight: 300, clientHeight: 300 }
+const list = scrollTop => ({
+  overflowY: 'auto', scrollTop, scrollHeight: 900, clientHeight: 300, parentElement: still,
+})
+
+test('with the keyboard up, a drag nothing can scroll does not pan the page', () => {
+  const phone = pannedPhone()
+  phone.settle()
+  assert.deepEqual(phone.drag(still, [0, -8], [0, -90]), [true, true])
+  assert.deepEqual(phone.drag(still, [0, 8]), [true])
+  const shortTranscript = { overflowY: 'auto', scrollTop: 0, scrollHeight: 301, clientHeight: 300 }
+  assert.deepEqual(phone.drag(shortTranscript, [0, -8]), [true])
+})
+
+test('messages still scroll with the keyboard up, until they have no travel left', () => {
+  const phone = pannedPhone()
+  phone.settle()
+  const message = scrollTop => ({ ...still, parentElement: list(scrollTop) })
+  assert.deepEqual(phone.drag(message(200), [0, -8], [0, 40]), [false, false])
+  assert.deepEqual(phone.drag(message(0), [0, -8]), [false])
+  assert.deepEqual(phone.drag(message(0), [0, 8]), [true], 'already at the top')
+  assert.deepEqual(phone.drag(message(600), [0, -8]), [true], 'already at the end')
+  const clipped = { scrollTop: 0, scrollHeight: 900, clientHeight: 300, overflowY: 'hidden' }
+  assert.deepEqual(phone.drag(clipped, [0, -8]), [true], 'clipped overflow cannot scroll')
+})
+
+test('sideways swipes and selection drags are left to their owners', () => {
+  const phone = pannedPhone()
+  phone.settle()
+  assert.deepEqual(phone.drag(still, [20, -5], [60, -8]), [false, false])
+  phone.win.getSelection = () => ({ isCollapsed: false })
+  assert.deepEqual(phone.drag(still, [0, -8]), [false])
+})
+
+test('drags are only refused while the keyboard is up over refitted content', () => {
+  const outside = pannedPhone({ focusInContent: false })
+  outside.settle()
+  assert.deepEqual(outside.drag(still, [0, -8]), [false])
+
+  const phone = pannedPhone()
+  phone.settle()
+  Object.assign(phone.viewport, { height: 812, offsetTop: 0 })
+  phone.viewport.dispatchEvent(new Event('resize'))
+  phone.settle()
+  assert.deepEqual(phone.drag(still, [0, -8]), [false], 'keyboard closed')
+})
+
+test('an app frame keeps its pan: its touches never reach the shell', () => {
+  const phone = pannedPhone({ field: { tagName: 'IFRAME' } })
+  phone.settle()
+  assert.equal(phone.win.resets, 0)
+  assert.equal(phone.root.property('top'), '301px')
 })

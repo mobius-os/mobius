@@ -548,7 +548,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Durable mode and drag-preview stay in the small mode reducer. The visual
   // Standard ↔ Builder scene belongs independently to the browser transition.
   const shellRootRef = useRef(null)
-  useShellVisualViewport(shellRootRef)
+  useShellVisualViewport(shellRootRef, contentElRef)
   const mode = useModeController({
     committedMode: workspace.viewMode,
   })
