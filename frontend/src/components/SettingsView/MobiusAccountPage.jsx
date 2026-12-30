@@ -534,35 +534,50 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
     const addCredits = credits ? onOpenCredits : null
     const balance = creditBalance(null, credits)
     const available = credits ? balance && creditsText(balance.micro) : formatCredit(access.balance.available_units)
-    const empty = !trialReady && (credits ? balance?.micro === 0 : access.balance.available_units <= 0)
+    // Credits bought before the trial is started pay for models all the same,
+    // so they are shown beside the offer.
+    const showsBalance = !trialReady || balance?.micro > 0
+    const empty = credits ? balance?.micro === 0 : access.balance.available_units <= 0
     const trialAmount = credits ? `${creditsFigure(rateMicro(TRIAL_USD, credits.usd_per_credit))} free credits` : `$${TRIAL_USD}`
     // A Möbius that sells none itself (self-hosted, unpaired) still has a next step.
     const creditsHint = !addCredits && canBuyCredits() ? ' You can buy more from a Möbius started on mobius.you.' : ''
     const rate = price => (credits ? creditsFigure(rateMicro(price, credits.usd_per_credit)) : formatTokenRate(price))
     accessRows = <>
-      <div className="settings-item">
-        <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
-        <span className="settings-item__body">
-          <span className="settings-item__title">{trialReady ? `Start with ${trialAmount}${credits ? '' : ' on us'}` : credits ? 'Credits' : 'Model credit'}</span>
-          <span className="settings-item__sub settings-item__sub--wrap">
-            {trialReady
-              ? 'Activate your trial to start using Möbius models.'
-              : empty
+      {showsBalance && (
+        <div className="settings-item">
+          <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
+          <span className="settings-item__body">
+            <span className="settings-item__title">{credits ? 'Credits' : 'Model credit'}</span>
+            <span className="settings-item__sub settings-item__sub--wrap">
+              {empty
                 ? credits ? `You’ve used all your credits.${creditsHint}` : 'Your credit has run out. Ask your Möbius provider to add more.'
                 : freeCreditsNote(balance) || 'For Möbius models in chats and agents.'}
+            </span>
           </span>
-        </span>
-        <span className="settings-item__trail">
-          {trialReady
-            ? !confirming && <button type="button" className="settings__btn settings__btn--sm" onClick={() => setConfirming(true)}>Activate…</button>
-            : empty
+          <span className="settings-item__trail">
+            {empty
               ? !addCredits && <span className="settings-badge settings-badge--warning">Out of credits</span>
               : <span className="settings-item__value mobius-account__credit">{available || 'Unavailable'}</span>}
-          {!trialReady && addCredits && (
-            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={addCredits}>Add credits</button>
-          )}
-        </span>
-      </div>
+            {addCredits && (
+              <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={addCredits}>Add credits</button>
+            )}
+          </span>
+        </div>
+      )}
+      {trialReady && (
+        <div className="settings-item">
+          <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
+          <span className="settings-item__body">
+            <span className="settings-item__title settings-item__title--wrap">{showsBalance ? `Get ${trialAmount}` : `Start with ${trialAmount}${credits ? '' : ' on us'}`}</span>
+            <span className="settings-item__sub settings-item__sub--wrap">
+              {showsBalance ? 'Used before the credits you bought.' : 'Activate your trial to start using Möbius models.'}
+            </span>
+          </span>
+          <span className="settings-item__trail">
+            {!confirming && <button type="button" className="settings__btn settings__btn--sm" onClick={() => setConfirming(true)}>Activate…</button>}
+          </span>
+        </div>
+      )}
       {trialReady && confirming && (
         <div className="settings-item-panel">
           <p className="settings-item-panel__text">{`Activate your ${trialAmount}${credits ? '' : ' trial'} now? The trial starts as soon as you activate it.`}</p>

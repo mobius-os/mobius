@@ -129,7 +129,16 @@ test('models show the one credit balance and their prices in credits, never doll
   assert.match(held, />7,400 credits</)
   assert.match(held, /Includes 2,400 free credits for Möbius models\./)
   assert.match(held, />Add credits<\/button>/)
-  assert.match(page({ trial: { state: 'ready' } }), /Start with 4,000 free credits</)
+  // Credits bought before the free trial is started already pay for models.
+  const bought = { ...credits, model_only_micro: 0 }
+  const both = page({ trial: { state: 'ready' }, credits: bought }, { onOpenCredits: () => {} })
+  assert.match(both, />5,000 credits</)
+  assert.match(both, />Add credits<\/button>/)
+  assert.match(both, /Get 4,000 free credits</)
+  assert.doesNotMatch(both, /to start using/)
+  const fresh = page({ trial: { state: 'ready' }, credits: { ...bought, bought_micro: 0 } }, { onOpenCredits: () => {} })
+  assert.match(fresh, /Start with 4,000 free credits</)
+  assert.doesNotMatch(fresh, /used all your credits|>Add credits</)
   const spent = page({ credits: { ...credits, model_only_micro: 0, bought_micro: 0 } }, { onOpenCredits: () => {} })
   assert.match(spent, /used all your credits/)
   assert.match(spent, />Add credits<\/button>/)
