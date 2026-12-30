@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from app import github_auth
-from app import github_contribution_git as git_ops
+from app import app_git, github_contribution_git as git_ops, server_git
 
 pytestmark = pytest.mark.usefixtures("allow_local_test_remotes")
 
@@ -69,7 +69,7 @@ def test_only_network_commands_carry_github_credentials(checkout, tmp_path, monk
     assert env["GH_CONFIG_DIR"] == str(github_auth.GH_AUTH_DIR)
     # Never in the agent-writable checkout.
     assert not str(cwd).startswith(str(checkout)), network
-  assert "GH_TOKEN" not in git_ops._git_env(checkout)
+  assert "GH_TOKEN" not in server_git._git_env(checkout)
 
 
 def test_a_checkout_fsmonitor_never_runs(checkout, tmp_path):
@@ -269,7 +269,7 @@ def test_the_platform_gate_refuses_a_reverted_private_path_without_the_token(
 
 @pytest.fixture
 def https_only(monkeypatch):
-  monkeypatch.setattr(git_ops, "_ALLOWED_PROTOCOLS", "https")
+  monkeypatch.setattr(server_git, "_ALLOWED_PROTOCOLS", "https")
 
 
 def source_repo(tmp_path: Path, checkout: Path) -> Path:
@@ -437,14 +437,15 @@ def test_commands_see_only_allowlisted_environment(checkout, tmp_path, monkeypat
     "GIT_CEILING_DIRECTORIES", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
     "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE", "GIT_ASKPASS", "SSH_ASKPASS",
     "GIT_PAGER", "GIT_EDITOR", "GH_PROMPT_DISABLED", "GIT_ALLOW_PROTOCOL",
+    *app_git.REAL_OBJECTS_ENV,
   }
 
   def allowed(name: str) -> bool:
-    return (name in git_ops._INHERITED_ENV or name in own
+    return (name in server_git._INHERITED_ENV or name in own
             or name.startswith(("LC_", "GIT_CONFIG_", "MOBIUS_PREPUSH_")))
 
-  local = git_ops._git_env(checkout)
-  network = git_ops._git_env(checkout, network=True)
+  local = server_git._git_env(checkout)
+  network = server_git._git_env(checkout, network=True)
   assert all(allowed(name) for name in local), sorted(local)
   assert {name for name in network if not allowed(name)} == {"GH_TOKEN", "GH_CONFIG_DIR"}
   assert network["GH_TOKEN"] == "probe-token"
@@ -468,7 +469,7 @@ def test_gh_runs_outside_any_checkout(checkout, tmp_path, monkeypatch):
 
 def test_an_inherited_git_config_file_is_dropped(monkeypatch, tmp_path):
   monkeypatch.setenv("GIT_CONFIG", str(tmp_path / "elsewhere"))
-  assert "GIT_CONFIG" not in git_ops._git_env(tmp_path)
+  assert "GIT_CONFIG" not in server_git._git_env(tmp_path)
 
 
 def test_only_https_transport_is_allowed(checkout, tmp_path, https_only):
@@ -492,7 +493,7 @@ def test_a_checkout_credential_program_never_sees_the_token(checkout, tmp_path, 
   assert marker.exists()
   marker.unlink()
 
-  env = git_ops._git_env(checkout, network=True)
+  env = server_git._git_env(checkout, network=True)
   # The fixed GitHub helper is the only one Git consults.
   helpers = subprocess.run(["git", "-C", str(checkout), "config", "--get-all", "credential.helper"],
                            env=env, text=True, capture_output=True).stdout.splitlines()
@@ -506,7 +507,7 @@ def test_the_token_bearing_fetch_starts_no_git_in_the_checkout(checkout, tmp_pat
   """Git lists an alternate's refs by running Git in it; that is switched off."""
   source = source_repo(tmp_path, checkout)
   trace = tmp_path / "trace"
-  monkeypatch.setattr(git_ops, "_INHERITED_ENV", git_ops._INHERITED_ENV | {"GIT_TRACE"})
+  monkeypatch.setattr(server_git, "_INHERITED_ENV", server_git._INHERITED_ENV | {"GIT_TRACE"})
   monkeypatch.setenv("GIT_TRACE", str(trace))
 
   git_ops._git(checkout, "fetch", "--no-tags", str(source), "+refs/heads/ahead:refs/x")
@@ -540,10 +541,10 @@ def test_a_failed_copy_back_honours_check_false(checkout, tmp_path):
 
 def test_startup_clears_scratch_a_crashed_process_left(tmp_path):
   from app import startup
-  left = git_ops.scratch_root() / "repo-left-behind"
+  left = server_git.scratch_root() / "repo-left-behind"
   left.mkdir()
   (left / "pack").write_text("large")
-  assert oct(git_ops.scratch_root().stat().st_mode & 0o777) == "0o700"
+  assert oct(server_git.scratch_root().stat().st_mode & 0o777) == "0o700"
 
   startup._sweep_contribution_git_scratch(None)
 

@@ -51,7 +51,11 @@ SPEND_CREDITS_MAX = 16
 # id: read-only, so it is its own permission rather than a spend grant.
 CHECK_CREDITS_CHARGES_APP = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
 CHECK_CREDITS_CHARGES_MAX = 16
-RECOGNIZED_CAPABILITIES = (*BOOLEAN_PERMISSIONS, "spend_credits", "check_credits_charges")
+# Names an app may list in `requires`, so a Möbius without one refuses that app
+# version (needs_newer_mobius). Beyond the permissions: `publish_confirm`, the
+# owner's confirm sheet and chat card for every pull request a GitHub app
+# publishes under the owner's account (routes/github.PublishApproval).
+RECOGNIZED_CAPABILITIES = (*BOOLEAN_PERMISSIONS, "spend_credits", "check_credits_charges", "publish_confirm")
 SKILLS_COUNT_MAX = 5
 # Wire protocols an app-secret model provider may declare. `responses` runs on
 # the Codex engine; `anthropic_messages` runs on the Claude engine through the

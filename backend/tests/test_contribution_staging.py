@@ -341,6 +341,23 @@ def test_stage_refuses_uncommitted_review_work(staging):
   assert response.json()["detail"]["code"] == "working_changes"
 
 
+def test_a_record_prepared_in_a_retired_stack_is_never_restaged_alone(staging):
+  """Its base is another record's branch, so it is prepared again as a new record."""
+  record = staging["new_record"]().json()["record"]
+  path, _ = github_routes._record_paths(staging["app_id"], record["id"])
+  record["plan"]["stack"] = {"id": "chain", "position": 2, "parent_record_id": "parent"}
+  path.write_text(json.dumps(record))
+  before = path.read_bytes()
+
+  response = staging["stage"](record["id"])
+
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "retired_stack"
+  assert "prepare it again on its own" in detail["message"]
+  assert path.read_bytes() == before
+
+
 def test_open_pr_restages_as_an_update_with_its_live_text(staging, monkeypatch):
   record = staging["new_record"]().json()["record"]
   published = record["plan"]["head_sha"]
@@ -831,12 +848,3 @@ def test_an_account_only_verdict_still_stops_send_before_any_public_step(
   with pytest.raises(ContributionSubmitError) as single:
     github_contributions._submit_prepared_pr(record, diff_path)
   assert single.value.status_code == 401
-  layer = {**record, "status": "submitting", "plan": {
-    **record["plan"],
-    "stack": {"id": "s", "position": 1, "total": 1, "base_branch": "main"},
-  }}
-  with pytest.raises(ContributionSubmitError) as stack:
-    github_contributions._preflight_prepared_stack(
-      [{"record": layer, "diff_path": diff_path, "stack": layer["plan"]["stack"]}],
-    )
-  assert stack.value.status_code == 401

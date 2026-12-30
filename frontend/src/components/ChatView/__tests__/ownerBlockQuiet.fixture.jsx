@@ -13,6 +13,7 @@
 // Turn ends and answers publish in the server's recorded order
 // (ownerFakeServer.js). All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
+import { publishChanges, publishContext, publishLinks, publishList } from './publishFixtureData.js'
 
 const params = new URLSearchParams(location.search)
 const CHAT = 'quiet'
@@ -101,6 +102,11 @@ let elsewhere = params.get('elsewhere') === '1' ? [
   { chat_id: 'site', title: 'Site clean-up', requests: [close] },
 ].filter(chat => !params.get('only') || chat.chat_id === params.get('only')) : []
 const elsewhereSent = window.elsewhereSent = []
+// `?publish=<n>`: a publish card for n changed files.
+const { list: publishFiles, ...publishCounts } = publishChanges(publishList(Number(params.get('publish') || 0)))
+const sendCard = { asking_run_id: 'a-ask', id: 'r-send', key: 'send', kind: 'approval', revision: 1, action_key: 'pr-status:send', whole: true,
+  prompt: 'Open a draft pull request on acme/notes', context: publishContext, links: publishLinks, changes: publishCounts,
+  options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }
 // `?pullset=1`: one set card listing made-up pull requests of the owner's own
 // (`&repos=2` across two repositories), its record's view and Stop
 // (`window.pullSetReads`, `window.pullSetStops`); `&pullsetRead=fails` or
@@ -123,6 +129,7 @@ window.pullSetStops = 0
 const pullSetRows = ticked => pullSet.pull_set.rows.map(row => ({ ...row, ticked: ticked.includes(row.id),
   state: !row.number ? 'not_open' : params.get('pullsetEnd') === 'done' && ticked.includes(row.id) ? 'merged' : params.get('pullsetEnd') === 'queued' && row.id === 'p1' ? 'queued' : 'open' }))
 let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
+  : publishFiles.length ? [sendCard]
   : params.get('secret') === '1' ? [secret]
   : params.get('pullset') === '1' ? [pullSet]
   : params.get('onlyPublish') === '1' ? [publish]

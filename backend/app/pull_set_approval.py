@@ -622,7 +622,8 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
   update, the row whose pull request the record updates, changing its code
   only. The record's
   review is all clear for its exact head and diff, and the connected account
-  is the card's. Returns ``{id, row}`` for the caller's audit.
+  is the card's. Returns ``{id, row, actor_id}``: the
+  caller holds every write of the publication to that account.
   """
   from app.routes import contribution_reviews as routes
   from app.contribution_errors import ContributionSubmitError
@@ -640,7 +641,7 @@ async def require_push_approved(db: Session, principal, card_id: str, *, app_id:
   actor = await connected_actor()
   if str(actor.get("id") or "") != card.spec_json[SPEC_FIELD].get("actor_id"):
     raise HTTPException(403, ACCOUNT_CHANGED)
-  return covered
+  return {**covered, "actor_id": card.spec_json[SPEC_FIELD]["actor_id"]}
 
 
 _PULL_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)/?$")

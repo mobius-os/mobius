@@ -380,7 +380,7 @@ def test_a_card_says_the_title_the_size_and_only_what_the_action_itself_sends(
 
   card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
 
-  assert card["context"].split("\n") == ["Trim silence", *own]
+  assert card["context"].split("\n") == ["“Trim silence”", *own]
   assert card["changes"] == {"files": 3, "added": 40, "removed": 15}
   assert requests.shown_whole(card) is bool(own)
   if prompt:

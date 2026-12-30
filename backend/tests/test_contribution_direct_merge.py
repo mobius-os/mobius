@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from app import auth as auth_mod, contribution_direct_merge as subject, contribution_review_runs as reviews, models
+from app import auth as auth_mod, contribution_direct_merge as subject, contribution_review_runs as reviews, models, owner_grants
 from app.chat_writer import create_chat
 from app.contribution_errors import ContributionSubmitError
 from app.routes import contribution_reviews as routes
@@ -632,6 +632,17 @@ def test_an_unconfirmed_attempt_is_logged_as_such(caplog):
 
 # Over HTTP, with real bearers: who may press it
 
+def tap_merge(db, owner, app, payload):
+  """The grant the owner's tap on the merge sheet mints, for exactly this request."""
+  from pydantic import ValidationError
+  try:
+    body = routes.DirectMerge.model_validate(payload)
+  except ValidationError:
+    return
+  owner_grants.mint(db, owner, app.id, app.token_nonce, "merge",
+                    owner_grants.binding_sha256("merge", app.id, {}, body), "0" * 64)
+
+
 @pytest.fixture
 def desk(client, owner_token, db, monkeypatch):
   """The real app with Contribute installed and GitHub faked, and a bearer of every kind."""
@@ -658,9 +669,12 @@ def desk(client, owner_token, db, monkeypatch):
   github = FakeGitHub()
   monkeypatch.setattr(routes, "_gh", github)
 
-  def post(who, payload=None, **headers):
-    return client.post(f"/api/github/contributions/{contribute.id}/pulls/merge",
-                       json={"repo": NAME, "number": NUMBER, "head_sha": SHA} if payload is None else payload,
+  def post(who, payload=None, *, tapped=True, **headers):
+    """``tapped``: the owner confirmed exactly this merge on the sheet first, as Contribute's Merge asks."""
+    payload = {"repo": NAME, "number": NUMBER, "head_sha": SHA} if payload is None else payload
+    if tapped and who == "contribute":
+      tap_merge(db, owner, contribute, payload)
+    return client.post(f"/api/github/contributions/{contribute.id}/pulls/merge", json=payload,
                        headers={"Authorization": f"Bearer {tokens[who]}", **headers})
   return SimpleNamespace(app_id=contribute.id, github=github, post=post, client=client,
                          owner={"Authorization": f"Bearer {owner_token}"})

@@ -701,8 +701,8 @@ export function checklistHead({ checklist, disabled, onTick }) {
   )
 }
 
-// A bare yes says itself; any other wording is what the tick chooses, and is
-// shown, with its explanation, before the owner ticks it.
+// A bare yes says itself, and its explanation waits under Details; any other
+// wording is what the tick chooses, and is shown before the owner ticks it.
 const PLAIN_YES = /^(approve|yes)( this exact action)?$/i
 
 /**
@@ -720,7 +720,6 @@ export function checklistEntry(props) {
   const option = approvingOption(request)
   const yes = shownOptionLabel(option.label).label
   const { prompt, links } = linkedPrompt(request)
-  const means = [PLAIN_YES.test(yes) ? '' : yes, option.description].filter(Boolean).join('. ')
   return (
     <>
       <div id={textId}>
@@ -729,7 +728,7 @@ export function checklistEntry(props) {
           title: <StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} />,
           titleId: `${textId}-title`,
           tag: checklistNote(entry),
-          description: means && `Approving means: ${means}`,
+          description: PLAIN_YES.test(yes) ? undefined : yes,
           descriptionId: `${textId}-means`,
           number: '',
           role: 'checkbox',
@@ -773,7 +772,8 @@ function contextText({ context, whole }) {
   ))
 }
 
-/** How much a GitHub approval changes: files, then lines added and removed. */
+/** How much a GitHub approval changes: files, then lines added and removed, then any files only earlier commits
+ * touch (named on Contribute's sheet, never here). */
 function requestChanges({ changes }) {
   if (!changes) return null
   return (
@@ -781,6 +781,7 @@ function requestChanges({ changes }) {
       <span>{changes.files.toLocaleString()} {changes.files === 1 ? 'file' : 'files'} changed</span>{' '}
       <span className="owner-requests__added">+{changes.added.toLocaleString()}</span>{' '}
       <span className="owner-requests__removed">−{changes.removed.toLocaleString()}</span>
+      {changes.earlier > 0 && <span>{` · ${changes.earlier.toLocaleString()} more ${changes.earlier === 1 ? 'file' : 'files'} only in earlier commits`}</span>}
     </div>
   )
 }
