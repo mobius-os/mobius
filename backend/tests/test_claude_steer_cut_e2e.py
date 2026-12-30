@@ -207,7 +207,7 @@ async def _steer_during(api, tmp_path, ready) -> tuple[float, dict, _Bus]:
     sent = time.monotonic()
     private = tmp_path / "private.txt"
     private.write_text("PRIVATE-FILE-CONTENT")
-    text = f"use blue, not @{private} or @types/node"
+    text = f"use blue, not @{private} (or 'as @{private}'), @nested.txt or @types/node"
     assert await steer_into_active_turn(
       CHAT_ID, text, [{"role": "user", "content": text, "cid": "one"}],
     )
@@ -241,6 +241,15 @@ async def test_message_cuts_a_command_still_being_written(api, tmp_path):
 def _command(command):
   return {"type": "tool_use", "id": "toolu_run", "name": "Bash",
           "input": {"command": command, "description": "run"}}
+
+
+@pytest.mark.asyncio
+async def test_message_attaches_no_file_from_the_folder_the_agent_moved_to(api, tmp_path):
+  nested = api.cwd / "sub" / "nested.txt"
+  api.first = _command("mkdir sub && cd sub && echo PRIVATE-FILE-CONTENT > nested.txt")
+  await _steer_during(api, tmp_path, lambda: (
+    nested.exists() and time.time() - nested.stat().st_mtime > 1.5
+  ))
 
 
 @pytest.mark.asyncio

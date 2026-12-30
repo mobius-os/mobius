@@ -1088,12 +1088,21 @@ def _user_message(text: str, **extra: Any) -> dict[str, Any]:
 
 def _names_claude_code_mention(mention: str, cwd: str) -> bool:
   """Whether the CLI would act on ``@mention``: attach a file or folder that
-  exists, or read it as a quoted name, an agent or a `server:resource`."""
-  path = mention.replace("\\ ", " ").split("#", 1)[0]
-  return mention.startswith(('"', "agent-")) or ":" in mention or any(
-    os.path.exists(os.path.join(cwd, os.path.expanduser(name)))
-    for name in (path, path.rstrip(".,;!?)")) if name
-  )
+  exists, or read it as a quoted name, an agent or a `server:resource`.
+
+  The CLI drops a line range (`#L2`) and the punctuation around a path, so
+  every shorter name that leaves counts too."""
+  if mention.startswith(('"', "agent-")) or ":" in mention or len(mention) > 4096:
+    return True
+  whole = mention.replace("\\ ", " ")
+  for name in {whole, whole.split("#", 1)[0]}:
+    while name:
+      if os.path.exists(os.path.join(cwd, os.path.expanduser(name))):
+        return True
+      if name[-1].isalnum() or name[-1] == "_":
+        break
+      name = name[:-1]
+  return False
 
 
 def _person_message(text: str, *, cwd: str, **extra: Any) -> dict[str, Any]:
@@ -1366,6 +1375,12 @@ class ActiveClaudeClient:
         for attempt in self._steers.values()
       )
     )
+
+  def follow_folder(self, hook_input: dict[str, Any]) -> None:
+    """Note where the CLI is now: it looks there for a file a message names,
+    and its commands can move it, also before a reused process's next turn."""
+    if not hook_input.get("agent_id"):
+      self._cwd = hook_input.get("cwd") or self._cwd
 
   async def admit_tool(self, call: ToolUseBlock) -> bool:
     """Whether a command or app tool may start; asked just before it would.
@@ -2556,6 +2571,8 @@ async def run_claude_sdk_turn(
     context: dict[str, Any],
   ) -> dict[str, Any]:
     tool_name = hook_input.get("tool_name")
+    if active_client is not None:
+      active_client.follow_folder(hook_input)
     if run_policy is None:
       # Skill files load by Read (see `observe_skill_file_read`).
       observe_skill_file_read(
@@ -2579,9 +2596,11 @@ async def run_claude_sdk_turn(
 
   async def queued_prompt_hook(hook_input, tool_use_id, context):
     """A queued prompt cannot start new work after Stop or a turn-ending receipt."""
-    del hook_input, tool_use_id, context
-    if active_client is not None and not active_client.accepts_native_prompt:
-      return {"continue_": False, "stopReason": "This Möbius turn has ended."}
+    del tool_use_id, context
+    if active_client is not None:
+      active_client.follow_folder(hook_input)
+      if not active_client.accepts_native_prompt:
+        return {"continue_": False, "stopReason": "This Möbius turn has ended."}
     return {"continue_": True}
 
   async def _run_once(turn_files: ExitStack, *, allow_reuse: bool) -> RunnerResult:

@@ -586,17 +586,33 @@ async def test_held_person_steers_go_in_once_the_command_ends_or_can_move(then):
   ("see @/etc/hosts\n@notes.md, a@b.c", "see \u2060@/etc/hosts\n\u2060@notes.md, a@b.c"),
   ('@notes.md#L2 @my\\ notes @"notes.md" @agent-x @srv:doc',
    '\u2060@notes.md#L2 \u2060@my\\ notes \u2060@"notes.md" \u2060@agent-x \u2060@srv:doc'),
+  ("@notes.md' @notes.md] @notes.md… @notes.md/ @notes.md'\").` @a#1.md",
+   "\u2060@notes.md' \u2060@notes.md] \u2060@notes.md… \u2060@notes.md/ \u2060@notes.md'\").` \u2060@a#1.md"),
   ("/compact now, or a/b", "\u2060/compact now, or a/b"),
   # Not shortcuts: the agent may copy these into a command.
   ("npm i @types/node, ask @octocat, git diff @ main", "npm i @types/node, ask @octocat, git diff @ main"),
 ])
 def test_a_person_message_carries_no_claude_code_shortcut(tmp_path, text, literal):
   """It cannot be marked `client_composed`: the CLI would stop running work."""
-  for name in ("notes.md", "my notes"):
+  for name in ("notes.md", "my notes", "a#1.md"):
     (tmp_path / name).write_text("")
   message = claude_sdk_runner._person_message(text, cwd=str(tmp_path))
   assert message["message"]["content"] == literal
   assert "client_composed" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_message_names_files_from_the_folder_the_cli_is_in(tmp_path):
+  (tmp_path / "notes.md").write_text("")
+  client = _FakeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-folder", cwd="/")
+  handle.mark_ready()
+  handle.follow_folder({"cwd": str(tmp_path)})
+  handle.follow_folder({"cwd": "/", "agent_id": "native-helper"})
+  assert await handle.steer(*_person("not @notes.md"))
+  await _flush_native(handle)
+  [sent] = _native_inputs(client)
+  assert sent["message"]["content"].endswith("not \u2060@notes.md")
 
 
 @pytest.mark.asyncio
