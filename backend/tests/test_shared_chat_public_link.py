@@ -168,7 +168,8 @@ def test_turning_the_link_off_and_on_makes_a_new_link_and_kills_the_old(client, 
   first = _link_on(client, auth, chat.id)
   listed = client.get("/api/chats", headers=auth).json()
   rows = listed if isinstance(listed, list) else listed.get("chats", listed)
-  assert next(r for r in rows if r["id"] == chat.id)["shared"] is True
+  row = next(r for r in rows if r["id"] == chat.id)
+  assert (row["shared"], row["shared_with"]) == (True, [])
   off = client.put(f"/api/chat-shares/{chat.id}/link", headers=auth, json={"on": False})
   assert off.json()["link"] == {"on": False, "url": None}
   assert off.json()["listed_as_shared"] is False

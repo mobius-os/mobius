@@ -93,6 +93,8 @@ def test_inviting_lists_the_person_and_offers_a_one_use_join_link_when_delivery_
   assert invited["join_url"].split("#")[0].endswith("/join-chat")
   assert [(p["handle"], p["kind"], p["state"]) for p in invited["people"]] == [("@alice", "link", "invited")]
   assert invited["listed_as_shared"] is True
+  listed = next(row for row in client.get("/api/chats", headers=auth).json() if row["id"] == chat.id)
+  assert (listed["shared"], listed["shared_with"]) == (True, ["@alice"])
   again = client.post(f"/api/chat-shares/{chat.id}/people", headers=auth, json={"handle": "@Alice"})
   assert again.status_code == 409
   own = client.post(f"/api/chat-shares/{chat.id}/people", headers=auth, json={"handle": "olivia"})

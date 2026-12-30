@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import * as tabModel from '../tabModel.js'
 import * as paneModel from '../paneModel.js'
 
-// A chat of a remote project opens in its own tab, like any chat, keyed by
-// `<remote project id>:<chat id>`.
+// A chat on another Möbius opens in its own tab, like any chat: one of a remote
+// project keyed by `<remote project id>:<chat id>`, one shared with the owner
+// by `received:<invitation>`.
 
 test('a remote chat tab round-trips its project and chat and routes to its own view', () => {
   const tab = tabModel.remoteChatTab('remote-invite-1', 'chat-9')
@@ -47,4 +48,17 @@ test('closing a remote project closes its chats and results, and nothing else', 
   assert.deepEqual(paneModel.flatten(next).map(tabModel.tabKey).sort(), [
     'chat:chat-9', 'remote-chat:remote-invite-2:chat-9',
   ])
+})
+
+test('a chat shared with the owner has a tab of its own, tied to no project', () => {
+  const tab = tabModel.receivedChatTab('invite-7')
+  assert.deepEqual(tab, { kind: 'remote-chat', id: 'received:invite-7' })
+  assert.deepEqual(tabModel.tabNavTarget(tab), { view: 'remote-chat', opts: { inviteId: 'invite-7' } })
+  const ws = paneModel.seedFromFlatTabs([tab])
+  const route = paneModel.focusedContentRoute(ws)
+  assert.equal(route.projectId, null)
+  assert.equal(route.remoteChatRef, 'received:invite-7')
+  assert.deepEqual(tabModel.tabFromContentRoute(route), tab)
+  // Closing a project never takes it along, whatever the project is called.
+  assert.ok(paneModel.paneOf(paneModel.closeProjectTabs(ws, 'received'), tabModel.tabKey(tab)))
 })

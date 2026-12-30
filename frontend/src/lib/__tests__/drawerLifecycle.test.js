@@ -73,6 +73,7 @@ test('only the persistent sidebar follows active chat selections', () => {
   }
 
   assert.equal(shouldAutoRevealActiveChat(activeChat), true)
+  assert.equal(shouldAutoRevealActiveChat({ ...activeChat, activeView: 'remote-chat', activeChatId: 'received:1' }), true)
   assert.equal(shouldAutoRevealActiveChat({ ...activeChat, persistent: false }), false,
     'opening a modal drawer must preserve its manual scroll position')
   assert.equal(shouldAutoRevealActiveChat({ ...activeChat, open: false }), false)
