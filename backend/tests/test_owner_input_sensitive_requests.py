@@ -1685,6 +1685,26 @@ async def test_typed_words_settle_only_the_wording_and_option_they_answered(wrot
 
 
 @pytest.mark.asyncio
+async def test_a_newer_reply_sent_while_the_older_words_settle_is_never_overtaken(wrote, db, monkeypatch):
+  write, resolve, _edit = wrote
+  await write("approve")
+  verify = owner_typed_messages.verify
+
+  def verify_then_the_owner_writes_again(session, *args):
+    cited = verify(session, *args)
+    row = db.get(models.OwnerInputRequest, inputs.request_row("publish-notes").id)
+    assert requests.stage_fenced(db, row, row.revision)  # what saving a reply does to its request
+    db.commit()
+    return cited
+  monkeypatch.setattr(owner_typed_messages, "verify", verify_then_the_owner_writes_again)
+
+  refused = resolve(APPROVAL["options"][0]["label"])
+
+  assert refused.status_code == 422 and "changed while" in refused.text
+  assert inputs.request_row("publish-notes").status == "open"
+
+
+@pytest.mark.asyncio
 async def test_words_the_owner_did_not_type_themselves_settle_nothing(wrote):
   write, resolve, edit = wrote
   assert resolve(APPROVAL["options"][0]["label"]).status_code == 403  # nothing written yet
@@ -1695,7 +1715,8 @@ async def test_words_the_owner_did_not_type_themselves_settle_nothing(wrote):
 
 @pytest.mark.parametrize("mark, words", [
   ({"app_approval": {"app_id": 1}}, "own tick"), ({"platform_status": "b", "tick_only": True}, "own tick"),
-  ({"platform_status": "b"}, "cite"),
+  ({"platform_status": "b"}, "own tick"),  # saved before each platform card recorded tick_only
+  ({"platform_status": "b", "tick_only": False}, "cite"),
   ({"work_key": f"github:octo/notes:pr:7:{'a' * 40}:merge"}, "cite")])
 @pytest.mark.asyncio
 async def test_an_approval_with_its_own_guard_is_not_settled_by_typed_words(wrote, db, mark, words):

@@ -292,8 +292,9 @@ def typed_words_route(spec: dict[str, Any]) -> str:
   """What the owner's words typed on an approval can do: "settle" it, be
   "cite"d for its guarded GitHub action, or nothing until they "tick" it (an
   installed app's approval, words sent in the owner's name, or a set card,
-  whose ticks say which pull requests it covers)."""
-  if spec.get("app_approval") or spec.get("tick_only") or spec.get("pull_set"):
+  whose ticks say which pull requests it covers). A platform card saved before
+  ``tick_only`` was recorded on each of them may be any of these."""
+  if spec.get("app_approval") or spec.get("pull_set") or spec.get("tick_only", bool(spec.get("platform_status"))):
     return "tick"
   return "cite" if spec.get("platform_status") or pr_action_of(spec.get("work_key")) else "settle"
 
@@ -1234,8 +1235,13 @@ def _option_labels(spec: dict[str, Any] | None) -> dict[str, str]:
   return {option["id"]: option["label"] for option in field.get("options") or []}
 
 
+def option_id(spec: dict[str, Any] | None, label: str | None) -> str | None:
+  """The id of the option with exactly this label, or None."""
+  return next((key for key, named in _option_labels(spec).items() if named == label), None)
+
+
 def settle_by_typed_words(
-  db: Session, row: models.OwnerInputRequest, *, option: str, cited: dict[str, Any],
+  db: Session, row: models.OwnerInputRequest, *, option: str, cited: dict[str, Any], unchanged_since: datetime,
 ) -> None:
   """Settle an approval by the owner's own words typed on it (verified by the
   caller, `owner_typed_messages.verify`): the agent names the option they
@@ -1243,6 +1249,8 @@ def settle_by_typed_words(
 
   `verify` refuses words on another wording or on an approval that needs the
   owner's tick; a guarded GitHub action takes the words itself.
+  ``unchanged_since`` is the request's update time read before ``verify``, so
+  a newer reply the owner sent meanwhile is never settled by the older one.
   """
   if request_kind(row) != APPROVAL:
     raise RequestError(f"{article(request_kind(row))} {request_kind(row)} request is settled only by the owner")
@@ -1250,13 +1258,14 @@ def settle_by_typed_words(
   if route == "tick":
     raise RequestError("this approval needs the owner's own tick; typed words do not settle it")
   if route == "cite":
-    raise RequestError("cite the owner's words to the GitHub action itself (github-workflows, owner_message with this "
-                       "request's id); that settles this request too")
-  chosen = next((key for key, label in _option_labels(row.spec_json).items() if label == option), None)
+    raise RequestError("if the owner's words approve, cite them to the GitHub action itself (github-workflows, "
+                       "owner_message with this request's id); if they decline, take no action and withdraw this request")
+  chosen = option_id(row.spec_json, option)
   if chosen is None:
     raise RequestError("answer must be the exact label of the option the owner's words chose")
   answer = {"selected": [chosen], "owner_message": cited}
-  if not stage_answered(db, row, answer, revision=cited["revision"], by=OWNER_MESSAGE_ANSWER):
+  if not stage_answered(db, row, answer, revision=cited["revision"], by=OWNER_MESSAGE_ANSWER,
+                        unchanged_since=unchanged_since):
     db.rollback()
     raise RequestError(f"{row.key!r} changed while it was settled; list it and try again")
   stage_owner_message_record(db, row, cited, chose=option)
@@ -2259,14 +2268,16 @@ def stage_restart_wait_withdrawn(db: Session, chat_id: str, request_id: str) -> 
 
 def stage_answered(
   db: Session, row: models.OwnerInputRequest, answer: dict[str, Any], *,
-  revision: int | None = None, by: str = OWNER_ANSWER,
+  revision: int | None = None, by: str = OWNER_ANSWER, unchanged_since: datetime | None = None,
 ) -> bool:
   """Close one request with the owner's answer, in the caller's transaction.
 
   Conditional on the row being open and, with ``revision``, still at the
   revision the owner answered: agent edits commit on their own sessions, so
   a reword landing after the caller's read is never answered by the older
-  answer. False when the row moved (the caller refuses or skips). ``answer``
+  answer. ``unchanged_since``, the update time the caller read, also refuses
+  a reply typed on it since (``stage_fenced``). False when the row moved (the
+  caller refuses or skips). ``answer``
   is never a secret value: option ids and typed text, Restart now, a ready
   boot's outcome, or a sealed consumer's fixed outcome. ``by`` is who
   settled it: the owner's tap, or the owner's own cited words
@@ -2278,6 +2289,8 @@ def stage_answered(
   )
   if revision is not None:
     query = query.filter(models.OwnerInputRequest.revision == revision)
+  if unchanged_since is not None:
+    query = query.filter(models.OwnerInputRequest.updated_at == unchanged_since)
   written = query.update({
     models.OwnerInputRequest.status: "answered",
     models.OwnerInputRequest.answer_json: answer,
@@ -2696,10 +2709,11 @@ def _left_open_note(report: dict[str, Any], *, typed: bool) -> str:
   route = report.get("typed_words") if typed else None
   if route not in ("settle", "cite"):
     return "Not approved: it stays open for the owner's own tick."
-  act = (f"repeat the action with owner_message request_id {report['id']} (github-workflows)" if route == "cite"
-         else "settle it with owner_input op resolve, source owner_message, answer that option's exact label")
+  act = (f"if they approve, repeat the action with owner_message request_id {report['id']} (github-workflows); if they "
+         "decline, take no action and withdraw this request" if route == "cite"
+         else "settle it with owner_input op resolve, source owner_message, answer that option's exact label, and act on it")
   return (f"If these words clearly choose an option, that is the owner's decision, even with a question beside it: "
-          f"{act}, act on it, and answer the rest. Never ask for it again. If they set a condition or ask for a "
+          f"{act}. Answer the rest. Never ask for it again. If they set a condition or ask for a "
           "change first, do that before you count it as their choice. If they do not clearly choose, it stays open.")
 
 

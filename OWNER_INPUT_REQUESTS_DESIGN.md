@@ -377,13 +377,16 @@ card hides it.
   words clearly choose, the agent settles it by naming the option (`resolve`,
   `settle_by_typed_words`): the server checks that the owner typed them, in
   their own session, on that request at its current wording, and shows them
-  the line. An app's approval and one that sends words in the owner's name
-  (`tick_only`) still need the tick. On an
+  the line with the option they chose. A reply the owner types meanwhile makes
+  that settlement fail. An app's approval and one that sends words in the
+  owner's name (`tick_only`, saved on every platform card; a card without it is
+  read as one) still need the tick. On an
   approval and a one-choice question a picked option is the whole answer:
   the panel sends a pick or the owner's reply (text and files), never both,
   and the server refuses both together (`answer_invalid`), so a reply never
   settles an approval by itself (a guarded GitHub action takes its words as a
-  citation, `owner_typed_messages.py`); a multiple-choice question takes picks and a reply
+  citation, `owner_typed_messages.py`, only when they approve; words that
+  decline withdraw the card); a multiple-choice question takes picks and a reply
   together. A restart
   takes text only (settling it without restarting). A secret is never
   answered here. A participant other than the owner may answer only a

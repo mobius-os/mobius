@@ -490,6 +490,8 @@ def test_a_citation_names_exactly_one_message():
     owner_typed_messages.OwnerMessageCitation(chat_id="c", cid="x", index=0)
   with pytest.raises(ValueError):
     owner_typed_messages.OwnerMessageCitation(chat_id="c", cid="x", request_id="r")
+  with pytest.raises(ValueError):
+    owner_typed_messages.OwnerMessageCitation(chat_id="c", cid="x", answer="Yes")
 
 
 # -- Merge and open for review add the server's own conditions ----------------------
@@ -541,27 +543,77 @@ def test_outside_a_review_run_a_cited_merge_needs_the_owners_own_pr_with_green_c
     assert caught.value.status_code == 403 and caught.value.detail == detail
 
 
-@pytest.mark.parametrize("asked_about, settles", [(1, True), (2, False)])
-def test_words_typed_on_an_agents_own_merge_card_answer_that_card_too(merging, asked_about, settles):
+@pytest.fixture
+def own_card(merging):
+  """The owner wrote YES on an agent's own card for merging a pull request, beside no other approval."""
   db, row, principal, _facts = merging
   outside = ITEM["number"] + 1
-  card = models.OwnerInputRequest(
-    id="agent-card", chat_id=row.chat_id, key="merge-it", revision=1, status="open", blocks_json={},
-    spec_json=requests.normalize_spec({"kind": "approval", "prompt": "Merge it?", "options": [{"label": "Yes"}, {"label": "No"}],
-      "work_key": f"github:{ITEM['repo']}:pr:{ITEM['number'] + asked_about}:{SHA}:merge".lower()}))
-  db.add(card)
-  db.commit()
-  message = card_row(row.chat_id, principal.owner.id, ("agent-card", "Merge it?", YES), typed=False)
-  owner_typed_messages.stamp(row.chat_id, message, principal.owner.id)
-  transcript_rows.append(db, row.chat_id, message)
-  db.commit()
 
-  asked = ask(db, principal, with_citation(routes.ChatStatusIntent(action="merge", payload={
-    "repo": ITEM["repo"], "number": outside, "head_sha": SHA}), request_id="agent-card"))
+  def write(asked_about=1, options=("Yes", "No")):
+    card = models.OwnerInputRequest(
+      id="agent-card", chat_id=row.chat_id, key="merge-it", revision=1, status="open", blocks_json={},
+      spec_json=requests.normalize_spec({"kind": "approval", "prompt": "Merge it?",
+        "options": [{"label": label} for label in options],
+        "work_key": f"github:{ITEM['repo']}:pr:{ITEM['number'] + asked_about}:{SHA}:merge".lower()}))
+    db.add(card)
+    db.commit()
+    message = card_row(row.chat_id, principal.owner.id, ("agent-card", "Merge it?", YES))
+    transcript_rows.append(db, row.chat_id, message)
+    db.commit()
+    return card
+
+  def cite_it(**citation):
+    return ask(db, principal, with_citation(routes.ChatStatusIntent(action="merge", payload={
+      "repo": ITEM["repo"], "number": outside, "head_sha": SHA}), request_id="agent-card", **citation))
+  return db, write, cite_it
+
+
+@pytest.mark.parametrize("asked_about, options, chosen", [
+  (1, ("Yes", "No"), "0"), (1, ("No", "Yes"), "1"),  # an agent orders its own options
+  (2, ("Yes", "No"), None)])
+def test_words_typed_on_an_agents_own_merge_card_answer_that_card_too(own_card, asked_about, options, chosen):
+  db, write, cite_it = own_card
+  card = write(asked_about, options)
+
+  asked = cite_it(answer="Yes")
 
   db.refresh(card)
   assert asked["state"] == "approved_by_owner_message"
-  assert (card.status, card.answered_by) == (("answered", "owner_message") if settles else ("open", None))
+  assert (card.status, card.answered_by, (card.answer_json or {}).get("selected")) == (
+    ("answered", "owner_message", [chosen]) if chosen else ("open", None, None))
+
+
+@pytest.mark.parametrize("citation", [{}, {"answer": "Merge"}])
+def test_an_agents_own_card_needs_the_option_the_words_chose(own_card, citation):
+  db, write, cite_it = own_card
+  card = write()
+
+  with pytest.raises(HTTPException) as caught:
+    cite_it(**citation)
+
+  db.refresh(card)
+  assert (caught.value.status_code, caught.value.detail) == (422, routes.WRITTEN_CARD_ANSWER)
+  assert card.status == "open"
+
+
+def test_a_newer_reply_on_the_agents_own_card_stops_the_older_yes(own_card, monkeypatch):
+  db, write, cite_it = own_card
+  card = write()
+  conditions = routes._cited_conditions
+
+  async def the_owner_writes_again(session, *args):
+    evidence = await conditions(session, *args)
+    assert requests.stage_fenced(session, card, card.revision)  # what saving a reply does to its request
+    session.commit()
+    return evidence
+  monkeypatch.setattr(routes, "_cited_conditions", the_owner_writes_again)
+
+  with pytest.raises(HTTPException) as caught:
+    cite_it(answer="Yes")
+
+  db.refresh(card)
+  assert (caught.value.status_code, card.status) == (409, "open")
+  assert db.query(models.OwnerInputRequest).filter_by(status="answered").count() == 0
 
 
 def test_in_a_review_run_a_cited_merge_needs_the_independent_all_clear_on_the_live_base(merging):

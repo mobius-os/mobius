@@ -112,6 +112,14 @@ test('an approval the owner gave in a message they typed shows its action and th
   assert.doesNotMatch(html, /qcard|aria-checked|textarea|owner-requests__foot|Submitted|You answered/)
 })
 
+test('words that settled a card show the option they chose, so a typed no never reads as a yes', () => {
+  const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: [
+    { key: 'publish-notes', kind: 'approval', prompt: 'Publish the notes?', selected: ['Not now'], text: '\u201cno, leave it\u201d' },
+  ] }))
+  assert.match(html, /You answered \u201cNot now\u201d: Publish the notes\?/)
+  assert.doesNotMatch(html, /You approved/)
+})
+
 test('leave to change Möbius from a typed message is shown as this chat only, not as an approval', () => {
   const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: [
     { key: 'edit-mode', kind: 'edit_mode', prompt: 'Let the agent change Möbius itself?',

@@ -464,7 +464,7 @@ def test_a_restart_reply_never_carries_a_pick(client, auth, chat, db, run_auth, 
   ('approval', {'text': 'What does this mean?'}, False,
    ['  Wrote (their own words, not a choice):', '  > What does this mean?',
     "  If these words clearly choose an option, that is the owner's decision, even with a question beside it: settle it with owner_input op resolve, source owner_message, answer that option's "
-    "exact label, act on it, and answer the rest. Never ask for it again. If they set a condition or ask for a "
+    "exact label, and act on it. Answer the rest. Never ask for it again. If they set a condition or ask for a "
     "change first, do that before you count it as their choice. If they do not clearly choose, it stays open."]),
   ('question', {'selected': ['1']}, True, ['  Chose: Pro']),
   ('question', {'text': 'Enterprise'}, True,
@@ -510,3 +510,10 @@ def test_only_the_owners_own_session_makes_typed_replies_citable(
   assert bool(owner_typed_messages.stamped_by(chat.id, row)) is typed_by_owner
   # The agent is told to act on the words only where they can be.
   assert ('clearly choose' in row['content']) is typed_by_owner
+
+
+def test_words_on_a_guarded_action_repeat_it_only_when_they_approve():
+  note = requests._left_open_note({'id': 'r-1', 'typed_words': 'cite'}, typed=True)
+
+  assert 'if they approve, repeat the action with owner_message request_id r-1' in note
+  assert 'if they decline, take no action and withdraw this request' in note

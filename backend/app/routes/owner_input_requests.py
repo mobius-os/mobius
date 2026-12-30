@@ -157,9 +157,10 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
 def _settle_by_typed_words(db: Session, principal: Principal, chat_id: str, body: RequestEdit) -> dict:
   """The owner wrote their decision on this approval instead of ticking it."""
   row = requests.find_open(db, chat_id, body.key)
+  read_at = row.updated_at
   cited = owner_typed_messages.verify(
     db, principal, owner_typed_messages.OwnerMessageCitation(chat_id=chat_id, request_id=row.id))
-  requests.settle_by_typed_words(db, row, option=body.answer or "", cited=cited)
+  requests.settle_by_typed_words(db, row, option=body.answer or "", cited=cited, unchanged_since=read_at)
   return _result(db, chat_id, "resolved", row)
 
 

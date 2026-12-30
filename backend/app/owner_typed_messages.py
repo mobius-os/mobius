@@ -61,17 +61,22 @@ REWORDED = "That request was reworded after the owner wrote that. Read their ans
 
 class OwnerMessageCitation(BaseModel):
   """One transcript message: its chat and its ``cid``, or its 0-based position;
-  or the words typed on a request card: its chat and that request's id."""
+  or the words typed on a request card: its chat and that request's id, with
+  ``answer``, the exact label of the option they chose, when the card is an
+  agent's own for this action and is settled by them too."""
   model_config = ConfigDict(extra="forbid")
   chat_id: str = Field(min_length=1, max_length=64)
   cid: str | None = Field(default=None, min_length=1, max_length=128)
   index: int | None = Field(default=None, ge=0)
   request_id: str | None = Field(default=None, min_length=1, max_length=64)
+  answer: str | None = Field(default=None, min_length=1, max_length=200)
 
   @model_validator(mode="after")
   def one_reference(self):
     if [self.cid, self.index, self.request_id].count(None) != 2:
       raise ValueError("owner_message names the message by exactly one of cid, index or request_id")
+    if self.answer is not None and self.request_id is None:
+      raise ValueError("answer names an option of the request named by request_id")
     return self
 
 
