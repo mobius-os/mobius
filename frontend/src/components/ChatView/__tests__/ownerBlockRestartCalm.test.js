@@ -113,6 +113,19 @@ test('the resumed turn leaves the press where it was made and takes only the ope
   })
 })
 
+// The page can see Möbius back (its readiness check passed) while its event
+// stream is still waiting to reconnect, so the resumed turn's start event is
+// lost; the reconnect's read of the chat must still find the turn.
+test('a resumed turn that starts before the event stream reconnects still folds the question away (desktop)', { skip }, async () => {
+  await withPage(SIZES[1], async page => {
+    await press(page, { answer: false })
+    await page.evaluate(() => window.server.restart())
+    await page.evaluate(() => { window.server.up(); window.turn.start('resume-1') })
+    await page.waitForFunction(() => window.blockState().live === null, null, { timeout: 20000 })
+    assert.deepEqual((await frames(page)).at(-1).cards.map(card => card.entries), ['r-restart'])
+  })
+})
+
 test('Restart now pressed in a block kept at an earlier reply leaves it whole there (desktop)', { skip }, async () => {
   await withPage(SIZES[1], async page => {
     await row(page).locator('[data-request-id="r-restart"]').getByText('Restart now', { exact: true }).click()
