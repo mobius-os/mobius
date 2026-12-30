@@ -1,44 +1,12 @@
-// A shared harness for mounted shell suites: the real App, served by Vite with
-// one of the in-page fake backends (*.fixture.jsx), in Chromium.
-import { before, after } from 'node:test'
-import { createServer as createHttpServer } from 'node:http'
-import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { findChromium } from '../../../lib/__tests__/chromium.mjs'
-
-const FIXTURES = '/src/components/ChatView/__tests__'
+// A shared harness for mounted shell suites: the real App with one of the
+// in-page fake backends (*.fixture.jsx in this folder), in Chromium.
+import { servedPages } from '../../../lib/__tests__/servedPages.mjs'
 
 /** Serve /shell/ with the fixture `fixtureFor(url)` names, for this file's
  * tests. The returned object's `origin` and `browser` are set once `before`
  * has run; `skip` is a test option. */
-export async function mountedShell(fixtureFor, purpose) {
-  const { skip, launch } = await findChromium(purpose)
-  const shell = { skip, origin: null, browser: null }
-  let vite, http, viteCache
-  before(async () => {
-    if (skip) return
-    viteCache = await mkdtemp(join(tmpdir(), 'mounted-shell-vite-'))
-    vite = await createPageTestServer(viteCache)
-    http = createHttpServer(async (req, res) => {
-      if (req.url.startsWith('/shell/')) {
-        res.writeHead(200, { 'Content-Type': 'text/html' })
-        res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURES}/${fixtureFor(req.url)}"></script></body></html>`))
-      } else vite.middlewares(req, res)
-    })
-    await new Promise(done => http.listen(0, '127.0.0.1', done))
-    shell.origin = `http://127.0.0.1:${http.address().port}`
-    shell.browser = await launch()
-  })
-  after(async () => {
-    await shell.browser?.close()
-    http?.closeAllConnections?.()
-    if (http) await new Promise(done => http.close(done))
-    if (vite) await vite.close()
-    if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  })
-  return shell
+export function mountedShell(fixtureFor, purpose) {
+  return servedPages(url => `/src/components/ChatView/__tests__/${fixtureFor(url)}`, purpose, { styles: ['/src/index.css'] })
 }
 
 /** Resolves once the page is quiet: no fixture request in flight, and the

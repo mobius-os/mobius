@@ -1,49 +1,14 @@
 /* The "Paste photo" button: what it adds, what it says when refused. */
 import assert from 'node:assert/strict'
-import { after, before, test } from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { createServer } from 'vite'
-import { findChromium } from '../../../lib/__tests__/chromium.mjs'
+import { test } from 'node:test'
+import { servedPages } from '../../../lib/__tests__/servedPages.mjs'
 
-const root = resolve(import.meta.dirname, '../../../..')
-const fixture = '/src/components/ChatView/__tests__/copiedPhotoOffer.fixture.jsx'
-const { skip, launch } = await findChromium('the copied-photo offer test')
-let vite, browser, cacheDir, origin
-
-before(async () => {
-  if (skip) return
-  cacheDir = await mkdtemp(join(tmpdir(), 'copied-photo-vite-'))
-  vite = await createServer({
-    root, cacheDir, configLoader: 'runner', appType: 'custom', logLevel: 'error',
-    server: { host: '127.0.0.1', port: 0, hmr: false, ws: false, watch: { ignored: () => true } },
-    plugins: [{
-      name: 'copied-photo-fixture',
-      configureServer(server) {
-        server.middlewares.use(async (req, res, next) => {
-          if (req.url !== '/offer-test') return next()
-          res.setHeader('content-type', 'text/html')
-          res.end(await server.transformIndexHtml(req.url,
-            `<!doctype html><html><body><div id="root"></div><script type="module" src="${fixture}"></script></body></html>`))
-        })
-      },
-    }],
-  })
-  await vite.listen()
-  origin = `http://127.0.0.1:${vite.httpServer.address().port}`
-  browser = await launch()
-})
-
-after(async () => {
-  await browser?.close()
-  await vite?.close()
-  if (cacheDir) await rm(cacheDir, { recursive: true, force: true })
-})
+const served = await servedPages(() => '/src/components/ChatView/__tests__/copiedPhotoOffer.fixture.jsx', 'the copied-photo offer test', { at: '/offer-test' })
+const { skip } = served
 
 async function offerPage() {
-  const page = await browser.newPage()
-  await page.goto(`${origin}/offer-test`)
+  const page = await served.browser.newPage()
+  await page.goto(`${served.origin}/offer-test`)
   await page.waitForFunction(() => window.offerFixture?.openChat)
   const paste = page.locator('.chat__photo-offer-paste')
   const copy = async (...types) => page.evaluate(kinds => { window.offerFixture.copy(...kinds) }, types)

@@ -5,46 +5,16 @@
 // paperclip is what a press there reaches (a pane divider's grab once took the
 // outer part of a left pane's paperclips). A press on one opens the chooser
 // with no client error.
-import { test, before, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { findChromium } from '../../../lib/__tests__/chromium.mjs'
+import { servedPages } from '../../../lib/__tests__/servedPages.mjs'
 import { DESKTOP_DENSITY, densityRound } from '../../../lib/desktopDensity.js'
 
-const FIXTURE = '/src/components/ChatView/__tests__/paperclipLayout.fixture.jsx'
-let vite, http, browser, viteCache, origin
-
-const { skip, launch } = await findChromium('the mounted paperclip test')
-
-before(async () => {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'paperclip-layout-vite-'))
-  vite = await createPageTestServer(viteCache)
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/shell/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await launch()
-})
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
+const served = await servedPages(() => '/src/components/ChatView/__tests__/paperclipLayout.fixture.jsx', 'the mounted paperclip test')
+const { skip } = served
 
 async function open({ width, height = 900, panes = 1, touch = false, chooser = false }) {
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, isMobile: touch, hasTouch: touch })
+  const context = await served.browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, isMobile: touch, hasTouch: touch })
   const page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   // Playwright intercepts file choosers only once a 'filechooser' listener
@@ -53,7 +23,7 @@ async function open({ width, height = 900, panes = 1, touch = false, chooser = f
   // headless Chromium then cancels it unseen and the wait times out. Armed
   // here, before the page loads, interception is on long before any press.
   if (chooser) page.on('filechooser', () => {})
-  await page.goto(`${origin}/shell/?${panes === 1 ? 'chat=chat-secret-alpha' : `panes=${panes}`}`)
+  await page.goto(`${served.origin}/shell/?${panes === 1 ? 'chat=chat-secret-alpha' : `panes=${panes}`}`)
   await page.waitForFunction(count => document.querySelectorAll('label.qcard__attach').length >= count, 2 * Math.min(panes, 2), { timeout: 60000 })
   await page.waitForTimeout(1200)
   return { context, page }
@@ -149,12 +119,12 @@ test('a press on a paperclip opens the chooser with no client error', { skip }, 
 // whether or not an answer block is drawn.
 test('composer attach hook selects exactly one input with and without an owner request', { skip }, async () => {
   for (const requests of [true, false]) {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const context = await served.browser.newContext({ viewport: { width: 1440, height: 900 } })
     try {
       const page = await context.newPage()
-      await page.goto(`${origin}/shell/?chat=chat-secret-alpha&requests=${requests ? '1' : '0'}`)
+      await page.goto(`${served.origin}/shell/?chat=chat-secret-alpha&requests=${requests ? '1' : '0'}`)
       const surface = page.locator('[data-chat-surface="painted"]')
-      await page.getByRole('textbox', { name: 'Message Möbius…' }).waitFor()
+      await surface.getByRole('textbox', { name: 'Message Möbius…' }).waitFor()
       assert.equal(await surface.locator('input[data-attach="composer"]').count(), 1)
       assert.equal(await surface.locator('input[data-attach="owner-answer"]').count(), 1)
       assert.equal(await surface.locator('input[type="file"]').count(), 2)

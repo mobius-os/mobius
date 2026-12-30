@@ -1,35 +1,15 @@
 // Opening a chat pins its network cost: the real App runs in Chromium over an
 // in-page fake backend, and every /api request it makes is recorded.
-import { test, before, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createPageTestServer } from '../../../lib/__tests__/pageTestServer.mjs'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import * as paneModel from '../paneModel.js'
-import { findChromium } from '../../../lib/__tests__/chromium.mjs'
+import { servedPages } from '../../../lib/__tests__/servedPages.mjs'
 
-const FIXTURE = '/src/components/Shell/__tests__/chatOpen.fixture.jsx'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-let vite, http, browser, context, page, viteCache, origin
+let context, page
 
-const { skip, launch } = await findChromium('the mounted chat-open test')
-
-async function setup() {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'chat-open-vite-'))
-  vite = await createPageTestServer(viteCache)
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/shell/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await launch()
-}
+const served = await servedPages(() => '/src/components/Shell/__tests__/chatOpen.fixture.jsx', 'the mounted chat-open test')
+const { skip } = served
 
 // Every test starts from a new browser context (an empty profile), so no test
 // depends on the persisted workspace or query cache another one left behind.
@@ -38,13 +18,13 @@ async function setup() {
 // fires at a load-dependent moment inside a measured window.
 async function freshVisit(path, { desktop = false, init } = {}) {
   await context?.close()
-  context = await browser.newContext(desktop
+  context = await served.browser.newContext(desktop
     ? { viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1 }
     : { viewport: { width: 426, height: 900 }, deviceScaleFactor: 1, isMobile: true })
   if (init) await context.addInitScript(...init)
   page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-  await page.goto(`${origin}${path}`)
+  await page.goto(`${served.origin}${path}`)
 }
 const evaluate = expression => page.evaluate(expression)
 const until = (expression, timeout = 60000) => page.waitForFunction(expression, null, { timeout })
@@ -81,22 +61,12 @@ async function openSettled(chatId) {
 // locator finds only buttons the owner could tap; click() waits for one.
 const button = label => page.getByRole('button', { name: label, exact: true })
 
-before(setup)
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
-
 test('a deep link reads only the chat it opens, without a startup recovery read', { skip }, async () => {
   // A first visit leaves `previous` open in the persisted workspace.
   await freshVisit('/shell/?chat=previous')
   await openSettled('previous')
   // A later visit straight to another chat, with every persisted read stale.
-  await page.goto(`${origin}/shell/?chat=target&skew=600000`)
+  await page.goto(`${served.origin}/shell/?chat=target&skew=600000`)
   await openSettled('target')
   const requests = await take()
 
