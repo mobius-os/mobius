@@ -43,6 +43,14 @@ function speechRecognition() {
   return window.SpeechRecognition || window.webkitSpeechRecognition
 }
 
+// Speech services may or may not start a transcript with a space, so what was
+// heard joins the draft with exactly the whitespace already there, or one space.
+function joinSpeech(draft, heard) {
+  if (!draft || !heard) return draft + heard
+  if (/\s$/.test(draft)) return draft + heard.trimStart()
+  return /^\s/.test(heard) ? draft + heard : `${draft} ${heard}`
+}
+
 /**
  * Hook encapsulating voice input: the app's own dictation when it has one,
  * otherwise the Web Speech API.
@@ -52,11 +60,11 @@ function speechRecognition() {
  * broken on Android Chrome (fires duplicate onresult events, resultIndex
  * unreliable, e.results array grows unbounded).
  *
- * voiceFinalRef accumulates all finalized transcripts across the entire
- * recording session (including across automatic restarts). onresult loops
- * from e.resultIndex — not from 0 — so each event only processes the
- * newly-changed result. Finals are appended to voiceFinalRef; the current
- * interim is shown live.
+ * voiceFinalRef holds the draft plus all finalized transcripts across the
+ * entire recording session (including across automatic restarts). onresult
+ * loops from e.resultIndex — not from 0 — so each event only processes the
+ * newly-changed result. A session's finals are joined to the text it started
+ * from; the current interim is shown live.
  *
  * Sessions restart on onend (mobile Chrome ends sessions after a few seconds
  * of silence). Manual composer edits deliberately retire the current speech
@@ -151,7 +159,7 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
       if (recognitionRef.current !== session) return
       if (update.type === 'text') {
         const text = update.text || ''
-        onTranscript(base && text ? base + (base.endsWith(' ') ? '' : ' ') + text : base + text)
+        onTranscript(joinSpeech(base, text))
       } else if (update.type === 'end') {
         ended(update.error)
       }
@@ -168,6 +176,8 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
     rec.continuous = false  // continuous=true is broken on Android Chrome — fires
     rec.interimResults = true  // duplicate onresult events; false + manual restart is equivalent
     recognitionRef.current = rec
+    const base = voiceFinalRef.current
+    let heard = ''
 
     rec.onresult = (e) => {
       // A manual edit retires its in-flight recognition object before aborting
@@ -178,13 +188,13 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
         // Android Chrome bug: duplicate final events fire with confidence=0 — skip them.
         if (e.results[i].isFinal && e.results[i][0].confidence === 0) return
         if (e.results[i].isFinal) {
-          voiceFinalRef.current += e.results[i][0].transcript
+          heard += e.results[i][0].transcript
         } else {
           interim += e.results[i][0].transcript
         }
       }
-      const text = voiceFinalRef.current + interim
-      onTranscript(text)
+      voiceFinalRef.current = joinSpeech(base, heard)
+      onTranscript(joinSpeech(base, heard + interim))
     }
 
     rec.onerror = (e) => {
@@ -206,9 +216,6 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
       if (recognitionRef.current !== rec) return
       recognitionRef.current = null
       if (!listeningRef.current) return  // user stopped — don't restart
-      if (voiceFinalRef.current && !voiceFinalRef.current.endsWith(' ')) {
-        voiceFinalRef.current += ' '
-      }
       restartTimerRef.current = setTimeout(() => {
         restartTimerRef.current = null
         if (listeningRef.current) startVoiceSession()
@@ -223,7 +230,7 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
 
     listeningRef.current = true
     setListening(true)
-    voiceFinalRef.current = editorText(inputRef.current).trimEnd()
+    voiceFinalRef.current = editorText(inputRef.current).replace(/ +$/, ' ')
     startVoiceSession()
   }
 
@@ -245,10 +252,8 @@ export default function useVoiceInput({ onTranscript, inputRef }) {
   function acceptManualEdit(text) {
     if (!listeningRef.current) return
 
-    // Preserve the exact owner-edited value as the new dictation base. Add a
-    // separator only inside the speech buffer, so the next spoken word does
-    // not run into the manually typed text.
-    voiceFinalRef.current = text && !text.endsWith(' ') ? text + ' ' : text
+    // Preserve the exact owner-edited value as the new dictation base.
+    voiceFinalRef.current = text
 
     // The current result set may still contain an interim derived from the
     // pre-edit value. Retire it synchronously before aborting so a late result

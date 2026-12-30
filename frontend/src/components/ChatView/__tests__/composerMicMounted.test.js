@@ -178,3 +178,53 @@ test('a draft in the plain textarea hides the mic when the editor cannot load', 
     await mic.waitFor({ state: 'visible' })
   } finally { await page.close() }
 })
+
+for (const width of [390, 1280]) {
+  test(`the row above the mic takes its own taps (${width}px)`, { skip }, async () => {
+    const page = await shell.browser.newPage({ viewport: { width, height: 860 } })
+    try {
+      await page.goto(`${shell.origin}/shell/?shell=1`)
+      const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+      await page.locator('.chat__markdown-input .cm-content:visible').first().waitFor({ timeout: 60000 })
+      await editor.fill('l')
+      const run = await draftAtMic(editor)
+      await editor.fill(`${run}lllll\nshort`)
+      await page.locator('[data-composer-tall]').waitFor()
+      const mic = page.getByRole('button', { name: 'Voice input', exact: true })
+      await mic.waitFor()
+      await mic.evaluate(el => Promise.all(el.getAnimations().map(anim => anim.finished.catch(() => {}))))
+      const hits = await mic.evaluate(button => {
+        const line = document.querySelector('.cm-line')
+        const range = document.createRange()
+        range.selectNodeContents(line)
+        const text = { ...line.getBoundingClientRect().toJSON(), right: range.getBoundingClientRect().right }
+        const box = button.getBoundingClientRect()
+        const x = box.x + box.width / 2
+        const on = y => button.contains(document.elementFromPoint(x, y))
+        const rows = []
+        for (let y = text.top + 1; y < text.bottom; y += 1) rows.push(on(y))
+        return { overlaps: x < text.right && box.top < text.bottom, row: rows.some(Boolean), glyph: on(box.y + box.height / 2) }
+      })
+      assert.deepEqual(hits, { overlaps: true, row: false, glyph: true })
+    } finally { await page.close() }
+  })
+}
+
+test('saving a queued message with Enter stops dictation', { skip }, async () => {
+  const page = await shell.browser.newPage({ viewport: { width: 1280, height: 860 } })
+  try {
+    await page.goto(`${shell.origin}/shell/?shell=1&queued=1`)
+    const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+    await page.locator('.chat__markdown-input .cm-content:visible').first().waitFor({ timeout: 60000 })
+    await editor.fill('my draft')
+    await editor.press('ArrowUp')
+    await page.waitForFunction(() => window.composerFixture.text() === 'queued message')
+    await page.getByRole('button', { name: 'Voice input', exact: true }).click()
+    await page.getByRole('button', { name: 'Stop recording', exact: true }).waitFor()
+    await editor.press('End')
+    await editor.pressSequentially(' edited')
+    await editor.press('Enter')
+    await page.waitForFunction(() => window.composerFixture.text() === 'my draft')
+    await page.getByRole('button', { name: 'Voice input', exact: true }).waitFor()
+  } finally { await page.close() }
+})

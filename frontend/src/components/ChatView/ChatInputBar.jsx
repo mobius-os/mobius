@@ -929,6 +929,9 @@ function ChatInputBar({
       return
     }
     const fromHistory = composerHistory.browsing
+    // A send stops dictation itself. A queued save never reaches it, and the
+    // next words would land in the draft that comes back.
+    if (savesQueued && listeningRef?.current) onToggleVoice()
     if (composerHistory.submit(editingFiles) === 'handled') {
       e?.preventDefault?.()
       return

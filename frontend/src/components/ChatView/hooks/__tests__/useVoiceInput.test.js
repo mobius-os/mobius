@@ -52,6 +52,62 @@ test('live dictation delegates geometry to the controlled composer value owner',
   }
 })
 
+for (const [draft, heard, expected] of [
+  ['Please fix the', 'login page', 'Please fix the login page'],
+  ['Please fix the', ' login page', 'Please fix the login page'],
+  ['Please fix the  ', 'login page', 'Please fix the login page'],
+  ['First line\n', 'login page', 'First line\nlogin page'],
+  ['First line\n', ' login page', 'First line\nlogin page'],
+  ['- item one\n- ', 'login page', '- item one\n- login page'],
+  ['', 'login page', 'login page'],
+]) {
+  test(`dictation joins ${JSON.stringify(heard)} to the draft ${JSON.stringify(draft)}`, t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    t.after(() => { delete globalThis.window })
+    for (const install of [installSpeechRecognition, () => installNativeDictation().sessions]) {
+      const sessions = install()
+      const transcripts = []
+      const { result, unmount } = renderHook(() => useVoiceInput({
+        onTranscript: text => transcripts.push(text),
+        inputRef: { current: { value: draft } },
+      }))
+      result.current.startVoice()
+      if (window.MobiusNative) sessions[0]({ type: 'text', text: heard })
+      else {
+        sessions[0].onresult(speechResult(heard))
+        assert.equal(transcripts.at(-1), expected, 'interim')
+        sessions[0].onresult(speechResult(heard, { final: true }))
+      }
+      assert.equal(transcripts.at(-1), expected)
+      if (!window.MobiusNative) {
+        sessions[0].onend()
+        t.mock.timers.runAll()
+        sessions[1].onresult(speechResult('next'))
+        assert.equal(transcripts.at(-1), `${expected} next`, 'a restarted session continues the same text')
+      }
+      unmount()
+    }
+  })
+}
+
+test('results within one session keep the service\'s own spacing', () => {
+  const instances = installSpeechRecognition()
+  const transcripts = []
+  try {
+    const { result } = renderHook(() => useVoiceInput({
+      onTranscript: text => transcripts.push(text),
+      inputRef: { current: { value: '' } },
+    }))
+    result.current.startVoice()
+    const [first] = speechResult('今日は', { final: true }).results
+    const [second] = speechResult('晴れ').results
+    instances[0].onresult({ resultIndex: 0, results: [first, second] })
+    assert.equal(transcripts.at(-1), '今日は晴れ')
+  } finally {
+    delete globalThis.window
+  }
+})
+
 test('a microphone denial explains browser settings but stays silent in the phone app', () => {
   for (const native of [false, true]) {
     const instances = installSpeechRecognition()

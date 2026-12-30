@@ -3678,6 +3678,18 @@
   width: calc(var(--composer-slot) + 2px);
 }
 
+/* Beside another action the mic lies over the draft, and it is taller than a
+   line. Only its part on the bottom line takes taps, so the line above still
+   places the caret. */
+[data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child) { pointer-events: none; }
+[data-composer-tall] .chat__input-actions > .chat__mic:not(:last-child)::after {
+  top: 10px;
+  bottom: -4px;
+  height: auto;
+  transform: translateX(-50%);
+  pointer-events: auto;
+}
+
 /* ── Voice input ──────────────────────────────────── */
 .chat__input-actions > .chat__mic {
   position: absolute;
