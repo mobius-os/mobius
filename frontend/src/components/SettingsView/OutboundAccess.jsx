@@ -105,13 +105,15 @@ function Connection({ connection, locked, pending, failureOf, agentSupported, ac
   const stopped = connectionStopped(connection)
   const revoking = pending.includes(`revoke:${connection.id}`)
   const reconnecting = pending.includes(`reconnect:${connection.id}`)
+  // Doubt about a reconnect ends once the connection is no longer stopped.
+  const failure = failureOf(`revoke:${connection.id}`, stopped && `reconnect:${connection.id}`, `agent:${connection.id}`)
   return (
     <div className="settings-item settings-item--icon-row devices-actions">
       {ICON}
       <span className="settings-item__body">
         <span className="settings-item__title" title={connection.label}>{connection.label}</span>
         <span className="settings-item__sub settings-item__sub--wrap">{connectionLine(connection)}</span>
-        <ActionFailure place="row" message={failureOf(`revoke:${connection.id}`, `reconnect:${connection.id}`, `agent:${connection.id}`)} />
+        <ActionFailure place="row" message={failure} />
       </span>
       <span className="settings-item__trail">
         {agentSupported && connection.status === 'active' && (

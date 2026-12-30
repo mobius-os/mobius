@@ -10,8 +10,9 @@ import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 
-/** The action keys of stopping each command `host` is running. */
-export const stopKeys = host => (host.active_commands || []).map(command => `stop:${command.id}`)
+/** The action keys of stopping each command `host` is running. One already
+    stopping got its request, so a lost answer to it no longer matters. */
+export const stopKeys = host => (host.active_commands || []).filter(command => command.state !== 'canceling').map(command => `stop:${command.id}`)
 
 function RunningCommand({ command, tail, stopping, failure, locked, onStop }) {
   const stoppingNow = command.state === 'canceling' || stopping
@@ -26,7 +27,7 @@ function RunningCommand({ command, tail, stopping, failure, locked, onStop }) {
         </div>
         <button type="button" className={BUTTON} onClick={onStop} disabled={locked || stoppingNow}>Stop</button>
       </div>
-      <ActionFailure place="details" message={failure} />
+      <ActionFailure place="details" message={command.state !== 'canceling' && failure} />
       {tail && <pre className="devices-output" aria-label="Latest output">{tail}</pre>}
     </div>
   )

@@ -109,7 +109,7 @@ export function runnerUpdateFeedback(host, result, stale = false) {
   if (result.outcome === 'lost') {
     return currentRunner
       ? feedback('success', 'Runner updated and reconnected. The installer’s final report wasn’t received.')
-      : feedback('waiting', 'The update’s final result wasn’t reported, and the updated runner hasn’t reconnected yet. Check the device before retrying.')
+      : feedback('waiting', 'The update’s result wasn’t reported, and this device doesn’t show an up-to-date runner yet. Check the device before trying again.')
   }
   if (result.exitCode !== 0) return feedback('error', `Update command failed (exit ${result.exitCode}). Try again.`)
   if (currentRunner && (result.outcome === 'completed' || !result.outcome)) return feedback('success', 'Runner updated and reconnected.')
