@@ -9028,6 +9028,55 @@ def test_an_approval_ended_while_sending_stops_the_next_public_write(tmp_path, m
   assert phases[-1:] == {"the reads": [], "the pre-push checks": ["armed"], "the push": ["branch_published"]}[ends_during]
 
 
+def test_an_approval_ended_during_the_reads_creates_no_fork(tmp_path, monkeypatch):
+  from app.routes.github import _submit_prepared_pr
+
+  record, diff_path, _branch, head = _existing_fork_submission(tmp_path, monkeypatch)
+  monkeypatch.setattr("app.github_contribution_git._has_upstream_push_permission", lambda *_args: False)
+  monkeypatch.setattr("app.github_contributions._ensure_owner_fork_remote",
+                      lambda *_args: pytest.fail("the approval had ended"))
+  monkeypatch.setattr("app.github_contribution_git._authoritative_upstream_branch_sha", lambda *_a, **_k: head)
+  monkeypatch.setattr("app.github_contributions._confirm_existing_pr_update",
+                      lambda *_a, **_k: ("https://github.com/mobius-os/app-demo/pull/58", "draft"))
+  asked = []
+
+  def before_write():
+    asked.append(True)
+    if len(asked) > 1:  # it stood when the send began
+      raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+
+  with pytest.raises(ContributionSubmitError) as refused:
+    _submit_prepared_pr(
+      record, diff_path, before_write=before_write, expected_existing_pr_number=58,
+      expected_existing_head_repository="octocat/app-demo", expected_existing_head_sha=head,
+    )
+  assert refused.value.code == "set_card_ended" and len(asked) == 2
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_an_approval_ended_after_the_pull_request_opened_leaves_its_labels_off(tmp_path, monkeypatch, ended):
+  """The pull request is open either way, so the send succeeds and says why the labels are missing."""
+  from app import github_contribution_git as git_ops
+
+  writes = []
+
+  def gh(_repo, *args, **_kwargs):
+    if "POST" in args:
+      writes.append(args)
+    return _cp("bug\n")
+
+  def before_write():
+    if ended:
+      raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+
+  monkeypatch.setattr(git_ops, "_gh", gh)
+  patch = github_contributions._apply_reviewed_pr_labels(tmp_path, "octocat/app-demo", 74, ["bug"], before_write)
+  assert len(writes) == (0 if ended else 1)
+  assert patch["last_submit_labels_applied"] == ([] if ended else ["bug"])
+  if ended:
+    assert patch["last_submit_labels_note"] == "The pull request is open without its labels. The owner pressed Stop."
+
+
 def _reviewed_metadata_update() -> dict:
   repo_path = (
     Path(get_settings().data_dir) / "contrib" / "metadata-update" / "worktree"
