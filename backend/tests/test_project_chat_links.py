@@ -60,6 +60,27 @@ def test_linked_chat_becomes_a_project_chat_with_project_context(client, auth, d
   assert env["PROJECT_ID"] == project["id"]
 
 
+def test_a_chat_filed_under_a_saved_copy_awaiting_review_starts_fresh(client, auth, db):
+  """A saved copy's instructions are withheld until the owner reviews them,
+  and a chat's provider history may hold them from before the hold."""
+  from app import models
+  from app.session_links import record_session_link, resume_retired
+
+  project = _project(client, auth, "Saved")
+  row = db.get(models.Project, project["id"])
+  row.template_snapshot_json = {**(row.template_snapshot_json or {}), "source_copy": {"name": "Saved"}}
+  chat_id = _chat(client, auth)["id"]
+  chat = db.get(models.Chat, chat_id)
+  chat.provider, chat.session_id = "claude", "earlier-session"
+  db.commit()
+  record_session_link(db, "claude", "earlier-session", chat_id)
+
+  linked = client.put(f"/api/projects/{project['id']}/chats/{chat_id}/link", headers=auth)
+  assert linked.status_code == 200, linked.text
+
+  assert resume_retired(db, "earlier-session")
+
+
 def test_linking_moves_a_chat_between_projects(client, auth):
   first, second = _project(client, auth, "First"), _project(client, auth, "Second")
   chat = _chat(client, auth)

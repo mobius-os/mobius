@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import ModuleType, SimpleNamespace
 
 import httpx
@@ -468,8 +468,23 @@ async def test_rate_limited_claude_read_is_refused_without_immediate_retry(
   assert refused.value.retry_after is None
 
 
-def _scripted_claude_reads(monkeypatch, provider_usage, tmp_path, refusals):
-  """A ready read, then ``refusals`` in order, on a controllable clock."""
+def _usage_window(kind, used_percent, resets_at="2099-09-05T03:00:00+00:00"):
+  window_id, label = {
+    "five_hour": ("five_hour", "5-hour"), "weekly": ("seven_day", "Weekly"),
+  }[kind]
+  return {
+    "id": window_id, "kind": kind, "label": label,
+    "used_percent": used_percent, "resets_at": resets_at,
+  }
+
+
+def _scripted_claude_reads(
+  monkeypatch, provider_usage, tmp_path, refusals, *, windows=None,
+):
+  """A ready read, then ``refusals`` in order, on a controllable clock.
+
+  The first read has one 5-hour window unless ``windows`` says otherwise.
+  """
   provider_usage._provider_usage_cache.clear()
   provider_usage._provider_usage_locks.clear()
   clock = [100.0]
@@ -481,10 +496,7 @@ def _scripted_claude_reads(monkeypatch, provider_usage, tmp_path, refusals):
     {
       "state": "ready",
       "plan_label": "Max plan",
-      "windows": [{
-        "id": "seven_day", "kind": "weekly", "label": "Weekly",
-        "used_percent": 24, "resets_at": "2099-09-05T03:00:00+00:00",
-      }],
+      "windows": windows or [_usage_window("five_hour", 24)],
       "credit_balance": None,
     },
     *refusals,
@@ -630,6 +642,100 @@ async def test_usage_refusal_backoff_never_serves_an_expired_reading(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backoff", ["inside", "after"])
+async def test_weekly_figure_outlives_the_stale_bound_while_the_provider_refuses(
+  monkeypatch, tmp_path, backoff,
+):
+  """Long refusals used to blank the weekly figure after ten minutes.
+
+  Only that figure lives on, marked stale; the 5-hour one from the same
+  reading is too old to show.
+  """
+  from app import provider_usage
+
+  retry_after = 3600.0 if backoff == "inside" else None
+  clock, probes, read = _scripted_claude_reads(
+    monkeypatch, provider_usage, tmp_path,
+    [provider_usage.ProviderUsageRefused("claude", retry_after) for _ in range(2)],
+    windows=[_usage_window("five_hour", 80), _usage_window("weekly", 65)],
+  )
+  await read()
+  clock[0] += provider_usage._PROVIDER_USAGE_FRESH_SECONDS
+  recent = await read()
+  assert [w["kind"] for w in recent["windows"]] == ["five_hour", "weekly"]
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS
+
+  for _ in range(2):
+    old = await read()
+    assert old["state"] == "ready" and old["stale"] is True
+    assert [(w["kind"], w["used_percent"]) for w in old["windows"]] == [("weekly", 65)]
+    assert not provider_usage.usage_confirms_allowance(old, None)
+  assert len(probes) == (2 if backoff == "inside" else 3)
+
+
+@pytest.mark.asyncio
+async def test_a_five_hour_reset_during_refusals_keeps_the_weekly_figure(
+  monkeypatch, tmp_path,
+):
+  from app import provider_usage
+
+  # The scripted clock freezes the event loop's own timer, so advance the
+  # wall clock the reset is compared with instead of sleeping.
+  class Clock(datetime):
+    minutes = 0
+
+    @classmethod
+    def now(cls, tz=None):
+      return datetime.now(tz) + timedelta(minutes=cls.minutes)
+
+  monkeypatch.setattr(provider_usage, "datetime", Clock)
+  soon = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+  clock, _probes, read = _scripted_claude_reads(
+    monkeypatch, provider_usage, tmp_path,
+    [provider_usage.ProviderUsageRefused("claude", None)],
+    windows=[_usage_window("five_hour", 80, soon), _usage_window("weekly", 65)],
+  )
+  await read()
+  Clock.minutes = 2
+  clock[0] += provider_usage._PROVIDER_USAGE_FRESH_SECONDS
+  result = await read()
+
+  assert result["stale"] is True
+  assert [w["kind"] for w in result["windows"]] == ["weekly"]
+  assert result["expired_kinds"] == ["five_hour"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resets_at, state", [
+  ("2099-09-05T03:00:00+00:00", "ready"),
+  ("2020-01-01T00:00:00+00:00", "unavailable"),
+  (None, "unavailable"),
+])
+async def test_an_old_weekly_figure_needs_a_known_reset_still_ahead(
+  monkeypatch, tmp_path, resets_at, state,
+):
+  import time
+
+  from app import provider_usage
+
+  path = provider_usage._last_reading_path(str(tmp_path), "claude")
+  path.parent.mkdir(parents=True)
+  path.write_text(json.dumps({
+    "observed_at": time.time() - provider_usage._PROVIDER_USAGE_STALE_SECONDS - 5,
+    "snapshot": {
+      **WEEKLY_READY, "windows": [_usage_window("weekly", 65, resets_at)],
+    },
+  }))
+
+  async def refused(*args):
+    raise provider_usage.ProviderUsageRefused("claude", None)
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", refused)
+  result = await provider_usage.read_provider_usage("claude", str(tmp_path))
+  assert result["state"] == state
+
+
+@pytest.mark.asyncio
 async def test_provider_usage_keeps_recent_success_through_transient_failure(
   monkeypatch, tmp_path,
 ):
@@ -695,6 +801,9 @@ async def test_forced_provider_usage_read_never_falls_back_to_stale_success(
   assert first["state"] == "ready"
   assert forced["state"] == "unavailable"
   assert forced["stale"] is False
+  # The failed check still leaves the older reading for later displays.
+  later = await provider_usage.read_provider_usage("claude", str(tmp_path))
+  assert later["state"] == "ready" and later["stale"] is True
 
 
 @pytest.mark.asyncio
@@ -2697,8 +2806,8 @@ def test_the_last_reading_survives_a_restart_while_the_provider_refuses(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-  "observed_at", [2_000_000_000, "NaN", "Infinity", 10 ** 400],
-  ids=["future", "nan", "infinite", "overflow"],
+  "observed_at", [2_000_000_000, "NaN", "Infinity", "-Infinity", 10 ** 400],
+  ids=["future", "nan", "infinite", "negative-infinite", "overflow"],
 )
 async def test_restart_rejects_a_reading_with_an_invalid_age(
   monkeypatch, tmp_path, observed_at,
@@ -2718,7 +2827,10 @@ async def test_restart_rejects_a_reading_with_an_invalid_age(
   assert result["state"] == "unavailable"
 
 
-def test_a_saved_reading_past_the_stale_bound_is_not_served(monkeypatch, tmp_path):
+@pytest.mark.parametrize("kind, state", [("five_hour", "unavailable"), ("weekly", "ready")])
+def test_only_the_weekly_figure_is_restored_past_the_stale_bound(
+  monkeypatch, tmp_path, kind, state,
+):
   import json
   import time
 
@@ -2730,7 +2842,7 @@ def test_a_saved_reading_past_the_stale_bound_is_not_served(monkeypatch, tmp_pat
   path.parent.mkdir(parents=True)
   path.write_text(json.dumps({
     "observed_at": time.time() - provider_usage._PROVIDER_USAGE_STALE_SECONDS - 5,
-    "snapshot": WEEKLY_READY,
+    "snapshot": {**WEEKLY_READY, "windows": [_usage_window(kind, 42)]},
   }))
 
   async def refused(_provider_id, _data_dir):
@@ -2739,7 +2851,8 @@ def test_a_saved_reading_past_the_stale_bound_is_not_served(monkeypatch, tmp_pat
   monkeypatch.setattr(provider_usage, "_provider_snapshot", refused)
   body = asyncio.run(provider_usage.read_provider_usage("claude", str(tmp_path)))
 
-  assert body["state"] == "unavailable"
+  assert body["state"] == state
+  assert body["stale"] is (state == "ready")
 
 
 @pytest.mark.asyncio

@@ -185,10 +185,12 @@ function hasWindowKind(snapshot, kind) {
 }
 
 // Plan providers gauge the 5-hour window: it usually blocks first. Weekly is
-// gauged only when the provider reports no 5-hour window at all.
+// gauged only when the provider reports no 5-hour window at all, not when an
+// older reading merely dropped its 5-hour figure as out of date.
 function gaugeKind(provider, snapshot) {
   if (provider === 'mobius') return 'api_credits'
-  if (!hasWindowKind(snapshot, 'five_hour') && hasWindowKind(snapshot, 'weekly')) {
+  if (!hasWindowKind(snapshot, 'five_hour') && hasWindowKind(snapshot, 'weekly')
+    && !snapshot.expired_kinds?.includes('five_hour')) {
     return 'weekly'
   }
   return 'five_hour'
