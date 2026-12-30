@@ -69,7 +69,7 @@ import {
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { answerRefusalSheet, paysWithCredits } from '../../lib/creditsPayment.js'
 import { fileExportInk, finishAppFileExport } from '../../lib/appFileExport.js'
-import { closeAppOwnerGrant } from '../../lib/appOwnerGrant.js'
+import { closeAppOwnerGrant, reviewAppOwnerGrant } from '../../lib/appOwnerGrant.js'
 import { finishAppModelControls } from '../../lib/appModelControls.js'
 import OwnerConfirmSheet from './OwnerConfirmSheet.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
@@ -992,6 +992,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   }
   function closeModelControls(result = { ok: true }) {
     finishAppModelControls({ pendingRef: pendingModelControlsRef, setPending: setPendingModelControls, result })
+  }
+  function reviewOwnerGrant() {
+    void reviewAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant })
   }
   function confirmOwnerGrant() {
     return confirmAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant,
@@ -2372,12 +2375,14 @@ const AppCanvas = forwardRef(function AppCanvas({
               // `deviceorientation` events reach the app; unlike camera and
               // location they carry no shell-owned permission grant. `web-share *`
               // lets an app open the device share sheet from a tap; the browser
-              // still requires that user gesture and shows its own sheet. Pointer
+              // still requires that user gesture and shows its own sheet.
+              // `screen-wake-lock *` lets a visible app keep the screen on (a
+              // recipe, a spoken conversation); hiding it ends that. Pointer
               // lock is a sandbox flag in the frame's response CSP (backend
               // `app_frame_csp`), not a feature. `ownerOpened`: the press that
               // opened this frame was the owner asking for it, so it may start
               // its sound without a second tap inside.
-              allow={`clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *${ownerOpened ? '; autoplay *' : ''}`}
+              allow={`clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; screen-wake-lock *; web-share *${ownerOpened ? '; autoplay *' : ''}`}
               allowFullScreen
               onLoad={() => handleFrameLoad(v)}
             />
@@ -2399,7 +2404,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       )}
       {pendingOwnerGrant && visible && (
         <OwnerConfirmSheet appName={appName} themeColor={themeColor} request={pendingOwnerGrant}
-          onCancel={cancelOwnerGrant} onConfirm={confirmOwnerGrant} />
+          onCancel={cancelOwnerGrant} onConfirm={confirmOwnerGrant} onChanged={reviewOwnerGrant} />
       )}
       {pendingOwnerAnswer && visible && !pendingFileExport && !pendingOwnerGrant && (
         <Suspense fallback={null}>

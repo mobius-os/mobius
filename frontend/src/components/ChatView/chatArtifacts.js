@@ -1,9 +1,31 @@
-/* Chat-scoped projection of records owned by the installed Pages app (slug `artifacts`). */
+/* Chat-scoped projection of the items installed apps keep in their own
+   storage and declare as `contributes.creations` (app_contributions.py). */
 
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { itemDisplayName } from '../../lib/itemDisplayName.js'
 
 const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const FOLDER_RE = /^[A-Za-z0-9_-]{1,64}$/
+const INTENT_KIND_RE = /^[a-z][a-z0-9-]{0,31}$/
+
+// The apps whose creations a chat's menu lists, as { id, records, open }.
+// The server already dropped a declaration it does not know or the owner has
+// not accepted; the shapes are checked again because they become a URL.
+export function creationAppsFrom(apps) {
+  const found = []
+  for (const app of Array.isArray(apps) ? apps : []) {
+    const creations = app?.contributes?.creations
+    const id = appId(app)
+    if (!creations || id === null || app.deleted_at) continue
+    if (!FOLDER_RE.test(creations.records || '') || !INTENT_KIND_RE.test(creations.open || '')) continue
+    found.push({ id, records: creations.records, open: creations.open })
+  }
+  return found
+}
+
+export function creationAppsKey(creationApps) {
+  return (creationApps || []).map(app => `${app.id}:${app.records}:${app.open}`).join(',')
+}
 
 function recordFromEntry(entry) {
   const content = entry?.content
@@ -113,7 +135,7 @@ export function chatArtifactPickerItems(builtApps, artifacts) {
   }))
   const documentItems = (Array.isArray(artifacts) ? artifacts : []).map(artifact => ({
     ...artifact,
-    key: `artifact:${artifact.id}`,
+    key: `artifact:${artifact.appId}:${artifact.id}`,
     kind: 'artifact',
     title: String(artifact.title || 'Untitled artifact'),
   }))
@@ -121,21 +143,14 @@ export function chatArtifactPickerItems(builtApps, artifacts) {
     .sort((left, right) => timestamp(right.touchedAt) - timestamp(left.touchedAt))
 }
 
-export async function loadChatArtifacts(
-  appId,
-  chatId,
-  { signal, request, relatedApps = [] } = {},
-) {
-  if (typeof request !== 'function') {
-    throw new Error('Artifact loading requires a request function.')
-  }
+async function loadAppCreations(app, chatId, { signal, request, relatedApps }) {
   const records = []
   let cursor = null
   do {
     const params = new URLSearchParams({ limit: '500', include_content: 'true' })
     if (cursor) params.set('cursor', cursor)
     const response = await request(
-      `/storage/apps-list/${encodeURIComponent(appId)}/artifacts/?${params}`,
+      `/storage/apps-list/${encodeURIComponent(app.id)}/${encodeURIComponent(app.records)}/?${params}`,
       { signal },
     )
     if (!response.ok) throw new Error(`Artifacts request failed (${response.status})`)
@@ -147,4 +162,23 @@ export async function loadChatArtifacts(
     cursor = page?.next_cursor || null
   } while (cursor)
   return artifactsTouchedByChat(records, chatId, relatedApps)
+    .map(item => ({ ...item, appId: app.id, intent: `${app.open}:${item.id}` }))
+}
+
+export async function loadChatArtifacts(
+  creationApps,
+  chatId,
+  { signal, request, relatedApps = [] } = {},
+) {
+  if (typeof request !== 'function') {
+    throw new Error('Artifact loading requires a request function.')
+  }
+  const perApp = await Promise.allSettled((creationApps || []).map(app => (
+    loadAppCreations(app, chatId, { signal, request, relatedApps })
+  )))
+  // One app that cannot be read must not hide the others' items.
+  const loaded = perApp.filter(result => result.status === 'fulfilled')
+  if (perApp.length && !loaded.length) throw perApp[0].reason
+  return loaded.flatMap(result => result.value)
+    .sort((left, right) => timestamp(right.touchedAt) - timestamp(left.touchedAt))
 }

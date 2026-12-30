@@ -56,6 +56,12 @@ _MAX_RECORDS = 1000
 _MAX_PEOPLE = 200
 
 
+def default_repository_name(app_slug: str) -> str:
+  """The private repository a first share creates when no name is given: ``mobius-<slug>``."""
+  slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(app_slug or "")).strip("-.") or "app"
+  return f"mobius-{slug}"[:100].lower()
+
+
 class PrivateShareStateError(RuntimeError):
   """A saved share or received record is unreadable or invalid."""
 

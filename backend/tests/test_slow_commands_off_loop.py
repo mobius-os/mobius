@@ -17,7 +17,7 @@ from app.github_contribution_contract import SUBMIT_TIMEOUT_SECONDS
 _APP = Path(__file__).resolve().parents[1] / "app"
 
 _SLOW = {
-  ("github_contribution_git", "_run_cmd"),  # every gh and contribution Git command
+  ("server_git", "_run_cmd"),  # every gh and server-run Git command
   ("platform_update", "_git"),
   ("app_git", "_spooled_git_tree"),  # reads a whole source tree
   ("project_builders", "_copy_project_sources"),

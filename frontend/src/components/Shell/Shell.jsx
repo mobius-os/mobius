@@ -73,7 +73,7 @@ import {
   settingsQueries,
   WaitingPaymentsPushedContext,
 } from '../../hooks/queries.js'
-import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopies.js'
+import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopyLink.js'
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
@@ -81,7 +81,8 @@ import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
-import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectLive.js'
+import { RECEIVED_CHATS_KEY, receivedChatRows, receivedChatsQuery, receivedChatTitle } from '../../lib/receivedChats.js'
+import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectRefresh.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
@@ -94,6 +95,7 @@ import {
   isImmersiveActive,
 } from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
+import { creationAppsFrom, creationAppsKey } from '../ChatView/chatArtifacts.js'
 import {
   invalidateChatActivityForSystemEvent,
 } from '../ChatView/chatActivityQueries.js'
@@ -315,6 +317,7 @@ const ArtifactWorkspace = lazy(() => import('../Projects/ArtifactWorkspace.jsx')
 // A project that lives on another Möbius, its results and its chats.
 const RemoteProject = lazy(() => import('../Projects/RemoteProject.jsx'))
 const RemoteArtifact = lazy(() => import('../Projects/RemoteProject.jsx').then(module => ({ default: module.RemoteArtifact })))
+const ReceivedChatPane = lazy(() => import('../ChatShare/ReceivedChatPane.jsx'))
 const RemoteProjectChat = lazy(() => import('../Projects/RemoteProject.jsx').then(module => ({ default: module.RemoteProjectChat })))
 const ProjectCopyImport = lazy(() => import('../Projects/ProjectCopyImport.jsx'))
 
@@ -863,7 +866,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   useEffect(() => {
     for (const app of apps) migrateLegacyAppFrameStorage(app.id, app.slug)
   }, [apps])
-  const artifactsAppId = apps.find(app => app.slug === 'pages')?.id ?? null
+  // Apps that list their creations in a chat's menu. Keyed by declaration so
+  // an apps refetch does not hand every chat pane a new array.
+  const creationAppsSignature = creationAppsKey(creationAppsFrom(apps))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const creationApps = useMemo(() => creationAppsFrom(apps), [creationAppsSignature])
   const projects = projectsQuery.data ?? EMPTY_LIST
   const projectTemplates = projectTemplatesQuery.data ?? EMPTY_LIST
   const chats = chatsQuery.data ?? EMPTY_LIST
@@ -1738,6 +1745,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     })
     return titles
   }, [remoteChatProjectIds])
+  // Chats other people shared with the owner, for the sidebar's lists and their
+  // own tabs' names. Someone in the owner's shared browser can't open them.
+  const receivedChats = useQuery({ ...receivedChatsQuery, enabled: !isSharedBrowserAccess })
+  const receivedRows = useMemo(() => receivedChatRows(receivedChats.data), [receivedChats.data])
+  const receivedRowByRef = useMemo(() => new Map(receivedRows.map(row => [row.id, row])), [receivedRows])
   const remoteChatTitles = useQueries({
     queries: remoteChatProjectIds.map(guestChatsQuery),
     combine: combineRemoteChatTitles,
@@ -1787,6 +1799,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     if (tab.kind === 'remote-chat') {
       const parsed = tabModel.parseRemoteChatTabId(tab.id)
+      if (parsed?.inviteId) return receivedRowByRef.get(tab.id)?.name || receivedChatTitle(null)
       return projectChatTabLabel({
         title: remoteChatTitles.get(tab.id),
         projectName: remoteProjectById.get(parsed?.projectId)?.project_name,
@@ -1802,7 +1815,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return resultDisplayName(projectById.get(parsed.projectId), artifact)
     }
     return appById.get(tab.id)?.name || 'App'
-  }, [chatById, appById, projectById, projectArtifactByRef, projectChatLookup, sourceAppByWorkspaceId, remoteProjectById, remoteChatTitles])
+  }, [chatById, appById, projectById, projectArtifactByRef, projectChatLookup, sourceAppByWorkspaceId, remoteProjectById, remoteChatTitles, receivedRowByRef])
 
   // What an artifact tab's icon is drawn from: its result and its project's type.
   const resultForTab = useCallback(tab => (tab.kind === 'artifact' ? {
@@ -1853,11 +1866,24 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     })
   }
 
-  function closeRemoteChat(projectId, chatId) {
-    const tab = tabModel.remoteChatTab(projectId, chatId)
+  function closeRemoteChat(ref) {
+    const tab = tabModel.makeTab('remote-chat', ref)
     tombstoneRoute(tab.kind, tab.id)
     dispatchWorkspace({ type: 'CLOSE_TAB', tabKey: tabModel.tabKey(tab), reason: 'deleted' })
   }
+
+  // A chat shared with the owner that she left, here or on another device,
+  // leaves her list, and its tab goes with it. Only a list read since this page
+  // opened counts: a saved one may be older than the chat.
+  const receivedLiveFetched = receivedChats.isSuccess && receivedChats.isFetchedAfterMount
+  useEffect(() => {
+    if (!receivedLiveFetched) return
+    for (const ref of renderedRemoteChatIds) {
+      if (tabModel.parseRemoteChatTabId(ref)?.inviteId && !receivedRowByRef.has(ref)) closeRemoteChat(ref)
+    }
+  // closeRemoteChat reads nothing that changes; listing it would re-run on every render.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [receivedLiveFetched, receivedRowByRef, renderedRemoteChatIds])
 
   // Make a chat one of its project's own: label it for the project, and close
   // any shell tab still showing it so the chat has exactly one mounted view.
@@ -2163,6 +2189,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const response = await api.projects.importSource({
       kind: source.kind,
       source_id: String(source.id),
+      ...(source.kind === 'artifact' ? { catalog_app_id: Number(source.catalog_app_id) } : {}),
       recovery_request_id: crypto.randomUUID(),
     })
     const project = await jsonOrThrow(response, 'Project import failed:')
@@ -2175,7 +2202,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     queryClient.setQueryData(projectQueries.keys.importSources, current => current && ({
       ...current,
       apps: current.apps?.filter(row => source.kind !== 'app' || String(row.id) !== String(source.id)),
-      artifacts: current.artifacts?.filter(row => source.kind !== 'artifact' || String(row.id) !== String(source.id)),
+      artifacts: current.artifacts?.filter(row => source.kind !== 'artifact'
+        || String(row.id) !== String(source.id)
+        || String(row.catalog_app_id) !== String(source.catalog_app_id)),
     }))
     void projectQueries.importSources.invalidate(queryClient)
     openProject(project)
@@ -2389,6 +2418,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     closeDrawer,
     openDrawer,
   ])
+  // The list the sidebar is asked to show. A fresh object asks again.
+  const [drawerListRequest, setDrawerListRequest] = useState(null)
+  // Open the sidebar on its Shared list, for a notice about an invitation
+  // waiting there. A project in front takes the sidebar's place on a wide
+  // screen, so it steps back to Projects first.
+  const openSharedChatsRef = useRef(null)
+  openSharedChatsRef.current = () => {
+    if (projectFocus) navTo('projects')
+    setDrawerListRequest({ tab: 'shared' })
+    if (!(persistentDrawer ? desktopSidebarOpen : drawerOpen)) handleToggleNavigation()
+  }
+  useEffect(() => {
+    if (bootRouteApplied && deepLink?.drawer === 'shared') openSharedChatsRef.current()
+  }, [bootRouteApplied])
   useWorkspaceDrag({
     contentElRef,
     sceneInputsRef,
@@ -3173,6 +3216,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (target?.view === 'projects') {
       navToRef.current('projects')
+    } else if (target?.view === 'shared-chats') {
+      openSharedChatsRef.current()
     }
   }, [openAppWithIntent, openProjectTarget, openSettingsSection, requestComposer])
 
@@ -3567,6 +3612,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
     } else if (ev.type === 'project_invites_changed') {
       void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
+    } else if (ev.type === 'chat_invites_changed') {
+      void queryClient.invalidateQueries({ queryKey: RECEIVED_CHATS_KEY })
     } else if (ev.type === 'project_file_changed') {
       const projectId = ev.projectId == null ? null : String(ev.projectId)
       if (projectId) {
@@ -5083,7 +5130,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     // invitation removed here) closes its tabs, like a deleted project's.
     for (const ref of renderedRemoteChatIds) {
       const parsed = tabModel.parseRemoteChatTabId(ref)
-      if (parsed) missing.add(String(parsed.projectId))
+      if (parsed?.projectId) missing.add(String(parsed.projectId))
     }
     for (const id of [...missing]) {
       if (projectById.has(id) || parseAppSourceProjectId(id)) missing.delete(id)
@@ -5274,7 +5321,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           projectId={projectId}
           onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
-          artifactsAppId={artifactsAppId}
+          creationApps={creationApps}
           runtimeActive={active}
           keepTranscriptPainted={false}
           focusedPresentation={false}
@@ -5496,6 +5543,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
       <Drawer
         open={navigationOpen}
+        listRequest={drawerListRequest}
         onInternalNav={handleChatInternalNav}
         persistent={persistentDrawer}
         width={desktopSidebarWidth}
@@ -5518,7 +5566,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         onRetryChats={() => chatsQuery.refetch()}
         activeChatId={activeChatId}
         onChat={selectChat}
-        onApp={(id) => navTo('canvas', { appId: id })}
+        receivedChats={receivedRows}
+        activeRemoteChatRef={activeRemoteChatRef}
+        onReceivedChat={inviteId => navTo('remote-chat', { inviteId })}
+        onApp={(id, { intent } = {}) => {
+          if (intent) void openAppWithIntent(id, intent)
+          else navTo('canvas', { appId: id })
+        }}
         onAddSourceToProjects={addSourceToProjects}
         onNewChat={startUserChat}
         onDeleteChat={deleteChat}
@@ -5842,6 +5896,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               // actually interactive; browser contracts must not accidentally
               // target a retained hidden world or an in-flight handoff layer.
               data-chat-surface={surfaceVisible && role === 'active' ? 'painted' : undefined}
+              // Dims this chat's foot while another pane is selected (workspace.css).
+              data-pane-unselected={paned && layoutPaneId !== workspace.focusedPaneId ? '' : undefined}
               className={paned
                 ? `shell__view shell__view--paned shell__chat-view${handoffClass}`
                 : `shell__view shell__chat-view ${fullBleed ? 'shell__view--active' : ''}${handoffClass}`}
@@ -5880,7 +5936,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNewChatRetry={retryDraftFirstNewChat}
                 onNewChatCommand={handleNewChatCommand}
                 onBranchChat={handleBranchChat}
-                artifactsAppId={artifactsAppId}
+                creationApps={creationApps}
                 // Runtime activity and painting are independent during a handoff:
                 // staging owns the work while held remains the visual cover.
                 runtimeActive={surfaceVisible && chatPanesVisible && role !== 'held'}
@@ -6260,8 +6316,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             </div>
           )
         })}
-        {/* One embedded chat per open remote project chat tab, positioned like
-            the surfaces above. The chat lives on the project's own Möbius. */}
+        {/* One embedded chat per open tab of a chat that lives on another
+            Möbius (shared with the owner, or a remote project's), positioned
+            like the surfaces above. */}
         {renderedRemoteChatIds.map((ref) => {
           const parsed = tabModel.parseRemoteChatTabId(ref)
           if (!parsed) return null
@@ -6299,17 +6356,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             >
               <PaneHostProvider hostRef={paneHostRef('remote-chat', key)}>
               <LazySurface
-                label="remote-project-chat"
+                label="remote-chat"
                 recoveryKey={key}
                 onPending={visible ? holdLaunchCover : undefined}
               >
-                <RemoteProjectChat
+                {parsed.inviteId ? (
+                  <ReceivedChatPane invite={receivedRowByRef.get(ref)?.invite || null} listFailed={receivedChats.isError} />
+                ) : <RemoteProjectChat
                   projectId={parsed.projectId}
                   projectName={remoteProjectById.get(parsed.projectId)?.project_name}
                   chatId={parsed.chatId}
                   onOpenProject={() => navTo('project', { projectId: parsed.projectId })}
-                  onClose={() => closeRemoteChat(parsed.projectId, parsed.chatId)}
-                />
+                  onClose={() => closeRemoteChat(ref)}
+                />}
               </LazySurface>
               </PaneHostProvider>
             </div>
@@ -6362,6 +6421,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
                 onStartChat={draft => { void newChat({ draft, forceNew: true }) }}
+                onOpenApp={appId => navTo('canvas', { appId })}
                 focusTarget={settingsFocusTarget}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}

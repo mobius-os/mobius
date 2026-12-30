@@ -180,7 +180,9 @@ def test_no_limit_rule_exceeds_the_global_ceiling():
 
 # --- the table matches the app, in both directions ---------------------------
 
-_HIDDEN_FROM_OPENAPI = {r"^/api/model-relay/"}
+# The shared-chat relay's upload is one suffix of its catch-all ``{path}``
+# route, which OpenAPI shows only as ``/api/chat-invites/x1/x1/x1``.
+_HIDDEN_FROM_OPENAPI = {r"^/api/model-relay/", r"^/api/chat-invites/[^/]+/[^/]+/chats/[^/]+/uploads$"}
 
 
 def _concrete(path: str) -> str:

@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from slowapi import Limiter
 from sqlalchemy.orm import Session
 
-from app import contribution_config, contribution_runtime, fs_locks, settled
+from app import contribution_config, contribution_runtime, fs_locks, owner_grants, settled
 from app.config import get_settings
 from app.contribution_broker import (
   CONTRIBUTION_PREFIX,
@@ -46,8 +46,6 @@ from app.github_contribution_git import (
   _assert_coauthor_trailer,
   _assert_fresh,
   _assert_merges_with_upstream,
-  _git_env,
-  _scratch_home,
   _validate_branch,
   _validate_repo_slug,
 )
@@ -65,6 +63,7 @@ from app.github_contributions import (
   confirmed_publication_records,
 )
 from app.net_utils import rate_limit_client
+from app.server_git import _git_env, _scratch_home
 from app.storage_io import atomic_write
 
 
@@ -72,6 +71,9 @@ router = APIRouter(prefix="/api/contribution-relay", tags=["contribution-relay"]
 _limiter = Limiter(key_func=rate_limit_client)
 log = logging.getLogger(__name__)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+RELAY_FRESH_REFUSED = (
+  "Möbius no longer sends changes from its own account, because you can't confirm that in Möbius. "
+  "Ask the agent to prepare it as a pull request from your own GitHub account. Nothing was sent.")
 _CONTRIBUTION_ID = re.compile(r"^ctr_[0-9a-f]{32}$")
 _RELAY_TERMINAL_FAILURES = {"error", "failed", "rejected"}
 _RELAY_TERMINAL_CLOSED = {"closed", "merged", "withdrawn"}
@@ -1692,7 +1694,7 @@ async def submit_through_mobius(
     # A fresh claim and a resumed one both publish only the proposal the owner
     # confirmed. A resume keeps its own attempt witness for the retry itself.
     _assert_publication_approval(
-      app_id=app_id, records=[current], expected=confirmed, stack=False,
+      app_id=app_id, records=[current], expected=confirmed,
       phase_actions=frozenset({"pr"}), submitter=body.submitter,
     )
     try:
@@ -1720,6 +1722,11 @@ async def submit_through_mobius(
       )
     )
     if not resuming_relay_claim:
+      # No sheet or card asks the owner to confirm a send from Möbius's own
+      # account, so only the owner's session starts one. A signed earlier claim
+      # was confirmed when it began, and still finishes.
+      if not owner_grants.is_owner_hands(principal):
+        raise HTTPException(403, {"code": "owner_grant_required", "message": RELAY_FRESH_REFUSED})
       try:
         _reviewed_public_metadata(current)
       except ContributionSubmitError as exc:

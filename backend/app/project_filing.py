@@ -463,12 +463,18 @@ def _chats_readable_from(db, project: models.Project) -> int | None:
   while they may not.
 
   Not in a shared project: there a chat may be private to one person, and
-  only what an agent saved on purpose may reach everyone. Once it is private
+  only what an agent saved on purpose may reach everyone. Nor while an
+  invitation is open: whoever accepts it reads the notes. Once it is private
   and trusted again, only what came after that counts. Nor while files from
   outside await the owner's review."""
   from app import project_agent_access
   state = project_knowledge.load_state(Path(get_settings().data_dir), project.id)
-  if project_agent_access.is_confined(db, project) or project_knowledge.review_pending(project, state):
+  invited = db.query(models.ProjectInvite.id).filter(
+    models.ProjectInvite.project_id == project.id,
+    models.ProjectInvite.revoked_at.is_(None), models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.expires_at > now_naive_utc(),
+  ).first()
+  if invited or project_agent_access.is_confined(db, project) or project_knowledge.review_pending(project, state):
     return None
   return 0 if project.trusted_at is None else _ms(project.trusted_at)
 
@@ -496,8 +502,9 @@ def _messages(
   """What the owner wrote in the project's chats after ``since``, their
   answers to agents' questions included, oldest first, ``most`` of them at
   most, and how far that reads. Never a member's chat, which stays when the
-  project was shared. What looks like a key is taken out."""
-  from app import project_guest_chats
+  project was shared, nor what a guest wrote in the owner's chat before it
+  was moved here. What looks like a key is taken out."""
+  from app import chat_authors, project_guest_chats
   from app.chat_log_redaction import scrub_secrets
   from app.chat_message_content import strip_upload_augmentation
   message, chat = models.ChatMessage, models.Chat
@@ -511,6 +518,8 @@ def _messages(
   for (body,) in bodies:
     at, text = body.get("ts"), body.get("content")
     if not isinstance(at, int) or at <= since or not isinstance(text, str):
+      continue
+    if chat_authors.is_guest(body):
       continue
     text = scrub_secrets(strip_upload_augmentation(text)).strip()
     if not text:
@@ -646,9 +655,11 @@ def _tonight(now: datetime, zone: ZoneInfo) -> datetime:
 
 def due(now: datetime) -> list[str]:
   """Projects not filed yet tonight whose last time failed, or that have had
-  something new since: a saved fact, or a chat that was used."""
+  something new since: a saved fact, a chat that was used, or an invitation
+  that ended unused, for its chats were held back while it was open."""
   project, filing = models.Project, models.ProjectFiling
-  fact, chat = models.ProjectFact, models.Chat
+  fact, chat, invite = models.ProjectFact, models.Chat, models.ProjectInvite
+  invite_ended = func.coalesce(invite.revoked_at, invite.expires_at)
   with SessionLocal() as db:
     tonight = _tonight(now, _owner_zone(db))
     before = func.coalesce(filing.tried_at, tonight - FIRST_LOOK_BACK)
@@ -661,6 +672,10 @@ def due(now: datetime) -> list[str]:
       | exists().where(
         chat.project_id == project.id, chat.deleted_at.is_(None),
         chat.created_at <= tonight, chat.updated_at > before,
+      )
+      | exists().where(
+        invite.project_id == project.id, invite.consumed_at.is_(None),
+        invite_ended > before, invite_ended <= tonight,
       ),
     )]
 

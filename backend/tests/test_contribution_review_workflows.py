@@ -24,7 +24,7 @@ CAPABILITIES = {"post_review": True, "post_review_merge": True, "propose_verdict
                 "push_approval": True, "comment_verdict": True, "agent_submits_verdict": True,
                 "mark_ready_now": True, "back_to_draft_now": True, "close_now": True,
                 "request_review_now": True, "request_rereview_now": True, "ask_approval_now": True,
-                "pr_machine": True, "owner_confirm": True, "post_findings_now": True,
+                "pr_machine": True, "owner_confirm": True, "publish_confirm": True, "post_findings_now": True,
                 "follow_after_send": True, "follow_ask_mode": True, "autopilot_choices": True}
 
 def takeover(setup, monkeypatch):
@@ -458,6 +458,66 @@ def test_independent_review_must_match_frozen_child_prompt(setup, monkeypatch):
   assert asyncio.run(routes.independent_review(1, row.id, body, db, reviewer))["independent_receipt_id"] == receipt_id
   monkeypatch.setattr(domain, "perform_merge", lambda *a: {"merged": True, "sha": "landed"})
   assert report(setup, tests_passed=True, reviewed_base_sha=BASE, independent_receipt_id=receipt_id)["run"]["state"] == "complete"
+
+
+def test_a_private_review_keeps_the_independent_receipt_it_accepted(setup):
+  """A cited owner message in the review's chat later matches the run's all-clear by this receipt id."""
+  db, row, principal = setup
+  row.mode = "review"
+  row.options_json = {"provider": "codex", "model": "gpt-5", "reasoning_effort": "xhigh",
+                      "review_prompt": "Review completely"}
+  chat = db.get(models.Chat, row.chat_id)
+  chat.provider = "codex"
+  chat.agent_settings_json = {"model": "gpt-5", "effort": "xhigh"}
+  db.commit()
+  child_chat = create_chat(id="independent-child", title="Independent")
+  db.add(child_chat)
+  db.add(models.ChatRun(id="child-review-run", chat_id=child_chat.id, status="running"))
+  child = models.Delegation(id="independent", parent_chat_id=row.chat_id, parent_root_run_id=principal.run_id,
+    task_key="independent-review", child_chat_id=child_chat.id, provider="codex", model="gpt-5", effort="xhigh",
+    scope="write", cwd="/tmp", prompt_sha256=hashlib.sha256(domain.independent_brief(row, row.targets_json[0]).encode()).hexdigest())
+  db.add(child)
+  db.commit()
+  register_reviewer(db, row, child, row.targets_json[0])
+  reviewer = Principal(owner=principal.owner, app_id=None, chat_id=child_chat.id, run_id="child-review-run", delegation_id=child.id)
+  body = routes.ReviewOutcome(**ITEM, state="all_clear", summary="Full diff clear", scope=sorted(routes.SCOPE), tests="Passed", tests_passed=True, reviewed_base_sha=BASE)
+  receipt_id = asyncio.run(routes.independent_review(1, row.id, body, db, reviewer))["independent_receipt_id"]
+  report(setup, tests_passed=True, reviewed_base_sha=BASE, independent_receipt_id=receipt_id)
+  db.refresh(row)
+  item = row.outcomes_json[domain.key(ITEM)]
+  assert item["state"] == "all_clear" and item["independent_receipt_id"] == receipt_id
+  assert routes._all_clear_receipt(item, TARGET)["id"] == receipt_id
+  assert '"independent_receipt_id"' in domain.brief(row)
+
+
+@pytest.mark.parametrize("posted", [False, True])
+def test_a_finished_review_can_still_name_its_independent_receipt(setup, posted):
+  """One that reported all clear without the id, or before a newer receipt, is not stuck: only the id changes."""
+  db, row, _ = setup
+  row.mode = "review"
+  row.options_json = {"provider": "codex", "model": "gpt-5", "reasoning_effort": "xhigh", "post_review": posted}
+  chat = db.get(models.Chat, row.chat_id)
+  chat.provider = "codex"
+  chat.agent_settings_json = {"model": "gpt-5", "effort": "xhigh"}
+  receipts = [{"id": name, "delegation_id": "child", "state": "all_clear", "tests_passed": True,
+               "head_sha": TARGET["head_sha"], "base_sha": TARGET["base_sha"]} for name in ("first", "second")]
+  item_key = domain.key(ITEM)
+  saved = {"state": "all_clear", "summary": "Full diff reviewed", "scope": sorted(routes.SCOPE),
+           "tests": "Focused tests passed", "tests_passed": True, "reviewed_base_sha": BASE,
+           "head_sha": ITEM["head_sha"], "independent_reviews": receipts,
+           **({"public_review": {"state": "posted"}} if posted else {})}
+  row.outcomes_json = {item_key: saved}
+  db.commit()
+
+  def again(receipt_id):
+    report(setup, tests_passed=True, reviewed_base_sha=BASE, independent_receipt_id=receipt_id, publish=posted)
+    db.refresh(row)
+    return row.outcomes_json[item_key]
+
+  assert again(None) == again("not-this-review's") == saved
+  assert again("first") == {**saved, "independent_receipt_id": "first"}
+  assert again("second") == {**saved, "independent_receipt_id": "second"}
+  assert routes._all_clear_receipt(again(None), TARGET)["id"] == "second"
 
 
 

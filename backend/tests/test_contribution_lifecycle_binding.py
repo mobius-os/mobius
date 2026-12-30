@@ -277,9 +277,10 @@ def test_engine_mode_never_loses_a_write_that_records_what_already_happened(engi
 
 
 def test_engine_mode_keeps_the_legacy_landing_word(engine_mode):
-  before = {"id": "r1", "type": "pr", "status": "open", "number": 7}
-  after = {**before, "status": "landing"}
-  record = lifecycle.stamp(before, after, moves.land_started(), engine_mode.path, NOW)
+  """A record the retired stack-landing route left `landing` keeps that word when written again."""
+  before = {"id": "r1", "type": "pr", "status": "landing", "number": 7}
+  after = {**before, "updated_at": "later"}
+  record = lifecycle.stamp(before, after, Move("refreshed"), engine_mode.path, NOW)
   assert record["status"] == "landing" and _states(record)["publication"] == "OPEN"
 
 
@@ -366,7 +367,7 @@ STATUSES = ("prepared", "submitting", "draft", "open", "merged", "closed", "aban
 
 def _every_reader_and_move(before: dict, after: dict) -> list:
   return [
-    lambda: moves.claim(before), lambda: moves.claim(before, "claim_stack"), lambda: moves.resume_restored(before),
+    lambda: moves.claim(before), lambda: moves.resume_restored(before),
     lambda: moves.resume_released(before), lambda: moves.send_failed(before, after),
     lambda: moves.update_unconfirmed(before), lambda: moves.pr_created(after), lambda: moves.observed(before, after, True),
     lambda: moves.staged(before, after, False), lambda: moves.ready_settled(before, after),

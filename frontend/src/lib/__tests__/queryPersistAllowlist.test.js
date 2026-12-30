@@ -21,11 +21,14 @@ import 'fake-indexeddb/auto'
 import { get, set } from 'idb-keyval'
 import { accountSummary, avatarKey } from '../../hooks/mobiusAccountQueries.js'
 import { applyModelPrefsQueryDefaults, modelQueries } from '../../hooks/queries.js'
+import { KEYS_QUERY } from '../../components/SettingsView/keysQueries.js'
+import { GOOGLE_STATUS_KEY } from '../googleConnection.js'
 import { clearSavedQueryCache, readSavedQueryCache, writeSavedQueryCache } from '../queryCacheStore.js'
 import {
   awaitCacheFlushBeforeReload,
   compactPersistedChatDetails,
   flushPersistedQueryCache,
+  keepNamedImages,
   PERSISTED_CHAT_DETAIL_LIMIT,
   waitForQuietIdle,
   persistOptions,
@@ -81,7 +84,7 @@ test('background persistence bounds inactive chat history to the cold page', () 
 })
 
 test('top-level domains persist by head segment', () => {
-  for (const head of ['chats', 'chat-messages', 'theme', 'apps', 'app-consent']) {
+  for (const head of ['chats', 'chat-invites', 'chat-messages', 'theme', 'apps', 'app-consent']) {
     assert.equal(shouldPersistQueryKey([head]), true, `${head} should persist`)
   }
   // The head match ignores trailing segments (e.g. a chat id).
@@ -109,10 +112,13 @@ test('Settings opens filled: usage, GitHub and the Möbius summary persist', () 
   }
   assert.equal(shouldPersistQueryKey(['github', 'status']), true)
   assert.equal(shouldPersistQueryKey(['identity-summary']), true)
+  assert.equal(shouldPersistQueryKey(['settings', 'row', 'keys']), true)
+  // The rows' own reads carry key names and the Google address.
+  for (const key of [KEYS_QUERY, GOOGLE_STATUS_KEY]) assert.equal(shouldPersistQueryKey(key), false)
 })
 
-test('the full Möbius identity, model access and deployments never persist', () => {
-  for (const key of [['identity', 'account'], ['identity', 'agent'], ['identity', 'railway'], ['identity']]) {
+test('the full Möbius identity, model access, deployments and credit balance never persist', () => {
+  for (const key of [['identity', 'account'], ['identity', 'agent'], ['identity', 'railway'], ['identity', 'wallet'], ['identity']]) {
     assert.equal(shouldPersistQueryKey(key), false, JSON.stringify(key))
   }
 })
@@ -136,6 +142,44 @@ test('what reaches IndexedDB about the accounts is the summary only: no email, d
     status: 'linked', mode: 'linked', handle: 'test_handle', avatar: avatarKey(identity),
   })
   assert.doesNotMatch(JSON.stringify(persisted), /private|attempt|user_code|account\.example/)
+})
+
+const photo = (size = 3) => ({ type: 'image/png', bytes: new Uint8Array(size).fill(7).buffer })
+
+async function savedPhotos(client) {
+  await flushPersistedQueryCache(client)
+  const persisted = await readSavedQueryCache()
+  return persisted.clientState.queries.filter(q => q.queryKey[0] === 'authed-image')
+}
+
+test('the connected accounts\' photos are saved with them, and leave the disk with a disconnect, a sign-out or a new photo', async () => {
+  const client = new QueryClient()
+  client.setQueryData(['identity-summary'], { status: 'linked', avatar: 'avatar-1' })
+  client.setQueryData(['github', 'status'], { state: 'connected', login: 'octo-test' })
+  client.setQueryData(['authed-image', '/identity/avatar', 'avatar-1'], photo())
+  client.setQueryData(['authed-image', '/github/avatar/octo-test', 'octo-test'], photo())
+  const both = await savedPhotos(client)
+  assert.deepEqual(both.map(q => q.queryKey[2]), ['avatar-1', 'octo-test'])
+  assert.deepEqual([...new Uint8Array(both[0].state.data.bytes)], [7, 7, 7])
+
+  client.setQueryData(['github', 'status'], { state: 'disconnected', login: '' })
+  client.setQueryData(['identity-summary'], { status: 'linked', avatar: 'avatar-2' })
+  client.setQueryData(['authed-image', '/identity/avatar', 'avatar-2'], photo())
+  assert.deepEqual((await savedPhotos(client)).map(q => q.queryKey[2]), ['avatar-2'])
+
+  client.setQueryData(['identity-summary'], { status: 'signed_out', avatar: '' })
+  assert.deepEqual(await savedPhotos(client), [])
+})
+
+test('the background save applies the same photo rule, and never saves a large image', () => {
+  const entry = (key, data) => ({ queryKey: key, state: { data } })
+  const save = size => keepNamedImages({ clientState: { queries: [
+    entry(['identity-summary'], { avatar: 'avatar-1' }),
+    entry(['authed-image', '/identity/avatar', 'avatar-1'], photo(size)),
+    entry(['authed-image', '/github/avatar/gone', 'gone'], photo()),
+  ] } }).clientState.queries.map(q => q.queryKey.at(-1))
+  assert.deepEqual(save(100), ['identity-summary', 'avatar-1'])
+  assert.deepEqual(save(1024 * 1024), ['identity-summary'])
 })
 
 test('short-lived auth queries do NOT persist despite sharing the head', () => {

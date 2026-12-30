@@ -28,6 +28,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 from app.chat_notes import extract_chat_summary, extract_full_digest
+from app import chat_authors
 from app.continuations import not_owner_speech_label
 from app.peer_message import peer_message_compaction_lines
 from app.provider_errors import ProviderErrorKind, classify_provider_error
@@ -132,6 +133,10 @@ def build_transcript_text(
       continue
     role = (not_owner_speech_label(m) or m.get("role") or "user").upper()
     content = m.get("content") or ""
+    if content.strip() and chat_authors.of(m) is not None:
+      # A person's words in a shared chat stay inside their sender envelope,
+      # so no line of them can pass for another speaker's.
+      content = chat_authors.for_agent(m)
     if content.strip():
       lines.append(f"{role}: {content}")
     # Raw tool I/O remains excluded, but peer notes are collaboration state a
@@ -470,14 +475,17 @@ async def _run_provider_summarize_turn(
   # runtime instead of on a hard-coded provider list is what keeps a newly
   # added provider working.
   if provider_runtime_kind(provider_id) == "codex_sdk":
-    return await _run_codex_summarize_turn(
-      prompt,
-      data_dir=data_dir,
-      provider_id=provider_id,
-      model=model,
-      effort=effort,
-      relay=relay,
-    )
+    from app.provider_usage import spending_allowance
+
+    with spending_allowance(provider_id, data_dir):
+      return await _run_codex_summarize_turn(
+        prompt,
+        data_dir=data_dir,
+        provider_id=provider_id,
+        model=model,
+        effort=effort,
+        relay=relay,
+      )
   raise CompactionError(f"Unknown incoming provider: {provider_id}")
 
 

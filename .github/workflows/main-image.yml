@@ -202,9 +202,31 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  release-stable:
+    # Merging a release/v1.2.3 branch into stable approves that version, so its
+    # proven image is released without another step. Any other merge into stable
+    # offers nothing until someone tags it.
+    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/stable'
+    needs: prove
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write      # make the version tag
+      pull-requests: read  # find the branch that was merged
+      actions: write       # start stable-release.yml on the new tag
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # stable's history, for a version without an image
+      - name: Tag the version and start its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/stable-release.py tag
+
   promote-main:
     # The moving main tag follows main only. A Stable image is offered by its
-    # version tag (stable-release.yml), never by the merge alone.
+    # version tag (stable-release.yml).
     if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
     # A release is promoted only once its worker has proven it reaches an
     # installed launcher by itself. (Until the previous release has a

@@ -44,11 +44,10 @@ export const RETAINED_RUNTIME_ASSETS = [
     url: '/vendor/pdfjs/pdf.worker.mjs',
     revision: `pdfjs-${PDFJS_ASSET_VERSION}`,
   },
-  // Notes/Markdown use the immutable versioned path; existing apps use the
-  // documented stable alias. The image makes the alias a symlink to the
-  // versioned folder (Dockerfile), so one precached copy serves both URL
-  // contracts: retainedAssetPrecacheUrl maps alias requests onto it instead of
-  // installing the same ~284 KiB twice.
+  // The shell and apps load the stable /vendor/katex/ alias, which the image
+  // makes a symlink to the versioned folder (Dockerfile). The precache keys
+  // the versioned path, so a pin bump changes the key, and
+  // retainedAssetPrecacheUrl maps alias requests onto that one copy.
   ...katexAssets(`/vendor/katex@${KATEX_ASSET_VERSION}`, null),
 ]
 

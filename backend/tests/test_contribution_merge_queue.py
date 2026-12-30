@@ -10,7 +10,7 @@ import pytest
 from app import contribution_pr_facts as pr_facts, contribution_pr_machine as machine, models
 from tests.test_contribution_direct_merge import (QUEUE_ENTRY, SHA, FakeGitHub, desk, ledger,  # noqa: F401  (fixtures)
                                                   press, refused)
-from tests.test_owner_grants import MERGE, confirm, declare_owner_confirm  # noqa: F401  (fixture and constants)
+from tests.test_owner_grants import MERGE, confirm  # noqa: F401  (fixture and constants)
 
 IN_QUEUE = "This pull request is already in the merge queue."
 
@@ -51,7 +51,6 @@ def test_no_confirm_sheet_is_shown_for_a_queued_pull_request(desk):
 
 
 def test_no_confirmation_is_minted_for_a_queued_pull_request_so_none_is_spent(desk, db):
-  declare_owner_confirm(db, "contribute")
   clear = desk.client.post("/api/owner-grants/preview",
                            json={"app_id": desk.app_id, "action": "merge", "scope": {}, "body": MERGE}, headers=desk.owner)
   assert clear.status_code == 200  # not queued yet: the sheet is shown as always
@@ -60,7 +59,7 @@ def test_no_confirmation_is_minted_for_a_queued_pull_request_so_none_is_spent(de
     "app_id": desk.app_id, "action": "merge", "scope": {}, "body": MERGE, "digest": clear.json()["digest"]}, headers=desk.owner)
   assert (minted.status_code, minted.json()["detail"]) == (409, IN_QUEUE)
   assert db.query(models.OwnerGrant).count() == 0
-  assert desk.post("contribute").status_code == 403  # nothing to spend: the press needs a confirmation it cannot get
+  assert desk.post("contribute", tapped=False).status_code == 403  # nothing to spend: the press needs a confirmation it cannot get
   assert desk.github.writes == 0
 
 

@@ -4,7 +4,6 @@ import { useQuery } from '@tanstack/react-query'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
-import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import Files from 'lucide-react/dist/esm/icons/files.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import GitFork from 'lucide-react/dist/esm/icons/git-fork.mjs'
@@ -14,12 +13,15 @@ import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectCollaborationKey } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
+import { errorText } from '../../lib/errorText.js'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
-import { formatProjectDate } from '../../lib/relativeTime.js'
 import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
+import PersonRow, { PeopleList, presenceLine } from './PersonRow.jsx'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
+import LoadError from './LoadError.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
+import LinkToCopy from './LinkToCopy.jsx'
 import './ProjectCollaborationPanel.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -28,10 +30,6 @@ export const COLLABORATOR_INTRO = 'Everyone here works on the same project, and 
 // What sharing does to the owner's own agents (backend project_agent_access),
 // said while the project is still private.
 const SHARING_CHANGES_AGENTS = 'Once someone joins, your agents here stop what they’re doing and start fresh: they work with this project and the web only, and no longer see earlier messages. You still do.'
-
-function initials(name) {
-  return String(name || '?').trim().replace(/^@/, '').split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() || '?'
-}
 
 // A request that answers 204 or an error body: throws the error's message.
 async function okOrThrow(response, prefix) {
@@ -47,31 +45,9 @@ function useCollaboration(projectId) {
   })
 }
 
-// The short line under a name: your own @handle (unless it is already the
-// name), or whether they are here now.
+// Your own line is your @handle, unless it is already the name.
 function memberLine(member, ownHandle, name) {
-  if (member.you) return ownHandle && name !== `@${ownHandle}` ? `@${ownHandle}` : 'Online'
-  if (member.online) return 'Online'
-  const joined = formatProjectDate(member.joined_at)
-  return joined ? `Joined ${joined}` : ''
-}
-
-// A private link to send, shown once: only its digest is kept.
-function LinkToCopy({ url, label }) {
-  const [copied, setCopied] = useState(false)
-  const [error, setError] = useState('')
-  async function copy() {
-    setError('')
-    try { await navigator.clipboard.writeText(url); setCopied(true) }
-    catch { setError('Copy failed. Select the link and copy it manually.') }
-  }
-  return <>
-    <div className="share-link">
-      <input className="m-input" readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
-      <Button variant="outline" size="lg" onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</Button>
-    </div>
-    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
-  </>
+  return member.you && ownHandle && name !== `@${ownHandle}` ? `@${ownHandle}` : presenceLine(member)
 }
 
 // One person with access: the owner, or a member (everyone else is one kind
@@ -81,20 +57,16 @@ function LinkToCopy({ url, label }) {
 function MemberRow({ member, account, onRemove = null, onNewLink = null, newLink = null, onCancelLink = null, busy = false }) {
   // The owner goes by their Möbius @handle, never the local sign-in name.
   const name = member.you && member.role === 'owner' && account.handle ? `@${account.handle}` : member.display_name
-  const line = memberLine(member, account.handle, name)
-  const picture = member.you ? account.avatarUrl : null
-  return <li>
-    <span className="share-avatar">{picture ? <img src={picture} alt="" /> : initials(name)}</span>
-    <span className="share-people__who">
-      <strong>{name}{member.you && <em>You</em>}</strong>
-      {line && <small className={member.online && !member.you ? 'is-online' : undefined}>{line}</small>}
-    </span>
-    <span className="share-people__end">
+  return <PersonRow
+    name={name} picture={member.you ? account.avatarUrl : null} you={member.you}
+    line={memberLine(member, account.handle, name)} online={member.online}
+    role={member.role === 'owner' ? 'Owner' : 'Member'}
+    actions={<>
       {onNewLink && <button type="button" className="share-icon-button share-people__remove" aria-label={`Make a new link for ${member.display_name}`} title="Lost access? Make them a new link" disabled={busy} onClick={onNewLink}><Link2 size={15} /></button>}
       {onRemove && <button type="button" className="share-icon-button share-people__remove" aria-label={`Remove ${member.display_name}`} title="Remove access" disabled={busy} onClick={onRemove}><Trash2 size={15} /></button>}
-      <span className="share-people__role">{member.role === 'owner' ? 'Owner' : 'Member'}</span>
-    </span>
-    {newLink && <div className="share-people__link">
+    </>}
+  >
+    {newLink && <>
       {newLink.join_url && <LinkToCopy key={newLink.id} url={newLink.join_url} label={`New link for ${member.display_name}`} />}
       <p className="share-note">
         <span>{newLink.join_url
@@ -102,8 +74,8 @@ function MemberRow({ member, account, onRemove = null, onNewLink = null, newLink
           : `The new link you made for ${member.display_name} hasn’t been used yet. Making another one stops it from working.`}</span>
         <button type="button" className="share-icon-button" aria-label={`Cancel the new link for ${member.display_name}`} title="Cancel link" disabled={busy} onClick={onCancelLink}><X size={15} /></button>
       </p>
-    </div>}
-  </li>
+    </>}
+  </PersonRow>
 }
 
 // The result note after sending an @handle invite. `POST /project-invites/send`
@@ -142,7 +114,7 @@ function PeopleSection({ project, collaboration }) {
       await work()
       await collaboration.refetch()
     } catch (cause) {
-      setError(cause?.message || failure)
+      setError(errorText(cause, failure))
     } finally { setBusy('') }
   }
 
@@ -166,7 +138,7 @@ function PeopleSection({ project, collaboration }) {
     setMadeLinks(made => ({ ...made, [link.id]: link.join_url }))
   })
   const trustAgain = async () => {
-    if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access, and Möbius runs Git with the settings in its .git folder, including any a collaborator’s agent wrote while it was shared.', confirmLabel: 'Trust again' }))) return
+    if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access to your Möbius, and Möbius runs Git with the settings in its .git folder. Agents also follow the instructions, skills and Memory here as they are now, including what others wrote while it was shared. To check those three first, cancel and read Instructions, Memory and Skills in this project’s Settings.', confirmLabel: 'Trust again' }))) return
     void act('trust', 'Could not trust this project again.', async () => okOrThrow(await api.projects.trust(project.id), 'Trust failed:'))
   }
   const revokeInvite = inviteId => act(inviteId, 'Could not revoke that invitation.', async () => okOrThrow(await api.projects.revokeInvite(project.id, inviteId), 'Invitation removal failed:'))
@@ -183,31 +155,24 @@ function PeopleSection({ project, collaboration }) {
       : <p className="share-note">People you invite can see and edit everything here, including hidden files like .env, the instructions and Memory. Your own chats stay private unless you share them, but facts agents save from them to Memory don’t.</p>}
     {collaboration.data?.confined === false && <p className="share-note">{SHARING_CHANGES_AGENTS}</p>}
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
-      <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
+      <p><strong>Agents here still work locked down.</strong> While this project was shared, others could change the instructions, skills and Memory its agents follow, and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
       <Button variant="outline" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</Button>
     </div>}
     {linkedProjectAppId(project) && <p className="share-note">This shares the app’s source files. Only you can update the installed app; its data stays separate.</p>}
     {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
 
-    {collaboration.isError ? <Button variant="outline" onClick={() => collaboration.refetch()}>Retry</Button>
+    {collaboration.isError ? <LoadError error={collaboration.error} otherwise="Couldn’t load who has access." onRetry={collaboration.refetch} />
       : collaboration.isLoading ? <p className="share-note">Loading people…</p>
-      : <ul className="share-people share-card" aria-label="People with access">
+      : <PeopleList label="People with access">
         {members.map(member => <MemberRow key={member.id} member={member} account={account}
           onNewLink={member.by_link ? () => void makeLink(member.id) : null}
           newLink={newLinkFor(member.id)} onCancelLink={() => void revokeInvite(newLinkFor(member.id)?.id)}
           onRemove={member.id !== 'owner' ? () => removeMember(member.id, member.display_name) : null} busy={busy === member.id} />)}
-        {invites.map(invite => <li key={invite.id} className="is-pending">
-          <span className="share-avatar share-avatar--pending">{invite.invitee_name ? initials(invite.invitee_name) : <Link2 size={14} aria-hidden="true" />}</span>
-          <span className="share-people__who">
-            <strong>{invite.invitee_name || 'Invite link'}</strong>
-            <small>Not joined yet</small>
-          </span>
-          <span className="share-people__end">
-            <button type="button" className="share-icon-button share-people__remove" aria-label={`Revoke invitation for ${invite.invitee_name || 'invite link'}`} title="Revoke invitation" disabled={busy === invite.id} onClick={() => void revokeInvite(invite.id)}><X size={15} /></button>
-            <span className="share-people__role">Pending</span>
-          </span>
-        </li>)}
-      </ul>}
+        {invites.map(invite => <PersonRow key={invite.id} pending
+          name={invite.invitee_name || 'Invite link'} mark={invite.invitee_name ? null : <Link2 size={14} aria-hidden="true" />}
+          line="Not joined yet" role="Pending"
+          actions={<button type="button" className="share-icon-button share-people__remove" aria-label={`Revoke invitation for ${invite.invitee_name || 'invite link'}`} title="Revoke invitation" disabled={busy === invite.id} onClick={() => void revokeInvite(invite.id)}><X size={15} /></button>} />)}
+      </PeopleList>}
   </>
 }
 
@@ -228,7 +193,7 @@ function InviteLink({ project, collaboration }) {
       setCreated(invite)
       await collaboration.refetch()
     } catch (cause) {
-      setError(cause?.message || 'Could not create that link.')
+      setError(errorText(cause, 'Could not create that link.'))
     } finally { setBusy(false) }
   }
 

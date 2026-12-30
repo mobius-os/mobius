@@ -37,6 +37,7 @@ from app import (
   git_checkout,
   github_contribution_git as _git_ops,
   models,
+  server_git,
   settled,
 )
 from app.config import get_settings
@@ -173,8 +174,8 @@ PUBLICATION_APPROVAL_FIELDS = tuple(
 def publication_approval_sha256(record: object) -> str:
   """Digest of the exact proposal one publication confirmation approves.
 
-  Target, branch, reviewed base/head/diff, public text, stack links, update
-  target and review. Callers send the frozen record they displayed; the server
+  Target, branch, reviewed base/head/diff, public text, update target and
+  review. Callers send the frozen record they displayed; the server
   computes both sides, so there is one projection and one encoding.
   """
   source = record if isinstance(record, dict) else {}
@@ -183,7 +184,7 @@ def publication_approval_sha256(record: object) -> str:
   })
 
 
-# Settled public lifecycles a stack may carry as already-approved context.
+# Public lifecycles a confirmed record may already have reached.
 _PUBLIC_PUBLICATION_STATUSES = frozenset({"draft", "open", "landing", "merged"})
 # Journal stages that leave a push's public outcome unknown.
 _UNSETTLED_PUSH_STAGES = frozenset({"push_pending", "push_ambiguous"})
@@ -192,9 +193,8 @@ _UNSETTLED_PUSH_STAGES = frozenset({"push_pending", "push_ambiguous"})
 def _claims_publication_phase(record: dict, phase_actions: frozenset[str]) -> bool:
   """Whether one publication operation claims this record as a new write.
 
-  The single rule the stack claim applies and refusal certification reuses:
-  a still-prepared record whose reviewed action this operation publishes.
-  Other prepared actions are deferred or refused; public rows are context.
+  A still-prepared record whose reviewed action this operation publishes.
+  Other prepared actions are refused; public rows are context.
   """
   plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
   return (
@@ -399,7 +399,6 @@ def _assert_publication_approval(
   app_id: int,
   records: list[dict],
   expected: dict[str, dict],
-  stack: bool,
   phase_actions: frozenset[str],
   submitter: str,
 ) -> None:
@@ -430,11 +429,8 @@ def _assert_publication_approval(
       phase_actions=phase_actions, submitter=submitter,
     ),
     "changed_record_ids": changed,
+    "record": records[0],
   }
-  if stack:
-    detail["records"] = records
-  else:
-    detail["record"] = records[0]
   raise HTTPException(status_code=409, detail=detail)
 
 
@@ -1558,6 +1554,22 @@ def _remove_staging_checkout(repo: Path, data_dir: Path) -> bool:
   return True
 
 
+# Möbius no longer sends a chain of pull requests that build on each other
+# (``plan.stack``, retired on 2026-12-29). A record prepared as one is never
+# sent, updated, followed or staged as if it stood alone: its base is another
+# record's branch. Records already sent read as ordinary history.
+RETIRED_STACK_MESSAGE = (
+  "This was prepared as part of a chain of pull requests, which Möbius no "
+  "longer sends. Nothing was changed. If its pull request was never opened, "
+  "prepare it again on its own."
+)
+
+
+def in_retired_stack(record: object) -> bool:
+  plan = record.get("plan") if isinstance(record, dict) else None
+  return isinstance(plan, dict) and plan.get("stack") is not None
+
+
 def _claim_record(
   *, app_id: int, record_id: str, db: Session, expected_nonce: str | None,
   submitter: str = "contribute-button",
@@ -1575,12 +1587,16 @@ def _claim_record(
       status_code=409,
       detail="This older contribution needs agent review before it can submit.",
     )
+  if in_retired_stack(record):
+    raise HTTPException(
+      status_code=409,
+      detail={"code": "retired_stack", "message": RETIRED_STACK_MESSAGE},
+    )
   if (
     expected_action == "pr"
     and plan.get("action") == "pr_update"
     and record.get("type") == "pr"
     and record.get("status") == "prepared"
-    and not isinstance(plan.get("stack"), dict)
   ):
     raise HTTPException(
       status_code=400,
@@ -1620,18 +1636,10 @@ def _claim_record(
       status_code=409,
       detail="This contribution is no longer waiting for approval.",
     )
-  if isinstance(plan.get("stack"), dict):
-    raise HTTPException(
-      status_code=409,
-      detail=(
-        "This contribution belongs to a PR stack. Review and send the complete "
-        "chain together."
-      ),
-    )
   # Bind the claim itself to the confirmed proposal, closing the gap between
   # the route's read-only check and this exact record read.
   _assert_publication_approval(
-    app_id=app_id, records=[record], expected=confirmed, stack=False,
+    app_id=app_id, records=[record], expected=confirmed,
     phase_actions=frozenset({expected_action}), submitter=submitter,
   )
   if resumable_successor or resumable_personal:
@@ -1659,545 +1667,6 @@ def _claim_record(
     before_claim_write(claimed, record_path, False, record)
   _write_record(record_path, claimed)
   return claimed, record_path, diff_path
-
-
-def _stack_meta(record: dict) -> dict:
-  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
-  stack = plan.get("stack") if isinstance(plan.get("stack"), dict) else {}
-  stack_id = str(stack.get("id") or "").strip()
-  if not _CONTRIBUTION_ID.match(stack_id):
-    raise ContributionSubmitError(
-      "This PR stack has an invalid stack id. Leave feedback so your agent "
-      "can prepare it again."
-    )
-  try:
-    position = int(stack.get("position"))
-    total = int(stack.get("total"))
-  except (TypeError, ValueError):
-    raise ContributionSubmitError(
-      "This PR stack is missing its layer positions. Leave feedback so your "
-      "agent can prepare it again."
-    ) from None
-  if total < 2 or total > 12 or position < 1 or position > total:
-    raise ContributionSubmitError(
-      "A PR stack must contain between 2 and 12 ordered layers."
-    )
-  base_branch = _git_ops._validate_branch(stack.get("base_branch"))
-  parent_record_id = str(stack.get("parent_record_id") or "").strip()
-  if parent_record_id and not _CONTRIBUTION_ID.match(parent_record_id):
-    raise ContributionSubmitError("This PR stack has an invalid parent record.")
-  return {
-    **stack,
-    "id": stack_id,
-    "position": position,
-    "total": total,
-    "base_branch": base_branch,
-    "parent_record_id": parent_record_id,
-  }
-
-
-def _validate_stack_records(
-  records: list[dict],
-  *,
-  allowed_actions: frozenset[str] = frozenset({"pr"}),
-) -> list[dict]:
-  """Validate one complete, immutable parent-to-child contribution chain.
-
-  Publishing a new stack keeps the narrow ``pr`` default. Callers that execute
-  one explicit phase may additionally admit ``pr_update`` as structural
-  context; only ``prepared_actions`` are claimed by the endpoint.
-  """
-  if not records:
-    raise ContributionSubmitError("This PR stack has no reviewed records.")
-  decorated = [(record, _stack_meta(record)) for record in records]
-  decorated.sort(key=lambda item: item[1]["position"])
-  first_stack = decorated[0][1]
-  total = first_stack["total"]
-  stack_id = first_stack["id"]
-  if len(decorated) != total:
-    raise ContributionSubmitError(
-      "This PR stack is incomplete. Review every layer together before "
-      "sending it."
-    )
-  if [meta["position"] for _, meta in decorated] != list(range(1, total + 1)):
-    raise ContributionSubmitError("This PR stack has duplicate or missing layers.")
-
-  repo = None
-  branches = set()
-  previous_record = None
-  previous_plan = None
-  # A draft PR is already public and owner-approved; it is a valid durable
-  # parent for a later private layer just like an open PR. `prepared` remains
-  # the only private state this request is allowed to claim.
-  allowed_statuses = {"prepared", "submitting", "draft", "open", "landing", "merged"}
-  for record, meta in decorated:
-    plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
-    record_id = str(record.get("id") or "")
-    record_repo = _git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
-    branch = _git_ops._validate_branch(plan.get("branch") or record.get("branch"))
-    prefix = f"stack/{stack_id}/"
-    if not branch.startswith(prefix):
-      raise ContributionSubmitError(
-        f"Every branch in this stack must start with {prefix}."
-      )
-    if branch in branches:
-      raise ContributionSubmitError("Every PR stack layer needs a unique branch.")
-    branches.add(branch)
-    if meta["id"] != stack_id or meta["total"] != total:
-      raise ContributionSubmitError("These records do not describe one PR stack.")
-    if record.get("type") != "pr" or plan.get("action") not in allowed_actions:
-      raise ContributionSubmitError("PR stacks can contain pull requests only.")
-    if record.get("status") not in allowed_statuses:
-      raise ContributionSubmitError(
-        "Every stack layer must be ready, draft, open, or already merged."
-      )
-    if repo is None:
-      repo = record_repo
-    elif record_repo != repo:
-      raise ContributionSubmitError("Every layer in a PR stack must target one repository.")
-
-    if previous_record is None:
-      if meta["parent_record_id"]:
-        raise ContributionSubmitError("The first stack layer cannot have a parent PR.")
-    else:
-      if meta["parent_record_id"] != str(previous_record.get("id") or ""):
-        raise ContributionSubmitError("A PR stack layer points at the wrong parent record.")
-      previous_branch = _git_ops._validate_branch(
-        previous_plan.get("branch") or previous_record.get("branch")
-      )
-      if meta["base_branch"] != previous_branch:
-        raise ContributionSubmitError("A PR stack layer points at the wrong base branch.")
-      # GitHub may retarget/rebase an already-public child after its parent
-      # merges. Preserve that settled history in the stack, but require exact
-      # reviewed ancestry at every still-private edge.
-      if (
-        record.get("status") == "prepared" and
-        str(plan.get("base_sha") or "") != str(previous_plan.get("head_sha") or "")
-      ):
-        raise ContributionSubmitError(
-          "A PR stack layer is not based on its reviewed parent commit."
-        )
-    previous_record = record
-    previous_plan = plan
-
-  # Keep the validated metadata beside each record for callers without
-  # changing the stored ledger shape.
-  return [{"record": record, "stack": meta} for record, meta in decorated]
-
-
-def _claim_stack_records(
-  *,
-  app_id: int,
-  record_ids: list[str],
-  db: Session,
-  expected_nonce: str | None,
-  allowed_actions: frozenset[str] = frozenset({"pr"}),
-  prepared_actions: frozenset[str] | None = None,
-  deferred_prepared_actions: frozenset[str] = frozenset(),
-  submitter: str = "contribute-stack-button",
-  already_detail: str = "Every PR in this stack has already been submitted.",
-  before_claim_write: Callable[[dict, Path, bool, dict], None] | None = None,
-  confirmed: dict[str, dict],
-) -> list[dict]:
-  """Claim only the current public phase of one complete reviewed stack.
-
-  ``deferred_prepared_actions`` remain byte-for-byte prepared. They are still
-  validated as part of the ordered chain but receive no attempt owner and no
-  public authority from this call.
-  """
-  if not 2 <= len(record_ids) <= 12 or len(set(record_ids)) != len(record_ids):
-    raise HTTPException(
-      status_code=400,
-      detail="Choose one complete PR stack of 2 to 12 unique records.",
-    )
-  _recheck_submit_app(db, app_id, expected_nonce)
-  rows = []
-  for record_id in record_ids:
-    record_path, diff_path = _record_paths(app_id, record_id)
-    record = _read_record(record_path)
-    if str(record.get("id") or "") != record_id:
-      raise HTTPException(status_code=409, detail="A stack record id changed.")
-    rows.append({
-      "record": record,
-      "record_path": record_path,
-      "diff_path": diff_path,
-    })
-  try:
-    validated = _validate_stack_records(
-      [row["record"] for row in rows],
-      allowed_actions=allowed_actions,
-    )
-  except ContributionSubmitError as exc:
-    raise HTTPException(status_code=409, detail=exc.message) from exc
-  claimable_actions = (
-    prepared_actions if prepared_actions is not None else allowed_actions
-  )
-  private_actions = [
-    str((item["record"].get("plan") or {}).get("action") or "")
-    for item in validated
-    if item["record"].get("status") in {"prepared", "submitting"}
-  ]
-  if private_actions:
-    phase_action = private_actions[0]
-    saw_create = False
-    for action in private_actions:
-      if action == "pr":
-        saw_create = True
-      elif action == "pr_update" and saw_create:
-        raise HTTPException(
-          status_code=409,
-          detail=(
-            "An existing pull-request update cannot follow a new private "
-            "stack layer."
-          ),
-        )
-    if phase_action not in claimable_actions:
-      raise HTTPException(
-        status_code=409,
-        detail="A private stack layer is prepared for a different public action.",
-      )
-  by_id = {row["record"]["id"]: row for row in rows}
-  for item in validated:
-    if item["record"].get("status") == "prepared":
-      plan = item["record"].get("plan") or {}
-      action = str(plan.get("action") or "")
-      if action in deferred_prepared_actions:
-        continue
-      if action not in claimable_actions:
-        raise HTTPException(
-          status_code=409,
-          detail="A private stack layer is prepared for a different public action.",
-        )
-      _require_all_clear_review(item["record"])
-  # Every confirmed layer and its linked context must still be the confirmed
-  # proposal before the first claim write.
-  _assert_publication_approval(
-    app_id=app_id,
-    records=[row["record"] for row in rows],
-    expected=confirmed,
-    stack=True,
-    phase_actions=claimable_actions,
-    submitter=submitter,
-  )
-  now = _now_iso()
-  # Every layer is judged before the first is written: a layer the engine
-  # refuses leaves the whole stack exactly as it was.
-  claims = {
-    record_id: stamped(row["record"], {
-      **row["record"],
-      "status": "submitting",
-      "submitter": submitter,
-      "submit_started_at": now,
-      "updated_at": now,
-    }, lifecycle_moves.claim(row["record"], "claim_stack"), row["record_path"])
-    for record_id, row in by_id.items()
-    if _claims_publication_phase(row["record"], claimable_actions)
-  }
-  ordered = []
-  for item in validated:
-    row = by_id[item["record"]["id"]]
-    record = row["record"]
-    resumed = record.get("status") == "submitting"
-    if record["id"] in claims:
-      record = claims[record["id"]]
-      record["personal_submit_input_sha256"] = (
-        _personal_publication_input_sha256(record)
-      )
-      if before_claim_write is not None:
-        before_claim_write(record, row["record_path"], False, row["record"])
-      _write_record(row["record_path"], record)
-    elif resumed and before_claim_write is not None:
-      before_claim_write(record, row["record_path"], True, row["record"])
-    ordered.append({
-      **row, "record": record, "stack": item["stack"], "resumed": resumed,
-    })
-  if not any(row["record"].get("status") == "submitting" for row in ordered):
-    raise HTTPException(
-      status_code=409,
-      detail=already_detail,
-    )
-  return ordered
-
-
-def _claim_stack_landing(
-  *,
-  app_id: int,
-  record_ids: list[str],
-  db: Session,
-  expected_nonce: str | None,
-) -> tuple[list[dict], str]:
-  """Claim a new landing or reopen its durable journal for reconciliation."""
-  if not 2 <= len(record_ids) <= 12 or len(set(record_ids)) != len(record_ids):
-    raise HTTPException(
-      status_code=400,
-      detail="Choose one complete PR stack of 2 to 12 unique records.",
-    )
-  _recheck_submit_app(db, app_id, expected_nonce)
-  rows = []
-  for record_id in record_ids:
-    record_path, diff_path = _record_paths(app_id, record_id)
-    record = _read_record(record_path)
-    if str(record.get("id") or "") != record_id:
-      raise HTTPException(status_code=409, detail="A stack record id changed.")
-    rows.append({
-      "record": record,
-      "record_path": record_path,
-      "diff_path": diff_path,
-    })
-  try:
-    validated = _validate_stack_records([row["record"] for row in rows])
-  except ContributionSubmitError as exc:
-    raise HTTPException(status_code=409, detail=exc.message) from exc
-  statuses = {item["record"].get("status") for item in validated}
-  by_id = {row["record"]["id"]: row for row in rows}
-  ordered = [
-    {**by_id[item["record"]["id"]], "stack": item["stack"]}
-    for item in validated
-  ]
-  if statuses == {"merged"}:
-    targets = {
-      (
-        item["record"].get("last_land_target_branch"),
-        item["record"].get("last_land_head_sha"),
-      )
-      for item in validated
-    }
-    if (
-      any(
-        item["record"].get("last_land_mode") != "atomic-fast-forward"
-        for item in validated
-      )
-      or len(targets) != 1
-    ):
-      raise HTTPException(
-        status_code=409,
-        detail="This pull request stack is already settled.",
-      )
-    return ordered, "merged"
-  if statuses.issubset({"landing", "merged"}) and "landing" in statuses:
-    # Marking a successful multi-record landing is intentionally idempotent but
-    # cannot be one filesystem transaction. A process exit between record
-    # writes leaves a truthful merged/landing mix; keep reconciling the shared
-    # pre-push journal instead of stranding the stack.
-    return ordered, "recover"
-  if statuses.issubset({"open", "landing"}) and "landing" in statuses:
-    # The same partial-write window exists while first claiming the stack or
-    # reopening it after a proven pre-push failure. Complete the saved claim,
-    # then let upstream-ref reconciliation decide whether to settle or reopen.
-    # The journal values must still match the reviewed chain exactly.
-    target_branch = validated[0]["stack"]["base_branch"]
-    expected_base = str(
-      (validated[0]["record"].get("plan") or {}).get("base_sha") or ""
-    )
-    landed_sha = str(
-      (validated[-1]["record"].get("plan") or {}).get("head_sha") or ""
-    )
-    expected_journal = (target_branch, expected_base, landed_sha)
-    if (
-      not _GIT_SHA.match(expected_base)
-      or not _GIT_SHA.match(landed_sha)
-      or any(
-        item["record"].get("status") == "landing"
-        and (
-          str(item["record"].get("land_target_branch") or ""),
-          str(item["record"].get("land_expected_base_sha") or ""),
-          str(item["record"].get("land_head_sha") or ""),
-        ) != expected_journal
-        for item in validated
-      )
-    ):
-      raise HTTPException(
-        status_code=409,
-        detail=(
-          "This stack has a partial landing journal that no longer matches "
-          "the reviewed chain. Refresh Contribute before trying again."
-        ),
-      )
-    started_at = next(
-      (
-        str(item["record"].get("land_started_at"))
-        for item in validated
-        if item["record"].get("land_started_at")
-      ),
-      _now_iso(),
-    )
-    now = _now_iso()
-    repaired = []
-    for row in ordered:
-      record = {
-        **row["record"],
-        "status": "landing",
-        "land_started_at": started_at,
-        "land_target_branch": target_branch,
-        "land_expected_base_sha": expected_base,
-        "land_head_sha": landed_sha,
-        "updated_at": now,
-      }
-      record.pop("last_land_error", None)
-      record = stamped(row["record"], record, lifecycle_moves.land_started(), row["record_path"])
-      _write_record(row["record_path"], record)
-      repaired.append({**row, "record": record})
-    return repaired, "recover"
-  if statuses != {"open"}:
-    raise HTTPException(
-      status_code=409,
-      detail=(
-        "Every pull request in this stack must be open before it can land. "
-        "Refresh Contribute and try again."
-      ),
-    )
-
-  claimed = []
-  now = _now_iso()
-  target_branch = validated[0]["stack"]["base_branch"]
-  expected_base = str((validated[0]["record"].get("plan") or {}).get("base_sha") or "")
-  landed_sha = str((validated[-1]["record"].get("plan") or {}).get("head_sha") or "")
-  if not _GIT_SHA.match(expected_base) or not _GIT_SHA.match(landed_sha):
-    raise HTTPException(
-      status_code=409,
-      detail="This stack has no complete reviewed landing journal. Prepare it again.",
-    )
-  for row in ordered:
-    record = {
-      **row["record"],
-      "status": "landing",
-      "land_started_at": now,
-      "land_target_branch": target_branch,
-      "land_expected_base_sha": expected_base,
-      "land_head_sha": landed_sha,
-      "updated_at": now,
-    }
-    record.pop("last_land_error", None)
-    record = stamped(row["record"], record, lifecycle_moves.land_started(), row["record_path"])
-    _write_record(row["record_path"], record)
-    claimed.append({**row, "record": record})
-  return claimed, "new"
-
-
-def _landing_journal(rows: list[dict]) -> tuple[str, str, str]:
-  """Return one consistent durable landing intent from claimed records."""
-  journals = {
-    (
-      str(row["record"].get("land_target_branch") or ""),
-      str(row["record"].get("land_expected_base_sha") or ""),
-      str(row["record"].get("land_head_sha") or ""),
-    )
-    for row in rows
-  }
-  if len(journals) != 1:
-    raise ContributionSubmitError(
-      "This landing journal is incomplete. Nothing new was pushed; refresh Contribute."
-    )
-  target_branch, expected_base, landed_sha = journals.pop()
-  if (
-    not target_branch
-    or not _GIT_SHA.match(expected_base)
-    or not _GIT_SHA.match(landed_sha)
-  ):
-    raise ContributionSubmitError(
-      "This landing journal is invalid. Nothing new was pushed; refresh Contribute."
-    )
-  return _git_ops._validate_branch(target_branch), expected_base, landed_sha
-
-
-def _reconcile_stack_landing(rows: list[dict]) -> tuple[str, str]:
-  """Resolve a previously claimed landing without ever issuing another push."""
-  currents = [_read_record(row["record_path"]) for row in rows]
-  if all(current.get("status") == "merged" for current in currents):
-    target = str(currents[0].get("last_land_target_branch") or "")
-    head = str(currents[0].get("last_land_head_sha") or "")
-    return _git_ops._validate_branch(target), head
-  if any(current.get("status") not in {"landing", "merged"} for current in currents):
-    raise ContributionSubmitError(
-      "This landing changed while it was being recovered. Refresh Contribute."
-    )
-  live_rows = [
-    {**row, "record": current}
-    for row, current in zip(rows, currents, strict=True)
-  ]
-  target_branch, expected_base, landed_sha = _landing_journal(live_rows)
-  first_plan = live_rows[0]["record"].get("plan") or {}
-  upstream_repo = _git_ops._validate_repo_slug(
-    first_plan.get("repo") or live_rows[0]["record"].get("repo")
-  )
-  repo = _safe_repo_path(first_plan.get("repo_path"))
-  actual = _git_ops._upstream_branch_sha(repo, upstream_repo, target_branch)
-  if actual == landed_sha:
-    return target_branch, landed_sha
-  if actual == expected_base:
-    raise ContributionSubmitError(
-      "The earlier landing stopped before changing upstream. The stack is open again."
-    )
-  if actual is None:
-    raise ContributionSubmitError(
-      "GitHub has not yet confirmed whether the saved landing completed. "
-      "The recovery journal is still intact; check again shortly.",
-      status_code=503,
-      code="landing_unconfirmed",
-    )
-  raise ContributionSubmitError(
-    f"Upstream {target_branch} changed while the earlier landing was unresolved. "
-    "Nothing was overwritten; refresh the stack before trying again."
-  )
-
-
-def _mark_stack_land_failure(rows: list[dict], message: str) -> list[dict]:
-  snapshots = []
-  now = _now_iso()
-  for row in rows:
-    current = _read_record(row["record_path"])
-    if current.get("status") == "landing":
-      current = stamped(current, {
-        **current,
-        "status": "open",
-        "last_land_error": message,
-        "updated_at": now,
-      }, lifecycle_moves.land_released(), row["record_path"])
-      _write_record(row["record_path"], current)
-    snapshots.append(current)
-  return snapshots
-
-
-def _mark_stack_land_success(
-  rows: list[dict], *, target_branch: str, landed_sha: str,
-) -> list[dict]:
-  currents = [_read_record(row["record_path"]) for row in rows]
-  settled = [
-    current.get("status") == "merged"
-    and current.get("last_land_target_branch") == target_branch
-    and current.get("last_land_head_sha") == landed_sha
-    for current in currents
-  ]
-  if all(settled):
-    return currents
-  if any(
-    current.get("status") != "landing" and not is_settled
-    for current, is_settled in zip(currents, settled, strict=True)
-  ):
-    raise ContributionSubmitError(
-      "This PR stack changed while it was landing. Refresh Contribute."
-    )
-  snapshots = []
-  now = _now_iso()
-  for row, current, is_settled in zip(rows, currents, settled, strict=True):
-    if is_settled:
-      snapshots.append(current)
-      continue
-    landed = {
-      **current,
-      "status": "merged",
-      "merged_at": now,
-      "landed_at": now,
-      "last_land_mode": "atomic-fast-forward",
-      "last_land_target_branch": target_branch,
-      "last_land_head_sha": landed_sha,
-      "updated_at": now,
-    }
-    landed.pop("last_land_error", None)
-    current = stamped(current, landed, lifecycle_moves.land_settled(), row["record_path"])
-    _write_record(row["record_path"], current)
-    snapshots.append(current)
-  return snapshots
 
 
 def _mark_submit_failure(
@@ -2309,9 +1778,6 @@ def _mark_existing_pr_update_success(
 ) -> dict:
   """Settle an owner-approved update of an already-open PR.
 
-  Standalone and stack-root updates remain fast-forward-only. A reviewed stack
-  child may instead be restacked under exact public-head and parent leases.
-
   Keep the original submission timestamp: this action updates one existing
   public request rather than opening a new one. The reviewed update timestamp
   gives the ledger an exact lifecycle witness without inventing a second PR.
@@ -2340,39 +1806,6 @@ def _mark_existing_pr_update_success(
   next_record = stamped(record, next_record, lifecycle_moves.pr_updated(), record_path)
   _write_record(record_path, next_record)
   return next_record
-
-
-def _mark_stack_submit_failure(
-  rows: list[dict],
-  message: str,
-  *,
-  failed_id: str | None = None,
-  record_patch: dict | None = None,
-  code: str = "",
-  detail: str = "",
-) -> list[dict]:
-  snapshots = []
-  for row in rows:
-    current = _read_record(row["record_path"])
-    if current.get("status") == "submitting":
-      is_failed = current.get("id") == failed_id
-      patch = record_patch if is_failed else None
-      current = _mark_submit_failure(
-        app_id=0,
-        record_path=row["record_path"],
-        message=message,
-        record_patch=patch,
-        code=code if is_failed else "",
-        # Only the layer that actually failed owns the transcript; the
-        # siblings were stopped, not rejected.
-        detail=detail if is_failed else "",
-      ) or current
-    snapshots.append(current)
-  return snapshots
-
-
-def _stack_record_snapshots(rows: list[dict]) -> list[dict]:
-  return [_read_record(row["record_path"]) for row in rows]
 
 
 def _parse_pr_number(url: str) -> int | None:
@@ -2442,13 +1875,15 @@ def _apply_reviewed_pr_labels(
   upstream_repo: str,
   number: int | None,
   labels: list[str],
+  before_write: Callable[[], None] | None = None,
 ) -> dict:
   """Best-effort add reviewed labels that already exist in the target repo.
 
   Labeling is deliberately secondary to PR creation: a missing repository
   label, permission restriction, or transient API failure must not turn an
   already-open pull request into an apparent failed submission. The outcome is
-  persisted so the review never claims an unavailable label was applied.
+  persisted so the review never claims an unavailable label was applied. An
+  approval that ended meanwhile (``before_write`` raises) leaves them off.
   """
   if not labels:
     return {}
@@ -2508,6 +1943,15 @@ def _apply_reviewed_pr_labels(
       "last_submit_labels_missing": missing,
       "last_submit_labels_note": "The reviewed labels do not exist in this repository.",
     }
+  if before_write is not None:
+    try:
+      before_write()
+    except ContributionSubmitError as exc:
+      return {
+        **patch,
+        "last_submit_labels_missing": missing,
+        "last_submit_labels_note": f"The pull request is open without its labels. {exc.message}",
+      }
 
   try:
     applied = _git_ops._gh(
@@ -2699,12 +2143,10 @@ def _authoritative_public_reconciliation(
     branch = _git_ops._validate_branch(
       plan.get("branch") or record.get("branch")
     )
-    stack = plan.get("stack") if isinstance(plan.get("stack"), dict) else {}
     target_base = _git_ops._validate_branch(
       base_branch
       or record.get("last_submit_base_branch")
       or record.get("last_submit_upstream_branch")
-      or stack.get("base_branch")
     )
     head_repository = _git_ops._validate_repo_slug(
       expected_head_repository or record.get("head_repository")
@@ -3032,10 +2474,7 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
     base = _git_ops._validate_branch(
       (plan.get("successor") or {}).get("base_branch")
       if isinstance(plan.get("successor"), dict)
-      else ((plan["stack"].get("base_branch")
-             if isinstance(plan.get("stack"), dict)
-             and plan["stack"].get("parent_record_id") else None)
-            or candidate.get("last_submit_base_branch")
+      else (candidate.get("last_submit_base_branch")
             or plan.get("base_branch") or request.get("base_branch"))
     )
     # `gh api` is repository-independent. A staged checkout may already have
@@ -3188,17 +2627,6 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
     if urls:
       body = live["body"]
       native_witness = {"repo": repo_name, "native": True, "urls": urls}
-  if (live.get("title"), live.get("body")) != (title, body):
-    # The old text means the edit has not landed; sending it again is safe.
-    if (live.get("title"), live.get("body")) == old_text:
-      return pending("GitHub still shows the old PR text. Send the update again.")
-    return changed("The public PR text differs from the signed review.")
-  if remote_base.get("ref") != base:
-    # Only a successor's signed retarget can still be on its way; any other
-    # base is a positive conflict with the reviewed target.
-    if successor and remote_base.get("ref") == journal["old_base_branch"]:
-      return pending("The public PR has the reviewed head but not yet the reviewed base.")
-    return changed("The public PR targets a different base than the signed review.")
   terminal_merge = (
       live.get("state") == "closed"
       and isinstance(live.get("merged_at"), str) and live["merged_at"]
@@ -3209,30 +2637,39 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
       and not live.get("merged_at")
       and isinstance(live.get("closed_at"), str) and live["closed_at"]
   )
-  if branch_sha is not None and branch_sha != head_sha and not (terminal_merge or terminal_closed):
+  # A merged or closed PR takes no more updates, so nothing can still be on its way: its text and
+  # the tips of its branches are history. Its number, head and base still have to match. A create
+  # is found by its head alone, so there the text still tells its PR from an earlier closed one.
+  terminal = bool(terminal_merge or terminal_closed)
+  if (
+    not (terminal and action == "pr_update")
+    and (live.get("title"), live.get("body")) != (title, body)
+  ):
+    # The old text means the edit has not landed; sending it again is safe.
+    if (live.get("title"), live.get("body")) == old_text:
+      return pending("GitHub still shows the old PR text. Send the update again.")
+    return changed("The public PR text differs from the signed review.")
+  if remote_base.get("ref") != base:
+    # Only an open successor's signed retarget can still be on its way; any
+    # other base is a positive conflict with the reviewed target.
+    if successor and not terminal and remote_base.get("ref") == journal["old_base_branch"]:
+      return pending("The public PR has the reviewed head but not yet the reviewed base.")
+    return changed("The public PR targets a different base than the signed review.")
+  if branch_sha is not None and branch_sha != head_sha and not terminal:
     return changed("The public branch does not have the signed reviewed head.")
-  if branch_sha is None and not (terminal_merge or terminal_closed):
+  if branch_sha is None and not terminal:
     return unavailable("GitHub did not confirm the published branch or terminal PR.")
-  if successor:
+  if successor and not terminal:
     base_sha = branch_tip(repo_name, base)
     if base_sha is None:
       return unavailable("GitHub did not confirm the successor target-base tip.")
     if base_sha != journal["target_base_sha"]:
       return changed("The successor target base moved from its reviewed witness.")
-  elif isinstance(plan.get("stack"), dict) and plan["stack"].get("parent_record_id"):
-    reviewed_parent_sha = str(plan.get("base_sha") or "").lower()
-    if not _GIT_SHA.fullmatch(reviewed_parent_sha):
-      return unavailable("The linked child lacks its reviewed parent-base commit.")
-    base_sha = branch_tip(repo_name, base)
-    if base_sha is None:
-      return unavailable("GitHub did not confirm the linked parent-base tip.")
-    if base_sha != reviewed_parent_sha:
-      return changed("The linked parent base moved from its reviewed commit.")
   labels = _observed_pr_labels(repo, repo_name, raw_number, _reviewed_pr_labels(plan))
   state = live.get("state")
   if state not in {"open", "closed"} or not isinstance(live.get("draft"), bool):
     return unavailable("GitHub returned an incomplete PR lifecycle.")
-  if state == "closed" and not (terminal_merge or terminal_closed):
+  if state == "closed" and not terminal:
     return unavailable("GitHub did not confirm an exact terminal PR identity.")
   if live.get("merged_at") and (state != "closed" or not _GIT_SHA.fullmatch(str(live.get("merge_commit_sha") or ""))):
     return changed("GitHub returned an inconsistent merge identity.")
@@ -3399,6 +2836,14 @@ def _landed_native_edit(
   return (live_body, urls) if urls else None
 
 
+def _assert_publication_account(record_patch: dict | None) -> None:
+  """The account check right before one public write, keeping what earlier steps recorded."""
+  try:
+    _git_ops.assert_publication_account()
+  except ContributionSubmitError as exc:
+    raise _git_ops._merge_error_patch(exc, record_patch or {}) from exc
+
+
 def _publish_native_attachment_edit(
   repo: Path, *, upstream_repo: str, number: int, head_repository: str,
   head_sha: str, branch: str, base_branch: str, base_sha: str | None,
@@ -3441,10 +2886,11 @@ def _publish_native_attachment_edit(
         code="review_refresh_needed", record_patch=record_patch,
       )
     contribution_screenshots.verify(record_path, screenshots)
+    _assert_publication_account(record_patch)
     attempt_event("pr_ambiguous", pending, record_patch)
     try:
       with tempfile.TemporaryDirectory(
-        prefix="native-pr-shots-", dir=_git_ops.scratch_root(),
+        prefix="native-pr-shots-", dir=server_git.scratch_root(),
       ) as folder:
         root = Path(folder)
         attachments = []
@@ -3542,6 +2988,7 @@ def _publish_reviewed_existing_pr_text(
     "head_sha": head_sha, "base_branch": base_branch,
     "title": title, "body": desired_body,
   }
+  _assert_publication_account(record_patch)
   if attempt_event is not None:
     attempt_event("pr_ambiguous", request, record_patch)
   try:
@@ -3699,12 +3146,20 @@ def _claim_personal_pr_ready(
   expected_head_sha: str,
   db: Session,
   expected_nonce: str | None,
+  approval_sha256: str | None = None,
+  recover_only: bool = False,
 ) -> tuple[dict, Path, PersonalReadyTarget, str]:
-  """Persist one exact Ready approval before any GitHub read or mutation."""
+  """Persist one exact Ready approval before any GitHub read or mutation.
+
+  ``approval_sha256`` is the record the owner's spent approval named, when
+  one was spent (routes/github.PublishApproval): the claim needs it unchanged.
+  ``recover_only`` (nothing was spent) refuses to write a new claim.
+  """
   _recheck_submit_app(db, app_id, expected_nonce)
   record_path, _diff_path = _record_paths(app_id, record_id)
   record = _read_record(record_path)
-  if str(record.get("id") or "") != record_id:
+  if str(record.get("id") or "") != record_id or (
+      approval_sha256 is not None and publication_approval_sha256(record) != approval_sha256):
     raise HTTPException(status_code=409, detail="This contribution record changed.")
   if record.get("status") not in {"draft", "open"}:
     raise HTTPException(
@@ -3728,6 +3183,8 @@ def _claim_personal_pr_ready(
         detail="The saved Ready action no longer matches this pull request.",
       )
     return record, record_path, target, "recover"
+  if recover_only:
+    raise HTTPException(status_code=409, detail="The saved Ready action already ended. Refresh Contribute.")
 
   now = _now_iso()
   claimed = {
@@ -3839,6 +3296,7 @@ def _mark_personal_pr_ready(
   target: PersonalReadyTarget, *, node_id: str,
 ) -> None:
   """Issue the one narrow GitHub mutation authorized by a saved Ready claim."""
+  _git_ops.assert_publication_account()
   try:
     proc = _git_ops._gh(
       target.repo_path,
@@ -4040,18 +3498,21 @@ def _push_branch(
   branch: str,
   commit: str,
   expected_remote_sha: str | None = None,
+  *,
+  before_send: Callable[[], None] | None = None,
 ) -> str | None:
   """Push the exact reviewed commit behind the remote tip observed before the intent.
 
   A transport failure is ambiguous: retrying before an authoritative read can
   turn an accepted first request into a misleading lease rejection. The
   caller probes GitHub and resumes from its signed intent instead. A refusing
-  pre-push gate raises ``PushGateRefused``: nothing left the instance.
+  pre-push gate or ``before_send`` raises ``PushWithheld``: nothing left the instance.
   """
   if expected_remote_sha is not None:
     _git_ops._canonical_reviewed_oid(expected_remote_sha, "remote branch head")
   proc = _git_ops.push(
     repo, remote, commit, f"refs/heads/{branch}", lease=expected_remote_sha or "",
+    before_send=before_send,
   )
   if proc.returncode == 0:
     return None
@@ -4064,7 +3525,7 @@ def _push_refusal(
   """The rejection for a push that did not land: the gate's own, or GitHub's."""
   if refused_locally is not None:
     return ContributionSubmitError(
-      refused_locally.message, code=refused_locally.code,
+      refused_locally.message, refused_locally.status_code, code=refused_locally.code,
       detail=refused_locally.detail, record_patch=record_patch,
     )
   return push_rejected(detail, record_patch=record_patch)
@@ -4077,6 +3538,7 @@ def _push_topic_branch(
   expected_remote_sha: str | None = None,
   *,
   fork_slug: str,
+  before_send: Callable[[], None] | None = None,
 ) -> str | None:
   """Push a reviewed topic to the owner's verified fork.
 
@@ -4085,6 +3547,7 @@ def _push_topic_branch(
   """
   return _push_branch(
     repo, f"https://github.com/{fork_slug}.git", branch, commit, expected_remote_sha,
+    before_send=before_send,
   )
 
 
@@ -4114,7 +3577,7 @@ def _ensure_owner_fork_remote(repo: Path, upstream_repo: str, login: str) -> str
   # gh 2.96 rejects --remote with a repository argument, so the in-repo fork
   # command runs in a server scratch repository whose origin is upstream:
   # gh, holding the token, never runs Git in the agent-writable checkout.
-  with _git_ops._server_scratch(bare=False) as scratch:
+  with server_git._server_scratch(bare=False) as scratch:
     _git_ops._git(scratch, "remote", "add", "origin", f"https://github.com/{upstream_repo}.git")
     _git_ops._gh(scratch, "repo", "fork", "--remote", "--remote-name", "fork")
     final = _git_ops._git(scratch, "remote", "get-url", "fork", check=False)
@@ -4345,6 +3808,7 @@ def _publish_reviewed_screenshots(
   author: tuple[str, str],
   record_patch: dict,
   attempt_event: Callable[[str, dict, dict | None], None] | None = None,
+  before_write: Callable[[], None] | None = None,
 ) -> tuple[str, dict, str]:
   """Upload a PR's approved screenshots and pin its description to them.
 
@@ -4397,6 +3861,8 @@ def _publish_reviewed_screenshots(
         "in the description. Nothing was sent.",
         code="screenshot_private_fork",
       )
+    if before_write is not None and not owns_target:
+      before_write()  # preparing the fork can create it
     try:
       assets_repo = (
         upstream_repo if owns_target
@@ -4418,7 +3884,7 @@ def _publish_reviewed_screenshots(
         str(prior.get("commit") or "") or None
         if prior.get("repo") == assets_repo else None
       ),
-      private=private,
+      private=private, before_write=before_write,
     )
     resolved = contribution_screenshots.resolve_body(
       body, screenshots, assets_repo=assets_repo, commit=commit, branch=branch,
@@ -4451,14 +3917,22 @@ def _submit_prepared_pr(
   expected_existing_pr_number: int | None = None,
   expected_existing_head_repository: str | None = None,
   expected_existing_head_sha: str | None = None,
-  expected_existing_base_sha: str | None = None,
-  existing_branch_lease_sha: str | None = None,
   publication_stage: str = "draft",
   attempt_event: Callable[[str, dict, dict | None], None] | None = None,
   prior_attempt_phase: str | None = None,
   prior_attempt_receipt: dict | None = None,
   source_preflight: Callable[[dict], str] | None = None,
+  approved_target: _git_ops.PublicationTarget | None = None,
+  new_branch_only: bool = False,
+  before_write: Callable[[], None] | None = None,
 ) -> tuple[str, int | None, dict]:
+  """Publish one reviewed record: its screenshots, its branch, then its pull request.
+
+  ``before_write`` is for an approval the owner can end while this runs. It
+  raises ContributionSubmitError when the approval no longer stands, and is
+  called right before each of those writes; a write already on GitHub still
+  settles.
+  """
   if not shutil.which("git") or not shutil.which("gh"):
     raise ContributionSubmitError(
       "This platform needs git and gh installed before it can submit PRs.",
@@ -4481,8 +3955,6 @@ def _submit_prepared_pr(
   upstream_repo = _git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
   branch = _git_ops._validate_branch(plan.get("branch") or record.get("branch"))
   existing_head_repository = None
-  existing_base_sha = None
-  branch_lease_sha = None
   reviewed_existing_metadata = None
   if expected_existing_pr_number is not None:
     if expected_existing_head_repository is None:
@@ -4505,42 +3977,9 @@ def _submit_prepared_pr(
         "This pull request branch is not owned by the connected GitHub account. "
         "Nothing was pushed."
       )
-    if existing_branch_lease_sha is not None:
-      branch_lease_sha = str(existing_branch_lease_sha).strip()
-      if not _GIT_SHA.fullmatch(branch_lease_sha):
-        raise ContributionSubmitError(
-          "This reviewed stack update is missing its exact public branch lease. "
-          "Nothing was pushed."
-        )
-    if expected_existing_base_sha is not None:
-      existing_base_sha = str(expected_existing_base_sha).strip()
-      if not _GIT_SHA.fullmatch(existing_base_sha):
-        raise ContributionSubmitError(
-          "This reviewed stack update is missing its exact public base commit. "
-          "Nothing was pushed."
-        )
-  elif (
-    existing_branch_lease_sha is not None
-    or expected_existing_base_sha is not None
-  ):
-    raise ContributionSubmitError(
-      "A stack base or branch lease is valid only for a verified existing "
-      "pull request update."
-    )
   direct_base = (
     _git_ops._validate_branch(direct_base_branch) if direct_base_branch else None
   )
-  if (
-    branch_lease_sha is not None or existing_base_sha is not None
-  ) and direct_base is None:
-    raise ContributionSubmitError(
-      "A stack base or branch lease is valid only for a reviewed pull request "
-      "stack update."
-    )
-  if branch_lease_sha is not None and existing_base_sha is None:
-    raise ContributionSubmitError(
-      "A reviewed child restack must include its exact parent commit."
-    )
   repo = _safe_repo_path(plan.get("repo_path"))
   if not (repo / ".git").exists():
     raise ContributionSubmitError("The staged repo is not a git checkout.")
@@ -4584,7 +4023,8 @@ def _submit_prepared_pr(
       record, diff_path, repo, branch,
     )
     _git_ops._assert_coauthor_trailer(repo, branch, record)
-    same_repo_submission = bool(_git_ops.publishes_to_target_repository(
+    # The owner approved one destination: it is not decided again here.
+    same_repo_submission = approved_target.to_target if approved_target else bool(_git_ops.publishes_to_target_repository(
       upstream_repo,
       login,
       direct_base=bool(direct_base),
@@ -4650,11 +4090,6 @@ def _submit_prepared_pr(
       direct_base
       or record.get("last_submit_base_branch")
       or record.get("last_submit_upstream_branch")
-      or (
-        (plan.get("stack") or {}).get("base_branch")
-        if isinstance(plan.get("stack"), dict)
-        else None
-      )
     )
     new_standalone_pr = _git_ops.opens_new_standalone_pr(
       plan, existing_pr_number=expected_existing_pr_number,
@@ -4707,6 +4142,7 @@ def _submit_prepared_pr(
         upstream_repo,
         recovery.pr_number,
         _reviewed_pr_labels(plan),
+        before_write,
       )
       overlap_patch = (
         _recovered_upstream_overlap(repo, record, branch, pushed_head)
@@ -4762,6 +4198,12 @@ def _submit_prepared_pr(
     submit_base = direct_base or _git_ops._validate_branch(
       str(merge_patch.get("last_submit_upstream_branch") or "")
     )
+    if approved_target is not None and submit_base != approved_target.base_branch:
+      raise ContributionSubmitError(
+        f"{upstream_repo}'s default branch is now {submit_base}, not the {approved_target.base_branch} you "
+        "approved. Nothing was sent. Confirm it again to open the pull request there.",
+        record_patch=record_patch, code="approval_changed",
+      )
     record_patch = _git_ops._record_patch_with(
       record_patch, {"last_submit_base_branch": submit_base},
     )
@@ -4781,7 +4223,6 @@ def _submit_prepared_pr(
         expected_head_sha=expected_existing_head_sha,
         branch=branch,
         base_branch=submit_base,
-        expected_base_sha=existing_base_sha,
         expected_title=reviewed_title,
         expected_body=reviewed_body,
       )
@@ -4792,6 +4233,17 @@ def _submit_prepared_pr(
           status_code=503,
           code="update_unconfirmed",
         )
+      # The owner was shown base..head; the push sends all the pull request
+      # lacks. Checked as the sheet was drawn too, but its head can move. What
+      # is public: that head, upstream's default tip and the pull request's
+      # own base branch tip, all in the upstream repository.
+      try:
+        default_branch = str(record_patch.get("last_submit_upstream_branch") or "")
+        _git_ops.assert_base_published(repo, expected_base, (
+          expected_existing_head_sha, str(record_patch.get("last_submit_upstream_sha") or ""),
+          *([_git_ops.fetch_upstream_head(repo, upstream_repo, submit_base)] if submit_base != default_branch else [])))
+      except ContributionSubmitError as exc:
+        raise _git_ops._merge_error_patch(exc, record_patch) from exc
 
     # Pre-publication truth check: everything above proves WHAT would be sent;
     # only the ledger row says WHETHER it was already sent, and that row is
@@ -4854,6 +4306,13 @@ def _submit_prepared_pr(
       actual = _git_ops._authoritative_upstream_branch_sha(
         repo, head_repository, branch,
       )
+      if new_branch_only and actual not in (None, push_source_sha):
+        # Absent, the push leases on absence, so one created meanwhile stands too.
+        # Already at this exact commit (an earlier try got that far), nothing moves.
+        raise ContributionSubmitError(
+          f"{head_repository} already has a branch named {branch}, and this approval may only create one. "
+          "Nothing was pushed.", record_patch=record_patch, code="branch_exists",
+        )
       if prior_push_request is not None:
         if prior_push_request.get("head_repository") != head_repository:
           raise ContributionSubmitError(
@@ -4900,6 +4359,13 @@ def _submit_prepared_pr(
       except ContributionSubmitError as exc:
         raise _git_ops._merge_error_patch(exc, record_patch) from exc
 
+    if before_write is not None:
+      # Before a fork or a screenshot upload; the push and the create ask again.
+      try:
+        before_write()
+      except ContributionSubmitError as exc:
+        raise _git_ops._merge_error_patch(exc, record_patch) from exc
+
     screenshot_repo = None
     native_screenshots = None
     screenshots = contribution_screenshots.plan_entries(plan)
@@ -4922,7 +4388,7 @@ def _submit_prepared_pr(
           upstream_repo=upstream_repo, login=login, branch=branch,
           author=(author_name, author_email),
           record_patch=record_patch,
-          attempt_event=attempt_event,
+          attempt_event=attempt_event, before_write=before_write,
         )
 
     if same_repo_submission:
@@ -4940,6 +4406,7 @@ def _submit_prepared_pr(
           "last_submit_push_sha": push_source_sha,
           "head_repository": upstream_repo,
         })
+        _assert_publication_account(record_patch)
         if attempt_event is not None:
           attempt_event("push_pending", {
             "action": "push",
@@ -4952,27 +4419,11 @@ def _submit_prepared_pr(
           }, pending_patch)
         refused_locally = None
         try:
-          if branch_lease_sha is not None:
-            if remote_before_push != branch_lease_sha:
-              raise ContributionSubmitError(
-                "The reviewed stack branch lease changed before its push. "
-                "Nothing was pushed.",
-                code="review_refresh_needed",
-                record_patch=pending_patch,
-              )
-            _push_stack_tip_with_lease(
-              repo,
-              upstream_repo=upstream_repo,
-              target_branch=branch,
-              expected_base=branch_lease_sha,
-              landed_sha=push_source_sha,
-            )
-            last_push_error = None
-          else:
-            last_push_error = _push_branch(
-              repo, push_remote, branch, push_source_sha, remote_before_push,
-            )
-        except _git_ops.PushGateRefused as exc:
+          last_push_error = _push_branch(
+            repo, push_remote, branch, push_source_sha, remote_before_push,
+            before_send=before_write,
+          )
+        except _git_ops.PushWithheld as exc:
           last_push_error, refused_locally = exc.detail or exc.message, exc
         except (subprocess.TimeoutExpired, OSError) as exc:
           ambiguous_patch = _git_ops._record_patch_with(record_patch, {
@@ -5036,6 +4487,8 @@ def _submit_prepared_pr(
         fork_slug = screenshot_repo
       else:
         try:
+          if before_write is not None:
+            before_write()  # preparing the fork can create it
           fork_slug = _ensure_owner_fork_remote(repo, upstream_repo, login)
         except ContributionSubmitError as exc:
           raise _git_ops._merge_error_patch(exc, record_patch) from exc
@@ -5056,6 +4509,7 @@ def _submit_prepared_pr(
           "last_submit_push_sha": push_source_sha,
           "head_repository": fork_slug,
         })
+        _assert_publication_account(record_patch)
         if attempt_event is not None:
           attempt_event("push_pending", {
             "action": "push",
@@ -5068,27 +4522,11 @@ def _submit_prepared_pr(
           }, pending_patch)
         refused_locally = None
         try:
-          if branch_lease_sha is not None:
-            if remote_before_push != branch_lease_sha:
-              raise ContributionSubmitError(
-                "The reviewed stack branch lease changed before its push. "
-                "Nothing was pushed.",
-                code="review_refresh_needed",
-                record_patch=pending_patch,
-              )
-            _push_stack_tip_with_lease(
-              repo,
-              upstream_repo=fork_slug,
-              target_branch=branch,
-              expected_base=branch_lease_sha,
-              landed_sha=push_source_sha,
-            )
-            last_push_error = None
-          else:
-            last_push_error = _push_topic_branch(
-              repo, branch, push_source_sha, remote_before_push, fork_slug=fork_slug,
-            )
-        except _git_ops.PushGateRefused as exc:
+          last_push_error = _push_topic_branch(
+            repo, branch, push_source_sha, remote_before_push, fork_slug=fork_slug,
+            before_send=before_write,
+          )
+        except _git_ops.PushWithheld as exc:
           last_push_error, refused_locally = exc.detail or exc.message, exc
         except (subprocess.TimeoutExpired, OSError) as exc:
           ambiguous_patch = _git_ops._record_patch_with(record_patch, {
@@ -5190,7 +4628,6 @@ def _submit_prepared_pr(
           expected_head_sha=pushed_sha,
           branch=branch,
           base_branch=submit_base,
-          expected_base_sha=existing_base_sha,
           expected_title=reviewed_title,
           expected_body=reviewed_body,
           reviewed_text=(title, body),
@@ -5215,7 +4652,7 @@ def _submit_prepared_pr(
         record, repo, upstream_repo=upstream_repo,
         number=expected_existing_pr_number,
         head_repository=published_repo, head_sha=pushed_sha,
-        branch=branch, base_branch=submit_base, base_sha=existing_base_sha,
+        branch=branch, base_branch=submit_base, base_sha=None,
         url=existing_url, desired_body=body, record_patch=pushed_patch,
         attempt_event=attempt_event,
         native_screenshots=native_screenshots,
@@ -5284,6 +4721,9 @@ def _submit_prepared_pr(
             "publication_stage": publication_stage,
             "labels": _reviewed_pr_labels(plan),
           }
+          _assert_publication_account(pushed_patch)
+          if before_write is not None:
+            before_write()
           if attempt_event is not None:
             attempt_event("branch_published", create_request, pushed_patch)
           pr = _git_ops._gh(repo, *create_args, check=False)
@@ -5353,6 +4793,7 @@ def _submit_prepared_pr(
               upstream_repo,
               existing_number,
               _reviewed_pr_labels(plan),
+              before_write,
             )
             completed_patch = _git_ops._record_patch_with(
               _git_ops._record_patch_with(pushed_patch, {
@@ -5428,6 +4869,7 @@ def _submit_prepared_pr(
       upstream_repo,
       number,
       _reviewed_pr_labels(plan),
+      before_write,
     )
     completed_patch = _git_ops._record_patch_with(
       _git_ops._record_patch_with(pushed_patch, {
@@ -5452,139 +4894,7 @@ def _submit_prepared_pr(
       _git_ops._git(repo, "checkout", "-q", checkout_back, check=False)
 
 
-def _preflight_prepared_stack(
-  rows: list[dict],
-  *,
-  source_preflight: Callable[[dict], str] | None = None,
-) -> None:
-  """Prove every private layer before the first upstream branch is pushed."""
-  if not shutil.which("git") or not shutil.which("gh"):
-    raise ContributionSubmitError(
-      "This platform needs git and gh installed before it can submit PRs."
-    )
-  token = github_auth.get_token()
-  state = github_auth.read_state() or {}
-  login = str(state.get("login") or "")
-  if not token or not login:
-    raise ContributionSubmitError("Connect GitHub before approving this PR stack.", 401)
-  if not has_full_pr_access(state.get("scopes")):
-    raise ContributionSubmitError(
-      "Reconnect GitHub with full PR access before approving this PR stack.",
-      status_code=409,
-    )
-  author_name, author_email = _git_ops._connected_git_identity(state, login)
-  sendable = [row for row in rows if row["record"].get("status") == "submitting"]
-  if not sendable:
-    raise ContributionSubmitError("Every PR in this stack has already been submitted.")
-
-  first_plan = rows[0]["record"].get("plan") or {}
-  upstream_repo = _git_ops._validate_repo_slug(
-    first_plan.get("repo") or rows[0]["record"].get("repo")
-  )
-  permission_repo = _safe_repo_path(
-    (sendable[0]["record"].get("plan") or {}).get("repo_path")
-  )
-  default_branch = _git_ops._upstream_default_branch(permission_repo, upstream_repo)
-  if rows[0]["stack"]["base_branch"] != default_branch:
-    raise ContributionSubmitError(
-      f"The first PR in this stack must target upstream {default_branch}."
-    )
-  _git_ops._assert_upstream_push_permission(permission_repo, upstream_repo)
-
-  # A retry can legitimately contain a public parent plus a private child.
-  # Verify an open/draft parent's branch before any new branch is pushed. A
-  # merged parent needs a fresh child review on the default branch: squash and
-  # rebase merges do not preserve the reviewed parent commit, so silently
-  # retargeting the old child could repeat parent changes in its PR diff.
-  for index, row in enumerate(rows):
-    if row["record"].get("status") != "submitting" or index == 0:
-      continue
-    previous = rows[index - 1]
-    previous_record = previous["record"]
-    if previous_record.get("status") == "merged":
-      raise ContributionSubmitError(
-        "A parent PR in this stack has already merged. Nothing was sent; "
-        "leave feedback so your agent can rebase and review the remaining "
-        f"layers on {default_branch}."
-      )
-    if previous_record.get("status") in {"draft", "open"}:
-      previous_plan = previous_record.get("plan") or {}
-      _git_ops._assert_upstream_branch_at(
-        permission_repo,
-        upstream_repo,
-        previous_plan.get("branch") or previous_record.get("branch"),
-        str(previous_plan.get("head_sha") or ""),
-      )
-
-  for row in sendable:
-    record = row["record"]
-    plan = record.get("plan") or {}
-    repo = _safe_repo_path(plan.get("repo_path"))
-    branch = _git_ops._validate_branch(plan.get("branch") or record.get("branch"))
-    if not (repo / ".git").exists():
-      raise ContributionSubmitError("A staged stack repo is not a git checkout.")
-    checkout_back = None
-    try:
-      current_branch = _git_ops._git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-      checkout_back = (
-        _git_ops._git(repo, "rev-parse", "HEAD").stdout.strip()
-        if current_branch == "HEAD"
-        else current_branch
-      )
-      _git_ops._git(repo, "check-ref-format", "--branch", branch)
-      _git_ops._assert_clean_worktree(repo)
-      _git_ops._git(repo, "checkout", "-q", branch)
-      _git_ops._assert_clean_worktree(repo)
-      _git_ops._assert_fresh(record, row["diff_path"], repo, branch)
-      screenshots = contribution_screenshots.plan_entries(plan)
-      contribution_screenshots.verify(
-        Path(row["diff_path"]).with_suffix(".json"), screenshots,
-      )
-      if screenshots:
-        _check_screenshot_body(
-          _exact_reviewed_pr_text(record)[1], screenshots,
-          upstream_repo=upstream_repo, login=login, branch=branch,
-          record_patch={},
-        )
-      _git_ops._assert_coauthor_trailer(repo, branch, record)
-      # This runs under the complete review/source lock set acquired by the
-      # route. It is the last local-source boundary before any stack layer can
-      # push, not merely a review-card hint that can go stale before Send.
-      (
-        source_preflight(record)
-        if source_preflight is not None
-        else _assert_pending_equivalence_before_publication(record)
-      )
-      _git_ops._assert_head_attribution(
-        repo,
-        branch,
-        author_name=author_name,
-        author_email=author_email,
-      )
-      _git_ops._assert_merges_with_upstream(repo, upstream_repo, branch)
-    finally:
-      if checkout_back:
-        _git_ops._git(repo, "checkout", "-q", checkout_back, check=False)
-
-  # Every layer passed its local proof. Host every layer's screenshots now, so
-  # an unforkable or private repository stops the stack before any branch is
-  # public; each layer's own Send then finds its images already there.
-  for row in sendable:
-    record = row["record"]
-    plan = record.get("plan") or {}
-    screenshots = contribution_screenshots.plan_entries(plan)
-    if screenshots:
-      _publish_reviewed_screenshots(
-        record, Path(row["diff_path"]), _safe_repo_path(plan.get("repo_path")),
-        screenshots, _exact_reviewed_pr_text(record)[1],
-        upstream_repo=upstream_repo, login=login,
-        branch=_git_ops._validate_branch(plan.get("branch") or record.get("branch")),
-        author=(author_name, author_email),
-        record_patch={},
-      )
-
-
-def _push_stack_tip_with_lease(
+def _push_with_lease(
   repo: Path,
   *,
   upstream_repo: str,
@@ -5592,7 +4902,7 @@ def _push_stack_tip_with_lease(
   expected_base: str,
   landed_sha: str,
 ) -> None:
-  """Atomically advance one unchanged upstream ref to a proven stack tip."""
+  """Atomically move one unchanged branch from ``expected_base`` to ``landed_sha``."""
   remote = f"https://github.com/{upstream_repo}.git"
   ref = f"refs/heads/{target_branch}"
   # The gate runs once, before any attempt: a retry only re-sends the push,
@@ -5616,7 +4926,7 @@ def _push_stack_tip_with_lease(
     # target before reporting failure or retrying: the exact landed tip is proof
     # that this compare-and-swap succeeded, while every other value remains a
     # safe failure. This mirrors submission's lost-response reconciliation and
-    # prevents the ledger from reopening a stack that is already live.
+    # keeps the ledger from reporting a push that already landed as failed.
     try:
       last_actual = _git_ops._upstream_branch_sha(
         repo, upstream_repo, target_branch,
@@ -5631,8 +4941,8 @@ def _push_stack_tip_with_lease(
       time.sleep(_PUSH_RETRY_BASE_SECONDS * (2 ** attempt))
   if last_actual is None or saw_ambiguous_attempt:
     raise ContributionSubmitError(
-      "GitHub did not confirm whether the atomic landing completed. The "
-      "recovery journal is still intact; check again shortly.",
+      "GitHub did not confirm whether the push completed. The recovery "
+      "journal is still intact; check again shortly.",
       status_code=503,
       code="landing_unconfirmed",
     )
@@ -5642,11 +4952,11 @@ def _push_stack_tip_with_lease(
     or "fetch first" in last_error.lower()
   ):
     raise ContributionSubmitError(
-      f"Upstream {target_branch} moved while this stack was landing. Nothing "
-      "was overwritten; refresh the stack and run CI again."
+      f"{target_branch} moved before this push. Nothing was overwritten; "
+      "refresh it and try again."
     )
   raise ContributionSubmitError(
-    (last_error[:600] if last_error else "GitHub rejected the atomic landing.")
+    (last_error[:600] if last_error else "GitHub rejected the push.")
   )
 
 
@@ -5663,11 +4973,6 @@ def _merged_parent_successor_plan(record: dict) -> dict:
   if plan.get("action") != "pr_update":
     raise ContributionSubmitError(
       "This reviewed update is not a merged-parent successor. Nothing was pushed."
-    )
-  if isinstance(plan.get("stack"), dict):
-    raise ContributionSubmitError(
-      "A merged-parent successor must be detached from its settled stack "
-      "before review. Nothing was pushed."
     )
   successor = (
     plan.get("successor") if isinstance(plan.get("successor"), dict) else {}
@@ -6172,12 +5477,13 @@ def _advance_merged_parent_successor(
       "base_branch": old_base_branch,
       "target_base_branch": target_base_branch,
     }
+    _assert_publication_account(witness)
     if attempt_event is not None:
       attempt_event("push_pending", push_request, witness)
     # Public mutation #1: exact force-with-lease from the old public head to
     # the reviewed successor. A moved lease fails closed inside this call.
     try:
-      _push_stack_tip_with_lease(
+      _push_with_lease(
         repo,
         upstream_repo=head_repository,
         target_branch=branch,
@@ -6270,6 +5576,7 @@ def _advance_merged_parent_successor(
     "previous_base_branch": old_base_branch,
     "base_branch": target_base_branch,
   }
+  _assert_publication_account(witness)
   if attempt_event is not None:
     attempt_event("pr_ambiguous", retarget_request, witness)
   edit_result, edit_error = _retarget_pr_base(
@@ -6307,131 +5614,3 @@ def _advance_merged_parent_successor(
       record_patch=witness,
     )
   return complete_successor(confirmed, target_base_sha)
-
-
-def _land_reviewed_stack(rows: list[dict]) -> tuple[str, str]:
-  """Prove and atomically fast-forward an open, green PR stack."""
-  if not shutil.which("git") or not shutil.which("gh"):
-    raise ContributionSubmitError(
-      "This platform needs git and gh installed before it can land PR stacks."
-    )
-  token = github_auth.get_token()
-  state = github_auth.read_state() or {}
-  login = str(state.get("login") or "")
-  if not token or not login:
-    raise ContributionSubmitError("Connect GitHub before landing this PR stack.", 401)
-  if not has_full_pr_access(state.get("scopes")):
-    raise ContributionSubmitError(
-      "Reconnect GitHub with full PR access before landing this PR stack.",
-      status_code=409,
-    )
-
-  first_record = rows[0]["record"]
-  first_plan = first_record.get("plan") or {}
-  upstream_repo = _git_ops._validate_repo_slug(
-    first_plan.get("repo") or first_record.get("repo")
-  )
-  anchor_repo = _safe_repo_path(first_plan.get("repo_path"))
-  target_branch = _git_ops._upstream_default_branch(anchor_repo, upstream_repo)
-  if rows[0]["stack"]["base_branch"] != target_branch:
-    raise ContributionSubmitError(
-      f"The first PR in this stack no longer targets {target_branch}."
-    )
-  expected_base = _git_ops._resolve_reviewed_commit(
-    anchor_repo, first_plan.get("base_sha"), "base sha",
-  )
-
-  _git_ops._assert_upstream_push_permission(anchor_repo, upstream_repo)
-  _git_ops._assert_unprotected_landing_target(anchor_repo, upstream_repo, target_branch)
-  _git_ops._assert_upstream_branch_at(
-    anchor_repo, upstream_repo, target_branch, expected_base,
-  )
-
-  previous_head = ""
-  top_repo = anchor_repo
-  landed_sha = ""
-  reviewed_refs = []
-  for index, row in enumerate(rows):
-    record = row["record"]
-    if record.get("status") != "landing":
-      raise ContributionSubmitError(
-        "This PR stack changed while it was being verified. Refresh Contribute."
-      )
-    plan = record.get("plan") or {}
-    repo = _safe_repo_path(plan.get("repo_path"))
-    if not (repo / ".git").exists():
-      raise ContributionSubmitError("A staged stack checkout is no longer available.")
-    branch = _git_ops._validate_branch(plan.get("branch") or record.get("branch"))
-    base_sha = str(plan.get("base_sha") or "")
-    head_sha = str(plan.get("head_sha") or record.get("head_sha") or "")
-    if index > 0 and base_sha != previous_head:
-      raise ContributionSubmitError(
-        "This public stack no longer has the exact reviewed parent chain. "
-        "Nothing was changed; refresh it before landing."
-      )
-
-    checkout_back = None
-    try:
-      current_branch = _git_ops._git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-      checkout_back = (
-        _git_ops._git(repo, "rev-parse", "HEAD").stdout.strip()
-        if current_branch == "HEAD"
-        else current_branch
-      )
-      _git_ops._assert_clean_worktree(repo)
-      _git_ops._git(repo, "checkout", "-q", branch)
-      _git_ops._assert_clean_worktree(repo)
-      _, resolved_head, _ = _git_ops._assert_fresh(
-        record, row["diff_path"], repo, branch,
-      )
-      _git_ops._assert_coauthor_trailer(repo, branch, record)
-      _git_ops._assert_upstream_branch_at(
-        repo, upstream_repo, branch, resolved_head,
-      )
-      _git_ops._assert_pr_checks_green(
-        repo,
-        upstream_repo=upstream_repo,
-        record=record,
-        base_branch=row["stack"]["base_branch"],
-        head_branch=branch,
-      )
-      previous_head = resolved_head
-      top_repo = repo
-      landed_sha = resolved_head
-      reviewed_refs.append((branch, resolved_head))
-    finally:
-      if checkout_back:
-        _git_ops._git(repo, "checkout", "-q", checkout_back, check=False)
-
-  ancestry = _git_ops._git(
-    top_repo,
-    "merge-base", "--is-ancestor", expected_base, landed_sha,
-    check=False,
-  )
-  if ancestry.returncode != 0:
-    raise ContributionSubmitError(
-      "The top of this stack is no longer a fast-forward from upstream. "
-      "Nothing was changed."
-    )
-
-  # Recheck every public ref after reading CI so a concurrent branch update
-  # cannot make the checks describe a different commit. The target ref is
-  # also guarded by the push lease, making the final update compare-and-swap.
-  _git_ops._assert_upstream_branch_at(
-    anchor_repo, upstream_repo, target_branch, expected_base,
-  )
-  for branch, head_sha in reviewed_refs:
-    _git_ops._assert_upstream_branch_at(
-      anchor_repo,
-      upstream_repo,
-      branch,
-      head_sha,
-    )
-  _push_stack_tip_with_lease(
-    top_repo,
-    upstream_repo=upstream_repo,
-    target_branch=target_branch,
-    expected_base=expected_base,
-    landed_sha=landed_sha,
-  )
-  return target_branch, landed_sha

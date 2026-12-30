@@ -2,8 +2,8 @@
 //
 // A tab is a pinned reference to a chat or app the owner can swap to:
 // `{ kind: 'chat' | 'app', id: string }`, plus the canonical shell-owned
-// Apps and Settings tabs, projects, their results and the chats of a remote
-// project (see below). This module
+// Apps and Settings tabs, projects, their results and chats that live on
+// another Möbius (see below). This module
 // owns the whole tab contract — construction, identity, navigation mapping,
 // and active-state comparison — so no call site has to re-derive them.
 //
@@ -70,18 +70,27 @@ export function artifactTab(projectId, artifactId) {
 }
 export function isArtifactTab(tab) { return !!tab && tab.kind === 'artifact' }
 
-// A chat of a remote project (a project that lives on another Möbius, known
-// here as `remote-<invitation>`) opens in its own tab like any chat, but it is
-// that Möbius's chat: its tab hosts the embedded chat frame, never this
-// Möbius's chat surface. Its tab id is the composite `<projectId>:<chatId>`;
-// a remote project id holds no ':', so split on the FIRST ':' as for an
-// artifact tab.
+// A chat that lives on another Möbius opens in its own tab like any chat, but
+// it is that Möbius's chat: its tab hosts the embedded chat frame, never this
+// Möbius's chat surface. Two kinds of id: a chat someone shared with the owner
+// is `received:<invitation>`; a chat of a remote project (known here as
+// `remote-<invitation>`) is the composite `<projectId>:<chatId>`. Neither
+// prefix holds a ':', so split on the FIRST ':' as for an artifact tab.
+const RECEIVED_CHAT_PREFIX = 'received'
+export function receivedChatTabId(inviteId) {
+  return `${RECEIVED_CHAT_PREFIX}:${String(inviteId)}`
+}
+export function receivedChatTab(inviteId) {
+  return makeTab('remote-chat', receivedChatTabId(inviteId))
+}
 export function remoteChatTabId(projectId, chatId) {
   return `${String(projectId)}:${String(chatId)}`
 }
 export function parseRemoteChatTabId(id) {
   const parsed = parseArtifactTabId(id)
-  return parsed ? { projectId: parsed.projectId, chatId: parsed.artifactId } : null
+  if (!parsed) return null
+  if (parsed.projectId === RECEIVED_CHAT_PREFIX) return { inviteId: parsed.artifactId }
+  return { projectId: parsed.projectId, chatId: parsed.artifactId }
 }
 export function remoteChatTab(projectId, chatId) {
   return makeTab('remote-chat', remoteChatTabId(projectId, chatId))

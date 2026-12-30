@@ -975,6 +975,7 @@ def test_runtime_route_does_not_select_transcript_json(
   assert isinstance(body.pop("lifecycle_projection_key"), str)
   assert body == {
     "running": True,
+    "guest_may_stop": False,
     "compacting": None,
     "run_id": None,
     "run_status": None,

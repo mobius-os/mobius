@@ -1,0 +1,130 @@
+/* The set card (PullSetCard.jsx): the block's own type, colours and buttons
+   (OwnerRequestsPanel.css), with one row per pull request. */
+.pull-set__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 10px 0 4px;
+  padding: 0;
+  list-style: none;
+}
+.pull-set__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+}
+.pull-set__row:has(.pull-set__tick:not(:disabled)):hover {
+  background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
+}
+/* A real checkbox, sized for a finger, in the accent the block keeps for
+   small details. */
+.pull-set__tick {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.pull-set__tick:disabled { cursor: default; }
+.pull-set__tick:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.pull-set__label {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  cursor: pointer;
+}
+.pull-set--record .pull-set__label { cursor: default; }
+.pull-set__title {
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.pull-set__meta {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+/* The number opens the pull request; its reach is a finger's. */
+.pull-set__link {
+  position: relative;
+  color: var(--text);
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+}
+.pull-set__link::after {
+  content: "";
+  position: absolute;
+  inset: -4px -4px -10px;
+}
+.pull-set__link:hover { text-decoration-color: currentColor; }
+.pull-set__link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.pull-set__link svg {
+  display: inline-block;
+  margin-left: 2px;
+  vertical-align: -1px;
+}
+/* A row left out is quiet by colour alone: faded as well, it would be too faint to read. */
+.pull-set__row--out .pull-set__title { color: var(--muted); }
+/* A row's state in the record: a quiet word at its right. */
+.pull-set__state {
+  flex: none;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.pull-set__state--merged { color: var(--green-text, var(--green)); }
+.pull-set__terms p { margin: 6px 0 0; }
+.pull-set__terms ul {
+  margin: 2px 0 0;
+  padding-left: 20px;
+  list-style: disc;
+}
+.pull-set__terms li { white-space: normal; }
+.pull-set__live {
+  flex: 1;
+  margin: 0;
+}
+/* A record's buttons are quiet words; Stop still does something, so it keeps
+   the block's own button look. */
+.qcard.owner-requests.owner-requests--record .pull-set__stop {
+  min-width: 88px;
+  padding: 0 16px;
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+  opacity: 1;
+}
+.qcard.owner-requests.owner-requests--record .pull-set__stop:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 12%, var(--surface-2));
+}
+.qcard.owner-requests.owner-requests--record .pull-set__stop:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (max-width: 420px) {
+  .pull-set__row { padding: 8px 6px; }
+}
+/* An answered entry greys out; a set card's record still shows live states
+   and Stop. */
+.owner-requests__entry[data-state="sent"]:has(> .pull-set--record) { opacity: 1; }
+.pull-set--record .qcard__text { color: var(--text); }

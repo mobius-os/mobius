@@ -91,7 +91,7 @@ def test_live_question_attachment_context_rejects_unuploaded_file(tmp_path, monk
       chat, [{"name": "forged.png"}],
     )
   assert exc.value.status_code == 409
-  assert "forged.png" in exc.value.detail
+  assert "forged.png" in exc.value.detail["message"]
 
 
 def test_agent_card_answer_still_cannot_attach_arbitrary_upload():

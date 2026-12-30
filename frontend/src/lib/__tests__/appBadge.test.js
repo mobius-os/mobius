@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { appBadgeLabel, drawerRowUnread } from '../../components/Drawer/appBadge.js'
+import { appBadgeIntent, appBadgeLabel, drawerRowUnread } from '../../components/Drawer/appBadge.js'
 
 test('no pill for an empty, cleared, or malformed count', () => {
   for (const count of [0, -3, undefined, null, '', 'abc', Number.NaN, 0.5,
@@ -36,6 +36,12 @@ test('an updates count is announced as available updates, never as unread', () =
   assert.equal(announce(1), '1 update available')
   assert.equal(announce(2), '2 updates available')
   assert.equal(announce(150), '99+ updates available')
+})
+
+test('tapping an updates count opens the updates; an unread count opens the app', () => {
+  assert.equal(appBadgeIntent({ badge_count: 2, badge_kind: 'updates' }), 'updates')
+  assert.equal(appBadgeIntent({ badge_count: 2, badge_kind: 'unread' }), undefined)
+  assert.equal(appBadgeIntent({ badge_count: 2 }), undefined)
 })
 
 test('an app without a count keeps the activity dot for new activity', () => {

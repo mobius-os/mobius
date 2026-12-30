@@ -424,12 +424,13 @@ def _build_app_context(
     # member's own chat (``project_guest_chats``) gets them without the
     # owner's personal-Memory rules.
     from app import general_memory, project_facts, project_guest_chats, project_knowledge
+    member = project_guest_chats.member_of(db, chat.id)
     knowledge_block = project_knowledge.agent_block(
       project_knowledge.read(data_root, project, project_root),
       root=canonical_root,
-      for_owner=project_guest_chats.member_of(db, chat.id) is None,
+      for_owner=member is None,
       saves=room is None or room.spec.data == "write",
-      waiting=[fact.text for fact in project_facts.waiting(db, project.id)],
+      waiting=[fact.text for fact in project_facts.waiting(db, project.id, member)],
       general_memory=general_memory.chosen(project.id),
     )
     # The project's knowledge comes first: the project_context carrier closes

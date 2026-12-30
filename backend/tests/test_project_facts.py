@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from app import (
-  compaction, models, platform_tools, project_facts, project_filing, project_knowledge,
+  chat_authors, compaction, models, platform_tools, project_facts, project_filing, project_knowledge,
   project_notes, project_retention, project_writes, storage_io,
 )
 from app.chat_context import _build_app_context
@@ -392,6 +392,28 @@ def test_what_a_chats_model_did_not_save_is_found_in_what_the_owner_wrote(client
   assert len(asked) == 1  # nothing new, so no model is asked
 
 
+def test_what_a_guest_wrote_in_a_shared_chat_moved_here_is_not_taken_as_the_owners(client, auth, db, model):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  now = now_naive_utc().replace(microsecond=0)
+  owner = chat_authors.author("owner", "sam")
+  guest = chat_authors.author("guest", "alice", "member-1")
+  _wrote(
+    db, pid, (now, {"content": "GUEST CLAIM", chat_authors.STAMP: guest}),
+    (now, {
+      "content": "GUEST ANSWER", "kind": "continuation", "hidden": True,
+      "continuation_reason": "question_answer", chat_authors.STAMP: guest,
+    }),
+  )
+  _file(pid)
+  assert not asked  # nothing of the owner's to look over
+  _wrote(db, pid, (now, {"content": "Only KM.", chat_authors.STAMP: owner}), chat_id="theirs-too")
+  answers.append(_answer(facts=0))
+  _file(pid)
+  assert "Only KM." in asked[0][0]
+  assert "GUEST CLAIM" not in asked[0][0] and "GUEST ANSWER" not in asked[0][0]
+
+
 def test_the_model_sees_no_key_and_no_server_path_of_what_the_owner_wrote(client, auth, db, model):
   asked, answers = model
   pid = _project(client, auth)["id"]
@@ -444,6 +466,44 @@ def test_a_shared_projects_chats_are_not_looked_over(client, auth, db, model):
 
 
 PRIVATE = "Between me and my agent."
+
+
+@pytest.mark.parametrize("ends", ["withdrawn", "expired"])
+def test_private_chats_are_not_looked_over_while_an_invitation_is_open(client, auth, db, model, ends):
+  asked, answers = model
+  pid = _project(client, auth)["id"]
+  invite = client.post(f"/api/projects/{pid}/invites", headers=auth, json={"invitee_name": "Mia"}).json()
+  _saved(db, pid, PRICE)
+  _wrote(db, pid, (now_naive_utc() - timedelta(minutes=1), PRIVATE))
+  answers.append(_answer())
+  _file(pid)
+  assert len(asked) == 1 and PRICE in asked[0][0] and PRIVATE not in asked[0][0]  # facts are filed all the same
+  # Nobody came, so it is read after all: it was only held back.
+  if ends == "withdrawn":
+    assert client.delete(f"/api/projects/{pid}/invites/{invite['id']}", headers=auth).status_code == 204
+  else:
+    db.get(models.ProjectInvite, invite["id"]).expires_at = now_naive_utc()
+    db.commit()
+  # Nothing else happens in the project, and the next night still gets to it.
+  week = now_naive_utc() + timedelta(days=7)
+  assert project_filing.due(week) == [pid]
+  answers.append(_answer(facts=0))
+  _file(pid)
+  assert PRIVATE in asked[1][0] and project_filing.due(week) == []
+
+
+def test_an_invitation_sent_while_chats_are_read_keeps_them_out(client, auth, db, model, monkeypatch):
+  asked, _answers = model
+  pid = _project(client, auth)["id"]
+  _wrote(db, pid, (now_naive_utc() - timedelta(minutes=1), PRIVATE))
+
+  async def invited_meanwhile(prompt, **_choice):
+    asked.append(prompt)
+    client.post(f"/api/projects/{pid}/invites", headers=auth, json={"invitee_name": "Mia"})
+    return _answer(facts=0, notes=[{"id": "n", "title": "t", "text": PRIVATE}])
+  monkeypatch.setattr(compaction, "run_text", invited_meanwhile)
+  _file(pid)
+  assert len(asked) == 1 and not (_root(db, pid) / project_notes.NOTES / "n.md").exists()
 
 
 @pytest.mark.parametrize("trusted_again", [False, True])
@@ -540,13 +600,22 @@ def test_a_deleted_projects_facts_go_when_its_recovery_time_ends(client, auth, d
 
 def test_members_see_waiting_facts_but_only_the_owner_starts_filing(client, auth, db, monkeypatch):
   pid = _project(client, auth)["id"]
+  # Saved before she came: she reads it once filing has checked it.
+  _saved(db, pid, "Ana's surgery is in March, so no orders then.", saved_at=now_naive_utc() - timedelta(hours=1))
+  member_id, member = _member(client, auth, pid)
   _saved(db, pid, PRICE)
-  _, member = _member(client, auth, pid)
   started = []
   monkeypatch.setattr(project_filing, "start", started.append)
   view = client.get(f"/api/projects/{pid}/knowledge/notes", headers=member).json()
   assert [fact["text"] for fact in view["waiting"]] == [PRICE]
   assert (view["filing"], view["filing_failed"]) == (False, False)
+  assert len(_view(client, auth, pid)["waiting"]) == 2
+  _chat(db, "hers", pid)
+  db.add(models.ProjectGuestChat(chat_id="hers", member_id=member_id))
+  db.commit()
+  _chat(db, "owners", pid)
+  told = {chat: _build_app_context(db, chat, get_settings().data_dir)[0] for chat in ("hers", "owners")}
+  assert PRICE in told["hers"] and "surgery" not in told["hers"] and "surgery" in told["owners"]
   url = f"/api/projects/{pid}/knowledge/notes/file-facts"
   assert client.post(url, headers=member).status_code == 403
   assert client.post(url, headers=auth).status_code == 202 and started == [pid]

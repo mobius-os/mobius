@@ -277,8 +277,9 @@ def start_in_room(
 def trust(db: Any, project: Any) -> None:
   """The owner trusts a private project's files and Git settings again:
   its agents get full access and Möbius's Git reads its settings. Whatever a
-  member's agent wrote while it was shared, including ``.git``, is trusted
-  from now on."""
+  member or their agent wrote while it was shared, including ``.git`` and the
+  instructions, skills and memory agents follow (``project_knowledge``), is
+  trusted from now on: the owner is told so where they choose this."""
   from app.timeutil import now_naive_utc
   if is_shared(db, project.id):
     raise ValueError("Remove everyone else from this project before trusting it again.")

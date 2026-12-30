@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from app import models
+from app import frame_relay, models
 from app.config import get_settings
 from app.routes import project_handle_invites as invites
 from app.routes import remote_project_chats, remote_projects
@@ -86,7 +86,8 @@ def peers(client, monkeypatch):
   monkeypatch.setattr(invites, "federation_request", federation)
   monkeypatch.setattr(remote_projects, "federation_request", federation)
   monkeypatch.setattr(remote_project_chats, "federation_stream", stream)
-  monkeypatch.setattr(remote_project_chats, "theme_data", lambda _data_dir: GUEST_THEME)
+  # The session answer carries this Möbius's theme (frame_relay.own_theme).
+  monkeypatch.setattr(frame_relay, "theme_data", lambda _data_dir: GUEST_THEME)
   invites.inbox_limiter.reset()
   return state
 

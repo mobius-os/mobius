@@ -223,7 +223,7 @@ def test_account_errors_carry_codes(client, auth, db, monkeypatch):
   client.headers["Origin"] = "https://shared.example"
   unlinked = client.post("/api/connect/browser-access/accounts", json={"recipient_handle": "alice"}, headers=auth)
   assert unlinked.status_code == 409
-  assert unlinked.json() == {"detail": "Link your mobius.you account in Identity first.", "code": "account_unlinked"}
+  assert unlinked.json() == {"detail": "Link your mobius.you account in Settings › Accounts › Möbius first.", "code": "account_unlinked"}
   inbox = client.get("/api/connect/browser-access/shared", headers=auth)
   assert inbox.status_code == 409 and inbox.json()["code"] == "account_unlinked"
   invalid = client.post("/api/connect/browser-access/accounts", json={"recipient_handle": "-bad-"}, headers=auth)

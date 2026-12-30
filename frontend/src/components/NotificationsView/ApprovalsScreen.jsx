@@ -17,7 +17,7 @@ import {
   SUBMIT_ERRORS, answerEntry, checklistEntry, checklistHead, entryClass, newCid, refusalCode, useChecklistDetails,
 } from '../ChatView/OwnerRequestsPanel.jsx'
 import {
-  DRAFTED, SENDING, answerItems, approvingOption, initialOwnerRequestsLocal, isApproved, isEditable, ownerRequestsReducer, ownerRequestsView,
+  DRAFTED, answerItems, approvingOption, initialOwnerRequestsLocal, isApproved, isEditable, ownerRequestsReducer, ownerRequestsView,
 } from '../ChatView/ownerRequests.js'
 import './ApprovalsScreen.css'
 
@@ -132,8 +132,6 @@ function inSeenOrder(chats, seen) {
   return [...seen.values()]
 }
 
-const heldAs = (local, status) => new Set(Object.values(local.held).filter(held => held.status === status).map(held => held.request.id))
-
 /** `onSent({ note, chats })` closes the screen once a press sent everything ticked. */
 export default function ApprovalsScreen({ onBack, onSent, onOpenTarget, focusBack = false }) {
   const queryClient = useQueryClient()
@@ -146,7 +144,7 @@ export default function ApprovalsScreen({ onBack, onSent, onOpenTarget, focusBac
   const sent = useRef({ count: 0, approvals: true, chats: new Map() }) // everything this screen has sent
   const groups = inSeenOrder(chats, seen.current).map(chat => {
     const local = locals[chat.chat_id] || UNTOUCHED
-    return { chat, local, view: ownerRequestsView(chat.requests, local, undefined, heldAs(local, SENDING)) }
+    return { chat, local, view: ownerRequestsView(chat.requests, local) }
   }).filter(({ view }) => view.entries.length > 0)
   const chatOf = new Map(groups.flatMap(({ chat, view }) => view.entries.map(entry => [entry.id, chat.chat_id])))
   const entries = groups.flatMap(({ view }) => view.entries)

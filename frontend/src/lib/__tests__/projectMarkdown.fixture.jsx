@@ -1,11 +1,13 @@
 // A project's Markdown file in the project's Files, over an in-page fake
 // backend and without the shell around it, as on a guest's page of the project
-// (projectMarkdownMounted.test.js). `window.reads` lists the files read.
+// (projectMarkdownMounted.test.js). `window.reads` lists the files read, and
+// `window.fileDocumentHtml` is the renderer itself.
 // All content invented.
 import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import ProjectFinder from '../../components/Projects/ProjectFinder.jsx'
+import { fileDocumentHtml } from '../../components/FileView/fileDocument.js'
 import '../../index.css'
 
 const GUIDE = `# Garden
@@ -33,8 +35,12 @@ const SIGN = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><re
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 const text = (path, content, mime) => json({ path, content, mime_type: mime, revision: 'r1' })
 
+// The theme every Möbius page is given; code takes its colours from it.
+document.head.insertAdjacentHTML('beforeend', '<style>:root{color-scheme:light;--bg:#fff;--surface:#f6f6f6;--text:#1a1a1a;--muted:#6b6b6b;--accent:#3b6fd4;--green:#0b7a4b;--warning:#8a5a00}</style>')
+
 window.fetch = async () => json({})
 window.reads = []
+window.fileDocumentHtml = fileDocumentHtml
 const fileSource = {
   id: 'garden',
   readOnly: false,

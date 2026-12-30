@@ -74,9 +74,7 @@
 .project-menu__popover button,
 .projects-sort__menu button,
 .project-finder__add-menu button,
-.project-tree__menu button,
-.project-artifacts__menu .m-menu__row,
-.project-toolbar__menu .m-menu__row { width: 100%; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 0; color: var(--text); background: transparent; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.project-tree__menu button { width: 100%; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 0; color: var(--text); background: transparent; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 :is(.project-menu__popover, .project-finder__add-menu, .project-tree__menu, .project-artifacts__menu, .project-toolbar__menu) :is([role^="menuitem"], .project-menu__danger) svg { flex: 0 0 auto; opacity: .85; }
 :is(.project-menu__popover, .project-tree__menu, .project-artifacts__menu) .project-menu__danger { color: var(--danger-text, var(--danger)); }
 .project-menu__popover button:disabled { opacity: .45; cursor: default; }
@@ -84,17 +82,13 @@
   .project-menu__popover button:hover:not(:disabled),
   .projects-sort__menu button:hover,
   .project-finder__add-menu button:hover,
-  .project-tree__menu button:hover,
-  .project-artifacts__menu .m-menu__row:hover:not(:disabled),
-  .project-toolbar__menu .m-menu__row:hover:not(:disabled) { background: color-mix(in srgb, var(--bg) 68%, transparent); }
+  .project-tree__menu button:hover { background: color-mix(in srgb, var(--bg) 68%, transparent); }
 }
 @media (max-width: 720px) {
   .project-menu__popover button,
   .projects-sort__menu button,
   .project-finder__add-menu button,
-  .project-tree__menu button,
-  .project-artifacts__menu .m-menu__row,
-  .project-toolbar__menu .m-menu__row { min-height: 44px; padding: 9px 11px; font-size: 14px; }
+  .project-tree__menu button { min-height: 44px; padding: 9px 11px; font-size: 14px; }
 }
 .projects-sort { position: relative; }
 .projects-sort__menu {
@@ -267,7 +261,6 @@
 .projects-collection__title { min-width: 0; display: flex; align-items: center; gap: 8px; }
 .projects-collection__shared { flex: none; color: var(--muted); }
 
-.projects-collection--list { display: grid; gap: 1px; }
 .projects-collection__pin {
   flex: 0 0 auto;
   width: 36px;
@@ -511,6 +504,7 @@
 }
 .project-finder__changes > summary::-webkit-details-marker { display: none; }
 .project-finder__changes > summary > span { display: inline-flex; align-items: center; gap: 7px; }
+.project-finder__changes > summary > span:first-child { flex: 1; }
 .project-finder__commit { display: grid; gap: 6px; padding: 4px 12px 10px; }
 .project-finder__commit > div { display: flex; gap: 8px; }
 .project-finder__commit .m-input { flex: 1; min-height: 36px; }
@@ -834,41 +828,13 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__code pre {
   margin: 0;
   padding: clamp(14px, 3vw, 24px);
-  color: var(--text);
+  color: var(--code-text);
   background: var(--bg);
   font: 13px/1.6 var(--mono);
   font-variant-ligatures: none;
   tab-size: 2;
   white-space: pre;
 }
-/* Compact, theme-adaptive syntax palette for the read view. The app's markdown
-   code blocks ship no token colors; the Finder is a primary inspection surface,
-   so it earns a quiet one: strings and numbers are --text tinted with a little
-   of a status role (green, warning), low enough in chroma to stay neutral
-   chrome. Keywords take no hue (accent is kept for small marks): bold --text
-   faded toward --muted, so they stay distinct from bold names. Comments are
-   --muted italic. */
-.project-finder__code .hljs-keyword,
-.project-finder__code .hljs-selector-tag,
-.project-finder__code .hljs-literal,
-.project-finder__code .hljs-section,
-.project-finder__code .hljs-doctag { color: color-mix(in srgb, var(--muted) 45%, var(--text)); font-weight: 600; }
-.project-finder__code .hljs-string,
-.project-finder__code .hljs-regexp,
-.project-finder__code .hljs-attr,
-.project-finder__code .hljs-attribute { color: color-mix(in srgb, var(--green-text, var(--green)) 50%, var(--text)); }
-.project-finder__code .hljs-title,
-.project-finder__code .hljs-name,
-.project-finder__code .hljs-built_in,
-.project-finder__code .hljs-type { color: var(--text); font-weight: 600; }
-.project-finder__code .hljs-number,
-.project-finder__code .hljs-symbol,
-.project-finder__code .hljs-bullet { color: color-mix(in srgb, var(--warning-text, var(--warning)) 50%, var(--text)); }
-.project-finder__code .hljs-comment,
-.project-finder__code .hljs-quote,
-.project-finder__code .hljs-meta { color: var(--muted); font-style: italic; }
-.project-finder__code .hljs-emphasis { font-style: italic; }
-.project-finder__code .hljs-strong { font-weight: 700; }
 .project-finder__notice {
   margin: 0;
   padding: 7px 12px;
@@ -1127,7 +1093,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   text-align: right;
   user-select: none;
 }
-.project-finder__code-body--numbered pre + pre { padding-left: 12px; }
+.project-finder__gutter + pre { padding-left: 12px; }
 .project-finder__gutter-mark {
   position: absolute;
   left: 0;
@@ -1243,7 +1209,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-split-diff { flex: 1; min-height: 0; overflow: auto; font: 12.5px/20px var(--mono); font-variant-ligatures: none; }
 .project-split-diff__head { position: sticky; top: 0; z-index: 1; display: grid; grid-template-columns: 1fr 1fr; min-width: 720px; border-bottom: 1px solid var(--border-light); background: var(--surface); color: var(--muted); font: 600 11px/28px var(--font); }
 .project-split-diff__head span { padding: 0 12px; }
-.project-split-diff__head span + span { border-left: 1px solid var(--border-light); }
+.project-split-diff__head > span:not(:first-child) { border-left: 1px solid var(--border-light); }
 .project-split-diff__hunk { min-width: 720px; }
 .project-split-diff__meta { padding: 2px 12px; color: var(--muted); font-size: 12px; }
 .project-split-diff__row { display: grid; grid-template-columns: 46px minmax(0, 1fr) 46px minmax(0, 1fr); }

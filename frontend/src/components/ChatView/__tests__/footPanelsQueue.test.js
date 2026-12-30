@@ -31,11 +31,10 @@ const PARAGRAPH = 'When I tap outside it should close. Then the scroll should no
 
 test('a closed queue lists only the message being edited, also while it closes', { skip }, async () => {
   const queue = ['a', 'b', 'c', 'd'].map(cid => ({ cid, content: `Message ${cid}` }))
-  const { context, page } = await open({ width: 390, height: 780, queue, ready: '.queued' })
+  const { context, page } = await open({ width: 390, height: 780, queue, queueClosed: true, ready: '.queued' })
   try {
     const rows = page.locator('.queued__row')
-    await page.locator('.queued__hdr').click()
-    await page.waitForFunction(() => !document.querySelector('.queued__row'))
+    assert.equal(await rows.count(), 0, 'several start closed')
     await page.evaluate(() => window.openChat.edit('b'))
     await settled(page)
     assert.deepEqual(await rows.locator('.queued__text').allTextContents(), ['Message b'])

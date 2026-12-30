@@ -126,8 +126,8 @@ def recent(host_id: str, limit: int = 20) -> list[dict]:
       "id": rid, "finished_at": finished_at,
       "outcome": terminal.get("outcome"),
       "exit_code": terminal.get("exit_code"),
-      # Command text is never persisted; the app still reads this key.
-      "label": None,
+      # Command text is never persisted: only the caller's own description.
+      "label": terminal.get("description"),
     })
   return items
 
@@ -146,9 +146,13 @@ def _finished(db: sqlite3.Connection, request_id: str) -> dict | None:
     "SELECT fingerprint,finished_at,output_seq,result FROM finished "
     "WHERE request_id=?", (request_id,),
   ).fetchone()
-  return ({"fingerprint": row[0], "finished_at": row[1],
-           "output_seq": row[2], "result": json.loads(row[3])}
-          if row is not None else None)
+  if row is None:
+    return None
+  result = json.loads(row[3])
+  # Belongs to the owner's list (recent), not to the caller's result.
+  result.pop("description", None)
+  return {"fingerprint": row[0], "finished_at": row[1],
+          "output_seq": row[2], "result": result}
 
 
 def _available_next(db: sqlite3.Connection, request_id: str) -> int:

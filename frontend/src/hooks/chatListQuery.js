@@ -90,6 +90,22 @@ export function useChatListPaging() {
   return useQuery({ queryKey: chatListPagingKey, enabled: false, gcTime: Infinity }).data
 }
 
+/**
+ * What the drawer's list says about one chat that its own detail does not:
+ * `{ shared, title }`, or null when no loaded page carries it (or for no
+ * chat). Reads the cached list only; re-renders only when these change.
+ */
+export function useChatListRowFacts(chatId) {
+  return useQuery({
+    queryKey: chatListKey,
+    enabled: false,
+    select: rows => {
+      const row = chatId == null ? null : (rows || []).find(each => String(each?.id) === String(chatId))
+      return row ? { shared: !!row.shared, title: row.title || '' } : null
+    },
+  }).data ?? null
+}
+
 export function useChatListQuery({ reconcile } = {}) {
   return useQuery({
     queryKey: chatListKey,

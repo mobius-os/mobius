@@ -1,4 +1,5 @@
 """Contracts for durable delegated tasks and restrictive child policy."""
+from sqlalchemy import event
 from sqlalchemy.orm import object_session
 from app import transcript_rows
 from app.chat_writer import create_chat
@@ -15,6 +16,7 @@ import threading
 import pytest
 
 from app import auth, models
+from app.database import engine
 from app.chat_writer import (
   AppendPending, Barrier, FinishRun, PromotePending, ResolvePark, StartTurn,
   await_ack, get_writer,
@@ -683,7 +685,7 @@ def test_app_token_can_only_submit_bounded_work_under_its_own_child(
     "/api/delegations/capabilities", headers=child_auth,
   )
   assert capabilities.status_code == 200, capabilities.text
-  assert capabilities.json()["app_id"] == app_id
+  assert capabilities.json()["helpers"] == {}
   assert capabilities.json()["models"]["codex"][0]["id"] == "gpt-5.6-sol"
   nested = client.post("/api/delegations", json={
     **body,
@@ -3290,6 +3292,27 @@ def test_pre_atomic_completed_delivery_repair_remains_supported(db):
   assert db.get(
     models.Delegation, delegation_id,
   ).incorporated_run_id is None
+
+
+def test_delivery_repair_reads_only_its_own_chats_runs(db):
+  """The recovery sweep repairs every owed parent each minute. Through the
+  status index each repair read every completed run of every chat: 49 MB a
+  parent on a mature instance."""
+  statements = []
+
+  def capture(_conn, _cursor, statement, parameters, _context, _many):
+    if "activity_delivery_json" in statement:
+      statements.append((statement, parameters))
+
+  event.listen(engine, "before_cursor_execute", capture)
+  try:
+    delegations_mod.repair_completed_activity_deliveries(db, "any-chat")
+  finally:
+    event.remove(engine, "before_cursor_execute", capture)
+  [(statement, parameters)] = statements
+  with engine.connect() as conn:
+    plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)]
+  assert plan == ["SEARCH chat_runs USING INDEX ix_chat_runs_latest (chat_id=?)"]
 
 
 @pytest.mark.parametrize("contract", [

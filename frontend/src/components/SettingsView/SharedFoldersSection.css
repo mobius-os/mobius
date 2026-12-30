@@ -1,11 +1,5 @@
 /* Shared folders reuse Settings rows, provider rows and buttons; only their own pieces live here. */
 
-/* The Settings row: titled like AI providers; the row opens the page. */
-.shared-folders-summary .shared-folders-summary__row {
-  /* The loaded row is two text lines plus padding; the placeholder is held to the same height so nothing below moves. */
-  min-height: 64px;
-}
-
 .shared-folders__intro {
   margin: 0 0 12px;
 }

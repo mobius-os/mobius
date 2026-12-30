@@ -105,7 +105,7 @@
   gap: 8px;
   min-height: 42px;
   padding: 7px 8px 7px 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 58%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--text) 24%, var(--border));
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface) 94%, transparent);
   color: var(--text);
@@ -120,7 +120,7 @@
 
 .screen-control-button:hover {
   background: var(--surface);
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--text) 40%, var(--border));
 }
 
 .screen-control-button:focus-visible {
@@ -148,7 +148,7 @@
   align-items: center;
   padding: 0 10px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  background: var(--btn-fill, var(--surface-2));
   color: var(--text);
 }
 
@@ -447,12 +447,12 @@
   pointer-events: none;
   touch-action: none;
 }
-/* Behind the open drawer, a working chat's label sweep redrew the page on every
-   frame, and the composer's frost was blended again on every frame the drawer's
-   list scrolled. Both rest until the drawer closes: the label stays readable
-   and the composer keeps its tint. */
-.shell__content[aria-hidden="true"] :is(.chat__activity-label-sweep, .chat__subagent-name-sweep) {
-  animation: none;
+/* Behind the open drawer, or a sheet opened from it, the composer's frost was
+   blended again on every frame the list in front scrolled, and a working chat's
+   label sweep drew behind it. Both rest until it closes: the label stays
+   readable and the composer keeps its tint. */
+.shell__content[aria-hidden="true"] .chat__label-sweep {
+  visibility: hidden;
 }
 .shell__content[aria-hidden="true"] :is(.chat__pill, .chat__plus) {
   backdrop-filter: none;
@@ -652,7 +652,8 @@
 }
 /* Selection is a background change only: same box, same width, no accent edge
    and no accent text. An unselected tab keeps its hairline so its bounds read;
-   hover is a light fill. Nothing here changes a tab's size. */
+   hover is a light fill. Nothing here changes a tab's size. With several panes,
+   workspace.css strengthens the selected pane's tab. */
 /* Hover (unselected tabs only, so the selected tab never changes under the
    pointer) is a lighter fill than the selected tab, and only with a pointer, so
    a touch tab left in a hover state never looks selected. Muted text drops

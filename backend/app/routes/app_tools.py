@@ -64,7 +64,7 @@ async def call_app_tool(
   )
   result, is_error = await app_tools.call_app_tool(
     db,
-    principal.owner,
+    principal,
     exposed_name=body.name,
     arguments=body.arguments,
     moment=moment,

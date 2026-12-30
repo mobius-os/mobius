@@ -253,12 +253,7 @@ test('review backdrop is owned by its tiled Settings pane', async ({ page }) => 
   // still exposed to assistive technology and accepts ordinary input while
   // the local review remains open.
   expect(await dialog.getAttribute('aria-modal')).toBe('false')
-  expect(await settingsPane.evaluate(node => ({
-    rootInert: node.inert,
-    inertDescendants: node.querySelectorAll('[inert]').length,
-  }))).toEqual({ rootInert: false, inertDescendants: expect.any(Number) })
-  const inertDescendants = await settingsPane.locator('[inert]').count()
-  expect(inertDescendants).toBeGreaterThan(0)
+  await expect(settingsPane.getByRole('button', { name: 'Review update', exact: true })).toHaveCount(0)
   const siblingComposer = siblingPane.getByRole('textbox', { name: 'Message Möbius…' })
   await siblingComposer.fill('The other pane remains interactive')
   await expectComposerValue(siblingComposer, 'The other pane remains interactive')

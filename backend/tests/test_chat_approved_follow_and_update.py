@@ -1,12 +1,12 @@
-"""Chat approval cards for following a sent pull request and for an ask-before-push update.
+"""Chat approval cards for following a sent pull request and for publishing one.
 
 Each card is platform-written, pins the exact record, version and account, and
 is spent once from a live top-level owner conversation. Neither apply writes to
-GitHub: Follow writes the follow-up grant the owner's own Follow writes, and an
-update card mints the one grant update-existing accepts in place of the owner's
-own Update PR press.
+GitHub: Follow writes the follow-up grant the owner's own Follow writes, and a
+publish card mints the one chat_publish grant its route accepts from that
+conversation (a send, a Ready or an update), in place of the owner's own press.
 """
-import asyncio
+import json
 
 import pytest
 from fastapi import HTTPException
@@ -57,7 +57,7 @@ def test_follow_card_switches_following_on_once_at_the_version_shown(follow):
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert card["prompt"] == f"Follow {NAME}#{NUMBER}"
   # The branch and version the pushes cover are read out, not only pinned.
-  assert card["context"] == ("Reviewed fix\n"
+  assert card["context"] == ("“Reviewed fix”\n"
                              "Branch: fix/x\n"
                              f"Version: {HEAD[:7]}, as it is on GitHub now\n"
                              f"Pushes: {grants.FOLLOW_MODES['ask']}\n"
@@ -137,9 +137,9 @@ def test_a_follow_card_for_another_pull_request_is_refused(follow):
   assert not db.query(models.OwnerInputRequest).count()
 
 
-def test_only_the_card_approves_follow_or_an_update_never_a_cited_message():
+def test_only_the_card_approves_follow_or_a_publication_never_a_cited_message():
   payloads = {"follow": {"record_id": "rec1", "repo": NAME, "number": NUMBER, "head_sha": HEAD, "push_mode": "ask"},
-              "update": {"record_id": "rec1", "repo": NAME, "number": NUMBER, "head_sha": HEAD}}
+              "publish": {"record_id": "rec1", "operation": "update_existing", "head_sha": HEAD}}
   for action, payload in payloads.items():
     with pytest.raises(ValueError, match="only on its own card"):
       routes.ChatStatusIntent(action=action, payload=payload, owner_message=CITED)
@@ -149,89 +149,104 @@ def test_an_app_created_conversation_cannot_ask_to_follow(follow):
   db, principal, _record, _live = follow
   db.query(models.Chat).filter_by(id=principal.chat_id).update({"created_by_app_id": 1})
   db.commit()
-  assert refused(ask, db, principal, follow_intent()) == 409
+  assert refused(ask, db, principal, follow_intent()) == 403
   assert grant_row(db) is None
 
 
-# -- Ask-before-push update -------------------------------------------------------
+# -- Publish card: a send, a Ready or an update -------------------------------------
 
 NEXT = "c" * 40
+FILES = [{"path": ".github/workflows/ci.yml", "status": "modified", "added": 1, "removed": 0, "binary": False,
+          "submodule": False},
+         {"path": "app.py", "status": "modified", "added": 1, "removed": 0, "binary": False, "submodule": False}]
 
 
 def prepared_update(record, **plan):
   """The update a round prepared for the owner, with the PR text it was reviewed against (the live title and body)."""
   return {**record, "status": "prepared", "plan": {
     **record["plan"], "action": "pr_update", "head_sha": NEXT, "base_sha": "e" * 40,
-    "title": "A better change", "body_draft": "New body", "diff_stat": "1 file changed, 2 insertions(+)",
+    "title": "A better change", "body_draft": "New body", "diff_stat": "9 files changed, 99 insertions(+)",
     "pr_metadata": {"old_title": "A change", "old_body": "Body"}, **plan}}
 
 
+def connect(user_id=42):
+  from app import github_auth
+  github_auth.STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+  github_auth.STATE_PATH.write_text(json.dumps({"token": "gh-tok", "login": "octocat", "user_id": user_id,
+                                                "scopes": ["public_repo", "workflow"]}))
+
+
 @pytest.fixture
-def update(follow):
+def update(follow, monkeypatch):
   db, principal, record, live = follow
   autopilot.stamp_grant(db, 1, "rec1", push_mode="ask", **grants.publication._autopilot_grant_fields(record))
   staged = prepared_update(record)
   _write(1, staged)
+  connect()
+
+  async def changes(_record, *, target, **asked):  # read from Git in the route; test_publish_approval reads a checkout
+    assert target is None and asked["live"]["head_sha"] == live["head_sha"]
+    return {"files": 2, "added": 2, "removed": 0, "list": FILES, "earlier_list": [], "commits": 1}
+
+  monkeypatch.setattr(grants, "reviewed_changes", changes)
   return db, principal, staged, live
 
 
 def update_intent(**changes):
-  return routes.ChatStatusIntent(action="update", payload={
-    "record_id": "rec1", "repo": NAME, "number": NUMBER, "head_sha": NEXT, **changes})
+  return routes.ChatStatusIntent(action="publish", payload={
+    "record_id": "rec1", "operation": "update_existing", "head_sha": NEXT, **changes})
 
 
 def press(db, principal, record):
-  """update-existing's ask-mode guard, for this caller and the exact record it confirms."""
+  """update-existing's approval spend, for this caller and the exact record it confirms."""
   from app.github_contributions import PUBLICATION_APPROVAL_FIELDS
-  body = grants.publication.ContributionUpdateBody(
-    expected_record={key: record.get(key) for key in PUBLICATION_APPROVAL_FIELDS})
-  asyncio.run(grants.publication._require_owner_press_in_ask_mode(
-    grant_row(db), principal, db=db, app_id=1, record_id="rec1", body=body))
+  grants.publication._spend_publish_approval(
+    db, principal, 1, "rec1", "update_existing", {key: record.get(key) for key in PUBLICATION_APPROVAL_FIELDS})
 
 
-def test_update_card_quotes_the_new_text_and_lets_this_chat_send_that_update_once(update):
+def test_publish_card_quotes_the_update_and_lets_this_chat_send_it_once(update):
   db, principal, staged, _live = update
   intent = update_intent()
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert card["prompt"] == f"Update {NAME}#{NUMBER} on GitHub"
-  assert card["context"] == ("A change\n"
-                             "Pushes: version ccccccc to octocat/project, branch fix/x\n"
-                             "Title, exactly as posted: A better change\n"
-                             "Description, exactly as posted: New body")
-  assert requests.shown_whole(card) and card["changes"] == {"files": 1, "added": 2, "removed": 0}
+  assert card["context"] == ("“A change”\n"
+                             "Title, exactly as posted: A better change")
+  # GitHub's page still shows the old text, so the card opens the prepared one.
+  assert card["links"] == [{"label": "See it in Contribute", "url": "/shell/?app=contribute&intent=review%3Arec1"}]
+  # The counts and files are Git's, not the record's diff_stat.
+  assert requests.shown_whole(card) and card["changes"] == {"files": 2, "added": 2, "removed": 0}
   # update-existing refuses this conversation's agent until the owner ticks.
   assert refused(press, db, principal, staged) == 403
   answer(db, approval_id)
   result = apply(db, principal, approval_id, intent)
-  assert result["state"] == "granted" and "/update-existing" in result["next"]
-  assert result["expected_record"]["plan"]["head_sha"] == NEXT
+  assert result["state"] == "granted" and result["route"].endswith("/rec1/update-existing")
+  assert result["request"]["expected_record"]["plan"]["head_sha"] == NEXT
   assert refused(apply, db, principal, approval_id, intent) == 409  # spent
-  # Another record, another conversation or a helper never spends it; this conversation spends it once.
+  # Another record, another conversation, a helper or an app never spends it; this conversation spends it once.
   assert refused(press, db, principal, {**staged, "title": "Something else"}) == 403
   for other in (routes.Principal(owner=principal.owner, app_id=None, chat_id="other-chat", run_id="other-run"),
                 routes.Principal(owner=principal.owner, app_id=None, chat_id=principal.chat_id,
-                                 run_id=principal.run_id, delegation_id="child")):
+                                 run_id=principal.run_id, delegation_id="child"),
+                routes.Principal(owner=principal.owner, app_id=1, scope="app")):
     assert refused(press, db, other, staged) == 403
   press(db, principal, staged)
   assert refused(press, db, principal, staged) == 403
 
 
-def test_the_update_grant_is_spent_only_while_the_cards_account_is_connected(update, monkeypatch):
-  from app import contribution_review_runs as reviews
+def test_the_publish_grant_is_spent_only_while_the_cards_account_is_connected(update):
   db, principal, staged, _live = update
   intent = update_intent()
   approval_id = ask(db, principal, intent)["approval_id"]
   answer(db, approval_id)
   apply(db, principal, approval_id, intent)
-  # Another GitHub account connected since the tick: update-existing refuses this conversation's agent.
-  monkeypatch.setattr(reviews, "read", lambda *args: {"id": 99})
+  connect(user_id=99)  # another GitHub account connected since the tick
   assert refused(press, db, principal, staged) == 403
-  monkeypatch.setattr(reviews, "read", lambda *args: {"id": 42})
+  connect(user_id=42)
   press(db, principal, staged)
 
 
-def test_an_update_changed_after_the_tick_mints_nothing_and_the_tick_stands(update):
+def test_a_publication_changed_after_the_tick_mints_nothing_and_the_tick_stands(update):
   db, principal, staged, _live = update
   intent = update_intent()
   approval_id = ask(db, principal, intent)["approval_id"]
@@ -246,11 +261,10 @@ def test_an_update_changed_after_the_tick_mints_nothing_and_the_tick_stands(upda
   assert apply(db, principal, approval_id, intent)["state"] == "granted"
 
 
-def test_no_update_card_outside_ask_mode_for_a_successor_or_for_changed_pr_text(update, monkeypatch):
-  db, principal, staged, live = update
+def test_a_publish_card_is_offered_in_any_follow_mode_but_never_for_a_successor_or_changed_pr_text(update, monkeypatch):
+  db, principal, staged, _live = update
   autopilot.set_enabled(db, 1, "rec1", True, push_mode="auto")
-  assert refused(ask, db, principal, update_intent()) == 409
-  autopilot.set_enabled(db, 1, "rec1", True, push_mode="ask")
+  assert ask(db, principal, update_intent())["state"] == "waiting_for_owner"
   _write(1, prepared_update(staged, successor={"base_branch": "main"}))
   assert refused(ask, db, principal, update_intent()) == 409
   _write(1, staged)
@@ -258,9 +272,29 @@ def test_no_update_card_outside_ask_mode_for_a_successor_or_for_changed_pr_text(
   monkeypatch.setattr(grants.publication, "_autopilot_live_target",
                       lambda *a: {**reads(*a), "body": "Someone rewrote the description"})
   assert refused(ask, db, principal, update_intent()) == 409
-  assert not db.query(models.OwnerInputRequest).count()
+  assert refused(ask, db, principal, update_intent(head_sha="d" * 40)) == 409  # another version
+
+
+def test_an_old_update_card_can_never_be_applied_as_a_publication(update):
+  """An update card asked before publish cards existed fails safely: its action is gone, so nothing is spent."""
+  with pytest.raises(ValueError):
+    routes.ChatStatusIntent(action="update", payload={"record_id": "rec1", "repo": NAME, "number": NUMBER,
+                                                      "head_sha": NEXT})
+  db, principal, staged, _live = update
+  from app import owner_grants
+  owner_grants.mint(db, principal.owner, 1, "nonce", "ask_update", "f" * 64, "0" * 64)
+  assert refused(press, db, principal, staged) == 403  # a live ask_update grant is no chat_publish grant
 
 
 def test_the_owners_own_press_needs_no_card(update):
   db, principal, staged, _live = update
-  press(db, routes.Principal(owner=principal.owner, app_id=None), staged)
+  owner = routes.Principal(owner=principal.owner, app_id=None)
+  press(db, owner, staged)
+  press(db, owner, staged)
+
+
+def test_an_app_created_conversation_cannot_ask_to_publish(update):
+  db, principal, _staged, _live = update
+  db.query(models.Chat).filter_by(id=principal.chat_id).update({"created_by_app_id": 1})
+  db.commit()
+  assert refused(ask, db, principal, update_intent()) == 403

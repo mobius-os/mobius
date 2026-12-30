@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Awaitable, Callable, Protocol
 
+from app import skills as skills_mod
 from app.boot_timing import BootStopwatch
 from app.database import SessionLocal
 from app.memory_observability import record_memory_checkpoint
@@ -317,6 +318,28 @@ def _remove_legacy_app_engine_homes(context: StartupContext) -> None:
     context.logger.info("removed legacy app engine homes: %s", ", ".join(removed))
 
 
+def _import_subagents_app_choices(context: StartupContext) -> None:
+  """Move the retired Subagents app's saved helper choices into Settings."""
+  import json
+
+  from app import models
+  from app.providers import import_subagents_app_choices
+
+  with SessionLocal() as db:
+    row = db.query(models.App.id).filter(
+      models.App.slug == "subagents", models.App.deleted_at.is_(None),
+    ).first()
+  if row is None:
+    return
+  saved = Path(context.settings.data_dir) / "apps" / str(row.id) / "config.json"
+  try:
+    config = json.loads(saved.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return
+  if import_subagents_app_choices(context.settings.data_dir, config):
+    context.logger.info("helper choices moved from the Subagents app into Settings")
+
+
 def _migrate_saved_theme(context: StartupContext) -> None:
   """Bring a saved theme.css forward before the theme is served.
 
@@ -337,7 +360,7 @@ def _migrate_saved_theme(context: StartupContext) -> None:
     context.logger.info("moved saved theme.css from retired default colours")
 
 
-_SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
+_SKILL_RECONCILER = skills_mod.PLATFORM_SKILL_RECONCILER
 
 
 _SKILL_RECONCILE_TIMEOUT_SECONDS = 120
@@ -358,13 +381,8 @@ def _start_platform_skills_reconcile(context: StartupContext) -> None:
   checkout it reads, and app installs (bootstrap apps, app update batches)
   run the same reconcile under an in-process lock this process cannot hold.
   """
-  from app.config import _read_build_info
-
-  if "backend/scripts/init_skills.py" in (_read_build_info().get("image_inputs") or {}):
-    # An image built before this handoff still runs its own reconciler from
-    # the entrypoint with its baked seeds. Running both would let the older
-    # one retire and revert templates this checkout adds on every restart, so
-    # the served step takes over only once the container is replaced.
+  if skills_mod.platform_skills_follow_image():
+    # The served step takes over only once the container is replaced.
     context.logger.info("platform skills stay with this image until it is replaced")
     return
   # A file, not a pipe: nothing reads the output until the join.
@@ -494,6 +512,7 @@ def _read_restart_authorization(context: StartupContext) -> None:
 def _freeze_legacy_app_runtimes(context: StartupContext) -> None:
   """Freeze pre-isolation live files before any editing or scheduled work resumes."""
   from app.applied_app_runtime import (
+    adopt_accepted_creations,
     bootstrap_legacy_runtimes,
     migrate_accepted_service_contracts,
     migrate_legacy_job_declarations,
@@ -507,6 +526,7 @@ def _freeze_legacy_app_runtimes(context: StartupContext) -> None:
     service_count, service_warnings = migrate_accepted_service_contracts(db)
     job_count, job_warnings = migrate_legacy_job_declarations(db)
     warnings.extend(service_warnings)
+    warnings.extend(adopt_accepted_creations(db)[1])
     warnings.extend(job_warnings)
     for app in db.query(models.App).all():
       try:
@@ -631,7 +651,7 @@ def _sweep_git_transfers(_context: StartupContext) -> None:
 
 def _sweep_contribution_git_scratch(_context: StartupContext) -> None:
   """Discard contribution Git scratch an earlier process left behind."""
-  from app.github_contribution_git import sweep_scratch_root
+  from app.server_git import sweep_scratch_root
 
   sweep_scratch_root()
 
@@ -955,6 +975,7 @@ DATABASE_STARTUP_TASKS = (
   StartupTask("read restart authorization", _read_restart_authorization),
   StartupTask("freeze legacy app runtimes", _freeze_legacy_app_runtimes),
   StartupTask("remove legacy app engine homes", _remove_legacy_app_engine_homes),
+  StartupTask("import Subagents app choices", _import_subagents_app_choices),
   StartupTask(
     "interrupt legacy read helpers",
     _interrupt_legacy_read_helpers,

@@ -162,6 +162,31 @@
 .canvas-owner-confirm__fact + .canvas-owner-confirm__fact { border-top: 1px solid var(--border); }
 .canvas-owner-confirm__fact dt { color: var(--muted); }
 .canvas-owner-confirm__fact dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text); font-weight: 600; }
+/* Text the record supplies, exactly as posted: a quote with a rule beside every line. */
+.canvas-owner-confirm__fact .canvas-owner-confirm__quote {
+  padding-left: 10px;
+  border-left: 3px solid var(--border);
+  font-weight: 400;
+}
+
+/* A publication: a wider card whose middle (facts and changed files) is its
+   one scroller, so the title and buttons stay on screen around it. */
+.canvas-owner-confirm--changes .canvas-file-export__card {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 720px);
+  overflow: hidden;
+}
+.canvas-owner-confirm--changes .canvas-owner-confirm__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0 -6px;
+  padding: 0 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.canvas-owner-confirm--changes .canvas-owner-confirm__facts { max-height: none; overflow: visible; }
+.canvas-owner-confirm--changes .canvas-file-export__actions { flex: none; margin-top: 16px; }
 
 .canvas-file-export__card .canvas-owner-confirm__notice {
   margin: 0 0 12px;
@@ -186,6 +211,10 @@
 
 @media (max-width: 480px) {
   .canvas-owner-confirm__fact { grid-template-columns: minmax(0, 1fr); }
+  /* A phone gives a patch's lines what room it can. */
+  .canvas-file-export.canvas-owner-confirm--changes { padding: 10px; }
+  .canvas-owner-confirm--changes .canvas-file-export__card { padding: 20px 18px; }
+  .canvas-owner-confirm--changes .canvas-file-export__card::before { margin-bottom: 16px; }
 }
 
 /* Another chat's request answered over the app (OwnerRequestAnswerSheet):

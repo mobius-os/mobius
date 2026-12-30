@@ -26,6 +26,19 @@ const script = (params.get('script') || '').split(',').filter(Boolean).map(step 
   return { kind, at: Number(at || 0) }
 })
 const CHAT = 'asks'
+// `goal=1`: the chat works on a Goal with a checklist; `waits=1`: a timer waits
+// until the answer's turn starts; `plain=1`: enough rows to scroll, no open ask.
+const goalOf = () => (params.get('goal') === '1' ? {
+  id: 'goal-1', revision: running ? 2 : 1, objective: 'Publish the spring release notes', status: 'active', resumable: false,
+  handoff: { kind: running ? 'working' : 'owner_input', reason: null },
+  plan: { version: 1, goal_id: 'goal-1', root_run_id: 'a-ask', objective: 'Publish the spring release notes', revision: 1, updated_at: iso(1000),
+    tasks: [{ id: 'draft', title: 'Draft the notes', status: 'completed', depends_on: [], waiting_on: [], children: [] },
+      { id: 'publish', title: 'Publish them', status: 'running', depends_on: ['draft'], waiting_on: [], children: [] }],
+    delegations: [], summary: { completed: 1, total: 2, running: ['publish'], ready: [], can_complete: false, completion_blockers: ['publish'] } },
+} : null)
+const waitsOf = () => (params.get('waits') === '1' && (!running || params.get('waitsStay') === '1') ? [{
+  id: 'w1', kind: 'timer', status: 'armed', description: 'the site build finishes', can_withdraw: true, delivery_pending: false,
+  created_at: iso(60000), next_check_at: iso(-600000), deadline_at: iso(-3600000) }] : [])
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
 const chats = [{
@@ -46,11 +59,6 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
     tool_count: 2 },
   { type: 'text', content: 'The notes are ready and match the style guide. Three things are yours; they are below.' },
 ] })
-if (params.get('oldMark') === '1' || params.get('oldMarkSame') === '1') messages.push({ role: 'user', hidden: true, kind: 'continuation',
-  continuation_reason: 'owner_request_closed', cid: 'closed-old', ts: now - 570000,
-  owner_answers: [], owner_unanswered: [{ id: 'r-old', kind: 'question', prompt: 'Who is the audience?', asking_run_id: params.get('oldMarkSame') === '1' ? 'a-ask' : 'a1' }],
-  owner_block_run_id: params.get('oldMarkSame') === '1' ? 'a-ask' : 'a1', content: '' })
-
 const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   asking_run_id: 'a-ask',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
@@ -89,8 +97,9 @@ const detail = () => ({
   // As the server reports it, an ended run keeps its id with its final status.
   run_id: running || finished ? 'a-answer' : null, run_status: running ? 'running' : finished ? 'completed' : null,
   runtime_revision: running ? 5 : finished ? 6 : 3,
-  active_assistant_message_id: running ? 'a-answer' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-  waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
+  active_assistant_message_id: running ? 'a-answer' : null, goal: goalOf(), active_goal_objective: goalOf()?.objective || null,
+  handoff: running ? { kind: 'working', reason: null } : null, pending_messages: [], pending_question_id: null,
+  waits: waitsOf(), background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion, running,
 })
 const runtime = () => {
@@ -145,10 +154,19 @@ const quietStream = () => eventStream(controller => {
 // The turn ends, in the server's order: its close saves the reply (the
 // streamed words, or `?canonicalWording=1` a corrected final wording) and
 // moves the block site to it, then done.
+// `work=1`: the saved reply keeps the steps its stream showed, as the server's does.
+const workBlocks = () => {
+  const steps = params.get('work') === '1' ? script.filter(({ kind }) => kind === 'thinking' || kind === 'tool') : []
+  if (!steps.length) return []
+  return [{ type: 'activity', activity_id: `${messages.length}:0:${steps.length}`, message_index: messages.length, start: 0, end: steps.length,
+    entries: steps.map(({ kind }, idx) => ({ idx, item: kind === 'thinking'
+      ? { type: 'thinking', duration_ms: 1000 } : { type: 'tool', tool: 'Bash', status: 'done', input_summary: 'List the notes' } })),
+    tool_count: steps.filter(step => step.kind === 'tool').length }]
+}
 window.endTurn = () => {
   const endedAt = Date.now()
   const final = { role: 'assistant', id: 'a-answer', ts: endedAt - 1000, run_ended_ts: endedAt, blocks: firstTextSent
-    ? [{ type: 'text', content: params.get('canonicalWording') === '1' ? 'The canonical reply uses corrected wording.' : PARTIAL }] : [] }
+    ? [...workBlocks(), { type: 'text', content: params.get('canonicalWording') === '1' ? 'The canonical reply uses corrected wording.' : PARTIAL }] : [] }
   const stream = live
   live = null
   return replayTurnEnd({
@@ -243,19 +261,20 @@ window.blockFrames = {
     this.running = true
     const tick = () => {
       if (!this.running) return
-      const block = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')
-        || document.querySelector('.owner-requests-record')
-      const scroller = block?.closest('.chat__scroll')
-      const list = block?.closest('.chat__list')
+      // The chat on screen: its hidden copy in the other workspace world is not read.
+      const list = [...document.querySelectorAll('.chat__list')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
+      const scroller = list?.closest('.chat__scroll')
+      const block = list?.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')
+        || list?.querySelector('.owner-requests-record')
       const submit = block?.querySelector('.qcard__submit')
       const answered = list?.querySelector(':is(.owner-requests-row, .owner-requests-record) [data-request-id="r-publish"]')
       const answeredTitle = list?.querySelector(':is(.owner-requests-row, .owner-requests-record) [data-request-id="r-title"]')
       const liveCard = list?.querySelector('.owner-requests-row:not(.owner-requests-row--aside) > .owner-requests')
       const liveRow = liveCard?.parentElement
-      const toneMark = [...(list?.querySelectorAll('.owner-requests-row--aside') || [])]
-        .find(node => node.textContent.includes('How formal should the release notes read?'))
+      // The card of this Submit's record: the last one drawn.
+      const sentCard = [...(list?.querySelectorAll('.owner-requests-record > .owner-requests') || [])].at(-1)
       const topOf = id => {
-        const node = block?.querySelector(`[data-request-id="${id}"]`)
+        const node = list?.querySelector(`:is(.owner-requests-row, .owner-requests-record) [data-request-id="${id}"]`)
         return node && scroller ? Math.round(node.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null
       }
       this.frames.push({
@@ -264,53 +283,49 @@ window.blockFrames = {
         publishTop: topOf('r-publish'), titleTop: topOf('r-title'),
         answeredDocTop: answered && scroller ? Math.round(answered.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop) : null,
         titleDocTop: answeredTitle && scroller ? Math.round(answeredTitle.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop) : null,
-        afterCardGap: liveCard && liveRow?.nextElementSibling
-          ? Math.round(liveRow.nextElementSibling.getBoundingClientRect().top - liveCard.getBoundingClientRect().bottom) : null,
+        afterCardGap: sentCard?.parentElement.nextElementSibling
+          ? Math.round(sentCard.parentElement.nextElementSibling.getBoundingClientRect().top - sentCard.getBoundingClientRect().bottom) : null,
         submitTop: submit && scroller ? Math.round(submit.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
-        marks: scroller ? [...document.querySelectorAll('.owner-requests-row--aside')]
+        marks: scroller ? [...(list || document).querySelectorAll('.owner-requests-row--aside')]
           .map(node => Math.round(node.getBoundingClientRect().top - scroller.getBoundingClientRect().top)) : [],
         scrollTop: scroller ? Math.round(scroller.scrollTop) : null,
         scrollHeight: scroller?.scrollHeight ?? null,
         tail: list ? [...list.children].slice(-4).map(node => `${node.className.replace(/chat__msg--assistant |chat__msg /g, '')}:${Math.round(node.getBoundingClientRect().height)}`) : [],
-        footer: !!document.querySelector('.chat__reply--foot'),
-        thinking: !!document.querySelector('.chat__msg--pending-reply'),
+        footer: !!list?.querySelector('.chat__reply--foot'),
+        thinking: !!list?.querySelector('.chat__msg--pending-reply'),
         mode: scroller?.dataset.scrollMode || null,
         clientHeight: scroller?.clientHeight ?? null,
         // The turn's first text: a reply below the block with prose in it.
         text: !!block && !!list?.querySelector(':is(.owner-requests-row, .owner-requests-record) ~ .chat__reply .chat__text'),
         streamText: document.body.textContent.includes('Publishing the notes now'),
         textSent: firstTextSent,
-        sent: submit?.textContent?.trim() === 'Submitted',
-        // The block's card, or the record's that replaces it.
-        cardHeight: (liveCard || list?.querySelector('.owner-requests-record > .owner-requests'))
-          ? Math.round((liveCard || list.querySelector('.owner-requests-record > .owner-requests')).getBoundingClientRect().height) : null,
-        toneMarkDocTop: toneMark && scroller ? Math.round(toneMark.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop) : null,
-        toneMarkCount: [...document.querySelectorAll('.owner-requests-row--aside')]
-          .filter(node => node.textContent.includes('How formal should the release notes read?')).length,
+        sent: sentCard?.querySelector('.qcard__submit')?.textContent?.trim() === 'Submitted',
+        // The open block has only the current answer's footer line below it.
+        openLast: !liveRow || !liveRow.nextElementSibling
+          || (liveRow.nextElementSibling === list.lastElementChild && liveRow.nextElementSibling.matches('.chat__reply--foot, .owner-tail-foot')),
+        openTop: liveRow && scroller ? Math.round(liveRow.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
+        // The answers' record's card, or the block's before the press.
+        cardHeight: (sentCard || liveCard) ? Math.round((sentCard || liveCard).getBoundingClientRect().height) : null,
         arrow: !!document.querySelector('.chat__jump-latest'),
         bottomGap: scroller ? Math.round(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop) : null,
-        toneVisible: !!document.querySelector('.owner-requests-row [data-request-id="r-tone"]'),
-        record: !!document.querySelector('.owner-requests-record [data-request-id="r-publish"]'),
-        publishState: document.querySelector('.owner-requests-row [data-request-id="r-publish"]')?.dataset.state || null,
+        toneVisible: !!list?.querySelector('.owner-requests-row [data-request-id="r-tone"]'),
+        record: !!list?.querySelector('.owner-requests-record [data-request-id="r-publish"]'),
+        publishState: list?.querySelector('.owner-requests-row [data-request-id="r-publish"]')?.dataset.state || null,
+        publishCount: list?.querySelectorAll(':is(.owner-requests-row, .owner-requests-record) [data-request-id="r-publish"]').length ?? 0,
         records: list?.querySelectorAll('.owner-requests-record [data-request-id="r-publish"]').length ?? 0,
         publishOpacity: (() => {
           const node = list?.querySelector(':is(.owner-requests-row, .owner-requests-record) [data-request-id="r-publish"]')
           return node ? getComputedStyle(node).opacity : null
         })(),
-        titleVisible: !!document.querySelector('.owner-requests-row [data-request-id="r-title"]'),
+        titleVisible: !!list?.querySelector('.owner-requests-row [data-request-id="r-title"]'),
         titleOnScreen: (() => {
-          const node = document.querySelector('.owner-requests-row [data-request-id="r-title"] textarea')
+          const node = list?.querySelector('.owner-requests-row [data-request-id="r-title"] textarea')
           const box = node?.getBoundingClientRect()
           const view = scroller?.getBoundingClientRect()
           return !!box && !!view && box.top >= view.top && box.bottom <= view.bottom
         })(),
         titleFocused: !!document.activeElement?.closest?.('.owner-requests-row [data-request-id="r-title"]'),
         error: list?.querySelector('.owner-requests-row .owner-requests__error')?.textContent || '',
-        toneMark: [...document.querySelectorAll('.owner-requests-row--aside')]
-          .some(node => node.textContent.includes('How formal should the release notes read?')),
-        toneMarkAfterAnswer: !!toneMark && !!answered
-          && !!(answered.closest('.owner-requests-row, .owner-requests-record')
-            ?.compareDocumentPosition(toneMark) & Node.DOCUMENT_POSITION_FOLLOWING),
         questionMessageText: !!list?.querySelector(':is(.owner-requests-row, .owner-requests-record) ~ .chat__reply .chat__text')
           ?.textContent?.includes('A visible closing explanation.'),
         replyTextVisible: !!list?.textContent?.includes('Publishing the notes now'),
@@ -320,8 +335,6 @@ window.blockFrames = {
             .find(node => node.textContent.includes('Publishing the notes now'))
           return !!openRow && !!reply && !!(reply.compareDocumentPosition(openRow) & Node.DOCUMENT_POSITION_FOLLOWING)
         })(),
-        oldMark: [...document.querySelectorAll('.owner-requests-row--aside')]
-          .some(node => node.textContent.includes('Who is the audience?')),
       })
       requestAnimationFrame(tick)
     }

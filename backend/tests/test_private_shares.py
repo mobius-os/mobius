@@ -187,14 +187,14 @@ def github(monkeypatch):
   state = {"token": "owner-token", "login": "sharer", "scopes": ["repo", "workflow"]}
   monkeypatch.setattr(share_routes.github_auth, "read_state", lambda: dict(state))
   monkeypatch.setattr(share_routes.github_auth, "get_token", lambda: state["token"])
-  monkeypatch.setattr(
-    github_app_source, "github_api_client",
-    lambda token, timeout=30: httpx.AsyncClient(
-      base_url="https://api.github.com",
-      headers={"Authorization": f"Bearer {token}"},
-      transport=httpx.MockTransport(fake.handle),
-    ),
-  )
+  # The real client, so what it checks before a write runs here too; only the network is replaced.
+  real_client = github_app_source.github_api_client
+
+  def fake_network(token, **kwargs):
+    client = real_client(token, **kwargs)
+    client._transport = httpx.MockTransport(fake.handle)
+    return client
+  monkeypatch.setattr(github_app_source, "github_api_client", fake_network)
 
   async def no_linked_identity(*_args, **_kwargs):
     raise CommunityBrokerError(409, "No linked identity.", "identity_required")

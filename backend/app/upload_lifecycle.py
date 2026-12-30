@@ -49,6 +49,44 @@ def _set_claimed(chat, names: set[str], claimed: bool) -> None:
   ]
 
 
+UPLOADED_BY = "uploaded_by"
+
+
+def guest_view(entries: list[dict] | None, member_id: str) -> list[dict]:
+  """What a shared chat's guest sees of the chat's uploads: only the files
+  they uploaded themselves, never a server path."""
+  return [
+    {key: value for key, value in entry.items() if key not in ("path", UPLOADED_BY)}
+    for entry in entries or []
+    if isinstance(entry, dict) and entry.get(UPLOADED_BY) == member_id
+  ]
+
+
+def file_unavailable(name) -> HTTPException:
+  """The refusal of a message or answer naming a file the chat no longer has."""
+  label = name if isinstance(name, str) and name else "An attached file"
+  return HTTPException(409, detail={
+    "code": "file_unavailable", "message": f"{label} is no longer available. Remove it and attach it again.",
+  })
+
+
+def guest_attachments(chat, attachments: list | None, member_id: str) -> list[dict] | None:
+  """A guest's attachments rebuilt from the uploads they made themselves
+  (name, size, type), never as sent: anything else is refused (409)."""
+  if not attachments:
+    return None
+  mine = {entry.get("name"): entry for entry in chat.uploads or []
+          if isinstance(entry, dict) and entry.get(UPLOADED_BY) == member_id}
+  rebuilt: dict[str, dict] = {}
+  for attachment in attachments:
+    name = attachment.get("name") if isinstance(attachment, dict) else None
+    entry = mine.get(name) if isinstance(name, str) else None
+    if entry is None or upload_file(chat.id, name) is None:
+      raise file_unavailable(name)
+    rebuilt.setdefault(name, {key: entry[key] for key in ("name", "size", "mime_type") if key in entry})
+  return list(rebuilt.values())
+
+
 def claim_uploads(chat, attachments: list[dict] | None) -> None:
   """Mark the chat's draft uploads named by an admitted message's attachments."""
   _set_claimed(chat, attachment_names(attachments), True)

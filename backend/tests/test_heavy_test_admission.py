@@ -23,6 +23,14 @@ GIB = admission.GIB
 PER_WORKER = admission.BACKEND_XDIST_WORKER_BYTES
 
 
+@pytest.fixture(autouse=True)
+def own_starting_runs(tmp_path, monkeypatch):
+  """These tests must neither count this container's real test runs nor leave
+  records for them."""
+  monkeypatch.setenv("MOBIUS_HEAVY_TEST_LOCK", str(tmp_path / "ledger.lock"))
+  monkeypatch.delenv(admission.RUN_PID_ENV, raising=False)
+
+
 def _capacity(limit_gib, used_gib, cpu=8):
   return admission.Capacity(
     cpu_workers=cpu, limit_bytes=int(limit_gib * GIB), working_set_bytes=int(used_gib * GIB),
@@ -111,11 +119,12 @@ def test_full_and_multi_worker_runs_are_heavy_with_n_removed(backend, args, requ
 def test_frontend_suites_are_heavy_when_they_fan_out_over_the_concurrency_variable():
   scripts = json.loads((REPO / "frontend" / "package.json").read_text())["scripts"]
   concurrent = lambda *args: admission.npm_script_is_concurrent(  # noqa: E731
-    admission.npm_script_name(list(args)), scripts,
+    admission.npm_script_name(list(args), scripts), scripts,
   )
   assert concurrent("test")
   assert concurrent("run", "-s", "test:lib")
   assert concurrent("run", "test:coverage")
+  assert concurrent("run", "--loglevel", "error", "test:lib")
   assert not concurrent("run", "-s", "test:lib:file", "--", "src/lib/x.test.js")
   assert not concurrent("run", "build")
   assert not concurrent("ci")
@@ -229,8 +238,8 @@ def test_a_focused_run_without_room_waits_then_is_refused_with_exit_75(
 ):
   # 4 GiB: background line 2.8 GiB, 2.6 GiB in use leaves less than one worker.
   for run, tree, worker_mib in (
-    (_focused_pytest, backend, 650), (_focused_npm, frontend, 900),
-    (_npm_exec_node_test, frontend, 900),
+    (_focused_pytest, backend, 650), (_focused_npm, frontend, 1000),
+    (_npm_exec_node_test, frontend, 1000),
   ):
     readings = []
     full = lambda: readings.append(1) or _capacity(4, 2.6)  # noqa: E731
@@ -276,6 +285,143 @@ def test_focused_runs_proceed_side_by_side_while_ram_has_room_for_each(
   assert _focused_pytest(held_heavy_lock, backend, measure) == admission.EXIT_REFUSED
 
 
+@pytest.fixture
+def start_wrapper():
+  """Start a process standing for one run's wrapper; all are ended afterwards."""
+  started = []
+
+  def start(*argv):
+    process = subprocess.Popen(argv or ("sleep", "60"), stdout=subprocess.PIPE)
+    started.append(process)
+    return process
+
+  yield start
+  for process in started:
+    process.kill()
+    process.wait()
+
+
+def _start_run(monkeypatch, wrapper, lock_fd, backend, measure):
+  monkeypatch.setenv(admission.RUN_PID_ENV, str(wrapper.pid))
+  return _focused_pytest(lock_fd, backend, measure)
+
+
+def test_runs_that_start_together_are_not_admitted_into_the_same_free_room(
+  no_override, monkeypatch, held_heavy_lock, backend, start_wrapper, capsys,
+):
+  # 4 GiB: background line 2.8 GiB, 1.9 GiB in use leaves room for one run.
+  # The first has only just started, so the measured figure has not moved.
+  measure = lambda: _capacity(4, 1.9)  # noqa: E731
+  first, second = start_wrapper(), start_wrapper()
+  assert _start_run(monkeypatch, first, held_heavy_lock, backend, measure) == 0
+  assert _start_run(monkeypatch, second, held_heavy_lock, backend, measure) == admission.EXIT_REFUSED
+  assert "0.6 GiB for runs still starting" in capsys.readouterr().err
+
+  # However the first run ends, its room is free again.
+  first.kill()
+  first.wait()
+  assert _start_run(monkeypatch, second, held_heavy_lock, backend, measure) == 0
+
+
+def test_a_run_owes_only_what_it_has_not_used_yet(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  grown = start_wrapper("bash", "-c", (
+    f"{sys.executable} -c 'import time; held = bytearray(b\"x\") * (200 << 20); "
+    "print(\"grown\", flush=True); time.sleep(60)'; :"
+  ))
+  assert grown.stdout.readline() == b"grown\n"
+  with starting.exclusive():
+    starting.record(grown.pid, 500 * admission.MIB)  # the wrapper's child holds the memory
+    assert 200 * admission.MIB < starting.owed_bytes() < 300 * admission.MIB
+    starting.record(grown.pid, 100 * admission.MIB)
+    assert starting.owed_bytes() == 0  # past its estimate: already measured, never negative
+
+
+def test_a_record_whose_pid_now_belongs_to_another_process_is_dropped(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  with starting.exclusive():
+    stale = tmp_path / "runs" / f"{start_wrapper().pid}-1"
+    stale.write_text(str(GIB))
+    assert starting.owed_bytes() == 0
+    assert not stale.exists()
+
+
+def test_a_run_that_has_ended_holds_no_room_before_its_parent_collects_it(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  run = start_wrapper()
+  with starting.exclusive():
+    starting.record(run.pid, GIB)
+    assert starting.owed_bytes() > 0
+    run.kill()
+    assert run.stdout.read() == b""  # it has exited; nothing has waited for it
+    deadline = time.monotonic() + 10
+    while starting.owed_bytes() and time.monotonic() < deadline:
+      time.sleep(0.01)
+    assert starting.owed_bytes() == 0
+
+
+def test_a_run_past_its_start_leaves_the_room_it_never_used_to_others(tmp_path, start_wrapper):
+  starting = admission.StartingRuns(tmp_path / "runs")
+  run = start_wrapper()
+  with starting.exclusive():
+    starting.record(run.pid, GIB)
+    (record,) = (tmp_path / "runs").glob(f"{run.pid}-*")
+    admitted = record.stat().st_mtime
+    os.utime(record, (admitted, admitted - admission.STARTING_SECONDS + 30))
+    assert starting.owed_bytes() > 0
+    os.utime(record, (admitted, admitted - admission.STARTING_SECONDS - 1))
+    assert starting.owed_bytes() == 0
+
+
+def test_a_run_waiting_for_room_leaves_its_worktree_to_other_commands(
+  no_override, monkeypatch, tmp_path,
+):
+  """It waits its turn before it is measured, holds the turn once admitted, and
+  gives it up while there is no room."""
+  lock = tmp_path / "worktree.lock"
+  with open(lock, "a") as own, open(lock, "a") as other:
+    monkeypatch.setenv(admission.TURN_FD_ENV, str(own.fileno()))
+
+    def taken():
+      try:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except BlockingIOError:
+        return True
+      fcntl.flock(other, fcntl.LOCK_UN)
+      return False
+
+    seen, rooms = [], iter([_capacity(4, 2.6), _capacity(4, 1)])
+    admission.admit_workers(
+      1, PER_WORKER, wait_seconds=60,
+      measure=lambda: seen.append(("measured", taken())) or next(rooms),
+      sleep=lambda _seconds: seen.append(("waiting", taken())),
+    )
+    assert seen == [("measured", True), ("waiting", False), ("measured", True)]
+    assert taken()
+
+
+@pytest.mark.skipif(not hasattr(admission.resource, "prlimit"), reason="Linux only")
+@pytest.mark.parametrize(("command", "capped"), [
+  ("run -s test:lib:file -- src/lib/x.test.js", True),
+  ("run build", False),
+])
+def test_one_process_of_a_test_run_cannot_fill_the_container(
+  no_override, monkeypatch, frontend, command, capped,
+):
+  """What the wrapper starts after admission inherits the ceiling. The probe
+  maps the memory without touching it, so nothing is really used."""
+  monkeypatch.setenv(admission.WORKERS_OVERRIDE_ENV, "1")
+  result = subprocess.run(["bash", "-c", (
+    # This test's own run is capped too; start from the hard limit.
+    "ulimit -S -d $(ulimit -H -d); "
+    f"{admission.RUN_PID_ENV}=$$ {sys.executable} {SCRIPT} npm --lock-fd 0"
+    f" --frontend-dir {frontend} -- {command} && {sys.executable} -c 'import mmap;"
+    f" mmap.mmap(-1, {admission.PROCESS_DATA_LIMIT_BYTES}, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)'"
+  )], capture_output=True, text=True, timeout=60)
+  assert (result.returncode != 0) == capped, result.stderr
+  assert ("Cannot allocate memory" in result.stderr) == capped
+
+
 def test_a_focused_run_starts_at_once_when_memory_cannot_be_measured(
   no_override, monkeypatch, held_heavy_lock, backend, frontend,
 ):
@@ -294,9 +440,30 @@ def test_npm_exec_of_node_test_is_a_focused_test_run(no_override, held_heavy_loc
   measure = lambda: readings.append(1) or _capacity(10, 2)  # noqa: E731
   assert _npm_exec_node_test(held_heavy_lock, frontend, measure) == 0
   assert len(readings) == 1
-  assert admission.npm_runs_tests(["x", "node", "--test", "a.test.js"])
-  assert not admission.npm_runs_tests(["exec", "--", "node", "scripts/build.mjs"])
-  assert not admission.npm_runs_tests(["exec", "--", "eslint", "--test"])
+  assert admission.npm_runs_tests(["x", "node", "--test", "a.test.js"], {})
+  assert not admission.npm_runs_tests(["exec", "--", "node", "scripts/build.mjs"], {})
+  assert not admission.npm_runs_tests(["exec", "--", "eslint", "--test"], {})
+  # Without a readable package.json, the script asked for still counts.
+  assert admission.npm_runs_tests(["run", "-s", "test:lib"], {})
+
+
+@pytest.mark.parametrize(("command", "answer"), [
+  (["test"], "yes"), (["t"], "yes"), (["test", "--", "x.test.js"], "yes"),
+  (["run", "-s", "test:lib:file", "--", "x.test.js"], "yes"), (["run-script", "test:hooks"], "yes"),
+  (["exec", "--no", "--", "node", "--test", "x.test.js"], "yes"),
+  (["-s", "test"], "yes"), (["--silent", "run", "test:lib"], "yes"), (["-s", "run", "build"], "no"),
+  (["--loglevel", "error", "run", "-s", "test:lib:file"], "yes"), (["--loglevel", "error", "test"], "yes"),
+  (["--loglevel", "error", "exec", "--", "node", "--test", "x.test.js"], "yes"),
+  (["--loglevel", "error", "run", "build"], "no"), (["--loglevel", "error", "install"], "no"),
+  (["run", "--loglevel", "error", "test:lib"], "yes"), (["run", "--loglevel", "error", "build"], "no"),
+  (["run", "-s", "test:lib:file", "x.test.js"], "yes"), (["run", "-s", "testing"], "no"),
+  (["--loglevel", "error", "install", "test"], "no"), (["--loglevel=error", "view", "t"], "no"),
+  ([], "no"), (["install"], "no"), (["run", "build"], "no"), (["run", "testing"], "no"),
+  (["exec", "--", "node", "script.mjs"], "no"),
+])
+def test_wt_npm_can_ask_whether_a_command_runs_tests(capsys, command, answer):
+  assert admission.main(["npm-runs-tests", "--", *command]) == 0
+  assert capsys.readouterr().out == f"{answer}\n"
 
 
 def test_explicit_worker_override_starts_a_focused_run_without_measuring(
@@ -403,6 +570,63 @@ def test_installed_hook_runner_falls_back_to_the_main_checkouts_tool(hooked_chec
   result = _installed_wt_npm(older, "test", hooks=hooked_checkout / ".git" / "hooks")
   assert result.returncode == 0, result.stderr
   assert result.stdout.strip().endswith("concurrency=2")
+
+
+def _until(condition):
+  deadline = time.monotonic() + 60
+  while not condition():
+    assert time.monotonic() < deadline, "timed out"
+    time.sleep(0.02)
+
+
+def test_a_run_queued_behind_another_in_its_worktree_holds_no_room(hooked_checkout, tmp_path):
+  """npm runs in one worktree take turns. Only the one whose turn it is counts
+  as starting; the next is recorded when its own turn comes."""
+  package = hooked_checkout / "frontend" / "package.json"
+  package.write_text(json.dumps({
+    "name": "probe", "version": "1.0.0",
+    "scripts": {"test:hold": "touch \"$PROBE.started\"; until [ -e \"$PROBE.end\" ]; do sleep 0.05; done"},
+  }))
+  # The real tool, on a container that always has room; it says when it is asked.
+  tool = hooked_checkout / "backend" / "scripts" / "heavy_test_admission.py"
+  tool.parent.mkdir(parents=True)
+  tool.write_text(
+    f"import os, sys; sys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+    "import heavy_test_admission as real\n"
+    "room = lambda: real.Capacity(cpu_workers=8, limit_bytes=64 * real.GIB, working_set_bytes=0)\n"
+    "open(os.environ['PROBE'] + '.asked', 'a').close()\n"
+    "sys.exit(real.main(sys.argv[1:], measure=room))\n"
+  )
+
+  def start(name):
+    return subprocess.Popen(
+      ["bash", "scripts/wt-npm.sh", "run", "-s", "test:hold"], cwd=hooked_checkout,
+      env={**os.environ, "PROBE": str(tmp_path / name)},
+      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+  def recorded():
+    return {int(record.name.partition("-")[0]) for record in (tmp_path / "ledger.lock.runs").glob("*-*")}
+
+  first = start("first")
+  runs = [first]
+  try:
+    _until((tmp_path / "first.started").exists)
+    runs.append(second := start("second"))
+    _until((tmp_path / "second.asked").exists)
+    time.sleep(1)  # it is measured within milliseconds unless it waits its turn
+    assert recorded() == {first.pid}
+
+    (tmp_path / "first.end").touch()
+    _until((tmp_path / "second.started").exists)
+    assert second.pid in recorded()
+    (tmp_path / "second.end").touch()
+    assert [run.wait(timeout=60) for run in runs] == [0, 0]
+  finally:
+    for name in ("first", "second"):
+      (tmp_path / f"{name}.end").touch()
+    for run in runs:
+      run.wait(timeout=60)
 
 
 def test_both_wrappers_are_refused_while_another_run_holds_the_one_heavy_lock(tmp_path):

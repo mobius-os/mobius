@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import SecureInputCard, {
   collectAndClearSecureFields,
 } from '../SecureInputCard.jsx'
+import { ChatGuestContext } from '../chatGuestContext.js'
 
 
 const fields = [
@@ -185,4 +186,18 @@ test('an interrupted sealed operation says outcome unknown and does not invite r
   assert.match(html, /Outcome unknown/)
   assert.match(html, /was not repeated/)
   assert.doesNotMatch(html, /<form|<input/)
+})
+
+
+test('a shared chat guest sees the owner’s pending request without a form', () => {
+  const html = renderToStaticMarkup(createElement(ChatGuestContext.Provider, { value: true },
+    createElement(SecureInputCard, {
+      block: { type: 'secure_input', request_id: 'request-1', mode: 'sealed', title: 'Private connection', fields, status: 'pending' },
+      chatId: 'chat-1',
+      interactive: true,
+    })))
+
+  assert.doesNotMatch(html, /<form|<input/)
+  assert.match(html, /For the owner/)
+  assert.match(html, /Only the chat’s owner can enter this/)
 })

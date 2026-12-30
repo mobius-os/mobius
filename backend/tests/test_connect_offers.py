@@ -108,11 +108,16 @@ def test_offer_is_verified_and_accepting_pairs_the_recipients_new_machine(client
   assert offer["from_handle"] == "ana" and offer["agent"] is True
   note = db.query(models.Notification).filter_by(source_id=offer["id"]).one()
   assert note.title == "@ana offered you access to their Möbius"
+  assert note.target == offers.DEVICES_TARGET == "/shell/?settings=devices"
+  assert note.body.startswith("Accept in Settings › Devices")
 
   peers["me"] = "bob"
   accepted = client.post(f"/api/connect/offers/received/{offer['id']}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
   assert accepted.json()["status"] == "accepted"
+  granted = db.query(models.Notification).filter(
+    models.Notification.title == "@bob can now control this Möbius").one()
+  assert granted.body == "They accepted your access offer. Revoke it any time in Settings › Devices."
 
   [(label, base_url, _code, agent)] = peers["paired"]
   assert (label, base_url, agent) == ("@bob", f"https://{HOST}", True)
@@ -125,6 +130,10 @@ def test_offer_is_verified_and_accepting_pairs_the_recipients_new_machine(client
   # Accepting again only repeats the answer.
   again = client.post(f"/api/connect/offers/received/{offer['id']}/accept", headers=auth)
   assert again.status_code == 200 and len(peers["paired"]) == 1
+  [connected] = db.query(models.Notification).filter(
+    models.Notification.title == "@bob can now control this Möbius").all()
+  assert connected.target == "/shell/?settings=devices"
+  assert "Settings › Devices" in connected.body
 
 
 def test_waiting_on_the_other_mobius_holds_no_connection(client, auth, peers, monkeypatch):
@@ -221,7 +230,9 @@ def test_declining_removes_the_offer(client, auth, peers):
 def test_sender_needs_a_handle_and_cannot_offer_to_themselves(client, auth, peers):
   assert send(client, auth, handle="@ana").status_code == 400
   peers["me"] = None
-  assert send(client, auth).status_code == 409
+  refused = send(client, auth)
+  assert refused.status_code == 409
+  assert "Settings › Accounts › Möbius" in refused.json()["detail"]
 
 
 def test_withdrawing_during_pairing_undoes_the_access(client, auth, peers):

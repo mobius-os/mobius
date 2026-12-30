@@ -744,14 +744,14 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   backend = test_workflow.split("\n  backend-checks:\n", 1)[1].split(
     "\n  frontend-unit:\n", 1,
   )[0]
-  # The browser suite runs once a day and by hand, never as a check on a pull
-  # request or in a merge queue.
+  # The browser suite runs once a day, by hand and before a Stable release is
+  # proposed, never as a check on a pull request or in a merge queue.
   browser_workflow = (
     ROOT / ".github" / "workflows" / "browser-tests.yml"
   ).read_text(encoding="utf-8")
   browser = yaml.safe_load(browser_workflow)
   # YAML reads the bare key `on` as true.
-  assert set(browser[True]) == {"schedule", "workflow_dispatch"}
+  assert set(browser[True]) == {"schedule", "workflow_dispatch", "workflow_call"}
   assert "playwright test" not in test_workflow
 
   assert "pull_request:\n" in test_triggers
@@ -825,8 +825,13 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   triggers = release.split("\npermissions:\n", 1)[0]
 
   assert "    tags: ['v*']\n" in triggers
-  assert "workflow_dispatch" not in triggers
   assert "branches:" not in triggers
+  # main-image.yml starts it on the tag it made. However it is started, only a
+  # version tag names a release, never a branch.
+  assert set(yaml.safe_load(release)[True]) == {"push", "workflow_dispatch"}
+  assert (
+    "if: github.repository == 'mobius-os/mobius' && startsWith(github.ref, 'refs/tags/v')"
+  ) in release
   # The release moves tags of an image the protected branch already
   # published. A second publisher would be a second root-code authority.
   assert "docker/build-push-action" not in release
@@ -873,7 +878,7 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   gate = publish.index("stable-release.py tested")
   assert publish.index("actions/checkout") < gate < publish.index("docker/build-push-action")
   # The proof names the digest that passed, after the launcher proof.
-  prove = image_workflow.split("\n  prove:\n", 1)[1].split("\n  promote-main:\n", 1)[0]
+  prove = image_workflow.split("\n  prove:\n", 1)[1].split("\n  release-stable:\n", 1)[0]
   assert "needs: [publish, host-helper-adoption]" in prove
   assert "name: image-proof" in prove
   _assert_pinned_action(prove, "actions/upload-artifact")
@@ -1000,3 +1005,40 @@ def test_installed_codex_sdk_matches_the_release_pin():
   match = re.search(r"(?m)^ARG CODEX_SDK_VERSION=(\S+)$", dockerfile)
   assert match, "Dockerfile must pin CODEX_SDK_VERSION"
   assert installed == match.group(1)
+
+
+def test_release_to_stable_tests_before_it_proposes_and_releases_only_a_proven_merge():
+  workflows = ROOT / ".github" / "workflows"
+  proposal = yaml.safe_load((workflows / "release-to-stable.yml").read_text(encoding="utf-8"))
+  image = yaml.safe_load((workflows / "main-image.yml").read_text(encoding="utf-8"))
+  browser = yaml.safe_load((workflows / "browser-tests.yml").read_text(encoding="utf-8"))
+
+  # Started by a person on main, and by nothing else.
+  assert set(proposal[True]) == {"workflow_dispatch"}
+  jobs = proposal["jobs"]
+  assert "github.ref == 'refs/heads/main'" in jobs["choose"]["if"]
+  # Nothing is created before the browser suite passed on the chosen commit.
+  assert jobs["browser-tests"]["with"] == {"commit": "${{ needs.choose.outputs.commit }}"}
+  assert jobs["propose"]["needs"] == ["choose", "browser-tests"]
+  assert "if" not in jobs["propose"]
+  assert [name for name, job in jobs.items() if job["permissions"].get("contents") == "write"] == ["propose"]
+
+  # The suite runs on that commit, not on the main of the moment, and a run for
+  # a release never reports on main's daily run.
+  suite = browser["jobs"]["e2e-tests"]
+  assert suite["env"]["TESTED_SHA"] == "${{ inputs.commit || github.sha }}"
+  assert suite["steps"][0]["with"]["ref"] == "${{ env.TESTED_SHA }}"
+  assert "!inputs.commit" in browser["jobs"]["report"]["if"]
+  # A called job may not ask for more than its caller grants, or GitHub refuses
+  # to start the whole workflow.
+  granted = jobs["browser-tests"]["permissions"]
+  for job in browser["jobs"].values():
+    assert (job.get("permissions") or browser["permissions"]).items() <= granted.items()
+
+  # The version is given only after the image of the merge passed.
+  released = image["jobs"]["release-stable"]
+  assert released["needs"] == "prove"
+  assert "github.ref == 'refs/heads/stable'" in released["if"]
+  assert released["steps"][-1]["run"] == "python3 scripts/stable-release.py tag"
+  # It reads stable's history for a version that got no image of its own.
+  assert released["steps"][0]["with"]["fetch-depth"] == 0

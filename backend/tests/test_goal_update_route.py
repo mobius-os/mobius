@@ -1,5 +1,6 @@
 """The single agent-facing Goal operation behind the update_goal tool."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -542,13 +543,13 @@ def test_temporary_goal_chat_archives_once_its_successful_turn_ends(
   completed = _update(client, db, chat_id, {"complete": True})
   assert completed.status_code == 200, completed.text
   # The Goal completes mid-turn; the chat still has to say so.
-  assert archive_finished_chats(db) == []
+  assert asyncio.run(archive_finished_chats()) == []
   db.refresh(chat)
   assert chat.archived_at is None
   run = db.get(models.ChatRun, "goal-root")
   run.status, run.ended_at = "completed", datetime.now(UTC)
   db.commit()
-  assert archive_finished_chats(db) == [chat_id]
+  assert asyncio.run(archive_finished_chats()) == [chat_id]
   db.refresh(chat)
   assert chat.archived_at is not None
   assert chat.pinned_at is None
@@ -559,7 +560,7 @@ def test_temporary_goal_chat_archives_once_its_successful_turn_ends(
     headers={"Authorization": f"Bearer {owner_token}"},
   )
   assert restored.status_code == 200
-  assert archive_finished_chats(db) == [], "a restored chat stays restored"
+  assert asyncio.run(archive_finished_chats()) == [], "a restored chat stays restored"
   db.refresh(chat)
   assert chat.archived_at is None
 

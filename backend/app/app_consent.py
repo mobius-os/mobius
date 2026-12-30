@@ -77,10 +77,10 @@ _FLAGS = (
    "Can start, refresh, cancel or disconnect your GitHub connection."),
   ("connections_manage", "connections_manage", "Manage tool connections",
    "Can add, change and remove tool (MCP) connections."),
-  ("connect_manage", "connect_manage", "Manage paired computers",
-   "Can pair, unpair and manage computers that run work for you."),
+  ("connect_manage", "connect_manage", "Manage paired devices",
+   "Can pair, unpair and manage devices that run work for you."),
   ("use_devices", "use_devices", "Use your paired devices",
-   "Can see the names of the devices paired in Connect, and run commands on the "
+   "Can see the names of the devices paired in Settings › Devices, and run commands on the "
    "ones you allow."),
   ("identity_manage", "identity_manage", "Manage your sign-in identity",
    "Can manage the mobius.you sign-in link and identity."),
@@ -441,6 +441,14 @@ def describe_schedule(cron: Any) -> str:
   return f"on the schedule \u201c{text}\u201d"
 
 
+def _duration_text(milliseconds: float) -> str:
+  # Exact, in the largest unit that fits whole: rounding would hide part of a raised limit.
+  for size, unit in ((3_600_000, "hours"), (60_000, "minutes")):
+    if milliseconds >= 2 * size and milliseconds % size == 0:
+      return f"{milliseconds // size:g} {unit}"
+  return f"{milliseconds / 1000:.10g} seconds"
+
+
 def _runtime_text(capability: str, declaration: dict[str, Any]) -> str:
   """A runtime capability's wording with its reviewed limits and reason, so
   raising a limit changes what the owner reads."""
@@ -448,7 +456,7 @@ def _runtime_text(capability: str, declaration: dict[str, Any]) -> str:
   duration = limits.pop("max_duration_ms", None)
   text = str(declaration.get("description") or capability)
   if isinstance(duration, (int, float)) and not isinstance(duration, bool):
-    text = f"{text.rstrip('.')} for up to {round(duration / 1000, 1):g} seconds per request."
+    text = f"{text.rstrip('.')} for up to {_duration_text(duration)} per request."
   origins = declaration.get("origins")
   if isinstance(origins, list) and origins:
     text += " Sites: " + ", ".join(

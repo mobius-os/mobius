@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
-import DOMPurify from 'dompurify'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
@@ -22,12 +22,14 @@ import {
   writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
+import { errorText } from '../../lib/errorText.js'
 import { beginSave, openSaves, saveFailure, saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
 import { BackLink } from './BackLink.jsx'
+import '../SettingsView/SettingsPage.css'
 import CodeEditor, { loadCodeEditor } from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -66,7 +68,7 @@ import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
 import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
-import { highlightCode } from '../ChatView/markdown/highlight.js'
+import { fileLanguage, highlightFileText } from '../ChatView/markdown/fileHighlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
 import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
@@ -88,13 +90,6 @@ const AFTER_SAVE_MS = 2_500
 // Highlighting/rendering the whole of a very large file janks the tab; window it
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
-
-const HLJS_LANG = {
-  js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
-  ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash',
-  yml: 'yaml', jsonl: 'json', ndjson: 'json', ipynb: 'json', html: 'xml', htm: 'xml', svg: 'xml', json: 'json', css: 'css',
-  sql: 'sql',
-}
 
 // Matches the `project-finder (min-width: 680px)` container query that shows
 // the side pane beside the file list.
@@ -1195,10 +1190,8 @@ export default function ProjectFinder({
     if (fileKind !== 'text' || editing || !codeLike || !content) return
     let active = true
     const slice = windowedCode(content, WINDOW_CHARS).text
-    const lang = HLJS_LANG[extensionOf(selected)]
-    // highlight.js already escapes the code text; DOMPurify is defense-in-depth
-    // before dangerouslySetInnerHTML (same posture as the markdown CodeBlock).
-    highlightCode(slice, lang).then(html => { if (active && html) setHighlighted(DOMPurify.sanitize(html)) })
+    // Escaped and sanitised by highlightFileText.
+    void highlightFileText(slice, fileLanguage(selected)).then(html => { if (active) setHighlighted(html) })
     return () => { active = false }
   }, [fileKind, editing, codeLike, content, selected])
 
@@ -1232,7 +1225,7 @@ export default function ProjectFinder({
       setCommitMessage('')
       await refetchWorkspace()
     } catch (cause) {
-      setVersionError(cause?.message || 'Could not commit these changes.')
+      setVersionError(errorText(cause, 'Could not commit these changes.'))
     } finally { setVersionBusy(false) }
   }
 
@@ -1251,7 +1244,7 @@ export default function ProjectFinder({
       if (result?.staging_error) setDiscardError(result.staging_error)
       await refetchWorkspace()
     } catch (cause) {
-      setDiscardError(cause?.message || 'Could not discard these changes.')
+      setDiscardError(errorText(cause, 'Could not discard these changes.'))
       // A failure can still have changed files; show the list as it is now.
       await refetchWorkspace().catch(() => {})
     } finally { setDiscardBusy(false) }
@@ -1594,7 +1587,7 @@ export default function ProjectFinder({
   const changesBody = (
     <>
       {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
-      {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
+      {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Try again</button></p>}
       {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
       {gitStatus?.available && gitStatus.repository_scope === 'project' && (
         <div
@@ -1634,6 +1627,7 @@ export default function ProjectFinder({
           <summary>
             <span><GitBranch size={14} aria-hidden="true" /> Since your last commit</span>
             <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />
+            <ChevronDown className="settings-item__chevron" size={14} aria-hidden="true" />
           </summary>
           {changesBody}
         </details>
@@ -1659,11 +1653,12 @@ export default function ProjectFinder({
             {onlyNewSharedFiles
               ? <span>{gitTotal} {gitTotal === 1 ? 'file' : 'files'}</span>
               : <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />}
+            <ChevronDown className="settings-item__chevron" size={14} aria-hidden="true" />
           </summary>
           {changesBody}
         </details>
       )}
-      {!inProject && gitQuery.isError && <Button size="sm" variant="outline" onClick={() => gitQuery.refetch()}>Retry changes</Button>}
+      {!inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Try again</button></p>}
 
       {!inProject && <div className="project-finder__bar">
         <label className="project-finder__search">

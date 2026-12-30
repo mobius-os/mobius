@@ -41,6 +41,10 @@ LEFTOVERS = {
   "goal_identity_0086_snapshot",
   # Duplicates the model's UNIQUE constraint on the same three columns.
   "agent_coordination_messages.index:uq_agent_coordination_run_send_target",
+  # Retired Reviewer automatic comments. The previous release still maps them
+  # and another installation may hold rows, so they stay until a later release.
+  "reviewer_automation_grants",
+  "reviewer_automation_posts",
 }
 
 

@@ -642,12 +642,13 @@ export function paneOf(ws, tabKey) {
   return null
 }
 
-// The route of a remote project's chat tab (tabModel.remoteChatTab).
+// The route of a chat on another Möbius: one shared with the owner, which has
+// no project, or a remote project's.
 function remoteChatRoute(tabId, paneId) {
   const parsed = tabModel.parseRemoteChatTabId(tabId)
   return {
     view: 'remote-chat', chatId: null, appId: null,
-    projectId: parsed ? parsed.projectId : null,
+    projectId: parsed?.projectId ?? null,
     remoteChatRef: String(tabId), paneId,
   }
 }

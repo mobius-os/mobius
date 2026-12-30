@@ -21,6 +21,7 @@ from app.browser_access import BrowserLineage
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
+  admits_chat_guests,
   Principal, chat_embed_embedder_live, chat_embed_grant_is_latest_consumed, chat_embed_holder_filter,
   get_principal, reject_cross_site,
 )
@@ -60,6 +61,12 @@ OWN_SUBSCRIPTION_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage", "chat:life
 # switch its provider and condense it like any chat, but never see its usage,
 # which is the owner's spend.
 LINK_MEMBER_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:lifecycle")
+# A shared chat's guest (``chat_shares``): read, follow, write, stop, attach
+# and see the chat's media, in that one chat. No settings, model list, usage
+# or lifecycle: those are the owner's.
+GUEST_OPERATIONS = (
+  "chat:read", "chat:stream", "chat:send", "chat:stop", "chat:uploads", "chat:media",
+)
 
 
 class EmbedInstanceBody(BaseModel):
@@ -129,6 +136,7 @@ def mint_grant(
   db: Session, *, chat_id: str, instance_id: str, owner_epoch: int, role: str,
   app_id: int | None = None, app_nonce: str | None = None,
   project_member_id: str | None = None,
+  chat_share_member_id: str | None = None,
   browser_grant_id: str | None = None, browser_session_id: str | None = None,
   delegation_id: str | None = None, delegation_chat: str | None = None,
   via_agent_chat: str | None = None, consent_id: str | None = None,
@@ -139,7 +147,8 @@ def mint_grant(
   from app import project_guest_chats
   author = project_guest_chats.member_of(db, chat_id) if project_member_id is not None else None
   operations = (
-    APP_OPERATIONS if app_id is not None
+    GUEST_OPERATIONS if chat_share_member_id is not None
+    else APP_OPERATIONS if app_id is not None
     else READER_OPERATIONS if role != "participant"
     else (OWN_SUBSCRIPTION_OPERATIONS if author.handle else LINK_MEMBER_OPERATIONS)
     if author is not None and author.id == project_member_id
@@ -161,6 +170,7 @@ def mint_grant(
     app_id=app_id,
     app_nonce=app_nonce,
     project_member_id=project_member_id,
+    chat_share_member_id=chat_share_member_id,
     chat_id=chat_id,
     instance_id=instance_id,
     owner_epoch=owner_epoch,
@@ -178,8 +188,10 @@ def mint_grant(
   return {"capability": secret, "expires_at": expires_at.isoformat() + "Z", "role": role}
 
 
+# A guest's chat frame exchanges its one-use grant here (by the grant, not a
+# session), so this is a guest route too.
 @session_router.post(
-  "/session",
+  "/session", dependencies=[Depends(admits_chat_guests)],
 )
 def exchange_embed_capability(
   body: EmbedInstanceBody,
@@ -276,6 +288,16 @@ def exchange_embed_capability(
     "delegation_chat": grant.delegation_chat,
     "via_agent_chat": grant.via_agent_chat,
   }
+  # A shared chat's guest learns their own @handle, so the frame puts their
+  # bubbles on the right. Display only; the session is the authority.
+  # They also learn the owner's, so her rows written before sharing (which
+  # carry no stamp) are named too.
+  guest_handle = owner_handle = None
+  if grant.chat_share_member_id is not None:
+    member = db.get(models.ChatShareMember, grant.chat_share_member_id)
+    guest_handle = member.handle if member is not None else None
+    share = db.get(models.ChatShare, grant.chat_id)
+    owner_handle = share.owner_handle if share is not None else None
   db.commit()
 
   token = auth.create_chat_embed_session_token(
@@ -306,6 +328,8 @@ def exchange_embed_capability(
     # after the one-use exchange lets the nested renderer match the shell
     # without granting its narrow session access to the generic theme route.
     "theme": theme_data(get_settings().data_dir),
+    **({"handle": guest_handle} if guest_handle else {}),
+    **({"owner_handle": owner_handle} if owner_handle else {}),
   }
 
 

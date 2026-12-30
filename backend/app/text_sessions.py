@@ -42,7 +42,8 @@ no longer one to edit together.
 
 A checkpoint the room members are given refuses
 (``project_member_storage``: a member's typing it will not take as it
-stands; its routes say why) leaves the session held (``_hold``): the
+stands; its routes say why), or that the write path cannot make yet
+(``_NOT_MADE``), leaves the session held (``_hold``): the
 typing stays stored and pending, never marked as written, and is tried again
 every ``CHECKPOINT_MAX_S`` and by recovery. Its editors are told and stop
 editing together; each keeps its own typing on top as an unsaved draft
@@ -72,7 +73,10 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+
+from sqlalchemy import func
 
 from app import line_merge, models, project_feed, project_versions, project_writes, settled, workspace_files
 from app.database import SessionLocal
@@ -606,14 +610,17 @@ async def _accept(session: Session, text: str, updates: list, actor_key: str, di
   return PushResult(True, session.version)
 
 
-async def pull(session: Session, after: int) -> dict:
+async def pull(session: Session, after: int, joined: datetime | None = None) -> dict:
   """Changes after ``after`` (CodeMirror's pullUpdates), or the whole text
-  when ``after`` is older than what is kept."""
+  when ``after`` is older than what is kept, or than when the member asking
+  ``joined``: what was typed and removed before that is not theirs to see."""
   async with session.lock:
     if session.closed:
       raise SessionClosed()
     whole = {"type": "reset", "version": session.version, "text": session.text, "line_break": session.line_break}
     if after > session.version or after < session.log_from:
+      return whole
+    if joined is not None and after < await settled.run_settled(_version_at, session, joined):
       return whole
     kept = [entry for entry in session.recent if entry[0] > after]
     if kept and kept[0][0] == after + 1:
@@ -625,6 +632,18 @@ async def pull(session: Session, after: int) -> dict:
     return {"type": "updates", "version": session.version, "updates": [
       {"clientID": client, "changes": changes} for _version, client, changes in entries
     ]}
+
+
+def _version_at(session: Session, moment: datetime) -> int:
+  """The session's version at ``moment``, or a later one when the changes
+  made right after it are no longer kept."""
+  with SessionLocal() as db:
+    first = db.query(func.min(models.TextSessionUpdate.version)).filter(
+      models.TextSessionUpdate.project_id == session.project_id,
+      models.TextSessionUpdate.path == session.path,
+      models.TextSessionUpdate.created_at >= moment,
+    ).scalar()
+  return session.version if first is None else first - 1
 
 
 def _stored_updates(session: Session, after: int) -> list:
@@ -700,7 +719,10 @@ async def _write_checkpoint(session: Session, *, saver: tuple[str, str] | None =
     await asyncio.to_thread(_keep_refused, session, content)
     _fail(session)
     return
-  if outcome.result in (pm.BLOCKED, pm.NO_ROOM):
+  if outcome.result in _NOT_MADE:
+    # Nothing was written: held like a storage refusal, so the typing is
+    # never marked as written (or pruned) and its editors are told.
+    _hold(session, *_NOT_MADE[outcome.result])
     return
   # Landed: released before anyone hears of the write, so an editor that
   # reads the file on hearing of it is told nothing is held any more.
@@ -726,6 +748,16 @@ async def _write_checkpoint(session: Session, *, saver: tuple[str, str] | None =
   if landed != session.text:
     await _adopt(session, landed)
   await asyncio.to_thread(_save_checkpoint, session)
+
+
+# Write-path outcomes that wrote nothing but may land later
+# (``project_mutations``), and the ``held`` code and message each leaves the
+# session with.
+_NOT_MADE = {
+  "blocked": ("blocked", "A folder stands where this file goes, so the shared typing is not saved yet."),
+  "no_room": ("storage_low", "There is not enough room to keep the version this would replace, "
+                             "so the shared typing is not saved yet."),
+}
 
 
 def _keep_refused(session: Session, content: bytes) -> None:
@@ -1021,7 +1053,6 @@ def prune_history(now=None) -> int:
 def _unsaved_sessions() -> list[tuple[str, str]]:
   """(project, path) of every session with stored changes newer than its
   last checkpoint."""
-  from sqlalchemy import func
   work = []
   with SessionLocal() as db:
     newest = db.query(

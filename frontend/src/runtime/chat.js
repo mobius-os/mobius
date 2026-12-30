@@ -23,11 +23,12 @@ const EMBED_NS = 'moebius:chat-embed:'
 const EMBED_INIT = EMBED_NS + 'init'
 const EMBED_GUIDANCE = EMBED_NS + 'guidance'
 const EMBED_DESKTOP = EMBED_NS + 'desktop'
-// A project's chat (lib/chatEmbed.js PROJECT_CHAT_EMBED_ID) is drawn at the
-// shell's size, and the shell is desktop by this WINDOW's width (from 1024px,
+// A chat the shell shows as its own (lib/chatEmbed.js isShellChatInstance: a
+// project's, or one shared with the owner) is drawn at the shell's size, and
+// the shell is desktop by this WINDOW's width (from 1024px,
 // lib/desktopDensity.js), not the narrower frame's: tell the frame. Apps' chats
 // keep their own frame's sizes and are sent nothing.
-const PROJECT_CHAT_EMBED_ID = 'project-guest'
+const SHELL_CHAT_EMBED_IDS = ['project-guest', 'received-chat']
 const SHELL_DESKTOP_MEDIA = '(min-width: 1024px)'
 const EMBED_READY = EMBED_NS + 'ready'
 const EMBED_MESSAGE_SENT = EMBED_NS + 'message-sent'
@@ -294,7 +295,8 @@ const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 // embedded chat: a project member's page mints its grants from the project
 // (``routes/project_guest_chats``). Defaults to the app's own chat routes.
 // An optional `apiRoot(chatId)` resolves where the frame sends its calls
-// instead of `/api`, for a chat that lives on another Möbius.
+// instead of `/api`, for a chat that lives on another Möbius, and an optional
+// `granted(answer)` sees each grant's whole answer.
 const APP_EMBED_URLS = {
   capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
   sessions: (chatId, instanceId) => (
@@ -439,11 +441,14 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
     if (!data || typeof data.capability !== 'string') {
       throw new Error('window.mobius.chat: authorize failed (missing capability)')
     }
+    embedUrls.granted?.(data)
     return data.capability
   }
 
   async function revokeEmbed(chatId, instanceId) {
-    if (!chatId || !instanceId) return
+    // A host whose grants simply expire (a shared chat's guest) names no
+    // sessions route to revoke one early.
+    if (!chatId || !instanceId || !embedUrls.sessions) return
     try {
       await appChatFetch(
         embedUrls.sessions(chatId, instanceId),
@@ -651,7 +656,7 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
       : ''
     const controlsOn = opts.controls === true || (opts.controls !== false && !!scopeValue)
     let instanceId = `${appId}:${++_embedSeq}:${Date.now()}`
-    const desktopMedia = appId === PROJECT_CHAT_EMBED_ID && typeof window.matchMedia === 'function'
+    const desktopMedia = SHELL_CHAT_EMBED_IDS.includes(appId) && typeof window.matchMedia === 'function'
       ? window.matchMedia(SHELL_DESKTOP_MEDIA)
       : null
     let hasAuthorizedOnce = false
@@ -939,6 +944,9 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
           if (guidance) msg.guidance = guidance
           if (desktopMedia) msg.desktop = desktopMedia.matches
           if (opts.focus === true) msg.focus = true
+          // A shared chat's guest names their own @handle, so the frame knows
+          // which bubbles are theirs. Display only; the session is the authority.
+          if (typeof opts.viewerHandle === 'string' && opts.viewerHandle) msg.viewerHandle = opts.viewerHandle
           targetFrame.contentWindow.postMessage(msg, '*')
         },
         onAttemptError: (error) => {

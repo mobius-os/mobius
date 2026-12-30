@@ -12,22 +12,20 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 import path from 'node:path'
 
-// Gzip bytes of JavaScript in the first-paint closure: about 8% above the
-// 536 KiB measured when the budget was introduced (703 KiB before the
-// composer's editor moved behind a dynamic import). Raised by 1 KiB for the
-// pane host every workspace pane provides (components/ui/PaneHost.jsx), and
-// by 1 KiB for its one-viewer-per-pane turn and link-label images (about
-// 0.3 KiB measured), which left the shell 45 bytes under the old line, and
-// by 1 KiB for paging a chat window opened at a saved reading spot toward the
-// latest message (ChatView's newer-history pages and detached-window state;
-// about 1.5 KiB measured over main's 581.38 KiB, 582.86 KiB in all).
-export const FIRST_PAINT_JS_GZIP_BUDGET = 583 * 1024
+// Gzip bytes of JavaScript in the first-paint closure (703 KiB before the
+// composer's editor moved behind a dynamic import). It went from 583 to 575 KiB
+// when the sanitiser and phone location tracking left the first paint, which
+// measured about 568 KiB after that. When a change frees more, lower it again, so
+// the room it makes is not filled unnoticed.
+export const FIRST_PAINT_JS_GZIP_BUDGET = 575 * 1024
 // Chunks that must never be part of that closure.
 export const DEFERRED_CHUNK_NAMES = Object.freeze([
-  'codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt',
+  'codemirror', 'MarkdownComposer', 'katex', 'purify.es', 'nativeLocation', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt',
   'hostRuntime', 'ImageLightboxViewer', 'AppsDirectory', 'InstallSheet', 'ShareAppSheet',
   'GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView',
   'KeyQuestionCard', 'KeyRequest', 'ToolEditPreview', 'DiffView', 'HelperPreview', 'LiveFrame', 'screenControlPage',
+  'Switch',
+  'PublishChanges',
 ])
 
 const STATIC_IMPORT = /(?:^|[;\s}])(?:import|export)\s*(?:[\w$*{}\s,]*?from\s*)?["'](\.\/[^"']+\.js)["']/g
