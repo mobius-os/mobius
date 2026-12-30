@@ -7,7 +7,7 @@
  */
 
 import { openerThemeToken } from '../utils/authWindow.js'
-import { creditsMoney, creditsText, currencySymbol } from './creditsMoney.js'
+import { creditsFigure, creditsMoney, currencySymbol } from './creditsMoney.js'
 
 /** Statuses after which a purchase will not change again on its own. */
 const SETTLED = new Set(['paid', 'rejected', 'expired', 'needs_review'])
@@ -109,6 +109,19 @@ export function checkoutPage(address) {
 export function termsFor(terms, summary) {
   const pairing = summary?.mode === 'customer' ? summary.pairing : null
   return pairing && terms?.pairing === pairing ? terms : null
+}
+
+/**
+ * Whether the Credits page has earnings to show. While this service has the
+ * creator market off (or has not said yet), only for someone with earnings,
+ * payout details or withdrawals already there, so nobody new is asked to set
+ * up payouts that cannot happen.
+ */
+export function showsEarnings(earnings, terms) {
+  if (!earnings) return false
+  if (terms && terms.creator_market_enabled !== false) return true
+  return Boolean(Number(earnings.earned) > 0 || earnings.recipient || earnings.withdrawals?.length
+    || earnings.quote || earnings.withdrawal_unresolved)
 }
 
 /**
@@ -245,27 +258,28 @@ export function activityLabel(entry) {
 }
 
 /**
- * The amount beside a line of activity: `{ text, way }`, `way` being what it
+ * The amount beside a line of activity: `{ text, way, credits }`, `way` being what it
  * did to the owner's money: 'in', 'out', or '' for a change that moved none
  * now (a debt, and held credits, which left the balance when they were held).
- * Earnings are money, written in full when under a cent rather than as $0.00;
- * everything else is credits.
+ * Earnings are money, written in full when under a cent rather than as $0.00.
+ * Everything else is a count of credits (`credits`), shown beside the coin.
  */
 export function activityAmount(entry, currency) {
   const raw = String(entry?.amount ?? '')
   const micro = Math.abs(Number(entry?.amount_micro) || 0)
+  const credits = entry?.bucket !== 'earnings'
   let text
-  if (entry?.bucket === 'earnings') {
+  if (!credits) {
     const size = micro > 0 && micro < 10_000
       ? String((micro / 1_000_000).toFixed(6)).replace(/0+$/, '')
       : raw.replace(/^-/, '')
     text = creditsMoney(size, currency)
   } else {
-    text = creditsText(micro)
+    text = creditsFigure(micro)
   }
-  if (entry?.bucket === 'debt' || entry?.bucket === 'held') return { text, way: '' }
+  if (entry?.bucket === 'debt' || entry?.bucket === 'held') return { text, way: '', credits }
   const out = Number(entry?.amount_micro) < 0
-  return { text: `${out ? '−' : '+'}${text}`, way: out ? 'out' : 'in' }
+  return { text: `${out ? '−' : '+'}${text}`, way: out ? 'out' : 'in', credits }
 }
 
 /**

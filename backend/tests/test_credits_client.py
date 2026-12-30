@@ -1697,6 +1697,24 @@ def test_every_charge_waits_for_the_owners_pay(client, auth, db, paired, chat, r
   assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
 
 
+def test_a_service_that_only_sells_ai_is_refused_without_asking(client, auth, db, paired, real_payments):
+  """With its creator market off the service refuses every charge, so the
+  owner never sees a Pay that could not go through."""
+  app = _app(db, "payer")
+  headers = _as(db, app, "private")
+  paired.answers["purchase-terms"] = (200, {"currency": "usd", "creator_market_enabled": False})
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert refused.status_code == 403
+  assert refused.json()["detail"]["code"] == "creator_market_disabled"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert _charges_upstream(paired) == []
+
+  # Terms nobody could read leave the decision to the service.
+  paired.answers["purchase-terms"] = (503, "Server down")
+  held = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert held.status_code == 409 and held.json()["detail"]["code"] == "confirmation_required"
+
+
 def test_an_unpriced_action_is_refused_without_asking(client, auth, db, paired, real_payments):
   app = _app(db, "payer")
   paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [

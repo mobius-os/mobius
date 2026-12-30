@@ -7,7 +7,6 @@ import {
   ArrowUpRight,
   Camera,
   ChevronDown,
-  Credits,
   Lock,
   Pencil,
   Trash,
@@ -48,13 +47,14 @@ import {
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { creditsFigure, creditsText } from '../../lib/creditsMoney.js'
 import { balanceGlance, creditBalance, currentCredits, freeCreditsNote, rateMicro, unusableCreditsNote } from '../../lib/creditBalance.js'
-import { showsCreditsRow } from '../../lib/creditsWallet.js'
+import { showsCreditsRow, showsEarnings } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
 import LauncherSideSection from './LauncherSideSection.jsx'
 import useLauncherSide from './useLauncherSide.js'
 import Spinner from '../ui/Spinner.jsx'
 import MobiusLogo from '../ui/MobiusLogo.jsx'
+import CreditCoin from '../ui/CreditCoin.jsx'
 import './SettingsPage.css'
 import './MobiusAccountPage.css'
 
@@ -547,7 +547,7 @@ function ModelAccessSection({ account, creditsSummary = null, onSignIn = null, o
     accessRows = <>
       {unread && (
         <div className="settings-item">
-          <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
+          <span className="settings-item__icon settings-item__icon--round"><CreditCoin size={34} /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Credits</span>
             <span className="settings-item__sub settings-item__sub--wrap">Your balance could not be read just now. Try again in a moment.</span>
@@ -559,9 +559,11 @@ function ModelAccessSection({ account, creditsSummary = null, onSignIn = null, o
       )}
       {showsBalance && (
         <div className="settings-item">
-          <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
+          {credits
+            ? <span className="settings-item__icon settings-item__icon--round"><CreditCoin size={34} /></span>
+            : <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>}
           <span className="settings-item__body">
-            <span className="settings-item__title">{credits ? 'Credits' : 'Model credit'}</span>
+            <span className="settings-item__title">{credits ? available || 'Credits' : 'Model credit'}</span>
             <span className="settings-item__sub settings-item__sub--wrap">
               {empty
                 ? credits ? `You’ve used all your credits.${creditsHint}` : 'Your credit has run out. Ask your Möbius provider to add more.'
@@ -572,7 +574,8 @@ function ModelAccessSection({ account, creditsSummary = null, onSignIn = null, o
           <span className="settings-item__trail">
             {empty
               ? !addCredits && <span className="settings-badge settings-badge--warning">Out of credits</span>
-              : <span className="settings-item__value mobius-account__credit">{available || 'Unavailable'}</span>}
+              // Credits are counted in the title, so a phone has room for the button.
+              : !(credits && available) && <span className="settings-item__value mobius-account__credit">{available || 'Unavailable'}</span>}
             {addCredits && (
               <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={addCredits}>{unusable ? 'See credits' : 'Add credits'}</button>
             )}
@@ -581,7 +584,9 @@ function ModelAccessSection({ account, creditsSummary = null, onSignIn = null, o
       )}
       {trialReady && (
         <div className="settings-item">
-          <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
+          {credits && !showsBalance
+            ? <span className="settings-item__icon settings-item__icon--round"><CreditCoin size={34} /></span>
+            : <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>}
           <span className="settings-item__body">
             <span className="settings-item__title settings-item__title--wrap">{showsBalance ? `Get ${trialAmount}` : `Start with ${trialAmount}${credits ? '' : ' on us'}`}</span>
             <span className="settings-item__sub settings-item__sub--wrap">
@@ -662,9 +667,12 @@ export function MobiusModelAccess({ creditsSummary = null, onSignIn = null, onOp
 }
 
 /* The account page points to its own Credits page, with the balance on the row. */
-export function CreditsLink({ summary, credits = null, updating = false, onOpen, forSale = canBuyCredits() }) {
+export function CreditsLink({ summary, credits = null, terms = null, updating = false, onOpen, forSale = canBuyCredits() }) {
   if (!onOpen || !showsCreditsRow(summary)) return null
   const glance = balanceGlance(summary, credits)
+  const uses = showsEarnings(summary.earnings, terms)
+    ? (forSale ? 'Buy credits, see activity and withdraw earnings' : 'See activity and withdraw earnings')
+    : (forSale ? 'Buy credits and see activity' : 'See activity')
   const label = glance?.kind === 'balance'
     ? `, ${creditsText(glance.micro)} available`
     : glance?.kind === 'owed' ? `, you owe ${creditsText(glance.micro)}`
@@ -674,10 +682,10 @@ export function CreditsLink({ summary, credits = null, updating = false, onOpen,
       <GroupHead id="mobius-account-credits-link" title="Credits" />
       <div className="settings-list">
         <button type="button" className="settings-item" onClick={onOpen} aria-label={`Credits${label}${updating && glance ? ', updating' : ''}`}>
-          <span className="settings-item__icon"><Credits width={18} height={18} aria-hidden="true" /></span>
+          <span className="settings-item__icon settings-item__icon--round"><CreditCoin size={34} /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Your credits</span>
-            <span className="settings-item__sub">{forSale ? 'Buy credits, see activity and withdraw earnings' : 'See activity and withdraw earnings'}</span>
+            <span className="settings-item__sub">{uses}</span>
           </span>
           {(glance?.kind === 'balance' || glance?.kind === 'owed') && (
             <span className={`mobius-account__balance${glance.kind === 'owed' ? ' mobius-account__balance--owed' : ''}`} aria-hidden="true">
@@ -1252,10 +1260,11 @@ function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard 
  * `onOpenCredits` opens the owner's Credits page; its row sits between Profile
  * and Möbius models and does not depend on the account, so it shows in every state.
  * `creditsSummary` is the wallet summary the Credits page shares (useWallet),
- * the last one read while `creditsUpdating`; `credits` is what the model
+ * the last one read while `creditsUpdating`, and `creditsTerms` its purchase
+ * terms; `credits` is what the model
  * gateway adds to it (creditBalance.js).
  */
-export default function MobiusAccountPage({ active = true, creditsSummary = null, creditsUpdating = false, credits = null, onOpenCredits = null, onOpenModels = null }) {
+export default function MobiusAccountPage({ active = true, creditsSummary = null, creditsTerms = null, creditsUpdating = false, credits = null, onOpenCredits = null, onOpenModels = null }) {
   const queryClient = useQueryClient()
   const identityQuery = mobiusAccountQueries.identity.useQuery()
   const identity = identityQuery.data
@@ -1292,7 +1301,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
         <div className="mobius-account" aria-busy="true">
           <span className="mobius-account__sr-only" role="status">Loading your Möbius account…</span>
           <section className="settings-group"><SkeletonList rows={3} /></section>
-          <CreditsLink summary={creditsSummary} credits={credits} updating={creditsUpdating} onOpen={onOpenCredits} />
+          <CreditsLink summary={creditsSummary} credits={credits} terms={creditsTerms} updating={creditsUpdating} onOpen={onOpenCredits} />
         </div>
       )
     }
@@ -1302,7 +1311,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
           <GroupHead id="mobius-account-error" title="We couldn’t check your account" desc="This Möbius is still working. Your account details will appear once it can reach the account service." />
           <ErrorMessage error={identityQuery.error} onRetry={() => identityQuery.refetch()} />
         </section>
-        <CreditsLink summary={creditsSummary} credits={credits} updating={creditsUpdating} onOpen={onOpenCredits} />
+        <CreditsLink summary={creditsSummary} credits={credits} terms={creditsTerms} updating={creditsUpdating} onOpen={onOpenCredits} />
         <ModelsLink onOpenModels={onOpenModels} />
       </div>
     )
@@ -1334,7 +1343,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
 
       {mode === 'signed_out' && <SignInSection onSignedIn={signedIn} reconnecting={intent === 'signin-again'} />}
       {editable && <ProfileSection identity={identity} />}
-      <CreditsLink summary={creditsSummary} credits={credits} updating={creditsUpdating} onOpen={onOpenCredits} />
+      <CreditsLink summary={creditsSummary} credits={credits} terms={creditsTerms} updating={creditsUpdating} onOpen={onOpenCredits} />
       <ModelsLink onOpenModels={onOpenModels} />
       <DeploymentsSection
         identity={identity}

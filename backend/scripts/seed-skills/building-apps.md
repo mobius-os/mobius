@@ -1715,8 +1715,12 @@ waits for the owner's Pay. It may also check a charge (below). A delegated
 helper cannot spend credits, including through an otherwise approved app
 service.
 
-An app can charge for one of its actions. The creator publishes the price
-once from their own Möbius with
+An app can charge for one of its actions, unless the credits service has its
+creator market off: then credits pay only for Möbius models, and every new
+charge answers 403 `creator_market_disabled` before the owner is asked. Read
+`creator_market_enabled` in `GET /api/identity/credits/purchase-terms` before
+you offer to build a paid action, and say so when it is `false`. The creator
+publishes the price once from their own Möbius with
 `PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`. Amounts are
 millionths of the paired ledger's currency, and 1,000 of them show as one
 credit, so 1,000,000 micro is 1,000 credits: $1 where the ledger is in dollars.

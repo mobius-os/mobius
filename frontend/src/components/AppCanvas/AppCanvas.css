@@ -563,9 +563,26 @@
 .canvas-credits:focus { outline: none; }
 .canvas-credits__sheet { gap: 14px; }
 .canvas-credits__recheck { flex: none; }
-.canvas-credits__amount { display: flex; align-items: baseline; gap: 8px; padding: 2px 2px 0; }
-.canvas-credits__figure { font-size: 34px; font-weight: 800; line-height: 1; letter-spacing: -.02em; }
-.canvas-credits__unit { color: var(--muted); font-size: 14px; font-weight: 600; }
+.canvas-credits__price { display: grid; justify-items: center; gap: 6px; text-align: center; }
+/* The coin's own purple, whatever the theme's accent. */
+.canvas-credits__coin { margin-bottom: 8px; border-radius: 50%; box-shadow: 0 6px 28px rgba(139, 108, 247, .45); }
+.canvas-credits__figure { margin: 0; font-size: 36px; font-weight: 800; line-height: 1.05; letter-spacing: -.03em; }
+.canvas-credits__unit { color: var(--muted); font-size: 14px; font-weight: 500; }
+/* Scoped to outweigh the permission panel's own row rules. */
+.canvas-credits .canvas-credits__item { align-items: center; justify-content: flex-start; }
+.canvas-credits .canvas-credits__app { flex: none; width: 36px; height: 36px; border-radius: 9px; color: var(--accent-fg); }
+.canvas-credits .canvas-credits__app span { color: inherit; }
+.canvas-credits__have { padding: 4px 2px 0; color: var(--muted); font-size: 13px; text-align: center; }
+.canvas-credits__sr {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+/* Paying is the one thing asked here, so its button takes the brand fill. */
+.canvas-credits {
+  --btn-fill: var(--accent-fill, var(--accent));
+  --btn-fill-hover: var(--accent-fill-hover, var(--accent-hover));
+  --btn-ink: var(--accent-fg);
+  --btn-edge: transparent;
+}
 .canvas-credits .app-consent__actions .app-consent__btn { flex: 1 1 0; }
 @media (max-width: 560px) {
   .canvas-credits { place-items: end stretch; padding: 0; }

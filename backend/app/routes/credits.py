@@ -480,11 +480,17 @@ def _quote(seller: str, priced_app: str, action: str,
   """What the owner is asked to pay: the seller's own description and price.
 
   Anything the credits service would refuse is refused here, before the owner
-  is asked to pay for it: an action the seller never priced (or switched off),
-  a price that cannot be read, or a price above what the app agreed to pay.
+  is asked to pay for it: a service whose credits only pay for Möbius models,
+  an action the seller never priced (or switched off), a price that cannot be
+  read, or a price above what the app agreed to pay.
   A ``listing_id`` is read at the service, and a creator the paying app's
   grant does not name is refused before the owner is asked.
   """
+  if not credits_client.creators_can_be_paid(pairing):
+    raise HTTPException(403, {
+      "code": "creator_market_disabled",
+      "message": "Credits only pay for Möbius models for now. Apps can't charge yet.",
+    })
   binding = None
   if listing_id is not None:
     match, binding = credits_client.listing_for_pay(listing_id, priced_app, action, pairing=pairing)

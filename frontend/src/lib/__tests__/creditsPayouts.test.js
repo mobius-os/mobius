@@ -116,14 +116,13 @@ test('a second visit opens with the last wallet, marked as updating, with every 
   const opening = visit()
   await flush()
   const meanwhile = opening()
-  assert.match(meanwhile, /2,000 credits available/)
-  assert.match(meanwhile, /Updating…/)
+  assert.match(meanwhile, /credits-hero__count">2,000<[^]*>credits · updating…</)
   assert.match(meanwhile, /<button[^>]*disabled[^>]*>Withdraw</)
   assert.match(meanwhile, /<button[^>]*disabled[^>]*>Keep as credits</)
   assert.doesNotMatch(meanwhile, /Add credits|Loading your credits/)
   release()
   await flush()
-  assert.doesNotMatch(opening(), /Updating…/)
+  assert.doesNotMatch(opening(), /updating…/)
   assert.match(opening(), /<button(?![^>]*disabled)[^>]*>Withdraw</)
 
   // A read that fails ends with the reason, never with the old amounts, and
@@ -147,7 +146,7 @@ for (const failure of ['earnings', 'outage', 'summary']) {
     server.failure = failure
     await check()
     const failed = render()
-    if (failure === 'earnings') assert.match(failed, /2,000 credits available/)
+    if (failure === 'earnings') assert.match(failed, /credits-hero__count">2,000</)
     if (failure === 'outage') assert.match(failed, /Balance unavailable/)
     if (failure === 'summary') assert.match(failed, /Your credits could not be read/)
     assert.match(failed, /could not check your withdrawal status/)

@@ -1,20 +1,88 @@
-/* Wallet-specific amount choices, cancellation waiver and activity figures.
-   Group, row, notice and button presentation comes from shared Settings CSS. */
-.settings__btn.credits__amount-choice { min-width: 0; padding-inline: 16px; border-radius: 999px; font-variant-numeric: tabular-nums; }
-/* The chosen amount: the strong inverted fill, so it reads against the
-   grey unchosen pills without colour. */
-.settings__btn.credits__amount-choice--on {
-  border-color: var(--strong-fill, var(--text));
-  background: var(--strong-fill, var(--text));
-  color: var(--strong-fg, var(--bg));
+/* The balance card, the credit packs and activity figures. Group, row, notice and button presentation comes from the
+   shared Settings CSS. The purples are mixed from the theme's accent and page
+   colour, so the card follows any palette in both modes. */
+.credits-hero {
+  padding: 22px 20px 20px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+  border-radius: 20px;
+  background: radial-gradient(120% 140% at 100% 0,
+    color-mix(in srgb, var(--accent) 60%, var(--bg)) 0,
+    color-mix(in srgb, var(--accent) 27%, var(--bg)) 45%,
+    color-mix(in srgb, var(--accent) 10%, var(--bg)) 100%);
 }
-/* Hover keeps the chosen fill: the shared Settings hover would put its grey
-   fill under this pill's page-coloured label. */
-@media (hover: hover) and (pointer: fine) {
-  .settings__btn.credits__amount-choice--on:hover:not(:disabled):not([aria-disabled="true"]) {
-    background: var(--strong-fill, var(--text));
-  }
+.credits-hero__balance { display: flex; align-items: center; gap: 14px; }
+.credits-hero__text { min-width: 0; }
+/* The coin's own purple, whatever the theme's accent. */
+.credits-hero__coin { flex: none; border-radius: 50%; box-shadow: 0 6px 28px rgba(139, 108, 247, .5); }
+.credits-hero__count {
+  margin: 0;
+  color: var(--text);
+  font-size: 42px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
+.credits-hero__count--unknown { font-size: 20px; letter-spacing: -0.01em; }
+.credits-hero__sub {
+  margin: 6px 0 0;
+  color: color-mix(in srgb, var(--text) 78%, transparent);
+  font-size: 14px;
+  line-height: 1.4;
+}
+.credits-hero__note { margin-top: 14px; font-size: 13px; }
+.credits-hero__more { margin-top: 12px; }
+
+/* The one main action of a credits screen takes the brand fill. */
+.settings__btn.credits__main {
+  --btn-fill: var(--accent-fill, var(--accent));
+  --btn-fill-hover: var(--accent-fill-hover, var(--accent-hover));
+  --btn-ink: var(--accent-fg);
+  --btn-edge: transparent;
+  width: 100%;
+  border-radius: 12px;
+  font-size: 15px;
+  font-weight: 700;
+}
+.credits-hero > .credits__main { margin-top: 20px; }
+.settings__btn.credits__cancel {
+  width: 100%;
+  margin-top: 6px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.credits-packs__intro { margin: -14px 0 18px; color: var(--muted); font-size: 14px; line-height: 1.45; }
+.credits-packs__grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 16px; }
+.credits-pack {
+  display: grid;
+  justify-items: start;
+  padding: 16px 14px 13px;
+  border: 1.5px solid var(--border);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--text) 6%, var(--bg));
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.credits-pack--on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 17%, var(--bg));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.credits-pack:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.credits-pack:disabled { cursor: not-allowed; }
+.credits-pack:disabled:not(.credits-pack--on) { opacity: 0.6; }
+.credits-pack__coins { display: flex; height: 34px; margin-bottom: 10px; }
+.credits-pack__coins > :not(:first-child) { margin-left: -16px; }
+.credits-pack__count { font-size: 19px; font-weight: 700; line-height: 1.35; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.credits-pack__price { color: var(--muted); font-size: 14px; line-height: 1.4; }
+.credits-packs__text { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.credits-packs__foot { margin: 12px 0 0; color: var(--muted); font-size: 12px; line-height: 1.45; text-align: center; }
 
 .credits__waiver {
   display: flex;
@@ -25,12 +93,6 @@
 }
 .credits__waiver input[type="checkbox"] { margin-top: 2px; }
 
-.credits__amounts-row { margin: 4px 0 12px; }
-/* Phones stack a row of buttons; amounts are short enough to pair up. */
-@media (max-width: 480px) {
-  .settings-actions.credits__amounts-row { display: grid; grid-template-columns: 1fr 1fr; }
-}
-
 /* Recent activity: one row per line, direction shown by icon and amount. */
 .wallet-activity { margin: 0; padding: 0; list-style: none; }
 .wallet-activity > .settings-item:not(:first-child) { border-top: 1px solid var(--border); }
@@ -40,7 +102,10 @@
   color: var(--green-text, var(--green));
 }
 .wallet-activity__amount {
+  display: inline-flex;
   flex: none;
+  align-items: center;
+  gap: 5px;
   color: var(--text);
   font-size: 14px;
   font-weight: 500;

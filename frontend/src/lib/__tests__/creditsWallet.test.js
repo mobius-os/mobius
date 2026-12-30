@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
+import AddCredits, { CreditPacks } from '../../components/SettingsView/AddCredits.jsx'
+import WalletSection, { ActivityRow, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
 import { creditsFigure, creditsMoney, creditsText } from '../creditsMoney.js'
 import { addsModelCredits, balanceGlance, creditBalance, currentCredits, freeCreditsNote, gatewayCredits, rateMicro } from '../creditBalance.js'
@@ -41,37 +42,69 @@ const render = props => renderToStaticMarkup(createElement(WalletSection, {
 
 test('one balance is the headline, and says which part is free and until when', () => {
   const html = render({ credits: FREE })
-  assert.match(html, /4,650 credits available/)
+  assert.match(html, /credits-hero__count">4,650<[^]*>credits for Möbius models and apps that charge</)
   assert.match(html, /Includes 2,400 free credits for Möbius models, until (12 January|January 12)\. Credits you buy never expire\./)
   assert.doesNotMatch(html, /Kept by|£/)
   assert.match(render({ summary: { ...SUMMARY, payouts_url: null } }), /Kept by www\.mobius\.you\./)
-  // Amounts open under the balance only once Add credits is pressed.
-  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>Add credits/)
+  // Amounts are on the page Add credits opens.
+  assert.match(html, />Add credits</)
   assert.doesNotMatch(html, /\$5/)
 })
 
 test('the iPhone app shows the wallet without offering credits for sale', () => {
   const html = render({ forSale: false })
-  assert.match(html, /2,250 credits available/)
+  assert.match(html, />2,250</)
   assert.doesNotMatch(html, /Add credits/)
   const connect = forSale => renderToStaticMarkup(createElement(WalletConnect, { forSale }))
-  assert.match(connect(true), /buy credits and/)
+  assert.match(connect(true), /to buy and use them here/)
   assert.match(connect(false), />Connect credits</)
   assert.doesNotMatch(connect(false), /buy/)
 })
 
 test('adding credits offers the service amounts, the test-mode note and the waiver', () => {
-  const html = renderToStaticMarkup(createElement(WalletBuyForm, {
-    terms: TERMS, busy: false, onBuy: () => {}, onCancel: () => {},
+  const html = renderToStaticMarkup(createElement(CreditPacks, {
+    terms: TERMS, use: 'for Möbius models', busy: false, onBuy: () => {}, onCancel: () => {},
   }))
-  assert.match(html, /\$5/)
-  assert.match(html, /\$10/)
-  assert.match(html, /test mode — no real money moves/)
+  assert.match(html, />Use them for Möbius models\. They never expire\.</)
+  assert.match(html, /aria-checked="true"[^>]*aria-label="5,000 credits for \$5"/)
+  assert.match(html, /aria-checked="false"[^>]*aria-label="10,000 credits for \$10"/)
+  assert.match(html, /\$1 = 1,000 credits\./)
+  assert.match(html, /test mode, no real money moves/)
   assert.match(html, /name="waiver"/)
   assert.match(html, /lose the right to cancel any I use/)
-  assert.match(html, /5,000 credits for \$5, paid securely through Stripe/)
-  assert.match(html, />Buy 5,000 credits</)
+  assert.match(html, />Buy 5,000 credits for \$5</)
   assert.match(html, />Cancel</)
+})
+
+test('the page that sells credits shows nothing where there is nothing to buy', () => {
+  const page = (wallet, props) => renderToStaticMarkup(createElement(AddCredits, {
+    wallet: { summary: SUMMARY, terms: TERMS, busy: false, notice: null, refusal: null, buy: () => {}, ...wallet },
+    onDone: () => {}, forSale: true, ...props,
+  }))
+  assert.match(page({}), />Buy 5,000 credits for \$5</)
+  assert.match(page({ refusal: 'Please accept the cancellation terms first.' }), /role="alert">Please accept/)
+  // An earlier purchase's receipt belongs to the Credits page.
+  assert.doesNotMatch(page({ notice: 'paid' }), /Payment received/)
+  assert.match(page({ notice: 'checking' }), /Checking your payment/)
+  for (const html of [page({ terms: null }), page({ summary: { mode: 'unknown' } }), page({}, { forSale: false })]) {
+    assert.equal(html, '')
+  }
+})
+
+test('credits that only pay for Möbius models never mention apps, earnings or withdrawing', () => {
+  const terms = { ...TERMS, creator_market_enabled: false }
+  const earnings = { recipient: null, earned: '0.00', withdrawable: '0.00', keepable_micro: 0, hold_days: 120 }
+  const balance = { available_micro: 0, held_micro: 1_000_000, owed_micro: 1_000_000, currency: 'usd' }
+  const html = render({ terms, credits: FREE, summary: { ...SUMMARY, balance, earnings } })
+  assert.match(html, />credits for Möbius models</)
+  assert.doesNotMatch(html, /apps|earnings|withdraw|Payouts/i)
+  assert.match(renderToStaticMarkup(createElement(AddCredits, {
+    wallet: { summary: SUMMARY, terms, busy: false }, credits: FREE, forSale: true,
+  })), />Use them for Möbius models\. They never expire\.</)
+  // Whoever has earnings already keeps seeing them, without an invitation to set up payouts.
+  const earned = render({ terms, summary: { ...SUMMARY, earnings: { ...earnings, earned: '3.00' } } })
+  assert.match(earned, /\$3\.00|£3\.00/)
+  assert.doesNotMatch(earned, /Set up/)
 })
 
 test('a paid app run shows in recent activity with who was paid', () => {
@@ -80,7 +113,7 @@ test('a paid app run shows in recent activity with who was paid', () => {
     description: 'Used ana/prompts/run-659eab7c',
   }, currency: 'gbp' }))
   assert.match(html, /Paid @ana in prompts/)
-  assert.match(html, /−500 credits/)
+  assert.match(html, /−500<span class="wallet-activity__sr"> credits</)
   assert.doesNotMatch(html, /wallet-activity__icon--in/)
 })
 
@@ -101,7 +134,7 @@ test('recent activity is a scrolling window of the whole history, grouped by day
   assert.equal((window.match(/class="wallet-day__title"/g) || []).length, 2)
   assert.equal((window.match(/<li class="settings-item"/g) || []).length, 3)
   assert.match(window, /wallet-activity__icon--in/)
-  assert.match(window, /\+5,000 credits/)
+  assert.match(window, /\+5,000</)
   // More history exists, so the window watches for the end of its scroll.
   assert.match(window, /wallet-activity__sentinel/)
 
@@ -330,18 +363,18 @@ test('one event is one line of activity, named by what it did to the owner', () 
   const line = (bucket, kind, amount_micro, amount, description = '') => ({ bucket, kind, amount_micro, amount, description })
   const cases = [
     // Kept earnings, a held payment and a paid debt are each written twice.
-    [line('balance', 'kept_as_credits', 8_000_000, '8.00'), 'Kept earnings as credits', '+8,000 credits', 'in'],
+    [line('balance', 'kept_as_credits', 8_000_000, '8.00'), 'Kept earnings as credits', '+8,000', 'in'],
     [line('earnings', 'kept_as_credits', -8_000_000, '-8.00')],
-    [line('balance', 'dispute_hold', -5_000_000, '-5.00', 'Payment disputed; credits held'), 'Payment disputed; credits held', '−5,000 credits', 'out'],
+    [line('balance', 'dispute_hold', -5_000_000, '-5.00', 'Payment disputed; credits held'), 'Payment disputed; credits held', '−5,000', 'out'],
     [line('held', 'dispute_hold', 5_000_000, '5.00')],
-    [line('balance', 'dispute_released', 5_000_000, '5.00'), 'Held credits returned', '+5,000 credits', 'in'],
+    [line('balance', 'dispute_released', 5_000_000, '5.00'), 'Held credits returned', '+5,000', 'in'],
     [line('held', 'dispute_released', -5_000_000, '-5.00')],
-    [line('balance', 'debt_repaid', -1_250_000, '-1.25'), 'Paid toward what you owed', '−1,250 credits', 'out'],
+    [line('balance', 'debt_repaid', -1_250_000, '-1.25'), 'Paid toward what you owed', '−1,250', 'out'],
     [line('debt', 'debt_repaid', -1_250_000, '-1.25')],
     // A debt is never money coming in, and held credits left when they were held.
-    [line('debt', 'topup_refunded', 1_250_000, '1.25'), 'Owed after a refund or lost dispute', '1,250 credits', ''],
-    [line('debt', 'refund_failed', -1_250_000, '-1.25'), 'Debt reduced', '1,250 credits', ''],
-    [line('held', 'dispute_lost', -5_000_000, '-5.00'), 'Dispute lost, held credits taken', '5,000 credits', ''],
+    [line('debt', 'topup_refunded', 1_250_000, '1.25'), 'Owed after a refund or lost dispute', '1,250', ''],
+    [line('debt', 'refund_failed', -1_250_000, '-1.25'), 'Debt reduced', '1,250', ''],
+    [line('held', 'dispute_lost', -5_000_000, '-5.00'), 'Dispute lost, held credits taken', '5,000', ''],
     [line('earnings', 'sale', 320_000, '0.32', 'Sold ana/prompts/run'), 'Sale in prompts', '+£0.32', 'in'],
     // Earnings are money, and less than a cent is not nothing.
     [line('earnings', 'sale', 4_000, '0.00', 'Sold ana/prompts/run'), 'Sale in prompts', '+£0.004', 'in'],
@@ -350,7 +383,7 @@ test('one event is one line of activity, named by what it did to the owner', () 
     assert.equal(showsActivity(entry), label !== undefined, `${entry.bucket} ${entry.kind}`)
     if (!label) continue
     assert.equal(activityLabel(entry), label)
-    assert.deepEqual(activityAmount(entry, 'gbp'), { text, way }, label)
+    assert.deepEqual(activityAmount(entry, 'gbp'), { text, way, credits: entry.bucket !== 'earnings' }, label)
   }
 })
 
@@ -364,7 +397,7 @@ test('the wallet says what is owed or on hold, why, and what it stops', () => {
   const held = wallet({ held_micro: 20_000_000, held: '20.00', owed_micro: 0, owed: '0.00', restriction: 'disputed' })
   assert.match(held, /20,000 credits on hold/)
   assert.match(held, /you can’t spend credits you bought or withdraw/)
-  assert.match(held, />0 credits available/)
+  assert.match(held, /credits-hero__count">0</)
   // Disputed, but its credits were spent already: nothing is held.
   assert.match(wallet({ held_micro: 0, held: '0.00', restriction: 'disputed' }), /A card payment is disputed/)
 
@@ -381,10 +414,10 @@ test('keeping earnings never promises that all of it can be spent', () => {
 })
 
 test('buying while owing says the debt comes out first', () => {
-  const form = owed => renderToStaticMarkup(createElement(WalletBuyForm, {
-    terms: { currency: 'gbp', amounts_cents: [500] }, owed, busy: false, onBuy: () => {}, onCancel: () => {},
+  const form = owed => renderToStaticMarkup(createElement(CreditPacks, {
+    terms: { currency: 'usd', amounts_cents: [500] }, use: '', owed, busy: false, onBuy: () => {}, onCancel: () => {},
   }))
-  assert.match(form('1,380 credits'), /What you owe \(1,380 credits\) is taken from it first\./)
+  assert.match(form('1,380 credits'), /The 1,380 credits you owe come out of it first\./)
   assert.doesNotMatch(form(''), /owe/)
 })
 
@@ -452,15 +485,15 @@ test('purchase terms show only under the pairing they were read with', () => {
 
 test('the wallet uses shared Settings groups, rows, badges and buttons', () => {
   const html = render({ summary: { ...SUMMARY, balance: { available_micro: 0, owed_micro: 1_250_000, currency: 'gbp' } } })
-  for (const className of ['settings-group', 'settings-group__title', 'settings-list',
+  for (const className of ['settings-group', 'settings-list',
     'settings-item', 'settings-item__trail', 'settings-badge--warning', 'settings__btn']) {
     assert.ok(html.includes(className), className)
   }
   assert.doesNotMatch(html, /settings__section/)
-  assert.match(html, /id="settings-credits-title">Balance</)
+  assert.match(html, /aria-label="Balance"/)
   // Bought credits pay for models only where the model gateway says so.
-  assert.match(html, />For apps that charge per use/)
-  const models = /For Möbius models and apps that charge per use/
+  assert.match(html, />credits for apps that charge</)
+  const models = />credits for Möbius models and apps that charge</
   assert.match(render({ summary: { ...SUMMARY, payouts_url: 'https://mobius.example/payouts' }, credits: FREE }), models)
   assert.doesNotMatch(render({ summary: { ...SUMMARY, payouts_url: null }, credits: FREE }), models)
   assert.match(html, /You owe 1,250 credits</)
@@ -711,10 +744,10 @@ test('a part of the balance that is loading or could not be read is never shown 
   const failed = read({ isError: true })
   const down = read({ data: { agent_access: 'unavailable' } })
   // The Credits page says the figure is not the final one.
-  assert.match(render({ credits: loading }), /2,250 credits available[\s\S]*Updating…/)
+  assert.match(render({ credits: loading }), />2,250<[\s\S]*updating…/)
   assert.doesNotMatch(render({ credits: loading }), /could not be read/)
   for (const credits of [failed, down]) {
-    assert.match(render({ credits }), /2,250 credits available[\s\S]*Any free credits for Möbius models could not be read just now\./)
+    assert.match(render({ credits }), />2,250<[\s\S]*Any free credits for Möbius models could not be read just now\./)
   }
   // Nothing bought must not read as an empty balance on the account page's row.
   const nothingBought = { ...SUMMARY, balance: { ...SUMMARY.balance, available_micro: 0 } }
@@ -749,7 +782,7 @@ test('bought credits that cannot be spent are counted apart on every screen', ()
   const disputed = { ...FREE, bought_unusable: true }
   assert.deepEqual(balanceGlance(SUMMARY, disputed), { kind: 'balance', micro: 2_400_000 })
   const html = render({ credits: disputed })
-  assert.match(html, /2,400 credits available/)
+  assert.match(html, /credits-hero__count">2,400</)
   assert.match(html, /2,250 credits you bought can’t be spent right now\./)
 })
 

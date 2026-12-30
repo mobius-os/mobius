@@ -35,6 +35,7 @@ import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './Key
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
+import AddCredits from './AddCredits.jsx'
 import AgentEditModeRow from './AgentEditModeRow.jsx'
 import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
@@ -74,7 +75,9 @@ const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
 // Opened from the account page; its back arrow returns there.
 const CREDITS_PAGE = 'credits'
-const OWNER_PAGES = new Set([MOBIUS_ACCOUNT_PAGE, CREDITS_PAGE, DEVICES_PAGE, SHARED_MOBIUS_PAGE])
+// Buying credits, opened from the Credits page; it returns there when done.
+const ADD_CREDITS_PAGE = 'credits-add'
+const OWNER_PAGES = new Set([MOBIUS_ACCOUNT_PAGE, CREDITS_PAGE, ADD_CREDITS_PAGE, DEVICES_PAGE, SHARED_MOBIUS_PAGE])
 
 // The connected providers the AI providers list shows, and so may reorder.
 function listedConnectedProviders(configuredProviders) {
@@ -278,10 +281,11 @@ export default function SettingsView({
   const devicesOpen = detailPage === DEVICES_PAGE
   const sharedMobiusOpen = detailPage === SHARED_MOBIUS_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
-  const creditsOpen = detailPage === CREDITS_PAGE
+  const addCreditsOpen = detailPage === ADD_CREDITS_PAGE
+  const creditsOpen = detailPage === CREDITS_PAGE || addCreditsOpen
   const keysOpen = detailPage === KEYS_PAGE
   const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || scheduledOpen || devicesOpen || sharedMobiusOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
-  // One wallet for the account page's Credits row, the Credits page and the
+  // One wallet for the account page's Credits row, the Credits pages and the
   // Möbius provider page's Add credits: read once per visit, and a checkout
   // keeps being watched across those pages.
   const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen || detailPage === 'mobius') })
@@ -290,7 +294,8 @@ export default function SettingsView({
   const modelCredits = gatewayCredits(modelAccess, wallet.summary || wallet.previous)
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
   useEffect(() => {
-    if (active) rememberSettingsPage(detailPage)
+    // A reload returns to the Credits page, not into a purchase half made.
+    if (active) rememberSettingsPage(detailPage === ADD_CREDITS_PAGE ? CREDITS_PAGE : detailPage)
   }, [active, detailPage])
 
   useEffect(() => {
@@ -453,6 +458,7 @@ export default function SettingsView({
     settingsBoundaryRef.current?.scrollTo({ top: 0 })
   }, [openDetailHistory, showOwnerAccounts])
   const closeDetailPage = closeDetailHistory
+  const returnToCredits = useCallback(() => openDetailPage(CREDITS_PAGE), [openDetailPage])
   // Settings requests (deep links, focus) arrive as a page id or null.
   const navigateDetail = useCallback((page) => {
     if (page) openDetailPage(page)
@@ -908,12 +914,16 @@ export default function SettingsView({
       <MobiusAccountPage
         active={active}
         creditsSummary={wallet.summary || wallet.previous}
+        creditsTerms={wallet.terms}
         creditsUpdating={!wallet.summary}
         credits={modelCredits}
         onOpenCredits={showOwnerAccounts ? () => openDetailPage(CREDITS_PAGE) : null}
         onOpenModels={() => openDetailPage('mobius')}
       />
     )
+  } else if (addCreditsOpen) {
+    subhead = <SettingsSubhead title="Add credits" parent="Credits" onBack={returnToCredits} />
+    detailBody = <AddCredits wallet={wallet} credits={modelCredits} onDone={returnToCredits} />
   } else if (creditsOpen) {
     subhead = (
       <SettingsSubhead
@@ -922,7 +932,7 @@ export default function SettingsView({
         onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
       />
     )
-    detailBody = <AccountCredits wallet={wallet} credits={modelCredits} />
+    detailBody = <AccountCredits wallet={wallet} credits={modelCredits} onAdd={() => openDetailPage(ADD_CREDITS_PAGE)} />
   } else if (keysOpen) {
     subhead = <SettingsSubhead title="Keys" onBack={closeDetailPage} />
     detailBody = (

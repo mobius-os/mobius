@@ -18,7 +18,7 @@ after(() => vite.close())
 const PAYMENT = {
   id: 'p1', app_name: 'Market', seller: 'ana', app: 'prompts', action: 'run',
   description: 'Run: Meeting notes',
-  price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
+  price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'usd',
 }
 
 function render(element, balance) {
@@ -49,9 +49,9 @@ test('Pay is off when the payment sheet first appears', () => {
   assert.doesNotMatch(button(html, 'Pay 400 credits'), / disabled=""/)
   assert.doesNotMatch(button(html, 'Cancel'), /disabled/)
   assert.match(html, /By @ana · in Market/)
-  assert.doesNotMatch(html, /500|£/)
-  // The headline reads like the wallet: the figure, then its unit.
-  assert.match(html, /canvas-credits__figure">400<\/span><span class="canvas-credits__unit">credits</)
+  assert.doesNotMatch(html, />500|\$0\.50/)
+  // The price in credits, named by the question, with its money under it.
+  assert.match(html, /<h2[^>]*><span class="canvas-credits__sr">Confirm your purchase: <\/span>400 credits<\/h2><span class="canvas-credits__unit">\$0\.40</)
 })
 
 test('a payment the balance cannot cover offers credits instead of Pay', () => {
@@ -139,11 +139,15 @@ test('the account page Credits row reads its figure like the wallet', () => {
   for (const html of [held, owed]) assert.doesNotMatch(html, /£/)
 })
 
-test('the account page Credits row mentions buying only where credits are sold', () => {
-  const summary = { mode: 'customer', balance: { available_micro: 2_250_000, currency: 'gbp' } }
-  const row = forSale => render(createElement(CreditsLink, { summary, onOpen: noop, forSale }))
+test('the account page Credits row names only what the Credits page offers', () => {
+  const summary = { mode: 'customer', balance: { available_micro: 2_250_000, currency: 'usd' }, earnings: { earned: '0.00' } }
+  const row = (forSale, terms = { creator_market_enabled: true }) =>
+    render(createElement(CreditsLink, { summary, terms, onOpen: noop, forSale }))
   assert.match(row(true), />Buy credits, see activity and withdraw earnings</)
   assert.match(row(false), />See activity and withdraw earnings</)
+  // Credits that only pay for Möbius models: nobody earns any.
+  assert.match(row(true, { creator_market_enabled: false }), />Buy credits and see activity</)
+  assert.match(row(false, { creator_market_enabled: false }), />See activity</)
 })
 
 test('a superseded question says nothing about settlement, even with an older server', () => {
@@ -158,7 +162,7 @@ test('a superseded question says nothing about settlement, even with an older se
   assert.match(html, /role="alert">Check your wallet for the payment status\.</)
   assert.doesNotMatch(html, /didn’t go through|Try it again|failed|Taken from|>Pay |>Cancel</)
   button(html, 'Close')
-  assert.match(html, />400</)
+  assert.match(html, /400 credits/)
 })
 
 test('a payment answered already says so, and never that it failed', () => {

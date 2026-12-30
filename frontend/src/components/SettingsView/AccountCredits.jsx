@@ -14,7 +14,7 @@ import { creditsSection } from '../../lib/creditsWallet.js'
 import ActivityWindow, { RecentActivity } from './ActivityWindow.jsx'
 import WalletSection, { WalletConnect } from './WalletSection.jsx'
 
-export default function AccountCredits({ wallet, credits = null }) {
+export default function AccountCredits({ wallet, credits = null, onAdd }) {
   // The last wallet read stands in until this visit's read lands: its figures
   // are shown as updating, and nothing can be bought or moved with them.
   const summary = wallet.summary || wallet.previous
@@ -41,7 +41,7 @@ export default function AccountCredits({ wallet, credits = null }) {
           updating={updating}
           notice={wallet.notice}
           refusal={wallet.refusal}
-          onBuy={wallet.buy}
+          onAdd={onAdd}
           onReconnect={wallet.pairWithAccount}
           earnings={{
             busy: updating ? 'updating' : wallet.earningsBusy,
