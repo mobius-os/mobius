@@ -204,7 +204,7 @@ test('ChatView routes both offscreen attention nudges through the controller', (
   assert.match(chatView, /Ready to retry — availability unconfirmed/,
     'an elapsed manual park offers a retry without claiming restored quota')
   assert.match(
-    openingTagWithClass(chatView, 'chat__question-nudge'),
+    openingTagWithClass(chatView.slice(chatView.indexOf('{questionNudgeShown && (')), 'chat__question-nudge'),
     /revealPendingQuestion\(pendingQuestionEl\)/,
     'the question nudge reveals the card from its top through the scroll controller',
   )
@@ -221,7 +221,7 @@ test('ChatView routes both offscreen attention nudges through the controller', (
 
 test('floating composer controls share the keyboard-safe activation contract', () => {
   const controls = [
-    ['chat__question-nudge', /revealPendingQuestion\(pendingQuestionEl\)/],
+    ['chat__question-nudge', /revealPendingQuestion\(/],
     ['chat__question-nudge chat__resume-nudge', /revealConversationTail/],
     ['chat__jump-latest', /followLatest/],
   ]
@@ -242,6 +242,10 @@ test('viewport-derived nudges never participate in footer geometry', () => {
     'the question cue belongs to the geometry-neutral layer')
   assert.match(layer, /className="chat__question-nudge chat__resume-nudge"/,
     'the resume cue shares the same geometry owner')
+  const order = ['jumpToLatestVisible', 'resumeNudgeShown', 'blockNudgeShown', 'questionNudgeShown', 'ownerRequestNudgeShown']
+    .map(shown => layer.indexOf(`{${shown} && (`))
+  assert.ok(order[0] >= 0 && order.every((at, i) => i === 0 || at > order[i - 1]),
+    'the question cues sit last, nearest the composer')
 
   const layerCss = css.match(/\.chat__offscreen-nudges\s*\{[\s\S]*?\}/)?.[0] ?? ''
   assert.doesNotMatch(layerCss, /position:\s*absolute|bottom:/,

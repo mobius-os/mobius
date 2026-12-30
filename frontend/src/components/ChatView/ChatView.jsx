@@ -7899,42 +7899,6 @@ export default function ChatView({
                       <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
                     </button>
                   )}
-                  {questionNudgeShown && (
-                    <button
-                      type="button"
-                      className="chat__question-nudge"
-                      {...composerAdjacentActionProps(
-                        () => revealPendingQuestion(pendingQuestionEl),
-                        { activateOnTouchEnd: true },
-                      )}
-                    >
-                      Möbius asked you something — tap to answer
-                    </button>
-                  )}
-                  {ownerRequestNudgeShown && (
-                    <button
-                      type="button"
-                      className="chat__question-nudge"
-                      {...composerAdjacentActionProps(
-                        () => revealPendingQuestion(ownerRequestEl),
-                        { activateOnTouchEnd: true },
-                      )}
-                    >
-                      Question waiting in chat — tap to view
-                    </button>
-                  )}
-                  {blockNudgeShown && (
-                    <button
-                      type="button"
-                      className="chat__question-nudge"
-                      {...composerAdjacentActionProps(
-                        () => revealPendingQuestion(waitingBlock.node),
-                        { activateOnTouchEnd: true },
-                      )}
-                    >
-                      {waitingBlock.appName} is waiting for you — tap to view
-                    </button>
-                  )}
                   {resumeNudgeShown && (
                     <button
                       type="button"
@@ -7959,6 +7923,43 @@ export default function ChatView({
                           : pendingResumeBlock?.pause?.kind === 'provider_refusal'
                             ? 'Model declined — choose how to continue'
                             : 'Turn paused — tap to resume'}
+                    </button>
+                  )}
+                  {blockNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(waitingBlock.node),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      {waitingBlock.appName} is waiting for you — tap to view
+                    </button>
+                  )}
+                  {/* The question cues come last, nearest the composer. */}
+                  {questionNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(pendingQuestionEl),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      Möbius asked you something — tap to answer
+                    </button>
+                  )}
+                  {ownerRequestNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(ownerRequestEl),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      Question waiting in chat — tap to view
                     </button>
                   )}
                 </div>
