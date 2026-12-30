@@ -6835,12 +6835,13 @@ export default function ChatView({
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
   const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
   // A turn runs, the Submit on its way is about to start one, or a sent message
-  // waits for the next (not for a provider limit to reset): until all of that
+  // waits for the next (not for a pause to end): until all of that
   // ends the open questions step aside, unless the owner is answering, and no
   // way down to them is offered.
   const ownerHeld = useOwnerRequestsHeld(chatId)
+  const queuePaused = !!(pendingLimitPark || resourcePause || modelCapacityPause)
   const turnUnderway = ownerSending != null
-    || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages, limitPaused: pendingLimitPark })
+    || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages, queuePaused })
   const ownerBlockAside = useOwnerBlockAside({
     chatId, underway: turnUnderway, requests: shownOwnerRequests, held: ownerHeld, rowEl: ownerRequestEl,
     onStepAside: () => holdPlaceForQuestions({ bySubmit: ownerSending != null }),

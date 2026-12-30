@@ -185,7 +185,7 @@ const detail = () => ({
   offset: 0, total: shownMessages().length,
   run_id: running ? runId : null, run_status: running ? 'running' : null,
   runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
-  active_assistant_message_id: running ? runId : null, goal: params.get('goal') === '1' ? goal : null, handoff: null, pending_messages: queued, pending_question_id: null,
+  active_assistant_message_id: running ? runId : null, goal: params.get('goal') === '1' ? goal : null, handoff: null, pending_messages: queued, pending_revision: queued.length, pending_question_id: null,
   auto_resume_on_limit: params.get('parked') === 'limit',
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion,
@@ -318,13 +318,19 @@ for (let i = 0; i < Number(params.get('ended') || 0); i += 1) {
 // A parked reply never grows (a resume is a new run), so the park moved the
 // server's block site to it. `?parked=limit`: its provider-limit card is
 // drawn too, and the chat continues by itself hours later, so a message sent
-// meanwhile waits in the queue.
+// meanwhile waits in the queue. Any other name (`?parked=storage`) is a pause
+// of that kind that began with a message already queued.
 if (params.get('parked')) {
-  if (params.get('parked') === 'limit') chats[0].agent_settings_json = { model: 'test-model' }
+  const parked = params.get('parked')
+  const pause = parked === '1' ? null
+    : parked === 'limit' ? { message: 'Usage limit reached.', kind: 'usage_limit', provider: 'claude', wait: 3 * 3600000 }
+      : { message: 'This turn is paused.', kind: parked, wait: 60000 }
+  if (parked === 'limit') chats[0].agent_settings_json = { model: 'test-model' }
+  if (pause && parked !== 'limit') queued = [{ role: 'user', content: 'Also check the links.', cid: 'c-queued', ts: now - 198000 }]
   messages.push({ role: 'user', id: 'u-parked', cid: 'c-parked', ts: now - 200000, content: 'Check the screenshots too.' },
     { role: 'assistant', id: 'run-parked', ts: now - 199000, blocks: [{ type: 'text', content: 'Parked partway through the screenshots.' },
-      ...(params.get('parked') === 'limit' ? [{ type: 'error', message: 'Usage limit reached.', resumable: true,
-        pause: { kind: 'usage_limit', provider: 'claude', check_at: new Date(now + 3 * 3600000).toISOString() } }] : [])] })
+      ...(pause ? [{ type: 'error', message: pause.message, resumable: true,
+        pause: { kind: pause.kind, ...(pause.provider && { provider: pause.provider }), check_at: new Date(now + pause.wait).toISOString() } }] : [])] })
   blockRunId = 'run-parked'
 }
 // `?failedStart=1`: the owner's next message started a run that failed before
