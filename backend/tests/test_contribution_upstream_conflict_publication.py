@@ -7,6 +7,7 @@ next update instead of a send-time refusal. Existing-PR updates and sends to
 an explicit base keep the clean-merge gate, and failing to learn the merge
 fact is never relabelled as a conflict.
 """
+import contextlib
 import hashlib
 import json
 import subprocess
@@ -661,6 +662,8 @@ def test_existing_pr_update_checks_its_base_against_the_head_it_replaces_right_b
     checked.append((base, public))
     raise ContributionSubmitError("unpublished", code="unpublished_base")
   monkeypatch.setattr(git_ops, "assert_base_published", unpublished)
+  # This checkout is a stand-in; what the copy holds is test_publish_approval's to prove.
+  monkeypatch.setattr(git_ops, "reviewed_copy", lambda *a, **k: contextlib.nullcontext(repo))
   with pytest.raises(ContributionSubmitError) as error:
     _submit_prepared_pr(record, diff_path, direct_base_branch=base_branch, expected_existing_pr_number=42,
                         expected_existing_head_repository="octocat/app-demo", expected_existing_head_sha="c" * 40)

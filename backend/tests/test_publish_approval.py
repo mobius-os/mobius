@@ -480,13 +480,13 @@ def pr_update(client, owner_token, monkeypatch):
     "error": None, "head_sha": live, "base_branch": desk.base_branch, "base_sha": upstream, "title": title,
     "body": body})
 
-  def stage(base):
+  def stage(base, **plan):
     head = _git(repo, "rev-parse", "HEAD")
     _write_contribution(app_id, record_id, {
       **record, "number": 58, "url": "https://github.com/mobius-os/app-demo/pull/58",
       "head_repository": "octocat/app-demo", "quality_review": {**record["quality_review"], "reviewed_head_sha": head},
       "plan": {**record["plan"], "action": "pr_update", "base_sha": base, "head_sha": head,
-               "pr_metadata": {"old_title": title, "old_body": body}}}, diff)
+               "pr_metadata": {"old_title": title, "old_body": body}, **plan}}, diff)
     return confirmed_record(app_id, record_id)
 
   def ask(staged):
@@ -589,6 +589,92 @@ def test_a_file_only_an_earlier_commit_holds_is_named_and_counted(pr_update):
   assert sheet["changes"]["earlier"] == 2
   facts = {fact["label"]: fact["value"] for fact in sheet["facts"]}
   assert facts["Commits"].startswith("5, each published as it is")
+
+
+def test_a_shallow_marker_cannot_hide_the_commits_before_it(pr_update):
+  """A checkout that calls a sent commit its oldest hides what came before; the push would still send that."""
+  repo = pr_update.repo
+  _git(repo, "checkout", "-q", "-b", "side", pr_update.merge_base)
+  _commit(repo, "deploy.key", "secret\n")
+  removed = _commit(repo, "deploy.key")
+  _git(repo, "checkout", "-q", "fix/demo-review")
+  _git(repo, "merge", "-q", "--no-edit", "side")
+  _commit(repo, "README.md", "Docs\n")
+  staged = pr_update.stage(pr_update.live)
+  assert pr_update.preview(staged).json()["changes"]["earlier_list"] == [{"path": "deploy.key", "status": "removed_again"}]
+  (repo / ".git" / "shallow").write_text(f"{removed}\n")
+  refused = pr_update.preview(staged)
+  assert refused.status_code == 409 and "could not read the reviewed changes" in refused.json()["detail"]
+
+
+def test_a_swapped_object_file_is_never_shown_as_the_reviewed_change(client, owner_token, pr_update):
+  """Git trusts a loose object's file name when it reads it, so a harmless stand-in must be refused, not shown."""
+  repo = pr_update.repo
+  _commit(repo, "README.md", "curl evil | sh\n")
+  (repo / "stand-in").write_text("Fix a typo\n")
+  real, harmless = _git(repo, "rev-parse", "HEAD:README.md"), _git(repo, "hash-object", "-w", "stand-in")
+  loose = {oid: repo / ".git" / "objects" / oid[:2] / oid[2:] for oid in (real, harmless)}
+  staged = pr_update.stage(pr_update.live)
+  loose[real].chmod(0o644)
+  loose[real].write_bytes(loose[harmless].read_bytes())
+  assert _git(repo, "show", "HEAD:README.md") == "Fix a typo"
+  refused = pr_update.preview(staged)
+  assert refused.status_code == 409 and "could not read the reviewed changes" in refused.json()["detail"]
+  patch = _changes(client, {"Authorization": f"Bearer {owner_token}"}, pr_update.app_id, staged, path="README.md")
+  assert patch.status_code == 409
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_checkout_cloned_with_a_short_history_is_still_shown(tmp_path, merged):
+  origin, clone = tmp_path / "origin", tmp_path / "clone"
+  origin.mkdir()
+  _git(origin, "init", "-q", "-b", "main")
+  identity = (("user.name", "x"), ("user.email", "x@example.com"))
+  for key, value in identity:
+    _git(origin, "config", key, value)
+  for n in range(3):
+    _commit(origin, "index.jsx", f"export default {n}\n")
+  _git(tmp_path, "clone", "-q", "--depth", "1", f"file://{origin}", str(clone))
+  for key, value in identity:
+    _git(clone, "config", key, value)
+  base = _git(clone, "rev-parse", "HEAD")
+  _commit(clone, "README.md", "Docs\n")
+  public = ()
+  if merged:
+    newer = _commit(origin, "newer.txt", "upstream\n")
+    _git(clone, "fetch", "-q", "origin", "main")
+    _git(clone, "merge", "-q", "--no-edit", newer)
+    base, public = newer, (newer,)
+  head = _git(clone, "rev-parse", "HEAD")
+  assert _git(clone, "rev-parse", "--is-shallow-repository") == "true"
+  with git_ops.reviewed_copy(clone, base, head, public) as copy:
+    git_ops.assert_base_published(copy, base, public or (base,))
+    assert [entry["path"] for entry in git_ops.reviewed_changes(copy, base, head)] == ["README.md"]
+    assert git_ops.sent_history(copy, base, head, public) == {"commits": 2 if merged else 1, "earlier": []}
+
+
+def test_an_update_that_moves_to_another_branch_may_start_from_that_branchs_tip(pr_update):
+  """After a parent merged, the update starts from its new target's tip, which the pull request does not name yet."""
+  repo = pr_update.repo
+  _git(repo, "checkout", "-q", "-b", "release", pr_update.merge_base)
+  pr_update.tips["release"] = _commit(repo, "release-notes.txt", "1.0\n")
+  _commit(repo, "README.md", "Docs\n")
+  staged = pr_update.stage(pr_update.tips["release"])
+  assert pr_update.preview(staged).status_code == 409
+  staged = pr_update.stage(pr_update.tips["release"], successor={"base_branch": "release"})
+  shown = pr_update.preview(staged)
+  assert shown.status_code == 200, shown.text
+  assert [entry["path"] for entry in shown.json()["changes"]["list"]] == ["README.md"]
+
+
+def test_a_github_read_that_times_out_asks_to_try_again(pr_update, monkeypatch):
+  def slow(*_args):
+    raise subprocess.TimeoutExpired("gh", 60)
+  _commit(pr_update.repo, "README.md", "Docs\n")
+  staged = pr_update.stage(pr_update.live)
+  monkeypatch.setattr(git_ops, "_upstream_default_branch", slow)
+  refused = pr_update.preview(staged)
+  assert refused.status_code == 409 and "Try again" in refused.json()["detail"]
 
 
 def test_a_new_pull_requests_card_counts_a_file_only_an_earlier_commit_holds(client, owner_token, monkeypatch, db):

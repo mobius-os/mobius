@@ -14,9 +14,10 @@ import tempfile
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable, Iterator
 from urllib.parse import quote
 
 from app import app_git, github_auth
@@ -1172,17 +1173,15 @@ def _reviewed_branch_diff(repo: Path, base_sha: str, head_sha: str) -> bytes:
   return diff
 
 
-# What an owner approving a publication is shown of its changes, read from the
-# reviewed base and head objects in the review checkout and never from a
+# What an owner approving a publication is shown of its changes, read from a
+# server-owned copy of the reviewed commits (reviewed_copy) and never from a
 # record: a record's stats, paths and patches are written by the app.
 MAX_SHOWN_FILES = 1000
 # The most commits one publication may send: each is read for paths the net diff leaves out (sent_history).
 MAX_SENT_COMMITS = 1000
 PATCH_PAGE_CHARS = 60_000
 _RAW_STATUS = {"A": "added", "D": "deleted", "M": "modified", "T": "type_changed"}
-# Flags that keep a checkout's own diff settings (drivers, renames, prefixes) out of what is shown.
-# --text: whether a file is binary is decided by its content (_binary_blobs),
-# never by attributes the checkout or its .git folder could set to hide a patch.
+# --text: whether a file is binary is decided by its content (_binary_blobs).
 _SHOWN_DIFF = ("diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-relative",
                "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/")
 # Git's own test: a NUL byte in a file's first 8000 bytes makes it binary.
@@ -1190,16 +1189,59 @@ _BINARY_PROBE = 8000
 _NULL_OID = "0" * 40
 
 
-def _read_git(repo: Path, *args: str | bytes) -> bytes:
-  """One local, read-only Git command's raw output; a failure refuses in the route's words."""
+def _read_git(repo: Path, *args: str | bytes, stdin: bytes = b"") -> bytes:
+  """One local, credential-free Git command's raw output; a failure refuses in the route's words."""
   try:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, input=stdin,
                           timeout=_SUBMIT_TIMEOUT, check=False, env=app_git._git_env(repo, read_only=True))
   except (OSError, subprocess.SubprocessError) as exc:
     raise ContributionSubmitError("Git could not read the reviewed changes.") from exc
   if proc.returncode != 0:
     raise ContributionSubmitError("Git could not read the reviewed changes.")
   return proc.stdout
+
+
+def _copy_objects(checkout: Path, copy: ServerRepo, oids: Iterable[bytes]) -> None:
+  """Copy exactly these objects. The copy names each by its content, so one the checkout altered is simply missing."""
+  listed = b"".join(oid + b"\n" for oid in oids)
+  if listed:
+    _read_git(copy, "index-pack", "--stdin", stdin=_read_git(checkout, "pack-objects", "--stdout", "-q", stdin=listed))
+
+
+@contextmanager
+def reviewed_copy(checkout: Path, base_sha: object, head_sha: object, public: tuple[str, ...] = (), *,
+                  history: bool = True) -> Iterator[ServerRepo]:
+  """A server-owned repository with the reviewed commits, to read what a push of them sends.
+
+  An agent can write to the checkout, and its ``.git`` can make Git show other
+  history or content than a push sends (a shallow marker, a swapped object
+  file, a replace ref, attributes). None of that reaches this copy: the
+  checkout only names objects to copy, and whatever it leaves out or altered
+  is missing here, where every read of it refuses. A checkout cloned with a
+  short history still reads, since only commits already public lack parents.
+
+  It holds the commits behind base, head and ``public`` (just base and head
+  without ``history``), the trees each sent commit is compared by, and the
+  contents that differ between base and head.
+  """
+  base, head = _canonical_reviewed_oid(base_sha, "base sha"), _canonical_reviewed_oid(head_sha, "head sha")
+  walk = ("rev-list", "--ignore-missing")
+  public = tuple(oid for oid in public if _FULL_GIT_OID.fullmatch(oid))
+  commits, compared = [base.encode(), head.encode()], {base.encode(), head.encode()}
+  if history:
+    commits = _read_git(checkout, *walk, base, head, *public, "--").split()
+    compared.update(_read_git(checkout, *walk, "--parents", f"--max-count={MAX_SENT_COMMITS + 1}", head,
+                              *(f"^{oid}" for oid in (base, *public)), "--").split())
+  with _server_scratch() as copy:
+    _copy_objects(checkout, copy, commits)
+    _copy_objects(checkout, copy, _read_git(checkout, *walk, "--objects", "--no-object-names", "--filter=blob:none",
+                                            "--no-walk", "--stdin", stdin=b"\n".join(compared) + b"\n").split())
+    changed = _read_git(copy, *_SHOWN_DIFF, "--raw", "-z", "--no-abbrev", base, head).split(b"\0")[0::2]
+    sides = [side.split(b" ") for side in changed if side]
+    _copy_objects(checkout, copy, {oid for old_mode, new_mode, old, new, _status in sides
+                                   for mode, oid in ((old_mode.lstrip(b":"), old), (new_mode, new))
+                                   if mode not in (b"160000", b"000000")})
+    yield copy
 
 
 def _binary_blobs(repo: Path, oids: set[str]) -> tuple[set[str], dict[str, int]]:
@@ -1290,12 +1332,6 @@ def _changed_entries(repo: Path, base: str, head: str, only: str | None = None) 
     added, removed = by_path.get(entry["raw_path"], (b"-", b"-"))
     entry["binary"] = not entry["submodule"] and any(oid in binary for oid in entry["blobs"])
     entry["size"] = sizes.get(entry["blob"])
-    if not entry["binary"] and not entry["submodule"] and added == b"-":
-      # --numstat honours attributes even with --text: count the text patch itself.
-      patch = _file_patch(repo, base, head, entry["raw_path"])
-      hunks = patch[patch.find("\n@@"):].split("\n") if "\n@@" in patch else []
-      added = str(sum(line.startswith("+") for line in hunks)).encode()
-      removed = str(sum(line.startswith("-") for line in hunks)).encode()
     entry["added"] = None if entry["binary"] or added == b"-" else int(added)
     entry["removed"] = None if entry["binary"] or removed == b"-" else int(removed)
   return entries
@@ -1370,7 +1406,6 @@ def sent_history(repo: Path, base_sha: object, head_sha: object, public: tuple[s
     raise ContributionSubmitError(
       f"This change sends more than {MAX_SENT_COMMITS} commits, too many to check for approval. Ask the agent to "
       "squash its commits.", code="changes_too_large")
-  # As _SHOWN_DIFF: a checkout's settings must not hide a submodule change or a root commit's own files.
   touched = set(_read_git(repo, "log", "--format=", "--name-only", "-z", "--no-renames", "--no-relative",
                           "--ignore-submodules=none", "--root", "-c", *sent).split(b"\0"))
   net = set(_read_git(repo, *_SHOWN_DIFF, "--name-only", "-z", base, head).split(b"\0"))
