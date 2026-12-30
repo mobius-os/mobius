@@ -20,7 +20,8 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import event
 
-from app import models, owner_input_requests as requests, pull_set_approval as cards
+from app import contribution_same_work as same_work, models, owner_input_requests as requests
+from app import pull_set_approval as cards
 from app.chat_writer import create_chat
 from app.database import SessionLocal
 from app.deps import Principal, get_chat_view_principal_with_guests
@@ -60,6 +61,8 @@ class FakeGitHub:
     self.merge_queue = False
     self.queued = set()
     self.state_reads = 0
+    self.base = BASE
+    self.work = {}  # commit -> the lines it changes against the base; an unlisted one cannot be read
     for number, title in ((17, "Fix the widget"), (18, "Speed up search"), (19, "Tidy the docs")):
       self.add(number, title)
 
@@ -91,8 +94,14 @@ class FakeGitHub:
     pull = self.read(f"repos/{body.repo}/pulls/{body.number}")
     if pull["head"]["sha"] != body.head_sha:
       raise HTTPException(409, "changed")
-    return {"actor_id": self.user["id"], "author_id": pull["user"]["id"], "base_sha": BASE,
+    return {"actor_id": self.user["id"], "author_id": pull["user"]["id"], "base_sha": self.base,
             "checks": self.checks if action == "merge" else None}
+
+  def compare(self, _gh, _cwd, _repo, base_sha, commit):
+    if base_sha != self.base or commit not in self.work:
+      return None
+    return {"files": [{"filename": "a.py", "status": "modified", "additions": 1, "deletions": 0,
+                       "patch": self.work[commit]}]}
 
   def approve(self, by="reviewer", commit=SHA, state="APPROVED", writer=True):
     self.opinions.append({"by": by, "state": state, "commit": commit, "writer": writer})
@@ -106,6 +115,8 @@ def github(monkeypatch, client, chat, db):
   monkeypatch.setattr(cards, "_states_now", gh.states)
   monkeypatch.setattr(cards, "review_opinions", lambda *_a: [dict(o) for o in gh.opinions])
   monkeypatch.setattr(routes, "_read_cited_facts", gh.facts)
+  monkeypatch.setattr(same_work, "_compare", gh.compare)
+  real_run_evidence = routes._run_evidence
   monkeypatch.setattr(routes, "_run_evidence", lambda *_a: None)
 
   async def sheet(_db, _principal, action, body):
@@ -121,7 +132,7 @@ def github(monkeypatch, client, chat, db):
     authorize()
     pull = gh.read(f"repos/{body.repo}/pulls/{body.number}")
     if guard is not None:
-      checked = guard({"base_sha": BASE}, pull, gh.checks)
+      checked = guard({"base_sha": gh.base}, pull, gh.checks)
       if asyncio.iscoroutine(checked):
         await checked
     authorize()
@@ -136,7 +147,8 @@ def github(monkeypatch, client, chat, db):
   monkeypatch.setattr(routes.pull_status, "change_pull_status", step)
   monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", merge)
   auth = inputs.start_run(db, chat.id, f"set-{chat.id}")
-  return SimpleNamespace(gh=gh, client=client, chat=chat, db=db, auth=auth)
+  return SimpleNamespace(gh=gh, client=client, chat=chat, db=db, auth=auth,
+                         real_run_evidence=real_run_evidence)
 
 
 def ask_card(env, *pulls, status=200):
@@ -660,6 +672,133 @@ def test_in_this_conversations_review_run_its_all_clear_is_needed(github, monkey
   assert detail(step(github, "merge", 17, card_id)) == cards.CHANGES_REQUESTED
   github.gh.opinions.clear()
   assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def moved_to(github, head, *, old="+fix", new="+fix"):
+  """The branch gained ``head``; what it and the approved version change against the base."""
+  github.gh.pulls[(REPO, 17)]["head"]["sha"] = head
+  github.gh.checks = checks("SUCCESS", head)
+  github.gh.work = {SHA: old, head: new}
+
+
+def test_an_approval_still_counts_after_only_the_target_branch_was_merged_in(github):
+  card_id = approved(github, 17)
+  github.gh.approve(commit=SHA)
+  moved_to(github, NEW)
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == 200
+  assert github.gh.merges == [(17, NEW)]
+
+
+@pytest.mark.parametrize("case", ["own change differs", "cannot be compared", "no write access", "the author's own"])
+def test_an_approval_of_an_earlier_version_is_refused_without_proof(github, case):
+  card_id = approved(github, 17)
+  github.gh.approve(by="owner" if case == "the author's own" else "reviewer", writer=case != "no write access")
+  moved_to(github, NEW, new="+other" if case == "own change differs" else "+fix")
+  if case == "cannot be compared":
+    github.gh.work.pop(SHA)
+  # An approval that does not count, on the head itself, neither stands in for the proof nor hides its absence.
+  github.gh.approve(by="passer-by", commit=NEW, writer=False)
+  response = step(github, "merge", 17, card_id, head=NEW)
+  assert response.status_code == 403 and detail(response) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+def test_an_outsiders_approval_of_the_head_does_not_hide_a_carried_one(github):
+  card_id = approved(github, 17)
+  github.gh.approve(commit=SHA)
+  github.gh.approve(by="passer-by", commit=NEW, writer=False)
+  moved_to(github, NEW)
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == 200
+
+
+def review_run(github, *receipts, state="all_clear", request="r1"):
+  """A review run of this conversation naming #17, holding (state, head, base) independent verdicts."""
+  rows = [{"id": f"{request}-{i}", "delegation_id": f"{request}-{i}", "state": verdict, "head_sha": head,
+           "base_sha": base, "tests_passed": True} for i, (verdict, head, base) in enumerate(receipts)]
+  head = github.gh.pulls[(REPO, 17)]["head"]["sha"]
+  run = models.ContributionReviewRun(
+    id=f"run-{request}", owner_id=github.db.query(models.Owner).first().id, request_id=request, mode="review",
+    github_actor_id="42", chat_id=github.chat.id, targets_json=[{"repo": REPO, "number": 17, "head_sha": head,
+                                                                 "base_sha": BASE}],
+    outcomes_json={f"{REPO}#17": {"state": state, "head_sha": head, "independent_reviews": rows,
+                                  "independent_receipt_id": rows[-1]["id"] if rows else None}})
+  github.db.add(run)
+  github.db.commit()
+  return run
+
+
+@pytest.fixture
+def real_runs(github, monkeypatch):
+  monkeypatch.setattr(routes, "_run_evidence", github.real_run_evidence)
+  return github
+
+
+def test_a_review_run_the_target_branch_outran_leaves_the_approval_to_decide(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  review_run(github, ("all_clear", SHA, BASE))
+  github.gh.base = "e" * 40  # the target branch moved after the all-clear
+  assert detail(step(github, "merge", 17, card_id)) == cards.NOT_REVIEWED
+  github.gh.approve()
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_a_review_run_without_a_verdict_leaves_the_approval_to_decide(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  review_run(github, state="reviewing")
+  assert detail(step(github, "merge", 17, card_id)) == cards.NOT_REVIEWED
+  github.gh.approve()
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_a_version_this_conversations_review_found_problems_in_is_refused_despite_an_approval(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  review_run(github, ("needs_you", SHA, BASE), state="needs_you")
+  review_run(github, state="reviewing", request="r2")  # a newer run without a verdict hides nothing
+  response = step(github, "merge", 17, card_id)
+  assert response.status_code == 403 and detail(response) == cards.FINDINGS_OPEN
+  # Merging the target branch in fixes nothing: the approval of that version does not carry over either.
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  github.gh.approve(commit=NEW)  # the new version was reviewed itself
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == 200
+
+
+def test_findings_in_a_version_between_the_approval_and_the_head_stop_the_approval_carrying_over(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  moved_to(github, NEW)
+  review_run(github, ("needs_you", "d" * 40, BASE), state="needs_you")
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+def test_a_later_all_clear_of_the_same_version_lifts_the_earlier_findings(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  review_run(github, ("needs_you", SHA, BASE), ("all_clear", SHA, BASE))
+  github.gh.base = "e" * 40
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_findings_recorded_between_the_ask_and_the_merge_stop_it(real_runs, monkeypatch):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  real = routes.direct_merge.merge_exact_pull
+
+  async def verdict_lands_first(*args, **kwargs):
+    review_run(github, ("needs_you", SHA, BASE), state="needs_you")
+    return await real(*args, **kwargs)
+
+  monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", verdict_lands_first)
+  assert detail(step(github, "merge", 17, card_id)).startswith(cards.FINDINGS_OPEN)
+  assert github.gh.merges == []
 
 
 def test_a_reviewers_write_access_is_read_from_github():

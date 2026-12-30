@@ -2219,13 +2219,18 @@ def _all_clear_receipt(item: dict, target: dict) -> dict:
   return receipt
 
 
-def _chat_run_item(db, principal, body):
-  """The newest review run this conversation owns that names this PR, or None."""
+def _chat_runs_naming(db, principal, body) -> list:
+  """The review runs this conversation owns that name this PR, newest first."""
   wanted = reviews.key(body.model_dump())
   runs = db.query(models.ContributionReviewRun).filter_by(
     owner_id=principal.owner.id, chat_id=principal.chat_id).order_by(
       models.ContributionReviewRun.created_at.desc()).all()
-  return next((run for run in runs if any(reviews.key(t) == wanted for t in run.targets_json or [])), None)
+  return [run for run in runs if any(reviews.key(t) == wanted for t in run.targets_json or [])]
+
+
+def _chat_run_item(db, principal, body):
+  """The newest review run this conversation owns that names this PR, or None."""
+  return next(iter(_chat_runs_naming(db, principal, body)), None)
 
 
 def _run_evidence(db, principal, body) -> dict | None:
@@ -2551,7 +2556,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if not burned:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  merge_guard = (pull_set_approval.merge_guard(evidence, body, checked[1])
+  merge_guard = (pull_set_approval.merge_guard(db, principal, evidence, body, checked[1])
                  if checked and set_card is not None and intent.action == "merge"
                  else _cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
