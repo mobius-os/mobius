@@ -286,7 +286,7 @@ test('a composer line keeps hidden rows hidden in the layout that grew it', () =
   })
 })
 
-test('the hook sees which rows are open: a sinking row stays put, a queued message keeps covered rows covered', () => {
+test('whatever opens in the foot, sunk rows stay put, and covered rows never take focus', () => {
   withWindow(({ flush }) => {
     const savedObserver = globalThis.ResizeObserver
     const observers = []
@@ -295,33 +295,38 @@ test('the hook sees which rows are open: a sinking row stays put, a queued messa
       observe() {}
       disconnect() {}
     }
-    // The reader sinks the rows by `sunk` px, then something opens 330px tall: in the rows that sink, or below them.
-    const openAfter = (sunk, inRows) => {
+    // Rows of 142px (gap included) above a 164px composer. Each step scrolls up by a number of pixels, opens a row's
+    // details (330px, in the rows) or opens a queued message (240px, below them). Returns where the rows end up.
+    const after = (...steps) => {
       observers.length = 0
       const foot = fakeEl()
       const layer = fakeEl()
-      let open = false
-      foot.querySelector = () => (open ? {} : null)
-      layer.querySelector = () => (open && inRows ? {} : null)
-      const scroller = fakeScroller({ scrollTop: BOTTOM - 100 })
+      foot.offsetHeight = 300
+      let opened = false
+      foot.querySelector = () => (opened ? {} : null)
+      let top = BOTTOM - 100
+      const scroller = fakeScroller({ scrollTop: top })
       renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
       flush()
-      scroller.emit('wheel')
-      scroller.move(BOTTOM - 100 - sunk)
-      flush()
-      const before = { hide: foot.v('--foot-hide'), inert: layer.inert }
-      open = true
-      foot.offsetHeight += 330
-      if (inRows) layer.offsetHeight += 330
-      for (const callback of observers) callback([])
-      flush()
-      return { before, after: { hide: foot.v('--foot-hide'), inert: layer.inert } }
+      for (const step of steps) {
+        if (typeof step === 'number') {
+          scroller.emit('wheel')
+          scroller.move(top -= step)
+        } else {
+          opened = true
+          foot.offsetHeight += step === 'details' ? 330 : 240
+          if (step === 'details') layer.offsetHeight += 330
+          for (const callback of observers) callback([])
+        }
+        flush()
+      }
+      return [foot.v('--foot-hide'), layer.inert ? 'inert' : 'usable']
     }
     try {
-      const row = openAfter(10, true)
-      assert.deepEqual(row, { before: { hide: '10px', inert: false }, after: { hide: '10px', inert: false } }, 'the tapped row stays where it was')
-      const queued = openAfter(120, false)
-      assert.deepEqual([queued.before, queued.after.inert], [{ hide: '120px', inert: true }, true], 'rows behind the queue never take focus')
+      assert.deepEqual(after(10, 'details'), ['10px', 'usable'], 'the tapped row stays where it was')
+      assert.deepEqual(after(20, 'queued'), ['20px', 'usable'], 'a queued message does not push the rows behind it')
+      assert.deepEqual(after(128, 'queued'), ['128px', 'inert'], 'covered rows stay out of focus')
+      assert.deepEqual(after('details', 420, 'queued'), ['420px', 'inert'], 'covered rows with their details open too')
     } finally {
       globalThis.ResizeObserver = savedObserver
     }
