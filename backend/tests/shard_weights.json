@@ -171,6 +171,7 @@
   "tests/test_codex_sdk_private_contract.py": 0.3,
   "tests/test_codex_sdk_runner.py": 13.0,
   "tests/test_codex_skills.py": 1.4,
+  "tests/test_codex_steer_handover_e2e.py": 0.0,
   "tests/test_codex_store_compaction.py": 2.3,
   "tests/test_codex_tools_off.py": 0.0,
   "tests/test_community_broker.py": 0.5,
