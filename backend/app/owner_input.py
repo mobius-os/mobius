@@ -138,7 +138,7 @@ async def continue_without_answer(chat_id: str, request_ids: Sequence[str]) -> b
     async with chat_queue.get_lock(chat_id):
       if is_chat_running(chat_id):
         return False
-      stranded = await asyncio.to_thread(_goal_left_waiting, chat_id, list(request_ids))
+      stranded = await asyncio.to_thread(_goal_left_waiting, chat_id, list(request_ids))  # unsettled: read-only (the Goal and what moves it)
       if stranded is None:
         return False
       return await start_programmatic_chat_turn(
