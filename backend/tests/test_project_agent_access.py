@@ -1212,8 +1212,8 @@ def test_a_shared_project_never_runs_network_git_on_its_own_repository(tmp_path)
 def _github(monkeypatch, *, fetched: str | None = None) -> list:
   """Stand in for GitHub: record each network command the scratch repository
   runs, and for a fetch land ``fetched`` as origin/main there."""
-  from app import github_contribution_git as contribution_git
-  real, calls = contribution_git._run_cmd, []
+  from app import server_git
+  real, calls = server_git._run_cmd, []
 
   def run(argv, **kwargs):
     if not any(arg.startswith("https://github.com/") for arg in argv):
@@ -1222,7 +1222,7 @@ def _github(monkeypatch, *, fetched: str | None = None) -> list:
     if "fetch" in argv and fetched:
       # GitHub has one branch, main, at ``fetched``; --prune drops the rest.
       scratch = Path(argv[2])
-      env = contribution_git._git_env(scratch)
+      env = server_git._git_env(scratch)
       listed = real(["git", "-C", str(scratch), "for-each-ref", "--format=%(refname)",
                      "refs/remotes/origin/"], cwd=scratch, env=env).stdout.split()
       for ref in listed:
@@ -1231,7 +1231,7 @@ def _github(monkeypatch, *, fetched: str | None = None) -> list:
            cwd=scratch, env=env)
     return subprocess.CompletedProcess(argv, 0, "", "")
 
-  monkeypatch.setattr(contribution_git, "_run_cmd", run)
+  monkeypatch.setattr(server_git, "_run_cmd", run)
   return calls
 
 
@@ -1627,8 +1627,8 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
 
 def _hub(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
   """A bare repository answering for GitHub, and a checkout to push it from."""
-  from app import github_contribution_git as contribution_git
-  hub, elsewhere, real = tmp_path / "hub.git", _repo(tmp_path / "elsewhere"), contribution_git._run_cmd
+  from app import server_git
+  hub, elsewhere, real = tmp_path / "hub.git", _repo(tmp_path / "elsewhere"), server_git._run_cmd
   subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(hub)], check=True)
   subprocess.run(["git", "-C", str(elsewhere), "remote", "add", "origin", str(hub)], check=True)
 
@@ -1638,7 +1638,7 @@ def _hub(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
       kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
     return real(argv, **kwargs)
 
-  monkeypatch.setattr(contribution_git, "_run_cmd", run)
+  monkeypatch.setattr(server_git, "_run_cmd", run)
   return hub, elsewhere
 
 

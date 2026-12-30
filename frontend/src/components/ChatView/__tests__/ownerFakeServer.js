@@ -93,6 +93,10 @@ function emit(step, server) {
   }
 }
 
+/** Time between the server's events: none, or `window.eventLag` ms, which
+ * holds each state between two of them on screen as a slow connection does. */
+const eventLag = () => window.eventLag || 0
+
 /** A turn ends, in the server's order. `server` is the fixture's side of it:
  * `shows` (the turn asked or reworded something the owner has not been
  * shown), `show()` (the show step's commit), `finish()` (the run's close: its
@@ -111,7 +115,7 @@ export async function replayTurnEnd(server) {
       finished = true
     }
     emit(step, server)
-    await wait(0)
+    await wait(eventLag())
   }
   if (!finished) server.finish()
 }
@@ -121,6 +125,6 @@ export async function replayAnswerCommit(server) {
   for (const step of TRACE.answer_commit) {
     if (step.channel === 'http') break
     emit(step, server)
-    await wait(0)
+    await wait(eventLag())
   }
 }

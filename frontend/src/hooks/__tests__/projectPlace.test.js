@@ -104,4 +104,17 @@ for (const mode of ['single', 'panes']) {
     assert.equal(shell.route().projectId, 'p1')
     shell.unmount()
   })
+
+  test(`a chat someone shared opens outside the project, and Back returns to the project (${mode})`, async () => {
+    const shell = await open({ mode })
+    shell.navTo('project', { projectId: 'p1' })
+    shell.navTo('remote-chat', { inviteId: 'invite-7' })
+    assert.equal(shell.route().view, 'remote-chat')
+    assert.equal(shell.route().remoteChatRef, 'received:invite-7')
+    assert.equal(shell.ws().project, undefined)
+    shell.back()
+    assert.equal(shell.route().view, 'project')
+    assert.equal(shell.route().projectId, 'p1')
+    shell.unmount()
+  })
 }

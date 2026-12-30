@@ -644,6 +644,10 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
 }
 
+/* A public link's mark, where a shared chat's people would be. */
+.drawer__item-shared { flex: none; display: flex; color: var(--muted); }
+.drawer__item-shared svg { width: 16px; height: 16px; }
+
 /* A label sits level with its icon: centred on its capitals rather than on the
    font's line box, which rides about a pixel higher and by a different amount
    in every font. The padding keeps descenders and accents inside the clip.

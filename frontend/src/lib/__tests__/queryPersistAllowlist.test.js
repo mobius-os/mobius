@@ -21,6 +21,8 @@ import 'fake-indexeddb/auto'
 import { get, set } from 'idb-keyval'
 import { accountSummary, avatarKey } from '../../hooks/mobiusAccountQueries.js'
 import { applyModelPrefsQueryDefaults, modelQueries } from '../../hooks/queries.js'
+import { KEYS_QUERY } from '../../components/SettingsView/keysQueries.js'
+import { GOOGLE_STATUS_KEY } from '../googleConnection.js'
 import { clearSavedQueryCache, readSavedQueryCache, writeSavedQueryCache } from '../queryCacheStore.js'
 import {
   awaitCacheFlushBeforeReload,
@@ -82,7 +84,7 @@ test('background persistence bounds inactive chat history to the cold page', () 
 })
 
 test('top-level domains persist by head segment', () => {
-  for (const head of ['chats', 'chat-messages', 'theme', 'apps', 'app-consent']) {
+  for (const head of ['chats', 'chat-invites', 'chat-messages', 'theme', 'apps', 'app-consent']) {
     assert.equal(shouldPersistQueryKey([head]), true, `${head} should persist`)
   }
   // The head match ignores trailing segments (e.g. a chat id).
@@ -110,6 +112,9 @@ test('Settings opens filled: usage, GitHub and the Möbius summary persist', () 
   }
   assert.equal(shouldPersistQueryKey(['github', 'status']), true)
   assert.equal(shouldPersistQueryKey(['identity-summary']), true)
+  assert.equal(shouldPersistQueryKey(['settings', 'row', 'keys']), true)
+  // The rows' own reads carry key names and the Google address.
+  for (const key of [KEYS_QUERY, GOOGLE_STATUS_KEY]) assert.equal(shouldPersistQueryKey(key), false)
 })
 
 test('the full Möbius identity, model access, deployments and credit balance never persist', () => {

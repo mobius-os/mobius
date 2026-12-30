@@ -17,7 +17,7 @@ const shell = await mountedShell(() => 'sharedChats.fixture.jsx', 'the mounted s
 const { skip } = shell
 const SHOTS = process.env.SHARED_CHATS_SHOTS || ''
 
-async function open(query, { width = 426, height = 860, touch = width < 1024 } = {}) {
+async function open(query, { width = 426, height = 860, touch = width < 1024, prepare = null } = {}) {
   const context = await shell.browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, isMobile: touch, hasTouch: touch })
   // The frame of a chat opened as a guest is another document: left empty, so
   // `window.frameReady` speaks for it.
@@ -30,6 +30,7 @@ async function open(query, { width = 426, height = 860, touch = width < 1024 } =
     errors.push(error)
     process.stderr.write(`Browser exception: ${error.stack}\n`)
   })
+  await prepare?.(page)
   await page.goto(`${shell.origin}/shell/?${query}`)
   return { context, page, errors }
 }
@@ -102,7 +103,11 @@ for (const width of [360, 426, 1280]) {
       await settled(page)
       assert.deepEqual(await rowTitles(page), ['Weekend in Lisbon', 'Household budget'],
         'Shared lists live shared chats, newest first; the pinned one stays pinned and the archived one archived')
-      assertLevel(await rowCentres(page, '#drawer-list-panel .drawer__item', '.drawer__item-icon, .drawer__item-text'), 'a Shared row')
+      // Each shows the people it is shared with; the symbol stands in when only a link is on.
+      assert.deepEqual(await page.locator('#drawer-list-panel .drawer__item').evaluateAll(rows => rows.map(row => (
+        [...row.querySelectorAll('.person-picture, .drawer__item-shared')].map(mark => mark.getAttribute('aria-label'))
+      ))), [['@alice', '@bob'], ['Shared by public link']])
+      assertLevel(await rowCentres(page, '#drawer-list-panel .drawer__item', '.drawer__item-icon, .drawer__item-text, .person-picture, .drawer__item-shared svg'), 'a Shared row')
       await shot(page, `tabs-${width}-shared`)
       await page.getByRole('tab', { name: 'Archived' }).click()
       await settled(page)
@@ -282,19 +287,116 @@ test('someone whose access ended by itself can be invited back from their row', 
   } finally { await context.close() }
 })
 
+const receivedRow = page => page.locator('#drawer-list-panel').getByRole('button', { name: /Book club/ })
+
+test('a chat from someone else is listed and opens like the owner’s own', { skip }, async () => {
+  const { context, page, errors } = await open('chat=notes&received=1', { width: 1280 })
+  try {
+    await openSidebar(page)
+    // Under Chats, by the owner's own last activity in it, saying whose it is.
+    assert.deepEqual(await rowTitles(page), ['Meeting notes', 'Book club', 'Reading list'])
+    assert.equal(await receivedRow(page).getByRole('img', { name: '@alice' }).locator('img').count(), 1, 'with their picture')
+    assertLevel(await rowCentres(page, '#drawer-list-panel .drawer__item', '.drawer__item-text, .person-picture'), 'a Chats row')
+    await receivedRow(page).click()
+    await page.locator('.received-chat__frame iframe').waitFor({ state: 'attached' })
+    await settled(page)
+    const layout = await page.evaluate(() => {
+      const chat = document.querySelector('.received-chat').getBoundingClientRect()
+      return { left: Math.round(chat.left), width: chat.width, sidebar: Math.round(document.getElementById('navigation-drawer').getBoundingClientRect().right) }
+    })
+    assert.equal(layout.left, layout.sidebar, 'the chat sits beside the sidebar')
+    assert.ok(layout.width > 600, 'and fills the rest')
+    assert.equal(await receivedRow(page).getAttribute('aria-current'), 'page')
+    await shot(page, 'received-1280-open')
+    // Back returns to the chat before it, and Forward to this one.
+    await page.goBack()
+    await page.locator('[data-chat-id="notes"] .chat__msg--user').first().waitFor()
+    assert.equal(await receivedRow(page).getAttribute('aria-current'), null)
+    await receivedRow(page).click()
+    await page.waitForFunction(() => document.querySelector('.received-chat').getBoundingClientRect().width > 600)
+    // A later visit comes back to it.
+    await page.goto(`${shell.origin}/shell/?received=1`)
+    await page.locator('.received-chat__frame iframe').waitFor({ state: 'attached', timeout: 60000 })
+    await settled(page)
+    assert.equal(await receivedRow(page).getAttribute('aria-current'), 'page')
+    // Its menu offers only what a guest can do; leaving takes the chat and its tab away.
+    await receivedRow(page).click({ button: 'right' })
+    assert.deepEqual(await page.getByRole('menu').getByRole('menuitem').allInnerTexts(), ['Copy name', 'Leave'])
+    await shot(page, 'received-1280-menu')
+    await page.getByRole('menuitem', { name: 'Leave' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Leave' }).click()
+    await receivedRow(page).waitFor({ state: 'detached' })
+    await page.locator('.received-chat').waitFor({ state: 'detached' })
+    await settled(page)
+    await shot(page, 'received-1280-left')
+    assert.ok(await page.locator('textarea:visible').count() > 0, 'a chat to write in shows where it was')
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
 test('a chat from someone else whose access ended says how to get back in', { skip }, async () => {
   const { context, page, errors } = await open('chat=notes&received=1')
   try {
     await openSidebar(page)
     await page.getByRole('tab', { name: 'Shared' }).click()
-    await page.getByRole('button', { name: /Book club/ }).click()
-    await page.locator('.chat-guest__frame iframe').waitFor({ state: 'attached' })
+    await receivedRow(page).click()
+    await page.locator('.received-chat__frame iframe').waitFor({ state: 'attached' })
     await page.evaluate(() => window.frameReady())
     await page.getByRole('heading', { name: 'Your access to this chat has ended' }).waitFor()
-    await page.getByText('Ask @alice to invite you again, or leave it to take it off your list.').waitFor()
-    assert.equal(await page.getByRole('button', { name: 'Leave' }).count(), 1)
+    await page.getByText('Ask @alice to invite you again, or choose Leave in its sidebar menu to take it off your lists.').waitFor()
     await settled(page)
     await shot(page, 'received-426-ended')
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await page.locator('.received-chat__frame iframe').waitFor({ state: 'attached' })
+    // Leaving from that screen, as it suggests, closes it.
+    await page.evaluate(() => window.frameReady())
+    await page.getByRole('heading', { name: 'Your access to this chat has ended' }).waitFor()
+    if (!(await receivedRow(page).isVisible())) await page.getByRole('button', { name: 'Toggle navigation' }).click()
+    await settled(page)
+    await receivedRow(page).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Leave' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Leave' }).click()
+    await page.locator('.received-chat, .received-chat__ended').waitFor({ state: 'detached' })
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('a chat from someone else says when their Möbius isn’t answering, and keeps trying', { skip }, async () => {
+  const { context, page, errors } = await open('chat=notes&received=1', { width: 1280 })
+  try {
+    await openSidebar(page)
+    await page.evaluate(() => { window.hostDown = true })
+    await receivedRow(page).click()
+    await page.locator('.received-chat__frame iframe').waitFor({ state: 'attached' })
+    await page.evaluate(() => window.frameReady())
+    await page.getByText('@alice’s Möbius isn’t answering. Still trying…').waitFor()
+    await shot(page, 'received-1280-waiting')
+    // Its next try is answered, here with the access having ended.
+    await page.evaluate(() => { window.hostDown = false })
+    await page.getByRole('heading', { name: 'Your access to this chat has ended' }).waitFor()
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('a chat from someone else says so when the list of them can’t be read, and can be tried again', { skip }, async () => {
+  const { context, page, errors } = await open('chat=notes&received=1', { width: 1280 })
+  try {
+    await openSidebar(page)
+    await receivedRow(page).click()
+    await page.locator('.received-chat__frame iframe').waitFor({ state: 'attached' })
+    await settled(page)
+    // The next visit has its tab but no saved list, and can't read one.
+    await page.goto(`${shell.origin}/vendor/fonts/mobius-fonts.css`)
+    await page.evaluate(async () => {
+      for (const { name } of await indexedDB.databases()) {
+        await new Promise(done => { const gone = indexedDB.deleteDatabase(name); gone.onsuccess = gone.onerror = gone.onblocked = done })
+      }
+    })
+    await page.goto(`${shell.origin}/shell/?received=1&invites-down=1`)
+    await page.getByRole('heading', { name: 'The chat couldn’t open' }).waitFor({ timeout: 60000 })
+    await page.evaluate(() => { window.invitesDown = false })
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await page.locator('.received-chat__frame iframe').waitFor({ state: 'attached' })
     assert.deepEqual(errors, [])
   } finally { await context.close() }
 })
@@ -327,14 +429,17 @@ test('the sidebar row menu opens the same sheet over the window', { skip }, asyn
 })
 
 // Each queued row: whose it is and which controls it offers this viewer.
-const queuedRows = page => page.locator('.queued__row').evaluateAll(rows => rows.map(row => ({
-  author: row.querySelector('.queued__author')?.textContent || '',
-  edit: !!row.querySelector('[aria-label="Edit queued message"]'),
-  cancel: !!row.querySelector('[aria-label="Cancel queued message"]'),
-})))
+const queuedRows = async page => {
+  await page.locator('.queued__hdr').click()
+  return page.locator('.queued__row').evaluateAll(rows => rows.map(row => ({
+    author: row.querySelector('.queued__author-picture')?.getAttribute('aria-label') || '',
+    edit: !!row.querySelector('[aria-label="Edit queued message"]'),
+    cancel: !!row.querySelector('[aria-label="Cancel queued message"]'),
+  })))
+}
 
 const bubbles = page => page.evaluate(() => [...document.querySelectorAll('[data-chat-id="trip"] .chat__msg--user, .chat-embed .chat__msg--user')].map(row => ({
-  author: row.querySelector('.chat__author')?.textContent || '',
+  author: row.querySelector('.chat__author, .chat__author-picture')?.getAttribute('aria-label') || '',
   others: row.classList.contains('chat__msg--others'),
   text: row.querySelector('.chat__text--user')?.textContent.trim() || '',
 })))
@@ -342,10 +447,10 @@ const bubbles = page => page.evaluate(() => [...document.querySelectorAll('[data
 test('the owner sees who wrote each message, with a guest’s on the other side', { skip }, async () => {
   const { context, page, errors } = await open('chat=trip&sheet=people')
   try {
-    await page.locator('[data-chat-id="trip"] .chat__author').first().waitFor({ timeout: 60000 })
+    await page.locator('[data-chat-id="trip"] .chat__author-picture').first().waitFor({ timeout: 60000 })
     await settled(page)
     assert.deepEqual((await bubbles(page)).map(({ author, others }) => [author, others]), [
-      ['@sam', false], ['@alice', true], ['@sam', false],
+      ['', false], ['@alice', true], ['', false],
     ])
     await page.getByRole('button', { name: /With @alice and @bob/ }).waitFor()
     // The owner removes a guest's queued message but never rewrites it.
@@ -359,16 +464,57 @@ test('the owner sees who wrote each message, with a guest’s on the other side'
   } finally { await context.close() }
 })
 
+test('a guest’s message is on their own side from the moment it is sent', { skip }, async () => {
+  const { context, page, errors } = await open('as=guest&sending=1')
+  try {
+    await page.locator('.chat-embed .chat__author-picture').first().waitFor({ timeout: 60000 })
+    await settled(page)
+    await page.locator('.chat__editor-content').fill('I can book the train.')
+    await page.getByRole('button', { name: /^Send/ }).click()
+    await page.locator('.chat__msg--user', { hasText: 'I can book the train.' }).waitFor()
+    assert.deepEqual((await bubbles(page)).at(-1), { author: '', others: false, text: 'I can book the train.' })
+    await shot(page, 'chat-426-guest-sending')
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('the line naming who is in a shared chat never pushes the conversation down when it arrives', { skip }, async () => {
+  for (const query of ['as=guest', 'chat=trip&sheet=people']) {
+    let release
+    const held = new Promise(done => { release = done })
+    const { context, page, errors } = await open(query, {
+      // The line's own code comes over a slow connection, after the messages.
+      prepare: page => page.route('**/SharedChatPeopleLine.jsx*', async route => { await held; await route.continue() }),
+    })
+    try {
+      await page.locator('.chat__msg').last().waitFor({ timeout: 60000 })
+      await settled(page)
+      assert.equal(await page.locator('.chat__people-line').count(), 0)
+      const tops = () => page.locator('.chat__msg').evaluateAll(rows => rows.map(row => Math.round(row.getBoundingClientRect().top)))
+      const before = await tops()
+      release()
+      await page.locator('.chat__people-line:visible').first().waitFor()
+      await settled(page)
+      assert.deepEqual(await tops(), before, query)
+      assert.deepEqual(errors, [])
+    } finally { release(); await context.close() }
+  }
+})
+
 test('a guest sees the owner’s messages as someone else’s and their own on the right', { skip }, async () => {
   const { context, page, errors } = await open('as=guest')
   try {
-    await page.locator('.chat-embed .chat__author').first().waitFor({ timeout: 60000 })
+    await page.locator('.chat-embed .chat__author-picture').first().waitFor({ timeout: 60000 })
     await settled(page)
     assert.deepEqual((await bubbles(page)).map(({ author, others }) => [author, others]), [
-      ['@sam', true], ['@alice', false], ['@sam', true],
+      ['@sam', true], ['', false], ['@sam', true],
     ])
-    assert.equal(await page.getByText('With @sam').count(), 1, 'the people line names the owner, read only')
-    assert.equal(await page.getByRole('button', { name: /With @sam/ }).count(), 0)
+    assert.equal(await page.locator('.chat__people-line').getByRole('img', { name: '@sam' }).count(), 1, 'the people line shows the owner, read only')
+    // Tapping their message says who wrote it, with the time.
+    await page.locator('.chat__msg--others .chat__text--user').first().click()
+    await page.locator('.chat__msg-meta--visible', { hasText: '@sam' }).waitFor()
+    await shot(page, 'chat-426-guest-tapped')
+    assert.equal(await page.getByRole('button', { name: /Sharing$/ }).count(), 0)
     // A guest changes only their own queued message; the owner's is named.
     assert.deepEqual(await queuedRows(page), [
       { author: '@sam', edit: false, cancel: false }, { author: '', edit: true, cancel: true },
@@ -440,6 +586,27 @@ test('a guest’s message names them for the owner even when only theirs are loa
     await page.locator('[data-chat-id="trip"] .chat__msg--user').first().waitFor({ timeout: 60000 })
     await settled(page)
     assert.deepEqual((await bubbles(page)).map(({ author, others }) => [author, others]), [['@alice', true]])
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('before anyone writes, a shared chat shows its people at the top, clear of the composer', { skip }, async () => {
+  const { context, page, errors } = await open('chat=trip&sheet=people&new=1')
+  try {
+    const chat = page.locator('.shell__view--active[data-chat-id="trip"] .chat--empty')
+    for (const name of ['@alice', '@bob']) await chat.locator('.chat__people').getByRole('img', { name }).waitFor({ timeout: 60000 })
+    await settled(page)
+    await shot(page, 'new-426')
+    const { line, body, foot } = await chat.evaluate(node => {
+      const edges = box => ({ top: box.top, bottom: box.bottom })
+      return {
+        line: edges(node.querySelector('.chat__people').getBoundingClientRect()),
+        body: edges(node.getBoundingClientRect()),
+        foot: edges(node.querySelector('.chat__foot').getBoundingClientRect()),
+      }
+    })
+    assert.ok(Math.abs(line.top - body.top) <= 1, `the line opens the chat (${line.top} vs ${body.top})`)
+    assert.ok(line.bottom <= foot.top, `the composer does not cover it (${line.bottom} vs ${foot.top})`)
     assert.deepEqual(errors, [])
   } finally { await context.close() }
 })

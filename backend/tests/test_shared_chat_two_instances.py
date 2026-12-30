@@ -210,9 +210,12 @@ def test_bob_receives_accepts_and_writes_in_anas_chat_through_his_own_mobius(cli
   assert replay.status_code == 401
   read = httpx.get(f"{root}/chats/{chat.id}", headers=headers, timeout=20)
   assert read.status_code == 200, read.text
+  # Reading leaves the chat where joining put it in bob's list; writing moves it up.
+  joined_at = _bob_invitations(bob)["shared_with_me"][0]["activity_at"]
   sent = httpx.post(f"{root}/chats/{chat.id}/messages", headers=headers,
                     json={"content": "Hello from Bob", "cid": "43799623-73d8-53a2-8e83-c2e0e8466ef5"}, timeout=20)
   assert sent.status_code in (200, 202), sent.text
+  assert _bob_invitations(bob)["shared_with_me"][0]["activity_at"] > joined_at
   db.expire_all()
   row = next(m for m in db.get(models.Chat, chat.id).pending_messages if m["cid"] == "43799623-73d8-53a2-8e83-c2e0e8466ef5")
   assert row["_author"]["handle"] == "@bob" and row["_author"]["role"] == "guest"

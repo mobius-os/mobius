@@ -12,6 +12,7 @@ import Attachments from './Attachments.jsx'
 import FootRise from './FootRise.jsx'
 import { stripAugmentation } from './msgText.js'
 import { cidOf } from './messageIdentity.js'
+import PersonPicture from '../ui/PersonPicture.jsx'
 import { queuedHint, queuedHintMatters } from './queuedHint.js'
 import { queuedFilesLabel, queuedPreview } from './queuedPreview.js'
 import { RowDismissButton } from './RowDismissButton.jsx'
@@ -90,7 +91,9 @@ function QueuedRow({
           {single && <span className="chat__sr-only">{hint}: </span>}
           {(!filesOnly || rejected) && (
             <span className="queued__summary">
-              {author && <span className="queued__author">{author}</span>}
+              {author && (author.startsWith('@')
+                ? <PersonPicture className="queued__author-picture" handle={author} chatId={chatId} />
+                : <span className="queued__author">{author}</span>)}
               {text && <span ref={textRef} className={`queued__text${open && moreText ? ' queued__text--repeated' : ''}`}>{preview}</span>}
               {rejected && <span className="queued__rejection" role="status">
                 Send rejected. Your message is kept here.
@@ -199,10 +202,10 @@ function QueuedRow({
  * Queued-messages tray rendered above the chat input.
  *
  * One ordinary queued message is a single line, the same height and shape as
- * the Goal and Waiting rows above it. Two or more, or one the owner must know
- * more about (held, offline, rejected), are listed above a line saying how
- * many wait and why. That line closes and opens the list; closed, it still
- * shows that messages are pending. Open by default.
+ * the Goal and Waiting rows above it. Two or more show only a line saying how
+ * many wait and why; tapping it opens and closes the list above it. One the
+ * owner must know more about (held, offline, rejected) has that line too, with
+ * its message listed.
  *
  * A message whose line does not show all of it opens to its full text and
  * files. The pencil opens it in the chat box (ChatInputBar's history), where
@@ -221,8 +224,19 @@ export default function QueuedMessages({
   steerActive, steerBusy = false, turnActive = false, online = true,
   restarting = false, onSendHeld, sharedGuest = false, viewer = OWNER_VIEWER,
 }) {
-  const [collapsed, setCollapsed] = useState(false)
   const [keptCid, setKeptCid] = useState(null)
+  // The owner's own opening or closing of the list, until the queue becomes
+  // several messages or stops being several.
+  const [chosen, setChosen] = useState(null)
+  const several = items?.length > 1
+  const [wasSeveral, setWasSeveral] = useState(several)
+  if (several !== wasSeveral) {
+    setWasSeveral(several)
+    setChosen(null)
+    // The one that stood alone sinks into the line; the new one never shows.
+    if (several) setKeptCid(cidOf(items[0]))
+  }
+  const collapsed = chosen === null ? several : !chosen
 
   if (!items || items.length === 0) return null
 
@@ -271,7 +285,7 @@ export default function QueuedMessages({
           className="queued__hdr"
           // Keep composer focus (and the soft keyboard) put.
           onPointerDown={event => event.preventDefault()}
-          onClick={() => setCollapsed(value => !value)}
+          onClick={() => setChosen(collapsed)}
           aria-expanded={!collapsed}
         >
           <ListEnd className="queued__icon" width={14} height={14} aria-hidden="true" />

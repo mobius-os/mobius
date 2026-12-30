@@ -43,7 +43,7 @@ UNSETTLED_SUBMIT_STAGES = ("push_pending", "push_ambiguous")
 UNCONFIRMED_SUBMIT_CODES = (
   "publication_unconfirmed", "update_unconfirmed", "create_unconfirmed", "push_ambiguous",
 )
-# Words the engine never writes: the land-stack route's own, kept for records it already made.
+# Words the engine never writes: the retired stack-landing route's own, kept for records it made.
 LEGACY_WORDS = ("landing",)
 FINISHED_PUBLICATION = (
   "MERGED", "MERGED_ELSEWHERE", "ORPHANED", "CLOSED", "CLOSED_QUIET", "SUPERSEDED",
@@ -313,7 +313,7 @@ def _note(mode: str, after: dict, move: Move, outcome: _Outcome) -> None:
   }, sort_keys=True))
 
 
-_CANNOT = {"claim": "be sent", "claim_stack": "be sent", "staged": "be prepared again"}
+_CANNOT = {"claim": "be sent", "staged": "be prepared again"}
 
 
 def refusal_message(route: str, vector: dict) -> str:

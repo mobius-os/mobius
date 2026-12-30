@@ -51,7 +51,7 @@ export function oldestPinnedFirst(a, b) {
 }
 
 export function recentAt({ kind, item }) {
-  if (kind === 'chat') {
+  if (kind === 'chat' || kind === 'remote-chat') {
     return item?.activity_at || item?.updated_at || item?.created_at || ''
   }
   return item?.last_opened_at || item?.updated_at || item?.created_at || ''
@@ -109,8 +109,12 @@ export function projectPendingDrawerPins(
  * Chat activity follows owner conversation activity; app activity follows
  * explicit opens, falling back to bundle update/creation time until the first
  * open. The searchable apps grid keeps its own stable ordering.
+ *
+ * `received` are the rows of chats other people shared with the owner
+ * (lib/receivedChats.js). Each lists among Recents by the owner's own activity
+ * in it, and again, on its own, for the Shared list's "Shared with you".
  */
-export function buildDrawerSections(chats = [], apps = []) {
+export function buildDrawerSections(chats = [], apps = [], received = []) {
   const conversationRows = chats.filter(chat => chat.has_messages && !chat.project)
   // Archived chats leave Pinned and Recents for their own section, most
   // recently archived first. The server clears a pin when it archives. One
@@ -155,7 +159,10 @@ export function buildDrawerSections(chats = [], apps = []) {
   const unpinned = chatRows
     .filter(chat => !chat.pinned_at)
     .map(item => ({ kind: 'chat', item }))
-  const recents = unpinned.filter(({ item }) => !item.shared).sort(newestRecentFirst)
+  const receivedRows = received
+    .map(item => ({ kind: 'remote-chat', item }))
+    .sort(newestRecentFirst)
+  const recents = [...unpinned.filter(({ item }) => !item.shared), ...receivedRows].sort(newestRecentFirst)
   const shared = unpinned.filter(({ item }) => item.shared).sort(newestRecentFirst)
 
   // Every installed app, pinned or not, lives in the drawer's Apps strip rather
@@ -170,6 +177,7 @@ export function buildDrawerSections(chats = [], apps = []) {
     pinned,
     recents,
     shared,
+    received: receivedRows,
     recentApps,
     archived,
     apps: appRows,
@@ -273,10 +281,10 @@ export function filterInstalledApps(apps = [], query = '') {
 // The shared menu names a row by identity, so it must survive that row
 // disappearing mid-render (deleted, filtered, or refreshed away) as ordinary
 // absence rather than a crash.
-export function findDrawerMenuItem(menu, chats = [], apps = []) {
+export function findDrawerMenuItem(menu, chats = [], apps = [], received = []) {
   if (!menu) return null
-  const items = menu.kind === 'chat' ? (chats || []) : (apps || [])
-  return items.find(item => item?.id === menu.id) || null
+  const items = menu.kind === 'chat' ? chats : menu.kind === 'remote-chat' ? received : apps
+  return (items || []).find(item => item?.id === menu.id) || null
 }
 
 // The one status marker an Apps-row icon shows, most important first:

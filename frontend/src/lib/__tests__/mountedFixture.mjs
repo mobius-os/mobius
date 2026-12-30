@@ -2,30 +2,30 @@
 // a press reaches, where focus goes, what fits. A test names a fixture module
 // that mounts the component over an in-page fake backend, and opens it with
 // its own query.
-import { before, after } from 'node:test'
+import { before, after, afterEach } from 'node:test'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from './pageTestServer.mjs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { findChromium } from './chromium.mjs'
 
-const root = resolve(import.meta.dirname, '../../..')
 const PDF_WORKER = '/vendor/pdfjs/pdf.worker.mjs'
 
 /** `{ skip, open(query, context) }`, where `open` resolves to a page showing
  *  `/src/lib/__tests__/<fixture>`; `context` is Playwright's browser context
- *  options. Pages close with the browser once the file's tests are done. */
+ *  options. Each page closes with the test that opened it: left open, a
+ *  file's pages together took about a gigabyte. */
 export async function mountedFixture(fixture) {
   const { skip, launch } = await findChromium('the mounted Projects tests')
   let vite, http, browser, viteCache
+  const opened = []
 
   before(async () => {
     if (skip) return
     viteCache = await mkdtemp(join(tmpdir(), 'mounted-fixture-vite-'))
-    vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-      server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+    vite = await createPageTestServer(viteCache)
     http = createHttpServer(async (req, res) => {
       if (req.url.startsWith('/fixture')) {
         res.writeHead(200, { 'Content-Type': 'text/html' })
@@ -40,6 +40,8 @@ export async function mountedFixture(fixture) {
     browser = await launch()
   })
 
+  afterEach(() => Promise.all(opened.splice(0).map(context => context.close())))
+
   after(async () => {
     await browser?.close()
     http?.closeAllConnections?.()
@@ -48,8 +50,10 @@ export async function mountedFixture(fixture) {
     if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
 
-  async function open(query = {}, context = {}) {
-    const page = await (await browser.newContext(context)).newPage()
+  async function open(query = {}, options = {}) {
+    const context = await browser.newContext(options)
+    opened.push(context)
+    const page = await context.newPage()
     page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
     await page.goto(`http://127.0.0.1:${http.address().port}/fixture?${new URLSearchParams(query)}`)
     // The first page waits for Vite to prepare its modules.

@@ -47,7 +47,7 @@ from app.routes.github import _limiter as _github_limiter
 from app.routes.github_access import _limiter as _github_access_limiter
 from app.routes import github as github_routes
 from app.routes import github_access as github_access_routes
-from tests.publication_confirmation import confirmed_record, post_confirmed
+from tests.publication_confirmation import confirmed_record, grant_assign_review, post_confirmed
 
 _github_limiter.enabled = False
 _github_access_limiter.enabled = False
@@ -2532,7 +2532,7 @@ def test_mark_ready_mutates_once_after_exact_live_identity(
     pytest.fail(f"unexpected gh call: {args}")
 
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_head_sha": record["last_submit_push_sha"]},
@@ -2584,7 +2584,7 @@ def test_mark_ready_lost_response_recovers_by_read_without_second_mutation(
   headers = {"Authorization": f"Bearer {app_token}"}
   payload = {"expected_head_sha": record["last_submit_push_sha"]}
 
-  first = client.post(url, headers=headers, json=payload)
+  first = post_confirmed(client, url, headers=headers, json=payload)
   assert first.status_code == 503, first.text
   assert first.json()["detail"]["code"] == "ready_unconfirmed"
   assert first.json()["detail"]["record"]["readying"]["expected_head_sha"] == (
@@ -2592,7 +2592,7 @@ def test_mark_ready_lost_response_recovers_by_read_without_second_mutation(
   )
 
   recovering = True
-  second = client.post(url, headers=headers, json=payload)
+  second = post_confirmed(client, url, headers=headers, json=payload)
   assert second.status_code == 200, second.text
   assert second.json()["record"]["publication_stage"] == "ready"
   assert "readying" not in second.json()["record"]
@@ -2629,7 +2629,7 @@ def test_mark_ready_recovery_releases_a_changed_live_target(
     )))
 
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_head_sha": record["last_submit_push_sha"]},
@@ -2661,7 +2661,7 @@ def test_mark_ready_rejects_changed_head_and_relay_without_github(
   )
   headers = {"Authorization": f"Bearer {app_token}"}
 
-  stale = client.post(
+  stale = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers=headers,
     json={"expected_head_sha": "c" * 40},
@@ -2673,7 +2673,7 @@ def test_mark_ready_rejects_changed_head_and_relay_without_github(
   record["submission_mode"] = "mobius-bot"
   record["relay_contribution_id"] = "ctr_1234567890abcdef1234567890abcdef"
   _write_contribution(app_id, record["id"], record)
-  relay = client.post(
+  relay = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers=headers,
     json={"expected_head_sha": record["last_submit_push_sha"]},
@@ -2705,7 +2705,7 @@ def test_mark_ready_rejects_legacy_abbreviated_review_oid_without_github(
     lambda *_args, **_kwargs: pytest.fail("abbreviated Ready must not call GitHub"),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_head_sha": record["last_submit_push_sha"]},
@@ -2737,7 +2737,7 @@ def test_mark_ready_rejects_live_identity_drift_without_mutation(
     pytest.fail("identity drift must stop before a mutation")
 
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_head_sha": record["last_submit_push_sha"]},
@@ -2776,7 +2776,7 @@ def test_mark_ready_refuses_to_trigger_an_armed_auto_merge(
     pytest.fail("an armed auto-merge must stop before the Ready mutation")
 
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_head_sha": record["last_submit_push_sha"]},
@@ -2801,6 +2801,7 @@ def test_assign_review_names_one_exact_pr(client, owner_token, monkeypatch):
     return _cp('{"assignees":[{"login":"octocat"}]}')
 
   monkeypatch.setattr("app.routes.github._gh", fake_gh)
+  grant_assign_review(app_id, {"repo": "mobius-os/mobius", "number": 42})
   response = client.post(
     f"/api/github/contributions/{app_id}/assign-review",
     headers={"Authorization": f"Bearer {app_token}"},
@@ -2824,10 +2825,14 @@ def test_assign_review_rejects_invalid_repo(client, owner_token):
   app_id, app_token = _app_token(client, owner_token, github_access=True)
   response = client.post(
     f"/api/github/contributions/{app_id}/assign-review",
-    headers={"Authorization": f"Bearer {app_token}"},
+    headers={"Authorization": f"Bearer {owner_token}"},
     json={"repo": "invalid", "number": 1},
   )
   assert response.status_code == 422
+  # An app token is refused before any check: the owner never confirmed this request.
+  assert client.post(f"/api/github/contributions/{app_id}/assign-review",
+                     headers={"Authorization": f"Bearer {app_token}"},
+                     json={"repo": "invalid", "number": 1}).status_code == 403
 
 
 def _prepared_real_review(app_id, record_id):
@@ -3002,79 +3007,6 @@ def _remove_reviewed_change_from_source(record: dict, *, commit: bool = True) ->
       check=True,
       capture_output=True,
     )
-
-
-def _add_source_proof_stack_child(
-  app_id: int,
-  parent: dict,
-  *,
-  status: str,
-) -> list[str]:
-  """Complete a real two-layer chain sharing one installed source checkout."""
-  stack_id = "source-proof"
-  parent_branch = f"stack/{stack_id}/01-parent"
-  repo = Path(parent["plan"]["repo_path"])
-  subprocess.run(
-    ["git", "branch", parent_branch, parent["plan"]["head_sha"]],
-    cwd=repo,
-    check=True,
-    capture_output=True,
-  )
-  parent["branch"] = parent_branch
-  parent["plan"]["branch"] = parent_branch
-  parent["plan"]["stack"] = {
-    "id": stack_id,
-    "position": 1,
-    "total": 2,
-    "parent_record_id": "",
-    "base_branch": "main",
-  }
-  child = json.loads(json.dumps(parent))
-  child_id = f"{parent['id']}-child"
-  child_branch = f"stack/{stack_id}/02-child"
-  subprocess.run(
-    ["git", "checkout", "-q", "-b", child_branch, parent["plan"]["head_sha"]],
-    cwd=repo,
-    check=True,
-  )
-  (repo / "child.jsx").write_text("export default 'child'\n")
-  subprocess.run(["git", "add", "child.jsx"], cwd=repo, check=True)
-  subprocess.run([
-    "git", "commit", "-m", "reviewed child", "-m",
-    "Co-authored-by: Möbius Agent <mobius-agent@users.noreply.github.com>",
-  ], cwd=repo, check=True, capture_output=True)
-  child_head = subprocess.check_output(
-    ["git", "rev-parse", "HEAD"], cwd=repo, text=True,
-  ).strip()
-  child_diff = subprocess.check_output([
-    "git", "-c", "core.quotePath=false", "diff", "--no-ext-diff",
-    "--no-color", "--binary", "--full-index", "--src-prefix=a/",
-    "--dst-prefix=b/", f"{parent['plan']['head_sha']}..{child_head}",
-  ], cwd=repo, text=True)
-  subprocess.run(["git", "checkout", "-q", parent_branch], cwd=repo, check=True)
-  child.update({
-    "id": child_id,
-    "status": status,
-    "branch": child_branch,
-    "number": 92,
-    "url": "https://github.com/mobius-os/app-demo/pull/92",
-  })
-  child["plan"].update({
-    "branch": child_branch,
-    "base_sha": parent["plan"]["head_sha"],
-    "head_sha": child_head,
-    "diff_sha256": hashlib.sha256(child_diff.encode()).hexdigest(),
-    "stack": {
-      "id": stack_id,
-      "position": 2,
-      "total": 2,
-      "parent_record_id": parent["id"],
-      "base_branch": parent_branch,
-    },
-  })
-  child["quality_review"] = _all_clear_review(child_head)
-  _write_contribution(app_id, child_id, child, child_diff)
-  return [parent["id"], child_id]
 
 
 def test_review_status_catches_local_drift_before_send(
@@ -3430,7 +3362,7 @@ def test_a_sent_draft_marks_ready_after_its_checkout_is_released(
     pytest.fail(f"unexpected gh call: {args}")
 
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  ready = client.post(
+  ready = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/ready",
     headers=headers, json={"expected_head_sha": head},
   )
@@ -4240,7 +4172,7 @@ def test_publication_preflight_reconciles_only_authoritative_public_state(
 
 
 @pytest.mark.parametrize("phase", ["branch_published", "pr_ambiguous", "complete"])
-@pytest.mark.parametrize("shape", ["ordinary", "stack", "successor"])
+@pytest.mark.parametrize("shape", ["ordinary", "successor"])
 def test_postmutation_receipt_rechecks_reverted_source_when_public_head_is_gone(
   tmp_path, monkeypatch, phase, shape,
 ):
@@ -4256,12 +4188,7 @@ def test_postmutation_receipt_rechecks_reverted_source_when_public_head_is_gone(
     "title": "Reviewed",
     "body_draft": "Reviewed body.",
   }
-  if shape == "stack":
-    plan["stack"] = {
-      "id": "reviewed-stack", "position": 2, "total": 2,
-      "base_branch": "fix/parent",
-    }
-  elif shape == "successor":
+  if shape == "successor":
     plan["successor"] = {
       "old_head_sha": "c" * 40,
       "old_base_branch": "fix/parent",
@@ -4826,52 +4753,6 @@ def test_pre_v7_pr_update_upgrades_only_when_reviewed_text_is_already_live(
   assert receipt["phase"] == "pr_ambiguous"
 
 
-def test_stack_cleanup_precedes_complete_receipt_action_comparison(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, _ = _app_token(client, owner_token, github_access=True)
-  record_ids = ["stale-complete-stack-01", "stale-complete-stack-02"]
-  for index, record_id in enumerate(record_ids, 1):
-    record = {
-      "id": record_id, "type": "pr", "status": "prepared",
-      "repo": "mobius-os/app-demo", "branch": f"stack/stale/0{index}",
-      "url": f"https://github.com/mobius-os/app-demo/pull/{index}",
-      "number": index, "head_repository": "octocat/app-demo",
-      "publication_stage": "draft",
-      "plan": {"action": "pr", "repo": "mobius-os/app-demo",
-               "branch": f"stack/stale/0{index}", "head_sha": "a" * 40},
-    }
-    _write_contribution(app_id, record_id, record, "reviewed")
-    path, _ = github_routes._record_paths(app_id, record_id)
-    owner = github_routes._PersonalAttemptOwner(
-      app_id=app_id, record_id=record_id, record_path=path, claimed=record,
-      action_input={"action": "old_standalone_action"},
-    )
-    owner.event("complete", {"action": "old"}, {
-      "url": record["url"], "number": index,
-      "head_repository": record["head_repository"],
-      "publication_stage": "draft",
-    })
-
-  def observe_cleanup(**_kwargs):
-    for record_id in record_ids:
-      path, _ = github_routes._record_paths(app_id, record_id)
-      assert not github_routes.contribution_runtime.personal_attempt_path(
-        app_id, record_id,
-      ).exists()
-    raise HTTPException(status_code=418, detail="cleanup observed")
-
-  monkeypatch.setattr(github_routes, "_claim_stack_records", observe_cleanup)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {owner_token}"},
-    json={"record_ids": record_ids, "publication_stage": "draft"},
-  )
-  assert response.status_code == 418, response.text
-  assert response.json()["detail"] == "cleanup observed"
-
-
 def test_autopilot_claim_cleans_complete_receipt_before_new_action(tmp_path):
   path = tmp_path / "autopilot-complete.json"
   record = {
@@ -5203,71 +5084,6 @@ def test_update_route_resumes_signed_branch_without_repeating_publication(
   assert not github_routes.contribution_runtime.personal_attempt_path(
     app_id, record_id,
   ).exists()
-
-
-def test_submit_stack_rejects_forged_receipt_for_submitting_layer(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, _ = _app_token(client, owner_token, github_access=True)
-  stack_id = "forged-restart-stack"
-  ids = ["forged-restart-01", "forged-restart-02"]
-  heads = ["a" * 40, "c" * 40]
-  records = []
-  for index, record_id in enumerate(ids):
-    base = "b" * 40 if index == 0 else heads[0]
-    branch = f"stack/{stack_id}/0{index + 1}-layer"
-    repo = Path(get_settings().data_dir) / "contrib" / record_id / "repo"
-    (repo / ".git").mkdir(parents=True)
-    record = {
-      "id": record_id, "type": "pr", "status": "submitting",
-      "repo": "mobius-os/mobius", "branch": branch,
-      "submitter": "contribute-stack-button",
-      "quality_review": _all_clear_review(heads[index]),
-      "plan": {
-        "action": "pr", "repo": "mobius-os/mobius", "repo_path": str(repo),
-        "branch": branch, "base_sha": base, "head_sha": heads[index],
-        "diff_sha256": "d" * 64, "title": f"Layer {index + 1}",
-        "body_draft": "Body", "stack": {
-          "id": stack_id, "position": index + 1, "total": 2,
-          "parent_record_id": "" if index == 0 else ids[0],
-          "base_branch": "main" if index == 0 else f"stack/{stack_id}/01-layer",
-        },
-      },
-    }
-    record["personal_submit_input_sha256"] = (
-      github_contributions._personal_publication_input_sha256(record)
-    )
-    _write_contribution(app_id, record_id, record, "reviewed")
-    records.append(record)
-  action = {"action": "submit_stack", "record_ids": ids, "publication_stage": "draft"}
-  for record in records:
-    path = (
-      Path(get_settings().data_dir) / "apps" / str(app_id)
-      / "contributions" / f"{record['id']}.json"
-    )
-    owner = github_routes._PersonalAttemptOwner(
-      app_id=app_id, record_id=record["id"], record_path=path,
-      claimed=record, action_input=action,
-    )
-    owner.event("armed", {"action": "claim"}, {})
-  forged_path = github_routes.contribution_runtime.personal_attempt_path(
-    app_id, ids[1],
-  )
-  forged = json.loads(forged_path.read_text())
-  forged["effective_request"]["action"] = "forged"
-  forged_path.write_text(json.dumps(forged))
-  called = []
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda *_a, **_k: called.append(True),
-  )
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {owner_token}"},
-    json={"record_ids": ids, "publication_stage": "draft"},
-  )
-  assert response.status_code == 409
-  assert not called
 
 
 def test_public_reconciliation_requires_exact_github_branch_or_pr(
@@ -6240,151 +6056,6 @@ def test_review_status_ignores_prepared_comment_drafts(
   assert response.json()["records"] == []
 
 
-def test_review_status_keeps_recent_stack_together_past_filename_scan_cap(
-  client, owner_token, monkeypatch,
-):
-  app_id, app_token = _app_token(
-    client, owner_token, github_access=True,
-  )
-  contribution_dir = (
-    Path(get_settings().data_dir) / "apps" / str(app_id) / "contributions"
-  )
-  contribution_dir.mkdir(parents=True, exist_ok=True)
-  old_time = time.time() - 3600
-  for index in range(499):
-    path = contribution_dir / f"middle-{index:03d}.json"
-    path.write_text(json.dumps({
-      "id": f"middle-{index:03d}",
-      "type": "pr",
-      "status": "merged",
-    }))
-    os.utime(path, (old_time, old_time))
-
-  stack_id = "recent-stack"
-  parent_id = "aaa-recent-parent"
-  child_id = "zzz-recent-child"
-  parent_branch = f"stack/{stack_id}/01-parent"
-  child_branch = f"stack/{stack_id}/02-child"
-  parent_head = "b" * 40
-  repo_path = str(Path(get_settings().data_dir) / "contrib" / "unused")
-  common = {"type": "pr", "repo": "mobius-os/mobius", "status": "prepared"}
-  parent = {
-    **common,
-    "id": parent_id,
-    "branch": parent_branch,
-    "plan": {
-      "action": "pr", "repo": "mobius-os/mobius",
-      "repo_path": repo_path, "branch": parent_branch,
-      "base_sha": "a" * 40, "head_sha": parent_head,
-      "stack": {
-        "id": stack_id, "position": 1, "total": 2,
-        "parent_record_id": "", "base_branch": "main",
-      },
-    },
-  }
-  child = {
-    **common,
-    "id": child_id,
-    "branch": child_branch,
-    "plan": {
-      "action": "pr", "repo": "mobius-os/mobius",
-      "repo_path": repo_path, "branch": child_branch,
-      "base_sha": parent_head, "head_sha": "c" * 40,
-      "stack": {
-        "id": stack_id, "position": 2, "total": 2,
-        "parent_record_id": parent_id, "base_branch": parent_branch,
-      },
-    },
-  }
-  _write_contribution(app_id, parent_id, parent)
-  _write_contribution(app_id, child_id, child)
-
-  monkeypatch.setattr(
-    github_routes,
-    "_inspect_prepared_review",
-    lambda record, *_args: {
-      "id": record["id"], "state": "ready", "code": "ready",
-      "message": "Still matches the exact source you reviewed.",
-    },
-  )
-  response = client.get(
-    f"/api/github/contributions/{app_id}/review-status",
-    headers={"Authorization": f"Bearer {app_token}"},
-  )
-
-  assert response.status_code == 200, response.text
-  assert response.json()["ready"] == 2
-  assert {item["id"] for item in response.json()["records"]} == {
-    parent_id, child_id,
-  }
-
-
-def test_review_status_accepts_reviewed_updates_for_an_existing_pr_stack(
-  client, owner_token, monkeypatch,
-):
-  app_id, app_token = _app_token(
-    client, owner_token, github_access=True,
-  )
-  stack_id = "existing-stack-update"
-  parent_id = "existing-stack-parent"
-  child_id = "existing-stack-child"
-  parent_branch = f"stack/{stack_id}/01-parent"
-  child_branch = f"stack/{stack_id}/02-child"
-  parent_head = "b" * 40
-  repo_path = str(Path(get_settings().data_dir) / "contrib" / "unused")
-  common = {"type": "pr", "repo": "mobius-os/mobius", "status": "prepared"}
-  parent = {
-    **common,
-    "id": parent_id,
-    "branch": parent_branch,
-    "plan": {
-      "action": "pr_update", "repo": "mobius-os/mobius",
-      "repo_path": repo_path, "branch": parent_branch,
-      "base_sha": "a" * 40, "head_sha": parent_head,
-      "stack": {
-        "id": stack_id, "position": 1, "total": 2,
-        "parent_record_id": "", "base_branch": "main",
-      },
-    },
-  }
-  child = {
-    **common,
-    "id": child_id,
-    "branch": child_branch,
-    "plan": {
-      "action": "pr_update", "repo": "mobius-os/mobius",
-      "repo_path": repo_path, "branch": child_branch,
-      "base_sha": parent_head, "head_sha": "c" * 40,
-      "stack": {
-        "id": stack_id, "position": 2, "total": 2,
-        "parent_record_id": parent_id, "base_branch": parent_branch,
-      },
-    },
-  }
-  _write_contribution(app_id, parent_id, parent)
-  _write_contribution(app_id, child_id, child)
-  monkeypatch.setattr(
-    github_routes,
-    "_inspect_prepared_review",
-    lambda record, *_args: {
-      "id": record["id"], "state": "ready", "code": "ready",
-      "message": "Still matches the exact source you reviewed.",
-    },
-  )
-
-  response = client.get(
-    f"/api/github/contributions/{app_id}/review-status",
-    headers={"Authorization": f"Bearer {app_token}"},
-  )
-
-  assert response.status_code == 200, response.text
-  assert response.json()["ready"] == 2
-  # The new-stack submission validator keeps its narrower default. Existing
-  # PR updates remain available only through the dedicated Update PR route.
-  with pytest.raises(ContributionSubmitError):
-    github_routes._validate_stack_records([parent, child])
-
-
 def test_addressed_review_status_ignores_unrelated_git_and_preserves_publication(
   client, owner_token, monkeypatch,
 ):
@@ -6424,112 +6095,6 @@ def test_addressed_review_status_ignores_unrelated_git_and_preserves_publication
   assert [row["id"] for row in response.json()["records"]] == seen
   assert response.json()["records"][0]["publication"]["state"] == "ready"
   assert before == {path.name: path.read_bytes() for path in contribution_dir.iterdir()}
-
-
-def test_addressed_review_status_checks_complete_stack_not_partial(
-  client, owner_token, monkeypatch,
-):
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  stack_id = "addressed-stack"
-  root_id, child_id = "addressed-root", "addressed-child"
-  root_branch = f"stack/{stack_id}/01-root"
-  child_branch = f"stack/{stack_id}/02-child"
-  root = {
-    "id": root_id, "type": "pr", "status": "prepared",
-    "repo": "mobius-os/mobius", "branch": root_branch,
-    "plan": {"action": "pr", "repo": "mobius-os/mobius",
-      "repo_path": "/unused", "branch": root_branch,
-      "base_sha": "a" * 40, "head_sha": "b" * 40,
-      "stack": {"id": stack_id, "position": 1, "total": 2,
-        "parent_record_id": "", "base_branch": "main"}},
-  }
-  child = {
-    "id": child_id, "type": "pr", "status": "prepared",
-    "repo": "mobius-os/mobius", "branch": child_branch,
-    "plan": {"action": "pr", "repo": "mobius-os/mobius",
-      "repo_path": "/unused", "branch": child_branch,
-      "base_sha": "b" * 40, "head_sha": "c" * 40,
-      "stack": {"id": stack_id, "position": 2, "total": 2,
-        "parent_record_id": root_id, "base_branch": root_branch}},
-  }
-  _write_contribution(app_id, root_id, root)
-  _write_contribution(app_id, child_id, child)
-  seen = []
-
-  async def inspect(record, *_args):
-    seen.append(record["id"])
-    return {"id": record["id"], "state": "ready", "code": "ready"}
-
-  monkeypatch.setattr(github_routes, "_inspect_prepared_review_locked", inspect)
-  url = f"/api/github/contributions/{app_id}/review-status"
-  headers = {"Authorization": f"Bearer {app_token}"}
-  response = client.get(url, params={"record_id": child_id}, headers=headers)
-  assert response.status_code == 200, response.text
-  assert response.json()["ready"] == 1
-  assert seen == [child_id]
-  # A linked but drifted parent invalidates the addressed child, even though
-  # the parent was not requested and must not undergo expensive git checks.
-  root["plan"]["head_sha"] = "d" * 40
-  _write_contribution(app_id, root_id, root)
-  response = client.get(url, params={"record_id": child_id}, headers=headers)
-  assert response.json()["records"][0]["code"] == "invalid_stack"
-  assert seen == [child_id]
-  (github_routes._contributions_dir(app_id) / f"{root_id}.json").unlink()
-  response = client.get(url, params={"record_id": child_id}, headers=headers)
-  assert response.json()["records"][0]["code"] == "invalid_stack"
-  assert seen == [child_id]
-
-
-def test_addressed_stack_status_parses_only_rows_naming_the_stack(
-  client, owner_token, monkeypatch,
-):
-  """The stack scan under the storage lock skips unrelated rows unparsed."""
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  stack_id = "scan-stack"
-
-  def layer(record_id, position, parent, head):
-    branch = f"stack/{stack_id}/0{position}-{record_id}"
-    return {
-      "id": record_id, "type": "pr", "status": "prepared",
-      "repo": "mobius-os/mobius", "branch": branch,
-      "plan": {"action": "pr", "repo": "mobius-os/mobius",
-        "repo_path": "/unused", "branch": branch,
-        "base_sha": parent[1], "head_sha": head,
-        "stack": {"id": stack_id, "position": position, "total": 2,
-          "parent_record_id": parent[0],
-          "base_branch": parent[2]}},
-    }
-
-  root = layer("scan-root", 1, ("", "a" * 40, "main"), "b" * 40)
-  child = layer("scan-child", 2, ("scan-root", "b" * 40, root["branch"]), "c" * 40)
-  _write_contribution(app_id, "scan-root", root)
-  _write_contribution(app_id, "scan-child", child)
-  for index in range(5):
-    _write_contribution(app_id, f"unrelated-{index}", {
-      "id": f"unrelated-{index}", "type": "pr", "status": "draft",
-      "plan": {"stack": {"id": "other-stack"}},
-    })
-  parsed = []
-  original = github_routes._record_from_bytes
-
-  def record_from_bytes(raw):
-    record = original(raw)
-    parsed.append((record or {}).get("id"))
-    return record
-
-  async def inspect(record, *_args):
-    return {"id": record["id"], "state": "ready", "code": "ready"}
-
-  monkeypatch.setattr(github_routes, "_record_from_bytes", record_from_bytes)
-  monkeypatch.setattr(github_routes, "_inspect_prepared_review_locked", inspect)
-  response = client.get(
-    f"/api/github/contributions/{app_id}/review-status",
-    params={"record_id": "scan-child"},
-    headers={"Authorization": f"Bearer {app_token}"},
-  )
-  assert response.status_code == 200, response.text
-  assert response.json()["ready"] == 1
-  assert parsed == ["scan-root"]
 
 
 def test_addressed_review_status_reads_a_record_outside_the_recent_window(
@@ -6573,6 +6138,42 @@ def test_addressed_review_status_reads_a_record_outside_the_recent_window(
   assert addressed.json()["addressed_record_ids"] == [record_id]
   assert [row["id"] for row in addressed.json()["records"]] == [record_id]
   assert seen == [record_id]
+
+
+def test_review_status_says_a_retired_stack_record_must_be_prepared_again(
+  client, owner_token, monkeypatch,
+):
+  """An old chain's prepared layer is never offered; its sent layers are ordinary history."""
+  app_id, app_token = _app_token(client, owner_token, github_access=True)
+  stack = {"id": "old-chain", "total": 2, "base_branch": "main"}
+  _write_contribution(app_id, "old-layer-1", {
+    "id": "old-layer-1", "type": "pr", "status": "open",
+    "url": "https://github.com/mobius-os/mobius/pull/9", "number": 9,
+    "plan": {"action": "pr", "repo": "mobius-os/mobius",
+      "stack": {**stack, "position": 1}},
+  })
+  _write_contribution(app_id, "old-layer-2", {
+    "id": "old-layer-2", "type": "pr", "status": "prepared",
+    "repo": "mobius-os/mobius", "branch": "stack/old-chain/02",
+    "plan": {"action": "pr", "repo": "mobius-os/mobius", "repo_path": "/unused",
+      "branch": "stack/old-chain/02", "base_sha": "a" * 40, "head_sha": "b" * 40,
+      "stack": {**stack, "position": 2, "parent_record_id": "old-layer-1"}},
+  })
+  monkeypatch.setattr(
+    github_routes, "_inspect_prepared_review_locked",
+    lambda *_args: pytest.fail("a retired stack record is never inspected for sending"),
+  )
+
+  for params in ({}, {"record_id": "old-layer-2"}):
+    response = client.get(
+      f"/api/github/contributions/{app_id}/review-status", params=params,
+      headers={"Authorization": f"Bearer {app_token}"},
+    )
+    assert response.status_code == 200, response.text
+    [verdict] = response.json()["records"]
+    assert verdict["id"] == "old-layer-2"
+    assert (verdict["state"], verdict["code"]) == ("needs_refresh", "retired_stack")
+    assert "prepare it again on its own" in verdict["message"]
 
 
 def test_addressed_review_status_keeps_app_authorization(
@@ -6699,58 +6300,6 @@ def test_review_status_rejects_a_fingerprinted_nonancestor_base(
 
   assert response.status_code == 200, response.text
   assert response.json()["records"][0]["code"] == "invalid_ancestry"
-
-
-def test_review_status_requires_refresh_after_stack_parent_merges(
-  client, owner_token,
-):
-  app_id, app_token = _app_token(
-    client, owner_token, github_access=True,
-  )
-  stack_id = "merged-review"
-  parent_branch = f"stack/{stack_id}/01-parent"
-  child_branch = f"stack/{stack_id}/02-child"
-  parent_head = "a" * 40
-  common = {
-    "type": "pr", "repo": "mobius-os/app-demo",
-  }
-  parent = {
-    **common,
-    "id": "merged-parent", "status": "merged", "branch": parent_branch,
-    "plan": {
-      "action": "pr", "repo": "mobius-os/app-demo",
-      "branch": parent_branch, "base_sha": "b" * 40,
-      "head_sha": parent_head,
-      "stack": {
-        "id": stack_id, "position": 1, "total": 2,
-        "parent_record_id": "", "base_branch": "main",
-      },
-    },
-  }
-  child = {
-    **common,
-    "id": "private-child", "status": "prepared", "branch": child_branch,
-    "plan": {
-      "action": "pr", "repo": "mobius-os/app-demo",
-      "branch": child_branch,
-      "repo_path": str(Path(get_settings().data_dir) / "contrib" / "unused"),
-      "base_sha": parent_head, "head_sha": "c" * 40,
-      "diff_sha256": "d" * 64,
-      "stack": {
-        "id": stack_id, "position": 2, "total": 2,
-        "parent_record_id": "merged-parent", "base_branch": parent_branch,
-      },
-    },
-  }
-  _write_contribution(app_id, parent["id"], parent)
-  _write_contribution(app_id, child["id"], child)
-
-  response = client.get(
-    f"/api/github/contributions/{app_id}/review-status",
-    headers={"Authorization": f"Bearer {app_token}"},
-  )
-  assert response.status_code == 200, response.text
-  assert response.json()["records"][0]["code"] == "parent_merged"
 
 
 def _cp(stdout="", stderr="", returncode=0):
@@ -7253,8 +6802,6 @@ def test_sync_owner_fork_verifies_fast_forward(
     lambda tmp_path: github_routes._submit_prepared_pr(
       {}, tmp_path / "reviewed.diff",
     ),
-    lambda _tmp_path: github_routes._preflight_prepared_stack([]),
-    lambda _tmp_path: github_routes._land_reviewed_stack([]),
   ],
 )
 def test_reviewed_writes_reject_partial_connections_before_git(
@@ -8483,7 +8030,7 @@ def test_existing_pr_update_confirmation_rejects_metadata_drift(
   assert "title or body changed" in caught.value.message
 
 
-def test_existing_pr_update_confirmation_rejects_moved_stack_base(
+def test_existing_pr_update_confirmation_rejects_moved_parent_base(
   tmp_path, monkeypatch,
 ):
   from app.github_contributions import _confirm_existing_pr_update
@@ -8534,7 +8081,7 @@ def test_existing_pr_update_confirmation_rejects_moved_stack_base(
     subprocess.TimeoutExpired(["gh", "api"], 30),
   ],
 )
-def test_existing_pr_update_confirmation_stops_when_stack_base_is_unreadable(
+def test_existing_pr_update_confirmation_stops_when_parent_base_is_unreadable(
   tmp_path, monkeypatch, lookup_failure,
 ):
   from app.github_contributions import _confirm_existing_pr_update
@@ -9122,9 +8669,10 @@ def test_submit_contribution_replaces_stale_fork_remote_before_push(
   ) in git_calls
 
 
-def test_stack_layer_cannot_be_sent_through_standalone_endpoint(
+def test_a_record_prepared_in_a_retired_stack_is_never_sent_alone(
   client, owner_token, monkeypatch,
 ):
+  """Möbius no longer sends chains; a prepared layer is refused, not sent as a normal PR."""
   app_id, app_token = _app_token(client, owner_token, github_access=True)
   record_id = "stack-standalone-guard"
   record = {
@@ -9161,7 +8709,9 @@ def test_stack_layer_cannot_be_sent_through_standalone_endpoint(
   )
 
   assert response.status_code == 409
-  assert "complete chain" in response.json()["detail"]
+  detail = response.json()["detail"]
+  assert detail["code"] == "retired_stack"
+  assert "Möbius no longer sends" in detail["message"]
   assert called is False
   stored = json.loads(
     (Path(get_settings().data_dir) / "apps" / str(app_id) /
@@ -9170,543 +8720,7 @@ def test_stack_layer_cannot_be_sent_through_standalone_endpoint(
   assert stored["status"] == "prepared"
 
 
-def test_submit_contribution_stack_opens_ordered_incremental_prs(
-  client, owner_token, monkeypatch,
-):
-  monkeypatch.setattr(
-    github_contributions,
-    "_confirm_existing_pr_update",
-    lambda _repo, upstream, number, **_kwargs: (
-      f"https://github.com/{upstream}/pull/{number}", "draft",
-    ),
-  )
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  stack_id = "chat-reliability"
-  base = "b" * 40
-  parent_head = "a" * 40
-  child_head = "c" * 40
-  record_ids = ["stack-chat-01", "stack-chat-02"]
-  specs = [
-    (record_ids[0], 1, "main", "", base, parent_head, "01-stream"),
-    (
-      record_ids[1], 2, f"stack/{stack_id}/01-stream", record_ids[0],
-      parent_head, child_head, "02-settlement",
-    ),
-  ]
-  for record_id, position, base_branch, parent_id, base_sha, head_sha, suffix in specs:
-    repo = Path(get_settings().data_dir) / "contrib" / record_id / "repo"
-    (repo / ".git").mkdir(parents=True)
-    diff_text = f"diff --git a/{suffix} b/{suffix}\n+reviewed\n"
-    record = {
-      "id": record_id,
-      "type": "pr",
-      "repo": "mobius-os/mobius",
-      "status": "prepared",
-      "title": f"Layer {position}",
-      "branch": f"stack/{stack_id}/{suffix}",
-      "plan": {
-        "action": "pr",
-        "repo": "mobius-os/mobius",
-        "title": f"Layer {position}",
-        "body_draft": f"Reviewed layer {position}.",
-        "branch": f"stack/{stack_id}/{suffix}",
-        "repo_path": str(repo),
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
-        "stack": {
-          "id": stack_id,
-          "name": "Chat reliability",
-          "position": position,
-          "total": 2,
-          "parent_record_id": parent_id,
-          "base_branch": base_branch,
-        },
-      },
-      "quality_review": {
-        "state": "all_clear",
-        "reviewed_head_sha": head_sha,
-      },
-    }
-    _write_contribution(app_id, record_id, record, diff_text)
-
-  baseline = checked_out_connections()
-  preflight_pool_counts = []
-
-  def fake_preflight(rows, **_kwargs):
-    preflight_pool_counts.append(checked_out_connections())
-
-  monkeypatch.setattr(
-    "app.routes.github._preflight_prepared_stack",
-    fake_preflight,
-  )
-  calls = []
-
-  def fake_submit(
-    record, diff_path, *, direct_base_branch=None, publication_stage="draft",
-    **_kwargs,
-  ):
-    record_path = (
-      Path(get_settings().data_dir) / "apps" / str(app_id)
-      / "contributions" / f"{record['id']}.json"
-    )
-    receipt = github_routes._read_personal_attempt(
-      record_path, app_id=app_id, record_id=record["id"],
-    )
-    assert receipt is not None and receipt["phase"] == "armed"
-    calls.append((
-      record["id"], direct_base_branch, diff_path.name, publication_stage,
-    ))
-    number = 70 + len(calls)
-    return (
-      f"https://github.com/mobius-os/mobius/pull/{number}",
-      number,
-      {
-        "last_submit_mode": "stack",
-        "last_submit_base_branch": direct_base_branch,
-        "publication_stage": publication_stage,
-      },
-    )
-
-  monkeypatch.setattr("app.routes.github._submit_prepared_pr", fake_submit)
-
-  r = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "publication_stage": "ready"},
-  )
-
-  assert r.status_code == 200, r.text
-  assert calls == [
-    (record_ids[0], "main", f"{record_ids[0]}.diff", "ready"),
-    (
-      record_ids[1], f"stack/{stack_id}/01-stream",
-      f"{record_ids[1]}.diff", "ready",
-    ),
-  ]
-  body = r.json()
-  assert [record["status"] for record in body["records"]] == ["open", "open"]
-  assert [item["number"] for item in body["submitted"]] == [71, 72]
-  assert body["records"][1]["last_submit_base_branch"] == (
-    f"stack/{stack_id}/01-stream"
-  )
-  assert preflight_pool_counts == [baseline]
-
-
-def test_submit_contribution_stack_preserves_open_parent_when_child_fails(
-  client, owner_token, monkeypatch,
-):
-  monkeypatch.setattr(
-    github_contributions,
-    "_confirm_existing_pr_update",
-    lambda _repo, upstream, number, **_kwargs: (
-      f"https://github.com/{upstream}/pull/{number}", "draft",
-    ),
-  )
-  from app.routes.github import ContributionSubmitError
-
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  stack_id = "partial-stack"
-  record_ids = ["partial-stack-01", "partial-stack-02"]
-  parent_head = "a" * 40
-  specs = [
-    (record_ids[0], 1, "main", "", "b" * 40, parent_head),
-    (
-      record_ids[1], 2, f"stack/{stack_id}/01-parent", record_ids[0],
-      parent_head, "c" * 40,
-    ),
-  ]
-  for record_id, position, base_branch, parent_id, base_sha, head_sha in specs:
-    repo = Path(get_settings().data_dir) / "contrib" / record_id / "repo"
-    (repo / ".git").mkdir(parents=True)
-    branch = f"stack/{stack_id}/0{position}-" + (
-      "parent" if position == 1 else "child"
-    )
-    diff_text = f"diff --git a/{record_id} b/{record_id}\n+reviewed\n"
-    record = {
-      "id": record_id,
-      "type": "pr",
-      "repo": "mobius-os/mobius",
-      "status": "prepared",
-      "title": f"Layer {position}",
-      "branch": branch,
-      "plan": {
-        "action": "pr",
-        "repo": "mobius-os/mobius",
-        "title": f"Layer {position}",
-        "body_draft": f"Reviewed layer {position}.",
-        "branch": branch,
-        "repo_path": str(repo),
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
-        "stack": {
-          "id": stack_id,
-          "position": position,
-          "total": 2,
-          "parent_record_id": parent_id,
-          "base_branch": base_branch,
-        },
-      },
-      "quality_review": {
-        "state": "all_clear",
-        "reviewed_head_sha": head_sha,
-      },
-    }
-    _write_contribution(app_id, record_id, record, diff_text)
-
-  monkeypatch.setattr(
-    "app.routes.github._preflight_prepared_stack",
-    lambda rows, **_kwargs: None,
-  )
-  calls = []
-
-  def fake_submit(
-    record, diff_path, *, direct_base_branch=None, publication_stage="draft",
-    **_kwargs,
-  ):
-    calls.append(record["id"])
-    if len(calls) == 1:
-      return (
-        "https://github.com/mobius-os/mobius/pull/81",
-        81,
-        {
-          "last_submit_mode": "stack",
-          "publication_stage": publication_stage,
-        },
-      )
-    raise ContributionSubmitError("Child PR could not be opened.")
-
-  monkeypatch.setattr("app.routes.github._submit_prepared_pr", fake_submit)
-  r = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert r.status_code == 409, r.text
-  detail = r.json()["detail"]
-  assert calls == record_ids
-  assert detail["submitted"] == [{
-    "id": record_ids[0],
-    "url": "https://github.com/mobius-os/mobius/pull/81",
-    "number": 81,
-  }]
-  assert [record["status"] for record in detail["records"]] == [
-    "draft", "prepared",
-  ]
-  assert detail["records"][1]["last_submit_error"] == (
-    "Child PR could not be opened."
-  )
-
-
-def test_submit_contribution_stack_publishes_uninstalled_layers(
-  client, owner_token, monkeypatch,
-):
-  """A reverted installed source no longer blocks stack publication; each
-  reviewed layer publishes its exact candidate."""
-  _write_token(login="octocat", user_id=42)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  _repo, record, diff_text = _prepared_real_review(app_id, "stack-source-moved")
-  record_ids = _add_source_proof_stack_child(
-    app_id, record, status="prepared",
-  )
-  _write_contribution(app_id, record["id"], record, diff_text)
-  _remove_reviewed_change_from_source(record)
-  monkeypatch.setattr(
-    "app.github_contribution_git._upstream_default_branch",
-    lambda *_args: "main",
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._assert_upstream_push_permission",
-    lambda *_args: None,
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._assert_merges_with_upstream",
-    lambda *_args: {},
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git.upstream_merge_for_new_pr",
-    lambda *_args: {},
-  )
-  submitted = []
-
-  def submit(candidate, _diff_path, **_kwargs):
-    submitted.append(candidate["id"])
-    number = len(submitted)
-    return f"https://github.com/mobius-os/app-demo/pull/{number}", number, {}
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  monkeypatch.setattr(
-    github_routes, "_record_pending_equivalence_locked",
-    lambda *_args, **_kwargs: asyncio.sleep(0),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "publication_stage": "draft"},
-  )
-
-  assert response.status_code == 200, response.text
-  assert submitted == record_ids
-
-
-def test_submit_contribution_stack_publishes_a_child_absent_from_source(
-  client, owner_token, monkeypatch,
-):
-  """A reviewed child layer absent from the installed source still publishes;
-  the reviewed candidate, not the live checkout, is what each layer pushes."""
-  _write_token(login="octocat", user_id=42)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  _repo, record, diff_text = _prepared_real_review(app_id, "stack-child-moved")
-  record_ids = _add_source_proof_stack_child(
-    app_id, record, status="prepared",
-  )
-  _write_contribution(app_id, record["id"], record, diff_text)
-  monkeypatch.setattr(
-    "app.github_contribution_git._upstream_default_branch",
-    lambda *_args: "main",
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._assert_upstream_push_permission",
-    lambda *_args: None,
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._assert_merges_with_upstream",
-    lambda *_args: {},
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git.upstream_merge_for_new_pr",
-    lambda *_args: {},
-  )
-  submitted = []
-
-  def submit(candidate, _diff_path, **_kwargs):
-    submitted.append(candidate["id"])
-    number = len(submitted)
-    return f"https://github.com/mobius-os/app-demo/pull/{number}", number, {}
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  monkeypatch.setattr(
-    github_routes, "_record_pending_equivalence_locked",
-    lambda *_args, **_kwargs: asyncio.sleep(0),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "publication_stage": "draft"},
-  )
-
-  assert response.status_code == 200, response.text
-  assert submitted == record_ids
-
-
-def test_submit_contribution_stack_accepts_public_draft_parent():
-  from app.routes.github import _validate_stack_records
-
-  stack_id = "approval-boundary"
-  parent_head = "a" * 40
-  records = []
-  for position, status in ((1, "draft"), (2, "prepared")):
-    branch = f"stack/{stack_id}/0{position}-layer"
-    records.append({
-      "id": f"approval-{position}",
-      "type": "pr",
-      "repo": "mobius-os/mobius",
-      "status": status,
-      "branch": branch,
-      "plan": {
-        "action": "pr",
-        "repo": "mobius-os/mobius",
-        "branch": branch,
-        "base_sha": "b" * 40 if position == 1 else parent_head,
-        "head_sha": parent_head if position == 1 else "c" * 40,
-        "stack": {
-          "id": stack_id,
-          "position": position,
-          "total": 2,
-          "parent_record_id": "" if position == 1 else "approval-1",
-          "base_branch": (
-            "main" if position == 1 else f"stack/{stack_id}/01-layer"
-          ),
-        },
-      },
-    })
-
-  validated = _validate_stack_records(records)
-  assert [item["record"]["status"] for item in validated] == [
-    "draft", "prepared",
-  ]
-
-
-def test_stack_validation_allows_retargeted_public_history():
-  from app.routes.github import _validate_stack_records
-
-  stack_id = "retargeted-history"
-  records = []
-  statuses = ("merged", "open", "prepared")
-  heads = ("a" * 40, "b" * 40, "c" * 40)
-  for position, status in enumerate(statuses, 1):
-    branch = f"stack/{stack_id}/0{position}-layer"
-    if position == 1:
-      base_sha = "0" * 40
-    elif position == 2:
-      base_sha = "f" * 40
-    else:
-      base_sha = heads[position - 2]
-    records.append({
-      "id": f"retargeted-{position}",
-      "type": "pr", "repo": "mobius-os/mobius", "status": status,
-      "branch": branch,
-      "plan": {
-        "action": "pr", "repo": "mobius-os/mobius", "branch": branch,
-        "base_sha": base_sha, "head_sha": heads[position - 1],
-        "stack": {
-          "id": stack_id, "position": position, "total": 3,
-          "parent_record_id": "" if position == 1 else f"retargeted-{position - 1}",
-          "base_branch": "main" if position == 1 else f"stack/{stack_id}/0{position - 1}-layer",
-        },
-      },
-    })
-
-  validated = _validate_stack_records(records)
-  assert [item["record"]["status"] for item in validated] == list(statuses)
-
-
-def test_stack_preflight_requires_refresh_after_parent_merges(monkeypatch):
-  from app.routes.github import ContributionSubmitError, _preflight_prepared_stack
-
-  _write_token(login="octocat")
-  repo = Path(get_settings().data_dir) / "contrib" / "merged-retry" / "repo"
-  (repo / ".git").mkdir(parents=True)
-  stack_id = "merged-retry"
-  parent_branch = f"stack/{stack_id}/01-parent"
-  rows = [
-    {
-      "record": {
-        "id": "merged-parent", "status": "merged", "repo": "mobius-os/mobius",
-        "branch": parent_branch,
-        "plan": {
-          "repo": "mobius-os/mobius", "branch": parent_branch,
-          "head_sha": "a" * 40,
-        },
-      },
-      "stack": {"base_branch": "main"},
-    },
-    {
-      "record": {
-        "id": "private-child", "status": "submitting", "repo": "mobius-os/mobius",
-        "branch": f"stack/{stack_id}/02-child",
-        "plan": {
-          "repo": "mobius-os/mobius", "repo_path": str(repo),
-          "branch": f"stack/{stack_id}/02-child",
-        },
-      },
-      "stack": {"base_branch": parent_branch},
-    },
-  ]
-  monkeypatch.setattr("app.github_contributions.shutil.which", lambda name: f"/bin/{name}")
-  monkeypatch.setattr("app.github_contribution_git._upstream_default_branch", lambda *args: "main")
-  monkeypatch.setattr("app.github_contribution_git._assert_upstream_push_permission", lambda *args: None)
-
-  with pytest.raises(ContributionSubmitError, match="already merged"):
-    _preflight_prepared_stack(rows)
-
-
-def test_stack_preflight_rejects_changed_existing_parent(monkeypatch, tmp_path):
-  from app.routes.github import ContributionSubmitError, _assert_upstream_branch_at
-
-  expected = "a" * 40
-  changed = "b" * 40
-
-  def fake_gh(repo, *args, check=True):
-    assert args == (
-      "api",
-      "repos/mobius-os/mobius/git/ref/heads/stack%2Fchat%2F01-parent",
-      "--jq", ".object.sha",
-    )
-    return _cp(changed + "\n")
-
-  monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  with pytest.raises(ContributionSubmitError, match="changed after review"):
-    _assert_upstream_branch_at(
-      tmp_path, "mobius-os/mobius", "stack/chat/01-parent", expected,
-    )
-
-
-def test_submit_contribution_stack_rejects_broken_parent_link_before_claim(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, _ = _app_token(client, owner_token, github_access=True)
-  stack_id = "broken-chain"
-  record_ids = ["broken-01", "broken-02"]
-  for position, record_id in enumerate(record_ids, 1):
-    repo = Path(get_settings().data_dir) / "contrib" / record_id / "repo"
-    (repo / ".git").mkdir(parents=True)
-    base_sha = "b" * 40 if position == 1 else "9" * 40
-    head_sha = "a" * 40 if position == 1 else "c" * 40
-    branch = f"stack/{stack_id}/0{position}-layer"
-    record = {
-      "id": record_id,
-      "type": "pr",
-      "repo": "mobius-os/mobius",
-      "status": "prepared",
-      "branch": branch,
-      "plan": {
-        "action": "pr",
-        "repo": "mobius-os/mobius",
-        "title": "Layer",
-        "body_draft": "Body",
-        "branch": branch,
-        "repo_path": str(repo),
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "diff_sha256": "d" * 64,
-        "stack": {
-          "id": stack_id,
-          "position": position,
-          "total": 2,
-          "parent_record_id": record_ids[0] if position == 2 else "",
-          "base_branch": (
-            f"stack/{stack_id}/01-layer" if position == 2 else "main"
-          ),
-        },
-      },
-    }
-    _write_contribution(app_id, record_id, record, "reviewed")
-
-  called = False
-
-  def fake_preflight(_rows):
-    nonlocal called
-    called = True
-
-  monkeypatch.setattr("app.routes.github._preflight_prepared_stack", fake_preflight)
-  r = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {owner_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert r.status_code == 409
-  assert "not based on its reviewed parent" in r.json()["detail"]
-  assert called is False
-  for record_id in record_ids:
-    stored = json.loads(
-      (Path(get_settings().data_dir) / "apps" / str(app_id) /
-       "contributions" / f"{record_id}.json").read_text()
-    )
-    assert stored["status"] == "prepared"
-
-
-def test_direct_stack_layer_pushes_upstream_and_uses_reviewed_base(
+def test_direct_base_send_pushes_upstream_and_uses_reviewed_base(
   tmp_path, monkeypatch,
 ):
   monkeypatch.setattr(
@@ -9820,12 +8834,8 @@ def test_direct_stack_layer_pushes_upstream_and_uses_reviewed_base(
   assert not any(call[:2] == ("repo", "fork") for call in gh_calls)
 
 
-@pytest.mark.parametrize("upstream_repo", ["octocat/app-demo", "mobius-os/app-demo"])
-def test_push_permission_uses_same_repo_branch_without_fork(
-  tmp_path, monkeypatch, upstream_repo,
-):
-  from app.routes.github import _submit_prepared_pr
-
+def _submittable_to_own_repository(tmp_path, monkeypatch, upstream_repo, public_tip=None):
+  """A new pull request ready to send where the account can push; the pushes and gh calls it makes."""
   _write_token(login="octocat")
   repo = tmp_path / "owner-repo"
   (repo / ".git").mkdir(parents=True)
@@ -9895,7 +8905,7 @@ def test_push_permission_uses_same_repo_branch_without_fork(
   pushes = []
   monkeypatch.setattr(
     "app.github_contributions._push_branch",
-    lambda _repo, remote, pushed_branch, source, _expected_remote_sha: (
+    lambda _repo, remote, pushed_branch, source, _expected_remote_sha, before_send=None: (
       pushes.append((remote, pushed_branch, source)) or None
     ),
   )
@@ -9927,7 +8937,7 @@ def test_push_permission_uses_same_repo_branch_without_fork(
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
   monkeypatch.setattr(
     "app.github_contribution_git._authoritative_upstream_branch_sha",
-    lambda *_args, **_kwargs: None,
+    lambda *_args, **_kwargs: public_tip,
   )
   monkeypatch.setattr(
     "app.github_contributions._confirm_existing_pr_update",
@@ -9935,6 +8945,17 @@ def test_push_permission_uses_same_repo_branch_without_fork(
       f"https://github.com/{upstream_repo}/pull/74", "draft",
     ),
   )
+  return record, diff_path, pushes, gh_calls
+
+
+@pytest.mark.parametrize("upstream_repo", ["octocat/app-demo", "mobius-os/app-demo"])
+def test_push_permission_uses_same_repo_branch_without_fork(
+  tmp_path, monkeypatch, upstream_repo,
+):
+  from app.routes.github import _submit_prepared_pr
+
+  record, diff_path, pushes, gh_calls = _submittable_to_own_repository(tmp_path, monkeypatch, upstream_repo)
+  branch, head = record["branch"], record["plan"]["head_sha"]
 
   url, number, patch = _submit_prepared_pr(record, diff_path)
 
@@ -9949,6 +8970,112 @@ def test_push_permission_uses_same_repo_branch_without_fork(
   create = next(call for call in gh_calls if call[:2] == ("pr", "create"))
   assert create[create.index("-H") + 1] == branch
   assert create[-2:] == ("--base", "main")
+
+
+@pytest.mark.parametrize(("public_tip", "sent"), [(None, True), ("a" * 40, True), ("e" * 40, False)])
+def test_a_new_branch_only_push_never_moves_an_existing_branch(tmp_path, monkeypatch, public_tip, sent):
+  """An approval that names no branch may create one, or repeat its own exact push."""
+  from app.routes.github import _submit_prepared_pr
+
+  record, diff_path, pushes, gh_calls = _submittable_to_own_repository(
+    tmp_path, monkeypatch, "octocat/app-demo", public_tip)
+  if sent:
+    assert _submit_prepared_pr(record, diff_path, new_branch_only=True)[1] == 74
+    assert len(pushes) == 1
+    return
+  with pytest.raises(ContributionSubmitError) as refused:
+    _submit_prepared_pr(record, diff_path, new_branch_only=True)
+  assert refused.value.code == "branch_exists"
+  assert pushes == [] and not any(call[:2] == ("pr", "create") for call in gh_calls)
+
+
+@pytest.mark.parametrize("ends_during", ["the reads", "the pre-push checks", "the push", None])
+def test_an_approval_ended_while_sending_stops_the_next_public_write(tmp_path, monkeypatch, ends_during):
+  """The checks before a push can take minutes; the approval is asked again after them and before each write."""
+  from app import github_contribution_git as git_ops
+  from app.routes.github import _submit_prepared_pr
+
+  real_push = github_contributions._push_branch
+  record, diff_path, _pushes, gh_calls = _submittable_to_own_repository(tmp_path, monkeypatch, "octocat/app-demo")
+  monkeypatch.setattr(github_contributions, "_push_branch", real_push)
+  ended, sent, phases = [ends_during == "the reads"], [], []
+
+  def during(step):
+    if ends_during == step:
+      ended[0] = True
+
+  monkeypatch.setattr(git_ops, "_pre_push_gate", lambda *_args: during("the pre-push checks"))
+  monkeypatch.setattr(git_ops, "_send_push", lambda *_args: sent.append("push") or during("the push") or _cp(""))
+
+  def before_write():
+    if ended[0]:
+      raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+
+  def submit():
+    return _submit_prepared_pr(record, diff_path, before_write=before_write,
+                               attempt_event=lambda phase, *_rest: phases.append(phase))
+
+  if ends_during is None:
+    assert submit()[1] == 74 and sent == ["push"]
+    return
+  with pytest.raises(ContributionSubmitError) as refused:
+    submit()
+  assert refused.value.code == "set_card_ended" and refused.value.status_code == 403
+  assert refused.value.message.startswith("The owner pressed Stop.")
+  assert not any(call[:2] == ("pr", "create") for call in gh_calls)
+  assert sent == (["push"] if ends_during == "the push" else [])
+  # Nothing left the instance: its receipt says so, and the record can be sent again under another approval.
+  assert phases[-1:] == {"the reads": [], "the pre-push checks": ["armed"], "the push": ["branch_published"]}[ends_during]
+
+
+def test_an_approval_ended_during_the_reads_creates_no_fork(tmp_path, monkeypatch):
+  from app.routes.github import _submit_prepared_pr
+
+  record, diff_path, _branch, head = _existing_fork_submission(tmp_path, monkeypatch)
+  monkeypatch.setattr("app.github_contribution_git._has_upstream_push_permission", lambda *_args: False)
+  monkeypatch.setattr("app.github_contributions._ensure_owner_fork_remote",
+                      lambda *_args: pytest.fail("the approval had ended"))
+  monkeypatch.setattr("app.github_contribution_git._authoritative_upstream_branch_sha", lambda *_a, **_k: head)
+  monkeypatch.setattr("app.github_contributions._confirm_existing_pr_update",
+                      lambda *_a, **_k: ("https://github.com/mobius-os/app-demo/pull/58", "draft"))
+  asked = []
+
+  def before_write():
+    asked.append(True)
+    if len(asked) > 1:  # it stood when the send began
+      raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+
+  with pytest.raises(ContributionSubmitError) as refused:
+    _submit_prepared_pr(
+      record, diff_path, before_write=before_write, expected_existing_pr_number=58,
+      expected_existing_head_repository="octocat/app-demo", expected_existing_head_sha=head,
+    )
+  assert refused.value.code == "set_card_ended" and len(asked) == 2
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_an_approval_ended_after_the_pull_request_opened_leaves_its_labels_off(tmp_path, monkeypatch, ended):
+  """The pull request is open either way, so the send succeeds and says why the labels are missing."""
+  from app import github_contribution_git as git_ops
+
+  writes = []
+
+  def gh(_repo, *args, **_kwargs):
+    if "POST" in args:
+      writes.append(args)
+    return _cp("bug\n")
+
+  def before_write():
+    if ended:
+      raise ContributionSubmitError("The owner pressed Stop.", 403, code="set_card_ended")
+
+  monkeypatch.setattr(git_ops, "_gh", gh)
+  patch = github_contributions._apply_reviewed_pr_labels(tmp_path, "octocat/app-demo", 74, ["bug"], before_write)
+  assert len(writes) == (0 if ended else 1)
+  assert patch["last_submit_labels_applied"] == ([] if ended else ["bug"])
+  if ended:
+    assert patch["last_submit_labels_note"] == "The pull request is open without its labels. The owner pressed Stop."
+
 
 def _reviewed_metadata_update() -> dict:
   repo_path = (
@@ -10186,7 +9313,7 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
     expected_head_sha,
     branch,
     base_branch,
-    expected_base_sha,
+    expected_base_sha=None,
     expected_title,
     expected_body,
     reviewed_text=None,
@@ -11233,7 +10360,7 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
     expected_head_sha,
     branch,
     base_branch,
-    expected_base_sha,
+    expected_base_sha=None,
     expected_title,
     expected_body,
     reviewed_text=None,
@@ -11253,6 +10380,13 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
 
   monkeypatch.setattr(
     "app.github_contributions._confirm_existing_pr_update", confirm,
+  )
+  # The pull request targets upstream's release branch, whose tip counts as public too.
+  from app import github_contribution_git as git_ops
+  fetch = git_ops.fetch_upstream_head
+  monkeypatch.setattr(
+    git_ops, "fetch_upstream_head",
+    lambda repo, upstream, base: head if base == "release" else fetch(repo, upstream, base),
   )
 
   url, number, patch = _submit_prepared_pr(
@@ -11283,211 +10417,6 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
   assert patch["last_submit_base_branch"] == "release"
   assert patch["last_pushed_branch"] == f"octocat:{branch}"
   assert patch["publication_stage"] == "draft"
-
-
-def test_existing_pr_restack_uses_verified_head_lease(
-  tmp_path, monkeypatch,
-):
-  from app.routes.github import _submit_prepared_pr
-
-  record, diff_path, branch, head = _existing_fork_submission(
-    tmp_path, monkeypatch,
-  )
-  live_head = "9" * 40
-  monkeypatch.setattr(
-    "app.github_contribution_git._assert_head_attribution",
-    lambda *_args, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    "app.github_contributions._ensure_owner_fork_remote",
-    lambda *_args, **_kwargs: "octocat/app-demo",
-  )
-  monkeypatch.setattr(
-    "app.github_contributions._push_topic_branch",
-    lambda *_args: pytest.fail("a reviewed restack must use its exact lease"),
-  )
-  lease_calls = []
-  monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
-    lambda repo, **kwargs: lease_calls.append((repo, kwargs)),
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._authoritative_upstream_branch_sha",
-    lambda *_args, **_kwargs: live_head,
-  )
-  monkeypatch.setattr(
-    "app.github_contributions._confirm_existing_pr_update",
-    lambda *_args, **_kwargs: (
-      "https://github.com/mobius-os/app-demo/pull/58", "draft",
-    ),
-  )
-
-  _url, number, patch = _submit_prepared_pr(
-    record,
-    diff_path,
-    direct_base_branch="main",
-    expected_existing_pr_number=58,
-    expected_existing_head_repository="octocat/app-demo",
-    expected_existing_head_sha=live_head,
-    expected_existing_base_sha=record["plan"]["base_sha"],
-    existing_branch_lease_sha=live_head,
-  )
-
-  assert number == 58
-  assert lease_calls == [(
-    Path(record["plan"]["repo_path"]),
-    {
-      "upstream_repo": "octocat/app-demo",
-      "target_branch": branch,
-      "expected_base": live_head,
-      "landed_sha": head,
-    },
-  )]
-  assert patch["last_submit_push_sha"] == head
-
-
-def test_existing_pr_restack_preserves_pushed_witness_when_base_moves(
-  tmp_path, monkeypatch,
-):
-  from app.routes.github import ContributionSubmitError, _submit_prepared_pr
-
-  record, diff_path, _branch, head = _existing_fork_submission(
-    tmp_path, monkeypatch,
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._assert_head_attribution",
-    lambda *_args, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    "app.github_contributions._ensure_owner_fork_remote",
-    lambda *_args, **_kwargs: "octocat/app-demo",
-  )
-  monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
-    lambda *_args, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._authoritative_upstream_branch_sha",
-    lambda *_args, **_kwargs: "9" * 40,
-  )
-
-  confirmations = 0
-
-  def moved_base(*_args, **_kwargs):
-    nonlocal confirmations
-    confirmations += 1
-    if confirmations == 1:
-      return "https://github.com/mobius-os/app-demo/pull/58", "draft"
-    raise ContributionSubmitError(
-      "The reviewed child branch was pushed, but its parent branch moved.",
-      code="review_refresh_needed",
-      detail="The pull request's base branch moved from the reviewed parent commit.",
-    )
-
-  monkeypatch.setattr(
-    "app.github_contributions._confirm_existing_pr_update",
-    moved_base,
-  )
-
-  with pytest.raises(ContributionSubmitError) as caught:
-    _submit_prepared_pr(
-      record,
-      diff_path,
-      direct_base_branch="main",
-      expected_existing_pr_number=58,
-      expected_existing_head_repository="octocat/app-demo",
-      expected_existing_head_sha="9" * 40,
-      expected_existing_base_sha=record["plan"]["base_sha"],
-      existing_branch_lease_sha="9" * 40,
-    )
-
-  assert caught.value.code == "review_refresh_needed"
-  assert "parent branch moved" in caught.value.message
-  assert caught.value.record_patch["last_submit_push_sha"] == head
-  assert caught.value.record_patch["last_submit_stage"] == "pushed"
-
-
-def test_existing_pr_restack_preserves_pushed_witness_when_base_is_unconfirmed(
-  tmp_path, monkeypatch,
-):
-  from app.routes.github import ContributionSubmitError, _submit_prepared_pr
-
-  record, diff_path, _branch, head = _existing_fork_submission(
-    tmp_path, monkeypatch,
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._assert_head_attribution",
-    lambda *_args, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    "app.github_contributions._ensure_owner_fork_remote",
-    lambda *_args, **_kwargs: "octocat/app-demo",
-  )
-  monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
-    lambda *_args, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    "app.github_contribution_git._authoritative_upstream_branch_sha",
-    lambda *_args, **_kwargs: "9" * 40,
-  )
-
-  confirmations = 0
-
-  def unconfirmed_base(*_args, **_kwargs):
-    nonlocal confirmations
-    confirmations += 1
-    if confirmations == 1:
-      return "https://github.com/mobius-os/app-demo/pull/58", "draft"
-    raise ContributionSubmitError(
-      "The reviewed child branch was pushed, but GitHub did not confirm its "
-      "current parent branch.",
-      status_code=503,
-      code="update_unconfirmed",
-      detail="The current base branch tip could not be verified after the push.",
-    )
-
-  monkeypatch.setattr(
-    "app.github_contributions._confirm_existing_pr_update",
-    unconfirmed_base,
-  )
-
-  with pytest.raises(ContributionSubmitError) as caught:
-    _submit_prepared_pr(
-      record,
-      diff_path,
-      direct_base_branch="main",
-      expected_existing_pr_number=58,
-      expected_existing_head_repository="octocat/app-demo",
-      expected_existing_head_sha="9" * 40,
-      expected_existing_base_sha=record["plan"]["base_sha"],
-      existing_branch_lease_sha="9" * 40,
-    )
-
-  assert caught.value.status_code == 503
-  assert caught.value.code == "update_unconfirmed"
-  assert caught.value.record_patch["last_submit_push_sha"] == head
-  assert caught.value.record_patch["last_submit_stage"] == "pushed"
-
-
-def test_existing_pr_branch_lease_requires_a_reviewed_stack_base(
-  tmp_path, monkeypatch,
-):
-  from app.routes.github import ContributionSubmitError, _submit_prepared_pr
-
-  record, diff_path, _branch, _head = _existing_fork_submission(
-    tmp_path, monkeypatch,
-  )
-
-  with pytest.raises(ContributionSubmitError, match="stack update"):
-    _submit_prepared_pr(
-      record,
-      diff_path,
-      expected_existing_pr_number=58,
-      expected_existing_head_repository="octocat/app-demo",
-      expected_existing_head_sha="9" * 40,
-      existing_branch_lease_sha="9" * 40,
-    )
 
 
 def test_existing_pr_update_stops_if_verified_fork_remote_does_not_match(
@@ -11552,343 +10481,8 @@ def test_existing_pr_update_rejects_an_unowned_head_repository(
   assert "Nothing was pushed" in err.value.message
 
 
-def test_land_contribution_stack_marks_every_layer_merged(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  stack_id = "green-app-stack"
-  record_ids = ["green-stack-01", "green-stack-02"]
-  base = "b" * 40
-  parent_head = "a" * 40
-  top_head = "c" * 40
-  for position, record_id in enumerate(record_ids, 1):
-    repo = Path(get_settings().data_dir) / "contrib" / record_id / "repo"
-    (repo / ".git").mkdir(parents=True)
-    branch = f"stack/{stack_id}/0{position}-layer"
-    diff_text = f"diff --git a/layer-{position} b/layer-{position}\n+green\n"
-    record = {
-      "id": record_id,
-      "type": "pr",
-      "repo": "mobius-os/app-demo",
-      "status": "open",
-      "title": f"Layer {position}",
-      "branch": branch,
-      "number": 90 + position,
-      "url": f"https://github.com/mobius-os/app-demo/pull/{90 + position}",
-      "plan": {
-        "action": "pr",
-        "repo": "mobius-os/app-demo",
-        "branch": branch,
-        "repo_path": str(repo),
-        "base_sha": base if position == 1 else parent_head,
-        "head_sha": parent_head if position == 1 else top_head,
-        "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
-        "stack": {
-          "id": stack_id,
-          "position": position,
-          "total": 2,
-          "parent_record_id": "" if position == 1 else record_ids[0],
-          "base_branch": "main" if position == 1 else f"stack/{stack_id}/01-layer",
-        },
-      },
-    }
-    _write_contribution(app_id, record_id, record, diff_text)
-
-  seen = {}
-
-  def fake_land(rows):
-    seen["calls"] = seen.get("calls", 0) + 1
-    seen["statuses"] = [row["record"]["status"] for row in rows]
-    seen["ids"] = [row["record"]["id"] for row in rows]
-    seen["journals"] = [
-      (
-        row["record"]["land_target_branch"],
-        row["record"]["land_expected_base_sha"],
-        row["record"]["land_head_sha"],
-      )
-      for row in rows
-    ]
-    return "main", top_head
-
-  monkeypatch.setattr("app.routes.github._land_reviewed_stack", fake_land)
-  response = client.post(
-    f"/api/github/contributions/{app_id}/land-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 200, response.text
-  assert seen == {
-    "calls": 1,
-    "statuses": ["landing", "landing"],
-    "ids": record_ids,
-    "journals": [("main", base, top_head), ("main", base, top_head)],
-  }
-  body = response.json()
-  assert body["target_branch"] == "main"
-  assert body["landed_sha"] == top_head
-  assert [record["status"] for record in body["records"]] == ["merged", "merged"]
-  assert all(record["last_land_mode"] == "atomic-fast-forward" for record in body["records"])
-
-  # A lost HTTP response may repeat the exact request. The durable merged
-  # journal makes that retry idempotent; it must never call the pusher again.
-  repeated = client.post(
-    f"/api/github/contributions/{app_id}/land-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-  assert repeated.status_code == 200, repeated.text
-  assert seen["calls"] == 1
-  assert [record["status"] for record in repeated.json()["records"]] == [
-    "merged", "merged",
-  ]
-
-  storage = (
-    Path(get_settings().data_dir) / "apps" / str(app_id) / "contributions"
-  )
-  reconcile_statuses = []
-
-  def fake_reconcile(rows):
-    reconcile_statuses.append([row["record"]["status"] for row in rows])
-    return "main", top_head
-
-  monkeypatch.setattr(
-    "app.routes.github._reconcile_stack_landing", fake_reconcile,
-  )
-
-  # A process exit while recording success can leave one durable layer merged
-  # and its sibling still landing. The next identical request reconciles the
-  # shared journal and finishes the record writes without another push.
-  first = json.loads((storage / f"{record_ids[0]}.json").read_text())
-  second = json.loads((storage / f"{record_ids[1]}.json").read_text())
-  second["status"] = "landing"
-  atomic_write(storage / f"{record_ids[1]}.json", json.dumps(second))
-  mixed_success = client.post(
-    f"/api/github/contributions/{app_id}/land-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-  assert mixed_success.status_code == 200, mixed_success.text
-  assert reconcile_statuses[-1] == ["merged", "landing"]
-  assert [record["status"] for record in mixed_success.json()["records"]] == [
-    "merged", "merged",
-  ]
-
-  # A process exit during the initial claim (or while reopening a proven
-  # pre-push failure) leaves open/landing. Complete the exact saved journal
-  # first, then reconcile upstream just like an all-landing retry.
-  first["status"] = "open"
-  second["status"] = "landing"
-  atomic_write(storage / f"{record_ids[0]}.json", json.dumps(first))
-  atomic_write(storage / f"{record_ids[1]}.json", json.dumps(second))
-  mixed_claim = client.post(
-    f"/api/github/contributions/{app_id}/land-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-  assert mixed_claim.status_code == 200, mixed_claim.text
-  assert reconcile_statuses[-1] == ["landing", "landing"]
-  assert [record["status"] for record in mixed_claim.json()["records"]] == [
-    "merged", "merged",
-  ]
-
-
-def test_land_contribution_stack_restores_open_records_on_preflight_failure(
-  client, owner_token, monkeypatch,
-):
-  from app.routes.github import ContributionSubmitError
-
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, _ = _app_token(client, owner_token, github_access=True)
-  stack_id = "red-app-stack"
-  ids = ["red-stack-01", "red-stack-02"]
-  for position, record_id in enumerate(ids, 1):
-    repo = Path(get_settings().data_dir) / "contrib" / record_id / "repo"
-    (repo / ".git").mkdir(parents=True)
-    parent = "a" * 40
-    branch = f"stack/{stack_id}/0{position}-layer"
-    record = {
-      "id": record_id, "type": "pr", "repo": "mobius-os/app-demo",
-      "status": "open", "branch": branch, "number": position,
-      "plan": {
-        "action": "pr", "repo": "mobius-os/app-demo", "branch": branch,
-        "repo_path": str(repo),
-        "base_sha": "b" * 40 if position == 1 else parent,
-        "head_sha": parent if position == 1 else "c" * 40,
-        "stack": {
-          "id": stack_id, "position": position, "total": 2,
-          "parent_record_id": "" if position == 1 else ids[0],
-          "base_branch": "main" if position == 1 else f"stack/{stack_id}/01-layer",
-        },
-      },
-    }
-    _write_contribution(app_id, record_id, record, "reviewed")
-
-  monkeypatch.setattr(
-    "app.routes.github._land_reviewed_stack",
-    lambda rows: (_ for _ in ()).throw(ContributionSubmitError("CI is still running.")),
-  )
-  response = client.post(
-    f"/api/github/contributions/{app_id}/land-stack",
-    headers={"Authorization": f"Bearer {owner_token}"},
-    json={"record_ids": ids},
-  )
-
-  assert response.status_code == 409
-  assert [record["status"] for record in response.json()["detail"]["records"]] == [
-    "open", "open",
-  ]
-  assert all(
-    record["last_land_error"] == "CI is still running."
-    for record in response.json()["detail"]["records"]
-  )
-
-  # Once the irreversible push has started, an unreadable upstream ref is not
-  # proof of failure. Keep the journal claimed so a later request can reconcile
-  # the accepted push instead of reopening the stack and risking a duplicate.
-  monkeypatch.setattr(
-    "app.routes.github._land_reviewed_stack",
-    lambda rows: (_ for _ in ()).throw(ContributionSubmitError(
-      "Landing result is not confirmed.",
-      status_code=503,
-      code="landing_unconfirmed",
-    )),
-  )
-  uncertain = client.post(
-    f"/api/github/contributions/{app_id}/land-stack",
-    headers={"Authorization": f"Bearer {owner_token}"},
-    json={"record_ids": ids},
-  )
-
-  assert uncertain.status_code == 503
-  assert uncertain.json()["detail"]["code"] == "landing_unconfirmed"
-  assert [record["status"] for record in uncertain.json()["detail"]["records"]] == [
-    "landing", "landing",
-  ]
-
-
-def test_land_contribution_stack_rechecks_current_source_before_push(
-  client, owner_token, monkeypatch,
-):
-  """Landing cannot reintroduce a reviewed change removed from live source."""
-  _write_token(login="octocat", user_id=42)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  _repo, record, diff_text = _prepared_real_review(app_id, "land-source-moved")
-  record.update({
-    "status": "open",
-    "number": 91,
-    "url": "https://github.com/mobius-os/app-demo/pull/91",
-    "head_repository": "octocat/app-demo",
-  })
-  record_ids = _add_source_proof_stack_child(app_id, record, status="open")
-  _write_contribution(app_id, record["id"], record, diff_text)
-  _remove_reviewed_change_from_source(record)
-  monkeypatch.setattr(
-    github_routes,
-    "_land_reviewed_stack",
-    lambda *_args: pytest.fail("reverted source must never land"),
-  )
-
-  response = client.post(
-    f"/api/github/contributions/{app_id}/land-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  assert response.json()["detail"]["code"] == "source_provenance_mismatch"
-  assert response.json()["detail"]["records"][0]["status"] == "open"
-
-
-def test_stack_landing_requires_every_pr_check_to_be_green(monkeypatch, tmp_path):
-  from app.routes.github import ContributionSubmitError, _assert_pr_checks_green
-
-  record = {
-    "number": 17,
-    "url": "https://github.com/mobius-os/app-demo/pull/17",
-  }
-
-  def fake_gh(repo, *args, check=True):
-    return _cp(json.dumps({
-      "state": "OPEN",
-      "isDraft": False,
-      "baseRefName": "main",
-      "headRefName": "stack/demo/01-layer",
-      "headRepositoryOwner": {"login": "mobius-os"},
-      "url": record["url"],
-      "statusCheckRollup": [{
-        "__typename": "CheckRun", "name": "test",
-        "status": "IN_PROGRESS", "conclusion": "",
-      }],
-    }))
-
-  monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  with pytest.raises(ContributionSubmitError, match="still has CI running"):
-    _assert_pr_checks_green(
-      tmp_path,
-      upstream_repo="mobius-os/app-demo",
-      record=record,
-      base_branch="main",
-      head_branch="stack/demo/01-layer",
-    )
-
-
-def test_stack_landing_accepts_successful_neutral_and_skipped_checks(
-  monkeypatch, tmp_path,
-):
-  from app.routes.github import _assert_pr_checks_green
-
-  record = {
-    "number": 18,
-    "url": "https://github.com/mobius-os/app-demo/pull/18",
-  }
-
-  def fake_gh(repo, *args, check=True):
-    return _cp(json.dumps({
-      "state": "OPEN",
-      "isDraft": False,
-      "baseRefName": "main",
-      "headRefName": "stack/demo/01-layer",
-      "headRepositoryOwner": {"login": "mobius-os"},
-      "url": record["url"],
-      "statusCheckRollup": [
-        {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
-        {"__typename": "CheckRun", "name": "optional", "status": "COMPLETED", "conclusion": "NEUTRAL"},
-        {"__typename": "CheckRun", "name": "paths", "status": "COMPLETED", "conclusion": "SKIPPED"},
-        {"__typename": "StatusContext", "context": "external", "state": "SUCCESS"},
-      ],
-    }))
-
-  monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  _assert_pr_checks_green(
-    tmp_path,
-    upstream_repo="mobius-os/app-demo",
-    record=record,
-    base_branch="main",
-    head_branch="stack/demo/01-layer",
-  )
-
-
-def test_stack_landing_never_bypasses_protected_branch(monkeypatch, tmp_path):
-  from app.routes.github import ContributionSubmitError, _assert_unprotected_landing_target
-
-  calls = []
-
-  def fake_gh(repo, *args, check=True):
-    calls.append(args)
-    return _cp('{"required_status_checks": {}}')
-
-  monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  with pytest.raises(ContributionSubmitError, match="is protected"):
-    _assert_unprotected_landing_target(tmp_path, "mobius-os/mobius", "main")
-  assert len(calls) == 1
-
-
-def test_stack_tip_push_uses_exact_base_lease(monkeypatch, tmp_path):
-  from app.routes.github import _push_stack_tip_with_lease
+def test_lease_push_uses_exact_base_lease(monkeypatch, tmp_path):
+  from app.github_contributions import _push_with_lease
 
   calls = []
 
@@ -11897,7 +10491,7 @@ def test_stack_tip_push_uses_exact_base_lease(monkeypatch, tmp_path):
     return _cp("")
 
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
-  _push_stack_tip_with_lease(
+  _push_with_lease(
     tmp_path,
     upstream_repo="mobius-os/app-demo",
     target_branch="main",
@@ -11912,12 +10506,12 @@ def test_stack_tip_push_uses_exact_base_lease(monkeypatch, tmp_path):
   )]
 
 
-def test_stack_tip_retry_never_reruns_the_gate_after_an_unknown_attempt(
+def test_lease_push_retry_never_reruns_the_gate_after_an_unknown_attempt(
   monkeypatch, tmp_path,
 ):
   """A timed-out first push stays unconfirmed: the gate ran once, before it."""
   from app import github_contribution_git as contribution_git
-  from app.routes.github import ContributionSubmitError, _push_stack_tip_with_lease
+  from app.github_contributions import ContributionSubmitError, _push_with_lease
 
   gates = []
   sends = iter((
@@ -11940,7 +10534,7 @@ def test_stack_tip_retry_never_reruns_the_gate_after_an_unknown_attempt(
   monkeypatch.setattr("app.github_contributions.time.sleep", lambda _s: None)
 
   with pytest.raises(ContributionSubmitError) as caught:
-    _push_stack_tip_with_lease(
+    _push_with_lease(
       tmp_path, upstream_repo="mobius-os/app-demo", target_branch="main",
       expected_base="b" * 40, landed_sha="c" * 40,
     )
@@ -11948,8 +10542,8 @@ def test_stack_tip_retry_never_reruns_the_gate_after_an_unknown_attempt(
   assert len(gates) == 1
 
 
-def test_stack_tip_push_reconciles_a_lost_success_response(monkeypatch, tmp_path):
-  from app.routes.github import _push_stack_tip_with_lease
+def test_lease_push_reconciles_a_lost_success_response(monkeypatch, tmp_path):
+  from app.github_contributions import _push_with_lease
 
   landed_sha = "c" * 40
   git_calls = []
@@ -11965,7 +10559,7 @@ def test_stack_tip_push_reconciles_a_lost_success_response(monkeypatch, tmp_path
 
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
-  _push_stack_tip_with_lease(
+  _push_with_lease(
     tmp_path,
     upstream_repo="mobius-os/app-demo",
     target_branch="main",
@@ -11980,10 +10574,10 @@ def test_stack_tip_push_reconciles_a_lost_success_response(monkeypatch, tmp_path
   )]
 
 
-def test_stack_tip_push_keeps_journal_when_result_cannot_be_read(
+def test_lease_push_keeps_journal_when_result_cannot_be_read(
   monkeypatch, tmp_path,
 ):
-  from app.routes.github import ContributionSubmitError, _push_stack_tip_with_lease
+  from app.github_contributions import ContributionSubmitError, _push_with_lease
 
   monkeypatch.setattr("app.github_contributions._PUSH_RETRIES", 1)
   monkeypatch.setattr(
@@ -11998,7 +10592,7 @@ def test_stack_tip_push_keeps_journal_when_result_cannot_be_read(
   )
 
   with pytest.raises(ContributionSubmitError) as caught:
-    _push_stack_tip_with_lease(
+    _push_with_lease(
       tmp_path,
       upstream_repo="mobius-os/app-demo",
       target_branch="main",
@@ -12010,11 +10604,11 @@ def test_stack_tip_push_keeps_journal_when_result_cannot_be_read(
   assert caught.value.code == "landing_unconfirmed"
 
 
-def test_stack_tip_push_keeps_journal_when_transport_and_probe_raise(
+def test_lease_push_keeps_journal_when_transport_and_probe_raise(
   monkeypatch, tmp_path,
 ):
   """Raised transport errors remain an ambiguous public outcome."""
-  from app.routes.github import ContributionSubmitError, _push_stack_tip_with_lease
+  from app.github_contributions import ContributionSubmitError, _push_with_lease
 
   # The transport step alone: the gate ran, and passed, before it.
   monkeypatch.setattr("app.github_contribution_git._pre_push_gate", lambda *_a: None)
@@ -12033,7 +10627,7 @@ def test_stack_tip_push_keeps_journal_when_transport_and_probe_raise(
   )
 
   with pytest.raises(ContributionSubmitError) as caught:
-    _push_stack_tip_with_lease(
+    _push_with_lease(
       tmp_path,
       upstream_repo="mobius-os/app-demo",
       target_branch="main",
@@ -12045,11 +10639,11 @@ def test_stack_tip_push_keeps_journal_when_transport_and_probe_raise(
   assert caught.value.code == "landing_unconfirmed"
 
 
-def test_stack_tip_push_timeout_stays_ambiguous_when_probe_is_still_old(
+def test_lease_push_timeout_stays_ambiguous_when_probe_is_still_old(
   monkeypatch, tmp_path,
 ):
   """An early old-tip read cannot prove a timed-out push will not land later."""
-  from app.routes.github import ContributionSubmitError, _push_stack_tip_with_lease
+  from app.github_contributions import ContributionSubmitError, _push_with_lease
 
   # The transport step alone: the gate ran, and passed, before it.
   monkeypatch.setattr("app.github_contribution_git._pre_push_gate", lambda *_a: None)
@@ -12066,7 +10660,7 @@ def test_stack_tip_push_timeout_stays_ambiguous_when_probe_is_still_old(
   )
 
   with pytest.raises(ContributionSubmitError) as caught:
-    _push_stack_tip_with_lease(
+    _push_with_lease(
       tmp_path,
       upstream_repo="mobius-os/app-demo",
       target_branch="main",
@@ -12530,71 +11124,6 @@ def _prepared_merged_parent_successor(app_id: int, record_id: str) -> dict:
   return record
 
 
-def _prepared_existing_pr_update_stack(app_id: int) -> tuple[list[str], list[dict]]:
-  stack_id = "existing-update-stack"
-  record_ids = [f"{stack_id}-01", f"{stack_id}-02"]
-  parent_head = "a" * 40
-  specs = [
-    (record_ids[0], 1, "main", "", "b" * 40, parent_head, 58),
-    (
-      record_ids[1], 2, f"stack/{stack_id}/01-parent", record_ids[0],
-      parent_head, "c" * 40, 59,
-    ),
-  ]
-  records = []
-  for record_id, position, base_branch, parent_id, base_sha, head_sha, number in specs:
-    repo_path = (
-      Path(get_settings().data_dir) / "contrib" / record_id / "worktree"
-    )
-    (repo_path / ".git").mkdir(parents=True, exist_ok=True)
-    branch = f"stack/{stack_id}/0{position}-" + (
-      "parent" if position == 1 else "child"
-    )
-    diff_text = f"diff --git a/{record_id} b/{record_id}\n+reviewed\n"
-    record = {
-      "id": record_id,
-      "type": "pr",
-      "repo": "mobius-os/app-demo",
-      "status": "prepared",
-      "title": f"Refine stack layer {position}",
-      "branch": branch,
-      "number": number,
-      "url": f"https://github.com/mobius-os/app-demo/pull/{number}",
-      "head_repository": "octocat/app-demo",
-      "submitted_at": f"2026-08-2{position}T12:00:00Z",
-      "plan": {
-        "action": "pr_update",
-        "repo": "mobius-os/app-demo",
-        "title": f"Refine stack layer {position}",
-        "body_draft": f"Reviewed stack update {position}.",
-        "pr_metadata": {
-          "old_title": f"Refine stack layer {position}",
-          "old_body": f"Reviewed stack update {position}.",
-        },
-        "branch": branch,
-        "repo_path": str(repo_path),
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
-        "stack": {
-          "id": stack_id,
-          "position": position,
-          "total": 2,
-          "parent_record_id": parent_id,
-          "base_branch": base_branch,
-        },
-      },
-      "quality_review": {
-        "state": "all_clear",
-        "reviewed_head_sha": head_sha,
-        "reviewed_at": "2026-08-24T18:00:00Z",
-      },
-    }
-    _write_contribution(app_id, record_id, record, diff_text)
-    records.append(record)
-  return record_ids, records
-
-
 def _reviewed_live_target(record: dict, **fields) -> dict:
   return {
     "error": None,
@@ -12602,799 +11131,6 @@ def _reviewed_live_target(record: dict, **fields) -> dict:
     "body": record["plan"]["body_draft"],
     **fields,
   }
-
-
-def test_existing_pr_stack_update_fast_forwards_complete_chain_parent_first(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  calls = []
-  base_reads = []
-
-  monkeypatch.setattr(
-    github_routes,
-    "_preflight_prepared_stack",
-    lambda rows, **_kwargs: calls.append(("preflight", [row["record"]["id"] for row in rows])),
-  )
-  def current_base(_repo, upstream, branch):
-    base_reads.append((upstream, branch))
-    return originals[0]["plan"]["head_sha"]
-
-  monkeypatch.setattr(github_routes, "_upstream_branch_sha", current_base)
-
-  def live_target(repo, number, head_repo, branch):
-    calls.append(("target", number, branch))
-    record = originals[number - 58]
-    return _reviewed_live_target(
-      record,
-      head_sha=str(number - 50) * 40,
-      base_branch="main" if number == 58 else originals[0]["branch"],
-    )
-
-  monkeypatch.setattr(github_routes, "_autopilot_live_target", live_target)
-  monkeypatch.setattr(
-    github_routes,
-    "_assert_reviewed_update_contains_live_head",
-    lambda _repo, live, reviewed: calls.append(("ancestry", live, reviewed)),
-  )
-
-  def submit(record, _diff_path, **kwargs):
-    calls.append((
-      "submit", record["id"], kwargs["direct_base_branch"],
-      kwargs["expected_existing_pr_number"],
-    ))
-    number = int(record["number"])
-    return (
-      f"https://github.com/mobius-os/app-demo/pull/{number}",
-      number,
-      {"last_submit_push_sha": record["plan"]["head_sha"]},
-    )
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 200, response.text
-  body = response.json()
-  assert [record["status"] for record in body["records"]] == ["open", "open"]
-  assert [item["number"] for item in body["updated"]] == [58, 59]
-  assert [record["submitted_at"] for record in body["records"]] == [
-    record["submitted_at"] for record in originals
-  ]
-  assert [call for call in calls if call[0] == "submit"] == [
-    ("submit", record_ids[0], "main", 58),
-    ("submit", record_ids[1], originals[0]["branch"], 59),
-  ]
-  assert base_reads == [("mobius-os/app-demo", originals[0]["branch"])]
-
-
-def test_existing_pr_stack_update_restacks_child_with_recorded_head_lease(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_existing_pr_update_stack(app_id)
-  public_heads = ["8" * 40, "9" * 40]
-  for record, public_head in zip(records, public_heads, strict=True):
-    record["last_submit_push_sha"] = public_head
-    diff_text = f"diff --git a/{record['id']} b/{record['id']}\n+reviewed\n"
-    _write_contribution(app_id, record["id"], record, diff_text)
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_upstream_branch_sha",
-    lambda _repo, _upstream, _branch: records[0]["plan"]["head_sha"],
-  )
-
-  def live_target(_repo, number, _head_repo, _branch):
-    position = number - 57
-    return _reviewed_live_target(
-      records[position - 1],
-      head_sha=public_heads[position - 1],
-      base_branch=(
-        "main" if position == 1 else records[0]["branch"]
-      ),
-      base_sha=(
-        records[0]["plan"]["base_sha"]
-        if position == 1 else records[0]["plan"]["head_sha"]
-      ),
-    )
-
-  monkeypatch.setattr(github_routes, "_autopilot_live_target", live_target)
-
-  def ancestry(_repo, *args, check=True):
-    assert args[:2] == ("merge-base", "--is-ancestor")
-    assert check is False
-    return _cp("", returncode=0 if args[2] == public_heads[0] else 1)
-
-  monkeypatch.setattr(github_routes, "_git", ancestry)
-  submit_calls = []
-
-  def submit(record, _diff_path, **kwargs):
-    submit_calls.append((
-      record["id"],
-      kwargs.get("existing_branch_lease_sha"),
-      kwargs.get("expected_existing_base_sha"),
-    ))
-    number = int(record["number"])
-    return (
-      f"https://github.com/mobius-os/app-demo/pull/{number}",
-      number,
-      {"last_submit_push_sha": record["plan"]["head_sha"]},
-    )
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 200, response.text
-  assert submit_calls == [
-    (record_ids[0], None, None),
-    (record_ids[1], public_heads[1], records[0]["plan"]["head_sha"]),
-  ]
-
-
-def test_existing_pr_stack_update_rejects_moved_parent_tip_before_child_push(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_existing_pr_update_stack(app_id)
-  parent = records[0]
-  parent["status"] = "open"
-  parent["plan"]["action"] = "pr"
-  _write_contribution(
-    app_id,
-    record_ids[0],
-    parent,
-    f"diff --git a/{record_ids[0]} b/{record_ids[0]}\n+reviewed\n",
-  )
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_upstream_branch_sha",
-    lambda _repo, _upstream, _branch: "d" * 40,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda *_args: _reviewed_live_target(
-      records[1],
-      head_sha="9" * 40,
-      base_branch=parent["branch"],
-      base_sha=parent["plan"]["head_sha"],
-    ),
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_submit_prepared_pr",
-    lambda *_args, **_kwargs: pytest.fail(
-      "a moved reviewed parent must stop before the child push",
-    ),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  detail = response.json()["detail"]
-  assert detail["code"] == "review_refresh_needed"
-  assert detail["updated"] == []
-  assert "base branch moved" in detail["detail"]
-  assert [record["status"] for record in detail["records"]] == [
-    "open", "prepared",
-  ]
-
-
-@pytest.mark.parametrize("lookup_error", [False, True])
-def test_existing_pr_stack_update_stops_when_parent_tip_cannot_be_verified(
-  client, owner_token, monkeypatch, lookup_error,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_existing_pr_update_stack(app_id)
-  parent = records[0]
-  parent["status"] = "open"
-  parent["plan"]["action"] = "pr"
-  _write_contribution(
-    app_id,
-    record_ids[0],
-    parent,
-    f"diff --git a/{record_ids[0]} b/{record_ids[0]}\n+reviewed\n",
-  )
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda *_args: _reviewed_live_target(
-      records[1],
-      head_sha="9" * 40,
-      base_branch=parent["branch"],
-      base_sha=parent["plan"]["head_sha"],
-    ),
-  )
-
-  def unreadable(*_args):
-    if lookup_error:
-      raise OSError("offline")
-    return None
-
-  monkeypatch.setattr(github_routes, "_upstream_branch_sha", unreadable)
-  monkeypatch.setattr(
-    github_routes,
-    "_submit_prepared_pr",
-    lambda *_args, **_kwargs: pytest.fail(
-      "an unreadable parent ref must stop before the child push",
-    ),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  detail = response.json()["detail"]
-  assert detail["code"] == "review_refresh_needed"
-  assert detail["updated"] == []
-  assert "could not be verified" in detail["detail"]
-  assert [record["status"] for record in detail["records"]] == [
-    "open", "prepared",
-  ]
-
-
-def test_update_stack_outer_preflight_failure_settles_every_armed_claim(
-  client, owner_token, monkeypatch,
-):
-  """A proven pre-publication rejection leaves no private attempt stranded."""
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, _records = _prepared_existing_pr_update_stack(app_id)
-  monkeypatch.setattr(
-    github_routes,
-    "_preflight_prepared_stack",
-    lambda *_args, **_kwargs: (_ for _ in ()).throw(
-      ContributionSubmitError("The reviewed stack is stale.")
-    ),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  assert [row["status"] for row in response.json()["detail"]["records"]] == [
-    "prepared", "prepared",
-  ]
-  for record_id in record_ids:
-    assert not github_routes.contribution_runtime.personal_attempt_path(
-      app_id, record_id,
-    ).exists()
-
-
-def test_stack_update_never_acquires_app_lock_inside_source_lock(
-  client, owner_token, monkeypatch,
-):
-  """The route cannot form a cycle with normal app -> source operations."""
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  source_depth = 0
-
-  @asynccontextmanager
-  async def observed_source_lock(_path):
-    nonlocal source_depth
-    source_depth += 1
-    await asyncio.sleep(0)
-    try:
-      yield
-    finally:
-      source_depth -= 1
-
-  real_app_lock = github_routes.fs_locks.app_storage_lock
-
-  @asynccontextmanager
-  async def observed_app_lock(requested_app_id):
-    assert source_depth == 0, (
-      "stack persistence must release source before taking app storage"
-    )
-    async with real_app_lock(requested_app_id):
-      yield
-
-  monkeypatch.setattr(
-    github_routes.fs_locks, "source_dir_lock", observed_source_lock,
-  )
-  monkeypatch.setattr(
-    github_routes.fs_locks, "app_storage_lock", observed_app_lock,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_preflight_prepared_stack",
-    lambda _rows, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_assert_personal_publication_source",
-    lambda *_args: "exact_tree",
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda _repo, number, _head_repo, _branch: _reviewed_live_target(
-      originals[number - 58],
-      head_sha=str(number - 50) * 40,
-      base_branch="main" if number == 58 else originals[0]["branch"],
-    ),
-  )
-  monkeypatch.setattr(
-    github_routes, "_assert_reviewed_update_contains_live_head",
-    lambda *_args: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_upstream_branch_sha",
-    lambda _repo, _upstream, _branch: originals[0]["plan"]["head_sha"],
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_submit_prepared_pr",
-    lambda record, _diff_path, **_kwargs: (
-      f"https://github.com/mobius-os/app-demo/pull/{record['number']}",
-      int(record["number"]),
-      {"last_submit_push_sha": record["plan"]["head_sha"]},
-    ),
-  )
-
-  async def skip_witness(*_args, **_kwargs):
-    return None
-
-  monkeypatch.setattr(
-    github_routes, "_record_pending_equivalence_locked", skip_witness,
-  )
-
-  started = time.monotonic()
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 200, response.text
-  assert time.monotonic() - started < 5
-  assert source_depth == 0
-
-
-def test_existing_pr_stack_update_accepts_unchanged_public_create_parent(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  parent = originals[0]
-  parent["status"] = "open"
-  parent["plan"]["action"] = "pr"
-  _write_contribution(
-    app_id,
-    record_ids[0],
-    parent,
-    f"diff --git a/{record_ids[0]} b/{record_ids[0]}\n+reviewed\n",
-  )
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_upstream_branch_sha",
-    lambda _repo, _upstream, _branch: originals[0]["plan"]["head_sha"],
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda _repo, number, _head_repo, _branch: _reviewed_live_target(
-      originals[number - 58],
-      head_sha="9" * 40,
-      base_branch=originals[0]["branch"],
-    ),
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_assert_reviewed_update_contains_live_head",
-    lambda *_args: None,
-  )
-  submitted = []
-
-  def submit(record, _diff_path, **_kwargs):
-    submitted.append(record["id"])
-    return (
-      "https://github.com/mobius-os/app-demo/pull/59",
-      59,
-      {"last_submit_push_sha": record["plan"]["head_sha"]},
-    )
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 200, response.text
-  body = response.json()
-  assert submitted == [record_ids[1]]
-  assert body["updated"] == [{
-    "id": record_ids[1],
-    "url": "https://github.com/mobius-os/app-demo/pull/59",
-    "number": 59,
-  }]
-  assert [record["status"] for record in body["records"]] == ["open", "open"]
-
-
-def test_existing_pr_stack_update_defers_unpublished_child_for_next_phase(
-  client, owner_token, monkeypatch,
-):
-  """One approval updates the public prefix without claiming a new child."""
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  child = originals[1]
-  child["plan"]["action"] = "pr"
-  for field in ("number", "url", "head_repository", "submitted_at"):
-    child.pop(field, None)
-  _write_contribution(
-    app_id,
-    record_ids[1],
-    child,
-    f"diff --git a/{record_ids[1]} b/{record_ids[1]}\n+reviewed\n",
-  )
-  preflight_statuses = []
-  monkeypatch.setattr(
-    github_routes,
-    "_preflight_prepared_stack",
-    lambda rows, **_kwargs: preflight_statuses.append([
-      row["record"]["status"] for row in rows
-    ]),
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda *_args: _reviewed_live_target(
-      originals[0], head_sha="8" * 40, base_branch="main",
-    ),
-  )
-  monkeypatch.setattr(
-    github_routes, "_assert_reviewed_update_contains_live_head",
-    lambda *_args: None,
-  )
-  submitted = []
-
-  def submit(record, _diff_path, **_kwargs):
-    submitted.append(record["id"])
-    return (
-      "https://github.com/mobius-os/app-demo/pull/58",
-      58,
-      {"last_submit_push_sha": record["plan"]["head_sha"]},
-    )
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 200, response.text
-  body = response.json()
-  assert submitted == [record_ids[0]]
-  assert preflight_statuses == [["submitting", "prepared"]]
-  assert [record["status"] for record in body["records"]] == [
-    "open", "prepared",
-  ]
-  assert body["updated"] == [{
-    "id": record_ids[0],
-    "url": "https://github.com/mobius-os/app-demo/pull/58",
-    "number": 58,
-  }]
-  assert "submit_started_at" not in body["records"][1]
-
-
-def test_existing_pr_stack_update_never_claims_private_create_layer(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  parent = originals[0]
-  parent["plan"]["action"] = "pr"
-  _write_contribution(
-    app_id,
-    record_ids[0],
-    parent,
-    f"diff --git a/{record_ids[0]} b/{record_ids[0]}\n+reviewed\n",
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_preflight_prepared_stack",
-    lambda _rows, **_kwargs: pytest.fail("an unapproved create layer must not reach preflight"),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  assert response.json()["detail"] == (
-    "An existing pull-request update cannot follow a new private stack layer."
-  )
-
-
-def test_new_stack_phase_accepts_settled_existing_pr_update_parent(
-  client, owner_token, monkeypatch,
-):
-  """After the update phase settles, a second approval opens only the child."""
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  parent, child = originals
-  parent["status"] = "open"
-  child["plan"]["action"] = "pr"
-  for field in ("number", "url", "head_repository", "submitted_at"):
-    child.pop(field, None)
-  for record_id, record in zip(record_ids, (parent, child), strict=True):
-    _write_contribution(
-      app_id,
-      record_id,
-      record,
-      f"diff --git a/{record_id} b/{record_id}\n+reviewed\n",
-    )
-  preflight_statuses = []
-  monkeypatch.setattr(
-    github_routes,
-    "_preflight_prepared_stack",
-    lambda rows, **_kwargs: preflight_statuses.append([
-      row["record"]["status"] for row in rows
-    ]),
-  )
-  submitted = []
-
-  def submit(record, _diff_path, **_kwargs):
-    submitted.append(record["id"])
-    return (
-      "https://github.com/mobius-os/app-demo/pull/59",
-      59,
-      {
-        "last_submit_push_sha": record["plan"]["head_sha"],
-        "publication_stage": "ready",
-      },
-    )
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "publication_stage": "ready"},
-  )
-
-  assert response.status_code == 200, response.text
-  body = response.json()
-  assert submitted == [record_ids[1]]
-  assert preflight_statuses == [["open", "submitting"]]
-  assert [record["status"] for record in body["records"]] == ["open", "open"]
-  assert body["submitted"] == [{
-    "id": record_ids[1],
-    "url": "https://github.com/mobius-os/app-demo/pull/59",
-    "number": 59,
-  }]
-
-
-def test_existing_pr_stack_update_rejects_newer_live_head_before_any_push(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda _repo, number, _head_repo, _branch: _reviewed_live_target(
-      originals[number - 58],
-      head_sha=str(number - 50) * 40,
-      base_branch="main" if number == 58 else originals[0]["branch"],
-    ),
-  )
-
-  def nonancestor(_repo, *args, check=True):
-    assert args[:2] == ("merge-base", "--is-ancestor")
-    assert check is False
-    return subprocess.CompletedProcess(args, 1, "", "")
-
-  monkeypatch.setattr(github_routes, "_git", nonancestor)
-  monkeypatch.setattr(
-    github_routes,
-    "_submit_prepared_pr",
-    lambda *_args, **_kwargs: pytest.fail(
-      "a non-ancestor review must stop before any push",
-    ),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  detail = response.json()["detail"]
-  assert detail["code"] == "review_refresh_needed"
-  assert detail["updated"] == []
-  assert [record["status"] for record in detail["records"]] == [
-    "prepared", "prepared",
-  ]
-
-
-def test_existing_pr_stack_update_never_rewrites_when_ancestry_check_fails(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_existing_pr_update_stack(app_id)
-  parent = records[0]
-  parent["status"] = "open"
-  parent["plan"]["action"] = "pr"
-  _write_contribution(
-    app_id,
-    record_ids[0],
-    parent,
-    f"diff --git a/{record_ids[0]} b/{record_ids[0]}\n+reviewed\n",
-  )
-  child_live_head = "9" * 40
-  child = records[1]
-  child["last_submit_push_sha"] = child_live_head
-  _write_contribution(
-    app_id,
-    record_ids[1],
-    child,
-    f"diff --git a/{record_ids[1]} b/{record_ids[1]}\n+reviewed\n",
-  )
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None,
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_upstream_branch_sha",
-    lambda _repo, _upstream, _branch: parent["plan"]["head_sha"],
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda *_args: _reviewed_live_target(
-      child,
-      head_sha=child_live_head,
-      base_branch=parent["branch"],
-      base_sha=parent["plan"]["head_sha"],
-    ),
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_git",
-    lambda *_args, **_kwargs: _cp("", returncode=128, stderr="bad object"),
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_submit_prepared_pr",
-    lambda *_args, **_kwargs: pytest.fail(
-      "an unverified ancestry comparison must never authorize a rewrite",
-    ),
-  )
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  detail = response.json()["detail"]
-  assert detail["code"] == "review_refresh_needed"
-  assert "could not compare" in detail["detail"]
-  assert detail["updated"] == []
-
-
-def test_existing_pr_stack_update_preserves_parent_when_child_fails(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, originals = _prepared_existing_pr_update_stack(app_id)
-  monkeypatch.setattr(github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None)
-  monkeypatch.setattr(
-    github_routes,
-    "_upstream_branch_sha",
-    lambda _repo, _upstream, _branch: originals[0]["plan"]["head_sha"],
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_autopilot_live_target",
-    lambda _repo, number, _head_repo, _branch: _reviewed_live_target(
-      originals[number - 58],
-      head_sha=str(number - 50) * 40,
-      base_branch="main" if number == 58 else originals[0]["branch"],
-    ),
-  )
-  monkeypatch.setattr(
-    github_routes,
-    "_assert_reviewed_update_contains_live_head",
-    lambda *_args: None,
-  )
-  calls = []
-
-  def submit(record, _diff_path, **_kwargs):
-    calls.append(record["id"])
-    if len(calls) == 2:
-      raise ContributionSubmitError("Child update was rejected.")
-    return (
-      "https://github.com/mobius-os/app-demo/pull/58",
-      58,
-      {"last_submit_push_sha": record["plan"]["head_sha"]},
-    )
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids},
-  )
-
-  assert response.status_code == 409, response.text
-  detail = response.json()["detail"]
-  assert calls == record_ids
-  assert [record["status"] for record in detail["records"]] == [
-    "open", "prepared",
-  ]
-  assert detail["records"][1]["last_submit_error"] == (
-    "Child update was rejected."
-  )
-  assert detail["updated"] == [{
-    "id": record_ids[0],
-    "url": "https://github.com/mobius-os/app-demo/pull/58",
-    "number": 58,
-  }]
 
 
 def test_existing_pr_target_returns_the_authoritative_pr_base_snapshot(monkeypatch):
@@ -13476,6 +11212,7 @@ def test_existing_pr_update_uses_owner_approved_exact_target(
     prior_attempt_phase=None,
     prior_attempt_receipt=None,
     source_preflight=None,
+    before_write=None,
   ):
     calls.append((
       "submit",
@@ -13838,10 +11575,10 @@ def test_existing_pr_successor_preserves_claim_after_unexpected_failure(
   assert "check" in saved["last_submit_error_detail"].lower()
 
 
-def test_existing_pr_successor_rejects_residual_stack_before_public_work(
+def test_existing_pr_update_refuses_a_record_prepared_in_a_retired_stack(
   client, owner_token, monkeypatch,
 ):
-  """Stack detachment is an explicit private preparation, never a runtime rewrite."""
+  """An update carrying ``plan.stack`` is refused before any public work."""
   _write_token(login="octocat")
   app_id, app_token = _app_token(client, owner_token, github_access=True)
   record_id = "existing-pr-successor-stacked"
@@ -13861,6 +11598,7 @@ def test_existing_pr_successor_rejects_residual_stack_before_public_work(
   )
 
   assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "retired_stack"
   stored = json.loads(
     (Path(get_settings().data_dir) / "apps" / str(app_id)
      / "contributions" / f"{record_id}.json").read_text()
@@ -14934,7 +12672,7 @@ _SUCCESSOR_TARGET_BASE_BRANCH = "main"
 _SUCCESSOR_BRANCH = "stack/demo/02-child"
 
 
-def _successor_submission(tmp_path, monkeypatch, *, stack=None):
+def _successor_submission(tmp_path, monkeypatch):
   """One reviewed detached ``pr_update`` successor card whose parent already squash-merged."""
   _write_token(login="octocat", user_id=42)
   repo = tmp_path / "successor-pr"
@@ -14963,8 +12701,6 @@ def _successor_submission(tmp_path, monkeypatch, *, stack=None):
       "base_branch": _SUCCESSOR_TARGET_BASE_BRANCH,
     },
   }
-  if stack is not None:
-    plan["stack"] = stack
   record = {
     "id": "successor-pr",
     "type": "pr",
@@ -15100,7 +12836,7 @@ def test_successor_screenshot_failure_leaves_branch_and_base_untouched(
     )
   monkeypatch.setattr(github_contributions, "_publish_reviewed_screenshots", refuse)
   touched = []
-  for name in ("_push_stack_tip_with_lease", "_retarget_pr_base",
+  for name in ("_push_with_lease", "_retarget_pr_base",
                "_confirm_existing_pr_update"):
     monkeypatch.setattr(
       github_contributions, name,
@@ -15153,7 +12889,7 @@ def test_merged_parent_successor_leases_promoted_child_after_squash_merge(
   record, diff_path = _successor_submission(tmp_path, monkeypatch)
   lease_calls = []
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda repo, **kwargs: lease_calls.append(kwargs),
   )
   retarget_calls = []
@@ -15354,7 +13090,7 @@ def test_merged_parent_successor_resumes_retarget_without_pushing(
 
   record, diff_path = _successor_submission(tmp_path, monkeypatch)
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda *_args, **_kwargs: pytest.fail(
       "a resumed successor at the new head must never push again"
     ),
@@ -15397,7 +13133,7 @@ def test_merged_parent_successor_recovers_a_lost_retarget_response(
 
   record, diff_path = _successor_submission(tmp_path, monkeypatch)
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda *_args, **_kwargs: None,
   )
   edit_attempts = []
@@ -15434,7 +13170,7 @@ def test_merged_parent_successor_fails_when_retarget_is_unconfirmed(
 
   record, diff_path = _successor_submission(tmp_path, monkeypatch)
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda *_args, **_kwargs: None,
   )
   monkeypatch.setattr(
@@ -15476,7 +13212,7 @@ def test_merged_parent_successor_settles_when_already_live(
     ),
   )
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda *_args, **_kwargs: pytest.fail("settle must never push"),
   )
   monkeypatch.setattr(
@@ -15594,7 +13330,7 @@ def test_merged_parent_successor_preserves_witness_when_target_read_raises(
     ),
   )
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda *_args, **_kwargs: pytest.fail("recovery must never push again"),
   )
 
@@ -15629,7 +13365,7 @@ def test_merged_parent_successor_rejects_moved_old_base_before_mutation(
     ),
   )
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda *_args, **_kwargs: pytest.fail("a moved old base must not push"),
   )
   monkeypatch.setattr(
@@ -15656,7 +13392,7 @@ def test_merged_parent_successor_fails_closed_on_unexpected_state(
 
   record, diff_path = _successor_submission(tmp_path, monkeypatch)
   monkeypatch.setattr(
-    "app.github_contributions._push_stack_tip_with_lease",
+    "app.github_contributions._push_with_lease",
     lambda *_args, **_kwargs: pytest.fail("a drifted PR must never push"),
   )
   monkeypatch.setattr(
@@ -15768,11 +13504,6 @@ def test_merged_parent_successor_plan_requires_distinct_branch_and_head():
   }
   with pytest.raises(ContributionSubmitError):
     _merged_parent_successor_plan({"plan": same_base})
-  # Runtime publication never silently detaches or rewrites stack metadata.
-  stacked = plan()["plan"]
-  stacked["stack"] = {"id": "demo", "position": 1, "total": 2}
-  with pytest.raises(ContributionSubmitError):
-    _merged_parent_successor_plan({"plan": stacked})
 
   advanced = plan()["plan"]
   advanced["successor"]["merged_base_sha"] = _SUCCESSOR_MERGED_BASE_SHA
@@ -15888,6 +13619,8 @@ def test_assign_review_passes_selected_person_and_head_to_owner(client, owner_to
     observed.append((repo, number, login, head))
     return {"assigned": True, "login": login, "repo": repo, "number": number}
   monkeypatch.setattr("app.routes.github.contribution_assignments.assign_pull_request", assign)
+  grant_assign_review(app_id, {"repo": "org/repo", "number": 7, "assignee": "teammate",
+                               "expected_head_sha": "current"})
   response = client.post(
     f"/api/github/contributions/{app_id}/assign-review",
     headers={"Authorization": f"Bearer {app_token}"},
@@ -15908,7 +13641,7 @@ def test_assignment_choices_reject_missing_github_capability(client, owner_token
   assert response.status_code == 403
 
 
-def _stack_rows(tmp_name: str, status: str) -> tuple[Path, list[dict]]:
+def _record_rows(tmp_name: str, status: str) -> tuple[Path, list[dict]]:
   repo = Path(get_settings().data_dir) / "contrib" / tmp_name / "repo"
   repo.mkdir(parents=True)
   record = {"id": "layer-1", "status": status, "plan": {"repo_path": str(repo)}}
@@ -15925,62 +13658,12 @@ def _cancel_under_source_lock(repo, operation, worker):
   assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
 
 
-def test_cancelled_stack_submit_holds_source_locks_through_its_preflight(
-  db, monkeypatch,
-):
-  """The preflight checks out branches and writes trees: it ends under the lock."""
-  from app.routes import github as routes
-  from tests.cancel_helpers import BlockedWorker
-
-  repo, rows = _stack_rows("stack-submit-cancel", "submitting")
-  monkeypatch.setattr(routes, "_validate_submit_app", lambda *_args: None)
-  monkeypatch.setattr(routes, "_cleanup_durable_complete_attempt", lambda *a, **k: None)
-  monkeypatch.setattr(routes, "_personal_resume_allowed", lambda *a, **k: None)
-  owner = SimpleNamespace(recovery_record=lambda record: record)
-  monkeypatch.setattr(
-    routes, "_personal_claim_owners", lambda **_kwargs: ({"layer-1": owner}, None),
-  )
-  monkeypatch.setattr(routes, "_claim_stack_records", lambda **_kwargs: rows)
-  monkeypatch.setattr(routes, "_equivalence_source_repo", lambda _record: None)
-  worker = BlockedWorker()
-  monkeypatch.setattr(routes, "_preflight_prepared_stack", worker)
-
-  monkeypatch.setattr(routes, "_assert_confirmed_publication", lambda *a, **k: None)
-  _cancel_under_source_lock(repo, lambda: routes.submit_contribution_stack(
-    None, 1, routes.ContributionStackSubmitRequest(
-      record_ids=["layer-1"], expected_records=[rows[0]["record"]],
-    ), db, None,
-  ), worker)
-
-
-def test_a_cancelled_stack_landing_never_starts_the_landing(db, monkeypatch):
-  """A cancel during the pre-landing proof lands before the public fast-forward."""
-  from app.routes import github as routes
-  from tests.cancel_helpers import BlockedWorker
-
-  repo, rows = _stack_rows("stack-land-cancel", "landing")
-  landed = []
-  monkeypatch.setattr(routes, "_validate_submit_app", lambda *_args: None)
-  monkeypatch.setattr(routes, "_claim_stack_landing", lambda **_kwargs: (rows, "land"))
-  monkeypatch.setattr(routes, "_equivalence_source_repo", lambda _record: None)
-  monkeypatch.setattr(routes, "_land_reviewed_stack", lambda rows: landed.append(rows))
-  worker = BlockedWorker()
-  monkeypatch.setattr(routes, "_assert_pending_equivalence_preflight", worker)
-
-  # The source lock stays held while the proof's thread runs, then the cancel
-  # lands without starting the landing.
-  _cancel_under_source_lock(repo, lambda: routes.land_contribution_stack(
-    None, 1, routes.ContributionStackLandRequest(record_ids=["layer-1"]), db, None,
-  ), worker)
-  assert not landed
-
-
 def test_a_cancelled_submit_publishes_nothing(db, monkeypatch):
   """A cancel during the source proof never goes on to push or open the PR."""
   from app.routes import github as routes
   from tests.cancel_helpers import BlockedWorker
 
-  repo, rows = _stack_rows("submit-cancel", "submitting")
+  repo, rows = _record_rows("submit-cancel", "submitting")
   published = []
   owner = SimpleNamespace(
     recovery_record=lambda record: record, event=lambda *a: None,
@@ -16005,7 +13688,9 @@ def test_a_cancelled_submit_publishes_nothing(db, monkeypatch):
   monkeypatch.setattr(routes, "_assert_confirmed_publication", lambda *a, **k: None)
   body = routes.ContributionSubmitBody(expected_record=rows[0]["record"])
   _cancel_under_source_lock(
-    repo, lambda: routes.submit_contribution(None, 1, "layer-1", body, db, None), worker,
+    repo, lambda: routes.submit_contribution(
+      None, 1, "layer-1", body, db, routes.Principal(owner=db.query(models.Owner).first(), app_id=None),
+    ), worker,
   )
   assert not published
 
@@ -16187,7 +13872,7 @@ def _forbid_publication_work(monkeypatch) -> list[str]:
   """Record any step past the claim; an approval refusal must reach none."""
   calls: list[str] = []
   for name in (
-    "_submit_prepared_pr", "_preflight_prepared_stack",
+    "_submit_prepared_pr",
     "_autopilot_live_target", "_assert_personal_publication_source",
   ):
     monkeypatch.setattr(
@@ -16423,253 +14108,6 @@ def test_submit_rejects_a_confirmation_for_another_record(
   assert _record_bytes(app_id, [record_id]) == before
 
 
-def _prepared_new_stack(app_id: int, stack_id: str) -> tuple[list[str], list[dict]]:
-  record_ids = [f"{stack_id}-01", f"{stack_id}-02"]
-  parent_head = "a" * 40
-  specs = [
-    (record_ids[0], 1, "main", "", "b" * 40, parent_head, "01-parent"),
-    (
-      record_ids[1], 2, f"stack/{stack_id}/01-parent", record_ids[0],
-      parent_head, "c" * 40, "02-child",
-    ),
-  ]
-  records = []
-  for record_id, position, base_branch, parent_id, base_sha, head_sha, suffix in specs:
-    repo = Path(get_settings().data_dir) / "contrib" / record_id / "repo"
-    (repo / ".git").mkdir(parents=True, exist_ok=True)
-    diff_text = f"diff --git a/{suffix} b/{suffix}\n+reviewed\n"
-    record = {
-      "id": record_id,
-      "type": "pr",
-      "repo": "mobius-os/mobius",
-      "status": "prepared",
-      "title": f"Layer {position}",
-      "branch": f"stack/{stack_id}/{suffix}",
-      "plan": {
-        "action": "pr",
-        "repo": "mobius-os/mobius",
-        "title": f"Layer {position}",
-        "body_draft": f"Reviewed layer {position}.",
-        "branch": f"stack/{stack_id}/{suffix}",
-        "repo_path": str(repo),
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "diff_sha256": hashlib.sha256(diff_text.encode()).hexdigest(),
-        "stack": {
-          "id": stack_id,
-          "position": position,
-          "total": 2,
-          "parent_record_id": parent_id,
-          "base_branch": base_branch,
-        },
-      },
-      "quality_review": _all_clear_review(head_sha),
-    }
-    _write_contribution(app_id, record_id, record, diff_text)
-    records.append(record)
-  return record_ids, records
-
-
-def test_submit_stack_refuses_a_changed_later_layer_without_partial_write(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_new_stack(app_id, "frozen-later")
-  confirmed = [_frozen(record) for record in records]
-
-  def change_child_text(record):
-    record["plan"]["body_draft"] = "A child description the owner never saw."
-
-  _rewrite_record(app_id, record_ids[1], change_child_text)
-  before = _record_bytes(app_id, record_ids)
-  calls = _forbid_publication_work(monkeypatch)
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={
-      "record_ids": record_ids, "publication_stage": "ready",
-      "expected_records": confirmed,
-    },
-  )
-
-  detail = _assert_approval_changed(
-    response, changed=[record_ids[1]], not_attempted=True,
-  )
-  assert [record["id"] for record in detail["records"]] == record_ids
-  assert calls == []
-  assert _record_bytes(app_id, record_ids) == before
-  assert _attempt_paths_exist(app_id, record_ids) == [False, False]
-
-
-def test_submit_stack_refuses_relinked_parent_with_unchanged_heads(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  stack_id = "frozen-relink"
-  record_ids, records = _prepared_new_stack(app_id, stack_id)
-  confirmed = [_frozen(record) for record in records]
-  renamed = f"stack/{stack_id}/01-renamed-parent"
-
-  def rename_parent(record):
-    record["branch"] = record["plan"]["branch"] = renamed
-
-  def follow_parent(record):
-    record["plan"]["stack"]["base_branch"] = renamed
-
-  # The chain stays structurally valid and every reviewed head is unchanged.
-  _rewrite_record(app_id, record_ids[0], rename_parent)
-  _rewrite_record(app_id, record_ids[1], follow_parent)
-  before = _record_bytes(app_id, record_ids)
-  calls = _forbid_publication_work(monkeypatch)
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "expected_records": confirmed},
-  )
-
-  _assert_approval_changed(response, changed=record_ids, not_attempted=True)
-  assert calls == []
-  assert _record_bytes(app_id, record_ids) == before
-  assert _attempt_paths_exist(app_id, record_ids) == [False, False]
-
-
-def test_submit_stack_claim_rechecks_every_layer_before_its_first_write(
-  client, owner_token, monkeypatch,
-):
-  """A writer racing past the read-only check still cannot get a parent claimed."""
-  _write_token(login="octocat")
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_new_stack(app_id, "frozen-race")
-  confirmed = [_frozen(record) for record in records]
-  parent_before = _record_bytes(app_id, record_ids[:1])
-  original_cleanup = github_routes._cleanup_durable_complete_attempt
-  raced = []
-
-  def cleanup_then_race(path, *, app_id, record_id):
-    if not raced:
-      raced.append(record_id)
-      _rewrite_record(
-        app_id, record_ids[1],
-        lambda record: record["plan"].update({"title": "Raced title"}),
-      )
-    return original_cleanup(path, app_id=app_id, record_id=record_id)
-
-  monkeypatch.setattr(
-    github_routes, "_cleanup_durable_complete_attempt", cleanup_then_race,
-  )
-  calls = _forbid_publication_work(monkeypatch)
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "expected_records": confirmed},
-  )
-
-  assert raced == [record_ids[0]]
-  _assert_approval_changed(response, changed=[record_ids[1]], not_attempted=True)
-  assert calls == []
-  assert _record_bytes(app_id, record_ids[:1]) == parent_before
-  assert _attempt_paths_exist(app_id, record_ids) == [False, False]
-
-
-def test_submit_stack_requires_one_confirmed_record_per_requested_layer(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_new_stack(app_id, "frozen-incomplete")
-  before = _record_bytes(app_id, record_ids)
-  calls = _forbid_publication_work(monkeypatch)
-
-  for expected in (
-    [_frozen(records[0])],
-    [_frozen(records[0]), _frozen(records[0])],
-  ):
-    response = post_confirmed(client,
-      f"/api/github/contributions/{app_id}/submit-stack",
-      headers={"Authorization": f"Bearer {app_token}"},
-      json={"record_ids": record_ids, "expected_records": expected},
-    )
-    assert response.status_code == 400, response.text
-
-  oversized = [f"frozen-oversized-{index}" for index in range(13)]
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={
-      "record_ids": oversized,
-      "expected_records": [{"id": record_id} for record_id in oversized],
-    },
-  )
-  assert response.status_code == 400, response.text
-  assert calls == []
-  assert _record_bytes(app_id, record_ids) == before
-
-
-def test_submit_stack_publishes_matching_confirmed_chain(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  _allow_synthetic_source_provenance(monkeypatch)
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_new_stack(app_id, "frozen-match")
-  confirmed = [_frozen(record) for record in records]
-  monkeypatch.setattr(
-    github_routes, "_preflight_prepared_stack", lambda _rows, **_kwargs: None,
-  )
-  sent = []
-
-  def submit(record, _diff, *, direct_base_branch=None, **_kwargs):
-    sent.append(record["id"])
-    number = 80 + len(sent)
-    return (
-      f"https://github.com/mobius-os/mobius/pull/{number}", number,
-      {"last_submit_base_branch": direct_base_branch},
-    )
-
-  monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/submit-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "expected_records": confirmed},
-  )
-
-  assert response.status_code == 200, response.text
-  assert sent == record_ids
-
-
-def test_update_stack_refuses_a_changed_child_target_before_any_claim(
-  client, owner_token, monkeypatch,
-):
-  _write_token(login="octocat")
-  app_id, app_token = _app_token(client, owner_token, github_access=True)
-  record_ids, records = _prepared_existing_pr_update_stack(app_id)
-  confirmed = [_frozen(record) for record in records]
-
-  def retarget(record):
-    record["number"] = 60
-    record["url"] = "https://github.com/mobius-os/app-demo/pull/60"
-
-  _rewrite_record(app_id, record_ids[1], retarget)
-  before = _record_bytes(app_id, record_ids)
-  calls = _forbid_publication_work(monkeypatch)
-
-  response = post_confirmed(client,
-    f"/api/github/contributions/{app_id}/update-stack",
-    headers={"Authorization": f"Bearer {app_token}"},
-    json={"record_ids": record_ids, "expected_records": confirmed},
-  )
-
-  _assert_approval_changed(response, changed=[record_ids[1]], not_attempted=True)
-  assert calls == []
-  assert _record_bytes(app_id, record_ids) == before
-  assert _attempt_paths_exist(app_id, record_ids) == [False, False]
-
-
 def _submitting_with_ambiguous_receipt(app_id: int, record_id: str) -> tuple[dict, dict]:
   """A claimed publication whose earlier public outcome is still unknown."""
   head = "a" * 40
@@ -16832,21 +14270,19 @@ def test_single_claim_rechecks_the_confirmed_proposal_before_writing(
 
 
 @pytest.mark.parametrize("state,named", [
-  ("prepared", True), ("open", False), ("stacked", False),
+  ("prepared", True), ("open", False),
 ])
 def test_direct_submit_of_a_pr_update_names_the_route_only_when_it_works(
   client, owner_token, state, named,
 ):
-  """Update PR takes a prepared, unstacked update; other states get no hint."""
+  """Update PR takes a prepared update; other states get no hint."""
   app_id, _ = _app_token(client, owner_token, github_access=True)
   record_id = f"submit-pr-update-{state}"
   _prepared_standalone_pr(app_id, record_id)
 
   def as_update(record):
     record["plan"]["action"] = "pr_update"
-    if state == "stacked":
-      record["plan"]["stack"] = {"id": "chain", "position": 1}
-    elif state == "open":
+    if state == "open":
       record["status"] = "open"
 
   _rewrite_record(app_id, record_id, as_update)
@@ -16945,7 +14381,6 @@ def test_review_status_asks_to_reconnect_for_an_unusable_github_identity(
   app_id, _app_token_value = _app_token(client, owner_token, github_access=True)
   _repo, record, _diff = _prepared_real_review(app_id, "reconnect-source")
   _, diff_path = github_routes._record_paths(app_id, record["id"])
-  record["plan"]["stack"] = {"position": 1}
   verdict = github_routes._inspect_prepared_review(
     record, diff_path, {"login": "octocat", "user_id": "not-a-number"},
   )
@@ -16961,16 +14396,17 @@ def _connected_state(login: str, user_id: int) -> dict:
   }
 
 
-def test_review_status_names_a_stack_commit_identity_mismatch(client, owner_token):
+def test_review_status_names_a_direct_commit_identity_mismatch(client, owner_token):
   _write_token(login="octocat", user_id=42)
   app_id, _app_token_value = _app_token(client, owner_token, github_access=True)
   _repo, record, _diff = _prepared_real_review(app_id, "identity-source")
   _, diff_path = github_routes._record_paths(app_id, record["id"])
-  record["plan"]["stack"] = {"position": 1}
   # The staged commits are octocat's; the connected account is now hubot.
-  verdict = github_routes._inspect_prepared_review(
-    record, diff_path, _connected_state("hubot", 7),
+  state = _connected_state("hubot", 7)
+  direct = github_routes._ReviewDestination(
+    binding=github_routes._review_destination_binding(record, state), direct=True,
   )
+  verdict = github_routes._inspect_prepared_review(record, diff_path, state, direct)
   assert verdict == {
     "id": "identity-source", "state": "needs_refresh",
     "code": "commit_identity_mismatch",
@@ -17067,14 +14503,13 @@ def test_avatar_stops_reading_an_oversize_image_at_the_cap(
   assert sent <= 512 * 1024 + 64 * 1024
 
 
-def test_review_status_accepts_a_stack_commit_with_the_connected_identity(
+def test_review_status_accepts_a_direct_commit_with_the_connected_identity(
   client, owner_token,
 ):
   _write_token(login="octocat", user_id=42)
   app_id, _app_token_value = _app_token(client, owner_token, github_access=True)
   _repo, record, _diff = _prepared_real_review(app_id, "identity-match")
   _, diff_path = github_routes._record_paths(app_id, record["id"])
-  record["plan"]["stack"] = {"position": 1}
   verdict = github_routes._inspect_prepared_review(
     record, diff_path, _connected_state("octocat", 42),
   )

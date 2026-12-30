@@ -105,7 +105,7 @@ class TurnCallbacks:
   user_prompt_submit: Callable
   before_card: Callable
   before_platform_write: Callable
-  before_app_tool: Callable
+  before_movable_tool: Callable
   after_tool: Callable
   after_card_failure: Callable
   precompact: Callable
@@ -183,12 +183,12 @@ class HookRouter:
       }}
     return await turn.before_platform_write(hook_input, tool_use_id, context)
 
-  async def before_app_tool(self, hook_input, tool_use_id, context):
+  async def before_movable_tool(self, hook_input, tool_use_id, context):
     turn = self._turn
     if turn is None:
-      self._idle("an app tool check")
+      self._idle(f"tool {hook_input.get('tool_name')}")
       return {"continue_": True}
-    return await turn.before_app_tool(hook_input, tool_use_id, context)
+    return await turn.before_movable_tool(hook_input, tool_use_id, context)
 
   async def after_tool(self, hook_input, tool_use_id, context):
     turn = self._turn

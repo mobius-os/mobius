@@ -10,8 +10,12 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SHIM = pathToFileURL(pathResolve(__dirname, 'react-hook-shim.mjs')).href
+const BOUNDED_ASSERT = new URL('../../../../lib/__tests__/boundedAssert.mjs', import.meta.url).href
 
 export async function resolve(specifier, context, nextResolve) {
+  if (specifier === 'node:assert/strict' && context.parentURL !== BOUNDED_ASSERT) {
+    return { url: BOUNDED_ASSERT, shortCircuit: true, format: 'module' }
+  }
   if (specifier === 'react') {
     return { url: SHIM, shortCircuit: true, format: 'module' }
   }

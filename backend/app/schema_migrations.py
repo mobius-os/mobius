@@ -226,6 +226,39 @@ def _add_chat_share_member_pass(eng) -> None:
     ))
 
 
+def _end_shares_of_left_projects(eng) -> None:
+  """Everyone had left these projects before leaving ended the owner's shares
+  (``project_guest_chats.end_owner_sharing``). A chat shared after the last
+  person left was meant for whoever comes next."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if not {"project_shared_chats", "project_members", "chats"} <= set(sa_inspect(eng).get_table_names()):
+    return
+  people = "FROM project_members AS m WHERE m.project_id = c.project_id"
+  with eng.begin() as conn:
+    conn.execute(text(
+      "DELETE FROM project_shared_chats WHERE chat_id IN ("
+      "SELECT c.id FROM chats AS c JOIN project_shared_chats AS s ON s.chat_id = c.id "
+      f"WHERE NOT EXISTS (SELECT 1 {people} AND m.revoked_at IS NULL) "
+      f"AND s.shared_at <= (SELECT max(m.revoked_at) {people}))"
+    ))
+
+
+def _add_received_chat_last_wrote(eng) -> None:
+  """Know when the owner last wrote in a chat someone shared with her.
+
+  ``received_chat_invites`` is a new table ``create_all`` makes; only an
+  install that received a chat before has it without this column."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "received_chat_invites" not in set(inspector.get_table_names()):
+    return
+  if "last_wrote_at" not in {c["name"] for c in inspector.get_columns("received_chat_invites")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE received_chat_invites ADD COLUMN last_wrote_at DATETIME"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -236,6 +269,8 @@ _SCHEMA_MIGRATIONS = (
   ("0145_chat_embed_guest_member", _add_chat_embed_guest_member),
   ("0146_chat_run_started_by_guests", _add_chat_run_started_by_guests),
   ("0148_chat_share_member_pass", _add_chat_share_member_pass),
+  ("0148_end_shares_of_left_projects", _end_shares_of_left_projects),
+  ("0151_received_chat_last_wrote", _add_received_chat_last_wrote),
 )
 
 

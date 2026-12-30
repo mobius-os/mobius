@@ -36,7 +36,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, app_contributions, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  app_consent, app_contributions, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
   project_drawer, project_git, project_history, project_search, providers, questions, settled, workspace_files,
@@ -1387,8 +1387,15 @@ def _declared_source_project(db: Session, app: models.App) -> models.Project | N
   that names no live Project here (another instance, a deleted Project) is
   ignored and the app imports as ordinary app source.
   """
-  project_id = app_project_chats.declared_source_project_id(app)
-  if project_id is None:
+  locator = Path(app.source_dir) / "mobius.json"
+  if locator.is_symlink() or not locator.is_file():
+    return None
+  try:
+    manifest = json.loads(locator.read_text(encoding="utf-8"))
+  except (OSError, UnicodeError, json.JSONDecodeError):
+    return None
+  project_id = manifest.get("source_project") if isinstance(manifest, dict) else None
+  if not isinstance(project_id, str) or not project_id:
     return None
   project = db.get(models.Project, project_id)
   return project if project is not None and project.deleted_at is None else None
@@ -1889,11 +1896,8 @@ def _import_project_source(body: ProjectImport, db: Session):
       # Source pre-existed this operation and is never ours to clean up.
       raise
     db.refresh(project)
-    if body.kind == "app":
-      # The chats that already worked on this app belong with its Project.
-      if app_project_chats.file_app_chats(db, project, source_app):
-        db.commit()
-      return _project_response(project, _live_project_chat_rows(db, project.id))
+    # No chat moves in by itself, not even one that built this app: only the
+    # owner files a chat in a project (``link_project_chat``).
     return _project_response(project)
 
 
@@ -2447,8 +2451,8 @@ def _link_members(db: Session, project_id: str) -> list[models.ProjectMember]:
 def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
   """Recover a deleted project without the access it gave by link (the
   owner's choice, ``recover_project``): each link member is removed, as
-  ``end_project_membership`` would, and each unused invitation that is, or
-  may be, a link is revoked.
+  ``end_project_membership`` would (the owner's shares end with the last of
+  them), and each unused invitation that is, or may be, a link is revoked.
   Staged in the caller's transaction, so no link session is valid again for
   a moment. Returns the ids of the removed members' private chats, which
   nobody can reach any more: they stay deleted, already stopped by the
@@ -2458,6 +2462,10 @@ def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
   for member in members:
     member.revoked_at = ended_at
     member.token_epoch += 1
+  db.flush()
+  from app import project_agent_access, project_guest_chats
+  if members and not project_agent_access.is_shared(db, project_id):
+    project_guest_chats.end_owner_sharing(db, project_id)
   _open_link_invites(db, project_id).update(
     {models.ProjectInvite.revoked_at: ended_at}, synchronize_session=False,
   )
@@ -2544,7 +2552,8 @@ def end_project_membership(
   other way in their @handle has (a second membership, an invitation not used
   yet), or they left (``project_member_access``), which ends only this one:
   a leave can arrive long after they left, and the owner may have invited them
-  again since. False when it had already ended meanwhile, by another tab, the
+  again since. With the last person gone, the chats the owner shared are
+  private again, so whoever joins later is not shown them. False when it had already ended meanwhile, by another tab, the
   other of the two or their coming back: that one ended it, and said so. From
   a synchronous route."""
   places = {str(member.id)}
@@ -2553,6 +2562,9 @@ def end_project_membership(
     withdraw_handle_invites(db, project_id, f"@{member.handle}")
   ended = stage_end_places(db, places)
   _revoke_member_links(db, str(member.id))
+  from app import project_agent_access, project_guest_chats
+  if ended and not project_agent_access.is_shared(db, project_id):
+    project_guest_chats.end_owner_sharing(db, project_id)
   db.commit()
   db.refresh(member)
   if not ended:
@@ -2580,7 +2592,7 @@ def places_ended(project_id: str, places: set[str]) -> None:
   # do their co-editing connections, told directly.
   from app import project_feed
   project_feed.wake(project_id)
-  project_feed.touch(project_id, "members")
+  project_feed.touch(project_id, "members", "chats")
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
@@ -2916,9 +2928,8 @@ async def unlink_project_chat(
   """Take one of the owner's chats out of this project; the chat is kept.
 
   It returns to her ordinary chats, its next turn runs without the project,
-  and deleting the project no longer deletes it. A chat filed by
-  ``app_project_chats`` is never filed again. A member's own chat is theirs,
-  so to the owner it is not in the project. A turn in progress keeps the
+  and deleting the project no longer deletes it. A member's own chat is
+  theirs, so to the owner it is not in the project. A turn in progress keeps the
   project it started with, so a running chat is refused until it stops. A
   shared (confined) project keeps all its chats.
   """
@@ -3250,7 +3261,7 @@ async def recover_project(
           db.commit()
     if link_access == "end":
       from app import project_feed
-      project_feed.touch(str(project.id), "members")
+      project_feed.touch(str(project.id), "members", "chats")
     # Repeat these idempotent post-commit steps for a completed receipt. The
     # first request may have committed the database transaction and then lost
     # its response before the in-memory registry or live shell converged.
@@ -3926,7 +3937,8 @@ def get_project_notes(
   owner's to see only: one may have been left out for being private."""
   from app import project_facts, project_filing, project_knowledge
   project = _project_for(db, project_id, principal, "viewer")
-  waiting = project_facts.waiting(db, project.id)
+  member = None if principal.is_owner else db.get(models.ProjectMember, principal.member_id)
+  waiting = project_facts.waiting(db, project.id, member)
   return {
     **project_knowledge.notes_view(project_knowledge.read(
       Path(get_settings().data_dir), project, _project_root(project),

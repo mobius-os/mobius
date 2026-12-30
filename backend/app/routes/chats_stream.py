@@ -58,6 +58,7 @@ from app.delegations import (
 )
 from app.chat_steering import (
   has_live_steerable_turn,
+  join_running_turn,
   steer_into_active_turn,
 )
 from app.chat_visibility import coerce_agent_settings
@@ -77,7 +78,7 @@ from app.goal_commands import goal_clear_requested
 from app import connector_confirmations
 from app.owner_input import publish_owner_input_changed
 from app.upload_lifecycle import (
-  UPLOADED_BY, attachment_names, guest_attachments, is_draft, sweep_expired_uploads, upload_file,
+  UPLOADED_BY, attachment_names, file_unavailable, guest_attachments, is_draft, sweep_expired_uploads, upload_file,
 )
 from app.deps import (
   Principal, get_chat_view_principal,
@@ -660,10 +661,7 @@ def _canonical_question_attachments(
     label = name if isinstance(name, str) and name else "An attached file"
     entry = uploads.get(name) if isinstance(name, str) and name else None
     if not entry or upload_file(chat.id, name) is None:
-      raise HTTPException(
-        status_code=409,
-        detail=f"{label} is no longer available. Remove it and attach it again.",
-      )
+      raise file_unavailable(name)
     question = attachment.get(tag)
     if ((question is not None or request_ids is not None)
         and (not isinstance(question, str) or question not in asked)):
@@ -768,6 +766,7 @@ def _answer_delivered_response(chat_id: str) -> JSONResponse:
 
 
 def _queued_response(
+  chat_id: str,
   new_msg: dict,
   position: int,
   pending_revision: int,
@@ -790,6 +789,9 @@ def _queued_response(
     # The queue revision this acknowledgement was read at: the client ignores
     # any queue list older than it, which would not yet contain this row.
     "pending_revision": pending_revision,
+    # Whether a turn runs: a send from an idle view that only joined the queue
+    # (behind a provider-limit pause, say) has nothing to stream.
+    "running": is_chat_running(chat_id),
   }
   if started:
     payload["started"] = True
@@ -849,7 +851,7 @@ def _duplicate_send_response(
           "status": "rejected", "message": row, "running": is_chat_running(chat_id),
         })
       if is_chat_running(chat_id):
-        return _queued_response(row, position, chat.pending_revision)
+        return _queued_response(chat_id, row, position, chat.pending_revision)
       # Preserve the existing stale-queue self-heal: the normal queue branch
       # will idempotently find this cid via AppendPending, then promote the
       # idle queue into exactly one run. A preflight acknowledgement here
@@ -1728,7 +1730,7 @@ async def _send_message_locked(
     )
     db.expire(chat)
     return _queued_response(
-      new_msg, len(chat.pending_messages or []), chat.pending_revision,
+      chat_id, new_msg, len(chat.pending_messages or []), chat.pending_revision,
     )
 
   # Queue path: agent is running OR stale pending exists from a
@@ -1870,7 +1872,7 @@ async def _send_message_locked(
         )
       except ValueError:
         position = len(remaining)
-      return _queued_response(reserved, position, chat.pending_revision)
+      return _queued_response(chat_id, reserved, position, chat.pending_revision)
     if body.force_steer:
       return _not_steered_response(chat_id)
 
@@ -1947,7 +1949,7 @@ async def _send_message_locked(
         payload["message"] = started_message
       return JSONResponse(status_code=202, content=payload)
     return _queued_response(
-      new_msg,
+      chat_id, new_msg,
       position,
       chat.pending_revision,
       started=started_message is not None,
@@ -1969,7 +1971,7 @@ async def _send_message_locked(
       author=chat_authors.author_for(db, principal, chat_id),
     )
     return _queued_response(
-      new_msg, len(chat.pending_messages), chat.pending_revision,
+      chat_id, new_msg, len(chat.pending_messages), chat.pending_revision,
     )
 
   # From here until spawn_chat_turn, any exception must discard the
@@ -2069,7 +2071,7 @@ async def _send_message_locked(
           position = [cid_of(row) for row in pending].index(cid_of(existing)) + 1
         except ValueError:
           position = len(pending)
-        return _queued_response(existing, position, result["pending_revision"])
+        return _queued_response(chat_id, existing, position, result["pending_revision"])
       return JSONResponse(
         status_code=200,
         content={
@@ -2171,7 +2173,8 @@ async def answer_owner_requests(
 
   The answers and the one hidden continuation that carries them to the agent
   commit together (`AppendPending.owner_answers`); the continuation starts a
-  turn now, or waits behind the running one. Refused whole, with nothing
+  turn now, or joins the running one (`join_running_turn`), else waits for its
+  end. Refused whole, with nothing
   written, when any item names a request no longer offered at that revision.
   Any participant that can read the chat may answer a question; only the
   owner settles an approval or a restart. A retry with the same ``cid`` is
@@ -2184,8 +2187,12 @@ async def answer_owner_requests(
   restore = principal.scope == "owner" and owner
   chat = get_active_chat_for_principal(db, chat_id, principal)
   was_archived = bool(restore and chat.archived_at)
-  if body.attachments and not owner:
-    # As on a card: another participant answers, but attaches nothing.
+  if body.attachments and is_chat_guest(principal):
+    # A shared chat's guest attaches files they uploaded here themselves, as
+    # in a message; naming anyone else's is refused.
+    guest_attachments(chat, body.attachments, principal.chat_guest)
+  elif body.attachments and not owner:
+    # As on a card: any other participant answers, but attaches nothing.
     raise HTTPException(status_code=409, detail={
       "code": "answer_invalid", "message": "Only the owner attaches files to an answer.",
     })
@@ -2226,7 +2233,11 @@ async def answer_owner_requests(
       except Exception as exc:
         raise _message_persist_unavailable(exc, chat_id=chat_id) from exc
       started = None
-      if not result.get("duplicate") and not is_chat_running(chat_id):
+      if not result.get("duplicate") and is_chat_running(chat_id):
+        # The running turn takes it as it takes a message sent straight to it.
+        db.expire(chat)
+        await join_running_turn(db, chat)
+      elif not result.get("duplicate"):
         try:
           started = await start_queued_owner_continuation(chat_id, db)
         except chat_queue.PendingAdmissionBlocksPromotion:

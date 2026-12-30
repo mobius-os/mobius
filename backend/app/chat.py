@@ -231,6 +231,16 @@ _clear_after_terminal_broadcast: dict[str, ChatBroadcast | None] = {}
 # reconcile after a restart, the wedged-run sweep otherwise.
 draining = False
 
+# Chats whose turn was still starting when the drain began, or tried to start
+# during it (`_fence_starting_turn`). The process ends with the drain, so
+# only a Stop takes a chat out of this set.
+_fenced_for_restart: set[str] = set()
+
+# Chats a Stop is ending right now. A turn with no attached provider leaves no
+# other sign of its Stop until its run closes, and the drain must not stamp it
+# to continue in between.
+_stops_in_progress: set[str] = set()
+
 
 @dataclass(frozen=True)
 class _ParkHandoff:
@@ -2200,6 +2210,10 @@ async def drain_all_for_restart(
   next boot, startup can safely auto-resume a turn even when its stop timed out
   or its terminal snapshot failed.
 
+  A turn admitted but not yet attached to its provider has nothing to
+  interrupt: it is fenced off from starting (``_fence_starting_turn``) and
+  stamped like the others, and the next boot continues it.
+
   Then, for each live turn:
 
     - publishes a one-line "paused for a platform update" note through the
@@ -2259,6 +2273,21 @@ async def drain_all_for_restart(
     label="drain-for-restart",
     stopped_runs=stopped_runs,
   )
+  if _fenced_for_restart or registry.starting_chat_ids():
+    # A turn reserved just before the drain, or promoted by a turn that ended
+    # during it, may have committed its run only after the first stamp. Its
+    # input is saved, so it must continue too.
+    try:
+      known = {item["run_token"] for item in restart_runs}
+      restart_runs.extend(
+        item for item in await prepare_restart_intents(restart_nonce)
+        if item["run_token"] not in known
+      )
+    except Exception:
+      log.warning(
+        "drain-for-restart could not stamp turns that were still starting",
+        exc_info=True,
+      )
   # Turns that finished just before the restart may still be closing their
   # Claude process, which flushes the session the resumed chat will need, and
   # processes kept for a chat's next turn close the same way. Bounded by what
@@ -2295,6 +2324,18 @@ async def drain_all_for_restart(
   return restart_runs
 
 
+def _fence_starting_turn(chat_id: str) -> None:
+  """Keep a turn whose provider has not attached from starting work now.
+
+  The drain can only interrupt an attached provider. A turn still starting
+  would attach behind it, work until the process is killed, and possibly
+  record that kill as its own failure. Superseding its generation makes it bow
+  out and leave the exact run open, for the next boot to continue.
+  """
+  bump_run_generation(chat_id)
+  _fenced_for_restart.add(chat_id)
+
+
 async def prepare_restart_intents(
   restart_nonce: str,
 ) -> list[dict[str, str]]:
@@ -2311,6 +2352,10 @@ async def prepare_restart_intents(
   candidates: list[dict[str, str]] = []
   for chat_id in sorted(registry.all_alive_chat_ids()):
     if not registry.get_handles(chat_id):
+      # No provider has attached, so nothing here names the run. The writer
+      # binds the chat's own running row, unless a Stop is closing it.
+      if chat_id not in _stops_in_progress:
+        _fence_starting_turn(chat_id)
       continue
     if (
       _clear_after_terminal_generation.get(chat_id)
@@ -2330,12 +2375,13 @@ async def prepare_restart_intents(
       })
   from app.restart_ledger import authorized_restart_nonce
   previous_restart_nonce = authorized_restart_nonce() or ""
-  if not candidates and not previous_restart_nonce:
+  if not (candidates or _fenced_for_restart or previous_restart_nonce):
     return []
   prepared = await _await_ack(get_writer().submit(
     PrepareRestartIntents(
       restart_nonce=restart_nonce,
       runs=candidates,
+      starting_chat_ids=sorted(_fenced_for_restart),
       previous_restart_nonce=previous_restart_nonce,
     )
   ))
@@ -2409,10 +2455,11 @@ def _claim_limit_auto_resume_slot(now: float | None = None) -> bool:
 async def _limit_usage_reading(provider_id: str) -> dict:
   """Read the provider's usage; a failure is a reading that proves nothing."""
   from app import provider_usage
+  data_dir = get_settings().data_dir
+  # A longer-held reading could delay a retry whose allowance is already back.
+  provider_usage.provider_usage_due(provider_id, data_dir)
   try:
-    return await provider_usage.read_provider_usage(
-      provider_id, get_settings().data_dir,
-    )
+    return await provider_usage.read_provider_usage(provider_id, data_dir)
   except Exception:
     _get_logger().warning(
       "limit-park usage probe failed provider=%s", provider_id, exc_info=True,
@@ -3597,6 +3644,10 @@ async def _admit_provider_execution(
   """
   if _run_generation_superseded(chat_id, run_gen):
     return False
+  if draining:
+    # Reserved before the drain, but only now ready for its provider.
+    _fence_starting_turn(chat_id)
+    return False
   try:
     await _await_ack(get_writer().submit(AdmitProviderExecution(
       chat_id=chat_id,
@@ -4229,6 +4280,18 @@ class ChatStopOutcome(NamedTuple):
 
 
 async def _stop_chat_for_locked(
+  chat_id: str, db: Session = None, **options,
+) -> ChatStopOutcome:
+  """Stop one chat (`_stop_locked_chat`), keeping a restart drain off it."""
+  _stops_in_progress.add(chat_id)
+  _fenced_for_restart.discard(chat_id)
+  try:
+    return await _stop_locked_chat(chat_id, db=db, **options)
+  finally:
+    _stops_in_progress.discard(chat_id)
+
+
+async def _stop_locked_chat(
   chat_id: str, db: Session = None, *,
   preserve_pending: bool = False,
   actor: str | None = None, actor_id: str | None = None,

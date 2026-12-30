@@ -158,6 +158,9 @@ function sanitizeTab(raw) {
   if (raw.kind === 'artifact') {
     return tabModel.parseArtifactTabId(raw.id) ? tabModel.makeTab('artifact', raw.id) : null
   }
+  if (raw.kind === 'remote-chat') {
+    return tabModel.parseRemoteChatTabId(raw.id) ? tabModel.makeTab('remote-chat', raw.id) : null
+  }
   // An app's source is a tab; a project is a place of its own (openProject).
   if (raw.kind === 'project') {
     return parseAppSourceProjectId(raw.id) ? tabModel.projectTab(raw.id) : null
@@ -713,6 +716,7 @@ function contentRouteForTab(tab, paneId) {
     ...route, view: 'artifact', artifactRef: tab.id,
     projectId: tabModel.parseArtifactTabId(tab.id)?.projectId ?? null,
   }
+  if (tab.kind === 'remote-chat') return { ...route, view: 'remote-chat', projectId: null, remoteChatRef: tab.id }
   if (tab.kind === 'projects') return { ...route, view: 'projects', projectId: null }
   const { view, opts } = tabModel.tabNavTarget(tab)
   return { ...route, view, ...opts }
@@ -783,6 +787,7 @@ function routeItemKey(route) {
   if (route.view === 'project' && route.projectId != null) return `project:${route.projectId}`
   if (route.view === 'file' && route.filePath != null) return `file:${route.filePath}`
   if (route.view === 'artifact' && route.artifactRef != null) return `artifact:${route.artifactRef}`
+  if (route.view === 'remote-chat' && route.remoteChatRef != null) return `remote-chat:${route.remoteChatRef}`
   if (route.view === 'canvas' && route.appId != null) return `app:${route.appId}`
   if (route.view === 'chat' && !route.homeSeed && route.chatId != null) return `chat:${route.chatId}`
   return null

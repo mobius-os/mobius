@@ -34,3 +34,13 @@ test('customization is a known section focused on the overview, where the edit-m
     page: null, anchor: 'customization',
   })
 })
+
+test('devices and shared-mobius open their own pages, from any provider page', async () => {
+  const { settingsSectionOrNull, settingsDeepLink } = await import('../../lib/settingsSections.js')
+  for (const section of ['devices', 'shared-mobius']) {
+    assert.equal(settingsSectionOrNull(section), section)
+    assert.equal(settingsDeepLink(section), `/shell/?settings=${section}`)
+    assert.deepEqual(settingsFocusDestination({ section }, 'codex'), { page: section, anchor: null })
+    assert.deepEqual(settingsFocusDestination({ section }, null), { page: section, anchor: null })
+  }
+})

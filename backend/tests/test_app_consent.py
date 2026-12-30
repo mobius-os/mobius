@@ -1090,6 +1090,15 @@ def test_every_catalog_limit_key_reads_in_plain_words():
     "Use a device camera while this app is visible for up to 60 seconds per "
     "request. Limits: up to 128 MiB."
   )
+  for duration, words in (
+    (8_000, "8 seconds"), (300_000, "5 minutes"), (4 * 60 * 60_000, "4 hours"),
+    (122 * 60_000, "122 minutes"), (7_379_000, "7379 seconds"),
+    (30_001, "30.001 seconds"), (4 * 60 * 60_000 - 1, "14399.999 seconds"),
+  ):
+    assert app_consent._runtime_text("media.microphone.capture", {
+      "description": "Use the device microphone while this app is visible.",
+      "limits": {"max_duration_ms": duration},
+    }) == f"Use the device microphone while this app is visible for up to {words} per request."
 
 
 def test_rewording_never_changes_what_an_accepted_answer_covers():

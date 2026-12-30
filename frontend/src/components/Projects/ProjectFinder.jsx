@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
-import DOMPurify from 'dompurify'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
@@ -69,7 +68,7 @@ import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
 import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
-import { highlightCode } from '../ChatView/markdown/highlight.js'
+import { fileLanguage, highlightFileText } from '../ChatView/markdown/fileHighlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
 import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
@@ -91,13 +90,6 @@ const AFTER_SAVE_MS = 2_500
 // Highlighting/rendering the whole of a very large file janks the tab; window it
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
-
-const HLJS_LANG = {
-  js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
-  ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash',
-  yml: 'yaml', jsonl: 'json', ndjson: 'json', ipynb: 'json', html: 'xml', htm: 'xml', svg: 'xml', json: 'json', css: 'css',
-  sql: 'sql',
-}
 
 // Matches the `project-finder (min-width: 680px)` container query that shows
 // the side pane beside the file list.
@@ -1198,10 +1190,8 @@ export default function ProjectFinder({
     if (fileKind !== 'text' || editing || !codeLike || !content) return
     let active = true
     const slice = windowedCode(content, WINDOW_CHARS).text
-    const lang = HLJS_LANG[extensionOf(selected)]
-    // highlight.js already escapes the code text; DOMPurify is defense-in-depth
-    // before dangerouslySetInnerHTML (same posture as the markdown CodeBlock).
-    highlightCode(slice, lang).then(html => { if (active && html) setHighlighted(DOMPurify.sanitize(html)) })
+    // Escaped and sanitised by highlightFileText.
+    void highlightFileText(slice, fileLanguage(selected)).then(html => { if (active) setHighlighted(html) })
     return () => { active = false }
   }, [fileKind, editing, codeLike, content, selected])
 

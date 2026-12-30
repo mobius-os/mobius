@@ -402,19 +402,6 @@ def test_remote_unavailable_and_branch_only_never_settle(monkeypatch, variant, e
   assert "result" not in result
 
 
-def test_linked_child_requires_current_exact_reviewed_parent_sha(monkeypatch):
-  record, attempt = fixture("pr_update", "branch_published")
-  record["plan"]["stack"] = {"parent_record_id": "parent", "base_branch": "parent-branch"}
-  record["plan"]["base_sha"] = OLD
-  attempt["effective_request"]["base_branch"] = "parent-branch"
-  proof_remote(monkeypatch, parent_sha=OLD, parent_ref="parent-branch")
-  assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
-  proof_remote(monkeypatch, parent_sha=BASE, parent_ref="parent-branch")
-  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
-  record["plan"].pop("base_sha")
-  assert proof.observe_publication_effect(record, attempt)["outcome"] == "unavailable"
-
-
 @pytest.mark.parametrize("labels,code,applied,missing,note", [
   (["Ready", "reviewed"], 0, ["Ready", "reviewed"], None, False),
   (["ready"], 0, ["ready"], ["reviewed"], True),
@@ -472,14 +459,6 @@ def test_successor_actual_emitter_pairs(monkeypatch, phase, effect):
   if effect == "advance_successor":
     attempt["record_patch"] = {}  # outer catch can emit this before a push
     assert proof.observe_publication_effect(record, attempt)["outcome"] == "unavailable"
-
-
-def test_linked_child_wrong_signed_parent_ref_rejected(monkeypatch):
-  record, attempt = fixture("pr_update", "branch_published")
-  record["plan"].update(base_sha=OLD, stack={
-    "parent_record_id": "parent", "base_branch": "parent-branch"})
-  proof_remote(monkeypatch, parent_ref="parent-branch", parent_sha=OLD)
-  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
 
 
 @pytest.mark.parametrize("live,status", [

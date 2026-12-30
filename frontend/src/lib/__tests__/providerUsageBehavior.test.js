@@ -239,6 +239,22 @@ test('plan allowance copy identifies a recent fallback reading', () => {
   )
 })
 
+test('an old reading keeps the weekly figure on its own line, not in the 5-hour gauge', () => {
+  const snapshot = {
+    state: 'ready',
+    stale: true,
+    expired_kinds: ['five_hour'],
+    windows: [{ kind: 'weekly', label: 'Weekly', used_percent: 40, resets_at: '2099-01-01T00:00:00Z' }],
+  }
+
+  assert.equal(providerAllowance('claude', snapshot).kind, 'five_hour')
+  assert.equal(providerAllowance('claude', snapshot).usedPercent, null)
+  assert.equal(
+    providerAllowanceSummary('claude', providerWeeklyAllowance('claude', snapshot)),
+    '40% weekly usage · last available',
+  )
+})
+
 test('banked reset count preserves an explicit zero while rejecting missing data', () => {
   assert.deepEqual(bankedResetCredits({ reset_credits: { available_count: 0, credits: [] } }), {
     availableCount: 0,

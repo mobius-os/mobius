@@ -4,7 +4,7 @@
 Dials OUT to your Mobius instance and lets it run commands on this machine.
 It only makes OUTBOUND HTTPS requests (no open ports), and it runs commands as
 YOU, in your own environment -- the same trust model as running a coding CLI
-locally. Disconnecting in the Connect app stops this runner and revokes it.
+locally. Removing the machine in Settings > Devices stops this runner and revokes it.
 
 Pair AND install as a background service that survives reboots (recommended):
     curl -fsSL "https://YOUR-INSTANCE/api/connect/runner" | python3 - \
@@ -1622,7 +1622,7 @@ def _serve_all(background_service=False):
 
 def main():
     ap = argparse.ArgumentParser(description="Mobius Connect runner")
-    ap.add_argument("--pair", help="one-time pairing code from the Connect app")
+    ap.add_argument("--pair", help="one-time pairing code from Settings > Devices")
     ap.add_argument("--url", help="your Mobius instance URL")
     ap.add_argument("--install", action="store_true",
                     help="install as a service that starts on boot")

@@ -284,6 +284,21 @@ async def test_cold_compaction_uses_listed_model_and_freezes_catalogue_through_p
 
 
 @pytest.mark.asyncio
+async def test_codex_compaction_counts_as_spending_while_it_runs(tmp_path, monkeypatch):
+  from app import compaction, provider_usage
+  spenders = provider_usage._provider_allowance_spenders
+  key = provider_usage._cache_key('codex', str(tmp_path))
+  async def summarize(*_args, **_kwargs):
+    assert spenders[key] == 1
+    return 'briefing'
+  monkeypatch.setattr(compaction, '_run_codex_summarize_turn', summarize)
+  assert await compaction._run_provider_summarize_turn(
+    'summarize', data_dir=str(tmp_path), provider_id='codex', model=None, effort=None,
+  ) == 'briefing'
+  assert spenders[key] == 0
+
+
+@pytest.mark.asyncio
 async def test_compaction_removed_model_never_dispatches(discovery, tmp_path, monkeypatch):
   from app import compaction
   async def forbidden(*args, **kwargs):

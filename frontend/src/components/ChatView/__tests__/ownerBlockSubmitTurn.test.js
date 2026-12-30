@@ -1,4 +1,4 @@
-// The submitted block through the turn that follows (see ownerBlockSubmit.test.js):
+// The submitted answers through the turn that follows (see ownerBlockSubmit.test.js):
 // a Submit straight from a focused entry, a closing message as first text, one
 // answered entry, the turn's end, a saved correction, a scrolled-up reader, and
 // the block as drawn. The real App runs in Chromium over ownerBlockSubmit.fixture.jsx.
@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DESKTOP_DENSITY, densityRound } from '../../../lib/desktopDensity.js'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
-import { SIZES, FOLD_SIZES, submitPages, foldFrame, stillFrom } from './ownerBlockSubmitPage.js'
+import { SIZES, OWNER_SIZES, submitPages, pressFrame, stillFrom, describeFrames, replyInView } from './ownerBlockSubmitPage.js'
 
 const shell = await mountedShell(() => 'ownerBlockSubmit.fixture.jsx', 'the mounted block-submit turn test')
 const { skip } = shell
@@ -14,9 +14,9 @@ const openAndAnswer = submitPages(shell)
 
 // The most common sequence: the owner types the last answer and presses
 // Submit straight from that entry, with no blur and no scroll first. A reader
-// at the bottom stays at the bottom and keeps following, as after a send.
-for (const [device, viewport, mobile] of FOLD_SIZES) {
-  test(`Submit straight from a focused entry at the bottom stays at the bottom and keeps following (${device})`, { skip }, async () => {
+// at the bottom follows the reply, as after a send; what is open steps aside.
+for (const [device, viewport, mobile] of OWNER_SIZES) {
+  test(`Submit straight from a focused entry at the bottom follows the reply (${device})`, { skip }, async () => {
     const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
     try {
       const page = await context.newPage()
@@ -30,26 +30,21 @@ for (const [device, viewport, mobile] of FOLD_SIZES) {
       await page.waitForFunction(() => window.blockFrames.frames.some(frame => frame.text), null, { timeout: 60000 })
       await settled(page)
       const frames = await page.evaluate(() => window.blockFrames.stop())
-      const foldAt = foldFrame(frames)
+      const pressAt = pressFrame(frames)
       const textAt = frames.findIndex(frame => frame.text)
-      assert.ok(foldAt > 0 && textAt > foldAt, `fold, then text: ${foldAt} ${textAt}`)
-      assert.ok(frames.slice(foldAt, textAt).some(frame => frame.thinking), 'Thinking came between')
-      const gaps = frames.map(frame => `${frame.bottomGap}${frame.arrow ? 'A' : ''}/${frame.mode}`).join(' ')
-      // The frame sampler reads layout in requestAnimationFrame, before the
-      // follow observer of that same frame: a sampled step of growth is
-      // followed before it paints, so no gap outlives one sample.
-      assert.equal(frames[foldAt].bottomGap, 0, `the fold frame is at the bottom: ${gaps}`)
-      assert.ok(frames.every((frame, i) => frame.bottomGap <= 1 || (frames[i + 1] && frames[i + 1].bottomGap <= 1)),
-        `the view stays at the bottom: ${gaps}`)
-      assert.ok(frames.every(frame => !frame.arrow), `no jump-to-latest arrow appears: ${gaps}`)
-      assert.ok(frames.slice(foldAt).every(frame => frame.toneMark && !frame.toneVisible), 'the trace is there from the fold frame')
+      assert.ok(pressAt > 0 && textAt > pressAt, `press, then text: ${pressAt} ${textAt}`)
+      assert.ok(frames.slice(pressAt, textAt).some(frame => frame.thinking), 'Thinking came between')
+      assert.ok(frames.every((frame, i) => !i || frame.scrollTop >= frames[i - 1].scrollTop), `the view never scrolls back: ${describeFrames(frames)}`)
+      assert.ok(frames.every(frame => !frame.arrow), `no jump-to-latest arrow appears: ${describeFrames(frames)}`)
+      assert.ok(frames.every((frame, i) => frame.toneVisible === i < pressAt), 'the question still open steps aside from the press')
       assert.equal(frames.at(-1).mode, 'FOLLOW_BOTTOM', 'the reader keeps following the reply')
+      assert.ok(await replyInView(page), 'whose latest words are in view')
     } finally { await context.close() }
   })
 }
 
-for (const [device, viewport, mobile] of FOLD_SIZES) {
-  test(`a question closing message as first text changes nothing about the folded block (${device})`, { skip }, async () => {
+for (const [device, viewport, mobile] of OWNER_SIZES) {
+  test(`a question closing message as first text changes nothing about the answers' record (${device})`, { skip }, async () => {
     const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
     try {
       const page = await context.newPage()
@@ -62,12 +57,11 @@ for (const [device, viewport, mobile] of FOLD_SIZES) {
       await page.waitForFunction(() => window.blockFrames.frames.some(frame => frame.questionMessageText), null, { timeout: 60000 })
       await settled(page)
       const frames = await page.evaluate(() => window.blockFrames.stop())
-      const foldAt = foldFrame(frames)
+      const pressAt = pressFrame(frames)
       const textAt = frames.findIndex(frame => frame.questionMessageText)
-      assert.ok(foldAt > 0 && textAt > foldAt)
-      assert.ok(frames.slice(foldAt, textAt).some(frame => frame.thinking), 'Thinking came between')
-      assert.ok(frames.slice(foldAt).every(frame => frame.toneMark && !frame.toneVisible), 'the trace is there from the fold frame')
-      for (const key of ['answeredDocTop', 'titleDocTop', 'toneMarkDocTop', 'cardHeight']) stillFrom(frames, key, foldAt)
+      assert.ok(pressAt > 0 && textAt > pressAt)
+      assert.ok(frames.slice(pressAt, textAt).some(frame => frame.thinking), 'Thinking came between')
+      for (const key of ['answeredDocTop', 'titleDocTop', 'cardHeight']) stillFrom(frames, key, pressAt)
     } finally { await context.close() }
   })
 }
@@ -92,61 +86,38 @@ for (const [device, viewport, mobile] of SIZES) {
         assert.deepEqual([...new Set(beforeText.map(frame => frame[key]))], [frames[0][key]],
           `${key} does not move in any frame before visible reply text`)
       }
-      assert.ok(beforeText.every(frame => frame.marks.length === 0), 'no trace row appears before first text')
+      assert.ok(beforeText.every(frame => frame.marks.length === 0), 'no mark of an ask appears before first text')
     } finally { await context.close() }
   })
 }
 
 for (const [device, viewport, mobile] of SIZES) {
-  test(`partial answer remains in place and the reply never disappears across the turn end (${device})`, { skip }, async () => {
+  test(`a partial answer stays in place and the reply never disappears across the turn end (${device})`, { skip }, async () => {
     const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
     try {
       const page = await context.newPage()
-      await openAndAnswer(page, 'delay=150&start=300&script=text@1200', { every: false, follow: true, clock: true })
+      await openAndAnswer(page, 'delay=150&start=300&script=text@1200', { every: false, follow: true })
       await shot(page, `plain-before-${device}.png`)
       await page.evaluate(() => window.blockFrames.start())
       await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').click())
       await page.waitForFunction(() => window.blockFrames.frames.some(frame => frame.replyTextVisible), null, { timeout: 60000 })
       // Until the follow-bottom controller settles after the reply's first text.
       await settled(page)
-      // First text is the first DOM text (the stream reveals it a character
-      // per frame); the full phrase only marks the reply as painted.
-      const firstText = await page.evaluate(() => window.blockFrames.frames.findIndex(frame => frame.text))
       const firstVisible = await page.evaluate(() => window.blockFrames.frames.findIndex(frame => frame.replyTextVisible))
       const endAt = await page.evaluate(() => window.blockFrames.frames.length)
       const compactBefore = await page.evaluate(() => window.compactReads)
       await page.evaluate(() => window.endTurn())
-      await settled(page)
-      await page.clock.fastForward(30500)
+      await page.waitForFunction(before => window.compactReads > before, compactBefore, { timeout: 10000 })
       await settled(page)
       const frames = await page.evaluate(() => window.blockFrames.stop())
       await shot(page, `plain-end-${device}.png`)
-      // From the Submit frame (the fold) until the turn ends, the view only
-      // follows the bottom as the reply grows.
-      const foldAt = foldFrame(frames)
-      const answerFrames = frames.slice(foldAt, endAt)
-      assert.ok(foldAt > 0 && firstText > foldAt && endAt > firstText + 1)
       assert.ok(frames.slice(firstVisible).every(frame => frame.replyTextVisible), 'the painted reply never disappears at turn end')
-      assert.ok(answerFrames.every((frame, i) => !i || frame.scrollTop >= answerFrames[i - 1].scrollTop),
-        'following the bottom, the view only scrolls down from Submit to turn end')
-      // The reopened block comes back below the finished reply: following
-      // the bottom, turn end only scrolls down.
-      const endFrames = frames.slice(endAt)
-      const back = endFrames.findIndex((frame, i) => i > 0 && frame.scrollTop < endFrames[i - 1].scrollTop)
-      assert.equal(back, -1, `following the bottom, turn end only scrolls down: ${JSON.stringify(endFrames.slice(Math.max(0, back - 1), back + 2).map(f => ({ t: f.t, scrollTop: f.scrollTop, scrollHeight: f.scrollHeight, tail: f.tail })))}`)
-      assert.ok(await page.evaluate(before => window.compactReads > before, compactBefore), 'a compact transcript refetch arrived after the stream ended')
-      const idleFrames = frames.slice(endAt).filter(frame => frame.toneVisible)
-      assert.ok(idleFrames.length, 'the remaining question reopens after the newly finished reply')
-      assert.ok(idleFrames.every(frame => frame.openBlockAfterReply),
-        `every frame that reopens the block places it after the finished reply, including past 30 seconds: ${JSON.stringify(idleFrames.filter(f => !f.openBlockAfterReply).slice(0,5).map(f => ({t:f.t,tail:f.tail,replyTextVisible:f.replyTextVisible,thinking:f.thinking,scrollTop:f.scrollTop})))}`)
-      assert.ok(frames.filter(frame => frame.answeredDocTop != null)
-        .every(frame => Math.abs(frame.answeredDocTop - frames[0].answeredDocTop) <= 2),
-      'the answered entry remains at one document coordinate through turn end; only follow scrolling moves it on screen')
-      assert.ok(frames.slice(foldAt).every(frame => frame.toneMark && frame.toneMarkAfterAnswer),
-      'the same-origin mark stays after the answered card from the Submit frame through turn end')
-      assert.ok(frames.slice(foldAt).filter(frame => !frame.toneVisible && frame.afterCardGap != null)
-        .every(frame => frame.afterCardGap <= 32),
-      'from the Submit frame the trace follows the compact answered card, with no blank held row')
+      const returned = frames.slice(endAt).findIndex(frame => frame.toneVisible)
+      assert.ok(returned >= 0 && frames.slice(firstVisible, endAt).every(frame => !frame.toneVisible), 'the question still open comes back only as the turn ends')
+      assert.ok(frames.slice(endAt + returned).every(frame => frame.openBlockAfterReply), 'below the reply, and stays')
+      assert.ok(frames.every((frame, i) => !i || frame.scrollTop >= frames[i - 1].scrollTop), `the view only scrolls down: ${describeFrames(frames)}`)
+      assert.ok(frames.every(frame => Math.abs(frame.answeredDocTop - frames[0].answeredDocTop) <= 2), 'the answered entry keeps its place in the chat')
+      assert.ok(frames.filter(frame => frame.afterCardGap != null).every(frame => frame.afterCardGap <= 32), 'with no blank row held below it')
     } finally { await context.close() }
   })
 }
@@ -190,7 +161,33 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.ok(frames.every(frame => frame.answeredDocTop == null
         || Math.abs(frame.answeredDocTop - frames[0].answeredDocTop) <= 2), 'the answered entry stays at one document coordinate')
       assert.ok(frames.filter(frame => frame.replyTextVisible && frame.afterCardGap != null)
-        .every(frame => frame.afterCardGap <= 32), 'the trace and reply immediately follow the answered card')
+        .every(frame => frame.afterCardGap <= 32), 'what follows the answered card is directly below it')
+    } finally { await context.close() }
+  })
+}
+
+// What the owner reads stays put from Submit on, whatever comes and goes
+// around it: the waiting row leaving the foot as the turn starts, the reply
+// growing below the answer and the turn's end.
+for (const position of ['bottom', 'above the bottom']) {
+  test(`answering one of several questions with a Goal and a wait shown moves nothing on screen, read from ${position} (phone)`, { skip }, async () => {
+    const context = await shell.browser.newContext({ viewport: SIZES[0][1], deviceScaleFactor: 1, isMobile: true, hasTouch: true })
+    try {
+      const page = await context.newPage()
+      await openAndAnswer(page, 'delay=150&start=300&script=thinking@300,text@1000&goal=1&waits=1&work=1', { every: false, follow: true, requireScroll: false })
+      if (position !== 'bottom') {
+        await page.mouse.wheel(0, -120)
+        await settled(page)
+      }
+      await page.evaluate(() => window.blockFrames.start())
+      await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').click())
+      await page.waitForFunction(() => window.blockFrames.frames.some(frame => frame.replyTextVisible), null, { timeout: 60000 })
+      await settled(page)
+      await page.evaluate(() => window.endTurn())
+      await page.waitForFunction(() => !document.querySelector('.chat__stop'), null, { timeout: 10000 })
+      await settled(page)
+      const frames = await page.evaluate(() => window.blockFrames.stop())
+      stillFrom(frames, 'publishTop', 0)
     } finally { await context.close() }
   })
 }

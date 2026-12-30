@@ -18,24 +18,14 @@ function summaryOf({ data, isError }) {
 export default function ScheduledTasksSummary({ onOpen }) {
   const summary = summaryOf(appQueries.schedules.useQuery())
   return (
-    <section className="settings-group" aria-labelledby="settings-scheduled-title">
-      <div className="settings-group__head">
-        <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="settings-scheduled-title">Scheduled tasks</h2>
-          <p className="settings-group__desc">What your apps do on their own.</p>
-        </div>
-      </div>
-      <div className="settings-list">
-        {/* Opens its own page, so no arrow: arrows in Settings mean "expands here". */}
-        <button type="button" className="settings-item" onClick={onOpen} aria-label={`Scheduled tasks: ${summary}`}>
-          <span className="settings-item__icon" aria-hidden="true"><Clock width={18} height={18} /></span>
-          <span className="settings-item__body">
-            <span className="settings-item__title">App schedules</span>
-            <span className="settings-item__sub">{summary}</span>
-          </span>
-        </button>
-      </div>
-    </section>
+    // Opens its own page, so no arrow: arrows in Settings mean "expands here".
+    <button type="button" className="settings-item" onClick={onOpen} aria-label={`Scheduled tasks: ${summary}`}>
+      <span className="settings-item__icon" aria-hidden="true"><Clock width={18} height={18} /></span>
+      <span className="settings-item__body">
+        <span className="settings-item__title">Scheduled tasks</span>
+        <span className="settings-item__sub">{summary}</span>
+      </span>
+    </button>
   )
 }
 

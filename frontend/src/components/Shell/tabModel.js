@@ -2,7 +2,8 @@
 //
 // A tab is a pinned reference to a chat or app the owner can swap to:
 // `{ kind: 'chat' | 'app', id: string }`, plus the canonical shell-owned
-// Apps and Settings tabs, a project's results and an app's source. A project
+// Apps and Settings tabs, a project's results, an app's source and a chat
+// someone shared from another Möbius (see below). A project
 // itself is no tab but a place of its own (paneModel.openProject). This module
 // owns the whole tab contract — construction, identity, navigation mapping,
 // and active-state comparison — so no call site has to re-derive them.
@@ -70,6 +71,22 @@ export function artifactTab(projectId, artifactId) {
 }
 export function isArtifactTab(tab) { return !!tab && tab.kind === 'artifact' }
 
+// A chat someone shared with the owner lives on that person's Möbius. It opens
+// in a tab like any chat, but the tab hosts the embedded chat frame, never this
+// Möbius's chat surface. Its id is `received:<invitation>`. (The chats of a
+// remote project are that project's own tabs, never tabs here.)
+const RECEIVED_CHAT_PREFIX = 'received:'
+export function receivedChatTabId(inviteId) {
+  return `${RECEIVED_CHAT_PREFIX}${String(inviteId)}`
+}
+export function receivedChatTab(inviteId) {
+  return makeTab('remote-chat', receivedChatTabId(inviteId))
+}
+export function parseRemoteChatTabId(id) {
+  const inviteId = String(id ?? '').startsWith(RECEIVED_CHAT_PREFIX) ? String(id).slice(RECEIVED_CHAT_PREFIX.length) : ''
+  return inviteId ? { inviteId } : null
+}
+
 // Ids are stored as strings for stable React keys + browser persistence. App ids
 // are re-coerced to Number in tabNavTarget — the ONLY correct nav shape (the
 // iframe LRU dedups on strict !==, so a string id would double-mount).
@@ -103,6 +120,9 @@ export function tabNavTarget(tab) {
     const parsed = parseArtifactTabId(tab.id)
     return { view: 'artifact', opts: parsed || { projectId: null, artifactId: null } }
   }
+  if (tab.kind === 'remote-chat') {
+    return { view: 'remote-chat', opts: parseRemoteChatTabId(tab.id) || { inviteId: null } }
+  }
   return tab.kind === 'app'
     ? { view: 'canvas', opts: { appId: Number(tab.id) } }
     : { view: 'chat', opts: { chatId: tab.id } }
@@ -116,6 +136,7 @@ export function tabFromContentRoute(route) {
     case 'file': return fileTab(route.filePath)
     case 'project': return route.projectId == null ? null : projectTab(route.projectId)
     case 'artifact': return route.artifactRef == null ? null : makeTab('artifact', route.artifactRef)
+    case 'remote-chat': return route.remoteChatRef == null ? null : makeTab('remote-chat', route.remoteChatRef)
     case 'canvas': return route.appId == null ? null : makeTab('app', route.appId)
     case 'chat': return route.chatId == null ? null : makeTab('chat', route.chatId)
     default: return null

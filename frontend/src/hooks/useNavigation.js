@@ -81,7 +81,7 @@ function navRoute(view, chatId, appId, paneId, extra = null) {
 }
 
 function isRestorableRoute(route) {
-  return route && ['chat', 'canvas', 'apps', 'projects', 'project', 'artifact', 'settings', 'file'].includes(route.view)
+  return route && ['chat', 'canvas', 'apps', 'projects', 'project', 'artifact', 'remote-chat', 'settings', 'file'].includes(route.view)
 }
 
 function sameRoute(a, b) {
@@ -91,6 +91,7 @@ function sameRoute(a, b) {
     && String(a?.projectId ?? '') === String(b?.projectId ?? '')
     && String(a?.filePath ?? '') === String(b?.filePath ?? '')
     && String(a?.artifactRef ?? '') === String(b?.artifactRef ?? '')
+    && String(a?.remoteChatRef ?? '') === String(b?.remoteChatRef ?? '')
     && String(a?.paneId ?? '') === String(b?.paneId ?? '')
 }
 
@@ -268,6 +269,9 @@ export default function useNavigation({
   // world is showing, or null. Shell resolves it back to its project + artifact
   // to mount the right ArtifactWorkspace.
   const activeArtifactRef = contentRoute.artifactRef ?? null
+  // The tab id of the chat from another Möbius the current world is showing, or
+  // null (tabModel.receivedChatTab).
+  const activeRemoteChatRef = contentRoute.remoteChatRef ?? null
 
   // Guards the one-shot HOME seed against a StrictMode double-mount / any
   // remount (pushNavEntry is not idempotent). See the mount effect below.
@@ -584,7 +588,7 @@ export default function useNavigation({
       content.filePath ? { filePath: content.filePath } : content.projectId ? {
         projectId: content.projectId,
         ...(content.artifactRef ? { artifactRef: content.artifactRef } : {}),
-      } : null,
+      } : content.remoteChatRef ? { remoteChatRef: content.remoteChatRef } : null,
     )
   }, [workspaceStateRef, overlayShowingForWs])
 
@@ -1304,6 +1308,13 @@ export default function useNavigation({
         projectId: String(projectId), artifactRef,
       })
       openTab = tabModel.makeTab('artifact', artifactRef)
+    } else if (view === 'remote-chat') {
+      // A chat someone shared with the owner, named by its invitation.
+      const { inviteId } = opts
+      if (inviteId == null || String(inviteId).trim() === '') return
+      const remoteChatRef = tabModel.receivedChatTabId(inviteId)
+      nextRoute = navRoute('remote-chat', null, null, targetPaneId, { remoteChatRef })
+      openTab = tabModel.makeTab('remote-chat', remoteChatRef)
     } else if (view === 'canvas') {
       const appId = 'appId' in opts ? opts.appId : activeAppIdRef.current
       const tab = tabModel.makeTab('app', appId)
@@ -1382,7 +1393,9 @@ export default function useNavigation({
         ? (route.projectId != null ? `project:${route.projectId}` : null)
         : (route.view === 'artifact'
           ? (route.artifactRef != null ? `artifact:${route.artifactRef}` : null)
-          : (!route.homeSeed && route.chatId != null ? `chat:${route.chatId}` : null)))
+          : (route.view === 'remote-chat'
+            ? (route.remoteChatRef != null ? `remote-chat:${route.remoteChatRef}` : null)
+            : (!route.homeSeed && route.chatId != null ? `chat:${route.chatId}` : null))))
     if (tombstoneKey && tombstonedRouteRef.current.has(tombstoneKey)) {
       if (single) dispatchWorkspace({ type: 'SET_SINGLE_SCREEN', item: null })
       else dispatchWorkspace({ type: 'FOCUS', paneId })
@@ -2448,6 +2461,7 @@ export default function useNavigation({
     activeProjectId,
     activeFilePath,
     activeArtifactRef,
+    activeRemoteChatRef,
     drawerOpen: drawerVisible,
     drawerOpening,
     // Strictly "the full-workspace takeover overlay is up" — NOT "focused content

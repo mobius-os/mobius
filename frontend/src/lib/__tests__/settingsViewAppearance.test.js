@@ -325,7 +325,9 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.match(updates, /settings-item__title">Restart<\/span>\s*<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
   assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
   // The Version row and the automatic update rows follow as rows of the same list.
-  assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*\{versionRows\}\s*\{automatic\}\s*<\/div>/)
+  // The update, its schedule and the release track come first; Restart closes the list.
+  assert.match(updates, /<\/div>\s*\{automatic\}\s*\{versionRows\}\s*<div className="settings-item settings-item--icon-row">\s*<span className="settings-item__icon" aria-hidden="true"><Reload /)
+  assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*<\/div>/)
   // Row notes collapse when there is nothing to say.
   assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
   assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
