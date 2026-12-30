@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { lineBreakOf, toEditorText, toFileText } from '../../lib/lineBreaks.js'
 import { languageFor } from './codeEditorLanguages.js'
+import '../ChatView/markdown/codeColors.css'
 import './CodeEditor.css'
 
 // Prose is paragraphs, so its lines always wrap. Code keeps its lines, except

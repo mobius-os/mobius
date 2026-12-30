@@ -6,12 +6,14 @@ import { AppsNavIcon, NewChatNavIcon, ProjectsNavIcon, SearchNavIcon, SettingsNa
 import MobiusLogo from '../ui/MobiusLogo.jsx'
 import { publicFileUrl } from '../../lib/publicFile.js'
 
-/* The composer's round button as the real chat shows it: a microphone when idle, an arrow once there
-   is something to send, and the red stop square while the agent is working. Decorative here. */
+/* The composer's round buttons as the real chat shows them: a microphone, joined by an arrow once there
+   is something to send, or by the red stop square while the agent is working. Decorative here. */
 export function ComposerAction({ kind }) {
-  if (kind === 'mic') return <span className="chat__action chat__mic" aria-hidden="true"><ComposerMicIcon /></span>
-  return <span className={`chat__action ${kind === 'stop' ? 'chat__stop' : 'chat__send'}`} aria-hidden="true">
-    <PrimaryActionGlyphs action={kind} />
+  return <span className="chat__input-actions" aria-hidden="true">
+    <span className="chat__action chat__mic"><ComposerMicIcon /></span>
+    <span className={`chat__action ${kind === 'mic' ? 'chat__action--rest' : kind === 'stop' ? 'chat__stop' : 'chat__send'}`}>
+      <PrimaryActionGlyphs action={kind === 'mic' ? 'rest' : kind} />
+    </span>
   </span>
 }
 

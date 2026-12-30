@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { beginAppOwnerGrant } from '../appOwnerGrant.js'
+import { beginAppOwnerGrant, MAX_BODY_CHARS, parseAppOwnerGrant } from '../appOwnerGrant.js'
 import {
   attributedFrameVersion, serveAppOwnerGrantRequest,
 } from '../../components/AppCanvas/appFrameProtocol.js'
@@ -38,4 +38,17 @@ test('owner grant request takes its app id from the shell and never occupies the
   }), true)
   assert.equal(pendingRef.current, null)
   assert.equal(replies.at(-1).cancelled, true)
+})
+
+test('a publish body with two full pull request descriptions fits, and the server-sized limit still holds', () => {
+  const description = '"quoted"\n'.repeat(65_536 / 9 + 1).slice(0, 65_536)
+  const body = {
+    operation: 'update_existing',
+    expected_record: { plan: { body_draft: description, existing_body: description, files: ['a/b.js'] } },
+  }
+  assert.ok(JSON.stringify(body).length > 64 * 1024)
+  const message = { type: 'moebius:owner-grant', requestId: 'big', action: 'publish', scope: { record_id: 'r' }, body }
+  assert.deepEqual(parseAppOwnerGrant(message)?.body, body)
+  const over = { ...message, body: { operation: 'submit', expected_record: { text: 'x'.repeat(MAX_BODY_CHARS) } } }
+  assert.equal(parseAppOwnerGrant(over), null)
 })

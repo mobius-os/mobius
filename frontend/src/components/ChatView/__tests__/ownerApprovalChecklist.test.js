@@ -75,9 +75,11 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       await press(mobile, link)
       assert.deepEqual(await ticked(page), [])
       // An option in its own words is said before it is ticked.
-      assert.match(await rows(page).last().innerText(), /Approving means: Close #99. With a comment linking its replacement/)
+      const own = await rows(page).last().innerText()
+      assert.match(own, /\nClose #99\n/)
+      assert.doesNotMatch(own, /Approving means|With a comment linking its replacement/, 'its explanation waits under Details')
       const said = await rows(page).last().getByRole('checkbox').first().evaluate(tick => document.getElementById(tick.getAttribute('aria-describedby'))?.innerText)
-      assert.match(said || '', /^Approving means: Close #99/, 'and announced with the tick')
+      assert.match(said || '', /^Close #99$/, 'and announced with the tick')
 
       await press(mobile, head.getByRole('button', { name: 'Select all' }))
       assert.equal((await ticked(page)).length, 18)

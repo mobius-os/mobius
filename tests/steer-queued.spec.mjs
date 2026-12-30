@@ -422,12 +422,8 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
 
     await queueMessage(page, TEXT1)
     await queueMessage(page, TEXT2)
-    // Wait for both rows queued + both server-confirmed (steer button shows).
-    await page.waitForFunction(
-      () => document.querySelectorAll('[data-chat-surface="painted"] .queued__row').length === 2,
-      undefined,
-      { timeout: 5000 },
-    )
+    // Wait for both queued + both server-confirmed (steer button shows).
+    await expect(page.locator('[data-chat-surface="painted"] .queued__count')).toHaveText('2 queued', { timeout: 5000 })
     const steerBtn = page.getByRole('button', { name: 'Send queued message now' })
     await expect(steerBtn).toBeVisible({ timeout: 5000 })
 
@@ -533,6 +529,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
     await expect(page.locator('[data-chat-surface="painted"] .chat__stop')).toBeVisible({ timeout: 5000 })
     await queueMessage(page, TEXT1)
     await queueMessage(page, TEXT2)
+    await page.locator('[data-chat-surface="painted"] .queued__hdr').click()
 
     const rowSteerButtons = page.getByRole('button', {
       name: 'Send this queued message now',
@@ -1071,6 +1068,7 @@ test('a late sibling edit cannot return a committed steer to the queue', async (
   })
   await page.goto(`${BASE}/shell/?chat=${chat.id}`, { waitUntil: 'domcontentloaded' })
   const surface = page.locator('[data-chat-surface="painted"]')
+  await surface.locator('.queued__hdr').click()
   await expect(surface.locator('.queued__row')).toHaveCount(2)
   await surface.getByRole('button', { name: 'Edit queued message', exact: true }).nth(1).click()
   const input = surface.getByRole('textbox', { name: 'Message Möbius…', exact: true })

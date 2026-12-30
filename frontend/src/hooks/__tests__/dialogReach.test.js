@@ -5,14 +5,13 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
+import { createPageTestServer } from '../../lib/__tests__/pageTestServer.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { findChromium } from '../../lib/__tests__/chromium.mjs'
 import { restyledBy } from '../../lib/__tests__/restyled.mjs'
 
-const root = resolve(import.meta.dirname, '../../..')
 const FIXTURE = '/src/hooks/__tests__/dialogReach.fixture.jsx'
 let vite, http, browser, viteCache, origin
 
@@ -21,8 +20,7 @@ const { skip, launch } = await findChromium('the mounted dialog tests')
 before(async () => {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'dialog-reach-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+  vite = await createPageTestServer(viteCache)
   http = createHttpServer(async (req, res) => {
     if (req.url.startsWith('/shell/')) {
       res.writeHead(200, { 'Content-Type': 'text/html' })

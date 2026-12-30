@@ -182,6 +182,7 @@ async def answer_side_question(
   _ANSWERING.add(plan.chat_id)
   try:
     from app.claude_sdk_runner import await_claude_release
+    from app.provider_usage import spending_allowance
 
     # A Claude turn that just ended may still be closing its process, which
     # flushes the last entries of the session this question forks.
@@ -197,7 +198,8 @@ async def answer_side_question(
       start_new_session=True,
     )
     try:
-      stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout_secs)
+      with spending_allowance(plan.provider, str(data_dir)):
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout_secs)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
       # The provider CLI runs in the fork's own process group: end all of it.
       try:

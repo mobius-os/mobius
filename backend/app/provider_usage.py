@@ -22,7 +22,8 @@ import os
 import shutil
 import time
 import uuid
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,11 @@ _PROVIDER_TIMEOUT_SECONDS = 12.0
 # parallel chats and browsers converge on this read. Claude's usage service
 # rate-limits it; one reading per half minute is ample for a gauge.
 _PROVIDER_USAGE_FRESH_SECONDS = 30.0
+# Reading Codex's allowance starts its whole app-server process, so while
+# nothing here spends it the reading is held longer. Spending it here
+# (`spending_allowance`) or an explicit refresh (`provider_usage_due`) ends
+# the longer hold.
+_PROVIDER_USAGE_IDLE_SECONDS = {"codex": 5 * 60.0}
 _PROVIDER_USAGE_STALE_SECONDS = 10 * 60.0
 # When a provider refuses the read (HTTP 429 without a usable Retry-After), the
 # next probe waits this long, doubling per consecutive refusal up to the stale
@@ -115,6 +121,8 @@ def _refusal_backoff(refusals: int) -> float:
 _provider_usage_cache: dict[tuple[str, str], _CachedProviderUsage] = {}
 _provider_usage_locks: dict[tuple[str, str], asyncio.Lock] = {}
 _provider_usage_generation: dict[tuple[str, str], int] = {}
+_provider_usage_due_at: dict[tuple[str, str], float] = {}
+_provider_allowance_spenders: dict[tuple[str, str], int] = {}
 _claude_reset_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
 
@@ -124,6 +132,39 @@ def forget_provider_usage(provider_id: str, data_dir: str) -> None:
   _provider_usage_generation[key] = _provider_usage_generation.get(key, 0) + 1
   _provider_usage_cache.pop(key, None)
   _last_reading_path(data_dir, provider_id).unlink(missing_ok=True)
+
+
+def provider_usage_due(provider_id: str, data_dir: str) -> None:
+  """Hold the current reading, or one still in flight, no longer than usual.
+
+  For work that spends allowance, and for a caller that needs the freshest
+  reading. It never shortens the ordinary fresh window or a refusal
+  backoff, so many turns ending together still share one probe.
+  """
+  key = _cache_key(provider_id, data_dir)
+  _provider_usage_due_at[key] = time.monotonic()
+  cached = _provider_usage_cache.get(key)
+  if cached is not None and not cached.stale and cached.snapshot.get("state") == "ready":
+    cached.next_check_at = min(
+      cached.next_check_at, cached.observed_at + _PROVIDER_USAGE_FRESH_SECONDS,
+    )
+
+
+@contextmanager
+def spending_allowance(provider_id: str, data_dir: str) -> Iterator[None]:
+  """Keep readings on the ordinary fresh window while this work spends allowance.
+
+  Wraps every call here that uses the provider's plan: a turn, a compaction
+  or a side question. The longer idle hold returns once none is running.
+  """
+  key = _cache_key(provider_id, data_dir)
+  _provider_allowance_spenders[key] = _provider_allowance_spenders.get(key, 0) + 1
+  provider_usage_due(provider_id, data_dir)
+  try:
+    yield
+  finally:
+    _provider_allowance_spenders[key] -= 1
+    provider_usage_due(provider_id, data_dir)
 
 
 def provider_allowance_changed(provider_id: str, data_dir: str) -> None:
@@ -1230,8 +1271,8 @@ def _restored_reading(
 ) -> _CachedProviderUsage | None:
   """The reading from before a restart, aged by the time since it was taken.
 
-  It is due for a probe at once and served only while the ordinary stale
-  rules allow (recent enough and no reset has passed).
+  It is due for a probe at once and served only as far as the ordinary
+  fallback rules allow (``_fallback_reading``).
   """
   try:
     saved = json.loads(_last_reading_path(data_dir, provider_id).read_text())
@@ -1239,7 +1280,7 @@ def _restored_reading(
     snapshot = saved["snapshot"]
   except (OSError, ValueError, KeyError, TypeError, OverflowError):
     return None
-  if not 0 <= age <= _PROVIDER_USAGE_STALE_SECONDS:
+  if not (math.isfinite(age) and age >= 0):
     return None
   if not isinstance(snapshot, dict) or snapshot.get("state") != "ready":
     return None
@@ -1250,13 +1291,48 @@ def _restored_reading(
   )
 
 
-def _stale_reading_is_servable(cached: _CachedProviderUsage, now: float) -> bool:
-  """A fallback reading never outlives the stale bound or a provider reset."""
-  return (
-    cached.snapshot.get("state") == "ready"
-    and now - cached.observed_at <= _PROVIDER_USAGE_STALE_SECONDS
-    and _snapshot_resets_are_current(cached.snapshot)
-  )
+def _fallback_reading(
+  cached: _CachedProviderUsage, now: float,
+) -> dict[str, Any] | None:
+  """What an older reading may still say while the provider gives no new one.
+
+  A recent reading whose windows are all current is served whole. Past the
+  stale bound, or once any window has reset, only the weekly window is kept,
+  until its own reset: a week moves slowly, so its last figure stays useful,
+  while a short window or an account fact that old would mislead.
+  """
+  snapshot = cached.snapshot
+  if snapshot.get("state") != "ready":
+    return None
+  if (
+    now - cached.observed_at <= _PROVIDER_USAGE_STALE_SECONDS
+    and _snapshot_resets_are_current(snapshot)
+  ):
+    kept = copy.deepcopy(snapshot)
+  else:
+    current = datetime.now(UTC)
+    windows = snapshot.get("windows", [])
+    weekly = [
+      copy.deepcopy(window) for window in windows
+      if window.get("kind") == "weekly"
+      and _reset_iso(window.get("resets_at")) is not None
+      and not _window_has_reset(window, current)
+    ]
+    if not weekly:
+      return None
+    kept = {
+      "state": "ready",
+      "plan_label": snapshot.get("plan_label"),
+      "windows": weekly,
+      # A gauge for one of these reads as unknown, not as absent from the plan.
+      "expired_kinds": sorted(
+        {window.get("kind") or "other" for window in windows} - {"weekly"}
+      ),
+      "credit_balance": None,
+      "observed_at": snapshot.get("observed_at"),
+    }
+  kept["stale"] = True
+  return kept
 
 
 def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
@@ -1270,15 +1346,15 @@ def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
     # it refresh under the usual lock, without shortening refusal backoff.
     if not _snapshot_resets_are_current(cached.snapshot):
       return None
-  if cached.stale and not _stale_reading_is_servable(cached, now):
-    # Still inside a refusal backoff, but the old reading has expired.
-    return {
+  if cached.stale:
+    # Still inside a refusal backoff; the old reading may have expired in it.
+    return _fallback_reading(cached, now) or {
       **_unavailable(cached.snapshot.get("plan_label")),
       "stale": False,
       "refused": cached.consecutive_refusals > 0,
     }
   snapshot = copy.deepcopy(cached.snapshot)
-  snapshot["stale"] = cached.stale
+  snapshot["stale"] = False
   return snapshot
 
 
@@ -1383,11 +1459,12 @@ async def read_provider_usage(
 
   A connected provider's usage service is advisory and can fail independently
   from chat authentication. A recent successful observation is safer and more
-  useful than erasing the gauge after one failed probe, but it must never live
-  past either the stale bound or a provider reset. Every answer is held until
-  its entry's ``next_check_at``: the fresh window after a read, or a growing
-  backoff after the provider refuses the read, so parallel chats and browsers
-  never turn one refusal into a sustained rate limit.
+  useful than erasing the gauge after one failed probe, but a window must never
+  live past its own reset, and only the weekly one past the stale bound
+  (``_fallback_reading``). Every answer is held until its entry's
+  ``next_check_at``: the fresh window after a read (longer for an idle Codex),
+  or a growing backoff after the provider refuses the read, so parallel chats
+  and browsers never turn one refusal into a sustained rate limit.
   """
   key = _cache_key(provider_id, data_dir)
   held = None if force_refresh else _held_usage(key)
@@ -1411,6 +1488,7 @@ async def read_provider_usage(
     for attempt in range(2):
       generation = _provider_usage_generation.get(key, 0)
       refusals = 0
+      started_at = time.monotonic()
       try:
         snapshot = await _provider_snapshot(provider_id, data_dir)
         next_check_at = time.monotonic() + _PROVIDER_USAGE_FRESH_SECONDS
@@ -1443,9 +1521,19 @@ async def read_provider_usage(
       # It is still a successful read: even with no gauge left, its account
       # facts supersede the older reading here and on disk. A saved reading
       # that is not ready is never restored, so no fallback revives it.
-      observed = copy.deepcopy(_without_past_reset_windows(snapshot))
+      current = _without_past_reset_windows(snapshot)
+      observed = copy.deepcopy(current)
       observed["observed_at"] = datetime.now(UTC).isoformat()
       observed["stale"] = False
+      # A late answer that lost a window is asked again soon, never held.
+      if (
+        current is snapshot
+        and not _provider_allowance_spenders.get(key)
+        and _provider_usage_due_at.get(key, -math.inf) < started_at
+      ):
+        next_check_at = max(
+          next_check_at, now + _PROVIDER_USAGE_IDLE_SECONDS.get(provider_id, 0.0),
+        )
       _provider_usage_cache[key] = _CachedProviderUsage(
         observed_at=now,
         next_check_at=next_check_at,
@@ -1459,18 +1547,15 @@ async def read_provider_usage(
       _last_reading_path(data_dir, provider_id).unlink(missing_ok=True)
       return snapshot
 
-    if (
-      not force_refresh
-      and prior is not None
-      and _stale_reading_is_servable(prior, now)
-    ):
+    fallback = _fallback_reading(prior, now) if prior is not None else None
+    if fallback is not None:
       # Keep the original observation age for the stale ceiling.
       prior.next_check_at = next_check_at
       prior.stale = True
       prior.consecutive_refusals = refusals
-      fallback = copy.deepcopy(prior.snapshot)
-      fallback["stale"] = True
-      return fallback
+      # A forced read wants current evidence only; later displays still have
+      # the older reading.
+      return {**snapshot, "stale": False} if force_refresh else fallback
 
     unavailable = copy.deepcopy(snapshot)
     unavailable["stale"] = False

@@ -69,7 +69,7 @@ import stat
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Iterable
 
 from app import app_git, file_checks, fs_locks, project_scan, project_versions, settled, storage_io
 from app.config import get_settings
@@ -768,6 +768,16 @@ def _parse(repo: Path, entry: str) -> Version:
                 if path not in aside),
     aside=tuple(aside),
   )
+
+
+def ever_held(project_id: str, paths: Iterable[str]) -> set[str]:
+  """Which of these files any version holds, so that undoing one could bring
+  an earlier text of it back."""
+  repo = repository(project_id)
+  if not (wanted := sorted(set(paths))) or (tip := _tip(repo)) is None:
+    return set()
+  changed = _git(repo, "log", "-z", "--format=", "--name-only", "--no-renames", tip, "--", *wanted, read_only=True)
+  return set(wanted).intersection(changed.split("\0"))
 
 
 def version(project_id: str, version_id: str, *, since: str | None = None) -> Version:

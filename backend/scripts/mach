@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""mach — run work on one named paired machine without shell-quoting puzzles.
+
+Machines paired in Settings › Devices reach this Möbius instance over a secure
+outbound tunnel. `mach` sends ONE command to a NAMED machine and prints its raw
+stdout/stderr, exiting with the remote exit code — so it reads like a local
+shell, without the curl + JSON envelope.
+
+Usage:
+  mach -m <machine> -d '<what it does>' '<command>'
+                                                run one command on <machine>
+  mach -m <machine> -- '<command>'              end mach options explicitly
+  mach -m <machine> -C <absolute-dir> '<command>'
+                                                run it from a remote directory
+  mach -m <machine> --script [--shell <name>]   read a literal script from stdin
+  mach -m <machine> -t <seconds> '<command>'    set the time limit (default 60, up to a year)
+  mach -m <machine> --commands                  list running and recently finished commands
+  mach -m <machine> --attach <id>               follow a command's output until it ends
+  mach -m <machine> --output <id>               replay all retained output, then follow if active
+  mach --list                                   list paired machines (name, status, id)
+
+  <machine> matches a machine's name (case-insensitive substring) or its host id
+  from `mach --list`. The target is ALWAYS explicit — even when only one machine
+  is paired — so every command in the transcript records where it ran, and a
+  second machine can never silently change what runs where.
+
+  -d / --describe is what the owner reads in Settings › Devices: a few plain
+  words such as 'Check free disk space'. It is saved with the command's result,
+  while the command's own text never is, so keep secrets out of it.
+
+  Keep a simple one-liner inline. For loops, JSON, templates, nested quotes, or
+  several steps, send a literal script so the local shell cannot expand it:
+
+      mach -m box -d 'List the app containers' -C /srv/app --script --shell bash <<'MACH'
+      set -euo pipefail
+      docker compose ps --format json
+      MACH
+
+  Script mode defaults to sh on POSIX and PowerShell on Windows. -C is passed
+  directly to the remote runner, so use an absolute path. Every call remains
+  self-contained: there is no remembered machine, directory, or environment.
+
+  Output streams while the command runs. At its time limit the machine stops
+  the command and its whole process tree (exit 124). A machine with a current
+  runner runs several commands at once; each has its own id and time limit.
+  If this call is killed, the command keeps running; `--commands` shows its id
+  and `--attach <id>` resumes with its latest output. Ctrl-C (SIGINT) stops
+  the command; Ctrl-C while attached only stops following it.
+
+  --output replays retained stdout/stderr text from the beginning (paginating
+  until complete), then follows an active command. It does not promise raw
+  binary-byte preservation; the Connect protocol carries text.
+
+Reads AGENT_TOKEN and API_BASE_URL from the environment.
+
+Authenticated API calls connect directly to API_BASE_URL, ignore proxy
+environment variables, and refuse redirects so owner authorization never moves
+to a different destination.
+"""
+from __future__ import annotations
+
+import json
+import http.client
+import ntpath
+import os
+import posixpath
+import re
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+# Match the platform's HTTP body guard (backend/app/main.py), not an OS
+# command-line limit: literal scripts travel as data and run through stdin.
+_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+_REQUEST_TOO_LARGE = "mach: request exceeds Möbius's 64 MiB HTTP body limit."
+# Windows runners launch commands through cmd.exe, whose 8,191-character limit
+# also includes its own wrapper text. Keep a small margin for that wrapper.
+_MAX_WINDOWS_COMMAND_CHARS = 8_000
+_MAX_DESCRIPTION_CHARS = 120
+_DEFAULT_HTTP_TIMEOUT = 30
+_MAX_HTTP_TIMEOUT = 3660
+# One output long-poll; Möbius answers sooner when output or the result arrives.
+_OUTPUT_WAIT_SECONDS = 20
+# How long to keep retrying one output read through a Möbius restart.
+_OUTPUT_RETRY_SECONDS = 180
+# Mention how to re-attach once a command has run this long.
+_ATTACH_HINT_AFTER_SECONDS = 10
+# Attaching prints at most this much earlier output before following along.
+_ATTACH_BACKLOG_CHARS = 20_000
+# How long past a command's time limit to wait for its result.
+_RESULT_GRACE_SECONDS = 75
+# Möbius rejects longer limits as invalid; a year is not a working limit.
+_MAX_TIMEOUT = 365 * 24 * 60 * 60
+_REQUEST_ID_RE = re.compile(r"[a-f0-9]{16,64}")
+_ADMISSION_SECONDS = 10
+_REDIRECT_CODES = frozenset((301, 302, 303, 307, 308))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Turn redirects into HTTP errors before urllib can forward auth."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_API_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _fail(msg: str, code: int = 1):
+    sys.stderr.write(msg.rstrip("\n") + "\n")
+    raise SystemExit(code)
+
+
+def _wait_to_retry(retry_until: float | None, delay: int) -> int | None:
+    if retry_until is None:
+        return None
+    remaining = retry_until - time.monotonic()
+    if remaining <= 0:
+        return None
+    time.sleep(min(delay, remaining))
+    return min(delay * 2, 5)
+
+
+def _call(
+    path: str,
+    payload=None,
+    method: str = "GET",
+    retry_until: float | None = None,
+):
+    base = os.environ.get("API_BASE_URL")
+    token = os.environ.get("AGENT_TOKEN")
+    if not base or not token:
+        _fail("mach: API_BASE_URL / AGENT_TOKEN not set in this environment.")
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    if data is not None and len(data) > _MAX_REQUEST_BODY_BYTES:
+        _fail(_REQUEST_TOO_LARGE)
+    req = urllib.request.Request(
+        base.rstrip("/") + path,
+        data=data,
+        method=method,
+    )
+    req.add_header("Authorization", "Bearer " + token)
+    if payload is not None:
+        req.add_header("Content-Type", "application/json")
+    delay = 1
+    request_id = payload.get("request_id") if isinstance(payload, dict) and method == "POST" else None
+    recovery = (
+        f" Command {request_id} may already be running; check --commands or "
+        f"resume with --attach {request_id}." if request_id else ""
+    )
+    while True:
+        try:
+            request_timeout = _DEFAULT_HTTP_TIMEOUT
+            if retry_until is not None:
+                request_timeout = max(
+                    1,
+                    min(
+                        _MAX_HTTP_TIMEOUT,
+                        retry_until - time.monotonic(),
+                    ),
+                )
+            with _API_OPENER.open(req, timeout=request_timeout) as resp:
+                try:
+                    result = json.loads(resp.read().decode())
+                except (UnicodeError, ValueError):
+                    _fail("mach: Möbius returned an invalid response." + recovery, 2)
+                if not isinstance(result, dict):
+                    _fail("mach: Möbius returned an invalid response." + recovery, 2)
+                return result
+        except urllib.error.HTTPError as exc:
+            if exc.code in _REDIRECT_CODES:
+                exc.close()
+                _fail(
+                    "mach: Möbius redirected an authenticated request; "
+                    "refusing to forward owner authorization.",
+                    2,
+                )
+            try:
+                detail = exc.read(2048).decode(errors="replace")
+            except (urllib.error.URLError, http.client.IncompleteRead,
+                    ConnectionError, TimeoutError) as read_exc:
+                next_delay = _wait_to_retry(retry_until, delay)
+                if next_delay is not None:
+                    delay = next_delay
+                    continue
+                _fail(
+                    f"mach: could not complete Möbius error response "
+                    f"({str(read_exc)[:200]}).{recovery}", 2,
+                )
+            finally:
+                exc.close()
+            if exc.code in (502, 503):
+                next_delay = _wait_to_retry(retry_until, delay)
+                if next_delay is not None:
+                    delay = next_delay
+                    continue
+            try:
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict) and parsed.get("detail"):
+                    detail = parsed["detail"]
+                if isinstance(detail, list):
+                    # Request validation: keep only the human messages.
+                    detail = "; ".join(
+                        str(item.get("msg")) for item in detail
+                        if isinstance(item, dict) and item.get("msg")
+                    )
+            except ValueError:
+                pass
+            if not str(detail).strip():
+                detail = f"Möbius returned HTTP {exc.code} ({exc.reason})."
+            _fail(f"mach: {str(detail)[:500]}{recovery}", 2)
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.IncompleteRead, http.client.RemoteDisconnected) as exc:
+            next_delay = _wait_to_retry(retry_until, delay)
+            if next_delay is not None:
+                delay = next_delay
+                continue
+            reason = (
+                exc.reason
+                if isinstance(exc, urllib.error.URLError)
+                else "request timed out"
+            )
+            _fail(f"mach: could not complete Möbius response ({str(reason)[:200]}).{recovery}", 2)
+
+
+def _hosts():
+    hosts = _call("/api/connect/hosts").get("hosts")
+    if not isinstance(hosts, list) or any(
+        not isinstance(host, dict)
+        or not isinstance(host.get("id"), str)
+        or not host.get("id")
+        or not isinstance(host.get("name"), str)
+        or not host.get("name")
+        or not isinstance(host.get("online"), bool)
+        or not isinstance(host.get("paired"), bool)
+        or (
+            host.get("platform") is not None
+            and not isinstance(host.get("platform"), str)
+        )
+        for host in hosts
+    ):
+        _fail("mach: Möbius returned an invalid machine list.", 2)
+    return hosts
+
+
+def _command_result(result, expected_request_id: str):
+    required = {"request_id", "stdout", "stderr", "exit_code", "truncated"}
+    stdout = result.get("stdout")
+    stderr = result.get("stderr")
+    exit_code = result.get("exit_code")
+    truncated = result.get("truncated")
+    if (
+        not required.issubset(result)
+        or result.get("request_id") != expected_request_id
+        or not isinstance(stdout, str)
+        or not isinstance(stderr, str)
+        or isinstance(exit_code, bool)
+        or not isinstance(exit_code, int)
+        or not isinstance(truncated, bool)
+    ):
+        _fail("mach: Möbius returned an invalid command result.", 2)
+    return stdout, stderr, exit_code, truncated
+
+
+def _format(hosts) -> str:
+    rows = []
+    for h in hosts:
+        state = "online" if h.get("online") else (
+            "offline" if h.get("paired") else "waiting to pair")
+        rows.append(f"  {h['name']}  ({state})  [{h['id']}]")
+    return "\n".join(rows) or "  (no machines paired yet — pair one in Settings › Devices)"
+
+
+def _matches(hosts, machine):
+    exact = [host for host in hosts if host.get("id") == machine]
+    if exact:
+        return exact
+    needle = machine.lower()
+    # "web" must pick the machine named "web", not also "web-staging".
+    named = [host for host in hosts if (host.get("name") or "").lower() == needle]
+    if named:
+        return named
+    return [
+        host for host in hosts
+        if needle in (host.get("name") or "").lower()
+    ]
+
+
+def _is_windows(platform_name: str | None) -> bool:
+    return (platform_name or "").lower().startswith("windows")
+
+
+def _windows_command_units(command: str) -> int:
+    return len(command.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _is_absolute_remote_path(path: str, platform_name: str | None) -> bool:
+    if not _is_windows(platform_name):
+        return posixpath.isabs(path)
+    drive, tail = ntpath.splitdrive(path)
+    return bool(drive) and tail.startswith(("\\", "/"))
+
+
+def _selected_script_shell(
+    shell: str | None, platform_name: str | None,
+) -> str:
+    """Resolve the remote interpreter and reject unsupported Windows shells."""
+    if _is_windows(platform_name):
+        executable = shell or "powershell.exe"
+        allowed = {
+            "powershell": "powershell.exe",
+            "powershell.exe": "powershell.exe",
+            "pwsh": "pwsh",
+            "pwsh.exe": "pwsh.exe",
+        }
+        executable = allowed.get(executable.lower())
+        if executable is None:
+            _fail(
+                "mach: Windows script mode supports powershell or pwsh; "
+                "use a plain command for cmd.exe."
+            )
+        return executable
+    return shell or "sh"
+
+
+def _read_script() -> str:
+    # Read in bounded chunks, counting UTF-8 bytes rather than characters.
+    # Stop oversized or endless input before constructing the JSON request;
+    # _call also checks its final size, including escaping and metadata.
+    chunks = []
+    size = 0
+    while chunk := sys.stdin.read(min(64 * 1024, _MAX_REQUEST_BODY_BYTES - size + 1)):
+        size += len(chunk.encode("utf-8"))
+        if size > _MAX_REQUEST_BODY_BYTES:
+            _fail(_REQUEST_TOO_LARGE)
+        chunks.append(chunk)
+    script = "".join(chunks)
+    if not script.strip():
+        _fail("mach: --script received no script on stdin.")
+    if "\x00" in script:
+        _fail("mach: a script cannot contain a NUL byte.")
+    return script
+
+
+def main(argv) -> int:
+    machine = None
+    timeout = 60
+    cwd = None
+    description = None
+    script_mode = False
+    shell = None
+    list_commands = False
+    attach_id = None
+    output_id = None
+    cmd_parts: list[str] = []
+    it = iter(argv)
+    for tok in it:
+        if tok == "--":
+            cmd_parts.extend(it)
+            break
+        elif tok in ("-m", "--machine"):
+            machine = next(it, None)
+            if not machine:
+                _fail("mach: -m / --machine needs a machine name.")
+        elif tok in ("-t", "--timeout"):
+            raw_timeout = next(it, None)
+            try:
+                timeout = int(raw_timeout)
+            except (TypeError, ValueError):
+                _fail("mach: timeout must be a whole number of seconds, at least 1.")
+            if not 1 <= timeout <= _MAX_TIMEOUT:
+                _fail("mach: timeout must be a whole number of seconds, at least 1.")
+        elif tok in ("-C", "--cwd"):
+            cwd = next(it, None)
+            if not cwd:
+                _fail("mach: -C / --cwd needs an absolute remote directory.")
+        elif tok in ("-d", "--describe"):
+            description = " ".join((next(it, None) or "").split())
+            if not description:
+                _fail("mach: -d / --describe needs a few plain words about the command.")
+        elif tok == "--script":
+            script_mode = True
+        elif tok == "--shell":
+            shell = next(it, None)
+            if not shell:
+                _fail("mach: --shell needs an executable name such as sh or bash.")
+        elif tok == "--list":
+            print(_format(_hosts()))
+            return 0
+        elif tok == "--commands":
+            list_commands = True
+        elif tok == "--attach":
+            attach_id = next(it, None)
+            if not attach_id or not _REQUEST_ID_RE.fullmatch(attach_id):
+                _fail("mach: --attach needs a command id from `--commands`.")
+        elif tok == "--output":
+            output_id = next(it, None)
+            if not output_id or not _REQUEST_ID_RE.fullmatch(output_id):
+                _fail("mach: --output needs a command id from `--commands`.")
+        elif tok in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            cmd_parts.append(tok)
+            cmd_parts.extend(it)
+
+    if machine is None:
+        _fail("mach: name a machine with -m <machine>. Paired machines:\n"
+              + _format(_hosts()))
+    if list_commands or attach_id is not None or output_id is not None:
+        if cmd_parts or script_mode or sum((list_commands, attach_id is not None, output_id is not None)) != 1:
+            _fail("mach: --commands, --attach and --output take no command to run.")
+        host = _resolve_host(machine)
+        if list_commands:
+            return _print_commands(host)
+        return _follow(host, attach_id or output_id, attached=attach_id is not None)
+    if script_mode and cmd_parts:
+        _fail("mach: --script reads stdin; do not also provide an inline command.")
+    if shell is not None and not script_mode:
+        _fail("mach: --shell is only used with --script.")
+    if not script_mode and not cmd_parts:
+        _fail(
+            "mach: nothing to run. Use '<command>' or pipe a literal script "
+            "with --script."
+        )
+
+    host = _resolve_host(machine)
+    if not host.get("online"):
+        _fail(f"mach: {host['name']} is offline right now.")
+    if cwd is not None and not _is_absolute_remote_path(
+        cwd, host.get("platform"),
+    ):
+        _fail(
+            "mach: -C / --cwd must be an absolute path on the remote machine."
+        )
+
+    if script_mode:
+        script = _read_script()
+        command = None
+    else:
+        command = " ".join(cmd_parts)
+    if (
+        command is not None
+        and _is_windows(host.get("platform"))
+        and _windows_command_units(command) > _MAX_WINDOWS_COMMAND_CHARS
+    ):
+        _fail(
+            "mach: the remote command exceeds the Windows cmd.exe limit "
+            "(counted in UTF-16 units); use --script for long text."
+        )
+
+    request_id = secrets.token_hex(8)
+    # Admission is distinct from execution: never refresh it when retrying a
+    # POST whose response was lost. Known requests can still be rejoined.
+    payload = {"timeout": timeout, "request_id": request_id, "stream": True,
+               "admission_deadline": time.time() + _ADMISSION_SECONDS}
+    if script_mode:
+        # The current runner carries the exact script as data. It never becomes
+        # a local or remote command-line argument, avoiding quoting and OS limits.
+        payload["script"] = script
+        if shell is not None:
+            payload["shell"] = _selected_script_shell(
+                shell, host.get("platform"),
+            )
+    else:
+        payload["cmd"] = command
+    if cwd is not None:
+        payload["cwd"] = cwd
+    if description is not None:
+        # A long description is shortened, never a reason to refuse the work.
+        payload["description"] = description[:_MAX_DESCRIPTION_CHARS]
+    try:
+        res = _call(
+            f"/api/connect/hosts/{host['id']}/exec",
+            payload,
+            "POST",
+            time.monotonic() + timeout + _RESULT_GRACE_SECONDS,
+        )
+        if "exit_code" in res:
+            # A Möbius without live output waits and returns the final result.
+            return _print_result(res, request_id)
+        if res.get("request_id") != request_id:
+            _fail("mach: Möbius returned an invalid command result.", 2)
+        return _follow(host, request_id, attached=False, timeout=timeout)
+    except KeyboardInterrupt:
+        _cancel(host, request_id)
+        return 130
+
+
+def _resolve_host(machine: str) -> dict:
+    hosts = _hosts()
+    matches = _matches(hosts, machine)
+    if not matches:
+        _fail(f"mach: no paired machine matches '{machine}'. Paired machines:\n"
+              + _format(hosts))
+    if len(matches) > 1:
+        _fail(f"mach: '{machine}' is ambiguous — it matches:\n" + _format(matches))
+    return matches[0]
+
+
+def _cancel(host: dict, request_id: str) -> None:
+    try:
+        _call(
+            f"/api/connect/hosts/{host['id']}/commands/{request_id}/cancel",
+            {}, "POST",
+        )
+        sys.stderr.write(
+            f"\nmach: asked {host['name']} to stop the command.\n"
+        )
+    except SystemExit:
+        sys.stderr.write(
+            "mach: stopped waiting, but remote cancellation was not "
+            "confirmed. Check Settings › Devices before relying on it having stopped.\n"
+        )
+
+
+def _print_result(res, request_id: str, *, bodies: bool = True) -> int:
+    stdout, stderr, exit_code, truncated = _command_result(res, request_id)
+    if bodies:
+        sys.stdout.write(stdout)
+        sys.stderr.write(stderr)
+        if truncated:
+            sys.stderr.write("\nmach: output was truncated by Möbius.\n")
+    if bodies and exit_code and not (stdout or stderr):
+        sys.stderr.write(
+            f"mach: remote command exited {exit_code} without producing output.\n"
+        )
+    if res.get("output_error"):
+        sys.stderr.write(
+            "\nmach: command output is incomplete: "
+            + str(res["output_error"]) + "\n"
+        )
+    return exit_code
+
+
+def _output_view(view, request_id: str):
+    chunks = view.get("chunks")
+    next_seq = view.get("next")
+    available_next = view.get("available_next", next_seq)
+    if (
+        view.get("request_id") != request_id
+        or not isinstance(chunks, list)
+        or isinstance(next_seq, bool)
+        or not isinstance(next_seq, int)
+        or (available_next is not None and (
+            isinstance(available_next, bool) or not isinstance(available_next, int)
+        ))
+        or any(
+            not isinstance(chunk, dict)
+            or chunk.get("stream") not in ("stdout", "stderr")
+            or not isinstance(chunk.get("text"), str)
+            or isinstance(chunk.get("seq"), bool)
+            or not isinstance(chunk.get("seq"), int)
+            for chunk in chunks
+        )
+    ):
+        _fail("mach: Möbius returned an invalid output response.", 2)
+    return chunks, next_seq, available_next
+
+
+def _latest(chunks: list) -> list:
+    """The newest chunks that fit the attach backlog, oldest first."""
+    kept, size = [], 0
+    for chunk in reversed(chunks):
+        size += len(chunk["text"])
+        if kept and size > _ATTACH_BACKLOG_CHARS:
+            break
+        kept.append(chunk)
+    return kept[::-1]
+
+
+def _follow(
+    host: dict, request_id: str, *, attached: bool, timeout: int | None = None,
+) -> int:
+    """Print a command's output as it arrives, then exit with its status.
+
+    Attaching starts from the latest output rather than replaying everything.
+    A call that started the command stops waiting once its time limit plus a
+    grace period passes without a result: the machine may be offline, and the
+    command can still be attached to later.
+    """
+    cursor = 0
+    printed = False
+    missed = False
+    backlog = attached
+    hinted = attached
+    began = time.monotonic()
+    give_up_at = None if timeout is None else began + timeout + _RESULT_GRACE_SECONDS
+    base = f"/api/connect/hosts/{host['id']}/commands/{request_id}/output"
+    try:
+        while True:
+            view = _call(
+                f"{base}?after={cursor}&wait={_OUTPUT_WAIT_SECONDS}",
+                retry_until=time.monotonic() + _OUTPUT_RETRY_SECONDS,
+            )
+            chunks, next_seq, available_next = _output_view(view, request_id)
+            prior_cursor = cursor
+            if backlog:
+                backlog = False
+                latest = _latest(chunks)
+                if len(latest) < len(chunks):
+                    sys.stderr.write("mach: …showing the latest output…\n")
+                    chunks = latest
+                    cursor = latest[0]["seq"]
+            for chunk in chunks:
+                if chunk["seq"] != cursor:
+                    missed = True
+                    sys.stderr.write("\nmach: …some output was not kept…\n")
+                target = sys.stdout if chunk["stream"] == "stdout" else sys.stderr
+                target.write(chunk["text"])
+                target.flush()
+                printed = True
+                cursor = chunk["seq"] + 1
+            cursor = max(cursor, next_seq)
+            result = view.get("result")
+            if isinstance(result, dict):
+                # The final result can arrive on the first of several output
+                # pages. Drain the retained log before reporting completion.
+                if available_next is not None and cursor < available_next:
+                    if cursor <= prior_cursor:
+                        _fail("mach: Möbius output pagination made no progress.", 2)
+                    continue
+                output_seq = view.get("output_seq")
+                if isinstance(output_seq, int) and cursor < output_seq:
+                    missed = True
+                if printed and missed:
+                    sys.stderr.write(
+                        "\nmach: some live output was not delivered; the "
+                        "command's final output follows.\n"
+                    )
+                return _print_result(
+                    result, request_id, bodies=(not printed or missed),
+                )
+            now = time.monotonic()
+            if give_up_at is not None and now >= give_up_at:
+                sys.stderr.write(
+                    f"mach: {host['name']} has not reported {request_id} "
+                    "after its time limit; the machine may be offline. "
+                    f"Check later with --attach {request_id}.\n"
+                )
+                return 124
+            if not hinted and now - began >= _ATTACH_HINT_AFTER_SECONDS:
+                hinted = True
+                sys.stderr.write(
+                    f"mach: still running on {host['name']} as {request_id}. "
+                    f"If this call is killed, resume with: "
+                    f"mach -m {host['id']} --attach {request_id}\n"
+                )
+    except KeyboardInterrupt:
+        if not attached:
+            raise
+        sys.stderr.write(
+            f"\nmach: stopped following; {request_id} keeps running on "
+            f"{host['name']}.\n"
+        )
+        return 130
+
+
+def _print_commands(host: dict) -> int:
+    listing = _call(f"/api/connect/hosts/{host['id']}/commands")
+    running = listing.get("running")
+    recent = listing.get("recent")
+    if not isinstance(running, list) or not isinstance(recent, list):
+        _fail("mach: Möbius returned an invalid command list.", 2)
+    now = time.time()
+    lines = [f"{host['name']}:"]
+    if not running:
+        lines.append("  nothing running")
+    for item in running:
+        if not isinstance(item, dict):
+            continue
+        started = item.get("started_at")
+        age = f"{int(now - started)}s ago" if isinstance(started, (int, float)) else "starting"
+        lines.append(
+            f"  {item.get('id')}  {item.get('state')}  started {age}  "
+            f"limit {item.get('timeout')}s  {item.get('label') or ''}".rstrip()
+        )
+    for item in recent:
+        if not isinstance(item, dict):
+            continue
+        finished = item.get("finished_at")
+        age = f"{int(now - finished)}s ago" if isinstance(finished, (int, float)) else ""
+        lines.append(
+            f"  {item.get('id')}  finished {age}  {item.get('outcome')} "
+            f"(exit {item.get('exit_code')})  {item.get('label') or ''}".rstrip()
+        )
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        raise SystemExit(130)

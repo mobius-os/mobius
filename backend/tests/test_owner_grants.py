@@ -1,11 +1,10 @@
 """The owner grant: the owner's confirmation, minted only by the owner's own session and spent once."""
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from app import applied_app_runtime, auth as auth_mod, contribution_records, models, owner_grants
+from app import auth as auth_mod, contribution_records, models, owner_grants
 from tests.test_contribution_direct_merge import MOVED, NAME, NUMBER, SHA, desk  # noqa: F401  (fixture and constants)
 
 MERGE = {"repo": NAME, "number": NUMBER, "head_sha": SHA}
@@ -165,27 +164,29 @@ def test_an_app_an_agent_and_a_helper_can_neither_preview_nor_mint(desk, db):
   assert desk.github.calls == []
 
 
-def declare_owner_confirm(db, slug):
-  """What installing an app whose mobius.json says owner_confirm leaves behind: its accepted manifest."""
-  app = db.query(models.App).filter_by(slug=slug).one()
-  app.runtime_revision = "a" * 40
-  accepted = applied_app_runtime.runtime_parent(app.id) / app.runtime_revision
-  accepted.mkdir(parents=True)
-  (accepted / "mobius.json").write_text(json.dumps({"id": slug, "owner_confirm": True}))
-  db.commit()
-
-
-def test_an_app_that_declares_owner_confirm_merges_only_with_a_grant_for_that_exact_request(desk, db):
-  assert desk.post("contribute").status_code == 200  # no declaration: the app merges as it always did
-  desk.github.pull.update(merged=False, state="open")
-  declare_owner_confirm(db, "contribute")
-  refused = desk.post("contribute")
+def test_every_app_token_merges_only_with_a_grant_for_that_exact_request_whatever_it_declares(desk, db):
+  """The per-app opt-in ended: an app that never declared owner_confirm is refused without the owner's tap."""
+  refused = desk.post("contribute", tapped=False)
   assert refused.status_code == 403 and refused.json()["detail"] == owner_grants.OWNER_GRANT_REQUIRED
   assert confirm(desk, "merge", MERGE).status_code == 200
-  assert desk.post("contribute", {**MERGE, "head_sha": MOVED}).status_code == 403  # another head is not covered
-  assert desk.post("contribute").status_code == 200  # the grant for the head the owner saw is still live
-  assert desk.post("contribute").status_code == 403  # and one request spends it
-  assert [merge["sha"] for merge in desk.github.merges] == [SHA, SHA]
+  assert desk.post("contribute", {**MERGE, "head_sha": MOVED}, tapped=False).status_code == 403  # another head
+  assert desk.post("contribute", tapped=False).status_code == 200  # the grant for the head the owner saw
+  desk.github.pull.update(merged=False, state="open")
+  assert desk.post("contribute", tapped=False).status_code == 403  # and one request spends it
+  assert [merge["sha"] for merge in desk.github.merges] == [SHA]
+
+
+def test_an_app_token_an_agent_minted_cannot_spend_the_owners_grant(desk, db):
+  owner = db.query(models.Owner).first()
+  agent = auth_mod.create_agent_token("desk-chat", owner.username, owner.token_epoch, run_id="desk-run")
+  minted = desk.client.post("/api/auth/app-token", json={"app_id": desk.app_id},
+                            headers={"Authorization": f"Bearer {agent}"}).json()["token"]
+  assert confirm(desk, "merge", MERGE).status_code == 200
+  laundered = desk.client.post(f"/api/github/contributions/{desk.app_id}/pulls/merge", json=MERGE,
+                               headers={"Authorization": f"Bearer {minted}"})
+  assert laundered.status_code == 403
+  assert desk.github.merges == []
+  assert desk.post("contribute", tapped=False).status_code == 200  # the grant was left for the app's own token
 
 
 def test_every_status_change_the_owner_taps_has_an_action_a_grant_can_cover():

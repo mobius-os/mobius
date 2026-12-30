@@ -29,7 +29,7 @@ class SharedAccessError(HTTPException):
 
 
 def account_unlinked() -> SharedAccessError:
-  return SharedAccessError(409, "Link your mobius.you account in Identity first.", "account_unlinked")
+  return SharedAccessError(409, "Link your mobius.you account in Settings › Accounts › Möbius first.", "account_unlinked")
 
 
 # Directory error codes with a message the owner can act on. Any other code is

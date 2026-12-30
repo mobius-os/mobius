@@ -25,6 +25,7 @@ export const DEFERRED_CHUNK_NAMES = Object.freeze([
   'GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView',
   'KeyQuestionCard', 'KeyRequest', 'ToolEditPreview', 'DiffView', 'HelperPreview', 'LiveFrame', 'screenControlPage',
   'Switch',
+  'PublishChanges',
 ])
 
 const STATIC_IMPORT = /(?:^|[;\s}])(?:import|export)\s*(?:[\w$*{}\s,]*?from\s*)?["'](\.\/[^"']+\.js)["']/g

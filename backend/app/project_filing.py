@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import re
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -350,17 +351,24 @@ async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
 
 
 def _remember_started(data_dir: Path, work: _Work, paths: list[str]) -> None:
-  """Except a file that is only deleted here: the last commit still holds what
-  someone else wrote in it, and discarding the changes brings that back."""
-  from app import project_agent_access, project_git
+  """Except a file that is only deleted here: what someone else wrote in it
+  comes back when the changes since the last commit are discarded, or when the
+  version that deleted it is undone. Runs before this change has a version of
+  its own. Where that cannot be told, the owner reviews the file."""
+  from app import project_agent_access, project_git, project_history
   with SessionLocal() as db:
     project = db.get(models.Project, work.project_id)
     if project is None:
       return
     confined, repository = project_agent_access.is_confined(db, project), project.github_repository
-  with project_git.untrusted_settings(confined, repository=repository):
-    committed = project_git.in_last_commit(work.root, paths)
-  if started := set(paths) - committed:
+  try:
+    with project_git.untrusted_settings(confined, repository=repository):
+      held = project_git.in_last_commit(work.root, paths)
+    held |= project_history.ever_held(work.project_id, paths)
+  except (project_git.GitProjectError, subprocess.SubprocessError, OSError) as exc:
+    log.warning("cannot tell what else project %s's new notes held: %s", work.project_id, exc)
+    return
+  if started := set(paths) - held:
     project_knowledge.add_filed(data_dir, work.project_id, started)
 
 
@@ -490,12 +498,18 @@ def _chats_readable_from(db, project: models.Project) -> int | None:
   while they may not.
 
   Not in a shared project: there a chat may be private to one person, and
-  only what an agent saved on purpose may reach everyone. Once it is private
+  only what an agent saved on purpose may reach everyone. Nor while an
+  invitation is open: whoever accepts it reads the notes. Once it is private
   and trusted again, only what came after that counts. Nor while knowledge
   that came with the project awaits the owner's review."""
   from app import project_agent_access
   from app.routes.projects import _project_root
-  if project_agent_access.is_confined(db, project) or project_knowledge.withheld(
+  invited = db.query(models.ProjectInvite.id).filter(
+    models.ProjectInvite.project_id == project.id,
+    models.ProjectInvite.revoked_at.is_(None), models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.expires_at > now_naive_utc(),
+  ).first()
+  if invited or project_agent_access.is_confined(db, project) or project_knowledge.withheld(
     Path(get_settings().data_dir), project, _project_root(project),
   ):
     return None
@@ -678,9 +692,11 @@ def _tonight(now: datetime, zone: ZoneInfo) -> datetime:
 
 def due(now: datetime) -> list[str]:
   """Projects not filed yet tonight whose last time failed, or that have had
-  something new since: a saved fact, or a chat that was used."""
+  something new since: a saved fact, a chat that was used, or an invitation
+  that ended unused, for its chats were held back while it was open."""
   project, filing = models.Project, models.ProjectFiling
-  fact, chat = models.ProjectFact, models.Chat
+  fact, chat, invite = models.ProjectFact, models.Chat, models.ProjectInvite
+  invite_ended = func.coalesce(invite.revoked_at, invite.expires_at)
   with SessionLocal() as db:
     tonight = _tonight(now, _owner_zone(db))
     before = func.coalesce(filing.tried_at, tonight - FIRST_LOOK_BACK)
@@ -693,6 +709,10 @@ def due(now: datetime) -> list[str]:
       | exists().where(
         chat.project_id == project.id, chat.deleted_at.is_(None),
         chat.created_at <= tonight, chat.updated_at > before,
+      )
+      | exists().where(
+        invite.project_id == project.id, invite.consumed_at.is_(None),
+        invite_ended > before, invite_ended <= tonight,
       ),
     )]
 

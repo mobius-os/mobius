@@ -1123,6 +1123,7 @@ class AppendPending(_Command):
   answer_site_run_id: str | None = None
   # The answers come from the owner's own signed-in shell
   # (deps.is_owner_typed_principal); never stamps the carrier as typed words.
+  # Only that shell answers a set card.
   owner_session: bool = False
 
 
@@ -1522,10 +1523,20 @@ class PrepareRestartIntents(_Command):
   in-process token owner, commits every accepted stamp in one transaction, and
   returns only the accepted pairs. Invalid/stale pairs are ordinary skips so
   one turn finishing during preparation cannot block the other live turns.
+
+  ``starting_chat_ids`` are chats whose turn has no attached provider, so the
+  process cannot name its run and has fenced it from sending its prompt. The
+  actor stamps the chat's latest running row; a chat without one (not committed
+  yet, or already stopped) is skipped. A row that had crossed the provider-entry
+  boundary without any output is moved back before it, because its input never
+  arrived: the continuation must carry that input. A row with output is an
+  older attempt that did run, and keeps its record. A prompt already on its
+  way to Codex at that moment may arrive twice, which beats losing it.
   """
 
   restart_nonce: str = ""
   runs: list[dict[str, str]] = field(default_factory=list)
+  starting_chat_ids: list[str] = field(default_factory=list)
   previous_restart_nonce: str = ""
 
 
@@ -7181,7 +7192,15 @@ class ChatWriterActor:
     accepted: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     changed = False
-    for item in cmd.runs:
+    starting = {
+      run.id: run for run in db.query(ChatRun).filter(
+        ChatRun.chat_id.in_(cmd.starting_chat_ids),
+        ChatRun.status == "running",
+      )
+    } if cmd.starting_chat_ids else {}
+    for item in [*cmd.runs, *(
+      {"chat_id": run.chat_id, "run_token": run.id} for run in starting.values()
+    )]:
       chat_id = str(item.get("chat_id") or "")
       run_token = str(item.get("run_token") or "")
       key = (chat_id, run_token)
@@ -7205,6 +7224,16 @@ class ChatWriterActor:
         continue
       if run.restart_nonce != cmd.restart_nonce:
         run.restart_nonce = cmd.restart_nonce
+        changed = True
+      live = chat.live_assistant or {}
+      if (
+        run_token in starting and run.provider_execution_admitted
+        and live.get("id") == run_token and not live.get("blocks")
+      ):
+        run.provider_execution_admitted = False
+        run.admitted_wait_results_json = []
+        run.admitted_dependency_results_json = []
+        run.peer_message_delivery_pending = False
         changed = True
       accepted.append({"chat_id": chat_id, "run_token": run_token})
 

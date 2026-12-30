@@ -1,6 +1,7 @@
 // The Keys row on the main Settings page shows only how many keys there are
 // and when one was last used: opening Settings must never reveal which
 // services the owner holds keys for. Their names appear only on the Keys page.
+import './ssrRenderServer.mjs' // the real React
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'
@@ -27,14 +28,14 @@ test("the overview row counts the owner's keys without naming them", () => {
     sites: SITES, chat_id: null, key_exists: false, granted: false,
   }])
   assert.match(row, /2 keys/)
-  assert.match(row, /Last used/)
+  assert.match(row, /last used/)
   assert.match(row, /1 needs you/)
   assert.doesNotMatch(row, /nasa|tiles|maps/)
 })
 
 test('one key reads as one key, still unnamed', () => {
   const row = overviewRow([{ name: 'nasa', grants: {} }])
-  assert.match(row, /1 key</)
-  assert.match(row, /Not used yet/)
+  assert.match(row, /1 key ·/)
+  assert.match(row, /not used yet/)
   assert.doesNotMatch(row, /nasa/)
 })

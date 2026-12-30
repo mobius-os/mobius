@@ -69,7 +69,7 @@ import {
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { answerRefusalSheet, paysWithCredits } from '../../lib/creditsPayment.js'
 import { fileExportInk, finishAppFileExport } from '../../lib/appFileExport.js'
-import { closeAppOwnerGrant } from '../../lib/appOwnerGrant.js'
+import { closeAppOwnerGrant, reviewAppOwnerGrant } from '../../lib/appOwnerGrant.js'
 import { finishAppModelControls } from '../../lib/appModelControls.js'
 import OwnerConfirmSheet from './OwnerConfirmSheet.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
@@ -992,6 +992,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   }
   function closeModelControls(result = { ok: true }) {
     finishAppModelControls({ pendingRef: pendingModelControlsRef, setPending: setPendingModelControls, result })
+  }
+  function reviewOwnerGrant() {
+    void reviewAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant })
   }
   function confirmOwnerGrant() {
     return confirmAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant,
@@ -2399,7 +2402,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       )}
       {pendingOwnerGrant && visible && (
         <OwnerConfirmSheet appName={appName} themeColor={themeColor} request={pendingOwnerGrant}
-          onCancel={cancelOwnerGrant} onConfirm={confirmOwnerGrant} />
+          onCancel={cancelOwnerGrant} onConfirm={confirmOwnerGrant} onChanged={reviewOwnerGrant} />
       )}
       {pendingOwnerAnswer && visible && !pendingFileExport && !pendingOwnerGrant && (
         <Suspense fallback={null}>

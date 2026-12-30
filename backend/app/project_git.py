@@ -16,7 +16,7 @@ process outside a room reads those settings:
   settings file but the repository's own, so a program Git starts there
   reaches no more than the agent that could have named it;
 - GitHub fetch and push run in a scratch repository the server creates
-  (``github_contribution_git``, as contribution checkouts do): no system or
+  (``server_git``, as contribution checkouts do): no system or
   global settings, https only, and only the repository the owner connected or
   imported (``Project.github_repository``), never one the room's origin names.
   The project's objects are read through an alternates file. A local command
@@ -837,7 +837,7 @@ def _github_scratch(context: "_GitContext"):
   connected and a runner for Git in it. No process that can reach GitHub
   reads the project's settings, hooks or attributes, and the room's origin
   never chooses where the owner's GitHub sign-in goes."""
-  from app.github_contribution_git import _git_env, _run_cmd, _server_scratch
+  from app.server_git import _git_env, _run_cmd, _server_scratch
   repository = _connected_repository(context)
   if repository is None:
     raise GitProjectError(

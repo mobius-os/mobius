@@ -7,7 +7,10 @@ import asyncio
 import uuid
 from urllib.parse import urlsplit
 
+import pytest
+
 from app import models, project_guest_chats
+from app.timeutil import now_naive_utc
 from tests._member_roles import set_member_role
 
 
@@ -562,6 +565,53 @@ def test_the_owner_shares_her_chat_and_members_only_read_it(client, auth, db):
   client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": False})
   assert client.get(f"/api/chats/{own}", headers=headers).status_code == 403
   assert client.get(f"/api/projects/{project}/guest-chats", headers=sam).json() == []
+
+
+@pytest.mark.parametrize("ending", ["removed", "left"])
+def test_whoever_joins_after_everyone_left_does_not_see_chats_shared_before(client, auth, db, ending):
+  project, sam_id, sam = _member(client, auth, name="Sam")
+  _project, kim_id, _kim = _member(client, auth, name="Kim", project=project)
+  own = _owner_chat(db, project)
+  client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": True})
+
+  assert client.delete(f"/api/projects/{project}/members/{kim_id}", headers=auth).status_code == 204
+  # Sam is still there, so nothing changes for the two of them.
+  assert [row["id"] for row in client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()] == [own]
+  if ending == "removed":
+    ended = client.delete(f"/api/projects/{project}/members/{sam_id}", headers=auth)
+  else:
+    ended = client.post(f"/api/projects/{project}/member-access/leave", headers=sam)
+  assert ended.status_code == 204, ended.text
+  assert client.get(f"/api/projects/{project}/chats", headers=auth).json()[0]["shared"] is False
+
+  _project, _mo_id, mo = _member(client, auth, name="Mo", project=project)
+  assert client.get(f"/api/projects/{project}/guest-chats", headers=mo).json() == []
+  refused = client.post(
+    f"/api/projects/{project}/guest-chats/{own}/embed-capability",
+    headers=mo, json={"instance_id": "mo-instance-000001"},
+  )
+  assert refused.status_code == 404
+
+
+def test_the_update_ends_shares_left_in_projects_everyone_had_left(client, auth, db):
+  from app.schema_migrations import _end_shares_of_left_projects
+  left, sam_id, _sam = _member(client, auth, name="Sam")
+  still_shared, _kim_id, _kim = _member(client, auth, name="Kim")
+  never_shared = client.post("/api/projects", headers=auth, json={"name": "New", "template_id": "blank"}).json()["id"]
+  chats = {project: _owner_chat(db, project) for project in (left, still_shared, never_shared)}
+  shared_at = now_naive_utc()
+  assert client.delete(f"/api/projects/{left}/members/{sam_id}", headers=auth).status_code == 204
+  db.add_all(models.ProjectSharedChat(chat_id=chat, shared_at=shared_at) for chat in chats.values())
+  since = _owner_chat(db, left)
+  db.add(models.ProjectSharedChat(chat_id=since))
+  db.commit()
+  for _again in range(2):
+    _end_shares_of_left_projects(db.get_bind())
+    db.expire_all()
+    # A share made while nobody was there is meant for whoever comes.
+    assert {row.chat_id for row in db.query(models.ProjectSharedChat)} == {
+      chats[still_shared], chats[never_shared], since,
+    }
 
 
 def test_a_chat_in_a_shared_project_cannot_be_filed_elsewhere(client, auth, db):

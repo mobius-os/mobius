@@ -1,5 +1,6 @@
 from app.chat_writer import create_chat
 import asyncio
+import contextlib
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -5084,6 +5085,52 @@ def test_explicit_data_dir_reaches_session_lock_and_runner_without_server_settin
     "lock_data_dir": str(tmp_path),
     "inner_data_dir": str(tmp_path),
   }
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_finished_turn_ends_the_long_hold_on_the_usage_reading(monkeypatch, tmp_path, fails):
+  from app import codex_session_lock, provider_usage
+
+  class _Ownership:
+    def release(self):
+      return None
+
+  async def fake_acquire(_data_dir):
+    return _Ownership()
+
+  async def fake_inner(*_args, **_kwargs):
+    if fails:
+      raise RuntimeError("turn failed")
+    return {"session_id": None, "cost_usd": None, "error": None}
+
+  probes = []
+
+  async def fake_snapshot(_provider_id, _data_dir):
+    probes.append(clock[0])
+    return {"state": "ready", "windows": [{"used_percent": len(probes)}]}
+
+  clock = [1000.0]
+  monkeypatch.setattr(provider_usage.time, "monotonic", lambda: clock[0])
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", fake_snapshot)
+  monkeypatch.setattr(codex_session_lock, "acquire_codex_session_activity_async", fake_acquire)
+  monkeypatch.setattr(codex_sdk_runner, "_run_codex_sdk_turn", fake_inner)
+
+  async def scenario():
+    read = lambda: provider_usage.read_provider_usage("codex", str(tmp_path))
+    await read()
+    clock[0] += 60
+    await read()
+    assert len(probes) == 1
+    with contextlib.suppress(RuntimeError):
+      await codex_sdk_runner.run_codex_sdk_turn(
+        user_message="hi", session_id=None, base_env={}, cwd=str(tmp_path),
+        chat_id="usage", bc=_FakeBroadcast(), pending_questions={}, db=None,
+        data_dir=str(tmp_path),
+      )
+    await read()
+    assert len(probes) == 2
+
+  asyncio.run(scenario())
 
 
 def test_explicit_data_dir_configures_sdk_without_server_settings(
