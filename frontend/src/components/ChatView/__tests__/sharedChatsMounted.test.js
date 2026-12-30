@@ -447,6 +447,27 @@ test('a guest’s message names them for the owner even when only theirs are loa
   } finally { await context.close() }
 })
 
+test('before anyone writes, a shared chat names its people at the top, clear of the composer', { skip }, async () => {
+  const { context, page, errors } = await open('chat=trip&sheet=people&new=1')
+  try {
+    const chat = page.locator('.shell__view--active[data-chat-id="trip"] .chat--empty')
+    await chat.locator('.chat__people', { hasText: 'With @alice and @bob' }).waitFor({ timeout: 60000 })
+    await settled(page)
+    await shot(page, 'new-426')
+    const { line, body, foot } = await chat.evaluate(node => {
+      const edges = box => ({ top: box.top, bottom: box.bottom })
+      return {
+        line: edges(node.querySelector('.chat__people').getBoundingClientRect()),
+        body: edges(node.getBoundingClientRect()),
+        foot: edges(node.querySelector('.chat__foot').getBoundingClientRect()),
+      }
+    })
+    assert.ok(Math.abs(line.top - body.top) <= 1, `the line opens the chat (${line.top} vs ${body.top})`)
+    assert.ok(line.bottom <= foot.top, `the composer does not cover it (${line.bottom} vs ${foot.top})`)
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
 for (const [card, words, choice] of [['approval', 'Send “Trip dates”', 'Deny'], ['key', 'Allow a new key', 'Not now']]) {
   test(`a guest sees the owner’s open ${card} card but no way to answer it`, { skip }, async () => {
     const asked = page => page.locator('.qcard', { hasText: words })
