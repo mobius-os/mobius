@@ -11,13 +11,15 @@ export function watchComposerMic(group) {
   let frame = 0
   const measure = () => {
     frame = 0
+    // Alone in its slot, the mic never lies over the draft.
+    const beside = !group.querySelector('.chat__action--rest')
     const content = row.querySelector('.chat__markdown-input .cm-content')
     const scroller = content?.closest('.cm-scroller')
     // The plain textarea shown until the editor loads has no text boxes to
     // measure, so there any draft hides the mic.
-    let covered = Boolean(mic.nextElementSibling && row.querySelector('textarea.chat__input')?.value)
+    let covered = Boolean(beside && row.querySelector('textarea.chat__input')?.value)
     // The placeholder is painted inside a line, but it is not a draft.
-    if (scroller && mic.nextElementSibling && !content.querySelector('.cm-placeholder')) {
+    if (scroller && beside && !content.querySelector('.cm-placeholder')) {
       // Compute the mic's landing slot, not its in-flight position. A pasted
       // draft can already cover the slot before the slide animation finishes.
       const bounds = group.getBoundingClientRect()
@@ -53,6 +55,8 @@ export function watchComposerMic(group) {
   // initial mount. Scroll matters for capped drafts; resize for responsive wrap.
   const text = new MutationObserver(schedule)
   text.observe(row, { childList: true, characterData: true, subtree: true })
+  // The primary button changes state in place, by class.
+  text.observe(group, { attributes: true, attributeFilter: ['class'], subtree: true })
   const size = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule)
   size?.observe(row)
   row.addEventListener('scroll', schedule, { capture: true, passive: true })

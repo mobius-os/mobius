@@ -11,9 +11,9 @@ import { publicFileUrl } from '../../lib/publicFile.js'
 export function ComposerAction({ kind }) {
   return <span className="chat__input-actions" aria-hidden="true">
     <span className="chat__action chat__mic"><ComposerMicIcon /></span>
-    {kind !== 'mic' && <span className={`chat__action ${kind === 'stop' ? 'chat__stop' : 'chat__send'}`}>
-      <PrimaryActionGlyphs action={kind} />
-    </span>}
+    <span className={`chat__action ${kind === 'mic' ? 'chat__action--rest' : kind === 'stop' ? 'chat__stop' : 'chat__send'}`}>
+      <PrimaryActionGlyphs action={kind === 'mic' ? 'rest' : kind} />
+    </span>
   </span>
 }
 

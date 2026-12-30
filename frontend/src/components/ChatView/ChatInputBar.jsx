@@ -160,8 +160,8 @@ function draftLeadsWithCommand(text) {
   ))
 }
 
-/** The primary action — Steer / Send / Stop — resolves independently of
- *  the microphone, which stays mounted and slides beside it.
+/** The primary action — Steer / Send / Stop, or none — resolves independently
+ *  of the microphone, which stays mounted and slides beside it.
  *
  *  When queued work exists (`showSteer`), the Stop square is swapped for a
  *  fast-forward button immediately — including the brief persistence
@@ -171,20 +171,26 @@ function draftLeadsWithCommand(text) {
  *  false and the Stop square returns, and while the composer has text the Send
  *  button (queue-another) still wins over both.
  *
- *  Send, Steer, and Stop are states of the same primary action. They
- *  deliberately share the `primary` key so React preserves the action
- *  target. Its glyph stack stays mounted so CSS can finish the directional
- *  glyph before Stop appears, without timing state in React. Send → Steer
- *  remains immediate. */
+ *  Send, Steer, Stop and the empty resting slot are states of the same
+ *  button. They deliberately share the `primary` key so React preserves the
+ *  element, and its glyph stack stays mounted: CSS can then finish one glyph
+ *  before the next appears, and reverse a change that typing interrupts,
+ *  without timing state in React. Send and Steer share one disc, so the swap
+ *  between them remains immediate. */
 export function PrimaryActionGlyphs({ action }) {
   return (
     <span className={`chat__action-glyphs chat__action-glyphs--${action}`} aria-hidden="true">
-      <ArrowRight className="chat__action-glyph chat__action-glyph--send" width={24} height={24} />
-      <DoubleChevronRight className="chat__action-glyph chat__action-glyph--steer" width={20} height={20} />
+      <span className="chat__action-disc">
+        <ArrowRight className="chat__action-glyph chat__action-glyph--send" width={24} height={24} />
+        <DoubleChevronRight className="chat__action-glyph chat__action-glyph--steer" width={20} height={20} />
+      </span>
       <Stop className="chat__action-glyph chat__action-glyph--stop" width={28} height={28} />
     </span>
   )
 }
+
+// A button that comes to rest while focused lets the focus go, as if removed.
+const dropFocus = element => { element?.blur() }
 
 function TurnAction({
   sending, stopReady = true, listening, hasInput, hasUploading, showSteer, steerReady,
@@ -266,7 +272,13 @@ function TurnAction({
       </button>
     )
   }
-  return null
+  // Nothing to do: the same button rests unseen, so the action can fade out as
+  // the mic returns to its slot.
+  return (
+    <button key="primary" ref={dropFocus} className="chat__action chat__action--rest" type="button" disabled tabIndex={-1} aria-hidden="true">
+      <PrimaryActionGlyphs action="rest" />
+    </button>
+  )
 }
 
 export function PrimaryAction({ listening, submissionBlocked, onToggleVoice, ...turnProps }) {

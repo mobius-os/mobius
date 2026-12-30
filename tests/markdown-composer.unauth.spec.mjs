@@ -372,7 +372,7 @@ for (const { width, field, pad, action, brainGlyph } of [
     await expect(pill).toHaveCSS('height', field)
     await expect(pill).toHaveCSS('padding-top', pad)
     await expect(pill).toHaveCSS('padding-bottom', pad)
-    await expect(page.locator('.chat__action')).toHaveCSS('width', action)
+    await expect(page.locator('.chat__mic')).toHaveCSS('width', action)
     await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', field)
     await expect(page.locator('.chat__brain-usage')).toHaveCSS('height', field)
     await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', brainGlyph)

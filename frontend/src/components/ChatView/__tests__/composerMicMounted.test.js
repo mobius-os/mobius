@@ -143,6 +143,52 @@ test('the mic and Stop coexist while a reply is running', { skip }, async () => 
   } finally { await page.close() }
 })
 
+for (const sending of [true, false]) {
+  test(`emptying and refilling the box reverses the primary action smoothly (${sending ? 'running' : 'idle'})`, { skip }, async () => {
+    const page = await shell.browser.newPage({ viewport: { width: 390, height: 860 } })
+    try {
+      await page.goto(`${shell.origin}/shell/?shell=1${sending ? '&sending=1' : ''}`)
+      await page.locator('.chat__markdown-input .cm-content:visible').first().waitFor({ timeout: 60000 })
+      const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+      await editor.fill('draft')
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.chat__action-disc')).opacity === '1')
+      const { same, refilled, lowest, during, away } = await page.evaluate(async sending => {
+        const button = document.querySelector('.chat__send')
+        const disc = button.querySelector('.chat__action-disc')
+        const opacity = () => Number(getComputedStyle(disc).opacity)
+        const frame = () => new Promise(requestAnimationFrame)
+        const changed = () => new Promise(done => {
+          const seen = new MutationObserver(() => { seen.disconnect(); done(opacity()) })
+          seen.observe(button, { attributes: true, attributeFilter: ['class'] })
+        })
+        const away = sending ? 'chat__stop' : 'chat__action--rest'
+        // A slow frame can miss the change half way, so catch it on a retry.
+        for (let turn = 0; turn < 40; turn += 1) {
+          const emptied = changed()
+          window.composerFixture.replace('')
+          await emptied
+          const leftFor = button.classList.contains(away)
+          while (opacity() > 0.9) await frame()
+          const during = opacity()
+          const next = changed()
+          window.composerFixture.replace('draft')
+          const refilled = await next
+          let lowest = refilled
+          while (opacity() < 1) { lowest = Math.min(lowest, opacity()); await frame() }
+          if (during > 0.05) {
+            return { same: document.querySelector('.chat__send') === button, refilled, lowest, during, away: leftFor }
+          }
+        }
+        return {}
+      }, sending)
+      assert.equal(away, true, 'the emptied box shows Stop, or leaves the slot to the mic')
+      assert.equal(same, true, 'Send, Stop and the empty slot are one element')
+      assert.ok(refilled < 1 && refilled <= during + 0.01, `Send carries on from ${during}, it does not snap back (${refilled})`)
+      assert.ok(lowest >= refilled - 0.01, `and only fills in from there (${lowest})`)
+    } finally { await page.close() }
+  })
+}
+
 test('an empty box keeps the mic beside Stop, however narrow', { skip }, async () => {
   const page = await shell.browser.newPage({ viewport: { width: 260, height: 860 } })
   try {

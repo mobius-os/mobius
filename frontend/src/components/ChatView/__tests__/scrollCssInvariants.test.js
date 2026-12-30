@@ -248,7 +248,7 @@ test('on a phone every full-width foot row reaches as far past the column as the
 test('in dark mode the Brain and mic share one light grey; the send arrow keeps its accent contrast colour', () => {
   assert.match(css, /:root \{\s*--composer-ink: color-mix\(in srgb, var\(--text\) \d+%, var\(--bg\)\);\s*\}/,
     'defined on :root so controls reused outside the composer row resolve it')
-  assert.match(ruleBody('.chat__send'), /color: var\(--accent-fg\);/)
+  assert.match(ruleBody('.chat__action-disc'), /color: var\(--accent-fg\);/)
   assert.match(ruleBody('.chat__mic'), /color: light-dark\(var\(--muted\), var\(--composer-ink\)\);/)
   assert.match(ruleBody('.chat__brain-usage'), /color: light-dark\(var\(--text\), var\(--composer-ink\)\);/)
 })
