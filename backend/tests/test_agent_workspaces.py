@@ -2485,7 +2485,7 @@ def test_a_members_agent_gets_no_commit_from_before_they_joined(client, auth, db
   secret = _history_with_a_removed_password(root)
   ws = _member_ws(db, project, "mo-history")
   assert (ws.folder / "notes.txt").read_text() == "nothing here\n"
-  assert _git(ws.folder, "log", "--all", "--format=%s") == "remove the password"  # only what the files stand on
+  assert _git(ws.folder, "log", "--all", "--format=%s") == "The project when this copy was made"
   assert _git(ws.folder, "status", "--porcelain") == ""
   assert not _holds_text(ws.folder, "hunter2")
   assert subprocess.run(["git", "-C", str(ws.folder), "cat-file", "-e", secret], capture_output=True).returncode
@@ -2576,7 +2576,7 @@ def test_a_message_sent_after_stop_waits_for_the_older_history_being_replaced(cl
 
   again = asyncio.run(overlap())
   assert len(begun) == 1 and not agent_workspaces._copying
-  assert _git(again.folder, "log", "--format=%s") == "remove the password"
+  assert _git(again.folder, "log", "--format=%s") == "The project when this copy was made"
 
 
 def test_a_members_older_copy_with_a_read_only_folder_in_its_git_still_runs(client, auth, db):
@@ -2589,7 +2589,7 @@ def test_a_members_older_copy_with_a_read_only_folder_in_its_git_still_runs(clie
   os.chmod(ws.folder / ".git/kept", 0o555)
   again = asyncio.run(agent_workspaces.prepare(ws.chat_id))
   assert not (again.folder / ".git/kept").exists()
-  assert _git(again.folder, "log", "--format=%s") == "remove the password"
+  assert _git(again.folder, "log", "--format=%s") == "The project when this copy was made"
 
 
 def test_commits_before_a_merge_of_older_work_are_left_out_of_a_members_copy(client, auth, db):
@@ -2625,9 +2625,19 @@ def test_a_members_copy_from_before_both_rules_still_keeps_its_private_files_pri
   assert report.kept_private == ["uploads/salary.csv"] and not (root / "uploads").exists()
   # The copy is up to date from here on, and the file stays its own.
   recorded = json.loads((ws.meta / "workspace.json").read_text())
-  assert recorded["sharing_rule"] == agent_workspaces.SHARING_RULE and recorded["since_joined"] is True
+  assert recorded["sharing_rule"] == agent_workspaces.SHARING_RULE and recorded["own_start"] is True
   assert _step(asyncio.run(agent_workspaces.prepare(ws.chat_id))).kept_private == ["uploads/salary.csv"]
   assert not (root / "uploads").exists()
+
+
+def test_a_member_of_a_project_on_no_branch_still_gets_a_copy(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  _git(root, "checkout", "-q", "--detach")
+  _git(root, "commit", "-q", "--allow-empty", "-m", "on no branch", when="2026-02-02T00:00:00Z")
+  ws = _member_ws(db, project, "mo-detached")
+  assert _git(ws.folder, "log", "--format=%D: %s") == "HEAD -> main: The project when this copy was made"
 
 
 def test_a_member_of_a_project_without_commits_still_gets_a_copy(client, auth, db):
