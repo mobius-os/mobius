@@ -10,7 +10,7 @@ import { useOwnerRequestsHeld } from './ownerRequestsStore.js'
 import useOwnerBlockAside from './useOwnerBlockAside.js'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
-  isAnswerRecord, isMessageApproval, savedAnswerRecords, unlistedAnswerRecords, ownerBlockDraws, recordedSettlements, ownerRequestsOf, heldPresses, withPressesInRecords, replyHostAt,
+  isAnswerRecord, isMessageApproval, savedAnswerRecords, unlistedAnswerRecords, joinsTurnBefore, ownerBlockDraws, recordedSettlements, ownerRequestsOf, heldPresses, withPressesInRecords, replyHostAt,
   restartPressOutcome, answersSavedAs, noteLostAnswers,
 } from './ownerRequests.js'
 import {
@@ -4397,31 +4397,26 @@ export default function ChatView({
         // Mid-turn steer: the backend delivered the send into the live provider
         // turn. The row stays queued until the authoritative cut.
         if (result?.status === 'steered') {
-          if (directSteer) {
-            // The row is already visible on the inline steering surface. Keep
-            // its durable reserve and cid-keyed intent until the authoritative
-            // cut moves that same row into transcript history; response and
-            // SSE delivery can arrive in either order.
-          } else {
-            // The transcript split waits for provider acknowledgement, so the
-            // row is STILL queued server-side and its tray entry stays.
-            // Resolve THIS send's own row: confirm it by cid against the
-            // server's echoed entry (which carries the durable ts fast-forward
-            // needs), at the echoed list's revision so an older list cannot
-            // drop it. Confirming one cid is a no-op once the cut has retired
-            // it, so the response and the cut can land in either order.
-            const serverRow = Array.isArray(result.pending_messages)
-              ? result.pending_messages.find(m => cidOf(m) === queuedMsg.cid)
-              : null
-            pendingQueue.confirmQueued(queuedMsg.cid, {
-              ts: serverRow?.ts ?? queuedMsg.ts,
-              position: serverRow?.position,
-              serverMsg: serverRow,
-              revision: result.pending_revision,
-            })
-            // Its cid-keyed intent remains beside the durable queued row until
-            // the cut consumes both, regardless of response/event order.
-          }
+          // The transcript split waits for provider acknowledgement, so the
+          // row is STILL queued server-side: a direct steer stays on its
+          // inline row, any other in the tray.
+          // Resolve THIS send's own row: confirm it by cid against the
+          // server's echoed entry (which carries the durable ts fast-forward
+          // needs, and says Möbius has it), at the echoed list's revision so
+          // an older list cannot drop it. Confirming one cid is a no-op once
+          // the cut has retired it, so the response and the cut can land in
+          // either order.
+          const serverRow = Array.isArray(result.pending_messages)
+            ? result.pending_messages.find(m => cidOf(m) === queuedMsg.cid)
+            : null
+          pendingQueue.confirmQueued(queuedMsg.cid, {
+            ts: serverRow?.ts ?? queuedMsg.ts,
+            position: serverRow?.position,
+            serverMsg: serverRow,
+            revision: result.pending_revision,
+          })
+          // Its cid-keyed intent remains beside the durable queued row until
+          // the cut consumes both, regardless of response/event order.
         }
         if (result?.status === 'queued' || result?.status === 'steered') {
           // The server has accepted deliberate owner activity. In particular,
@@ -7248,6 +7243,7 @@ export default function ChatView({
   const reservedSteerMessage = combineOwnerMessagesForDisplay(
     pendingQueue.steerReservedMessages,
   )
+  const steerSaved = pendingQueue.steerReservedMessages.every(message => message.serverTs)
   // A reader who is not at the tail keeps their place when they steer, so the
   // message's own row can be out of view, or scroll away while it waits.
   const [steerNoteEl, steerNoteRef] = useNudgeTargetRef()
@@ -7413,7 +7409,10 @@ export default function ChatView({
   // is always there, empty while a turn works, so what is above it stays
   // where it is as turns start and end.
   const ownerTailShows = ownerBlockShows || waitingRecords.length > 0
-  const tailGroup = !ownerTailShows || reservedSteerMessage || thinkingShown ? null
+  // An answer the running turn takes before a message on its way stands above
+  // that message: the line stays under the answer.
+  const footerAboveSteer = waitingRecords.some(msg => joinsTurnBefore(msg, reservedSteerMessage, steerSaved))
+  const tailGroup = !ownerTailShows || (reservedSteerMessage && !footerAboveSteer) || thinkingShown ? null
     : replyGroups.get(messages.length) || replyHostAt(displayedMessages, displayedMessages.length - 1, replyGroups)?.group
   const tailFooterGroup = tailGroup && footers.byGroup.get(tailGroup)?.state != null ? tailGroup : null
   if (tailFooterGroup) ownerFooterApart.set(tailFooterGroup, null)
@@ -7431,6 +7430,7 @@ export default function ChatView({
         sending={!!msg.sending} attachments={msg.attachments} chatId={chatId} onInternalNav={internalNav} />
     </li>
   )
+  const waitingRecordRow = (msg, i) => (msg.owner_answers?.length ? answerRecordRow(msg, settledCount + i) : null)
 
   const pane = (
     <div
@@ -7708,6 +7708,8 @@ export default function ChatView({
              after the active assistant segment. The authoritative cut seals
              that segment and replaces these provisional rows with the same
              cid-keyed messages, so provider latency never hides owner text. */
+          ...waitingRecords.map((msg, i) => joinsTurnBefore(msg, reservedSteerMessage, steerSaved) && waitingRecordRow(msg, i)),
+          footerAboveSteer && tailFooterGroup && renderAssistantReply(tailFooterGroup, 'only'),
           reservedSteerMessage && (() => {
             const cid = cidOf(reservedSteerMessage)
             const dataKey = `steer-pending-${cid || 'batch'}`
@@ -7742,9 +7744,9 @@ export default function ChatView({
               </li>
             )
           })(),
-          ...waitingRecords.map((msg, i) => (msg.owner_answers?.length ? answerRecordRow(msg, settledCount + i) : null)),
+          ...waitingRecords.map((msg, i) => !joinsTurnBefore(msg, reservedSteerMessage, steerSaved) && waitingRecordRow(msg, i)),
           ownerBlock,
-          ownerTailShows && (tailFooterGroup ? renderAssistantReply(tailFooterGroup, 'only')
+          ownerTailShows && (tailFooterGroup && !footerAboveSteer ? renderAssistantReply(tailFooterGroup, 'only')
             : <li key="owner-tail-foot" className="chat__reply chat__reply--foot"><MessageMetaRow side="start" visible={false} /></li>),
           ]}
         </ul>

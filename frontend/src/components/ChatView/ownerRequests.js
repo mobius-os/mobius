@@ -681,6 +681,13 @@ export function unlistedAnswerRecords(messages, saved, sending = null, { hasUnlo
   return { opening: missing.filter(row => row.opened), waiting: missing.filter(row => !row.opened) }
 }
 
+/** Whether a waiting record was saved before `message`, the owner's on its way
+ * to the running turn: the turn takes them in that order, so it is drawn above.
+ * Until the message is `saved` it has only this device's time, and what waits
+ * was there when it was sent. */
+export const joinsTurnBefore = (row, message, saved) => Boolean(message)
+  && (!saved || Number(row.ts) <= Number(message.ts))
+
 /** The Restart now presses this tab made that its block still holds (`held`,
  * the block's local record): `{ id, cid, status }`, `cid` naming the Submit a
  * press went out with, absent for one made alone. */

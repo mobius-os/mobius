@@ -5,7 +5,7 @@ import {
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds, recordedSettlements,
   rescuedDrafts, pickOrReply, replySetAside, takesFiles,
   approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, withPressesInRecords, savedAnswerRecords, unlistedAnswerRecords,
-  ownerBlockInUse, workedEntryIds,
+  ownerBlockInUse, workedEntryIds, joinsTurnBefore,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -580,4 +580,12 @@ test('the entries the owner is in: focus, or text only a field on the page holds
   const row = { querySelectorAll: () => [entry('a'), entry('b', { holds: focused }), entry('c', { values: ['', 'secret'] }), entry('d', { values: [''] })] }
   assert.deepEqual(workedEntryIds(row, focused), ['b', 'c'])
   assert.deepEqual(workedEntryIds(null), [])
+})
+
+test('only an answer saved before a message on its way is drawn above it', () => {
+  const outcome = { cid: 'answers-1', ts: 10 }
+  assert.equal(joinsTurnBefore(outcome, { ts: 20 }, true), true)
+  assert.equal(joinsTurnBefore(outcome, { ts: 5 }, true), false, 'the message was first')
+  assert.equal(joinsTurnBefore(outcome, { ts: 5 }, false), true, 'a slow clock on this device moves nothing')
+  assert.equal(joinsTurnBefore(outcome, null, true), false)
 })

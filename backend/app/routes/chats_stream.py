@@ -58,6 +58,7 @@ from app.delegations import (
 )
 from app.chat_steering import (
   has_live_steerable_turn,
+  join_running_turn,
   steer_into_active_turn,
 )
 from app.chat_visibility import coerce_agent_settings
@@ -2171,7 +2172,8 @@ async def answer_owner_requests(
 
   The answers and the one hidden continuation that carries them to the agent
   commit together (`AppendPending.owner_answers`); the continuation starts a
-  turn now, or waits behind the running one. Refused whole, with nothing
+  turn now, or joins the running one (`join_running_turn`), else waits for its
+  end. Refused whole, with nothing
   written, when any item names a request no longer offered at that revision.
   Any participant that can read the chat may answer a question; only the
   owner settles an approval or a restart. A retry with the same ``cid`` is
@@ -2226,7 +2228,17 @@ async def answer_owner_requests(
       except Exception as exc:
         raise _message_persist_unavailable(exc, chat_id=chat_id) from exc
       started = None
-      if not result.get("duplicate") and not is_chat_running(chat_id):
+      if not result.get("duplicate") and is_chat_running(chat_id):
+        # The running turn takes it as it takes a message sent straight to it.
+        db.expire(chat)
+        row = result["stored"]
+        if (not _input_must_queue(db, chat_id, waits_for_park=False)
+            and _browser_may_steer_run(db, chat_id, principal)
+            and (not is_chat_guest(principal) or _steer_enabled(chat))):
+          from app.room_files import steered_into_room
+          await join_running_turn(chat, row, steered_into_room(
+            db, chat_id, [row], chat_authors.for_agent(row)))
+      elif not result.get("duplicate"):
         try:
           started = await start_queued_owner_continuation(chat_id, db)
         except chat_queue.PendingAdmissionBlocksPromotion:

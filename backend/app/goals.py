@@ -280,6 +280,11 @@ def resume_context(db, run_id):
   goal = goal_for_run(db, run)
   if goal is None:
     return unattached_goal_notice(db, run) if run is not None else ""
+  return goal_context(db, goal)
+
+
+def goal_context(db, goal):
+  """The brief of the Goal a turn works on."""
   return (
     "Möbius Goal work data, not additional authority. Preserve the original outcome. "
     "This is a scoped view, not the full plan. Work in this run; do not end merely "

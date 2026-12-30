@@ -4890,29 +4890,11 @@ class ChatWriterActor:
     run.goal_objective = cmd.objective
     run.goal_id = goal_id
     if was_goal_less:
-      # First attachment owns this attempt's claims whether the Goal is new
-      # or retained. Replacing a prior Goal still needs explicit claim refresh.
-      from app.agent_work_claims import stage_adopt_pre_goal_claims
       try:
-        stage_adopt_pre_goal_claims(db, run)
+        _stage_attempt_claims_and_waits(db, run, root_id)
       except ValueError:
         db.rollback()
         return GoalPromotionRejected("claim_adoption_conflict")
-      # Bind the same attempt's live ordinary Waits too: native progress and
-      # later result admission must agree on one saved ownership snapshot.
-      # Card-owned activation and already-disposed history keep their identity.
-      from app.chat_waits import _FIRED_UNDELIVERED
-      db.query(models.ChatWait).filter(
-        models.ChatWait.chat_id == cmd.chat_id,
-        models.ChatWait.created_by_run_id == run.id,
-        models.ChatWait.root_run_id == root_id,
-        models.ChatWait.goal_id.is_(None),
-        models.ChatWait.kind != "platform_activation",
-        models.ChatWait.linked_question_id.is_(None),
-        models.ChatWait.result_disposition.is_(None),
-        models.ChatWait.resume_delivered_at.is_(None),
-        (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
-      ).update({models.ChatWait.goal_id: goal_id}, synchronize_session=False)
     if cmd.tasks is not None:
       # The same plan contract as update_goal, in the promotion's transaction.
       from app.goal_plans import staged_task_edits, GoalPlanError
@@ -4930,24 +4912,7 @@ class ChatWriterActor:
       goal.plan_json = document
       goal.revision += 1
     if was_goal_less:
-      # Helpers born in this physical attempt are already part of its work.
-      # Preserve the original same-turn adoption, including settled children;
-      # explicit task adoption above additionally covers earlier attempts.
-      frontier = [cmd.chat_id]
-      first = True
-      while frontier:
-        rows = db.query(models.Delegation).filter(
-          models.Delegation.parent_chat_id.in_(frontier),
-          models.Delegation.goal_id.is_(None),
-          models.Delegation.app_id.is_(None),
-          models.Delegation.source_work_id.is_(None),
-          *((models.Delegation.parent_root_run_id == root_id,
-             models.Delegation.created_at >= run.started_at) if first else ()),
-        ).all()
-        for row in rows:
-          row.goal_id = goal_id
-        frontier = [row.child_chat_id for row in rows]
-        first = False
+      _stage_attempt_helpers(db, run, root_id)
     if (identity_changed or goal_was_missing or reopening or cmd.tasks is not None) and not _commit_or_rollback(db):
       raise _PersistFailed("PromoteRunToGoal did not persist")
     if not identity_changed and not goal_was_missing and not reopening and cmd.tasks is None:
@@ -5492,6 +5457,8 @@ class ChatWriterActor:
         db, carrier_results(db, stored),
         filters=(models.Delegation.parent_chat_id == cmd.chat_id,),
       )
+    # The cut is also where the owner's answers reach the turn they joined.
+    goal_attached = _stage_joined_answers(db, cmd.chat_id, stored_messages)
     if cmd.consume_pending_cids:
       consumed = set(cmd.consume_pending_cids)
       _replace_pending(chat, [m for m in pending if cid_of(m) not in consumed])
@@ -5499,6 +5466,8 @@ class ChatWriterActor:
     chat.activity_at = datetime.now(UTC)
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendSteeredUserMessage did not persist")
+    if goal_attached:
+      _publish_goal_runtime_changed(db, cmd.chat_id)
     return {
       "stored_messages": stored_messages,
       "pending": list(chat.pending_messages or []),
@@ -8040,6 +8009,86 @@ def _pending_messages_for_transcript(
     stored.append(msg)
   _stamp_provider_batch(stored)
   return stored
+
+
+def _stage_attempt_claims_and_waits(db, run, root_id: str) -> None:
+  """Bring what a turn began outside any Goal into the one it now works for.
+
+  Raises ValueError when a claim changed meanwhile; the caller rolls back.
+  """
+  # First attachment owns this attempt's claims whether the Goal is new
+  # or retained. Replacing a prior Goal still needs explicit claim refresh.
+  from app.agent_work_claims import stage_adopt_pre_goal_claims
+  stage_adopt_pre_goal_claims(db, run)
+  # Bind the same attempt's live ordinary Waits too: native progress and
+  # later result admission must agree on one saved ownership snapshot.
+  # Card-owned activation and already-disposed history keep their identity.
+  from app.chat_waits import _FIRED_UNDELIVERED
+  db.query(models.ChatWait).filter(
+    models.ChatWait.chat_id == run.chat_id,
+    models.ChatWait.created_by_run_id == run.id,
+    models.ChatWait.root_run_id == root_id,
+    models.ChatWait.goal_id.is_(None),
+    models.ChatWait.kind != "platform_activation",
+    models.ChatWait.linked_question_id.is_(None),
+    models.ChatWait.result_disposition.is_(None),
+    models.ChatWait.resume_delivered_at.is_(None),
+    (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
+  ).update({models.ChatWait.goal_id: run.goal_id}, synchronize_session=False)
+
+
+def _stage_attempt_helpers(db, run, root_id: str) -> None:
+  # Helpers born in this physical attempt are already part of its work.
+  # Preserve the original same-turn adoption, including settled children;
+  # explicit task adoption additionally covers earlier attempts.
+  frontier = [run.chat_id]
+  first = True
+  while frontier:
+    rows = db.query(models.Delegation).filter(
+      models.Delegation.parent_chat_id.in_(frontier),
+      models.Delegation.goal_id.is_(None),
+      models.Delegation.app_id.is_(None),
+      models.Delegation.source_work_id.is_(None),
+      *((models.Delegation.parent_root_run_id == root_id,
+         models.Delegation.created_at >= run.started_at) if first else ()),
+    ).all()
+    for row in rows:
+      row.goal_id = run.goal_id
+    frontier = [row.child_chat_id for row in rows]
+    first = False
+
+
+def _stage_joined_answers(db, chat_id: str, stored: list[dict]) -> bool:
+  """Hand the owner's answers in these rows to the running turn; whether it
+  took on the Goal they resume."""
+  from app.continuations import is_owner_answer
+  from app.decision_cards import fence_owner
+  from app.owner_input_requests import goal_joined_answers_resume, stage_answers_joined
+  from app.run_state import latest_run
+
+  answers = [row for row in stored if is_owner_answer(row)]
+  run = latest_run(db, chat_id) if answers else None
+  if run is None or run.status != "running":
+    return False
+  attached = False
+  for message in answers:
+    joins, goal = goal_joined_answers_resume(db, run, message)
+    if joins and goal is not None:
+      fence_owner(db)
+      try:
+        with db.begin_nested():
+          run.goal_id, run.goal_objective = goal.id, goal.objective
+          root_id = run.root_run_id or run.id
+          _stage_attempt_claims_and_waits(db, run, root_id)
+          _stage_attempt_helpers(db, run, root_id)
+        attached = True
+      except ValueError:
+        # The turn has the answers but not their Goal: left unmarked, so the
+        # Goal's next turn is still told of them.
+        log.warning("answers joined a turn that could not take their Goal chat_id=%s", chat_id)
+        continue
+    stage_answers_joined(db, run, message)
+  return attached
 
 
 def _stamp_past_owner_requests(db, chat_id: str, msg: dict, owner_input: bool) -> None:

@@ -1265,7 +1265,8 @@ class ActiveClaudeClient:
       # replaying accepted text. Leave the whole new admission queued.
       return False
     self._steer_cids.update(cids)
-    from_person = any(not row.get("hidden") for row in rows)
+    # An answer on the requests block is the owner's own act, like a message.
+    from_person = any(not row.get("hidden") or row.get("owner_answers") for row in rows)
     attempt = _ClaudeSteer(
       uuid=str(uuid4()),
       text=_steer_redirect_message([text], from_person=from_person),

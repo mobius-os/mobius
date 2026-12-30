@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 import logging
 
-from sqlalchemy import and_, event, func, or_, select
+from sqlalchemy import and_, event, exists, func, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
@@ -1304,17 +1304,49 @@ def settled_since_last_turn(db: Session, chat_id: str) -> list[dict[str, Any]]:
   How the agent learns what the owner answered, and that a
   request it asked was withdrawn by the platform: the rows, not the
   continuation's prose, are the record. A request is reported until a turn
-  that started after it closed completes, newest last, at most
-  SETTLED_SHOWN of them.
+  that started after it closed, or that its answer joined
+  (`stage_answers_joined`), completes, newest last, at most SETTLED_SHOWN of
+  them.
   """
   query = _agent_requests(db, chat_id).filter(models.OwnerInputRequest.status != "open")
   since = _last_completed_turn_start(db, chat_id)
   if since is not None:
     query = query.filter(models.OwnerInputRequest.updated_at > since)
+  # An answer that joined a running turn closed after that turn started, but
+  # the turn that completed had it.
+  joined = models.OwnerInputRequest.answer_json["joined_run_id"].as_string()
+  query = query.filter(or_(joined.is_(None), ~exists().where(
+    models.ChatRun.id == joined, models.ChatRun.status == "completed",
+  )))
   rows = query.order_by(
     models.OwnerInputRequest.updated_at.desc(), models.OwnerInputRequest.id.desc(),
   ).limit(SETTLED_SHOWN).all()
   return [_settled_report(row) for row in reversed(rows)]
+
+
+def goal_joined_answers_resume(
+  db: Session, run: models.ChatRun, message: dict[str, Any],
+) -> tuple[bool, models.ChatGoal | None]:
+  """Whether these answers may join the running turn, and the open Goal that
+  turn takes on with them.
+
+  Answers resume the Goal that asked. A turn outside any Goal takes it on,
+  exactly as the turn the answers would have started; a turn working on
+  another Goal never does, so they start their own once it ends.
+  """
+  goal = db.get(models.ChatGoal, message["goal_id"]) if message.get("goal_id") else None
+  if goal is None or goal.chat_id != run.chat_id or goal.status != "open" or goal.id == run.goal_id:
+    return True, None
+  return run.goal_id is None, goal
+
+
+def stage_answers_joined(db: Session, run: models.ChatRun, message: dict[str, Any]) -> None:
+  """Record, in the cut's transaction, that this turn received these answers,
+  so no later turn is told of them again (`settled_since_last_turn`)."""
+  for answer in message.get("owner_answers") or []:
+    row = db.get(models.OwnerInputRequest, (answer.get("asked") or {}).get("id") or "")
+    if row is not None and row.chat_id == run.chat_id and row.status == "answered":
+      row.answer_json = {**(row.answer_json or {}), "joined_run_id": run.id}
 
 
 def list_snapshot(db: Session, chat_id: str) -> dict[str, Any]:

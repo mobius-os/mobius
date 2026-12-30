@@ -109,6 +109,16 @@ window.turn = {
     state.reply += words
     send({ type: 'text', content: words, text_item_id: `t-${state.runId}` })
   },
+  // The running turn takes the waiting answer: the server seals what is
+  // written so far above it, and the reply goes on below.
+  take() {
+    const rows = state.queued.map(row => ({ ...row, steered: true, steered_owner: false }))
+    const [sealed, id] = [state.reply, state.runId]
+    messages.push({ role: 'assistant', id, ts: Date.now() - 500, blocks: [{ type: 'text', content: sealed }] }, ...rows)
+    Object.assign(state, { queued: [], reply: '', runId: `${id}:assistant:2` })
+    live.enqueue(encode({ type: 'steered_into_turn', pending_revision: 9, messages: rows, assistant_message_id: id,
+      sealed_items: [{ type: 'text', content: sealed }], next_assistant_message_id: state.runId, items: [] }))
+  },
   // Whether this tab follows the running turn's stream.
   attached: () => Boolean(live),
   ask(request) { state.asked.push({ ...request, asking_run_id: state.runId }) },
