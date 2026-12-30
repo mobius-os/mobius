@@ -832,7 +832,9 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   Text that itself got shorter is held only while it still reaches the middle
   of the view, so the room never leaves the screen mostly blank. At a Submit
   the answered entry's place is held instead (v1.31). A pin does not need the
-  place, and it is not saved.
+  place, and it is not saved. Nothing is held before the transcript is on
+  screen: while a chat opens, a running reply can be laid out alone before the
+  messages above it.
 - **R2 — One send rule everywhere.** The first visible user message always pins to
   the viewport top. Every subsequent direct, queued, promoted, or steered message
   pins only when its submit-time DOM snapshot is at the one physical

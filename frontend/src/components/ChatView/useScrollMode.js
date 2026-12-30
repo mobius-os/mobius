@@ -238,6 +238,14 @@ function _appendScrollTrace(bucket, entry) {
 
 const NEVER_DETACHED = Object.freeze({ current: false })
 
+/** The entry phases whose transcript may be on screen. A safe cached window can
+ * prepare while its freshness check runs; history and progressive preparation
+ * stay hidden, and `cached` is granted only after its saved coordinate is known
+ * to be covered. Such a frame, idle or mid-reply, shows at once at the reader's
+ * position, and the activation verdict and stream catch-up reconcile beneath
+ * it into the same active assistant row. */
+const phaseShows = phase => phase === 'cached' || phase === 'stream-catchup' || phase === 'ready'
+
 /**
  * Hook that owns the chat scroll subsystem.
  *
@@ -249,8 +257,7 @@ const NEVER_DETACHED = Object.freeze({ current: false })
  *     controller methods returned by this hook.
  *   - Read `gestureWindowUntilRef.current` in any custom scroll
  *     handlers (e.g., pagination triggers) to gate on user intent
- *   - Combine `revealed` with the caller's authoritative-data gate before
- *     painting the scroll container.
+ *   - Paint the scroll container only while `shown`.
  *
  * @param {object} args
  * @param {string} args.chatId
@@ -431,6 +438,10 @@ export default function useScrollMode({
   // the view follows or holds, so nothing that leaves below the text lets it
   // slide down; new text fills the room, and the reader's next place ends it.
   const readPlaceRef = useRef(null)
+  // Whether the transcript is on screen. Until it is, nobody has read a place in
+  // it: a running reply can be laid out alone, before the messages above it.
+  const shown = revealed && phaseShows(initialEntryPhase)
+  const shownRef = useRef(false)
   // The height of questions about to step aside, reserved on top of the rest
   // until the commit without them (holdPlaceForQuestions, questionsSteppedAside).
   const leavingRoomRef = useRef(0)
@@ -581,11 +592,7 @@ export default function useScrollMode({
       }
       // A deadline may release slow layout, never unvalidated data. `cached`
       // is assigned only after the caller proves saved-coordinate coverage.
-      if (
-        initialEntryPhaseRef.current !== 'cached'
-        && initialEntryPhaseRef.current !== 'stream-catchup'
-        && initialEntryPhaseRef.current !== 'ready'
-      ) return
+      if (!phaseShows(initialEntryPhaseRef.current)) return
       if (forceRevealRef.current) forceRevealRef.current()
       else {
         // Defensive fallback for a mount whose scroll DOM never materialized.
@@ -688,7 +695,7 @@ export default function useScrollMode({
     const listEl = scrollEl.querySelector('.chat__list')
     // An answer on its way holds its own place instead of the text above it:
     // the block's heading leaves between the two when its record is drawn.
-    if (!revealedRef.current || (kind !== 'FOLLOW_BOTTOM' && kind !== 'ANCHOR_AT')
+    if (!shownRef.current || (kind !== 'FOLLOW_BOTTOM' && kind !== 'ANCHOR_AT')
         || answerRecordPending(scrollEl, listEl, tailPlaceRef.current)) {
       readPlaceRef.current = null
       return
@@ -1939,11 +1946,7 @@ export default function useScrollMode({
     // by the caller and cannot be bypassed by a timer.
     let revealTimer = 0
     let mountMutationObserver = null
-    const entryReady = () => !readingLayoutPending(scrollEl) && (
-      initialEntryPhaseRef.current === 'cached'
-      || initialEntryPhaseRef.current === 'stream-catchup'
-      || initialEntryPhaseRef.current === 'ready'
-    )
+    const entryReady = () => !readingLayoutPending(scrollEl) && phaseShows(initialEntryPhaseRef.current)
     const requestRevealOnQuiet = () => {
       clearTimeout(revealTimer)
       if (revealedRef.current && !mountStabilizingRef.current) return
@@ -1970,7 +1973,6 @@ export default function useScrollMode({
         if (modeRef.current.kind === 'INITIAL') return
         if (!syncLayout({ authorityVersion })) return
         revealedRef.current = true
-        keepReadPlace(scrollEl)
         mountStabilizingRef.current = initialEntryPhaseRef.current !== 'ready'
         setRevealed(true)
         if (!mountStabilizingRef.current) mountMutationObserver?.disconnect()
@@ -1991,7 +1993,6 @@ export default function useScrollMode({
       }
       mountStabilizingRef.current = false
       revealedRef.current = true
-      keepReadPlace(scrollEl)
       setRevealed(true)
     }
     forceRevealRef.current = forceReveal
@@ -2911,6 +2912,12 @@ export default function useScrollMode({
     footRef,
   ])
 
+  // After the layout above has placed the commit that shows the transcript.
+  useLayoutEffect(() => {
+    shownRef.current = shown
+    if (shown && scrollRef.current) keepReadPlace(scrollRef.current)
+  }, [shown, keepReadPlace, scrollRef])
+
   // Terminal stream promotion and final buffered text can land in separate
   // React/browser phases. Observe committed geometry until two consecutive
   // animation frames agree; then either honor a filled reservation or disarm
@@ -3112,6 +3119,7 @@ export default function useScrollMode({
   return {
     gestureWindowUntilRef,
     revealed,
+    shown,
     pinning: pinModeActive,
     following,
     followingReply,

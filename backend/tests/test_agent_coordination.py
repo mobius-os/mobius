@@ -3612,12 +3612,14 @@ def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, d
   assert "SECRET-NOTE" in carrier["content"] and "OWNER-PRIVATE" in carrier["content"]
   followed = models.GoalDependency(
     id="followed", waiting_chat_id=chat.id, waiting_goal_id=db.get(models.ChatRun, "run-owner-shared").goal_id,
-    created_by_run_id="run-owner-shared", target_kind="owner_card", target_key="card:owner-private:choice",
+    created_by_run_id=None, target_kind="owner_card", target_key="card:owner-private:choice",
     target_chat_id="owner-private", target_question_id="choice", resolved_at=now_naive_utc(), outcome_json={
       "kind": "answered", "summary": "SECRET-QUESTION", "answers": {"choice": "SECRET-ANSWER"},
       "source_chat_id": "owner-private", "source_chat_title": "OWNER-PRIVATE title"},
   )
   db.add(followed)
+  # This turn carries the result, so its line leads the turn's reply.
+  db.get(models.ChatRun, "run-owner-shared").admitted_dependency_results_json = [followed.id]
   result = {"role": "user", "hidden": True, "kind": "dependency_result", "ts": 5, "cid": "dependency-result-followed",
             "content": goal_dependencies.dependency_notice(followed)}
   assert "SECRET-ANSWER" in result["content"]
@@ -3689,6 +3691,8 @@ def test_reading_a_shared_chat_shows_no_note_its_transcript_kept(client, auth, d
   assert [row["cid"] for row in theirs[:2]] == [row["cid"] for row in mine[:2]]
   assert [block["type"] for block in theirs[2]["blocks"]] == [block["type"] for block in mine[2]["blocks"]]
   assert theirs[2]["blocks"][1]["peer_message"]["body"] == "ready"
+  assert own["/runtime"].json()["turn_results"]["carried"] == ["followed"]
+  assert seen["/runtime"].json()["turn_results"] is None and seen[""].json()["turn_results"] is None
   for dependency in (*seen["/runtime"].json()["goal"]["dependencies"], *theirs[2]["wait_summaries"]):
     assert (dependency["id"], dependency["outcome"]) == ("followed", {"kind": "answered"})
   assert "Go on." in seen["/stream"].text

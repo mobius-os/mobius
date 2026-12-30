@@ -36,11 +36,11 @@ test('chat display readiness admits only coordinate-complete cached transcripts'
     /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*const activationEntryPhase = cacheEntryPhase\(activationCacheEntryState\)/,
     'a retained chat revalidates cache coverage on every visible activation')
   assert.match(scrollMode,
-    /initialEntryPhaseRef\.current !== 'cached'[\s\S]*initialEntryPhaseRef\.current !== 'stream-catchup'[\s\S]*initialEntryPhaseRef\.current !== 'ready'[\s\S]*forceRevealRef/,
+    /const phaseShows = phase => phase === 'cached' \|\| phase === 'stream-catchup' \|\| phase === 'ready'\n[\s\S]*const shown = revealed && phaseShows\(initialEntryPhase\)[\s\S]*if \(!phaseShows\(initialEntryPhaseRef\.current\)\) return\s*if \(forceRevealRef\.current\)/,
     'the reveal deadline admits only caller-validated or authoritative transcript frames')
   assert.match(
     chatView,
-    /const transcriptPaintable = \([\s\S]*\) && revealed\s*const \{ showEmpty, showLoadError, displayReady \} = chatEntryFrame\(\{[\s\S]*activationPhase,\s*activationSettled,\s*transcriptPaintable,[\s\S]*cachedFrame: \(initialEntryPhase === 'cached' \|\| initialEntryPhase === 'stream-catchup'\)\s*&& revealed,/,
+    /shown: transcriptPaintable,[\s\S]*const \{ showEmpty, showLoadError, displayReady \} = chatEntryFrame\(\{[\s\S]*activationPhase,\s*activationSettled,\s*transcriptPaintable,[\s\S]*cachedFrame: \(initialEntryPhase === 'cached' \|\| initialEntryPhase === 'stream-catchup'\)\s*&& revealed,/,
     'a coordinate-validated cache, idle or mid-reply, presents before runtime confirmation (chatEntryFrame); an unvalidated frame waits, and Send stays blocked either way',
   )
   assert.match(

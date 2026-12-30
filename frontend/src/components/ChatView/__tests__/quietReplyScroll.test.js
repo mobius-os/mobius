@@ -96,9 +96,6 @@ for (const viewport of SIZES) {
   test(`a short reply folds under the owner's message without moving it (${viewport.width}px)`, { skip }, async () => {
     const { page, errors } = await openLive(viewport)
     try {
-      // The reply can be drawn before the messages above it, and keeps its
-      // place as they arrive: away and back ends the room that leaves.
-      await wheel(page, -4000)
       await wheel(page, 4000)
       const before = await measure(page, 'dark mode switch')
       assert.equal(before.folded, false)

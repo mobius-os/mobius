@@ -1471,6 +1471,7 @@ export default function ChatView({
   const {
     gestureWindowUntilRef,
     revealed,
+    shown: transcriptPaintable,
     capturePaginationRequest,
     preparePaginationPrepend,
     restorePaginationPrepend,
@@ -6433,17 +6434,7 @@ export default function ChatView({
     () => (streamItemQuestionKeyList == null ? null : new Set(JSON.parse(streamItemQuestionKeyList))),
     [streamItemQuestionKeyList],
   )
-  // A safe cached window can prepare while its freshness check runs. History
-  // and progressive preparation remain hidden; `cached` is granted only after
-  // the saved-coordinate coverage check above. A coordinate-validated cached
-  // frame, idle or mid-reply, presents immediately at the reader's position;
-  // the activation verdict and stream catch-up reconcile beneath it into the
-  // same active assistant row. Sending stays blocked until activation settles.
-  const transcriptPaintable = (
-    initialEntryPhase === 'cached'
-    || initialEntryPhase === 'stream-catchup'
-    || initialEntryPhase === 'ready'
-  ) && revealed
+  // Sending stays blocked until activation settles.
   const { showEmpty, showLoadError, displayReady } = chatEntryFrame({
     messageCount: messages.length,
     loading,

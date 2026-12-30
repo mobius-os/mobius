@@ -16,13 +16,14 @@ const { skip } = served
 // The viewport is the narrow phone where the slow open was measured. Playwright
 // keeps the page focused, so window focus (a real reconciliation trigger) never
 // fires at a load-dependent moment inside a measured window.
-async function freshVisit(path, { desktop = false, init } = {}) {
+async function freshVisit(path, { desktop = false, init, slow = 1 } = {}) {
   await context?.close()
   context = await served.browser.newContext(desktop
     ? { viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1 }
     : { viewport: { width: 426, height: 900 }, deviceScaleFactor: 1, isMobile: true })
   if (init) await context.addInitScript(...init)
   page = await context.newPage()
+  if (slow > 1) await (await context.newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: slow })
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   await page.goto(`${served.origin}${path}`)
 }
@@ -247,6 +248,16 @@ for (const live of ['', '&live=target']) {
     })
     assert.deepEqual(returned, { frames: ['app', 'chat'], kept: true })
     if (live) await until('window.chatOpen.streams().target.open === 1')
+  })
+}
+
+// On a slower page a running reply is laid out alone, still hidden, before the
+// messages above it: the place it had there is not one the reader has seen.
+for (const long of ['', '&long']) {
+  test(`a running chat opens at its end on a slow page, with no room left below${long && ' (long)'}`, { skip }, async () => {
+    await freshVisit(`/shell/?chat=target&app-installed&live=target${long}`, { slow: 3 })
+    await openSettled('target')
+    assert.deepEqual(await goBackFromApp('target'), { frames: ['app', 'chat'], kept: true })
   })
 }
 
