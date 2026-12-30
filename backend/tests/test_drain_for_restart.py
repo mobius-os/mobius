@@ -387,6 +387,158 @@ def test_drain_stop_timeout_keeps_authenticated_restart_intent():
   assert run["restart_nonce"] == "restart-nonce-drain"
 
 
+# -- a turn whose provider has not attached yet --------------------------------
+
+def _starting_turn(chat_id: str) -> int:
+  """An admitted turn whose provider has not attached: a run, no handle."""
+  _seed(chat_id)
+  assert registry.mark_starting(chat_id)
+  return registry.current_generation(chat_id)
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_restart_continues_a_starting_turn_with_the_message_it_never_sent(
+  monkeypatch, admitted,
+):
+  """The drain used to skip such a turn, which then waited for a manual Resume.
+
+  A turn can already have crossed the provider-entry boundary without its
+  provider attaching. Its prompt never left, so the continuation must carry
+  the owner's message, not only "resume the interrupted work".
+  """
+  from app.chat_writer import PrepareAutoResume
+
+  cid = f"drain-starting-{uuid.uuid4().hex[:8]}"
+  interrupted = f"rt-{cid}"
+  admitted_gen = _starting_turn(cid)
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, cid)
+    chat.agent_settings_json = {"model": "claude-opus-4-8"}
+    chat.live_assistant = {"id": interrupted, "blocks": []}
+    db.get(models.ChatRun, interrupted).provider_execution_admitted = admitted
+    db.commit()
+
+  assert _run_drain() == [{"chat_id": cid, "run_token": interrupted}]
+  _drain_writer()
+  run = _run(cid)
+  assert (run["status"], run["restart_nonce"]) == ("running", "restart-nonce-drain")
+  # Its provider can no longer attach and work into the shutdown.
+  assert not registry.register(_Handle(cid), run_generation=admitted_gen)
+
+  # The next boot.
+  chat_mod.draining = False
+  registry.reset_for_tests()
+  with SessionLocal() as db:
+    result = chat_mod.reconcile_startup_chats(
+      db, restart_authorization="restart-nonce-drain",
+    )
+  assert cid in result.restart_parks and cid not in result.manual
+  started = []
+
+  async def capture(messages, **_kwargs):
+    started.append(messages[-1].content)
+
+  monkeypatch.setattr(chat_mod, "run_chat", capture)
+  monkeypatch.setattr(
+    "app.restart_ledger.authorized_restart_nonce", lambda: "restart-nonce-drain",
+  )
+  get_writer().submit(PrepareAutoResume(
+    chat_id=cid, run_token=interrupted,
+  )).result(timeout=5)
+
+  async def resume():
+    resumed = await chat_mod._auto_resume_chat(cid, park_token=interrupted)
+    await asyncio.sleep(0)
+    return resumed
+
+  assert asyncio.run(resume()) is True
+  assert len(started) == 1 and started[0].count("do work") == 1
+
+
+def test_a_restart_never_marks_an_attempt_with_output_as_unsent():
+  """A send reserved as the drain begins can find an older stuck row instead.
+
+  That attempt really ran, so its input and results must not be sent again.
+  """
+  cid = f"drain-stuck-{uuid.uuid4().hex[:8]}"
+  _starting_turn(cid)
+  with SessionLocal() as db:
+    db.get(models.Chat, cid).live_assistant = {
+      "id": f"rt-{cid}", "blocks": [{"type": "text", "content": "partial"}],
+    }
+    db.get(models.ChatRun, f"rt-{cid}").provider_execution_admitted = True
+    db.commit()
+
+  _run_drain()
+  with SessionLocal() as db:
+    run = db.get(models.ChatRun, f"rt-{cid}")
+    assert run.restart_nonce == "restart-nonce-drain"
+    assert run.provider_execution_admitted is True
+
+
+def test_a_turn_promoted_during_the_drain_waits_for_the_next_boot():
+  """A turn ending as the drain begins can still promote its queued message."""
+  live = f"drain-live-{uuid.uuid4().hex[:8]}"
+  late = f"drain-late-{uuid.uuid4().hex[:8]}"
+  _bc, _sink, handle = _live_turn(live)
+  stop = handle.stop
+
+  async def promote_then_stop(timeout: float = 2.0) -> bool:
+    _seed(late)
+    assert not await chat_mod._admit_provider_execution(
+      late, f"rt-{late}", chat_mod.current_run_generation(late),
+    )
+    return await stop(timeout)
+
+  handle.stop = promote_then_stop
+  assert {item["chat_id"] for item in _run_drain()} == {live, late}
+  assert _run(late)["restart_nonce"] == "restart-nonce-drain"
+  assert _run(live)["status"] == "parked"
+
+
+@pytest.mark.parametrize("stopped_first", [True, False])
+def test_restart_never_continues_a_starting_turn_the_owner_stopped(stopped_first):
+  cid = f"drain-starting-{uuid.uuid4().hex[:8]}"
+  _starting_turn(cid)
+
+  async def scenario():
+    if stopped_first:
+      await chat_mod.stop_chat_for(cid)
+    await chat_mod.drain_all_for_restart(restart_nonce="restart-nonce-drain")
+    if not stopped_first:
+      await chat_mod.stop_chat_for(cid)
+
+  asyncio.run(scenario())
+  run = _run(cid)
+  assert (run["status"], run["restart_nonce"]) == ("stopped", None)
+
+
+@pytest.mark.parametrize("fenced_before_the_stop", [True, False])
+def test_a_drain_during_a_stop_never_continues_the_starting_turn(
+  monkeypatch, fenced_before_the_stop,
+):
+  """The process can end after the drain, before the Stop closes the run."""
+  cid = f"drain-starting-{uuid.uuid4().hex[:8]}"
+  _starting_turn(cid)
+
+  async def drain_then_die(*_args, **_kwargs):
+    await chat_mod.drain_all_for_restart(restart_nonce="restart-nonce-drain")
+    raise RuntimeError("the process ended")
+
+  monkeypatch.setattr(chat_mod, "_finish_run_strict", drain_then_die)
+
+  async def scenario():
+    if fenced_before_the_stop:
+      await chat_mod.prepare_restart_intents("restart-nonce-drain")
+    await chat_mod.stop_chat_for(cid)
+    # A stamp after the failed Stop must not bring the turn back either.
+    await chat_mod.prepare_restart_intents("restart-nonce-drain")
+
+  asyncio.run(scenario())
+  run = _run(cid)
+  assert (run["status"], run["restart_nonce"]) == ("running", None)
+
+
 def test_drain_interrupts_live_providers_concurrently(monkeypatch):
   """One slow provider must not consume every later chat's stop window."""
   ids = [
@@ -1241,6 +1393,30 @@ def test_host_stop_stamps_a_turn_whose_provider_cannot_stop_in_time(host_stop):
   run = _run(cid)
   assert run["status"] == "running"
   assert run["restart_nonce"] == json.loads(host_stop.intent.read_text())["nonce"]
+
+
+def test_host_stop_continues_a_turn_only_the_second_stamp_finds(
+  host_stop, monkeypatch,
+):
+  import json
+
+  cid = f"host-stop-{uuid.uuid4().hex[:8]}"
+  assert registry.mark_starting(cid)
+  interrupt = chat_mod._interrupt_and_park_live_turns
+
+  async def commit_the_run_meanwhile(*args, **kwargs):
+    # Let the first stamp commit before the turn's own run does.
+    await asyncio.sleep(0.02)
+    _seed(cid)
+    return await interrupt(*args, **kwargs)
+
+  monkeypatch.setattr(
+    chat_mod, "_interrupt_and_park_live_turns", commit_the_run_meanwhile,
+  )
+  asyncio.run(host_stop.stop())
+
+  nonce = json.loads(host_stop.intent.read_text())["nonce"]
+  assert _run(cid)["restart_nonce"] == nonce
 
 
 def test_planned_restart_is_not_paused_a_second_time_by_its_own_sigterm(host_stop):
