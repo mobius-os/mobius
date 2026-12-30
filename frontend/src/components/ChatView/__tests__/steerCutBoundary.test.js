@@ -183,7 +183,7 @@ test('a deferred steer resolves only its OWN row, in any order', () => {
     "if (result?.status === 'steered') {",
     "if (result?.status === 'started') {",
   )
-  const deferred = sliceBranch(steeredBranch, '} else {', "if (result?.status === 'queued' ||")
+  const deferred = sliceBranch(steeredBranch, "if (result?.status === 'steered') {", "if (result?.status === 'queued' ||")
   assert.match(
     deferred,
     /pendingQueue\.confirmQueued\(queuedMsg\.cid, \{/,
@@ -226,7 +226,7 @@ test('a steered response resolves the optimistic in-flight mark', () => {
     "if (result?.status === 'started') {",
   )
   // The confirmation may not sit behind a shape check on the response body.
-  const deferred = sliceBranch(steeredBranch, '} else {', "if (result?.status === 'queued' ||")
+  const deferred = sliceBranch(steeredBranch, "if (result?.status === 'steered') {", "if (result?.status === 'queued' ||")
   const confirmAt = deferred.indexOf('pendingQueue.confirmQueued(')
   const guardAt = deferred.indexOf('Array.isArray(result.pending_messages)')
   assert.ok(guardAt >= 0 && confirmAt > guardAt)

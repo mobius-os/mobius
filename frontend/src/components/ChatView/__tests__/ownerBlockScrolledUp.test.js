@@ -1,8 +1,8 @@
 // A request a turn's end shows is drawn only where it belongs, and nothing
 // moves for a reader scrolled up in the conversation: the real App runs in
 // Chromium over an in-page fake backend (ownerBlockScrolledUp.fixture.jsx),
-// the reader has scrolled up so the place the block held while the turn ran
-// is just above the message box, and every frame is read from the turn's end
+// the reader has scrolled up so the place the block had before the turn is
+// just above the message box, and every frame is read from the turn's end
 // until well after its done. The server shows the requests (its
 // owner_requests_changed event) before it saves the reply and says done; the
 // fixture leaves 600ms between them, so that window spans many frames.
@@ -118,25 +118,6 @@ test('A request shown at the end of a turn the owner\'s message started leaves n
     const last = frames.at(-1)
     assert.equal(last.blocks.length, 1, `one block: ${show([last])}`)
     assert.ok(last.blocks[0].index > last.keys.split('|').indexOf('u-run'), `after the turn's reply: ${last.keys}`)
-  } finally {
-    await context.close()
-  }
-})
-
-test('A chat opened while a turn runs draws the line of a request folded aside where the turn began, not before every row (phone)', { skip }, async () => {
-  const [, viewport] = SIZES[0]
-  const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: true, hasTouch: true })
-  try {
-    const page = await open(context, '&carried=1')
-    await page.waitForSelector('.owner-requests-row--aside', { timeout: 10000 })
-    const order = await page.evaluate(`(() => {
-      const scroller = ${TRANSCRIPT}
-      const line = scroller.querySelector('.owner-requests-row--aside')
-      const follows = (a, b) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
-      return { afterReply: follows(scroller.querySelector('[data-key="a11"]'), line), beforeMessage: follows(line, scroller.querySelector('[data-key="u-run"]')) }
-    })()`)
-    assert.deepEqual(order, { afterReply: true, beforeMessage: true },
-      'the line sits where the conversation ended before the turn: after the last reply, before the owner’s message')
   } finally {
     await context.close()
   }

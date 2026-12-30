@@ -133,9 +133,11 @@ async def _publish_and_start(chat_id: str, request_id: str, result: dict, db) ->
   # Retry of a committed result may repair a lost wake, never a repeated
   # consumer. Ordinary pending-message admission is the sole scheduling owner.
   chat = db.get(models.Chat, chat_id, populate_existing=True)
+  from app.chat_steering import join_running_turn
+  cid = f"secure-input:{request_id}"
   if (chat is not None and chat.deleted_at is None
-      and any(message.get("cid") == f"secure-input:{request_id}"
-              for message in chat.pending_messages or [])):
+      and any(message.get("cid") == cid for message in chat.pending_messages or [])
+      and cid not in await join_running_turn(db, chat)):
     from app.routes.chats_stream import start_queued_owner_continuation
     await start_queued_owner_continuation(chat_id, db)
 

@@ -84,6 +84,8 @@ import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import {
   _anchorEl,
+  answerPlaceFromScroll,
+  conversationEndRoom,
   _anchorReapplyNeeded,
   _anchorRow,
   _computeSpacerH,
@@ -94,16 +96,21 @@ import {
   anchorModeFromScroll,
   applyMode,
   contentHoldModeFromScroll,
+  conversationPlaceFromScroll,
   entryHoldAfterRemoval,
   entryHoldOnWork,
-  followAfterEntryAnswer,
+  followTopAboveQuestion,
   isQuestionSubmissionMode,
   modeForInlineEditorGrowth,
   modeForInlineEditorReveal,
   modeForInlineEditorTailResize,
   modeForQuestionEditingViewportChange,
   nextPinViewportHeight,
+  openQuestionCount,
   physicalBottomAnchorModeFromScroll,
+  questionAtTail,
+  questionFootHeight,
+  requestInView,
   topRevealAnchorMode,
 } from './scroll/geometry.js'
 import {
@@ -307,6 +314,9 @@ export default function useScrollMode({
   // is deliberately NOT in the main layout effect's deps, so toggling follow
   // never reinstalls the scroll controller mid-stream.
   const [following, setFollowing] = useState(false)
+  // Following at all: `following` is false while questions wait below the
+  // reply being followed.
+  const [followingReply, setFollowingReply] = useState(false)
   // Synchronous mirror of `revealed` for reapplyActiveMode, which is called
   // from a ChatView layout effect (a closure that may pre-date the reveal
   // flip). Set inline at every setRevealed(true) so the read is never stale.
@@ -406,8 +416,16 @@ export default function useScrollMode({
   // because the gesture timing window later closes.
   const readerIntentVersionRef = useRef(0)
   // The reader generation at which an owner-requests entry hold replaced
-  // following (holdWorkedEntry), for resumeFollowAfterEntryAnswer.
+  // following (holdWorkedEntry), for endEntryHoldForSubmit.
   const entryFollowedAtRef = useRef(null)
+  // Where the latest answer from the owner-requests block was on screen at its
+  // Submit (geometry.answerPlaceFromScroll), or where the conversation was when
+  // the open questions stepped aside for a turn (conversationPlaceFromScroll):
+  // the reservation keeps it reachable.
+  const tailPlaceRef = useRef(null)
+  // The height of questions about to step aside, reserved on top of the rest
+  // until the commit without them (holdPlaceForQuestions, questionsSteppedAside).
+  const leavingRoomRef = useRef(0)
   // Every mode identity records the reader generation at which it took
   // authority. This orders semantic actions against later physical movement:
   // mode identity alone can say that Jump happened, but not that the reader
@@ -483,6 +501,15 @@ export default function useScrollMode({
   // transition. Send pinning reads it as the autoscroll tail while live output
   // has committed but the next layout observation has not followed it yet.
   const followTailTopRef = useRef(null)
+  // The open questions end the chat for as long as they are open. While the
+  // reader follows a reply above them they wait below it (contract R0): ones
+  // that arrive at its end, and ones already there when the reader sends or
+  // answers something. `tailQuestionRef` is how many there were at the last
+  // layout pass, `questionWaitsBelowRef` that they wait below, and
+  // `followEndRoomRef` the room below the reply's end that following keeps.
+  const tailQuestionRef = useRef(0)
+  const questionWaitsBelowRef = useRef(false)
+  const followEndRoomRef = useRef(null)
   // The pinned message's offsetTop at the last PIN_USER_MSG apply. The RO
   // re-pins when this shifts (content ABOVE the message grew — an image
   // finished loading, an error/question card rendered), which the identity
@@ -606,12 +633,21 @@ export default function useScrollMode({
     if (pinOwnedBefore !== pinOwnedAfter) {
       setPinModeActive(pinOwnedAfter)
     }
-    const followBefore = previousMode?.kind === 'FOLLOW_BOTTOM'
     const followAfter = nextMode?.kind === 'FOLLOW_BOTTOM'
-    if (followBefore !== followAfter) {
-      setFollowing(followAfter)
-    }
     const scrollEl = scrollRef.current
+    // A place the reader chose, or reaching the end, settles the questions
+    // waiting below: from there they are part of the tail again.
+    if (nextMode.kind === 'ANCHOR_AT' || nextMode.kind === 'INITIAL'
+        || (followAfter && event.startsWith('reader:') && isNearPhysicalBottom(scrollEl))) {
+      questionWaitsBelowRef.current = false
+    }
+    // The reply to a message just sent is followed above the open questions.
+    if (pinOwnedAfter && nextMode.followWhenFilled && nextMode.cid !== previousMode?.cid) {
+      questionWaitsBelowRef.current = tailQuestionRef.current > 0
+    }
+    if (!followAfter) followEndRoomRef.current = null
+    setFollowing(followAfter && !questionWaitsBelowRef.current)
+    setFollowingReply(followAfter)
     if (scrollEl) scrollEl.dataset.scrollMode = nextMode.kind
     recordTrace('transitions', event, {
       from: previousMode,
@@ -619,6 +655,13 @@ export default function useScrollMode({
     })
     return nextMode
   }, [recordTrace, scrollRef, tailDetachedRef])
+
+  // Follow the reply's end from here on, with the open questions below it.
+  const waitBelowReply = useCallback(() => {
+    questionWaitsBelowRef.current = true
+    followEndRoomRef.current = null
+    setFollowing(false)
+  }, [])
 
   // The sole automatic scrollTop funnel inside the controller. `applyMode`
   // remains exported as a pure executor for unit tests, but live code routes
@@ -646,9 +689,20 @@ export default function useScrollMode({
       })
     if (!allowed) return false
     const before = scrollEl.scrollTop
-    applyMode(scrollEl, mode)
-    if (mode.kind === 'FOLLOW_BOTTOM' && mode === modeRef.current) {
+    const listEl = mode.kind === 'FOLLOW_BOTTOM' && mode === modeRef.current
+      ? scrollEl.querySelector('.chat__list') : null
+    const waitsBelow = listEl && questionWaitsBelowRef.current
+    if (waitsBelow) followEndRoomRef.current ??= questionFootHeight(listEl)
+    applyMode(scrollEl, mode, waitsBelow ? {
+      followTop: followTopAboveQuestion(
+        scrollEl, listEl, followEndRoomRef.current, _lastUserRowEl(scrollEl), tailPlaceRef.current,
+      ),
+    } : undefined)
+    if (listEl) {
       followTailTopRef.current = scrollEl.scrollTop
+      if (!waitsBelow) {
+        followEndRoomRef.current = conversationEndRoom(scrollEl, listEl) - (spacerRef.current?.offsetHeight || 0)
+      }
     }
     if (Math.abs(scrollEl.scrollTop - before) > 0.5) {
       recordTrace('writes', event, {
@@ -658,7 +712,7 @@ export default function useScrollMode({
       })
     }
     return true
-  }, [recordTrace])
+  }, [recordTrace, spacerRef])
 
   const rememberAppliedMode = useCallback((scrollEl) => {
     const mode = modeRef.current
@@ -1265,6 +1319,7 @@ export default function useScrollMode({
   const followLatest = useCallback(() => {
     const scrollEl = scrollRef.current
     if (!scrollEl) return
+    questionWaitsBelowRef.current = false
     applyExplicitReaderMode(
       scrollEl,
       { kind: 'FOLLOW_BOTTOM' },
@@ -1522,10 +1577,25 @@ export default function useScrollMode({
     }
     resumeLayoutAfterGestureRef.current = resumeLayoutAfterGesture
 
+    // Read before every layout pass: did questions just arrive below a reply
+    // the view follows, or below a sent message still held at the top?
+    function noteTailQuestion() {
+      const questions = openQuestionCount(listEl)
+      const mode = modeRef.current
+      if (!questions) questionWaitsBelowRef.current = false
+      else if (questions > tailQuestionRef.current && revealedRef.current
+          && (mode.kind === 'FOLLOW_BOTTOM' || (mode.kind === 'PIN_USER_MSG' && mode.followWhenFilled))) {
+        questionWaitsBelowRef.current = true
+      }
+      tailQuestionRef.current = questions
+      setFollowing(mode.kind === 'FOLLOW_BOTTOM' && !questionWaitsBelowRef.current)
+    }
+
     function sizeSpacer(
       authorityVersion = currentAuthority(),
       { explicitSemantic = false } = {},
     ) {
+      noteTailQuestion()
       // The list's bottom padding is derived from the absolutely-positioned
       // composer height. React commits the emptied composer / new turn footer
       // in the same render as a sent row, but the foot's ResizeObserver runs
@@ -1552,14 +1622,14 @@ export default function useScrollMode({
         : _lastUserRowEl(scrollEl) || lastUserMsgRef.current
       const h = _computeSpacerH(
         scrollEl, listEl, lastUserEl, modeRef.current,
-        { pinViewportHeight: observedScrollViewportRef.current.pinHeight },
+        { pinViewportHeight: observedScrollViewportRef.current.pinHeight, tailPlace: tailDetachedRef.current ? null : tailPlaceRef.current },
       )
       // The reservation is a pure function of tail geometry (R1). Growth above
       // the latest user row moves that row and the list together, so the
       // formula keeps the same room; an earlier "retire it for one pass" patch
       // made every later layout pass restore that room, which read as blank
       // space appearing below the chat after a disclosure.
-      spacerEl.style.height = `${h}px`
+      spacerEl.style.height = `${h + leavingRoomRef.current}px`
       // A wheel/touch/key gesture begins before the browser emits its first
       // scroll event. Do not let spacer geometry perform pin→follow in that
       // interval; the gesture-driven onScroll owns the next transition.
@@ -2421,11 +2491,12 @@ export default function useScrollMode({
       // Thunk, not an object literal: these property reads force a synchronous
       // layout, and only wheel/scroll-key branches consume them. See
       // readerInputNeedsFrameRelease.
-      // Space/Enter and a zero-detail assistive click cannot natively scroll;
-      // release them next frame rather than waiting for the safety cap.
-      const releaseOnlyDisclosure = activatesDisclosure
-        && (event?.type === 'keydown' || event?.type === 'click')
-      if (releaseOnlyDisclosure || readerInputNeedsFrameRelease(
+      // A disclosure's Space/Enter and any zero-detail assistive click cannot
+      // natively scroll; release them next frame rather than waiting for the
+      // safety cap.
+      const cannotScroll = event?.type === 'click'
+        || (activatesDisclosure && event?.type === 'keydown')
+      if (cannotScroll || readerInputNeedsFrameRelease(
           event?.type,
           readInputGeometry,
           event?.key,
@@ -2855,7 +2926,7 @@ export default function useScrollMode({
 
       const spacerH = _computeSpacerH(
         scrollEl, listEl, lastUserEl, mode,
-        { pinViewportHeight: observedScrollViewportRef.current.pinHeight },
+        { pinViewportHeight: observedScrollViewportRef.current.pinHeight, tailPlace: tailDetachedRef.current ? null : tailPlaceRef.current },
       )
       const signature = [
         Math.round(listEl.offsetHeight),
@@ -2918,37 +2989,63 @@ export default function useScrollMode({
     if (run) run()
   }, [])
 
-  // An answer from the owner-requests block was accepted (its turn started or
-  // queued): the conversation below is followed again if the entry hold only replaced following
-  // (followAfterEntryAnswer). Mode only: following moves with the reply.
-  const resumeFollowAfterEntryAnswer = useCallback(() => {
-    const next = followAfterEntryAnswer({
-      mode: modeRef.current,
-      followedAt: entryFollowedAtRef.current,
-      intentVersion: readerIntentVersionRef.current,
-    })
-    entryFollowedAtRef.current = null
-    if (next) transitionMode(next, 'reader:answer-follows-reply')
-  }, [transitionMode])
-
-  // The owner submits the block: a hold on the entry worked in ends here,
-  // before the commit that folds the unanswered entries (entrySubmitFollow).
-  // A held tail keeps its hold through acceptance and returns the submission
-  // that followEntryAnswerResponse releases once the reply renders; null
-  // otherwise.
-  const endEntryHoldForSubmit = useCallback(({ folds = true } = {}) => {
+  // The owner submits the block: a hold on the entry worked in ends here
+  // (entrySubmitFollow). A held tail keeps its hold through acceptance and
+  // returns the submission that followEntryAnswerResponse releases once the
+  // reply renders; null otherwise. Answers on screen keep their place there
+  // (tailPlaceRef), and the reply they start is followed above the questions
+  // still open. With every one of them scrolled out of view above questions
+  // left open, the owner is at those: nothing moves.
+  const endEntryHoldForSubmit = useCallback(({ inUnanswered = false, answered = [] } = {}) => {
+    const scrollEl = scrollRef.current
+    const leavesQuestions = openQuestionCount(scrollEl?.querySelector('.chat__list')) > answered.length
+    const staysBelow = leavesQuestions && (inUnanswered || !requestInView(scrollEl, answered))
+    tailPlaceRef.current = staysBelow ? null : answerPlaceFromScroll(scrollEl, answered)
     const follow = entrySubmitFollow({
       mode: modeRef.current,
       followedAt: entryFollowedAtRef.current,
       intentVersion: readerIntentVersionRef.current,
-      atBottom: isNearPhysicalBottom(scrollRef.current),
-      atTail: folds && entrySubmitAtTail(scrollRef.current, footRef.current),
-      folds,
+      atBottom: isNearPhysicalBottom(scrollEl),
+      atTail: !inUnanswered && entrySubmitAtTail(scrollEl, footRef.current),
+      inUnanswered,
     })
     entryFollowedAtRef.current = null
     if (follow === 'now') transitionMode({ kind: 'FOLLOW_BOTTOM' }, 'reader:answer-follows-reply')
-    return follow === 'on-response' ? { readerIntentVersion: readerIntentVersionRef.current } : null
-  }, [scrollRef, footRef, transitionMode])
+    const followsReply = leavesQuestions && !staysBelow
+    if (followsReply && modeRef.current?.kind === 'FOLLOW_BOTTOM') waitBelowReply()
+    return follow === 'on-response' ? { readerIntentVersion: readerIntentVersionRef.current, followsReply } : null
+  }, [scrollRef, footRef, transitionMode, waitBelowReply])
+
+  // The open questions are about to step aside for a turn (before the commit
+  // that takes them out). The conversation keeps its place: the room they leave
+  // is reserved at once and by every layout pass until then, so that commit
+  // cannot shorten the transcript under the reader. A Submit
+  // has just taken its answer's place, which stands. A hold on one of the
+  // questions moves to the conversation, so it never follows them back.
+  const holdPlaceForQuestions = useCallback(({ bySubmit = false } = {}) => {
+    const scrollEl = scrollRef.current
+    // An opening that shows the chat mid-turn never drew them: no room is owed.
+    if (!scrollEl || !readingPositionOwnerRef.current || !revealedRef.current) return
+    const questions = questionAtTail(scrollEl.querySelector('.chat__list'))
+    if (!questions) return
+    const place = conversationPlaceFromScroll(scrollEl)
+    if (!(bySubmit && tailPlaceRef.current)) tailPlaceRef.current = place
+    if (place && modeRef.current?.kind === 'ANCHOR_AT' && modeRef.current.key === questions.dataset.key) {
+      transitionMode({ kind: 'ANCHOR_AT', ...place }, 'layout:questions-step-aside')
+    }
+    const spacerEl = spacerRef.current
+    leavingRoomRef.current = questions.offsetHeight + questionFootHeight(questions.parentElement)
+    if (spacerEl) spacerEl.style.height = `${spacerEl.offsetHeight + leavingRoomRef.current}px`
+  }, [scrollRef, spacerRef, transitionMode])
+
+  // They are out: from the next layout pass the place alone sizes the room.
+  const questionsSteppedAside = useCallback(() => { leavingRoomRef.current = 0 }, [])
+
+  // The answers were refused: the block is whole again and keeps no room.
+  const forgetAnswerPlace = useCallback(() => {
+    tailPlaceRef.current = null
+    questionWaitsBelowRef.current = false
+  }, [])
 
   // The first content of the reply that answer started has committed (the
   // ChatView layout effect, before it paints): the held tail follows it.
@@ -2959,8 +3056,10 @@ export default function useScrollMode({
       currentReaderIntentVersion: readerIntentVersionRef.current,
     })
     // The reader's Submit asked for this follow; the reply only times it.
-    if (next) transitionMode(next, 'reader:answer-follows-reply')
-  }, [transitionMode])
+    if (!next) return
+    transitionMode(next, 'reader:answer-follows-reply')
+    if (submission.followsReply) waitBelowReply()
+  }, [transitionMode, waitBelowReply])
 
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)
@@ -2971,6 +3070,7 @@ export default function useScrollMode({
     revealed,
     pinning: pinModeActive,
     following,
+    followingReply,
     followLatest,
     capturePaginationRequest,
     preparePaginationPrepend,
@@ -2985,8 +3085,10 @@ export default function useScrollMode({
     freezeQueuedSubmission,
     holdForResume,
     resumeQuestionSubmissionOnResponse,
-    resumeFollowAfterEntryAnswer,
     endEntryHoldForSubmit,
+    holdPlaceForQuestions,
+    questionsSteppedAside,
+    forgetAnswerPlace,
     followEntryAnswerResponse,
     revealConversationTail,
     revealPendingQuestion,

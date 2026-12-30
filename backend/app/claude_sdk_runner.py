@@ -102,7 +102,7 @@ from claude_agent_sdk.types import (
   UserMessage,
 )
 
-from app import activity, answer_check, claude_warm, generated_files, settled, tracing
+from app import activity, answer_check, chat_steering, claude_warm, generated_files, settled, tracing
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.claude_events import (
   NativeContinuationTracker,
@@ -1239,6 +1239,9 @@ class ActiveClaudeClient:
     """The initial query is on the wire; steers can no longer overtake it."""
     self._ready = True
 
+  def offer_waiting_answers(self) -> None:
+    self._send_tasks.add(asyncio.create_task(chat_steering.offer_waiting_answers(self.chat_id)))
+
   async def steer(
     self,
     text: str,
@@ -1265,7 +1268,8 @@ class ActiveClaudeClient:
       # replaying accepted text. Leave the whole new admission queued.
       return False
     self._steer_cids.update(cids)
-    from_person = any(not row.get("hidden") for row in rows)
+    # An answer on the requests block is the owner's own act, like a message.
+    from_person = any(not row.get("hidden") or row.get("owner_answers") for row in rows)
     attempt = _ClaudeSteer(
       uuid=str(uuid4()),
       text=_steer_redirect_message([text], from_person=from_person),
@@ -2914,6 +2918,8 @@ async def run_claude_sdk_turn(
         return prompt_not_sent_result(current_session_id)
       await client.query(turn_message)
       active_client.mark_ready()
+      # Answers given while this turn was starting.
+      active_client.offer_waiting_answers()
       # Startup timing: from the query to Claude's first message of any kind,
       # and to its first model output (stream or assistant message).
       first_message_span = tracing.start_span("claude.wait_first_message")
