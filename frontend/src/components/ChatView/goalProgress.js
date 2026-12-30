@@ -1,3 +1,4 @@
+import { mayAnswer } from './chatPeople.js'
 import { goalHelperWaitingLabel, goalHelpers } from './goalHelpers.js'
 
 /* Message formatting and the server-owned Goal progress view model. */
@@ -108,10 +109,20 @@ export function goalDependencyHref(dependency) {
   return `/shell/?${params}`
 }
 
+// A Goal that waits on answers, as `viewer` reads it. In a shared chat every
+// question left can be for someone by name (`waiting_for`); it is then waiting
+// for a viewer only when they are one of them.
+function waitingForAnswerLabel({ muted, waiting_for: people = [] }, viewer) {
+  // Every question it waits on is muted: still waiting on the owner, quietly.
+  if (muted) return 'Waiting (muted)'
+  if (!people.length || people.some(person => mayAnswer(person, viewer))) return 'Waiting for you'
+  return `Waiting for ${new Intl.ListFormat('en').format(people.map(person => person.handle || 'the owner'))}`
+}
+
 /** One status vocabulary for the Goal rail and its accessible announcement.
  * Only the exact Goal's handoff may describe who moves next; chat cards cannot.
  */
-export function goalStatusLabel(goal) {
+export function goalStatusLabel(goal, viewer) {
   if (!goal) return null
   const terminal = {
     completed: 'Completed', cannot_complete: 'Cannot complete', cancelled: 'Cancelled',
@@ -123,8 +134,7 @@ export function goalStatusLabel(goal) {
     }[goal.pause_reason]
     if (paused) return paused
   }
-  // Every question it waits on is muted: still waiting on the owner, quietly.
-  if (goal.handoff?.kind === 'owner_input') return goal.handoff.muted ? 'Waiting (muted)' : 'Waiting for you'
+  if (goal.handoff?.kind === 'owner_input') return waitingForAnswerLabel(goal.handoff, viewer)
   if (goal.handoff?.kind === 'automatic') return 'Waiting'
   return goal.status === 'paused' ? 'Interrupted' : null
 }
@@ -203,7 +213,7 @@ export function visibleGoalTasks(goalPlan) {
 export function progressRailViewModel(
   goal,
   buildPhases,
-  { turnActive = false, directHelpersInTray = false } = {},
+  { turnActive = false, directHelpersInTray = false, viewer } = {},
 ) {
   const items = []
   const presentation = normalizeGoalPresentation(goal)
@@ -215,7 +225,7 @@ export function progressRailViewModel(
     const planned = Number.isInteger(completed) && Number.isInteger(total)
     const activeTasks = visibleGoalTasks(goalPlan)
     const activeLabels = activeTasks.map(progressLabel).filter(Boolean)
-    const statusLabel = goalHelperWaitingLabel(presentation, { turnActive, directHelpersInTray }) || goalStatusLabel(presentation)
+    const statusLabel = goalHelperWaitingLabel(presentation, { turnActive, directHelpersInTray }) || goalStatusLabel(presentation, viewer)
     const progressSummary = planned ? `${completed}/${total}` : goalObjective
     items.push({
       key: 'goal',

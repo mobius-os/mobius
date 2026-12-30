@@ -12,12 +12,13 @@ import asyncio
 import uuid
 
 import pytest
+from sqlalchemy import event
 
-from app import chat_shares, models, owner_input_requests as requests
+from app import chat_shares, models, owner_input_requests as requests, transcript_rows
 from app.database import SessionLocal
 from app.routes import chats_stream
 from tests.owner_input_fixtures import (  # noqa: F401
-  APPROVAL, QUESTION, answer, asking_run_id, complete_turn, edit, entry, item, no_wake, request_row, run_auth, shown,
+  APPROVAL, QUESTION, answer, asking_run_id, complete_turn, edit, entry, item, no_wake, request_row, run_auth, shown, start_run,
 )
 from tests.test_shared_chat_guests import _directory, _invite, _join, _open, _secret, guest  # noqa: F401
 
@@ -184,3 +185,166 @@ def test_approvals_and_ordinary_chats_name_nobody(client, chat, db, run_auth):  
   row.shown_revision = row.revision
   db.commit()
   assert "for" not in shown(chat.id)[0]
+
+
+# -- When the only person who could answer is gone ----------------------------
+
+
+@pytest.fixture
+def waiting(chat, db, monkeypatch):
+  """End the chat's turn with a Goal that waits on what ``questions`` ask."""
+  def end_turn(*questions, goal_status="open"):
+    chat_id = chat.id
+    start_run(db, chat_id, "goal-run", "Finish the page")
+    run = db.get(models.ChatRun, "goal-run")
+    run.goal_id, run.goal_objective, run.provider_execution_admitted = "goal-page", "Finish the page", True
+    goal = models.ChatGoal(id="goal-page", chat_id=chat_id, objective="Finish the page", status="open", revision=1,
+                           plan_json={"version": 1, "tasks": []})
+    db.add(goal)
+    db.commit()
+    for key, person in questions:
+      requests.record_request(db, chat_id=chat_id, run_id="goal-run", goal_id="goal-page", key=key,
+                              spec={"prompt": f"What about the {key}?", "for": person})
+    asyncio.run(complete_turn(chat_id, monkeypatch, "goal-run", "Over to you."))
+    with SessionLocal() as session:
+      session.get(models.ChatGoal, "goal-page").status = goal_status
+      session.commit()
+    db.expire_all()
+    return chat_id
+  return end_turn
+
+
+@pytest.fixture
+def started(monkeypatch):
+  """The turns started from here on, none of which runs a provider."""
+  from app import chat_start
+  turns = []
+
+  def spawn(turn, *, chat_id):
+    turn.close()
+    turns.append(chat_id)
+    chat_start.discard_starting(chat_id)
+
+  monkeypatch.setattr(chat_start, "spawn_chat_turn", spawn)
+  return turns
+
+
+def _handoff(chat_id):
+  from app.goal_plans import presented_goal
+  with SessionLocal() as session:
+    return presented_goal(session, chat_id)["handoff"]
+
+
+def _goes(client, auth, chat_id, guest, how):  # noqa: F811
+  if how == "leaves":
+    done = client.post("/api/chat-guests/leave", headers={"Authorization": f"Bearer {guest['pass']}"})
+  else:
+    done = client.delete(f"/api/chat-shares/{chat_id}/people/{guest['member']}", headers=auth)
+  assert done.status_code in (200, 204), done.text
+
+
+ALICE = {"role": "guest", "handle": "@alice"}
+WAITING = {"kind": "owner_input", "reason": "saved_card"}
+
+
+def test_a_goal_says_whose_answer_it_waits_for(client, auth, guest, bob, waiting):  # noqa: F811
+  chat_id = waiting(("tone", "@alice"), ("place", "@bob"), ("size", "anyone"))
+  # Whoever looks may answer one of them.
+  assert _handoff(chat_id) == WAITING
+  assert answer(client, guest["headers"], chat_id, item("size", text="Short")).status_code == 202
+  # Every viewer is served this: no member ids, and the Goal still waits.
+  assert _handoff(chat_id) == {**WAITING, "waiting_for": [ALICE, {"role": "guest", "handle": "@bob"}]}
+  assert guest["member"] not in str(_handoff(chat_id))
+
+
+def test_muting_quiets_the_owners_own_questions_only(client, auth, guest, waiting):  # noqa: F811
+  chat_id = waiting(("tone", "@alice"), ("budget", "owner"))
+  assert _handoff(chat_id) == {**WAITING, "waiting_for": [ALICE, {"role": "owner", "handle": "@olivia"}]}
+  muted = client.post(f"/api/chats/{chat_id}/input-requests/mute", headers=auth, json={
+    "muted": True, "requests": [{"request_id": request_row("budget").id, "revision": 1}]})
+  assert muted.status_code == 200, muted.text
+  assert _handoff(chat_id) == {**WAITING, "waiting_for": [ALICE]}
+
+
+@pytest.mark.parametrize("how, reason", [
+  ("leaves", "@alice left this chat"), ("is removed", "@alice no longer has access to this chat"),
+])
+def test_the_agent_goes_on_when_nobody_is_left_to_answer(  # noqa: F811
+  client, auth, db, guest, waiting, started, how, reason,
+):
+  chat_id = waiting(("tone", "@alice"))
+  _goes(client, auth, chat_id, guest, how)
+  assert started == [chat_id]
+  db.expire_all()
+  run = db.query(models.ChatRun).filter_by(chat_id=chat_id).order_by(models.ChatRun.started_at.desc()).first()
+  assert (run.goal_id, run.status) == ("goal-page", "running")
+  told = list(transcript_rows.history(db.get(models.Chat, chat_id)))[-1]
+  assert told["hidden"] and (told["kind"], told["continuation_reason"]) == ("continuation", "question_closed")
+  assert f"tone: {reason}" in told["content"]
+  assert _settled(chat_id, "tone")["reason"] == reason
+
+
+@pytest.mark.parametrize("questions, goal_status, running", [
+  ((("tone", "@alice"), ("size", "anyone")), "open", False),  # someone can still answer the other
+  ((("tone", "@alice"),), "stopped", False),  # paused on purpose
+  ((("tone", "@alice"),), "open", True),  # the turn settles the Goal as it ends
+  ((("tone", "anyone"),), "open", False),  # nothing closed
+])
+def test_a_goal_with_another_next_step_is_left_alone(  # noqa: F811
+  client, auth, guest, waiting, started, monkeypatch, questions, goal_status, running,
+):
+  chat_id = waiting(*questions, goal_status=goal_status)
+  monkeypatch.setattr("app.chat.is_chat_running", lambda _id: running)
+  _goes(client, auth, chat_id, guest, "is removed")
+  assert started == []
+
+
+@pytest.mark.parametrize("op", ["add", "update"])
+def test_nobody_is_asked_after_they_left(client, chat, db, guest, run_auth, ask, monkeypatch, op):  # noqa: F811
+  """They go between the look for them and the write that names them."""
+  if op == "update":
+    ask("tone")
+  before = request_row("tone").revision if op == "update" else None
+  find = requests._addressed
+
+  def goes_meanwhile(session, chat_id, spec):
+    found = find(session, chat_id, spec)
+    session.rollback()
+    with SessionLocal() as other:
+      chat_shares.remove(other, other.get(models.ChatShareMember, guest["member"]))
+    return found
+
+  monkeypatch.setattr(requests, "_addressed", goes_meanwhile)
+  refused = edit(client, chat.id, run_auth, op=op, key="tone", **(QUESTION if op == "add" else {}), **{"for": "@alice"})
+  assert refused.status_code == 422 and "@alice is not in this chat" in refused.text
+  if op == "add":
+    assert db.query(models.OwnerInputRequest).filter_by(key="tone").count() == 0
+  else:
+    assert request_row("tone").revision == before and "for" not in request_row("tone").spec_json
+
+
+@pytest.mark.parametrize("change, closes", [("asked them", True), ("opened to anyone", False)])
+def test_leaving_goes_by_the_questions_as_they_are_when_it_is_written(chat, db, guest, change, closes):  # noqa: F811
+  """The agent's change lands between the start of their leaving and its first write."""
+  chat_id, member = chat.id, db.get(models.ChatShareMember, guest["member"])
+
+  def edit_question(session, person):
+    requests.record_request(session, chat_id=chat_id, run_id=None, goal_id=None, key="tone",
+                            spec={**QUESTION, "for": person})
+
+  if not closes:
+    edit_question(db, "@alice")
+  changed = []
+
+  def change_meanwhile(*_):
+    if not changed:
+      changed.append(True)
+      with SessionLocal() as other:
+        edit_question(other, "@alice" if closes else "anyone")
+
+  event.listen(db, "before_flush", change_meanwhile)
+  try:
+    chat_shares.leave(db, member)
+  finally:
+    event.remove(db, "before_flush", change_meanwhile)
+  assert changed and request_row("tone").status == ("withdrawn" if closes else "open")

@@ -74,6 +74,7 @@ async def start_programmatic_chat_turn(
   message_kind: str | None = None,
   source_work_id: str | None = None,
   goal_id: str | None = None,
+  continuation_reason: str | None = None,
 ) -> bool:
   """Durably start one system-initiated turn if the chat can be claimed.
 
@@ -103,6 +104,8 @@ async def start_programmatic_chat_turn(
       user_msg["hidden"] = True
     if message_kind is not None:
       user_msg["kind"] = message_kind
+    if continuation_reason is not None:
+      user_msg["continuation_reason"] = continuation_reason
     if source_work_id is not None:
       user_msg["source_work_id"] = source_work_id
     from app.continuations import PEER_MESSAGE_WAKE_KIND

@@ -611,6 +611,19 @@ test('foreign card is purple Waiting rather than local owner-input attention', (
   assert.deepEqual(goalPresentationFromRuntime({ goal: { ...goal, dependency_history: history } }).dependency_history, history)
 })
 
+test('a Goal in a shared chat waits for a viewer only when they may answer', () => {
+  const waiting = (...people) => normalizeGoalPresentation({ id: 'g', objective: 'Ship it', status: 'active',
+    handoff: { kind: 'owner_input', reason: 'saved_card', waiting_for: people } })
+  const [alice, bob] = ['@alice', '@bob'].map(handle => ({ role: 'guest', handle }))
+  const owner = { role: 'owner', handle: '@sam' }
+  const asAlice = { role: 'guest', handle: '@Alice' }
+  assert.equal(goalStatusLabel(waiting(alice)), 'Waiting for @alice')
+  assert.equal(goalStatusLabel(waiting(alice), asAlice), 'Waiting for you')
+  assert.equal(goalStatusLabel(waiting(alice, bob)), 'Waiting for @alice and @bob')
+  assert.equal(goalStatusLabel(waiting(owner, bob)), 'Waiting for you')
+  assert.equal(goalStatusLabel(waiting(owner, bob), asAlice), 'Waiting for @sam and @bob')
+})
+
 test('a Goal waiting only on muted questions says so quietly', () => {
   const goal = normalizeGoalPresentation({ id: 'g', objective: 'Ship it', status: 'active',
     handoff: { kind: 'owner_input', reason: 'saved_card' } })

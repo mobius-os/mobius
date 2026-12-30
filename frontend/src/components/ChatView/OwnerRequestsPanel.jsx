@@ -10,7 +10,7 @@ import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
 import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
-import { answeredLabel, forLabel, OWNER_VIEWER } from './chatPeople.js'
+import { answeredLabel, forLabel, mayAnswer, OWNER_VIEWER } from './chatPeople.js'
 import { disclosureIsOpen, persistDisclosureOpen, useDisclosureState } from './disclosureState.js'
 import { openInternalLink } from './internalLink.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
@@ -202,6 +202,11 @@ export default function OwnerRequestsPanel({
   // for the owner's own submission whose response was lost while the read
   // after it could not tell whether it was saved (it most likely landed).
   const shownRef = useRef(new Set())
+  // Open to this viewer. One the agent gave someone else to answer (a shared
+  // chat) has closed for them just the same: it stays drawn, but holds nothing
+  // of theirs.
+  const openHere = () => new Set((requests || [])
+    .filter(request => request?.id && mayAnswer(request.for, viewer)).map(request => request.id))
   const restoredDraftsCheckedRef = useRef(false)
   // Coming on screen before the list can be judged (a barring card, or no
   // authoritative projection yet): its one judgement waits, and the live
@@ -230,7 +235,7 @@ export default function OwnerRequestsPanel({
   // Closed requests among the record's drafts and files and the entries this
   // copy showed, judged once against an authoritative list.
   const judgeClosed = (drafts, files) => {
-    const open = new Set((requests || []).filter(request => request?.id).map(request => request.id))
+    const open = openHere()
     for (const id of open) shownRef.current.add(id)
     const closed = [...new Set([...Object.keys(drafts), ...files.map(file => file.group), ...shownRef.current])]
       .filter(id => id && !open.has(id) && !local.held[id])
@@ -258,7 +263,7 @@ export default function OwnerRequestsPanel({
       judgeClosed(local.drafts, getFiles())
       return
     }
-    const open = new Set((requests || []).filter(request => request?.id).map(request => request.id))
+    const open = openHere()
     for (const id of open) shownRef.current.add(id)
     rescueClosed([...shownRef.current].filter(id => !open.has(id) && !local.held[id]))
     // Also once a submission settles: answers it held may have closed meanwhile.
@@ -268,7 +273,7 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => {
     if (restoredDraftsCheckedRef.current || !authoritative || hidden || offscreen) return
     restoredDraftsCheckedRef.current = true
-    const open = new Set((requests || []).map(request => request.id))
+    const open = openHere()
     const stale = [...new Set([...Object.keys(local.drafts), ...getFiles().map(file => file.group)])]
       .filter(id => id && !open.has(id) && !shownRef.current.has(id))
     rescueClosed(stale)

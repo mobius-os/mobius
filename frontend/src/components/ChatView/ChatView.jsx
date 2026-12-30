@@ -7009,6 +7009,7 @@ export default function ChatView({
     goal: goalPresentation,
     recoveryStatus: resumeStatus,
     hasAnswer: messages.length > 0 && messages.at(-1)?.role === 'assistant',
+    viewer,
   })
   const continuationHandoff = goalContinuationHandoff(goalPresentation, {
     turnActive, hasPendingQuestion, hasPendingResume: !!pendingResumeBlock, chatHandoff,
@@ -7034,7 +7035,7 @@ export default function ChatView({
   const progressRail = progressRailViewModel(
     progressGoal,
     buildPhaseRail,
-    { turnActive, directHelpersInTray: !hasPendingQuestion && backgroundHelpers.with_goal?.goal_id === progressGoal?.id },
+    { turnActive, directHelpersInTray: !hasPendingQuestion && backgroundHelpers.with_goal?.goal_id === progressGoal?.id, viewer },
   ).map(item => {
     if (item.key !== 'goal') return item
     // The Goal step owns a two-tap clear affordance and the plan details.

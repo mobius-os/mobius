@@ -26,7 +26,7 @@ Guest (``chat_shares``):
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from slowapi import Limiter
 from starlette.concurrency import run_in_threadpool
@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session
 from app import auth, chat_authors, chat_shares, models, people_pictures, settled
 from app.database import SessionLocal, get_db
 from app.net_utils import rate_limit_client
+from app.owner_input import continue_without_answer
 from app.deps import (
   Principal, _oauth2, _resolve_owner, get_owner_chat_embed_or_guest_principal, get_principal,
   is_owner_typed_principal, reject_cross_site,
@@ -166,7 +167,7 @@ def new_join_link(
 
 @owner_router.delete("/{chat_id}/people/{member_id}", dependencies=[Depends(reject_cross_site)])
 def remove_person(
-  chat_id: str, member_id: str,
+  chat_id: str, member_id: str, background: BackgroundTasks,
   _: Principal = Depends(get_sharing_owner), db: Session = Depends(get_db),
 ):
   chat = _owner_chat(db, chat_id)
@@ -177,7 +178,8 @@ def remove_person(
     member.left_at = None  # Already gone: this only clears the row.
     db.commit()
   else:
-    chat_shares.remove(db, member)
+    closed = chat_shares.remove(db, member)
+    background.add_task(continue_without_answer, chat.id, closed)
   return chat_shares.sheet(db, chat)
 
 
@@ -241,12 +243,12 @@ def guest_embed_capability(body: EmbedInstanceBody, token: str = Depends(_oauth2
 
 
 @guest_router.post("/leave", status_code=204)
-def guest_leave(token: str = Depends(_oauth2), db: Session = Depends(get_db)):
+def guest_leave(background: BackgroundTasks, token: str = Depends(_oauth2), db: Session = Depends(get_db)):
   """The guest's own Möbius says they left: their pass ends now, and the
   owner sees that they left."""
-  _, member, _ = _guest_member(token, db)
-  chat_shares.leave(db, member)
-  return Response(status_code=204)
+  _, member, chat = _guest_member(token, db)
+  closed = chat_shares.leave(db, member)
+  background.add_task(continue_without_answer, chat.id, closed)
 
 
 def _picture_owner(chat_id: str, handle: str, principal: Principal) -> int:

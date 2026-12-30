@@ -13,12 +13,15 @@ shows them, and only for a request revision the owner has not been shown
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Sequence
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from app.broadcast import get_system_broadcast
 
+log = logging.getLogger(__name__)
 
 OwnerInputKind = Literal["question", "secure_input"]
 _QUESTION_ID_UNSET = object()
@@ -108,3 +111,81 @@ async def notify_owner_input_card(
       tag=_OWNER_INPUT_NOTIFICATION_TAG,
       notification_id=str(uuid5(NAMESPACE_URL, f"owner-input:{question_id}")),
     )
+
+
+# How the turn below names why it runs (`ContinuationCard`).
+QUESTION_CLOSED_REASON = "question_closed"
+
+
+async def continue_without_answer(chat_id: str, request_ids: Sequence[str]) -> bool:
+  """Continue the Goal that these questions, closed because the only person
+  who could answer them is gone (`owner_input_requests.stage_member_gone`),
+  were the last next step of. Returns whether a turn started.
+
+  An answer starts the turn that uses it. A closed question starts nothing by
+  itself, so a Goal waiting on it alone would stop without anyone being told.
+  Anything else that moves the Goal keeps it: another open question, a wait, a
+  helper, a hold, or a running turn, which settles the Goal as it ends. A
+  turn's end decides that under the chat's queue lock, so what is read here
+  under the same lock is final.
+  """
+  if not request_ids:
+    return False
+  import app.chat_queue as chat_queue
+  from app.chat import is_chat_running
+  from app.chat_start import start_programmatic_chat_turn
+  try:
+    async with chat_queue.get_lock(chat_id):
+      if is_chat_running(chat_id):
+        return False
+      stranded = await asyncio.to_thread(_goal_left_waiting, chat_id, list(request_ids))
+      if stranded is None:
+        return False
+      return await start_programmatic_chat_turn(
+        chat_id=chat_id, hidden=True, message_kind="continuation",
+        continuation_reason=QUESTION_CLOSED_REASON, **stranded,
+      )
+  except Exception:
+    # The Goal reads Interrupted, with Resume, and its next turn is told of
+    # the closed question all the same.
+    log.warning("could not continue chat=%s without its answer", chat_id, exc_info=True)
+    return False
+
+
+def _goal_left_waiting(chat_id: str, request_ids: list[str]) -> dict[str, Any] | None:
+  """The start of the turn that continues this chat's open Goal, when these
+  closed requests were its and nothing else moves it now."""
+  from app import models
+  from app.chat import programmatic_start_blocker
+  from app.chat_handoffs import goal_handoffs
+  from app.database import SessionLocal
+  from app.goal_plans import paused_goal_run
+  from app.owner_input_requests import requests_of_goal
+
+  with SessionLocal() as db:
+    chat = db.query(models.Chat).filter(
+      models.Chat.id == chat_id, models.Chat.deleted_at.is_(None),
+    ).first()
+    if chat is None or programmatic_start_blocker(db, chat_id):
+      return None
+    run = paused_goal_run(db, chat_id)
+    goal = db.get(models.ChatGoal, run.goal_id) if run is not None and run.goal_id else None
+    if goal is None or goal.status != "open" or goal_handoffs(db, goal).next_step_owner.kind != "none":
+      return None
+    closed = requests_of_goal(db, goal.id, db.query(models.OwnerInputRequest).filter(
+      models.OwnerInputRequest.id.in_(request_ids),
+      models.OwnerInputRequest.chat_id == chat_id,
+    ).order_by(models.OwnerInputRequest.created_at, models.OwnerInputRequest.id).all())
+    if not closed:
+      return None
+    named = "\n".join(f"- {row.key}: {(row.outcome_json or {}).get('reason')}" for row in closed)
+    return {
+      "title": "Question closed", "provider": chat.provider or "claude",
+      "source_work_id": run.id, "goal_id": goal.id,
+      "content": (
+        "These questions of yours closed without an answer, because the only person who could "
+        f"answer them is gone:\n{named}\nYour Goal was waiting on nothing else, so continue it "
+        "now: ask someone else in this chat or everyone, or go on without the answer and say what "
+        "you assumed."
+      ),
+    }

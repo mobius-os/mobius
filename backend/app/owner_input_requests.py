@@ -335,8 +335,36 @@ def _addressed(db: Session, chat_id: str, spec: dict[str, Any]) -> dict[str, Any
   for member in members:
     if chat_authors.clean_handle(member.handle) == person:
       return {**spec, "for": chat_authors.author("guest", member.handle, member.id)}
+  raise _not_in_chat(person, members)
+
+
+def _not_in_chat(person: str, members: list[models.ChatShareMember]) -> RequestError:
   here = ", ".join([FOR_OWNER, *(member.handle for member in members)])
-  raise RequestError(f"{person} is not in this chat; for can name: {here}")
+  return RequestError(f"{person} is not in this chat; for can name: {here}")
+
+
+def _require_person_still_here(db: Session, request_id: str) -> None:
+  """Refuse a request this transaction has written, not yet committed, when
+  the guest it names is gone.
+
+  ``_addressed`` found them before the write. Once written, this transaction
+  is the database's one writer, so what it reads now is final: a guest whose
+  access ended meanwhile is seen here, and one who goes later closes this
+  request themselves (`stage_member_gone`, which reads after its own write).
+  """
+  from app import chat_shares
+
+  chat_id, spec = db.query(
+    models.OwnerInputRequest.chat_id, models.OwnerInputRequest.spec_json,
+  ).filter(models.OwnerInputRequest.id == request_id).one()
+  person = (spec or {}).get("for")
+  if person is None or person["role"] == "owner":
+    return
+  members = chat_shares.live_members(db, chat_id)
+  if person["member"] not in {member.id for member in members}:
+    refused = _not_in_chat(person["handle"], members)
+    db.rollback()
+    raise refused
 
 
 def _editable_person(person: dict[str, Any]) -> str:
@@ -357,14 +385,24 @@ def may_answer(row: models.OwnerInputRequest, *, owner: bool, author: dict | Non
   return is_guest_author(author) and author.get("member") == person["member"]
 
 
-def stage_member_gone(db: Session, member: models.ChatShareMember) -> None:
+def stage_member_gone(db: Session, member: models.ChatShareMember) -> list[str]:
   """Close the open questions only this person could answer, in the commit
-  that ends their access: nobody else may, so they would stay open for good."""
+  that ends their access: nobody else may, so they would stay open for good.
+  Returns their ids; once committed, a Goal that waited on nothing else goes
+  on without them (`owner_input.continue_without_answer`).
+
+  The end of their access is written first. From then on nobody else can
+  commit, so no question is addressed to them after these are read
+  (`_require_person_still_here`)."""
+  db.flush()
+  closed = []
   for row in open_requests(db, member.chat_id):
     person = (row.spec_json or {}).get("for")
     if person and person["role"] == "guest" and person["member"] == member.id:
       gone = "left this chat" if member.left_at is not None else "no longer has access to this chat"
-      stage_platform_withdrawn(db, member.chat_id, row, f"{member.handle} {gone}")
+      if stage_platform_withdrawn(db, member.chat_id, row, f"{member.handle} {gone}"):
+        closed.append(row.id)
+  return closed
 
 
 def _edit_mode_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -684,6 +722,8 @@ def record_request(
   )
   db.add(row)
   try:
+    db.flush()
+    _require_person_still_here(db, row.id)
     db.commit()
   except IntegrityError:
     # A concurrent add of the same key won the open-key index; revise its row.
@@ -732,7 +772,9 @@ def revise_request(
         values["blocks_json"] = normalized_blocks
     return values or None
 
-  row, changed, _ = _edit_open(db, chat_id, ref, change)
+  row, changed, _ = _edit_open(
+    db, chat_id, ref, change, stage_after=lambda row: _require_person_still_here(db, row.id),
+  )
   return row, REVISED if changed else UNCHANGED
 
 
@@ -1793,16 +1835,44 @@ def goal_waits_on_owner_requests(db: Session, chat_id: str, goal_id: str) -> boo
   return bool(_goal_waiting_rows(db, chat_id, goal_id))
 
 
-def goal_waits_only_on_muted(db: Session, chat_id: str, goal_id: str) -> bool:
-  """Whether every shown request this Goal waits on is muted: the Goal still
-  waits on its owner (settlement reads that), but only its label says so
-  quietly."""
+def goal_waiting_presentation(db: Session, chat_id: str, goal_id: str) -> dict[str, Any]:
+  """Whose answer a Goal that waits on shown requests is waiting for, for its
+  label alone: settlement reads that it waits (`goal_waits_on_owner_requests`).
+
+  ``{"muted": True}`` when the owner muted every one: it still waits on them,
+  but its label says so quietly. ``{"waiting_for": [...]}``, people as `_entry`
+  serves them, when each one left is for someone by name in a shared chat, so
+  a viewer who is none of them is not told that it waits for them. Otherwise
+  empty: whoever looks may answer. Muting is the owner's, so it never quiets a
+  question for a guest.
+  """
   rows = _goal_waiting_rows(db, chat_id, goal_id)
-  return bool(rows) and all(is_muted(row) for row in rows)
+  people = [person for person, muted in ((_served_person(row), is_muted(row)) for row in rows)
+            if not muted or (person and person["role"] == "guest")]
+  if not people:
+    return {"muted": True} if rows else {}
+  if None in people:
+    return {}
+  return {"waiting_for": [person for at, person in enumerate(people) if person not in people[:at]]}
+
+
+def _served_person(row: models.OwnerInputRequest) -> dict[str, str] | None:
+  """The one person a question names, without the member's id: every viewer
+  reads this."""
+  person = (row.spec_json or {}).get("for")
+  return {"role": person["role"], "handle": person["handle"]} if person else None
 
 
 def _goal_waiting_rows(db: Session, chat_id: str, goal_id: str) -> list[models.OwnerInputRequest]:
   rows = _shown_open(db).filter(models.OwnerInputRequest.chat_id == chat_id).all()
+  return requests_of_goal(db, goal_id, rows)
+
+
+def requests_of_goal(
+  db: Session, goal_id: str, rows: Sequence[models.OwnerInputRequest],
+) -> list[models.OwnerInputRequest]:
+  """The ones among these requests this Goal waits on (see
+  `goal_waits_on_owner_requests`)."""
   task_ids = None
   waiting = []
   for row in rows:
@@ -1814,6 +1884,7 @@ def _goal_waiting_rows(db: Session, chat_id: str, goal_id: str) -> list[models.O
       if task_ids.intersection((row.blocks_json or {}).get("tasks") or []):
         waiting.append(row)
   return waiting
+
 
 def require_tasks_not_waiting_on_owner(
   db: Session, goal: models.ChatGoal, edits: list[dict[str, Any]], *, completing: bool,
@@ -2043,10 +2114,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
             "options": []}
   field = spec["fields"][0]
   links = request_links(spec)
-  person = spec.get("for")
-  # Never the member's id: every viewer reads this.
-  addressed = ({"role": person["role"], "handle": person["handle"]} if person
-               else {"role": FOR_ANYONE} if several and kind == QUESTION else None)
+  addressed = _served_person(row) or ({"role": FOR_ANYONE} if several and kind == QUESTION else None)
   return {**entry, "prompt": spec["prompt"],
           **({"for": addressed} if addressed else {}),
           **({"context": spec["context"]} if spec.get("context") else {}),

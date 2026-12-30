@@ -84,10 +84,6 @@
   letter-spacing: 0;
   text-transform: none;
 }
-/* Someone else's question: the whole box greyed, but for who it is for. */
-.owner-requests__entry[data-state="waiting"] > :not(.qcard__header) {
-  opacity: .55;
-}
 
 /* "Updated" beside an entry's header. */
 .qcard__header:has(.owner-requests__tag) {
@@ -231,6 +227,17 @@
 }
 .qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry:not([data-state="sending"], [data-state="restart_requested"], [data-state="restart_pressing"]) .qcard__input:not([readonly])::placeholder {
   color: var(--owner-readable-grey);
+}
+/* Someone else's question in a shared chat: greyed, but for who it is for.
+   Everyone still reads it, so its words take the muted grey, legible in every
+   theme; only the reply nobody here can type fades. */
+.qcard.owner-requests:not(.owner-requests--record) .owner-requests__entry[data-state="waiting"] :is(
+  .qcard__text, .qcard__opt-label, .owner-requests__context, .qcard__opt-desc, .qcard__opt-tag
+) {
+  color: var(--muted);
+}
+.owner-requests__entry[data-state="waiting"] .owner-requests__own {
+  opacity: .55;
 }
 
 /* What a GitHub approval changes, in the diff viewers' own colours. */

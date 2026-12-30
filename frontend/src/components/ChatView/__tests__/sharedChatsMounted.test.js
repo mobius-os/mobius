@@ -654,8 +654,14 @@ for (const { who, query, labels, theirs, others } of [
       await settled(page)
       assert.deepEqual(await asked(page), labels)
       assert.equal(await entry(theirs).getByTitle('Attach a photo or file').count(), 1, 'a file can go with their own answer')
-      assert.equal(await entry(others).locator('.qcard__text').evaluate(node => Number(getComputedStyle(node).opacity) < 1), true, 'greyed')
-      assert.equal(await entry(theirs).locator('.qcard__text').evaluate(node => getComputedStyle(node).opacity), '1')
+      // Greyed, in the theme's muted text colour, so its words stay legible.
+      const inks = id => entry(id).locator('.qcard__text, .qcard__opt-label').evaluateAll(nodes => [...new Set(nodes.map(node => {
+        let opacity = 1
+        for (let at = node; at; at = at.parentElement) opacity *= Number(getComputedStyle(at).opacity)
+        return `${getComputedStyle(node).color} ${opacity}`
+      }))])
+      assert.deepEqual(await inks(others), ['rgb(168, 168, 168) 1'])
+      assert.deepEqual(await inks(theirs), ['rgb(245, 245, 245) 1'])
       await shot(page, `asks-426-${who === 'a guest' ? 'guest' : 'owner'}`)
       // A press on the other person's question picks and sends nothing.
       await page.evaluate(id => {
@@ -673,6 +679,41 @@ for (const { who, query, labels, theirs, others } of [
     } finally { await context.close() }
   })
 }
+
+test('words typed for a question that goes to someone else move to the message box', { skip }, async () => {
+  const { context, page, errors } = await open('chat=trip&asks=open')
+  const entry = id => page.locator(`[data-request-id="${id}"]`)
+  const composer = page.getByRole('textbox', { name: 'Message Möbius' })
+  try {
+    await entry('train').waitFor({ timeout: 60000 })
+    await settled(page)
+    await entry('card').locator('textarea').fill('The blue one, but ask Alice first.')
+    await entry('train').getByRole('radio', { name: '17:10' }).click()
+    await page.evaluate(() => window.askInstead('card', { role: 'guest', handle: '@alice' }))
+    await page.waitForFunction(() => document.querySelector('[data-request-id="card"] .owner-requests__who')?.textContent === 'For @alice')
+    assert.equal(await composer.innerText(), 'The blue one, but ask Alice first.')
+    assert.equal(await entry('card').locator('textarea').inputValue(), '')
+    // The other question keeps its pick, and a second change moves nothing twice.
+    assert.equal(await entry('train').getByRole('radio', { name: '17:10' }).getAttribute('aria-checked'), 'true')
+    await page.evaluate(() => window.askInstead('card', { role: 'guest', handle: '@bob' }))
+    await page.waitForFunction(() => document.querySelector('[data-request-id="card"] .owner-requests__who')?.textContent === 'For @bob')
+    assert.equal(await composer.innerText(), 'The blue one, but ask Alice first.')
+    assert.deepEqual(errors, [])
+  } finally { await context.close() }
+})
+
+test('a Goal says whose answer it waits for, to each person', { skip }, async () => {
+  for (const [query, name, label] of [
+    ['chat=trip&asks=open&goal=1', 'owner', 'Goal · Waiting for @alice'], ['as=guest&asks=open&goal=1', 'guest', 'Goal · Waiting for you'],
+  ]) {
+    const { context, page, errors } = await open(query)
+    try {
+      await page.locator('.chat__progress-rail', { hasText: label }).waitFor({ timeout: 60000 })
+      await shot(page, `goal-426-${name}`)
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  }
+})
 
 test('an answer says who gave it, to everyone in the chat', { skip }, async () => {
   for (const [query, name, expected] of [

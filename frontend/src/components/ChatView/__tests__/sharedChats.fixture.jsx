@@ -8,8 +8,9 @@
 // her chat-only session (the tree ChatEmbed renders once its grant is
 // exchanged); `?card=approval|key` ends it on a card only the owner may answer,
 // `?asks=open` leaves three questions open, for @alice, for @sam and for anyone
-// (`window.answersSent` lists what is submitted), `?asks=answered` has @alice's
-// and @sam's answers instead,
+// (`window.answersSent` lists what is submitted, and `window.askInstead(id,
+// person)` has the agent give one to someone else; `&goal=1` adds a Goal that
+// waits on @alice's), `?asks=answered` has @alice's and @sam's answers instead,
 // `?alone=1` loads only @alice's rows and `?new=1` none yet. `?work=1` gives its second reply a
 // note and steps on the way, which @alice is sent as bare markers, and
 // `?live=1` has a reply still being written, whose stream
@@ -132,6 +133,16 @@ if (asks === 'answered') {
   )
 }
 window.answersSent = []
+let asksVersion = 1
+window.askInstead = (id, person) => {
+  Object.assign(QUESTIONS.find(entry => entry.id === id), { for: person, revision: 2 })
+  asksVersion += 1
+  window.systemEvent({ type: 'chat_wait_changed', chatId: 'trip', chat_id: 'trip', source: 'owner_requests' })
+}
+const goal = params.has('goal') ? {
+  id: 'g1', revision: 1, objective: 'Book the weekend', status: 'paused', resumable: true,
+  handoff: { kind: 'owner_input', reason: 'saved_card', waiting_for: [{ role: 'guest', handle: '@alice' }] },
+} : null
 if (params.has('alone')) transcripts.trip = transcripts.trip.slice(2, 4)
 const unwritten = params.has('new')
 if (unwritten) {
@@ -146,7 +157,7 @@ for (const entry of chats) {
 }
 const detail = id => ({
   ...chats.find(entry => entry.id === id), messages: transcripts[id], offset: 0, total: transcripts[id].length,
-  run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: null, handoff: null,
+  run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: id === 'trip' ? goal : null, handoff: null,
   ...(live && id === 'trip' ? { running: true, run_id: 'a4', run_status: 'running', active_assistant_message_id: 'a4' } : {}),
   // A shared chat's queue holds the owner's next message and a guest's.
   pending_messages: id === 'trip' && !card && !live && !unwritten && !asks && !params.has('sending') ? [
@@ -155,7 +166,7 @@ const detail = id => ({
   ] : [],
   pending_revision: 1, pending_question_id: id === 'trip' && card ? 'card-1' : null, waits: [], background_helpers: [],
   ...(id === 'trip' && asks
-    ? { owner_requests: asks === 'open' ? QUESTIONS : [], owner_block_run_id: 'a3', owner_requests_version: 1 }
+    ? { owner_requests: asks === 'open' ? QUESTIONS : [], owner_block_run_id: 'a3', owner_requests_version: asksVersion }
     : { owner_requests: [], owner_block_run_id: null, owner_requests_version: 0 }),
 })
 const runtime = id => {

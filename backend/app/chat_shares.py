@@ -336,26 +336,29 @@ def end_guest_sessions(db: Session, chat_id: str, member_ids: list[str] | None =
   return grants.update({models.ChatEmbedGrant.revoked_at: now}, synchronize_session=False)
 
 
-def remove(db: Session, member: models.ChatShareMember) -> None:
+def remove(db: Session, member: models.ChatShareMember) -> list[str]:
   """Take a person out of the chat for good; commits and ends their
   sessions at once. Their earlier messages stay, with their name; an open
-  question only they could answer closes."""
+  question only they could answer closes. Returns the closed ones' ids, for
+  the route to go on without (`owner_input.continue_without_answer`)."""
   from app.owner_input_requests import stage_member_gone
+  closed = []
   if member.removed_at is None:
     member.removed_at = now_naive_utc()
-    stage_member_gone(db, member)
+    closed = stage_member_gone(db, member)
   end_guest_sessions(db, member.chat_id, [member.id])
   db.commit()
   drop_queued(db, member)
   report_access_ended(member.chat_id)
+  return closed
 
 
-def leave(db: Session, member: models.ChatShareMember) -> None:
+def leave(db: Session, member: models.ChatShareMember) -> list[str]:
   """A person left by themselves: ends their pass and sessions as removing
   does, and the owner's sheet shows them as having left."""
   if member.removed_at is None:
     member.left_at = now_naive_utc()
-  remove(db, member)
+  return remove(db, member)
 
 
 def shown_members(db: Session, chat_id: str) -> list[models.ChatShareMember]:
