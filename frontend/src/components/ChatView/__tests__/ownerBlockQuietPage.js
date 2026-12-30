@@ -6,6 +6,10 @@ import assert from 'node:assert/strict'
 
 export const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 
+// A chat still opening has its messages in the page, clipped away, and gives the
+// focus back when something in them takes it: text typed that early goes elsewhere.
+const SHOWN = '.chat__scroll:not([aria-hidden])'
+
 /** `withPage(viewport, mobile, query, run, preload)` for `shell`: a fresh
  * context at /shell/?chat=quiet<query>, once its owner block is drawn. */
 export function quietPages(shell) {
@@ -16,13 +20,13 @@ export function quietPages(shell) {
       page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
       if (preload) await page.addInitScript(preload)
       await page.goto(`${shell.origin}/shell/?chat=quiet${query}`)
-      await page.waitForSelector('.owner-requests-row [data-request-id]', { timeout: 60000 })
+      await page.waitForSelector(`${SHOWN} .owner-requests-row [data-request-id]`, { timeout: 60000 })
       return await run(page)
     } finally { await context.close() }
   }
 }
 
-export const live = page => page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible [data-request-id]')
+export const live = page => page.locator(`${SHOWN} .owner-requests-row:not(.owner-requests-row--aside):visible [data-request-id]`)
 /** A mark of an ask outside its card ("Asked for approval"): none is ever drawn. */
 export const askedMark = page => page.locator('.owner-requests-row--aside:visible')
 export const precedingReply = page => page.evaluate(() => {

@@ -1710,7 +1710,7 @@ async def test_words_typed_on_an_approval_settle_it_once_the_agent_reads_them(
   assert (row.status, row.answered_by, row.answer_json["selected"]) == ("answered", "owner_message", [str(option)])
   record = [message for message in inputs.transcript(chat.id)[1] if message.get("owner_answers")][-1]
   assert record["owner_answers"][0]["selected"] == [label]
-  assert text in record["owner_answers"][0]["text"]
+  assert record["owner_answers"][0]["text"] == f"\u201c{text}\u201d"  # its question already stands above it
   assert resolve(label).status_code == 422
 
 

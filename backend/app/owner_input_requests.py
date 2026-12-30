@@ -82,9 +82,10 @@ SECRET_PRESETS = ("owner_credentials",)
 # boot, a sealed consumer). A participant other than the owner may answer a
 # question too; the continuation it starts names who answered.
 OWNER_ANSWER = "owner"
-# A guarded GitHub action's approval settled by citing a message the owner
-# typed in their own session (owner_typed_messages), instead of a tap. The
-# answer keeps the cited message's audit record under "owner_message".
+# An approval settled by words the owner typed in their own session
+# (owner_typed_messages) instead of a tap: a guarded GitHub action's, another
+# approval's, or permission to change Möbius. The answer keeps the message's
+# audit record under "owner_message".
 OWNER_MESSAGE_ANSWER = "owner_message"
 # A step a live set card covers (pull_set_approval): the owner approved it on
 # that card. The answer names the card.
@@ -829,7 +830,7 @@ def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited
     return
   kind = request_kind(row)
   words = f"\u201c{cited['excerpt']}\u201d"
-  if cited.get("question"):
+  if cited.get("question") and cited.get("request_id") != row.id:  # the line above it already asks this one
     words += f" (your reply to \u201c{cited['question']}\u201d)"
   transcript_rows.append(db, chat, owner_record(
     block_site(db, row.chat_id), answers=[{

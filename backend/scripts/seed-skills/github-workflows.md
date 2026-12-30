@@ -439,9 +439,10 @@ step 1. Read this chat (`GET /api/chats/<id>`: its messages carry their
   question they answered: "yes" to another question approves nothing here. A
   card of your own whose `work_key` names exactly this action
   (`github:<owner>/<repo>:pr:<number>:<full head sha>:<merge|ready|draft|close>`,
-  lowercase repo) closes with it, so add `"answer"` there: the exact label of
-  the option their words chose. Withdraw any other that is still open. When
-  their words decline, take no action and withdraw the card.
+  lowercase repo) closes with it unless you pass a merge `method`, so add
+  `"answer"` there: the exact label of the option their words chose. Withdraw
+  any other that is still open. When their words decline, take no action and
+  withdraw the card.
 - **Only this conversation's messages count.** A message in another chat
   or a helper's chat, or one sent while an app shows the chat in its own
   frame, cannot be cited, so a standing approval ("merge my own PRs once an
