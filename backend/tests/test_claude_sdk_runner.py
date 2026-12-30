@@ -595,6 +595,18 @@ async def test_agent_originated_steer_never_cuts_the_response():
 
 
 @pytest.mark.asyncio
+async def test_the_owners_answer_cuts_the_response_like_their_message():
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-answer")
+  handle.mark_ready()
+  handle.observe(_stream("message_start"))
+  assert await handle.steer("The owner answered", [
+    {"role": "user", "hidden": True, "cid": "a1", "owner_answers": [{"key": "publish"}]}])
+  await _flush_native(handle)
+  assert [item["priority"] for item in _native_inputs(client)] == ["now"]
+
+
+@pytest.mark.asyncio
 async def test_held_person_steer_is_rejected_when_the_turn_stops():
   client = _NativeClient(None)
   handle = ActiveClaudeClient(client, chat_id="steer-held-stop")

@@ -147,6 +147,22 @@ test('at 360px the card fits, and untick every row leaves nothing to approve', {
   })
 })
 
+test('while the agent works the card steps aside, unless a row was unticked', { skip }, async () => {
+  for (const unticked of [false, true]) {
+    await withPage({ viewport: { width: 390, height: 844 }, mobile: true }, async page => {
+      if (unticked) await press(true, card(page).getByRole('checkbox', { name: /Link every entry to its guide/ }))
+      await page.evaluate(() => { document.activeElement?.blur(); window.turn.start() })
+      await page.waitForSelector('.chat__stop')
+      await settled(page)
+      assert.equal(await card(page).count(), unticked ? 1 : 0)
+      await page.evaluate(() => window.turn.end())
+      await page.waitForFunction(() => !document.querySelector('.chat__stop'))
+      await settled(page)
+      assert.equal(await approve(page).innerText(), `Approve ${unticked ? 2 : 3} pull requests`)
+    })
+  }
+})
+
 test('the keyboard ticks a row and Not now sends no rows', { skip }, async () => {
   await withPage({ viewport: { width: 1440, height: 900 }, mobile: false }, async (page, sent) => {
     const first = card(page).getByRole('checkbox', { name: /Group the changelog by area/ })

@@ -1,147 +1,163 @@
 // Mounted shell contract for open owner requests across running and finished replies:
-// a running turn, focus and blur grace, withdrawals.
+// a running turn, drafts through it, withdrawals.
 // The real App runs in Chromium against the in-page fake backend fixture.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
-import { SIZES, quietPages, live, trace, precedingReply, blurBlock, assertFoldedHistory, traceHeaders } from './ownerBlockQuietPage.js'
+import { SIZES, quietPages, live, askedMark, precedingReply, watchBlock, assertBlockStayed, assertBlockSteppedAside } from './ownerBlockQuietPage.js'
 
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted quiet-turn block test')
 const { skip } = shell
 const withPage = quietPages(shell)
 
+const said = (page, words) => page.waitForFunction(text => [...document.querySelectorAll('.chat__reply')].some(node => node.textContent.includes(text)), words)
+// Every frame: where the asking reply's text is on screen.
+const watchText = (page, words) => page.evaluate(text => {
+  window.textTops = []
+  const read = () => {
+    if (!window.textTops) return
+    const line = [...document.querySelectorAll('.chat__reply .chat__text')].find(node => node.textContent.includes(text) && node.checkVisibility())
+    if (line) window.textTops.push(Math.round(line.getBoundingClientRect().top))
+    requestAnimationFrame(read)
+  }
+  read()
+}, words)
+const textTops = page => page.evaluate(() => { const list = window.textTops; window.textTops = null; return list })
+const ended = page => page.waitForFunction(() => !document.querySelector('.chat__stop'))
+
 for (const [device, viewport, mobile] of SIZES) {
-  test(`a blurred draft returns after a finished reply without blanking its text through the turn end's reads (${device})`, { skip }, async () => {
+  test(`an open question steps aside for a whole turn, comes back below its reply, and nothing above it moves (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '', async page => {
-      await page.clock.install()
-      const textarea = page.locator('.owner-requests-row textarea')
-      await textarea.fill('Deep blue')
+      assert.match(await precedingReply(page), /^The notes are drafted/)
+      await shot(page, `rest-${device}.png`)
+      await watchBlock(page)
+      await watchText(page, 'The notes are drafted')
       await page.evaluate(() => window.turn.start())
-      await page.evaluate(() => window.turn.text('The long check completed. '))
-      await page.waitForFunction(() => document.body.textContent.includes('The long check completed.'))
-      await blurBlock(page)
-      await page.clock.fastForward(30001)
-      await page.waitForFunction(() => !document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)'))
-      await page.evaluate(() => {
-        window.finishFrames = []
-        window.finishFramesOn = true
-        const tick = () => {
-          if (!window.finishFramesOn) return
-          const list = [...document.querySelectorAll('.chat__list')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
-          const block = list?.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')
-          const reply = [...(list?.querySelectorAll('.chat__reply') || [])]
-            .find(node => node.textContent.includes('The long check completed.'))
-          window.finishFrames.push({ text: !!reply, block: !!block,
-            after: !!block && !!reply && !!(reply.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING) })
-          requestAnimationFrame(tick)
-        }
-        tick()
-        window.turn.end()
-      })
-      await page.clock.runFor(1300)
-      await page.waitForFunction(() => document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) textarea'))
-      const frames = await page.evaluate(() => { window.finishFramesOn = false; return window.finishFrames })
-      assert.ok(frames.length > 1)
-      assert.ok(frames.every(frame => frame.text), 'the finished reply never vanishes before the compact refetch')
-      assert.ok(frames.filter(frame => frame.block).every(frame => frame.after), 'the reopened block is after the new reply from its first frame')
-      assert.equal(await page.locator('.owner-requests-row:not(.owner-requests-row--aside) textarea').inputValue(), 'Deep blue')
+      await page.waitForFunction(() => document.body.textContent.includes('Thinking'))
+      await settled(page)
+      await shot(page, `running-${device}.png`)
+      assert.equal(await page.locator('.chat__jump-latest').count(), 0, 'no arrow down to the room the question left')
+      assert.equal(await askedMark(page).count(), 0, 'the question leaves no mark behind')
+      await page.evaluate(() => window.turn.text('The helper checked the links. '))
+      await said(page, 'The helper checked the links.')
+      assert.equal(await live(page).count(), 0)
+      await page.evaluate(() => window.turn.end())
+      await ended(page)
+      await settled(page)
+      await shot(page, `returned-${device}.png`)
+      assert.equal(await askedMark(page).count(), 0, 'nor does the turn’s end')
+      assert.match(await precedingReply(page), /^The helper checked the links/)
+      await assertBlockSteppedAside(page)
+      const tops = await textTops(page)
+      assert.ok(Math.max(...tops) - Math.min(...tops) <= 1, `the text above never moved: ${[...new Set(tops)].join(' ')}`)
     })
   })
 
-  test(`a partial answer folds its unanswered same-origin approval into its mark at once (${device})`, { skip }, async () => {
+  for (const how of ['a turn', 'a partial Submit']) {
+    test(`questions filling the view leave the conversation in it, not an empty screen, at ${how} (${device})`, { skip }, async () => {
+      await withPage({ ...viewport, height: 560 }, mobile, '&readable=1&persist=1', async page => {
+        const submit = page.locator('.owner-requests-row .qcard__submit')
+        if (how !== 'a turn') await page.locator('.owner-requests-row [data-request-id="r-tone"] [role="radio"]').first().click()
+        await page.evaluate(() => document.activeElement?.blur())
+        await submit.scrollIntoViewIfNeeded()
+        await settled(page)
+        if (how === 'a turn') await page.evaluate(() => window.turn.start())
+        else await submit.click()
+        await page.waitForSelector('.chat__stop')
+        await settled(page)
+        assert.equal(await live(page).count(), 0)
+        await shot(page, `tall-${how === 'a turn' ? 'turn' : 'submit'}-${device}.png`)
+        const last = page.locator(how === 'a turn' ? '.chat__list :text("Thinking")' : '.owner-requests-record').last()
+        const { y } = await last.boundingBox()
+        assert.ok(y >= 0 && y < 480, `what comes last is in view: ${y}`)
+      })
+    })
+  }
+
+  test(`a pick made before a turn keeps the block through all of it, even once undone (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '&mixed=1', async page => {
+      const pick = page.locator('.owner-requests-row [data-request-id="r-publish"] [role="radio"]').first()
+      await pick.click()
+      await page.evaluate(() => document.activeElement?.blur())
+      await watchBlock(page)
+      await page.evaluate(() => { window.turn.start(); window.turn.text('Checking links. ') })
+      await said(page, 'Checking links.')
+      await pick.click()
+      assert.equal(await pick.getAttribute('aria-checked'), 'false')
+      await page.evaluate(() => document.activeElement?.blur())
+      await settled(page)
+      const asks = await live(page).evaluateAll(nodes => nodes.map(node => node.dataset.requestId).join(','))
+      await page.evaluate(() => window.turn.end())
+      await ended(page)
+      await settled(page)
+      await assertBlockStayed(page, asks)
+    })
+  })
+
+  test(`an open file chooser keeps the block through a turn, and its file lands on the answer (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '', async page => {
+      await watchBlock(page)
+      const chooser = page.waitForEvent('filechooser')
+      await page.locator('.owner-requests-row .qcard__attach').first().click()
+      const files = await chooser
+      await page.evaluate(() => { window.turn.start(); window.turn.text('Checking links. ') })
+      await said(page, 'Checking links.')
+      await files.setFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') })
+      await page.locator('.owner-requests-row [data-request-id="r-tone"]').getByText('notes.txt').first().waitFor()
+      await page.evaluate(() => window.turn.end())
+      await ended(page)
+      await settled(page)
+      await assertBlockStayed(page)
+    })
+  })
+
+  test(`typing an answer goes on through a turn: the same box, text, caret and focus (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '', async page => {
+      const textarea = page.locator('.owner-requests-row textarea')
+      await textarea.focus()
+      await textarea.fill('Plain and friendly')
+      await textarea.evaluate(el => { el.setSelectionRange(5, 5) })
+      await watchBlock(page)
+      await page.evaluate(() => window.turn.start())
+      await page.evaluate(() => window.turn.text('Checking links. '))
+      await said(page, 'Checking links.')
+      await page.keyboard.type('ish')
+      await page.evaluate(() => window.turn.end())
+      await ended(page)
+      await settled(page)
+      assert.equal(await textarea.inputValue(), 'Plainish and friendly')
+      assert.deepEqual(await textarea.evaluate(el => [document.activeElement === el, el.selectionStart, el.selectionEnd]), [true, 8, 8])
+      await assertBlockStayed(page)
+    })
+  })
+
+  test(`a partial answer sets the other question aside from the press, back below the reply at its end (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '&mixed=1&persist=1', async page => {
       const row = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible')
       await row.locator('[data-request-id="r-tone"] textarea').fill('Plain')
       await row.locator('[data-request-id="r-tone"] textarea').evaluate(el => el.blur())
-      // Every frame from the press: the approval is drawn in the block, or
-      // its mark is, never neither and never both.
       await page.evaluate(() => {
-        window.foldFrames = []
+        window.splitFrames = []
         const sample = () => {
-          if (!window.foldFrames) return
-          window.foldFrames.push({
-            approval: !!document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id="r-publish"]'),
-            mark: [...document.querySelectorAll('.owner-requests-row--aside')].some(node => node.textContent.includes('Publish')),
-            record: !!document.querySelector('.owner-requests-record [data-request-id="r-tone"]'),
-          })
+          if (!window.splitFrames) return
+          const approval = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id="r-publish"]')
+          const record = document.querySelector('.owner-requests-record [data-request-id="r-tone"]')
+          window.splitFrames.push(`${approval ? 'open' : 'aside'} ${!record ? 'unsent' : !approval ? 'sent'
+            : record.compareDocumentPosition(approval) & Node.DOCUMENT_POSITION_FOLLOWING ? 'sent above' : 'misplaced'}`)
           requestAnimationFrame(sample)
         }
         requestAnimationFrame(sample)
       })
       await row.locator('.qcard__submit').click()
-      // The press folds the approval into its saved-origin mark at once; the
-      // record the accepting response commits later changes nothing about it.
-      await page.waitForFunction(() => document.querySelector('.owner-requests-record [data-request-id="r-tone"]'))
-      await settled(page)
-      const frames = await page.evaluate(() => { const list = window.foldFrames; window.foldFrames = null; return list })
-      assert.ok(frames.every(frame => frame.approval !== frame.mark), `one of the approval or its mark in every frame: ${JSON.stringify(frames)}`)
-      const foldAt = frames.findIndex(frame => frame.mark)
-      assert.ok(foldAt > 0 && !frames[foldAt].record, 'the approval folds on the press, before the answer\'s record')
-      assert.ok(frames.slice(foldAt).every(frame => frame.mark), 'and stays folded through the record')
-      assert.ok((await trace(page).allTextContents()).some(text => text.includes('Publish')),
-        'the unanswered approval leaves its saved-origin prompt mark')
       await page.waitForFunction(() => JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')?.open?.length === 1)
       await page.evaluate(() => window.turn.text('Answer accepted. '))
-      await page.waitForFunction(() => document.body.textContent.includes('Answer accepted.'))
-      assert.equal((await trace(page).allTextContents()).filter(text => text.includes('Publish')).length, 1,
-        'first text adds no second mark')
-    })
-  })
-}
-
-for (const [device, viewport, mobile] of SIZES) {
-  test(`running agent hides an unanswered panel, finishing moves it after latest reply (${device})`, { skip }, async () => {
-    await withPage(viewport, mobile, '', async page => {
-      assert.equal(await live(page).count(), 1)
-      assert.match(await precedingReply(page), /^The notes are drafted/)
-      await shot(page, `rest-${device}.png`)
-      await page.evaluate(() => window.turn.start())
-      await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
-      assert.equal(await live(page).count(), 0, 'old actionable panel is hidden while agent works')
-      await shot(page, `running-hidden-${device}.png`)
-      await assertFoldedHistory(page)
-      assert.match(await trace(page).textContent(), /How formal should the release notes read\?/)
-      assert.equal(await traceHeaders(page), 1, 'one labelled mark, its own header beside the reply’s ask step line, not two marks')
-      await page.evaluate(() => { window.turn.text('The helper checked the links. '); window.turn.end() })
-      await page.waitForFunction(() => document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id]'))
-      assert.equal(await trace(page).count(), 1, 'the asking reply retains its one saved-origin mark')
-      assert.equal(await traceHeaders(page), 1, 'the next reply adds no second mark for the same question')
-      assert.match(await precedingReply(page), /^The helper checked the links/)
-    })
-  })
-
-  test(`focus keeps the same mounted panel and draft through a turn; blur grace permits re-entry (${device})`, { skip }, async () => {
-    await withPage(viewport, mobile, '', async page => {
-      await page.clock.install()
-      const textarea = page.locator('.owner-requests-row textarea')
-      await textarea.focus()
-      await textarea.fill('Plain and friendly')
-      await textarea.evaluate(el => { el.setSelectionRange(5, 5) })
-      const row = await page.locator('.owner-requests-row:not(.owner-requests-row--aside)').elementHandle()
-      await page.evaluate(() => window.turn.start())
-      await page.evaluate(() => window.turn.text('Checking links. '))
-      assert.equal(await live(page).count(), 1)
-      assert.equal(await trace(page).count(), 0)
-      assert.equal(await textarea.inputValue(), 'Plain and friendly')
-      assert.deepEqual(await textarea.evaluate(el => [el.selectionStart, el.selectionEnd]), [5, 5], 'the caret is untouched')
-      assert.equal(await page.evaluate(el => el.isConnected, row), true)
-      await shot(page, `running-pinned-${device}.png`)
-      await blurBlock(page)
-      await page.clock.fastForward(29000)
-      assert.equal(await live(page).count(), 1, 'grace keeps panel available')
-      await textarea.focus()
-      await page.clock.fastForward(2000)
-      assert.equal(await live(page).count(), 1, 'refocus cancels expiry')
-      assert.equal(await textarea.inputValue(), 'Plain and friendly')
-      await blurBlock(page)
-      await page.clock.fastForward(30001)
-      await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
-      assert.equal(await live(page).count(), 0, 'expired grace hides panel until finish')
-      await shot(page, `grace-expired-${device}.png`)
+      await said(page, 'Answer accepted.')
       await page.evaluate(() => window.turn.end())
-      await page.waitForFunction(() => document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id]'))
-      assert.match(await precedingReply(page), /^Checking links/)
-      assert.equal(await page.locator('.owner-requests-row textarea').inputValue(), 'Plain and friendly')
+      await ended(page)
+      await settled(page)
+      const frames = await page.evaluate(() => { const list = window.splitFrames; window.splitFrames = null; return list })
+      assert.deepEqual(frames.filter((frame, i) => frame !== frames[i - 1]), ['open unsent', 'aside sent', 'open sent above'])
+      assert.equal(await askedMark(page).count(), 0, 'with no mark where it was asked')
     })
   })
 
@@ -170,36 +186,23 @@ for (const [device, viewport, mobile] of SIZES) {
     })))
   })
 
-  test(`a turn that withdraws the open request leaves only a folded saved record (${device})`, { skip }, async () => {
+  test(`a turn that withdraws the open question leaves no mark of it in any frame (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '', async page => {
       await page.evaluate(() => window.turn.start())
-      await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
-      await page.evaluate(() => { window.turn.withdraw(); window.turn.end() })
-      await page.waitForFunction(() => !document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)'))
-      await settled(page)
-      assert.equal(await page.locator('.owner-requests-record').count(), 0, 'unanswered closure has no answer card')
-      assert.equal(await trace(page).count(), 1, 'one historical mark remains')
-      assert.match(await trace(page).textContent(), /How formal should the release notes read\?/)
-      await assertFoldedHistory(page)
-    })
-  })
-
-  // The withdrawal's projection drops the request before any read brings its
-  // closure record; the view keeps the closed request as the mark's source
-  // until that record lands (closedAwaitingRecord), so the mark never blinks.
-  test(`a question withdrawn mid-run keeps its mark in every frame (${device})`, { skip }, async () => {
-    await withPage(viewport, mobile, '', async page => {
-      await page.evaluate(() => window.turn.start())
-      await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
+      await page.waitForSelector('.chat__stop')
       await page.evaluate(() => {
         window.markFrames = []
         const tick = () => { if (window.markFrames) { window.markFrames.push(document.querySelectorAll('.owner-requests-row--aside').length); requestAnimationFrame(tick) } }
         tick()
         window.turn.withdraw()
       })
+      await page.waitForFunction(() => !document.querySelector('.owner-requests-row'))
+      await page.evaluate(() => window.turn.end())
+      await ended(page)
       await settled(page)
       const frames = await page.evaluate(() => { const list = window.markFrames; window.markFrames = null; return list })
-      assert.deepEqual([...new Set(frames)], [1], `marks per frame: ${frames.join(' ')}`)
+      assert.deepEqual([...new Set(frames)], [0], `marks per frame: ${frames.join(' ')}`)
+      assert.equal(await page.locator('.owner-requests-record').count(), 0, 'unanswered closure has no answer card')
     })
   })
 }

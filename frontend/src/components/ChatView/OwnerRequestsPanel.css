@@ -719,12 +719,12 @@
   opacity: .7;
 }
 
-/* The block, an answered block and the line one left belong to the message
-   that asked: close under its text, its footer (time, Copy, Branch,
-   References) close under them, and the reply that carries on after an
-   answer close under that, as one response (ChatView places them; see
-   AssistantReply's footerPart). */
-.chat__list > .chat__reply + :is(.owner-requests-row, .owner-requests-record),
+/* The open block ends the conversation, close under what the agent wrote
+   last; an answered block belongs to the reply above it. The reply's footer
+   (time, Copy, Branch, References) comes close under them, and the reply
+   that carries on after an answer close under that, as one response
+   (ChatView places them; see AssistantReply's footerPart). */
+.chat__list > :is(.chat__reply, .chat__msg--pending-reply) + :is(.owner-requests-row, .owner-requests-record),
 .chat__list > :is(.owner-requests-row, .owner-requests-record) + :is(.owner-requests-row, .owner-requests-record) {
   margin-block-start: calc(4px - var(--chat-list-gap));
 }
@@ -739,7 +739,7 @@
    owner's Submit and the turn's first text: the asking message's footer (at
    rest, then kept empty while the turn starts) and the turn's opening row
    (its Thinking row, then its first activity line or compaction notice, see
-   replyOpening). Each is at least the slot's height, gap included, so one
+   replyOpening). Below the open block that slot is only ever the footer's. Each is at least the slot's height, gap included, so one
    replaces the other without changing the conversation's height and the
    block, and everything above it, stays exactly where it is while the reader
    follows the bottom. The slot holds the tallest single opening line (8px
@@ -812,28 +812,15 @@
   margin-top: 14px;
 }
 
-/* A durable, collapsible, read-only trace: each prompt is one short line. */
-/* Its header reads like the reply's own "Asked …" activity line: the calm UI
+/* An approval the owner typed: one quiet, collapsible line in the calm UI
    font, never the tool row's monospace (which narrow screens otherwise keep). */
-.owner-requests-row--aside .chat__tool-name { font-family: var(--font); }
-/* Its prompts are prose, not tool output: the UI font at the block's reading
-   size, in grey, inside the tool row's monospace frame. */
-.owner-requests__trace-list {
-  list-style: none; margin: 0 0 0 30px; padding: 0;
-  color: var(--muted); font-family: var(--font); font-size: 14px; line-height: 1.5;
-}
-/* The row is a start-aligned flex column, which sizes the trace to its
-   unwrapped text; cap it at the column so a long prompt ellipsizes. */
-.owner-requests-row--aside > .chat__tool { max-width: 100%; box-sizing: border-box; }
+.owner-requests__unanswered .chat__tool-name { font-family: var(--font); }
 /* It sits outside the reply's activity column (.chat__tools), so it takes
-   that column's inset itself and its mark lines up with the reply's own
-   "Asked …" line. */
-.owner-requests-row--aside > .chat__tool { padding-left: 6px; }
+   that column's inset itself and its mark lines up with the activity lines. */
+.owner-requests-row--aside .owner-requests__unanswered { max-width: 100%; box-sizing: border-box; padding-left: 6px; }
 @media (min-width: 1024px) {
   .chat:not(.chat-embed *) .owner-requests-row--aside > .chat__tool { padding-left: 8px; }
 }
-.owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.owner-requests__trace-kind { font-weight: 600; }
 /* The action is the record, so its line wraps rather than losing its end. */
 .owner-requests-row--approved .chat__tool-name { white-space: normal; overflow-wrap: anywhere; text-align: start; }
 .owner-requests__approved-words {

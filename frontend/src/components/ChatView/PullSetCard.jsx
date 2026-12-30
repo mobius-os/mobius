@@ -149,10 +149,10 @@ export function PullSetEntry({ entry, textId, locked, error, onTick, onAnswer })
 
 /**
  * The answered card in the transcript. Approved, it reads the card's state
- * once when drawn (the server reads GitHub at most once a minute) and again
+ * once when drawn and saved, never while its answer is on its way (the server reads GitHub at most once a minute) and again
  * only through Stop's own answer.
  */
-export function PullSetRecord({ entry, textId }) {
+export function PullSetRecord({ entry, textId, sending = false }) {
   const { request } = entry
   const approved = (entry.answer?.selected || []).includes(approvingOption(request)?.id)
   const [view, setView] = useState(null)
@@ -160,14 +160,14 @@ export function PullSetRecord({ entry, textId }) {
   const [stopping, setStopping] = useState(false)
   const [stopError, setStopError] = useState('')
   useEffect(() => {
-    if (!approved) return undefined
+    if (!approved || sending) return undefined
     let live = true
     api.github.pullSet(request.id)
       .then(response => jsonOrThrow(response, 'Could not read the set card'))
       .then(result => { if (live) setView(result) })
       .catch(error => { if (live) setUnread(!(error?.status < 500)) })
     return () => { live = false }
-  }, [approved, request.id])
+  }, [approved, sending, request.id])
   const stop = async () => {
     setStopping(true)
     setStopError('')

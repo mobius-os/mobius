@@ -1875,13 +1875,15 @@ def _apply_reviewed_pr_labels(
   upstream_repo: str,
   number: int | None,
   labels: list[str],
+  before_write: Callable[[], None] | None = None,
 ) -> dict:
   """Best-effort add reviewed labels that already exist in the target repo.
 
   Labeling is deliberately secondary to PR creation: a missing repository
   label, permission restriction, or transient API failure must not turn an
   already-open pull request into an apparent failed submission. The outcome is
-  persisted so the review never claims an unavailable label was applied.
+  persisted so the review never claims an unavailable label was applied. An
+  approval that ended meanwhile (``before_write`` raises) leaves them off.
   """
   if not labels:
     return {}
@@ -1941,6 +1943,15 @@ def _apply_reviewed_pr_labels(
       "last_submit_labels_missing": missing,
       "last_submit_labels_note": "The reviewed labels do not exist in this repository.",
     }
+  if before_write is not None:
+    try:
+      before_write()
+    except ContributionSubmitError as exc:
+      return {
+        **patch,
+        "last_submit_labels_missing": missing,
+        "last_submit_labels_note": f"The pull request is open without its labels. {exc.message}",
+      }
 
   try:
     applied = _git_ops._gh(
@@ -3797,6 +3808,7 @@ def _publish_reviewed_screenshots(
   author: tuple[str, str],
   record_patch: dict,
   attempt_event: Callable[[str, dict, dict | None], None] | None = None,
+  before_write: Callable[[], None] | None = None,
 ) -> tuple[str, dict, str]:
   """Upload a PR's approved screenshots and pin its description to them.
 
@@ -3849,6 +3861,8 @@ def _publish_reviewed_screenshots(
         "in the description. Nothing was sent.",
         code="screenshot_private_fork",
       )
+    if before_write is not None and not owns_target:
+      before_write()  # preparing the fork can create it
     try:
       assets_repo = (
         upstream_repo if owns_target
@@ -3870,7 +3884,7 @@ def _publish_reviewed_screenshots(
         str(prior.get("commit") or "") or None
         if prior.get("repo") == assets_repo else None
       ),
-      private=private,
+      private=private, before_write=before_write,
     )
     resolved = contribution_screenshots.resolve_body(
       body, screenshots, assets_repo=assets_repo, commit=commit, branch=branch,
@@ -4128,6 +4142,7 @@ def _submit_prepared_pr(
         upstream_repo,
         recovery.pr_number,
         _reviewed_pr_labels(plan),
+        before_write,
       )
       overlap_patch = (
         _recovered_upstream_overlap(repo, record, branch, pushed_head)
@@ -4373,7 +4388,7 @@ def _submit_prepared_pr(
           upstream_repo=upstream_repo, login=login, branch=branch,
           author=(author_name, author_email),
           record_patch=record_patch,
-          attempt_event=attempt_event,
+          attempt_event=attempt_event, before_write=before_write,
         )
 
     if same_repo_submission:
@@ -4472,6 +4487,8 @@ def _submit_prepared_pr(
         fork_slug = screenshot_repo
       else:
         try:
+          if before_write is not None:
+            before_write()  # preparing the fork can create it
           fork_slug = _ensure_owner_fork_remote(repo, upstream_repo, login)
         except ContributionSubmitError as exc:
           raise _git_ops._merge_error_patch(exc, record_patch) from exc
@@ -4776,6 +4793,7 @@ def _submit_prepared_pr(
               upstream_repo,
               existing_number,
               _reviewed_pr_labels(plan),
+              before_write,
             )
             completed_patch = _git_ops._record_patch_with(
               _git_ops._record_patch_with(pushed_patch, {
@@ -4851,6 +4869,7 @@ def _submit_prepared_pr(
       upstream_repo,
       number,
       _reviewed_pr_labels(plan),
+      before_write,
     )
     completed_patch = _git_ops._record_patch_with(
       _git_ops._record_patch_with(pushed_patch, {

@@ -15,7 +15,15 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 
 from app import community_publish, github_app_source, models
+from app.deps import Principal
 from app.routes import community
+
+# The owner's own session publishes without a grant (store_owner_grants); these tests call the route directly.
+OWNER_HANDS = Principal(owner=SimpleNamespace(id=1, token_epoch=0), app_id=None, scope="owner")
+
+
+def _publish_as_owner(*args, **kwargs):
+  return community.publish_local_app_to_github(*args, principal=OWNER_HANDS, **kwargs)
 
 
 def _png() -> bytes:
@@ -58,6 +66,7 @@ async def test_store_inherits_only_sanitized_local_github_identity(monkeypatch):
   assert await community.community_github_status(None) == {
     "connected": True,
     "login": "octo-owner",
+    "capabilities": {"store_confirm": True},
   }
 
 
@@ -68,6 +77,7 @@ async def test_store_github_identity_is_empty_when_contribute_is_disconnected(mo
   assert await community.community_github_status(None) == {
     "connected": False,
     "login": "",
+    "capabilities": {"store_confirm": True},
   }
 
 
@@ -112,7 +122,7 @@ def test_store_github_surface_requires_both_app_grants(
   })
   ready = client.get("/api/community/github-status", headers=headers)
   assert ready.status_code == 200
-  assert ready.json() == {"connected": True, "login": "octo-owner"}
+  assert ready.json() == {"connected": True, "login": "octo-owner", "capabilities": {"store_confirm": True}}
 
 
 @pytest.mark.asyncio
@@ -643,7 +653,7 @@ async def test_local_publish_rejects_an_incomplete_listing_before_github_writes(
   monkeypatch.setattr(community, "_publish_local_source", unexpected_source)
 
   with pytest.raises(HTTPException) as raised:
-    await community.publish_local_app_to_github(
+    await _publish_as_owner(
       community.PublishLocalGitHubAppIn(
         app_id=42,
         repository_name="pocket-list",
@@ -739,7 +749,7 @@ async def test_local_publish_keeps_another_free_license_only_for_a_listed_app(
     lambda _: ("a" * 40, _ready_listing_files(license)),
   )
   monkeypatch.setattr(community, "_publish_local_source", source_started)
-  publish = community.publish_local_app_to_github(
+  publish = _publish_as_owner(
     community.PublishLocalGitHubAppIn(
       app_id=42, repository_name="pocket-list", confirm_source_public=True,
     ),
@@ -802,7 +812,7 @@ def _payments_app(
     yield
 
   @asynccontextmanager
-  async def github_client(_token):
+  async def github_client(_token, **_kwargs):
     yield object()
 
   async def fake_github(_client, method, path, **_kwargs):
@@ -823,7 +833,7 @@ def _payments_app(
     assert path.endswith("/commits/" + "c" * 40)
     return {"commit": {"message": main}}, 200
 
-  async def fake_prepare(body, key, *, local_app_id=""):
+  async def fake_prepare(body, key, *, local_app_id="", approved=None):
     return {"github": {"commit_sha": "f" * 40}, "local_app_id": local_app_id}, key
 
   async def fake_host(*_args, **_kwargs):
@@ -849,7 +859,7 @@ def _payments_app(
 
 
 def _publish_payments_app(db, key: str, name: str = "pocket-list"):
-  return community.publish_local_app_to_github(
+  return _publish_as_owner(
     community.PublishLocalGitHubAppIn(
       app_id=42, repository_name=name, confirm_source_public=True,
     ),
@@ -1308,7 +1318,7 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
       return {"object": {"sha": body["sha"]}}, 200
     raise AssertionError((method, path, body, allow_not_found))
 
-  async def fake_prepare(body, key, *, local_app_id=""):
+  async def fake_prepare(body, key, *, local_app_id="", approved=None):
     listed.update(body=body, key=key, local_app_id=local_app_id)
     return {
       "github": {
@@ -1343,7 +1353,7 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
 
-  response = await community.publish_local_app_to_github(
+  response = await _publish_as_owner(
     community.PublishLocalGitHubAppIn(
       app_id=42,
       repository_name="pocket-list",
@@ -1393,7 +1403,7 @@ async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
   async def fake_source(**_kwargs):
     return "octo-owner/pocket-list", "c" * 40
 
-  async def fake_prepare(_body, key, *, local_app_id=""):
+  async def fake_prepare(_body, key, *, local_app_id="", approved=None):
     return {"github": {"commit_sha": "f" * 40}, "local_app_id": local_app_id}, key
 
   async def fake_host(_method, _path, *, body, **_kwargs):
@@ -1416,7 +1426,7 @@ async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
   monkeypatch.setattr(community, "_request", fake_host)
   monkeypatch.setattr(community, "_broker_result", fake_publications)
 
-  publishing = community.publish_local_app_to_github(
+  publishing = _publish_as_owner(
     community.PublishLocalGitHubAppIn(
       app_id=42, repository_name="pocket-list", confirm_source_public=True,
     ),
@@ -1455,7 +1465,7 @@ async def test_retryable_host_failure_survives_reload_and_resumes_without_republ
     source_calls.append(kwargs)
     return "octo-owner/pocket-list", "c" * 40
 
-  async def fake_prepare(body, key, *, local_app_id=""):
+  async def fake_prepare(body, key, *, local_app_id="", approved=None):
     assert local_app_id == "app:42:pocket-list"
     return {
       "github": {
@@ -1503,7 +1513,7 @@ async def test_retryable_host_failure_survives_reload_and_resumes_without_republ
   )
 
   with pytest.raises(HTTPException) as raised:
-    await community.publish_local_app_to_github(
+    await _publish_as_owner(
       request, db, None, "store:publish-local:retryable-0001",
     )
 
@@ -1539,7 +1549,7 @@ async def test_retryable_host_failure_survives_reload_and_resumes_without_republ
   }
   assert payload["registry_unavailable"]["code"] == "community_unavailable"
 
-  response = await community.publish_local_app_to_github(
+  response = await _publish_as_owner(
     request, db, None, "store:publish-local:retryable-0002",
   )
 
@@ -1569,7 +1579,7 @@ async def test_permanent_host_failure_preserves_actionable_outcome(monkeypatch, 
     source_calls += 1
     return "octo-owner/pocket-list", "c" * 40
 
-  async def fake_prepare(body, key, *, local_app_id=""):
+  async def fake_prepare(body, key, *, local_app_id="", approved=None):
     return {
       "github": {
         "repository": body.repository,
@@ -1599,7 +1609,7 @@ async def test_permanent_host_failure_preserves_actionable_outcome(monkeypatch, 
   monkeypatch.setattr(community, "_request", reject_manifest)
 
   with pytest.raises(HTTPException) as raised:
-    await community.publish_local_app_to_github(
+    await _publish_as_owner(
       community.PublishLocalGitHubAppIn(
         app_id=42,
         repository_name="pocket-list",
@@ -1621,7 +1631,7 @@ async def test_permanent_host_failure_preserves_actionable_outcome(monkeypatch, 
   assert row.admission_retryable is False
 
   with pytest.raises(HTTPException) as repeated:
-    await community.publish_local_app_to_github(
+    await _publish_as_owner(
       community.PublishLocalGitHubAppIn(
         app_id=42,
         repository_name="pocket-list",
@@ -1687,7 +1697,7 @@ async def test_local_app_publish_reuses_identical_managed_main_without_new_write
       }, 200
     raise AssertionError((method, path, body, allow_not_found))
 
-  async def fake_prepare(body, key, *, local_app_id=""):
+  async def fake_prepare(body, key, *, local_app_id="", approved=None):
     assert body.commit_sha == "c" * 40
     assert local_app_id == "app:42:pocket-list"
     return {
@@ -1715,7 +1725,7 @@ async def test_local_app_publish_reuses_identical_managed_main_without_new_write
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
 
-  await community.publish_local_app_to_github(
+  await _publish_as_owner(
     community.PublishLocalGitHubAppIn(
       app_id=42,
       repository_name="pocket-list",
@@ -1780,7 +1790,7 @@ async def test_local_app_update_only_fast_forwards_its_managed_main(
       return {"object": {"sha": body["sha"]}}, 200
     raise AssertionError((method, path, body, allow_not_found))
 
-  async def fake_prepare(body, key, *, local_app_id=""):
+  async def fake_prepare(body, key, *, local_app_id="", approved=None):
     assert body.commit_sha == "e" * 40
     assert local_app_id == "app:42:pocket-list"
     return {
@@ -1808,7 +1818,7 @@ async def test_local_app_update_only_fast_forwards_its_managed_main(
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
 
-  await community.publish_local_app_to_github(
+  await _publish_as_owner(
     community.PublishLocalGitHubAppIn(
       app_id=42,
       repository_name="pocket-list",
@@ -1873,7 +1883,7 @@ def _patch_existing_repository_publication(monkeypatch, github_calls, *, in_hist
   async def fake_broker(method, path, **kwargs):
     return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
 
-  async def fake_prepare(body, key, *, local_app_id=""):
+  async def fake_prepare(body, key, *, local_app_id="", approved=None):
     return {
       "github": {
         "repository": body.repository,
@@ -1921,7 +1931,7 @@ async def test_existing_repository_from_the_apps_own_history_is_continued(
     monkeypatch, github_calls, in_history=True,
   )
 
-  await community.publish_local_app_to_github(
+  await _publish_as_owner(
     community.PublishLocalGitHubAppIn(
       app_id=42, repository_name="pocket-list", confirm_source_public=True,
     ),
@@ -1962,7 +1972,7 @@ async def test_existing_repository_outside_the_apps_history_is_refused(
   )
 
   with pytest.raises(HTTPException) as caught:
-    await community.publish_local_app_to_github(
+    await _publish_as_owner(
       community.PublishLocalGitHubAppIn(
         app_id=42, repository_name="pocket-list", confirm_source_public=True,
       ),

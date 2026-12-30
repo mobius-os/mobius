@@ -219,7 +219,7 @@ function AssistantReply({
   const reveal = settled && onRevealMeta ? event => onRevealMeta(event, answerKey) : undefined
   // The footer apart (footerPart 'only'): the asking message's own footer,
   // drawn by the chat after what it placed in that message (the block of
-  // open requests, an answered block, the line one left), so its time and
+  // open requests, an answered block), so its time and
   // References read below them, as part of that message.
   if (footerPart === 'only') {
     return metaRow ? <li className="chat__reply chat__reply--foot" onClick={reveal}
