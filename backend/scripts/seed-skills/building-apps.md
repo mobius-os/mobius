@@ -1585,8 +1585,12 @@ The action ids are `merge`, `open_for_review`, `back_to_draft`, `close`,
 `ask_rereview`, `ask_approval`, `verdict` and `repair` (scope `{run_id}`),
 `follow` (scope `{record_id}`), `respond_post`, `publish` (scope
 `{record_id}`: a send, Ready or update of a pull request under the owner's
-account), `assign_review`, and `connection` (body `{connection}`, for an
-optional connection). The shell draws its own sheet outside your frame, and the server
+account), `assign_review`, `connection` (body `{connection}`, for an
+optional connection), and `store` (body `{operation, ...}` naming the
+route's own identifiers: publishing in the Store and every private-share
+change, for an app holding `manage_apps` and `github_access`; always
+required, and advertised as `capabilities.store_confirm` in
+`GET /api/community/github-status`). The shell draws its own sheet outside your frame, and the server
 writes its words from what it knows, so pass identifiers, never text for the
 owner to read. The promise resolves `true` once the owner tapped Confirm,
 `false` if they cancelled or the frame was hidden, and rejects with the

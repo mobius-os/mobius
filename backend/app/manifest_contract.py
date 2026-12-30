@@ -54,8 +54,11 @@ CHECK_CREDITS_CHARGES_MAX = 16
 # Names an app may list in `requires`, so a Möbius without one refuses that app
 # version (needs_newer_mobius). Beyond the permissions: `publish_confirm`, the
 # owner's confirm sheet and chat card for every pull request a GitHub app
-# publishes under the owner's account (routes/github.PublishApproval).
-RECOGNIZED_CAPABILITIES = (*BOOLEAN_PERMISSIONS, "spend_credits", "check_credits_charges", "publish_confirm")
+# publishes under the owner's account (routes/github.PublishApproval);
+# `store_confirm`, the sheet for Store publishing and private sharing
+# (store_owner_grants).
+RECOGNIZED_CAPABILITIES = (*BOOLEAN_PERMISSIONS, "spend_credits", "check_credits_charges", "publish_confirm",
+                           "store_confirm")
 SKILLS_COUNT_MAX = 5
 # Wire protocols an app-secret model provider may declare. `responses` runs on
 # the Codex engine; `anthropic_messages` runs on the Claude engine through the

@@ -332,9 +332,18 @@ def test_intended_app_principals_keep_their_existing_control_paths(
   )
   assert rated.status_code == 200, rated.text
 
+  # Listing in the Store spends the owner's tap on Möbius's own sheet (store_owner_grants).
+  monkeypatch.setattr(community_routes.github_auth, "read_state",
+                      lambda: {"token": "owner-token", "login": "owner", "user_id": 5})
+  listing = {"repository": "owner/repo", "commit_sha": "0" * 40}
+  ask = {"app_id": app_id, "action": "store", "scope": {}, "body": {"operation": "list", "revision": listing}}
+  sheet = client.post("/api/owner-grants/preview", json=ask, headers=context["owner"])
+  assert sheet.status_code == 200, sheet.text
+  minted = client.post("/api/owner-grants", json={**ask, "digest": sheet.json()["digest"]}, headers=context["owner"])
+  assert minted.status_code == 200, minted.text
   published = client.post(
     "/api/community/apps",
-    json={"repository": "owner/repo", "commit_sha": "0" * 40},
+    json=listing,
     headers={**context["app"], "Idempotency-Key": "owner-control-0003"},
   )
   assert published.status_code == 200, published.text

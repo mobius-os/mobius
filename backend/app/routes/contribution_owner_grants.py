@@ -37,9 +37,10 @@ from app import contribution_pr_machine as machine
 from app import contribution_pull_status as pull_status
 from app import contribution_review_post_findings as post_findings
 from app import contribution_review_runs as reviews
-from app import app_connections, contribution_records, github_auth, models, owner_grants, schemas
+from app import app_connections, contribution_records, github_auth, models, owner_grants, private_shares, schemas
 from app import github_contribution_git as git_ops
 from app import owner_input_requests
+from app import store_owner_grants as store
 from app.config import get_settings
 from app.database import get_db
 from app.deps import Principal, get_agent_run_principal, get_principal, reject_cross_site
@@ -1163,6 +1164,107 @@ def _device_app(ask: Ask) -> str | None:
   return app_devices.confirm_sheet(ask.db, ask.app_id, ask.body)[0]
 
 
+def _store_app(ask: Ask) -> str | None:
+  """The asking app's install nonce, when it holds the Store's own two permissions (routes/community.store_github_owner)."""
+  app = ask.db.query(models.App).filter(models.App.id == ask.app_id, models.App.deleted_at.is_(None)).first()
+  if app is None or not (app.manage_apps and app.github_access):
+    raise HTTPException(403, "Only an app that may publish and share your apps can ask for this.")
+  return app.token_nonce
+
+
+NOT_PUBLIC = _fact("Who can see it", "Only you and the people you invite. It is not public.")
+
+
+async def _invitation(invite_id: int) -> dict:
+  """An open app invitation to this owner, as the invitee routes read it, in their words when it is gone."""
+  from app.routes import private_shares as routes_shares
+  try:
+    token, _state = routes_shares._private_access_token()
+    async with routes_shares._session(token) as client:
+      return (await routes_shares._app_invitation(routes_shares._GitHub(client), invite_id))[1]
+  except routes_shares.ShareError as exc:
+    raise HTTPException(exc.status_code, {"code": exc.code, "message": exc.detail}) from exc
+
+
+async def _listing_name(listing_id: str) -> str:
+  """A Store listing's name, as the App Store shows it now."""
+  from app.routes import community
+  listing, _status, _headers = await community._broker_result("GET", f"{community.COMMUNITY_PREFIX}/apps/{listing_id}")
+  listing = listing if isinstance(listing, dict) else {}
+  return str((listing.get("manifest") or {}).get("name") or listing.get("name") or listing_id)
+
+
+async def _describe_store(ask: Ask) -> tuple[dict, BaseModel]:
+  """A Store change in short plain words: what becomes public, or who gains or loses access. Nothing is quoted
+  but a listing's own restart reason; an app's description never is."""
+  body = ask.body
+  try:
+    approval, app, record = store.target(ask.db, body, github_auth.connected_user_id() or store.NO_ACCOUNT)
+  except private_shares.PrivateShareStateError as exc:
+    raise HTTPException(409, str(exc)) from exc
+  me = str((github_auth.read_state() or {}).get("login") or "")
+  revision = approval.revision or {}
+  if not me and body.operation != "withdraw" and (body.operation != "list" or revision.get("public_identity") == "github"):
+    raise HTTPException(409, "Connect GitHub before confirming this. Nothing was asked.")
+  name = (app.name or app.slug) if app else ""
+  if body.operation in ("invite", "remove", "stop") and record is None:
+    raise HTTPException(409, f"{name} is not shared privately. Nothing was asked.")
+  op, who = body.operation, f"@{body.login}"
+  if op == "publish":
+    sheet = _sheet(f"Publish {name} in the App Store", [
+      _fact("Public now", f"Its source code, on GitHub in {me}/{body.repository_name}"),
+      _fact("Public after review", f"{name} in the App Store, for anyone to install")], "Publish", "caution")
+  elif op == "list":
+    reason = revision.get("history_restart_reason")
+    sheet = _sheet(f"List {revision['repository']} in the App Store", [
+      _fact("Shown as", f"@{me}" if revision["public_identity"] == "github" else "Anonymous"),
+      *([_fact("Why its history starts again, as posted", reason)] if reason else []),
+      _fact("Public after review", "The app, for anyone to install")], "List", "caution")
+  elif op == "withdraw":
+    sheet = _sheet(f"Take {await _listing_name(body.listing_id)} off the App Store", [
+      _fact("Stops", "People can no longer find or install it. Installed copies keep working, and you can publish it "
+                     "again.")], "Take down", "caution")
+  elif op == "share":
+    access = [_fact("Gets access", f"{who}, who can install it and edit this copy.")] if body.login else []
+    if record is None:
+      sheet = _sheet(f"Share {name} privately" + (f" with {who}" if body.login else ""), [
+        _fact("Creates", f"A private repository {me}/{approval.repository_name} on your GitHub with its source code"),
+        *access, NOT_PUBLIC], "Share", "plain")
+    else:
+      sheet = _sheet(f"Send the update of {name}", [
+        _fact("Who gets it", "The people you share it with, in their Updates"), *access],
+        "Send", "plain")
+  elif op == "invite":
+    sheet = _sheet(f"Invite {who} to {name}", [
+      _fact("Gets access", f"{who}, who can install it and edit the copy in {record.repository}")],
+      "Invite", "plain")
+  elif op == "remove":
+    sheet = _sheet(f"Remove {who} from {name}", [
+      _fact("Loses access", f"{who}, to {record.repository}. A copy they installed keeps working.")], "Remove", "plain")
+  elif op == "stop":
+    sheet = _sheet(f"Stop sharing {name}", [
+      _fact("Loses access", f"Everyone you shared it with. Installed copies keep working, and {record.repository} "
+                            "stays private on your GitHub.")], "Stop sharing", "plain")
+  elif op in ("accept", "decline"):
+    invite = await _invitation(body.invite_id)
+    sender = f"@{invite['from']['login']}'s invitation" if invite["from"]["login"] else "the invitation"
+    if op == "accept":
+      if invite["expired"]:
+        raise HTTPException(409, "This invitation expired. Ask the sender to invite you again.")
+      sheet = _sheet(f"Accept {sender} to {invite['app_name']}", [
+        _fact("Gets access", f"Your GitHub account @{me}, to the private repository {invite['repository']}")],
+        "Accept", "plain")
+    else:
+      sheet = _sheet(f"Decline {sender} to {invite['app_name']}", [
+        _fact("Removes", f"The invitation to {invite['repository']}. You get no access.")], "Decline", "plain")
+  else:
+    shared = private_shares.find_received(body.repository)
+    again = f" @{shared.from_login} can invite you again." if shared and shared.from_login else ""
+    sheet = _sheet(f"Leave {shared.app_name if shared and shared.app_name else body.repository}", [
+      _fact("Loses access", f"Your GitHub account @{me}, to {body.repository}.{again}")], "Leave", "plain")
+  return sheet, approval
+
+
 # The one list of actions a grant can cover, each always needing the owner's
 # confirmation for an app token (owner_grants.consume_owner_grant): the
 # owner-tap routes of contribution_reviews.py (Merge, the six status changes, a
@@ -1177,6 +1279,9 @@ def _device_app(ask: Ask) -> str | None:
 # A conversation's agent publishes only with the owner's tick on that chat's
 # publish card (grant_chat_publish), which mints the agent-spent
 # ``chat_publish``; it is not in GUARDED, so no app can mint it.
+#
+# Store (store_owner_grants) is publishing in the App Store, withdrawing a
+# listing and every private-share change, asked by an app holding manage_apps and github_access.
 #
 # Connection is not a GitHub action: it allows an app one of its declared
 # optional owner connections (app_connections.py), so the asking app is
@@ -1201,6 +1306,7 @@ GUARDED = {
   "connection": Guarded(app_connections.ConnectionChoice, _describe_connection,
                         app_nonce=_connection_app, bound=_connection_bound),
   "device": Guarded(app_devices.DeviceChoice, _describe_device, app_nonce=_device_app),
+  store.ACTION: Guarded(store.StoreAsk, _describe_store, app_nonce=_store_app),
 }
 
 

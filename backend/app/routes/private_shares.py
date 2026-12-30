@@ -18,7 +18,6 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import functools
 import logging
-import re
 from typing import Any
 from urllib.parse import quote
 from weakref import WeakValueDictionary
@@ -32,6 +31,8 @@ from sqlalchemy.orm import Session
 from app import (
   fs_locks, github_app_source, github_auth, models, private_shares, settled,
 )
+from app import store_owner_grants as grants
+from app.store_owner_grants import StoreAsk
 from app.community_broker import (
   COMMUNITY_PREFIX, CommunityBrokerError, community_broker,
 )
@@ -43,7 +44,7 @@ from app.community_publish import (
   read_publication_journal,
 )
 from app.database import get_db
-from app.deps import reject_cross_site, require_account_owner
+from app.deps import Principal, get_principal, reject_cross_site, require_account_owner
 from app.github_connection import has_private_repo_access
 from app.private_shares import (
   GITHUB_LOGIN, REPOSITORY, PrivateShareStateError, ReceivedRecord, ShareRecord,
@@ -219,8 +220,10 @@ class _GitHub:
     return user
 
 
-def _session(token: str) -> httpx.AsyncClient:
-  return github_app_source.github_api_client(token, timeout=30)
+def _session(token: str, approved: grants.Approved | None = None) -> httpx.AsyncClient:
+  """A GitHub session; with the owner's ``approved`` tap, each write first checks its account is still connected."""
+  return github_app_source.github_api_client(
+    token, timeout=30, before_write=functools.partial(grants.still_connected, approved))
 
 
 def _repo_path(repository: str) -> str:
@@ -270,15 +273,12 @@ class ShareIn(BaseModel):
   repository_name: str | None = Field(
     default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$",
   )
+  # Who to invite once it is sent: a first share and its first invite are one confirmation.
+  invite: str | None = Field(default=None, max_length=39, pattern=GITHUB_LOGIN.pattern)
 
 
 class PersonIn(BaseModel):
   login: str = Field(min_length=1, max_length=39, pattern=GITHUB_LOGIN.pattern)
-
-
-def _default_repository_name(app: models.App) -> str:
-  slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(app.slug or "")).strip("-.") or "app"
-  return f"mobius-{slug}"[:100].lower()
 
 
 def _expires_at(invited_at: str) -> str | None:
@@ -499,9 +499,10 @@ async def share_app_privately(
   app_id: int,
   body: ShareIn | None = None,
   db: Session = Depends(get_db),
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(store_github_owner_control),
 ):
-  """Send the app's accepted revision to its private repository.
+  """Send the app's accepted revision to its private repository, then invite ``invite`` when named.
 
   The first call creates ``<login>/<repository_name>`` (default
   ``mobius-<slug>``) as a private repository; later calls send the current
@@ -509,7 +510,11 @@ async def share_app_privately(
   changed. The repository's description names the app, which is how an
   invitee recognises the invitation before they can read the repository.
   """
+  body = body or ShareIn()
+  approved = grants.spend(db, principal, StoreAsk(
+    operation="share", app_id=app_id, repository_name=body.repository_name, login=body.invite))
   token, _state = _private_access_token()
+  token = approved.token if approved else token
   app = _live_app(db, app_id)
   if not app.source_dir:
     raise ShareError(
@@ -534,15 +539,18 @@ async def share_app_privately(
       "Fix these problems before sharing this app.",
       problems=[{"code": item.code, "message": item.detail} for item in problems],
     )
+  if approved and accepted != approved.approval.version:
+    raise ShareError(409, "app_changed", grants.VERSION_CHANGED)
 
   async with _share_lock(app.id):
     record = await settled.run_settled(private_shares.read_share, app.id, app.slug)
+    grants.same_share(approved, record)
     repository_name = (
       record.repository_name if record is not None
-      else (body.repository_name if body and body.repository_name else _default_repository_name(app))
+      else (body.repository_name or private_shares.default_repository_name(app.slug))
     )
     description = private_shares.share_description(app.name, app.description or "")
-    async with _session(token) as client:
+    async with _session(token, approved) as client:
       github = _GitHub(client)
       user = await github.user()
       if record is not None and record.owner_login.casefold() != str(user["login"]).casefold():
@@ -551,6 +559,7 @@ async def share_app_privately(
           f"This app is shared from @{record.owner_login}. Connect that GitHub "
           "account to send updates.",
         )
+      invitee = await _invitee(github, user, body.invite) if body.invite else None
       try:
         pushed = await github_app_source.push_accepted_source(
           client,
@@ -571,6 +580,8 @@ async def share_app_privately(
           files=files,
         )
       except HTTPException as exc:
+        if exc.detail == grants.ACCOUNT_CHANGED:
+          raise
         if exc.status_code == 409:
           raise ShareError(409, "repository_unavailable", str(exc.detail)) from exc
         raise _github_failure(exc.status_code, str(exc.detail)) from exc
@@ -606,8 +617,71 @@ async def share_app_privately(
         record.source_commit = pushed.commit_sha
         record.sent_at = datetime.now(UTC).isoformat()
       await settled.run_settled(private_shares.write_share, record)
+      if invitee:
+        await _invite(github, record, *invitee)
       people = await _people(github, record)
   return _json(_share_projection(record, app, accepted, people))
+
+
+async def _invitee(github: _GitHub, user: dict, login: str) -> tuple[str, str]:
+  """(login as GitHub spells it, avatar) of someone who may be invited: an existing account, not the owner's own.
+
+  Read before anything is created or sent, so a refusal here changes nothing.
+  """
+  if login.casefold() == str(user["login"]).casefold():
+    raise ShareError(409, "cannot_invite_self", "You can't invite yourself.")
+  invitee = await github.call(
+    "GET", f"/users/{quote(login, safe='')}", allow=(404,),
+  )
+  if invitee.status_code == 404:
+    raise ShareError(
+      404, "github_user_not_found", f"There is no GitHub account @{login}.",
+    )
+  profile = invitee.json() if invitee.content else {}
+  return str(profile.get("login") or login), str(profile.get("avatar_url") or "")
+
+
+async def _invite(github: _GitHub, record: ShareRecord, login: str, avatar_url: str) -> dict[str, Any]:
+  """Invite one checked GitHub account (``_invitee``) to the share's repository; the caller holds the share's lock.
+
+  An expired invitation is replaced by a fresh one; an open one is kept.
+  """
+  path = await _share_repository(github, record)
+  for invitation in await github.pages(f"{path}/invitations"):
+    invited = invitation.get("invitee") if isinstance(invitation.get("invitee"), dict) else {}
+    if str(invited.get("login") or "").casefold() != login.casefold():
+      continue
+    if invitation.get("expired") is not True:
+      return _person(
+        login, avatar_url, "invited", str(invitation.get("created_at") or "") or None,
+      )
+    await github.call(
+      "DELETE", f"{path}/invitations/{int(invitation['id'])}", allow=(404,),
+    )
+  added = await github.call(
+    # Shares live on the sharer's personal account, where GitHub gives
+    # every collaborator write access and refuses any narrower permission
+    # (422 "Cannot assign ... permission of read"). An invitee's push never
+    # reaches anyone: installs and updates take only a head the sharer
+    # pushed (``private_shares.confirm_sharer_pushed``), and the next Send
+    # update replaces it.
+    "PUT", f"{path}/collaborators/{quote(login, safe='')}",
+    allow=(404, 422),
+  )
+  if added.status_code == 404:
+    raise ShareError(409, "repository_unavailable", _SHARE_REPOSITORY_GONE)
+  if added.status_code == 422:
+    raise ShareError(422, "github_invite_refused", _github_message(added))
+  if added.status_code == 204:
+    status, invited_at = "joined", (record.invited.get(login.casefold()) or {}).get("invited_at")
+  else:
+    invitation = added.json() if added.content else {}
+    status = "invited"
+    invited_at = str(invitation.get("created_at") or "") or datetime.now(UTC).isoformat()
+  if invited_at:
+    private_shares.remember_invited(record, login, invited_at)
+    await settled.run_settled(private_shares.write_share, record)
+  return _person(login, avatar_url, status, invited_at)
 
 
 @router.post("/{app_id}/people", dependencies=[Depends(reject_cross_site)])
@@ -616,67 +690,21 @@ async def invite_person(
   app_id: int,
   body: PersonIn,
   db: Session = Depends(get_db),
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(store_github_owner_control),
 ):
-  """Invite one GitHub account to the shared app's repository.
-
-  An expired invitation is replaced by a fresh one; an open one is kept.
-  """
+  """Invite one GitHub account to the shared app's repository."""
+  approved = grants.spend(db, principal, StoreAsk(operation="invite", app_id=app_id, login=body.login))
   token, _state = _private_access_token()
+  token = approved.token if approved else token
   app = _live_app(db, app_id)
   async with _share_lock(app.id):
     record = await settled.run_settled(_require_share, app)
-    async with _session(token) as client:
+    grants.same_share(approved, record)
+    async with _session(token, approved) as client:
       github = _GitHub(client)
-      user = await github.user()
-      if body.login.casefold() == str(user["login"]).casefold():
-        raise ShareError(409, "cannot_invite_self", "You can't invite yourself.")
-      invitee = await github.call(
-        "GET", f"/users/{quote(body.login, safe='')}", allow=(404,),
-      )
-      if invitee.status_code == 404:
-        raise ShareError(
-          404, "github_user_not_found", f"There is no GitHub account @{body.login}.",
-        )
-      profile = invitee.json() if invitee.content else {}
-      login = str(profile.get("login") or body.login)
-      avatar_url = str(profile.get("avatar_url") or "")
-      path = await _share_repository(github, record)
-      for invitation in await github.pages(f"{path}/invitations"):
-        invited = invitation.get("invitee") if isinstance(invitation.get("invitee"), dict) else {}
-        if str(invited.get("login") or "").casefold() != login.casefold():
-          continue
-        if invitation.get("expired") is not True:
-          return _json(_person(
-            login, avatar_url, "invited", str(invitation.get("created_at") or "") or None,
-          ))
-        await github.call(
-          "DELETE", f"{path}/invitations/{int(invitation['id'])}", allow=(404,),
-        )
-      added = await github.call(
-        # Shares live on the sharer's personal account, where GitHub gives
-        # every collaborator write access and refuses any narrower permission
-        # (422 "Cannot assign ... permission of read"). An invitee's push never
-        # reaches anyone: installs and updates take only a head the sharer
-        # pushed (``private_shares.confirm_sharer_pushed``), and the next Send
-        # update replaces it.
-        "PUT", f"{path}/collaborators/{quote(login, safe='')}",
-        allow=(404, 422),
-      )
-      if added.status_code == 404:
-        raise ShareError(409, "repository_unavailable", _SHARE_REPOSITORY_GONE)
-      if added.status_code == 422:
-        raise ShareError(422, "github_invite_refused", _github_message(added))
-      if added.status_code == 204:
-        status, invited_at = "joined", (record.invited.get(login.casefold()) or {}).get("invited_at")
-      else:
-        invitation = added.json() if added.content else {}
-        status = "invited"
-        invited_at = str(invitation.get("created_at") or "") or datetime.now(UTC).isoformat()
-      if invited_at:
-        private_shares.remember_invited(record, login, invited_at)
-        await settled.run_settled(private_shares.write_share, record)
-  return _json(_person(login, avatar_url, status, invited_at))
+      invitee = await _invitee(github, await github.user(), body.login)
+      return _json(await _invite(github, record, *invitee))
 
 
 @router.delete("/{app_id}/people/{login}", dependencies=[Depends(reject_cross_site)])
@@ -685,16 +713,20 @@ async def remove_person(
   app_id: int,
   login: str,
   db: Session = Depends(get_db),
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(store_github_owner_control),
 ):
   """Cancel someone's open invitation, or remove their access."""
   if not GITHUB_LOGIN.fullmatch(login):
     raise ShareError(404, "github_user_not_found", f"There is no GitHub account @{login}.")
+  approved = grants.spend(db, principal, StoreAsk(operation="remove", app_id=app_id, login=login))
   token, _state = _private_access_token()
+  token = approved.token if approved else token
   app = _live_app(db, app_id)
   async with _share_lock(app.id):
     record = await settled.run_settled(_require_share, app)
-    async with _session(token) as client:
+    grants.same_share(approved, record)
+    async with _session(token, approved) as client:
       github = _GitHub(client)
       path = await _share_repository(github, record)
       for invitation in await github.pages(f"{path}/invitations"):
@@ -716,16 +748,20 @@ async def remove_person(
 async def stop_sharing(
   app_id: int,
   db: Session = Depends(get_db),
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(store_github_owner_control),
 ):
   """Remove everyone and forget the share; the repository stays private on GitHub."""
+  approved = grants.spend(db, principal, StoreAsk(operation="stop", app_id=app_id))
   token, _state = _private_access_token()
+  token = approved.token if approved else token
   app = _live_app(db, app_id)
   async with _share_lock(app.id):
     record = await settled.run_settled(private_shares.read_share, app.id, app.slug)
+    grants.same_share(approved, record)
     if record is None:
       return _no_content()
-    async with _session(token) as client:
+    async with _session(token, approved) as client:
       github = _GitHub(client)
       try:
         path = await _share_repository(github, record)
@@ -828,7 +864,8 @@ async def list_private_invites(_: models.Owner = Depends(store_github_owner)):
 @invites_router.post("/{invite_id}/accept", dependencies=[Depends(reject_cross_site)])
 @_answers_share_errors
 async def accept_private_invite(
-  invite_id: int, _: models.Owner = Depends(store_github_owner_control),
+  invite_id: int, db: Session = Depends(get_db), principal: Principal = Depends(get_principal),
+  _: models.Owner = Depends(store_github_owner_control),
 ):
   """Accept one app invitation; the Store then previews and installs it.
 
@@ -836,8 +873,11 @@ async def accept_private_invite(
   which install and update checks read signed in as the owner, taking only a
   head the sharer pushed.
   """
+  approved = grants.spend(db, principal, StoreAsk(operation="accept", invite_id=invite_id))
+  db.close()
   token, _state = _private_access_token()
-  async with _session(token) as client:
+  token = approved.token if approved else token
+  async with _session(token, approved) as client:
     github = _GitHub(client)
     invitation, projected = await _app_invitation(github, invite_id)
     if projected["expired"]:
@@ -877,10 +917,14 @@ async def accept_private_invite(
 @invites_router.post("/{invite_id}/decline", dependencies=[Depends(reject_cross_site)])
 @_answers_share_errors
 async def decline_private_invite(
-  invite_id: int, _: models.Owner = Depends(store_github_owner_control),
+  invite_id: int, db: Session = Depends(get_db), principal: Principal = Depends(get_principal),
+  _: models.Owner = Depends(store_github_owner_control),
 ):
+  approved = grants.spend(db, principal, StoreAsk(operation="decline", invite_id=invite_id))
+  db.close()
   token, _state = _private_access_token()
-  async with _session(token) as client:
+  token = approved.token if approved else token
+  async with _session(token, approved) as client:
     github = _GitHub(client)
     await _app_invitation(github, invite_id)
     await github.call(
@@ -892,16 +936,20 @@ async def decline_private_invite(
 @invites_router.post("/leave", dependencies=[Depends(reject_cross_site)])
 @_answers_share_errors
 async def leave_private_share(
-  body: LeaveIn, _: models.Owner = Depends(store_github_owner_control),
+  body: LeaveIn, db: Session = Depends(get_db), principal: Principal = Depends(get_principal),
+  _: models.Owner = Depends(store_github_owner_control),
 ):
   """Give up access to an app someone shared with this owner.
 
   Only a repository this owner accepted as a shared app, or one that still
   describes itself as one, can be left here.
   """
+  approved = grants.spend(db, principal, StoreAsk(operation="leave", repository=body.repository))
+  db.close()
   token, _state = _private_access_token()
+  token = approved.token if approved else token
   record = await asyncio.to_thread(private_shares.find_received, body.repository)
-  async with _session(token) as client:
+  async with _session(token, approved) as client:
     github = _GitHub(client)
     user = await github.user()
     path = _repo_path(body.repository)
