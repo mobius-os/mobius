@@ -786,18 +786,38 @@ def test_a_later_all_clear_of_the_same_version_lifts_the_earlier_findings(real_r
   assert step(github, "merge", 17, card_id).status_code == 200
 
 
-def test_findings_recorded_between_the_ask_and_the_merge_stop_it(real_runs, monkeypatch):
+def test_a_second_reviewers_findings_outweigh_the_all_clear_the_run_names(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  run = review_run(github, ("all_clear", SHA, BASE), ("needs_you", SHA, BASE))
+  outcome = run.outcomes_json[f"{REPO}#17"]
+  run.outcomes_json = {f"{REPO}#17": {**outcome, "independent_receipt_id": outcome["independent_reviews"][0]["id"]}}
+  github.db.commit()
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  assert github.gh.merges == []
+
+
+@pytest.mark.parametrize("moment", ["before the guard", "after the guard"])
+def test_findings_recorded_while_the_merge_runs_stop_it(real_runs, monkeypatch, moment):
   github = real_runs
   card_id = approved(github, 17)
   github.gh.approve()
-  real = routes.direct_merge.merge_exact_pull
+  real = cards.merge_guard
 
-  async def verdict_lands_first(*args, **kwargs):
-    review_run(github, ("needs_you", SHA, BASE), state="needs_you")
-    return await real(*args, **kwargs)
+  def verdict_lands(*args):
+    guard = real(*args)
 
-  monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", verdict_lands_first)
-  assert detail(step(github, "merge", 17, card_id)).startswith(cards.FINDINGS_OPEN)
+    async def around(*facts):
+      if moment == "before the guard":
+        review_run(github, ("needs_you", SHA, BASE), state="needs_you")
+      await guard(*facts)
+      if moment == "after the guard":
+        review_run(github, ("needs_you", SHA, BASE), state="needs_you")
+    return around
+
+  monkeypatch.setattr(cards, "merge_guard", verdict_lands)
+  response = step(github, "merge", 17, card_id)
+  assert response.status_code == 409 and detail(response).startswith("The review evidence changed.")
   assert github.gh.merges == []
 
 

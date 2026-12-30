@@ -2544,7 +2544,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     if set_card is not None:
       # A Stop, a newer card or the card's end withdraws it, up to the write.
       pull_set_approval.require_step(db, principal.chat_id, set_card["id"], body.repo, body.number, pinned_actor)
-    if evidence and _run_evidence(db, principal, body) != evidence:
+    if (evidence and _run_evidence(db, principal, body) != evidence
+        or set_card is not None and checked and pull_set_approval.open_findings(db, principal, body) != checked[2]):
       raise HTTPException(409, "The review evidence changed. Nothing was sent.")
     released = status_approval_released(db, principal.owner.id, row)
     if released:
@@ -2556,7 +2557,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if not burned:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  merge_guard = (pull_set_approval.merge_guard(db, principal, evidence, body, checked[1])
+  merge_guard = (pull_set_approval.merge_guard(evidence, body, checked[1], checked[2])
                  if checked and set_card is not None and intent.action == "merge"
                  else _cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
