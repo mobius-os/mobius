@@ -832,19 +832,13 @@ def retire_unstarted_source_work(db: Session) -> int:
   return len(rows)
 
 
-async def reconcile_unstarted_delegations() -> int:
-  """Start persisted child intents left before their first ChatRun.
-
-  It is safe at boot and as a periodic runtime repair. Retired
-  source-attached contribution work (``source_work_id`` set) is stored
-  history only and is never started; any such row still waiting to start
-  is settled by ``retire_unstarted_source_work`` instead.
-  """
+def _unstarted_delegation_ids() -> list[str]:
+  """Settle retired source work, then list the child intents still to start."""
   from app.database import SessionLocal
 
   with SessionLocal() as db:
     retire_unstarted_source_work(db)
-    ids = [
+    return [
       row_id for (row_id,) in db.query(models.Delegation.id).join(
         models.Chat,
         models.Chat.id == models.Delegation.child_chat_id,
@@ -865,6 +859,19 @@ async def reconcile_unstarted_delegations() -> int:
       ).order_by(models.Delegation.created_at.asc()).all()
     ]
 
+
+async def reconcile_unstarted_delegations() -> int:
+  """Start persisted child intents left before their first ChatRun.
+
+  It is safe at boot and as a periodic runtime repair. Retired
+  source-attached contribution work (``source_work_id`` set) is stored
+  history only and is never started; any such row still waiting to start
+  is settled by ``retire_unstarted_source_work`` instead.
+  """
+  from app.database import SessionLocal
+
+  # Off the loop: every minute this reads all helpers, usually to find none.
+  ids = await run_settled(_unstarted_delegation_ids)
   started_count = 0
   for row_id in ids:
     try:

@@ -4,6 +4,7 @@ Updates and Goals succeed mid-turn. The chat then still reports the result and
 may ask the owner something, so it stays in Recents until the owner answered
 and the work that followed ended.
 """
+import asyncio
 import uuid
 from datetime import timedelta
 
@@ -42,7 +43,7 @@ def _ask(db, chat):
 
 
 def _sweep_archives(db, chat):
-  filed = chat_archive.archive_finished_chats(db)
+  filed = asyncio.run(chat_archive.archive_finished_chats())
   db.expire_all()
   assert (db.get(models.Chat, chat.id).archived_at is not None) == (chat.id in filed)
   return chat.id in filed
@@ -232,3 +233,18 @@ def test_answering_an_open_request_still_lets_it_finish(
 
   assert response.status_code == 202, response.text
   assert _still_marked(db, marked_chat)
+
+
+def test_a_turn_that_starts_after_the_search_keeps_the_chat_in_recents(db, marked_chat, monkeypatch):
+  """The search runs in a worker, so its answer can be old: the check that
+  decides runs again on the event loop, where no turn can start before the save."""
+  _run(db, marked_chat)
+  search = chat_archive._marked_chat_ids
+
+  def a_turn_starts_meanwhile():
+    found = search()
+    _run(db, marked_chat, "running")
+    return found
+
+  monkeypatch.setattr(chat_archive, "_marked_chat_ids", a_turn_starts_meanwhile)
+  assert not _sweep_archives(db, marked_chat)
