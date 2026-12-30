@@ -5,11 +5,15 @@ import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { apiFetch } from '../../api/client.js'
 import { finishedLine, formatLimit, outputPage, outputPath, relativeAge } from '../../lib/devices.js'
+import ActionFailure from './ActionFailure.jsx'
 import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 
-function RunningCommand({ command, tail, stopping, locked, onStop }) {
+/** The action keys of stopping each command `host` is running. */
+export const stopKeys = host => (host.active_commands || []).map(command => `stop:${command.id}`)
+
+function RunningCommand({ command, tail, stopping, failure, locked, onStop }) {
   const stoppingNow = command.state === 'canceling' || stopping
   const started = command.started_at ? `Started ${relativeAge(command.started_at)}` : 'Starting on the device'
   const limit = command.timeout ? ` · ${formatLimit(command.timeout)} limit` : ''
@@ -22,6 +26,7 @@ function RunningCommand({ command, tail, stopping, locked, onStop }) {
         </div>
         <button type="button" className={BUTTON} onClick={onStop} disabled={locked || stoppingNow}>Stop</button>
       </div>
+      <ActionFailure place="details" message={failure} />
       {tail && <pre className="devices-output" aria-label="Latest output">{tail}</pre>}
     </div>
   )
@@ -124,20 +129,22 @@ function FinishedCommands({ host, commands }) {
 
 /** A device's commands, closed until the owner opens them: they are the least
     of what its details are for. The device's own row already says it is working. */
-export default function DeviceCommands({ host, tails, locked, pending, onStop }) {
+export default function DeviceCommands({ host, tails, locked, pending, failureOf, onStop }) {
   const [open, setOpen] = useState(false)
   const running = host.active_commands || []
   const finished = (host.recent_commands || []).slice(0, 20)
   if (!running.length && !finished.length) return null
+  const closedFailure = !open && failureOf(...stopKeys(host))
   return (
     <div className="devices-block">
       <button type="button" className="devices-disclosure" aria-expanded={open} onClick={() => setOpen(value => !value)}>
         <span className="devices-block__title">Commands</span>
         <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
       </button>
+      <ActionFailure place="details" message={closedFailure} />
       {open && running.map(command => (
         <RunningCommand key={command.id} command={command} tail={tails[command.id]} locked={locked}
-          stopping={pending.includes(`stop:${command.id}`)} onStop={() => onStop(command)} />
+          stopping={pending.includes(`stop:${command.id}`)} failure={failureOf(`stop:${command.id}`)} onStop={() => onStop(command)} />
       ))}
       {open && finished.length > 0 && <FinishedCommands host={host} commands={finished} />}
     </div>

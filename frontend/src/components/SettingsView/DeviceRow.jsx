@@ -3,9 +3,10 @@
    disconnecting, and its commands, or, before it pairs, its pairing command. */
 import { useState } from 'react'
 import { ChevronDown, Desktop } from '@openai/apps-sdk-ui/components/Icon'
-import { deviceLine, removalOf, runnerUpdateFeedback } from '../../lib/devices.js'
+import { deviceLine, pairingExpired, removalOf, runnerUpdateFeedback } from '../../lib/devices.js'
+import ActionFailure from './ActionFailure.jsx'
 import CopyCommand from './CopyCommand.jsx'
-import DeviceCommands from './DeviceCommands.jsx'
+import DeviceCommands, { stopKeys } from './DeviceCommands.jsx'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 const DISCONNECT_COMMAND = 'python3 ~/.mobius-connect/runner.py --uninstall'
@@ -15,11 +16,21 @@ function pairingDeadline(expiresAt) {
   return `until ${new Date(expiresAt * 1000).toLocaleString(undefined, { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}`
 }
 
-function Pairing({ pairing, locked, onReplace }) {
+function Pairing({ pairing, loading, failure, locked, onShow, onReplace }) {
   // The device being paired is often not this one, so the browser's own
   // platform never picks for the owner.
   const [windows, setWindows] = useState(false)
-  if (!pairing) return <p className="devices-block__text" role="status">Getting its pairing command…</p>
+  const expired = pairingExpired(pairing)
+  if ((!pairing || expired) && loading) return <p className="devices-block__text" role="status">Getting its pairing command…</p>
+  // A read that failed, or a command that lapsed while the row was open.
+  if (!pairing || expired) {
+    return (
+      <div className="devices-block__line">
+        {failure ? <ActionFailure place="details" message={failure} /> : <p className="devices-block__text" role="status">{expired ? 'Its pairing command has expired.' : 'Its pairing command didn’t load.'}</p>}
+        <button type="button" className={BUTTON} onClick={onShow} disabled={locked}>Try again</button>
+      </div>
+    )
+  }
   const command = windows ? pairing.windows_install_command : pairing.install_command
   return (
     <div className="devices-block">
@@ -37,6 +48,7 @@ function Pairing({ pairing, locked, onReplace }) {
         {' '}It works once, {pairingDeadline(pairing.expires_at)}, and this row shows the device as soon as it connects.
         {' '}Shared it by mistake? <button type="button" className="settings-link" onClick={onReplace} disabled={locked}>Make a new command</button> and the old one stops working.
       </p>
+      <ActionFailure place="details" message={failure} />
     </div>
   )
 }
@@ -92,26 +104,31 @@ function Rename({ host, saving, locked, onSave, onCancel }) {
   )
 }
 
-function Details({ host, tails, pairing, locked, pending, updateResult, onStop, onUpdate, onRemove, onRename, onReplacePairing }) {
+function Details({ host, tails, pairing, locked, pending, failureOf, updateResult, onStop, onUpdate, onRemove, onRename, onShowPairing, onReplacePairing }) {
   const [renaming, setRenaming] = useState(false)
   const removal = removalOf(host)
   const updating = pending.includes(`update:${host.id}`)
   const busyLocked = locked || host.busy
+  const removeFailure = failureOf(`remove:${host.id}`)
   return (
     <div className="devices-details" id={`device-${host.id}`}>
-      {!host.paired && <Pairing pairing={pairing} locked={locked} onReplace={onReplacePairing} />}
+      {!host.paired && <Pairing pairing={pairing} loading={pending.includes(`pairing:${host.id}`)} failure={failureOf(`pairing:${host.id}`)}
+        locked={locked} onShow={onShowPairing} onReplace={onReplacePairing} />}
       {(host.runner_update_available || updateResult || updating) &&
         <RunnerUpdate host={host} updating={updating} result={updateResult} locked={locked} onUpdate={onUpdate} />}
       {renaming
         ? <Rename host={host} saving={pending.includes(`rename:${host.id}`)} locked={locked} onCancel={() => setRenaming(false)}
           onSave={async name => { const failed = await onRename(name); if (!failed) setRenaming(false); return failed }} />
         : (
-          <div className="settings-actions">
-            <button type="button" className={BUTTON} onClick={() => setRenaming(true)} disabled={locked}>Rename</button>
-            <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" onClick={onRemove}
-              disabled={busyLocked || pending.includes(`remove:${host.id}`)}>
-              {pending.includes(`remove:${host.id}`) ? (host.online ? 'Disconnecting…' : 'Removing…') : removal.action}
-            </button>
+          <div className="devices-block">
+            <div className="settings-actions">
+              <button type="button" className={BUTTON} onClick={() => setRenaming(true)} disabled={locked}>Rename</button>
+              <button type="button" className="settings__btn settings__btn--danger settings__btn--sm" onClick={onRemove}
+                disabled={busyLocked || pending.includes(`remove:${host.id}`)}>
+                {pending.includes(`remove:${host.id}`) ? (host.online ? 'Disconnecting…' : 'Removing…') : removal.action}
+              </button>
+            </div>
+            <ActionFailure place="details" message={removeFailure} />
           </div>
         )}
       {host.paired && (
@@ -122,12 +139,14 @@ function Details({ host, tails, pairing, locked, pending, updateResult, onStop, 
           <CopyCommand command={host.disconnect_command || DISCONNECT_COMMAND} label="Uninstall command" />
         </div>
       )}
-      <DeviceCommands host={host} tails={tails} locked={locked} pending={pending} onStop={onStop} />
+      <DeviceCommands host={host} tails={tails} locked={locked} pending={pending} failureOf={failureOf} onStop={onStop} />
     </div>
   )
 }
 
 export default function DeviceRow({ host, expanded, onToggle, ...details }) {
+  // A row closed before its action failed still says so.
+  const failure = !expanded && details.failureOf(`remove:${host.id}`, ...stopKeys(host))
   return (
     <div className="devices-row">
       <button type="button" className="settings-item settings-item--icon-row" onClick={onToggle}
@@ -140,6 +159,7 @@ export default function DeviceRow({ host, expanded, onToggle, ...details }) {
         {host.runner_update_available && <span className="settings-badge settings-badge--warning">Update needed</span>}
         <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
       </button>
+      <ActionFailure place="details" className="devices-row__failure" message={failure} />
       {expanded && <Details host={host} {...details} />}
     </div>
   )

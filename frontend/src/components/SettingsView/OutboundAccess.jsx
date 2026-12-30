@@ -7,6 +7,7 @@ import { useState } from 'react'
 import { Desktop, Plus } from '@openai/apps-sdk-ui/components/Icon'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { connectionLine, connectionStopped } from '../../lib/devices.js'
+import ActionFailure from './ActionFailure.jsx'
 import { SharedMobiusSummary } from './DevicesSummary.jsx'
 import '../ui/Switch.css'
 
@@ -14,9 +15,12 @@ const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 const EMPTY = { handle: '', label: '', command: '', agent: false }
 const ICON = <span className="settings-item__icon" aria-hidden="true"><Desktop width={18} height={18} /></span>
 
-function GiveAccess({ access, pending, agentSupported, onClose }) {
+function GiveAccess({ access, pending, failureOf, agentSupported, onClose }) {
   const [byHandle, setByHandle] = useState(true)
   const [draft, setDraft] = useState(EMPTY)
+  // An earlier form's failure is not this one's.
+  const [tried, setTried] = useState(false)
+  const failure = tried && failureOf(byHandle ? 'send-offer' : 'grant-access')
   const set = field => event => setDraft(current => ({ ...current, [field]: field === 'agent' ? event.target.checked : event.target.value }))
   const via = byHandle ? 'handle' : 'command'
   const sending = pending.includes('send-offer')
@@ -25,6 +29,7 @@ function GiveAccess({ access, pending, agentSupported, onClose }) {
   const submitting = sending || connecting
   const submit = async event => {
     event.preventDefault()
+    setTried(true)
     const sent = byHandle ? access.sendOffer({ ...draft, byHandle }) : access.grantByCommand({ ...draft, byHandle })
     if (await sent) onClose()
   }
@@ -60,6 +65,7 @@ function GiveAccess({ access, pending, agentSupported, onClose }) {
       )}
       {withdrawn && <p className="settings-field__hint" role="status">This Möbius isn’t offering full access right now. Untick it to go ahead without.</p>}
       <p className="settings-field__hint">{byHandle ? 'Once they accept, they can run any command here until you revoke it.' : 'They can run any command here until you revoke it.'}</p>
+      <ActionFailure place="form" message={failure} />
       <div className="settings-actions">
         <button type="button" className={BUTTON} onClick={onClose} disabled={submitting}>Cancel</button>
         <button type="submit" className="settings__btn settings__btn--sm" disabled={!access.ready({ ...draft, via, byHandle })}>
@@ -70,7 +76,7 @@ function GiveAccess({ access, pending, agentSupported, onClose }) {
   )
 }
 
-function SentOffer({ offer, disabled, withdrawing, onWithdraw }) {
+function SentOffer({ offer, disabled, withdrawing, failure, onWithdraw }) {
   const expired = offer.status === 'expired'
   // delivered_to is recorded only once their Möbius confirmed receiving it.
   const unconfirmed = !expired && !offer.delivered_to
@@ -85,6 +91,7 @@ function SentOffer({ offer, disabled, withdrawing, onWithdraw }) {
             : unconfirmed ? `Offer not confirmed yet; it may still arrive${full}`
               : `Offer sent, waiting for them to accept${full}`}
         </span>
+        <ActionFailure place="row" message={failure} />
       </span>
       <span className="settings-item__trail">
         <button type="button" className={BUTTON} onClick={onWithdraw} disabled={disabled || withdrawing}>{withdrawing ? 'Withdrawing…' : 'Withdraw'}</button>
@@ -93,7 +100,7 @@ function SentOffer({ offer, disabled, withdrawing, onWithdraw }) {
   )
 }
 
-function Connection({ connection, locked, pending, agentSupported, access, onFullAccess, onRevoke }) {
+function Connection({ connection, locked, pending, failureOf, agentSupported, access, onFullAccess, onRevoke }) {
   const stopped = connectionStopped(connection)
   const revoking = pending.includes(`revoke:${connection.id}`)
   const reconnecting = pending.includes(`reconnect:${connection.id}`)
@@ -103,6 +110,7 @@ function Connection({ connection, locked, pending, agentSupported, access, onFul
       <span className="settings-item__body">
         <span className="settings-item__title" title={connection.label}>{connection.label}</span>
         <span className="settings-item__sub settings-item__sub--wrap">{connectionLine(connection)}</span>
+        <ActionFailure place="row" message={failureOf(`revoke:${connection.id}`, `reconnect:${connection.id}`, `agent:${connection.id}`)} />
       </span>
       <span className="settings-item__trail">
         {agentSupported && connection.status === 'active' && (
@@ -127,12 +135,14 @@ function Connection({ connection, locked, pending, agentSupported, access, onFul
 
 export default function OutboundAccess({ outbound, offers, access, action, confirm, notice, onOpenSharedMobius }) {
   const [giving, setGiving] = useState(false)
-  const { pending } = action
+  const { pending, failureOf } = action
   const shown = outbound.status === 'ready' || outbound.status === 'stale'
   const locked = outbound.status !== 'ready'
   const agentSupported = outbound.data?.agent_access === true
   const sent = offers.data?.sent || []
   const offersPaused = offers.status !== 'ready'
+  // A withdrawal that may not have arrived can lose its row to the next read.
+  const orphaned = action.failureWithoutRow('withdraw', sent)
   const setFullAccess = async (connection, enabled) => {
     if (enabled && !await confirm({
       title: `Give ${connection.label} full access?`, message: 'It can also use this Möbius as your agents do, with owner-level authority.',
@@ -161,21 +171,22 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
         )}
       </div>
       <div className="settings-list">
-        {giving && <GiveAccess access={access} pending={pending} agentSupported={agentSupported} onClose={() => setGiving(false)} />}
+        {giving && <GiveAccess access={access} pending={pending} failureOf={failureOf} agentSupported={agentSupported} onClose={() => setGiving(false)} />}
         {/* People who sign in here have their own page. */}
         <SharedMobiusSummary onOpen={onOpenSharedMobius} />
         {sent.map(offer => (
           <SentOffer key={offer.id} offer={offer} disabled={offersPaused || access.settlingWithdrawIds.includes(offer.id)}
-            withdrawing={pending.includes(`withdraw:${offer.id}`)} onWithdraw={() => access.withdraw(offer)} />
+            withdrawing={pending.includes(`withdraw:${offer.id}`)} failure={failureOf(`withdraw:${offer.id}`)} onWithdraw={() => access.withdraw(offer)} />
         ))}
         {outbound.items.map(connection => (
-          <Connection key={connection.id} connection={connection} locked={locked} pending={pending}
+          <Connection key={connection.id} connection={connection} locked={locked} pending={pending} failureOf={failureOf}
             agentSupported={agentSupported} access={access} onFullAccess={setFullAccess} onRevoke={revoke} />
         ))}
         {!giving && !sent.length && !outbound.items.length && (
           <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">{shown ? 'No other Möbius can run commands here.' : outbound.status === 'failed' ? outbound.error?.message : 'Loading…'}</span></div>
         )}
       </div>
+      <ActionFailure place="page" message={orphaned} />
       {notice && <p className="settings-message" role="status">{notice}</p>}
     </section>
   )

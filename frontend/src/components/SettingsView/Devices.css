@@ -36,6 +36,12 @@
 .devices-block__line > :first-child { min-width: 0; }
 .devices-label { display: block; overflow: hidden; color: var(--text); font-size: 13px; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 
+/* A failure scrolled into view stops clear of the page's own header. */
+.devices-failure { scroll-margin: 80px 0 16px; }
+
+/* What failed on a row closed since, in line with the row's own text. */
+.devices-row__failure { padding: 0 16px 14px 62px; }
+
 /* Finished commands: one line each; Output opens its page under it. */
 .devices-history { display: grid; margin: 0; padding: 0; list-style: none; }
 .devices-history > li { display: grid; gap: 8px; padding: 8px 0; }

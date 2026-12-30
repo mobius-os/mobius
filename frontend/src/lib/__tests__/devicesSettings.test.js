@@ -1,7 +1,8 @@
 // Settings › Devices and Shared Möbius in Chromium, over made-up data
 // (devicesSettings.fixture.jsx): the owner's overview row and its badge,
 // a shared-browser guest who never sees or reads them, the deep links, the
-// lists polled only while their page is open, and a confirmed Stop.
+// lists polled only while their page is open, a confirmed Stop, and failures
+// shown in the row they are about.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedFixture } from './mountedFixture.mjs'
@@ -139,4 +140,112 @@ test('names keep their width beside two controls on a 412px phone', { skip }, as
   const instance = shared.locator('.settings-item', { has: page.locator('.settings-item__trail') }).first()
   await instance.waitFor()
   assert.ok(await under(instance), 'Shared with me')
+})
+
+/** Make one request answer 502 from now on, or none when `request` is null. */
+const refuse = (page, request) => page.evaluate(value => { window.__fixture.failing = value }, request)
+
+/** The one failure showing: inside `item` and wholly on screen, where the owner just tapped. */
+async function failedIn(page, item, text) {
+  const alert = page.getByRole('alert')
+  await alert.waitFor()
+  assert.equal(await alert.count(), 1)
+  assert.match(await alert.textContent(), text)
+  assert.equal(await item.getByRole('alert').count(), 1, 'the failure is in its own row')
+  const box = await alert.boundingBox()
+  assert.ok(box.y >= 0 && box.y + box.height <= page.viewportSize().height, `on screen, not at ${box.y}`)
+}
+
+test('a failed action says so in its own row, on screen', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  const confirmed = name => page.getByRole('alertdialog').getByRole('button', { name, exact: true }).click()
+
+  const rivera = row(page, 'Rivera’s Möbius')
+  await refuse(page, 'DELETE /connect/outbound/o_1')
+  await rivera.getByRole('button', { name: 'Revoke' }).click()
+  await confirmed('Revoke')
+  await failedIn(page, rivera, /Couldn’t confirm that access was revoked/)
+
+  // Another row's failure joins it: a Revoke that failed never disappears unseen.
+  const build = row(page, 'Build box')
+  await refuse(page, 'POST /connect/outbound/o_2/reconnect')
+  await build.getByRole('button', { name: 'Reconnect' }).click()
+  await build.getByRole('alert').getByText(/Couldn’t reconnect Build box/).waitFor()
+  await rivera.getByRole('alert').waitFor()
+
+  // The next action on a row replaces what it said, and one that works clears it.
+  await refuse(page, 'PATCH /connect/outbound/o_1')
+  await rivera.getByRole('switch').click()
+  await confirmed('Give full access')
+  await rivera.getByText('Couldn’t change full access.').waitFor()
+  assert.equal(await rivera.getByRole('alert').count(), 1)
+  await refuse(page, null)
+  await rivera.getByRole('button', { name: 'Revoke' }).click()
+  await confirmed('Revoke')
+  await rivera.getByRole('alert').waitFor({ state: 'detached' })
+})
+
+test("a device's failed action shows beside its button, and on its row once closed", { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  const device = page.locator('.devices-row', { hasText: 'Studio workstation' })
+  const toggle = device.locator('button.settings-item')
+  await refuse(page, 'POST /connect/hosts/h_0000000000000001/commands/c_build/cancel')
+  await toggle.click()
+  const commands = device.getByRole('button', { name: 'Commands', exact: true })
+  await commands.click()
+  await device.getByRole('button', { name: 'Stop', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Stop', exact: true }).click()
+  await failedIn(page, device, /Couldn’t stop this command/)
+  await commands.click()
+  await failedIn(page, device, /Couldn’t stop this command/)
+  await toggle.click()
+  await failedIn(page, device, /Couldn’t stop this command/)
+})
+
+test('a failed Revoke or answer on Shared Möbius shows in its own row', { skip }, async () => {
+  const page = await open({ settings: 'shared-mobius' }, PHONE)
+  const morgan = row(page, 'morgan-demo')
+  await refuse(page, 'DELETE /connect/browser-access/g_morgan_000000000000000001')
+  await morgan.getByRole('button', { name: 'Revoke' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke' }).click()
+  await failedIn(page, morgan, /Couldn’t confirm that access was revoked/)
+
+  const robin = row(page, 'Robin’s Möbius')
+  await refuse(page, 'POST /connect/browser-access/shared/respond')
+  await robin.getByRole('button', { name: 'Accept' }).click()
+  await robin.getByRole('alert').getByText('Couldn’t confirm your answer. Try again.').waitFor()
+})
+
+test('an offer whose answer was lost still explains itself once its row is gone', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  await refuse(page, 'POST /connect/offers/received/r_1/accept')
+  await row(page, '@jordan-demo’s Möbius').getByRole('button', { name: 'Accept' }).click()
+  await page.getByRole('alert').getByText(/Couldn’t confirm that @jordan-demo’s offer was accepted/).waitFor()
+  await page.evaluate(() => { window.__fixture.offers = { ...window.__fixture.offers, received: [] } })
+  await page.getByRole('heading', { name: 'Offered to you' }).waitFor({ state: 'detached' })
+  await page.getByRole('alert').getByText(/Check Devices you control before answering it again/).waitFor()
+})
+
+test('a pairing command that failed to load or lapsed can be asked for again', { skip }, async () => {
+  const page = await open({ settings: 'devices' }, PHONE)
+  const device = page.locator('.devices-row', { hasText: 'Office desktop' })
+  const read = 'GET /connect/hosts/h_0000000000000004/pairing'
+  await refuse(page, read)
+  await device.locator('button.settings-item').click()
+  await failedIn(page, device, /Couldn’t show the pairing command/)
+  // Another action on the device replaces that failure, never with a guess.
+  await refuse(page, 'DELETE /connect/hosts/h_0000000000000004')
+  await device.getByRole('button', { name: 'Remove' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Remove' }).click()
+  await failedIn(page, device, /Couldn’t remove this device/)
+  await device.getByText('Its pairing command didn’t load.').waitFor()
+
+  await refuse(page, null)
+  await page.evaluate(() => { window.__fixture.pairingSeconds = 2 })
+  await device.getByRole('button', { name: 'Try again' }).click()
+  await device.getByText('Run this on the device').waitFor()
+  await device.getByText('Its pairing command has expired.').waitFor()
+  await page.evaluate(() => { window.__fixture.pairingSeconds = 86400 })
+  await device.getByRole('button', { name: 'Try again' }).click()
+  await device.getByText('Run this on the device').waitFor()
 })

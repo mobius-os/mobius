@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { renderHook } from '../ChatView/hooks/__tests__/react-hook-shim.mjs'
 import useCommandTails, { TAIL_POLL_MS } from './useCommandTails.js'
 
-const OUTPUT = [{ seq: 1, text: 'building\n' }, { seq: 2, text: 'done\n' }]
+const OUTPUT = [{ seq: 0, text: 'building\n' }, { seq: 1, text: 'done\n' }]
 const running = [{ id: 'h1', active_commands: [{ id: 'c1' }] }]
 
 const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise(done => setImmediate(done)) }
@@ -21,8 +21,9 @@ function setup(t, { delivered = 1 } = {}) {
   globalThis.fetch = async url => {
     const after = Number(new URL(String(url), 'http://local').searchParams.get('after'))
     reads.push(after)
-    const chunks = OUTPUT.slice(0, available).filter(chunk => chunk.seq > after)
-    return new Response(JSON.stringify({ chunks, next: Math.max(after, available), has_more: false }), {
+    const chunks = OUTPUT.slice(0, available).filter(chunk => chunk.seq >= after)
+    // As the server answers: `next` is one past the last chunk, or `after` when there is none.
+    return new Response(JSON.stringify({ chunks, next: chunks.length ? chunks.at(-1).seq + 1 : after, has_more: false }), {
       status: 200, headers: { 'Content-Type': 'application/json' },
     })
   }

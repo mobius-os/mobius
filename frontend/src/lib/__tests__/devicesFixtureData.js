@@ -44,20 +44,20 @@ function hosts() {
   ]
 }
 
-function pairing(id, name) {
+function pairing(id, name, seconds = 86400) {
   return {
     id, name, pairing_code: 'demo-code',
-    expires_at: now() + 86400,
+    expires_at: now() + seconds,
     install_command: 'curl -fsSL https://demo.example.org/api/connect/i/demo-code | sh',
     windows_install_command: 'irm https://demo.example.org/api/connect/w/demo-code | iex',
   }
 }
 
 const output = {
-  c_build: { chunks: [{ seq: 1, text: 'vite v6.0.0 building for production...\ntransforming (812) src/main.jsx\n' }], next: 1, has_more: false, output_complete: false },
-  c_test: { chunks: [{ seq: 1, text: '........................................ [100%]\n412 passed in 38.2s\n' }], next: 1, has_more: false, output_complete: true },
-  c_df: { chunks: [{ seq: 1, text: 'Filesystem  Size  Used Avail Use% Mounted on\n/dev/nvme0n1p2  1.8T  1.1T  640G  64% /\n' }], next: 1, has_more: false, output_complete: true },
-  c_squeue: { chunks: [{ seq: 1, text: 'JOBID PARTITION NAME USER ST TIME NODES\n' }], next: 1, has_more: false, output_complete: true },
+  c_build: { chunks: [{ seq: 0, text: 'vite v6.0.0 building for production...\ntransforming (812) src/main.jsx\n' }], has_more: false, output_complete: false },
+  c_test: { chunks: [{ seq: 0, text: '........................................ [100%]\n412 passed in 38.2s\n' }], has_more: false, output_complete: true },
+  c_df: { chunks: [{ seq: 0, text: 'Filesystem  Size  Used Avail Use% Mounted on\n/dev/nvme0n1p2  1.8T  1.1T  640G  64% /\n' }], has_more: false, output_complete: true },
+  c_squeue: { chunks: [{ seq: 0, text: 'JOBID PARTITION NAME USER ST TIME NODES\n' }], has_more: false, output_complete: true },
 }
 
 const settingsAnswers = {
@@ -97,7 +97,13 @@ export function deviceFixture() { return {
       open_url: 'https://team.example.org/open', leave_url: 'https://team.example.org/leave' },
   ],
 
+  // A test sets this to a request ("DELETE /connect/outbound/o_1") that answers 502.
+  failing: null,
+  // How long a pairing command it hands out works.
+  pairingSeconds: 86400,
+
   answer(method, path, url, body) {
+    if (`${method} ${path}` === this.failing) return [502, {}]
     if (method === 'GET' && path === '/connect/hosts') return [200, { hosts: this.hosts }]
     if (method === 'POST' && path === '/connect/hosts') {
       const created = { ...pairing(`h_${Date.now().toString(16).padStart(16, '0').slice(-16)}`, body?.name || 'My machine') }
@@ -105,13 +111,15 @@ export function deviceFixture() { return {
       return [200, created]
     }
     let match = path.match(/^\/connect\/hosts\/([^/]+)\/pairing$/)
-    if (match) return [200, pairing(match[1], this.hosts.find(host => host.id === match[1])?.name || 'Machine')]
+    if (match) return [200, pairing(match[1], this.hosts.find(host => host.id === match[1])?.name || 'Machine', this.pairingSeconds)]
     match = path.match(/^\/connect\/hosts\/[^/]+\/commands\/([^/]+)\/output$/)
     if (match) {
       const view = output[match[1]]
       if (!view) return [404, { detail: 'No retained output.' }]
       const after = Number(url.searchParams.get('after') || 0)
-      return [200, { ...view, chunks: view.chunks.filter(chunk => chunk.seq > after) }]
+      // As the server answers: from `after` on, and `next` is one past the last chunk.
+      const chunks = view.chunks.filter(chunk => chunk.seq >= after)
+      return [200, { ...view, chunks, next: chunks.length ? chunks.at(-1).seq + 1 : after }]
     }
     if (method === 'GET' && path === '/connect/outbound') return [200, this.outbound]
     if (method === 'GET' && path === '/connect/offers') return [200, this.offers]

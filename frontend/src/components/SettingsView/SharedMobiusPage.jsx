@@ -18,7 +18,6 @@ export default function SharedMobiusPage({ active = true, onLinkAccount }) {
   const shared = useDeviceList('shared', { poll: active, interval: SHARED_MS })
   return (
     <>
-      {action.error && <p className="settings-message settings-message--error" role="alert">{action.error}</p>}
       {(grants.status === 'stale' || shared.status === 'stale') && <p className="settings-message" role="status">{STALE_NOTE}</p>}
       <PeopleWithAccess grants={grants} action={action} confirm={confirm} />
       <SharedWithMe shared={shared} action={action} onLinkAccount={onLinkAccount} />

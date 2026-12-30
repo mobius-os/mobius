@@ -7,6 +7,7 @@ import { Plus, Users } from '@openai/apps-sdk-ui/components/Icon'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { apiFetch } from '../../api/client.js'
 import { grantLine, offersFullAccess, shownGrants } from '../../lib/devices.js'
+import ActionFailure from './ActionFailure.jsx'
 import { serverRefusal } from './useKeyedActions.js'
 import '../ui/Switch.css'
 
@@ -21,12 +22,16 @@ function revokeFallback(grant) {
   return 'Couldn’t confirm that access was revoked. Check the list before trying again.'
 }
 
-function Invite({ locked, inviting, onInvite, onCancel }) {
+function Invite({ locked, inviting, failureOf, onInvite, onCancel }) {
   const [handle, setHandle] = useState('')
+  // Whom this form last tried to invite; an earlier failure is not its own.
+  const [tried, setTried] = useState(null)
   const recipient = handle.trim()
+  const failure = tried === recipient && failureOf(`invite:${recipient}`)
   return (
     <form className="settings-item settings-item--block devices-form" onSubmit={async event => {
       event.preventDefault()
+      setTried(recipient)
       if (await onInvite(recipient)) onCancel()
     }}>
       <div className="devices-form__line">
@@ -35,15 +40,16 @@ function Invite({ locked, inviting, onInvite, onCancel }) {
           <input className="settings-input" value={handle} maxLength={31} placeholder="your-friend" autoComplete="off" autoFocus
             autoCapitalize="none" spellCheck={false} disabled={locked} onChange={event => setHandle(event.target.value)} />
         </label>
-        <button type="button" className={BUTTON} onClick={onCancel}>Cancel</button>
+        <button type="button" className={BUTTON} onClick={onCancel} disabled={inviting(recipient)}>Cancel</button>
         <button type="submit" className="settings__btn settings__btn--sm" disabled={locked || !recipient}>{inviting(recipient) ? 'Inviting…' : 'Invite'}</button>
       </div>
+      <ActionFailure place="form" message={failure} />
       <p className="settings-field__hint">They can read what’s here and take powerful actions, including running commands on your devices. Invite only someone you trust.</p>
     </form>
   )
 }
 
-function Person({ grant, locked, pending, onFullAccess, onInviteAgain, onRevoke }) {
+function Person({ grant, locked, pending, failureOf, onFullAccess, onInviteAgain, onRevoke }) {
   const name = grant.kind === 'account' ? grant.recipient_handle || 'Account recipient' : grant.label
   const revoking = pending.includes(`revoke:${grant.id}`)
   return (
@@ -54,6 +60,7 @@ function Person({ grant, locked, pending, onFullAccess, onInviteAgain, onRevoke 
         <span className="settings-item__sub settings-item__sub--wrap">{grantLine(grant)}</span>
         {grant.stop_pending && <span className="settings-item__sub settings-item__sub--wrap devices-block__text--warning" role="status">Access revoked. Some of their work is still stopping.</span>}
         {grant.directory_cleanup_pending && <span className="settings-item__sub settings-item__sub--wrap devices-block__text--warning" role="status">Access revoked. The listing may still show in their account until the directory removes it, but it can’t let them in.</span>}
+        <ActionFailure place="row" message={failureOf(`revoke:${grant.id}`, `full:${grant.id}`, `invite:${grant.recipient_handle}`)} />
       </span>
       {grant.status === 'revoked' ? (
         <button type="button" className={BUTTON} onClick={() => onRevoke(grant, false)} disabled={locked}>
@@ -84,7 +91,7 @@ function Person({ grant, locked, pending, onFullAccess, onInviteAgain, onRevoke 
 
 export default function PeopleWithAccess({ grants, action, confirm }) {
   const [inviting, setInviting] = useState(false)
-  const { run, pending } = action
+  const { run, pending, failureOf } = action
   const hasList = grants.status === 'ready' || grants.status === 'stale'
   const locked = grants.status !== 'ready' || pending.length > 0
   const shown = shownGrants(grants.items)
@@ -152,9 +159,9 @@ export default function PeopleWithAccess({ grants, action, confirm }) {
         )}
       </div>
       <div className="settings-list">
-        {inviting && <Invite locked={locked} inviting={recipient => pending.includes(`invite:${recipient}`)} onInvite={invite} onCancel={() => setInviting(false)} />}
+        {inviting && <Invite locked={locked} inviting={recipient => pending.includes(`invite:${recipient}`)} failureOf={failureOf} onInvite={invite} onCancel={() => setInviting(false)} />}
         {shown.map(grant => (
-          <Person key={grant.id} grant={grant} locked={locked} pending={pending}
+          <Person key={grant.id} grant={grant} locked={locked} pending={pending} failureOf={failureOf}
             onFullAccess={setFullAccess} onInviteAgain={invite} onRevoke={revoke} />
         ))}
         {!inviting && !shown.length && (

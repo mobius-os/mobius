@@ -7,6 +7,7 @@ import useAccessOffers from './useAccessOffers.js'
 import useCommandTails from './useCommandTails.js'
 import useKeyedActions from './useKeyedActions.js'
 import usePaneConfirm from './usePaneConfirm.jsx'
+import ActionFailure from './ActionFailure.jsx'
 import DevicesGroup from './DevicesGroup.jsx'
 import OutboundAccess from './OutboundAccess.jsx'
 import ReceivedOffers from './ReceivedOffers.jsx'
@@ -29,13 +30,17 @@ export default function DevicesPage({ active = true, onOpenSharedMobius }) {
   const offers = useDeviceList('offers', { poll: active })
   const access = useAccessOffers({ outbound, offers, hosts, action, setNotice })
   const tails = useCommandTails(hosts.items, { follow: active && hosts.status === 'ready' })
+  const received = offers.data?.received || []
+  // An answer that may not have arrived can leave no row to explain it in;
+  // offers are the first thing on the page, so its place is here.
+  const orphaned = action.failureWithoutRow('accept', received) || action.failureWithoutRow('decline', received)
   const stale = [hosts, outbound, offers].some(list => list.status === 'stale')
   return (
     <>
-      {action.error && <p className="settings-message settings-message--error" role="alert">{action.error}</p>}
+      <ActionFailure place="page" message={orphaned} />
       {stale && <p className="settings-message" role="status">{STALE_NOTE}</p>}
-      <ReceivedOffers offers={offers.data?.received || []} locked={offers.status !== 'ready' || access.settling}
-        pending={action.pending} onAccept={access.accept} onDecline={access.decline} />
+      <ReceivedOffers offers={received} locked={offers.status !== 'ready' || access.settling}
+        action={action} onAccept={access.accept} onDecline={access.decline} />
       <DevicesGroup hosts={hosts} tails={tails} action={action} confirm={confirm} />
       <OutboundAccess outbound={outbound} offers={offers} access={access} action={action} confirm={confirm} notice={notice} onOpenSharedMobius={onOpenSharedMobius} />
       {dialog}

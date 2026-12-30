@@ -6,13 +6,14 @@
 import { Globe } from '@openai/apps-sdk-ui/components/Icon'
 import { apiFetch } from '../../api/client.js'
 import { addressHost } from '../../lib/devices.js'
+import ActionFailure from './ActionFailure.jsx'
 import { serverRefusal } from './useKeyedActions.js'
 
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 const sameShare = (a, b) => a?.grant_id === b.grant_id && a?.origin === b.origin
 
 export default function SharedWithMe({ shared, action, onLinkAccount }) {
-  const { run, pending } = action
+  const { run, pending, failureOf } = action
   const unlinked = shared.error?.code === 'account_unlinked'
   const ready = shared.status === 'ready'
   const locked = !ready || pending.length > 0
@@ -56,6 +57,7 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
               <span className="settings-item__body">
                 <span className="settings-item__title" title={instance.name}>{instance.name}</span>
                 <span className="settings-item__sub settings-item__sub--wrap">{invited ? 'Invitation from' : 'Shared by'} {instance.owner_handle} · {addressHost(instance.origin)}</span>
+                <ActionFailure place="row" message={failureOf(`respond:${instance.grant_id}`)} />
               </span>
               <span className="settings-item__trail">
                 {invited && instance.unread && <button type="button" className={BUTTON} disabled={locked} onClick={() => respond(instance, 'later')}>Not now</button>}

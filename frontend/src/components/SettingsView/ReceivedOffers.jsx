@@ -2,8 +2,10 @@
    Möbius control theirs. Accepting adds it to Devices you control. Shown only while
    an offer is waiting. */
 import { Desktop } from '@openai/apps-sdk-ui/components/Icon'
+import ActionFailure from './ActionFailure.jsx'
 
-export default function ReceivedOffers({ offers, locked, pending, onAccept, onDecline }) {
+export default function ReceivedOffers({ offers, locked, action, onAccept, onDecline }) {
+  const { pending, failureOf } = action
   if (!offers.length) return null
   return (
     <section className="settings-group" aria-labelledby="devices-offers-title">
@@ -27,6 +29,7 @@ export default function ReceivedOffers({ offers, locked, pending, onAccept, onDe
                   {expired ? 'This offer expired. Ask them to send a new one.'
                     : `Lets this Möbius run commands there${offer.agent ? ', with full access' : ''}.`}
                 </span>
+                <ActionFailure place="row" message={failureOf(`accept:${offer.id}`, `decline:${offer.id}`)} />
               </span>
               <span className="settings-item__trail">
                 <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => onDecline(offer)} disabled={locked || answering}>

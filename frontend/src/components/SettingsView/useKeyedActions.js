@@ -1,7 +1,9 @@
-/* Owner actions on Settings › Devices and Shared Möbius, run by key: one key
-   cannot run twice at once, and a failure shows the server's reason or, when
-   there is none (a lost connection, a 5xx), the caller's fallback. `run`
-   resolves to whether the action succeeded. */
+/* Owner actions on Settings › Devices and Shared Möbius, run by key
+   (`verb:id`, or a form's own name): one key cannot run twice at once, and a
+   failure keeps the server's reason or, when there is none (a lost
+   connection, a 5xx), the caller's fallback. Failures stay apart by key, so
+   each shows in the row it is about, where the owner just tapped, until the
+   next action on that row. `run` resolves to whether the action succeeded. */
 import { useCallback, useRef, useState } from 'react'
 
 /** An answer that came from this Möbius: its words are shown as they are. */
@@ -20,9 +22,11 @@ export async function serverRefusal(response) {
   return Object.assign(new ServerRefusal(message), { status: response.status, code: body?.code || detail?.code || null })
 }
 
+const targetOf = key => key.slice(key.indexOf(':') + 1)
+
 export default function useKeyedActions({ onStart } = {}) {
   const [pending, setPending] = useState([])
-  const [error, setError] = useState(null)
+  const [failures, setFailures] = useState({})
   const running = useRef(new Set())
   const started = useRef(onStart)
   started.current = onStart
@@ -32,12 +36,12 @@ export default function useKeyedActions({ onStart } = {}) {
     running.current.add(key)
     started.current?.(key)
     setPending([...running.current])
-    setError(null)
+    setFailures(current => Object.fromEntries(Object.entries(current).filter(([failed]) => targetOf(failed) !== targetOf(key))))
     try {
       await task()
       return true
     } catch (cause) {
-      setError(failureMessage(cause, fallback))
+      setFailures(current => ({ ...current, [key]: failureMessage(cause, fallback) }))
       return false
     } finally {
       running.current.delete(key)
@@ -45,6 +49,10 @@ export default function useKeyedActions({ onStart } = {}) {
     }
   }, [])
 
-  const clearError = useCallback(() => setError(null), [])
-  return { pending, error, run, clearError, isPending: key => pending.includes(key) }
+  /** What went wrong with the first of `keys` that failed, or null. */
+  const failureOf = (...keys) => failures[keys.find(key => failures[key])] || null
+  /** The failure of a `verb` whose row a later list read removed, or null. */
+  const failureWithoutRow = (verb, rows) => failureOf(...Object.keys(failures)
+    .filter(key => key.startsWith(`${verb}:`) && !rows.some(row => row.id === targetOf(key))))
+  return { pending, run, failureOf, failureWithoutRow }
 }

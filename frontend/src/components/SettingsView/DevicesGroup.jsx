@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { Plus } from '@openai/apps-sdk-ui/components/Icon'
 import { apiFetch } from '../../api/client.js'
 import { commandPath, pairingExpired, removalOf } from '../../lib/devices.js'
+import ActionFailure from './ActionFailure.jsx'
 import DeviceRow from './DeviceRow.jsx'
 import { failureMessage, serverRefusal } from './useKeyedActions.js'
 
@@ -11,10 +12,12 @@ const DEFAULT_NAME = 'My device'
 const BUTTON = 'settings__btn settings__btn--outline settings__btn--sm'
 const json = body => ({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
-function AddDevice({ adding, locked, onAdd, onCancel }) {
+function AddDevice({ adding, locked, failure, onAdd, onCancel }) {
   const [name, setName] = useState(DEFAULT_NAME)
+  // An earlier form's failure is not this one's.
+  const [tried, setTried] = useState(false)
   return (
-    <form className="settings-item settings-item--block devices-form" onSubmit={event => { event.preventDefault(); onAdd(name.trim() || DEFAULT_NAME) }}>
+    <form className="settings-item settings-item--block devices-form" onSubmit={event => { event.preventDefault(); setTried(true); onAdd(name.trim() || DEFAULT_NAME) }}>
       <div className="devices-form__line">
         <label className="settings-field">
           <span className="settings-field__label">Name</span>
@@ -23,6 +26,7 @@ function AddDevice({ adding, locked, onAdd, onCancel }) {
         <button type="button" className={BUTTON} onClick={onCancel} disabled={adding}>Cancel</button>
         <button type="submit" className="settings__btn settings__btn--sm" disabled={adding || locked}>{adding ? 'Adding…' : 'Continue'}</button>
       </div>
+      <ActionFailure place="form" message={tried && failure} />
     </form>
   )
 }
@@ -35,7 +39,7 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
   // The latest runner update result per device: { [id]: result }.
   const [updates, setUpdates] = useState({})
   const locked = hosts.status !== 'ready'
-  const { run, pending } = action
+  const { run, pending, failureOf } = action
 
   const showPairing = (id, replace = false) => run(`pairing:${id}`, async () => {
     const response = await apiFetch(`/connect/hosts/${id}/pairing`, replace ? { method: 'POST' } : {})
@@ -143,14 +147,14 @@ export default function DevicesGroup({ hosts, tails, action, confirm }) {
       </div>
       {hosts.data ? (
         <div className="settings-list">
-          {adding && <AddDevice adding={pending.includes('add-device')} locked={locked} onAdd={add} onCancel={() => setAdding(false)} />}
+          {adding && <AddDevice adding={pending.includes('add-device')} locked={locked} failure={failureOf('add-device')} onAdd={add} onCancel={() => setAdding(false)} />}
           {hosts.items.map(host => (
             <DeviceRow key={host.id} host={host} expanded={expandedId === host.id}
               onToggle={() => setExpandedId(current => current === host.id ? null : host.id)}
-              tails={tails} pairing={pairingExpired(pairings[host.id]) ? null : pairings[host.id] || null} locked={locked} pending={pending}
+              tails={tails} pairing={pairings[host.id] || null} locked={locked} pending={pending} failureOf={failureOf}
               updateResult={updates[host.id] || null}
               onStop={command => stop(host, command)} onUpdate={() => update(host)} onRemove={() => remove(host)}
-              onRename={name => rename(host, name)} onReplacePairing={() => showPairing(host.id, true)} />
+              onRename={name => rename(host, name)} onShowPairing={() => showPairing(host.id)} onReplacePairing={() => showPairing(host.id, true)} />
           ))}
           {!adding && !hosts.items.length && (
             <div className="settings-item"><span className="settings-item__sub settings-item__sub--wrap">No devices yet. Add one to let agents work on it.</span></div>
