@@ -288,6 +288,8 @@ test('the chat menu names the Möbius credits left, and only an unread balance i
   assert.match(held.ariaLabel, /^Chat options\. 7,400 credits · /)
   assert.match(menu({ state: 'unavailable', windows: [], credit_balance: null }).ariaLabel, /Möbius usage: unknown/)
 
+  // Another provider's credits stay on its own page.
+  assert.equal(rowUsage({ state: 'ready', windows: [], credit_balance: '12.6 credits' }, new Date(), 'codex'), null)
   // An old reading says so, here and on the Settings row.
   const old = { state: 'ready', stale: true, windows: [], credit_balance: '7400 credits' }
   assert.equal(menu(old).providerUsage.allowanceSummary, '7,400 credits · last available')

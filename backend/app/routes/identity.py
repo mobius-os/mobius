@@ -302,18 +302,23 @@ def _agent_contract(payload: object) -> dict:
 
 
 def _agent_credits(payload: object) -> dict | None:
-  """The one credit balance the model gateway reports, or None.
+  """The one credit balance the model gateway reports.
 
-  A gateway that cannot write amounts in credits sends none; an unreadable
-  block is treated the same way, because the models and prices beside it are
-  still right. Amounts are micro-credits: ``model_only_micro`` pays for
+  None when the gateway does not count in credits: an older one, or one whose
+  models credits do not pay for. A balance that could not be read is
+  ``{"unreadable": True}`` instead, so no screen takes it for an empty one. Amounts are micro-credits: ``model_only_micro`` pays for
   models only (the trial), ``bought_micro`` is what the credits service keeps
   (None while that service cannot be read), and ``bought_unusable`` says that
   none of those can pay for models now.
   """
-  source = payload.get("credits") if isinstance(payload, dict) else None
-  if not isinstance(source, dict):
+  unreadable = {"unreadable": True}
+  if not isinstance(payload, dict):
+    return unreadable
+  source = payload.get("credits")
+  if source is None:
     return None
+  if not isinstance(source, dict):
+    return unreadable
 
   def amount(name: str) -> int | None:
     value = source.get(name)
@@ -324,13 +329,13 @@ def _agent_credits(payload: object) -> dict | None:
   try:
     usd_per_credit = float(source.get("usd_per_credit"))
   except (TypeError, ValueError):
-    return None
+    return unreadable
   model_only, owed = amount("model_only_micro"), amount("owed_micro")
   if (
     not math.isfinite(usd_per_credit) or usd_per_credit <= 0
     or model_only is None or owed is None
   ):
-    return None
+    return unreadable
   expires_at = source.get("model_only_expires_at")
   return {
     "usd_per_credit": usd_per_credit,

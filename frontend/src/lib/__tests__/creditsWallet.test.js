@@ -1,6 +1,6 @@
 /* The Credits page for a paired Möbius: the wallet apps spend from, and its history. */
 
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -14,6 +14,13 @@ import {
   activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
   earningsMoney, gatherModelUse, keepQuestion, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsActivity, showsCreditsRow, termsFor,
 } from '../creditsWallet.js'
+import { HOOK_SHIM, shimHooksFor } from './componentHooksHarness.mjs'
+import { createSsrRenderServer } from './ssrRenderServer.mjs'
+
+const vite = await createSsrRenderServer({ plugins: [shimHooksFor({ '/components/SettingsView/useWallet.js': {} })] })
+const { useWallet } = await vite.ssrLoadModule('/src/components/SettingsView/useWallet.js')
+const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
+after(() => vite.close())
 
 const SUMMARY = {
   mode: 'customer',
@@ -691,6 +698,10 @@ test('the one balance adds free credits only to Möbius’s own wallet, and need
   assert.equal(freeCreditsNote(creditBalance(SUMMARY, FREE), 'en-GB'),
     'Includes 2,400 free credits for Möbius models, until 12 January.')
   assert.equal(freeCreditsNote(creditBalance(SUMMARY, null)), '')
+  // What the gateway did not answer is said, not left out.
+  const unread = creditBalance(SUMMARY, { unreadable: true })
+  assert.equal(unread.micro, 2_250_000)
+  assert.match(freeCreditsNote(unread), /could not be read just now/)
 })
 
 test('credits just bought count as soon as the wallet has them', () => {
@@ -739,4 +750,62 @@ test('a day of model use is one line, where the latest of it was', () => {
   // Credits moved by hand to models, the older way, stay their own line.
   const moved = { id: 'm', kind: 'model_funding', description: 'Moved to model balance', amount_micro: -5 }
   assert.deepEqual(gatherModelUse([moved, moved]), [moved, moved])
+})
+
+test('credits added by a purchase or from earnings refresh the models, and the notice waits for the balance', async t => {
+  const settled = async () => { for (let i = 0; i < 80; i += 1) await Promise.resolve() }
+  const answer = body => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  let holdSummary = null
+  let available = 2_250_000
+  const saved = Object.fromEntries(['window', 'document', 'fetch'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  const popup = { opener: {}, closed: false, location: {}, document: { body: {} }, close() { this.closed = true } }
+  globalThis.window = Object.assign(new EventTarget(), { open: () => popup })
+  globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+  globalThis.fetch = async url => {
+    const path = String(url).replace(/^.*\/api\/identity\/credits/, '')
+    if (path === '') {
+      await holdSummary
+      return answer({ ...SUMMARY, pairing: 'p', balance: { ...SUMMARY.balance, available_micro: available } })
+    }
+    if (path === '/purchase-terms') return answer({ ...TERMS, pairing: 'p' })
+    if (path === '/topup') return answer({ checkout_url: 'https://checkout.stripe.com/c/pay/cs_1', topup_id: 't1' })
+    if (path === '/topups/t1') return answer({ status: 'paid' })
+    return answer(path === '/v2/payouts/convert' ? { status: 'done', amount: '1.00' } : { transactions: [] })
+  }
+  const queryClient = new QueryClient()
+  const reread = []
+  queryClient.invalidateQueries = async ({ queryKey }) => { reread.push(queryKey.join('/')) }
+  const models = () => reread.filter(key => key === 'auth/providers/status' || key === 'settings/provider-usage/mobius')
+  const hook = renderHook(useWallet, { queryClient, active: true })
+  t.after(() => {
+    hook.unmount()
+    for (const [key, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  })
+  for (let i = 0; i < 5; i += 1) await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(models(), [])
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 5_000 })
+  let release
+  const purchase = hook.result.current.buy({ amountCents: 500, waiverAccepted: true })
+  await settled()
+  holdSummary = new Promise(resolve => { release = resolve })
+  available = 7_250_000
+  popup.closed = true
+  t.mock.timers.tick(800)
+  await settled()
+  assert.equal(models().length, 2)
+  assert.equal(hook.result.current.notice, 'checking')
+  release()
+  await purchase
+  assert.equal(hook.result.current.notice, 'paid')
+  // Newer than what the gateway said before the purchase.
+  const { summary } = hook.result.current
+  assert.equal(creditBalance(summary, currentCredits(FREE, 5_000, summary)).micro, 9_650_000)
+
+  reread.length = 0
+  await hook.result.current.keepAsCredits({ pairing: 'p', amount_micro: 1_000_000 })
+  assert.equal(models().length, 2)
 })

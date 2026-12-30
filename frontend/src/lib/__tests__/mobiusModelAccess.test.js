@@ -148,6 +148,10 @@ test('models show the one credit balance and their prices in credits, never doll
   assert.doesNotMatch(elsewhere, />Add credits</)
   assert.doesNotMatch(held + spent, /\$/)
 
+  // The wallet, read after the gateway, already has what was just bought.
+  const wallet = { mode: 'customer', payouts_url: 'https://www.mobius.you/payouts', balance: { available_micro: 15_000_000 }, read_at: Date.now() + 60_000 }
+  assert.match(page({ credits: bought }, { creditsSummary: wallet }), />15,000 credits</)
+
   // Bought credits that cannot be spent, as during a dispute, are never offered for models.
   const stuck = page({ credits: { ...bought, bought_unusable: true } }, { onOpenCredits: () => {} })
   assert.match(stuck, />0 credits</)
@@ -157,6 +161,17 @@ test('models show the one credit balance and their prices in credits, never doll
   const freeLeft = page({ credits: { ...credits, bought_unusable: true } })
   assert.match(freeLeft, />2,400 credits</)
   assert.match(freeLeft, /Includes 2,400 free credits for Möbius models\. 5,000 credits you bought can’t be spent right now\./)
+})
+
+test('a balance that could not be read is never shown as used up', () => {
+  const html = render([
+    [mobiusAccountQueries.identity.key, linked],
+    [mobiusAccountQueries.agent.key, { ...available, trial: { state: 'expired' }, balance: { available_units: 0 }, credits: { unreadable: true } }],
+    [['auth', 'providers', 'status'], { mobius: { available: true } }],
+  ], { onOpenCredits: () => {} })
+  assert.match(html, /Your balance could not be read just now\./)
+  assert.match(html, />Try again<\/button>/)
+  assert.doesNotMatch(html, /run out|Out of credits|used all|\$0/)
 })
 
 test('the picker switch shows provider status, so a change made elsewhere shows here too', () => {

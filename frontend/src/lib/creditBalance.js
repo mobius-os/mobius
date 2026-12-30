@@ -38,8 +38,8 @@ export function currentCredits(credits, readAt, summary) {
 }
 
 /**
- * `{ micro, freeMicro, freeUntil, unusableMicro }`, or null while no part can
- * be read. `micro` leaves out `unusableMicro`: bought credits that cannot be
+ * `{ micro, freeMicro, freeUntil, unusableMicro, freeUnread }`, or null while
+ * no part can be read. `micro` leaves out `unusableMicro`: bought credits that cannot be
  * spent now, such as while a payment is disputed. Nothing is added to a wallet
  * kept elsewhere.
  */
@@ -53,6 +53,7 @@ export function creditBalance(summary, credits = null) {
   return {
     micro: Math.max(0, bought - unusableMicro + freeMicro - (models?.owed_micro || 0)),
     unusableMicro,
+    freeUnread: Boolean(models?.unreadable),
     freeMicro,
     freeUntil: freeMicro > 0 ? models.model_only_expires_at : null,
   }
@@ -63,8 +64,9 @@ export function unusableCreditsNote(balance) {
   return balance?.unusableMicro > 0 ? `${creditsText(balance.unusableMicro)} you bought can’t be spent right now.` : ''
 }
 
-/** "Includes 2,400 free credits for Möbius models, until 12 January.", or ''. */
+/** "Includes 2,400 free credits for Möbius models, until 12 January.", that they could not be read, or ''. */
 export function freeCreditsNote(balance, locale = undefined) {
+  if (balance?.freeUnread) return 'Any free credits for Möbius models could not be read just now.'
   if (!(balance?.freeMicro > 0)) return ''
   const until = new Date(balance.freeUntil || '')
   const date = Number.isNaN(until.getTime())

@@ -1049,6 +1049,7 @@ export default function SettingsView({
           ) : null}
           access={!ownerAccountProvider ? null : showOwnerAccounts ? (
             <MobiusModelAccess
+              creditsSummary={wallet.summary || wallet.previous}
               onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
               onOpenCredits={canBuyCredits() && addsModelCredits(wallet.summary || wallet.previous) ? () => openDetailPage(CREDITS_PAGE) : null}
             />

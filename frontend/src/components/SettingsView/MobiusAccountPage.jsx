@@ -47,7 +47,7 @@ import {
 } from '../../lib/mobiusAccount.js'
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { creditsFigure, creditsText } from '../../lib/creditsMoney.js'
-import { balanceGlance, creditBalance, freeCreditsNote, rateMicro, unusableCreditsNote } from '../../lib/creditBalance.js'
+import { balanceGlance, creditBalance, currentCredits, freeCreditsNote, rateMicro, unusableCreditsNote } from '../../lib/creditBalance.js'
 import { showsCreditsRow } from '../../lib/creditsWallet.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
@@ -457,7 +457,7 @@ function ModelVisibilityRow() {
 }
 
 /* `account` is 'loading', 'signed_out', 'outage' (signed in, account service unreachable) or 'ready'. */
-function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) {
+function ModelAccessSection({ account, creditsSummary = null, onSignIn = null, onOpenCredits = null }) {
   const queryClient = useQueryClient()
   const agent = mobiusAccountQueries.agent.useQuery({ enabled: account === 'ready' })
   const [confirming, setConfirming] = useState(false)
@@ -528,7 +528,8 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
       )
   } else {
     const trialReady = access.trial.state === 'ready'
-    const { credits } = access
+    const unread = Boolean(access.credits?.unreadable)
+    const credits = unread ? null : currentCredits(access.credits, agent.dataUpdatedAt, creditsSummary)
     // Without a credits answer (an older gateway) amounts stay in dollars, and
     // credits people buy do not pay for models.
     const addCredits = credits ? onOpenCredits : null
@@ -537,13 +538,25 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
     const available = credits ? balance && creditsText(balance.micro) : formatCredit(access.balance.available_units)
     // Credits bought before the trial is started pay for models all the same,
     // so they are shown beside the offer.
-    const showsBalance = !trialReady || balance?.micro > 0 || Boolean(unusable)
+    const showsBalance = !unread && (!trialReady || balance?.micro > 0 || Boolean(unusable))
     const empty = credits ? balance?.micro === 0 && !unusable : access.balance.available_units <= 0
     const trialAmount = credits ? `${creditsFigure(rateMicro(TRIAL_USD, credits.usd_per_credit))} free credits` : `$${TRIAL_USD}`
     // A Möbius that sells none itself (self-hosted, unpaired) still has a next step.
     const creditsHint = !addCredits && canBuyCredits() ? ' You can buy more from a Möbius started on mobius.you.' : ''
     const rate = price => (credits ? creditsFigure(rateMicro(price, credits.usd_per_credit)) : formatTokenRate(price))
     accessRows = <>
+      {unread && (
+        <div className="settings-item">
+          <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
+          <span className="settings-item__body">
+            <span className="settings-item__title">Credits</span>
+            <span className="settings-item__sub settings-item__sub--wrap">Your balance could not be read just now. Try again in a moment.</span>
+          </span>
+          <span className="settings-item__trail">
+            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={agent.isFetching} onClick={() => agent.refetch()}>Try again</button>
+          </span>
+        </div>
+      )}
       {showsBalance && (
         <div className="settings-item">
           <span className="settings-item__icon"><Sparkle width={18} height={18} aria-hidden="true" /></span>
@@ -636,7 +649,7 @@ function ModelAccessSection({ account, onSignIn = null, onOpenCredits = null }) 
  * Möbius provider page. `onSignIn` opens the account page when the owner is
  * signed out; `onOpenCredits` the Credits page, where credits are on sale.
  */
-export function MobiusModelAccess({ onSignIn = null, onOpenCredits = null }) {
+export function MobiusModelAccess({ creditsSummary = null, onSignIn = null, onOpenCredits = null }) {
   const identityQuery = mobiusAccountQueries.identity.useQuery()
   const identity = identityQuery.data
   const mode = identity?.account_mode
@@ -645,7 +658,7 @@ export function MobiusModelAccess({ onSignIn = null, onOpenCredits = null }) {
   const account = !identity
     ? identityQuery.isPending ? 'loading' : 'outage'
     : mode === 'signed_out' ? 'signed_out' : identity.account_unavailable ? 'outage' : 'ready'
-  return <ModelAccessSection account={account} onSignIn={onSignIn} onOpenCredits={onOpenCredits} />
+  return <ModelAccessSection account={account} creditsSummary={creditsSummary} onSignIn={onSignIn} onOpenCredits={onOpenCredits} />
 }
 
 /* The account page points to its own Credits page, with the balance on the row. */

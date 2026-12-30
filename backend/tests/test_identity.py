@@ -396,8 +396,12 @@ def test_linked_agent_access_and_trial_activation_are_proxied_without_credential
 
   assert status.status_code == activation.status_code == 200
   # Models and prices still show while the credit balance cannot be read.
+  # Those answers went to an app without the credits grant, which gets none.
   answer = {"agent_access": "available", **remote, "credits": None}
   assert status.json() == activation.json() == answer
+  assert client.get("/api/identity/agent", headers=auth).json() == {
+    **answer, "credits": {"unreadable": True},
+  }
   assert seen[0][0:2] == (
     "GET", "https://www.mobius.you/api/account/v1/agent",
   )
@@ -482,14 +486,16 @@ def test_agent_credits_keeps_only_a_readable_balance():
   assert _agent_credits({"credits": credits, "balance": held})["bought_unusable"] is True
   # The credits service was unreachable: the rest still stands.
   assert _agent_credits({"credits": {**credits, "bought_micro": None}})["bought_micro"] is None
+  # This gateway does not count in credits.
+  assert _agent_credits({"balance": {}}) is _agent_credits({"credits": None}) is None
   for unreadable in (
-    None, [], {"balance": {}}, {"credits": None},
+    None, [], {"credits": "5"},
     {"credits": {**credits, "usd_per_credit": "0"}},
     {"credits": {**credits, "usd_per_credit": "nan"}},
     {"credits": {**credits, "model_only_micro": -1}},
     {"credits": {**credits, "owed_micro": "3"}},
   ):
-    assert _agent_credits(unreadable) is None
+    assert _agent_credits(unreadable) == {"unreadable": True}
 
 
 @pytest.mark.asyncio

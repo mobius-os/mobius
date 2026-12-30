@@ -1719,8 +1719,8 @@ An app can charge for one of its actions. The creator publishes the price
 once from their own Möbius with
 `PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`. Amounts are
 millionths of the paired ledger's currency, and 1,000 of them show as one
-credit: 1,000,000 micro is $1, or 1,000 credits. Another owner's copy pays for each call from its **own
-service**, never its frame. Its manifest lists every `"<seller>/<app>"` it pays
+credit, so 1,000,000 micro is 1,000 credits: $1 where the ledger is in dollars.
+Another owner's copy pays for each call from its **own service**, never its frame. Its manifest lists every `"<seller>/<app>"` it pays
 for, which the owner sees at install, and a charge to anything else is refused
 with `seller_not_allowed`: `"permissions": { "spend_credits": ["ana/prompts"] }`.
 

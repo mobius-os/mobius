@@ -306,8 +306,8 @@ export function parseAgentAccess(value) {
     balance: { available_units: balance.available_units },
     trial: { state: trial.state },
     retention: { notice: retention.notice },
-    // This Möbius's own server checks it (routes/identity.py); null while the
-    // balance cannot be read, or from a gateway that still counts in dollars.
+    // This Möbius's own server checks it (routes/identity.py): null from a
+    // gateway that still counts in dollars, `unreadable` when it did not answer.
     credits: isObject(value.credits) ? value.credits : null,
   }
 }

@@ -227,9 +227,9 @@ function allowanceForKind(provider, snapshot, kind, now) {
   }
 }
 
-// One balance to spend, not an allowance that fills: a figure and no gauge.
+// Möbius credits are one balance to spend, not an allowance that fills: a figure and no gauge.
 function balanceOnly(provider, snapshot) {
-  if (snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows) || snapshot.windows.length) return ''
+  if (provider !== 'mobius' || snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows) || snapshot.windows.length) return ''
   return formatCreditBalance(snapshot.credit_balance, provider)
 }
 
@@ -238,7 +238,7 @@ function balanceOnly(provider, snapshot) {
  * while unknown, and absent for a balance, which has no full to measure against.
  */
 export function providerAllowance(provider, snapshot, now = new Date()) {
-  const balance = provider === 'mobius' && balanceOnly(provider, snapshot)
+  const balance = balanceOnly(provider, snapshot)
   if (balance) return { kind: 'credits', label: balance, expiresAt: null, ...(snapshot.stale === true ? { stale: true } : {}) }
   return allowanceForKind(provider, snapshot, gaugeKind(provider, snapshot), now)
 }
