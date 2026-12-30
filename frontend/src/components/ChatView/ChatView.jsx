@@ -803,6 +803,8 @@ export default function ChatView({
     activeAssistantMessageIdRef.current = next
     setActiveAssistantMessageIdState(next)
   }, [])
+  // Dictation starts below; the draft tells it about every text the box gets.
+  const dictationRef = useRef(null)
   const {
     input,
     inputValueRef,
@@ -828,7 +830,7 @@ export default function ChatView({
     restoreDurableDraft,
     setDraftAside,
     takeDraftBack,
-  } = useComposerDraftState({ chatId, hidden, inputRef })
+  } = useComposerDraftState({ chatId, hidden, inputRef, dictationRef })
   const appendToComposer = useCallback((text) => {
     const current = inputValueRef.current || ''
     handleComposerInputChange(current.trim() ? `${current.trimEnd()}\n${text}` : text)
@@ -2841,11 +2843,13 @@ export default function ChatView({
     listeningRef,
     stopVoice,
     toggleVoice,
-    acceptManualEdit,
+    acceptEdit,
   } = useVoiceInput({
     onTranscript: handleComposerInputChange,
     inputRef,
   })
+
+  dictationRef.current = acceptEdit
 
   // Ref mirror of stopVoice (peer of onMessageStartRef /
   // onFirstMessageRef above). useVoiceInput may not memoize its
@@ -8111,7 +8115,6 @@ export default function ChatView({
           stopReady={liveControls.stop}
           listening={listening}
           listeningRef={listeningRef}
-          onManualVoiceEdit={acceptManualEdit}
           onToggleVoice={toggleVoice}
           onStop={() => { if (liveControls.stop) stopComposerWork() }}
           onSendQueue={sendHeldQueue}
