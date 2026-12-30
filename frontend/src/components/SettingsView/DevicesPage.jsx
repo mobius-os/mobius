@@ -23,17 +23,23 @@ export default function DevicesPage({ active = true, onOpenSharedMobius }) {
   const [notice, setNotice] = useState(null)
   // Any next action supersedes the last action's note.
   const clearNotice = useCallback(() => setNotice(null), [])
-  const action = useKeyedActions({ onStart: clearNotice })
   const [confirm, dialog] = usePaneConfirm()
   const hosts = useDeviceList('hosts', { poll: active, interval: hostsInterval })
   const outbound = useDeviceList('outbound', { poll: active })
   const offers = useDeviceList('offers', { poll: active })
+  const received = offers.data?.received || []
+  const sent = offers.data?.sent || []
+  // An answer that may not have arrived can take its offer's row away.
+  const gone = key => {
+    const [verb, id] = key.split(':')
+    const rows = { accept: received, decline: received, withdraw: sent }[verb]
+    return !!rows && !rows.some(offer => offer.id === id)
+  }
+  const action = useKeyedActions({ onStart: clearNotice, gone })
   const access = useAccessOffers({ outbound, offers, hosts, action, setNotice })
   const tails = useCommandTails(hosts.items, { follow: active && hosts.status === 'ready' })
-  const received = offers.data?.received || []
-  // An answer that may not have arrived can leave no row to explain it in;
-  // offers are the first thing on the page, so its place is here.
-  const orphaned = action.failureWithoutRow('accept', received) || action.failureWithoutRow('decline', received)
+  // Offers are the first thing on the page, so an answer without a row is too.
+  const orphaned = action.failureWithoutRow('accept', 'decline')
   const stale = [hosts, outbound, offers].some(list => list.status === 'stale')
   return (
     <>

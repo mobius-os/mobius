@@ -143,7 +143,7 @@ export default function OutboundAccess({ outbound, offers, access, action, confi
   const sent = offers.data?.sent || []
   const offersPaused = offers.status !== 'ready'
   // A withdrawal that may not have arrived can lose its row to the next read.
-  const orphaned = action.failureWithoutRow('withdraw', sent)
+  const orphaned = action.failureWithoutRow('withdraw')
   const setFullAccess = async (connection, enabled) => {
     if (enabled && !await confirm({
       title: `Give ${connection.label} full access?`, message: 'It can also use this Möbius as your agents do, with owner-level authority.',

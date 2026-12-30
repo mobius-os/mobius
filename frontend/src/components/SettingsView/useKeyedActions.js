@@ -3,7 +3,10 @@
    failure keeps the server's reason or, when there is none (a lost
    connection, a 5xx), the caller's fallback. Failures stay apart by key, so
    each shows in the row it is about, where the owner just tapped, until the
-   next action on that row. `run` resolves to whether the action succeeded. */
+   next action on that row. A page whose rows can go while an answer is in doubt
+   passes `gone` (key => whether that key's row left its list): it shows such a
+   failure itself, until the next action of any kind. `run` resolves to whether
+   the action succeeded. */
 import { useCallback, useRef, useState } from 'react'
 
 /** An answer that came from this Möbius: its words are shown as they are. */
@@ -24,19 +27,25 @@ export async function serverRefusal(response) {
 
 const targetOf = key => key.slice(key.indexOf(':') + 1)
 
-export default function useKeyedActions({ onStart } = {}) {
+const nothingGone = () => false
+
+export default function useKeyedActions({ onStart, gone = nothingGone } = {}) {
   const [pending, setPending] = useState([])
   const [failures, setFailures] = useState({})
   const running = useRef(new Set())
   const started = useRef(onStart)
   started.current = onStart
+  const rowGone = useRef(gone)
+  rowGone.current = gone
 
   const run = useCallback(async (key, task, fallback) => {
     if (running.current.has(key)) return false
     running.current.add(key)
     started.current?.(key)
     setPending([...running.current])
-    setFailures(current => Object.fromEntries(Object.entries(current).filter(([failed]) => targetOf(failed) !== targetOf(key))))
+    const left = rowGone.current
+    setFailures(current => Object.fromEntries(Object.entries(current)
+      .filter(([failed]) => targetOf(failed) !== targetOf(key) && !left(failed))))
     try {
       await task()
       return true
@@ -51,8 +60,8 @@ export default function useKeyedActions({ onStart } = {}) {
 
   /** What went wrong with the first of `keys` that failed, or null. */
   const failureOf = (...keys) => failures[keys.find(key => failures[key])] || null
-  /** The failure of a `verb` whose row a later list read removed, or null. */
-  const failureWithoutRow = (verb, rows) => failureOf(...Object.keys(failures)
-    .filter(key => key.startsWith(`${verb}:`) && !rows.some(row => row.id === targetOf(key))))
+  /** The failure of one of `verbs` whose row is gone, or null. */
+  const failureWithoutRow = (...verbs) => failureOf(...Object.keys(failures)
+    .filter(key => verbs.some(verb => key.startsWith(`${verb}:`)) && gone(key)))
   return { pending, run, failureOf, failureWithoutRow }
 }

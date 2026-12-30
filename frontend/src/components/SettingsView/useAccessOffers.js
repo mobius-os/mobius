@@ -125,7 +125,7 @@ export default function useAccessOffers({ outbound, offers, hosts, action, setNo
     const response = await apiFetch(`/connect/outbound/${connection.id}`, { method: 'PATCH', ...json({ agent }) })
     if (!response.ok) throw await serverRefusal(response)
     await outbound.reload()
-  }, 'Couldn’t change full access.')
+  }, 'Couldn’t confirm the Full access change. Check the list before trying again.')
 
   const reconnect = connection => run(`reconnect:${connection.id}`, async () => {
     const response = await apiFetch(`/connect/outbound/${connection.id}/reconnect`, { method: 'POST' })

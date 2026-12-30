@@ -18,6 +18,8 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
   const ready = shared.status === 'ready'
   const locked = !ready || pending.length > 0
 
+  // A lost answer that did arrive shows as the row's new state, so the doubt
+  // about it shows only while the row is still an invitation.
   const respond = (instance, choice) => run(`respond:${instance.grant_id}`, async () => {
     const response = await apiFetch('/connect/browser-access/shared/respond', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -57,7 +59,7 @@ export default function SharedWithMe({ shared, action, onLinkAccount }) {
               <span className="settings-item__body">
                 <span className="settings-item__title" title={instance.name}>{instance.name}</span>
                 <span className="settings-item__sub settings-item__sub--wrap">{invited ? 'Invitation from' : 'Shared by'} {instance.owner_handle} · {addressHost(instance.origin)}</span>
-                <ActionFailure place="row" message={failureOf(`respond:${instance.grant_id}`)} />
+                <ActionFailure place="row" message={invited && failureOf(`respond:${instance.grant_id}`)} />
               </span>
               <span className="settings-item__trail">
                 {invited && instance.unread && <button type="button" className={BUTTON} disabled={locked} onClick={() => respond(instance, 'later')}>Not now</button>}
