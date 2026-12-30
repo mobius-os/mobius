@@ -172,6 +172,8 @@ export function useWallet({ queryClient, active }) {
     void settingsQueries.providerUsage.invalidate(queryClient, 'mobius')
   }, [queryClient])
 
+  const clearRefusal = useCallback(() => setRefusal(null), [])
+
   const buy = useCallback(async ({ amountCents, waiverAccepted }) => {
     if (!mounted.current || checkout.current) return
     setRefusal(null)
@@ -322,7 +324,7 @@ export function useWallet({ queryClient, active }) {
   }, [load])
 
   return {
-    summary, previous: summary ? null : mobiusAccountQueries.wallet.last(queryClient), terms, busy, notice, refusal, buy, pairWithAccount,
+    summary, previous: summary ? null : mobiusAccountQueries.wallet.last(queryClient), terms, busy, notice, refusal, clearRefusal, buy, pairWithAccount,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
     checkWithdrawal,
     quoteWithdrawal: ({ pairing: shown, amount_minor, destination_ref }) => (

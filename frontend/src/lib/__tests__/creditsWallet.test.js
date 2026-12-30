@@ -68,6 +68,9 @@ test('adding credits offers the service amounts, the test-mode note and the waiv
   assert.match(html, />Use them for Möbius models\. They never expire\.</)
   assert.match(html, /aria-checked="true"[^>]*aria-label="5,000 credits for \$5"/)
   assert.match(html, /aria-checked="false"[^>]*aria-label="10,000 credits for \$10"/)
+  // One Tab stop: the arrow keys move between the packs.
+  assert.match(html, /aria-checked="true" tabindex="0"/i)
+  assert.match(html, /aria-checked="false" tabindex="-1"/i)
   assert.match(html, /\$1 = 1,000 credits\./)
   assert.match(html, /test mode, no real money moves/)
   assert.match(html, /name="waiver"/)

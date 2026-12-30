@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react'
 import CreditCoin from '../ui/CreditCoin.jsx'
 import { creditsFigure, creditsText, money } from '../../lib/creditsMoney.js'
 import { canBuyCredits } from '../../lib/nativePurchases.js'
+import { radioKeys } from './radioKeys.js'
 import { creditsUse, WalletNotices } from './WalletSection.jsx'
 import './WalletSection.css'
 
@@ -19,7 +20,7 @@ const MICRO_PER_CENT = 10_000
 const MOST_COINS = 4
 
 export default function AddCredits({ wallet, credits = null, onDone, forSale = canBuyCredits() }) {
-  const { terms, notice, busy } = wallet
+  const { terms, notice, busy, clearRefusal } = wallet
   const balance = wallet.summary?.balance
   const nothingToBuy = !forSale || !terms?.amounts_cents?.length || !balance
   // A payment that landed before this page opened is old news here; one still
@@ -28,6 +29,8 @@ export default function AddCredits({ wallet, credits = null, onDone, forSale = c
   const buy = purchase => { setBought(true); wallet.buy(purchase) }
   const leave = nothingToBuy || (bought && notice === 'paid')
   useEffect(() => { if (leave) onDone() }, [leave, onDone])
+  // What stopped a purchase here says nothing on the page it returns to.
+  useEffect(() => clearRefusal, [clearRefusal])
   if (nothingToBuy) return null
   return (
     <>
@@ -57,6 +60,7 @@ export function CreditPacks({ terms, use, owed = '', busy, onBuy, onCancel }) {
       <div className="credits-packs__grid" role="radiogroup" aria-label="Credits to buy">
         {amounts.map((value, index) => (
           <button key={value} type="button" role="radio" aria-checked={value === chosen} disabled={busy}
+            tabIndex={value === chosen ? 0 : -1} onKeyDown={event => radioKeys(event, amounts, index, setCents)}
             aria-label={`${count(value)} credits for ${money(value, terms.currency)}`}
             className={`credits-pack${value === chosen ? ' credits-pack--on' : ''}`} onClick={() => setCents(value)}>
             <span className="credits-pack__coins">
