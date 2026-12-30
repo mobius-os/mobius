@@ -65,7 +65,7 @@ export function CreditPacks({ terms, use, owed = '', disputed = false, busy, onB
   return (
     <form className="credits-packs" onSubmit={submit}>
       <p className="credits-packs__intro">{`${use && `Use them ${use}. `}They never expire.`}</p>
-      <div className="credits-packs__grid" role="radiogroup" aria-label="Credits to buy">
+      <div className={`credits-packs__grid${amounts.length === 3 ? ' credits-packs__grid--three' : ''}`} role="radiogroup" aria-label="Credits to buy">
         {amounts.map((value, index) => (
           <button key={value} type="button" role="radio" aria-checked={value === chosen} disabled={busy}
             tabIndex={value === chosen ? 0 : -1} onKeyDown={event => radioKeys(event, amounts, index, setCents)}
