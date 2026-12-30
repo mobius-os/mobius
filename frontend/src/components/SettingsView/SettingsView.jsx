@@ -44,6 +44,7 @@ import CustomizationPage from './CustomizationPage.jsx'
 import ScheduledTasksSummary, { ScheduledTasksPage } from './ScheduledTasks.jsx'
 import { DevicesStatus, DevicesSummary } from './DevicesSummary.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
+import { useSettingsScroll } from './useSettingsScroll.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
@@ -283,6 +284,7 @@ export default function SettingsView({
   // once per visit, and a checkout keeps being watched across the two pages.
   const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
+  const leaveScrollFor = useSettingsScroll(settingsBoundaryRef, detailPage)
   useEffect(() => {
     if (active) rememberSettingsPage(detailPage)
   }, [active, detailPage])
@@ -435,17 +437,21 @@ export default function SettingsView({
     setupFocusRefs.current[section] = node
   }, [])
 
-  const openDetailPage = useCallback((page) => {
-    if (OWNER_PAGES.has(page) && !showOwnerAccounts) return
-    // An app's models are managed in the app, so Settings has no page for them.
-    if (isAppProvider(page)) return
+  const showDetailPage = useCallback((page) => {
     // Remember who was connected when the page opened, so a provider that
     // connects from its page gets the curated first-connection defaults.
     authProvidersAtStartRef.current = new Set(configuredProvidersRef.current)
     setDetailPage(page)
     openDetailHistory()
-    settingsBoundaryRef.current?.scrollTo({ top: 0 })
-  }, [openDetailHistory, showOwnerAccounts])
+  }, [openDetailHistory])
+  const openDetailPage = useCallback((page) => {
+    if (OWNER_PAGES.has(page) && !showOwnerAccounts) return
+    // An app's models are managed in the app, so Settings has no page for them.
+    if (isAppProvider(page)) return
+    leaveScrollFor(page)
+    showDetailPage(page)
+  }, [leaveScrollFor, showDetailPage, showOwnerAccounts])
+  // Going back: `showDetailPage` for a page's parent page, this for the overview.
   const closeDetailPage = closeDetailHistory
   // Settings requests (deep links, focus) arrive as a page id or null.
   const navigateDetail = useCallback((page) => {
@@ -912,7 +918,7 @@ export default function SettingsView({
       <SettingsSubhead
         title="Credits"
         parent="Möbius"
-        onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
+        onBack={() => showDetailPage(MOBIUS_ACCOUNT_PAGE)}
       />
     )
     detailBody = <AccountCredits wallet={wallet} />
@@ -928,13 +934,13 @@ export default function SettingsView({
       </KeysGate>
     )
   } else if (keyPage !== null) {
-    subhead = <SettingsSubhead title={keyPage || 'New key'} status={<KeyPageSubtitle name={keyPage} />} parent="Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
+    subhead = <SettingsSubhead title={keyPage || 'New key'} status={<KeyPageSubtitle name={keyPage} />} parent="Keys" onBack={() => showDetailPage(KEYS_PAGE)} />
     detailBody = (
       <KeysGate>
         <KeyPage
           name={keyPage}
           onOpenKey={(name) => openDetailPage(`key:${name}`)}
-          onClose={() => openDetailPage(KEYS_PAGE)}
+          onClose={() => showDetailPage(KEYS_PAGE)}
         />
       </KeysGate>
     )
@@ -948,7 +954,7 @@ export default function SettingsView({
     subhead = <SettingsSubhead title="Devices" status={<DevicesStatus />} onBack={closeDetailPage} />
     detailBody = <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}><DevicesPage active={active} onOpenSharedMobius={() => openDetailPage(SHARED_MOBIUS_PAGE)} /></Suspense>
   } else if (sharedMobiusOpen) {
-    subhead = <SettingsSubhead title="Shared Möbius" parent="Devices" onBack={() => openDetailPage(DEVICES_PAGE)} />
+    subhead = <SettingsSubhead title="Shared Möbius" parent="Devices" onBack={() => showDetailPage(DEVICES_PAGE)} />
     detailBody = (
       <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}>
         <SharedMobiusPage active={active} onLinkAccount={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
@@ -1189,9 +1195,9 @@ export default function SettingsView({
             </div>
           </div>
           <div className="settings-list">
-            <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-            <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
             {showOwnerAccounts && <DevicesSummary onOpen={() => openDetailPage(DEVICES_PAGE)} />}
+            <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
+            <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
             {showOwnerAccounts && <ScheduledTasksSummary onOpen={() => openDetailPage(SCHEDULED_PAGE)} />}
           </div>
         </section>
