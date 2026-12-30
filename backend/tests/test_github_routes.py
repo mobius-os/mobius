@@ -14,6 +14,7 @@ the network. Two harness notes:
 
 import asyncio
 from datetime import timedelta
+import functools
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -2835,55 +2837,58 @@ def test_assign_review_rejects_invalid_repo(client, owner_token):
                      json={"repo": "invalid", "number": 1}).status_code == 403
 
 
-def _prepared_real_review(app_id, record_id):
-  """Build one exact local review checkout under the route's allowlist."""
-  data_dir = Path(get_settings().data_dir)
-  repo = data_dir / "contrib" / record_id / "worktree"
-  repo.mkdir(parents=True)
-  subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True,
-                 capture_output=True)
-  subprocess.run(["git", "config", "user.name", "octocat"], cwd=repo,
-                 check=True)
-  subprocess.run([
-    "git", "config", "user.email", "42+octocat@users.noreply.github.com",
-  ], cwd=repo, check=True)
-  (repo / "index.jsx").write_text("export default 1\n")
-  subprocess.run(["git", "add", "index.jsx"], cwd=repo, check=True)
-  subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True,
-                 capture_output=True)
-  base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo,
-                                 text=True).strip()
-  subprocess.run(["git", "checkout", "-b", "fix/demo-review"], cwd=repo,
-                 check=True, capture_output=True)
-  (repo / "index.jsx").write_text("export default 2\n")
-  subprocess.run(["git", "add", "index.jsx"], cwd=repo, check=True)
-  subprocess.run([
-    "git", "commit", "-m", "reviewed fix", "-m",
-    "Co-authored-by: Möbius Agent <mobius-agent@users.noreply.github.com>",
-  ], cwd=repo, check=True, capture_output=True)
-  head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo,
-                                 text=True).strip()
+@functools.cache
+def _review_template():
+  """The review checkout and installed source every prepared review starts from:
+  Git makes them once, and each review copies them."""
+  folder = tempfile.TemporaryDirectory(prefix="review-template-")
+  root = Path(folder.name)
+
+  def make(name, *commits):
+    repo = root / name
+    repo.mkdir()
+    git = lambda *args: subprocess.check_output(
+      ["git", *args], cwd=repo, text=True, stderr=subprocess.STDOUT,
+    )
+    git("init", "-b", "main")
+    git("config", "user.name", "octocat")
+    git("config", "user.email", "42+octocat@users.noreply.github.com")
+    shas = []
+    for number, (branch, text, *message) in enumerate(commits):
+      if number:
+        git("checkout", "-b", branch)
+      (repo / "index.jsx").write_text(text)
+      git("add", "index.jsx")
+      git("commit", *(part for line in message for part in ("-m", line)))
+      shas.append(git("rev-parse", "HEAD").strip())
+    return repo, shas
+
+  repo, (base, head) = make(
+    "worktree",
+    ("main", "export default 1\n", "base"),
+    ("fix/demo-review", "export default 2\n", "reviewed fix",
+     "Co-authored-by: Möbius Agent <mobius-agent@users.noreply.github.com>"),
+  )
+  source, (source_sha,) = make(
+    "source", ("main", "export default 2\n", "installed source"),
+  )
   diff_text = subprocess.check_output([
     "git", "-c", "core.quotePath=false", "diff", "--no-ext-diff",
     "--no-color", "--binary", "--full-index", "--src-prefix=a/",
     "--dst-prefix=b/", f"{base}..{head}",
   ], cwd=repo, text=True)
+  # The folder goes when this result does, at the end of the run.
+  return folder, repo, base, head, diff_text, source, source_sha
+
+
+def _prepared_real_review(app_id, record_id):
+  """Build one exact local review checkout under the route's allowlist."""
+  data_dir = Path(get_settings().data_dir)
+  _folder, made_repo, base, head, diff_text, made_source, source_sha = _review_template()
+  repo = data_dir / "contrib" / record_id / "worktree"
   source = data_dir / "apps" / f"{record_id}-source"
-  source.mkdir(parents=True)
-  subprocess.run(["git", "init", "-b", "main"], cwd=source, check=True,
-                 capture_output=True)
-  subprocess.run(["git", "config", "user.name", "octocat"], cwd=source,
-                 check=True)
-  subprocess.run([
-    "git", "config", "user.email", "42+octocat@users.noreply.github.com",
-  ], cwd=source, check=True)
-  (source / "index.jsx").write_text("export default 2\n")
-  subprocess.run(["git", "add", "index.jsx"], cwd=source, check=True)
-  subprocess.run(["git", "commit", "-m", "installed source"], cwd=source,
-                 check=True, capture_output=True)
-  source_sha = subprocess.check_output(
-    ["git", "rev-parse", "HEAD"], cwd=source, text=True,
-  ).strip()
+  shutil.copytree(made_repo, repo, symlinks=True)
+  shutil.copytree(made_source, source, symlinks=True)
   record = {
     "id": record_id,
     "type": "pr",
@@ -5873,10 +5878,6 @@ def test_repository_head_query_batches_distinct_targets_with_variables():
 def test_review_status_batches_publication_heads_after_releasing_all_locks(
   client, owner_token, monkeypatch,
 ):
-  # These separately created fixtures model one repository's identical base.
-  # Commit identity must not depend on finishing all three within one second.
-  monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+00:00")
-  monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+00:00")
   _write_token(login="octocat", user_id=42)
   app_id, app_token = _app_token(client, owner_token, github_access=True)
   first_repo, first, first_diff = _prepared_real_review(app_id, "first-target")

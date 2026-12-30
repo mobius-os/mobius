@@ -4,8 +4,9 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
-from app import app_git
+from app import app_git, compiler
 from app.config import get_settings
 
 
@@ -167,6 +168,29 @@ def release_before_asset_sites(monkeypatch):
   return previous_runtime_declaration
 
 
+_compile_for_real = compiler._compile
+_compiled_entries: dict[tuple[str, str], bytes] = {}
+
+
+async def _compile_once(entry, out, *, source_path, page_parts=None, **options):
+  """Compile an entry that imports nothing once per run, then reuse its bundle.
+
+  Such a bundle depends on the entry alone. Most tests only need some app to
+  exist, and compiling the same few lines again was most of their setup time.
+  """
+  source = Path(source_path).read_text(encoding="utf-8")
+  key = (str(entry), source)
+  reusable = page_parts is None and not re.search(r"\b(import|require|from)\b", source)
+  if reusable and key in _compiled_entries:
+    Path(out).write_bytes(_compiled_entries[key])
+    return
+  await _compile_for_real(
+    entry, out, source_path=source_path, page_parts=page_parts, **options,
+  )
+  if reusable:
+    _compiled_entries[key] = Path(out).read_bytes()
+
+
 def create_local_app(
   client,
   headers: dict,
@@ -206,11 +230,12 @@ def create_local_app(
     capabilities=capabilities,
     manifest_extra=manifest_extra,
   )
-  response = client.post(
-    "/api/apps/apply",
-    headers=headers,
-    json={"source_dir": str(root), "chat_id": chat_id},
-  )
+  with patch.object(compiler, "_compile", _compile_once):
+    response = client.post(
+      "/api/apps/apply",
+      headers=headers,
+      json={"source_dir": str(root), "chat_id": chat_id},
+    )
   assert response.status_code == 200, response.text
   app = response.json()["app"]
   metadata = {}
