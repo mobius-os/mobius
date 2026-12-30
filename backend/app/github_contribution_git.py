@@ -906,6 +906,21 @@ def fetch_upstream_head(
     _git(repo, "update-ref", "-d", upstream_ref, check=False)
 
 
+def published_tip(repo: Path, upstream_repo: str, upstream_branch: str) -> str:
+  """An upstream branch's tip as GitHub itself names it, with its commits fetched into ``repo``.
+
+  ``fetch_upstream_head`` reads the tip back from a ref in the checkout, which
+  an agent can write to; what the owner is shown must not rest on that. Asked
+  before the fetch, so a branch that moves in between still holds this tip.
+  """
+  listed = _git(repo, "ls-remote", f"https://github.com/{upstream_repo}.git", f"refs/heads/{upstream_branch}")
+  tip = (listed.stdout.split() or [""])[0]
+  if not _FULL_GIT_OID.fullmatch(tip):
+    raise ContributionSubmitError(f"Could not resolve upstream {upstream_branch}.", code="upstream_unresolved")
+  fetch_upstream_head(repo, upstream_repo, upstream_branch)
+  return tip
+
+
 @dataclass(frozen=True)
 class UpstreamMerge:
   """The exact upstream tip a branch was checked against, and whether it merges."""
@@ -1371,12 +1386,12 @@ def reviewed_changes(repo: Path, base_sha: object, head_sha: object) -> list[dic
 
 
 def assert_base_published(repo: Path, base_sha: object, public: tuple[str, ...]) -> None:
-  """Refuse an update whose reviewed base holds a commit that is not public yet.
+  """Refuse a send whose reviewed base holds a commit that is not public yet.
 
-  ``public`` is the pull request's current head and upstream's default tip.
-  The owner is shown base..head, but a push sends every commit the pull
-  request lacks: a base carrying an unpublished commit would send changes
-  nobody was shown. A commit Git cannot read refuses too.
+  ``public`` is the tip of the branch it goes into and, for an update, the
+  pull request's current head. The owner is shown base..head, but a push sends
+  every commit GitHub lacks: a base carrying an unpublished commit would send
+  changes nobody was shown. A commit Git cannot read refuses too.
   """
   try:
     listed = _git(repo, "rev-list", "--max-count=1", _canonical_reviewed_oid(base_sha, "base sha"),
@@ -1385,14 +1400,14 @@ def assert_base_published(repo: Path, base_sha: object, public: tuple[str, ...])
     listed = None
   if listed is None or listed.returncode != 0:
     raise ContributionSubmitError(
-      "This checkout does not have the pull request's current version or upstream's, so what the update sends "
-      "cannot be checked. Nothing was sent. Ask the agent to prepare the update again.",
+      "This checkout does not have the current version of the branch it goes into, so what it sends cannot be "
+      "checked. Nothing was sent. Ask the agent to prepare it again.",
       code="unpublished_base")
   if listed.stdout.strip():
     raise ContributionSubmitError(
-      "This update starts from a version that is neither on the pull request nor upstream, so some of what it "
-      "sends would not be shown. Nothing was sent. Ask the agent to prepare the update again from the pull "
-      "request's current version.", code="unpublished_base")
+      "This was prepared from a version that the branch it goes into does not have, so some of what it sends "
+      "would not be shown. Nothing was sent. Ask the agent to prepare it again from that branch's current version.",
+      code="unpublished_base")
 
 
 def sent_history(repo: Path, base_sha: object, head_sha: object, public: tuple[str, ...] = ()) -> dict:

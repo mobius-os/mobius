@@ -855,3 +855,11 @@ def _publication_target(monkeypatch):
   from app.routes import github
   monkeypatch.setattr(
     github, "publication_target", lambda *_args: github_contribution_git.PublicationTarget(False, "main"))
+
+
+@pytest.fixture(autouse=True)
+def _published_tip(monkeypatch):
+  """No test asks GitHub for a branch's tip: it is the checkout's own branch of that name, unless the test says otherwise."""
+  from app import github_contribution_git
+  monkeypatch.setattr(github_contribution_git, "published_tip", lambda repo, _upstream, branch: (
+    github_contribution_git._git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip()))

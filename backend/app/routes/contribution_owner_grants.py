@@ -826,31 +826,34 @@ def _plan(record: dict) -> dict:
   return record.get("plan") if isinstance(record.get("plan"), dict) else {}
 
 
-async def reviewed_changes(record: dict, live: dict | None = None) -> dict:
+async def reviewed_changes(record: dict, *, target: git_ops.PublicationTarget | None = None,
+                           live: dict | None = None) -> dict:
   """The changes a send or update pushes, read from its reviewed base and head in Git, never from the record.
 
   ``list`` is every file the reviewed base and head differ in; ``earlier_list``
   every other path a pushed commit touches, ``earlier`` its length, and
-  ``commits`` how many are pushed. An update passes the live pull request
-  (``live``): its head, with the tips of upstream's default branch, of the
-  pull request's own base branch and of the one a successor points it at,
-  fetched now, is what is already public, and the base must hold nothing more.
+  ``commits`` how many are pushed. What is already public is asked of GitHub
+  now, and the base must hold nothing more: for a new pull request (``target``)
+  the tip of the branch it goes into; for an update of the pull request
+  ``live``, its head and the tips of upstream's default branch, of its own base
+  branch and of the one a successor points it at.
   """
   plan = _plan(record)
 
   def read():
     repo = publication._safe_repo_path(plan.get("repo_path"))
-    public = ()
-    if live is not None:
-      upstream = git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
+    upstream = git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
+    if live is None:
+      public, branches = (), (target.base_branch,)
+    else:
       successor = plan.get("successor")
-      targets = [live.get("base_branch"), *([successor.get("base_branch")] if isinstance(successor, dict) else [])]
-      branches = dict.fromkeys((git_ops._upstream_default_branch(repo, upstream), *map(git_ops._validate_branch, targets)))
-      public = (str(live.get("head_sha") or ""),
-                *(git_ops.fetch_upstream_head(repo, upstream, branch) for branch in branches))
+      public = (str(live.get("head_sha") or ""),)
+      branches = (git_ops._upstream_default_branch(repo, upstream), live.get("base_branch"),
+                  *([successor.get("base_branch")] if isinstance(successor, dict) else []))
+    public += tuple(git_ops.published_tip(repo, upstream, branch)
+                    for branch in dict.fromkeys(map(git_ops._validate_branch, branches)))
     with git_ops.reviewed_copy(repo, plan.get("base_sha"), plan.get("head_sha"), public) as copy:
-      if live is not None:
-        git_ops.assert_base_published(copy, plan.get("base_sha"), public)
+      git_ops.assert_base_published(copy, plan.get("base_sha"), public)
       return (git_ops.reviewed_changes(copy, plan.get("base_sha"), plan.get("head_sha")),
               git_ops.sent_history(copy, plan.get("base_sha"), plan.get("head_sha"), public))
   try:
@@ -1019,7 +1022,7 @@ async def _describe_publication(db: Session, app_id: int, record_id: str, ask: P
   if ask.operation != "ready":
     if ask.expected_head_sha is not None and ask.expected_head_sha != _plan(record).get("head_sha"):
       raise HTTPException(409, PUBLICATION_CHANGED)
-    changes = await reviewed_changes(record, live)
+    changes = await reviewed_changes(record, target=target, live=live)
     if changes["commits"] > 1:
       at = next((n for n, fact in enumerate(facts) if fact["label"].startswith("Description")), len(facts))
       facts.insert(at, _fact("Commits", f"{changes['commits']}, each published as it is: an earlier version of a "
