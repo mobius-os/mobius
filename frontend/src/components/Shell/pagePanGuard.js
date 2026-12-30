@@ -10,6 +10,12 @@
 // 1px a short transcript keeps to stay scrollable).
 const MIN_TRAVEL = 1
 
+// A finger wobbles by a pixel or two before a pull and during a tap. Deciding on
+// that would refuse a pull the other way, or cancel the tap, so wait for a real
+// drag. Keep it small: iOS starts its own pan after roughly 10px, and it can't be
+// refused after that.
+const DRAG_SLOP = 4
+
 /** Whether anything from `target` up can scroll by a finger moving `dy`. */
 function canScrollVertically(target, dy, win) {
   for (let el = target; el && el !== win.document.body; el = el.parentElement) {
@@ -39,7 +45,7 @@ export function guardPagePan({ win = window, shouldGuard }) {
 
   const onStart = event => {
     const touch = event.touches[0]
-    start = event.touches.length === 1 && shouldGuard() && !draggingControl(event.target, win)
+    start = event.touches.length === 1 && shouldGuard()
       ? { x: touch.clientX, y: touch.clientY, refused: false }
       : null
   }
@@ -50,9 +56,13 @@ export function guardPagePan({ win = window, shouldGuard }) {
       const dx = event.touches[0].clientX - start.x
       const dy = event.touches[0].clientY - start.y
       // Sideways swipes keep their own handling until they turn vertical.
-      if (!dy || Math.abs(dx) > Math.abs(dy)) return
-      // Once a scroller has the drag it keeps it, edge bounce included.
-      if (canScrollVertically(event.target, dy, win)) { start = null; return }
+      if (Math.abs(dy) < DRAG_SLOP || Math.abs(dx) > Math.abs(dy)) return
+      // Once a scroller has the drag it keeps it, edge bounce included. A long
+      // press selects text after the touch began, so ask about that here too.
+      if (draggingControl(event.target, win) || canScrollVertically(event.target, dy, win)) {
+        start = null
+        return
+      }
       start.refused = true
     }
     event.preventDefault()

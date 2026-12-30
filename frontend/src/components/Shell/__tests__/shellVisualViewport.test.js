@@ -233,12 +233,29 @@ test('messages still scroll with the keyboard up, until they have no travel left
   assert.deepEqual(phone.drag(clipped, [0, -8]), [true], 'clipped overflow cannot scroll')
 })
 
+test('a wobble before a pull or during a tap does not decide the gesture', () => {
+  const phone = pannedPhone()
+  phone.settle()
+  const newest = { ...still, parentElement: list(600) }
+  assert.deepEqual(phone.drag(newest, [0, -1], [0, 40]), [false, false], 'the pull still scrolls back')
+  assert.deepEqual(phone.drag(still, [0, -1], [1, -3]), [false, false], 'the tap keeps its click')
+  assert.deepEqual(phone.drag(still, [0, -1], [0, -6]), [false, true], 'a real drag is still refused')
+})
+
 test('sideways swipes and selection drags are left to their owners', () => {
   const phone = pannedPhone()
   phone.settle()
   assert.deepEqual(phone.drag(still, [20, -5], [60, -8]), [false, false])
   phone.win.getSelection = () => ({ isCollapsed: false })
   assert.deepEqual(phone.drag(still, [0, -8]), [false])
+
+  // A long press selects a word under a finger that is already down.
+  const pressed = pannedPhone()
+  pressed.settle()
+  let selected = false
+  pressed.win.getSelection = () => ({ isCollapsed: !selected })
+  pressed.win.addEventListener('touchmove', () => { selected = true })
+  assert.deepEqual(pressed.drag(still, [0, -1], [0, -20]), [false, false])
 })
 
 test('drags are only refused while the keyboard is up over refitted content', () => {
