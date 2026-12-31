@@ -320,7 +320,7 @@ const READ_PLACE_SELECTOR = '.chat__text, [data-scroll-anchor-key]'
  * Thinking row, a checklist, rows above the composer). The open questions count
  * only while they are all there is in view: they come and go below the text.
  * Null with nothing written in view. */
-export function readPlaceFromScroll(scrollEl, listEl, scrollTop = scrollEl?.scrollTop) {
+export function readPlaceFromScroll(scrollEl, listEl, scrollTop = scrollEl?.scrollTop, mode = null) {
   const viewH = scrollEl?.clientHeight
   if (!(viewH > 0) || !listEl) return null
   const measurement = _captureScrollMeasurement(scrollEl)
@@ -334,6 +334,8 @@ export function readPlaceFromScroll(scrollEl, listEl, scrollTop = scrollEl?.scro
     const rowOffset = offsetOf(row)
     if (rowOffset >= viewH) continue
     if (rowOffset + row.offsetHeight <= 0) break
+    const watchingReply = mode?.kind === 'ANCHOR_AT' && mode.part && !mode.targetKey
+      && !isQuestionSubmissionMode(mode) && !mode.submissionLayoutHold && row.matches('[data-current-response]')
     const pieces = row.querySelectorAll(READ_PLACE_SELECTOR)
     for (let i = pieces.length - 1; i >= 0; i -= 1) {
       const el = pieces[i]
@@ -342,11 +344,53 @@ export function readPlaceFromScroll(scrollEl, listEl, scrollTop = scrollEl?.scro
       if (offset >= viewH) continue
       const end = offset + el.offsetHeight
       if (end <= 0) return found()
-      if (asks) questions.push({ el, offset, end })
-      else if (place.push({ el, offset, end }) === READ_PLACE_TEXTS) return place
+      // The compact transcript may replace even the text nodes. MsgContent
+      // keeps the slots, not the live tool indices, stable through a fold.
+      const piece = { el, offset, end }
+      if (watchingReply && el.matches('.chat__text')) {
+        const owner = el.closest('.chat__msg--assistant[data-key]')
+        if (owner) {
+          piece.fold = { hold: mode, reply: row, key: owner.dataset.key, part: _partPathToElement(owner, el) }
+        }
+      }
+      if (asks) questions.push(piece)
+      else if (place.push(piece) === READ_PLACE_TEXTS) return place
     }
   }
   return found()
+}
+
+
+// A tall step may have been held by a descendant which no longer exists.
+function partFolded(row, path) {
+  let node = row
+  for (const index of path) {
+    node = node.children[index]
+    if (!node) return false
+    if (node.matches('.chat__reply-fold-part:empty')) return true
+  }
+  return false
+}
+
+
+/** If work at the top of the view has folded, keep the lowest surviving
+ * text the reader saw in that reply. A hidden interruption can put the
+ * answer in a later row; a different reply cannot inherit this hold. */
+export function replyHoldAfterFold(scrollEl, mode, place) {
+  const live = place?.find(piece => piece.fold?.hold === mode)?.fold.reply
+  if (!live || (live.isConnected && live.hasAttribute('data-current-response'))) return mode
+  const row = _anchorRow(scrollEl, mode.key)
+  const reply = row?.closest('.chat__reply')
+  if (!reply || !partFolded(row, mode.part)) return mode
+  for (const { fold, offset } of place) {
+    if (fold?.hold !== mode || fold.reply !== live) continue
+    const target = _anchorRow(reply, fold.key)
+    const text = _rowPartTarget(target, fold)
+    if (text?.matches('.chat__text') && text.offsetHeight) {
+      return { ...mode, key: fold.key, part: fold.part, offset }
+    }
+  }
+  return mode
 }
 
 

@@ -62,7 +62,8 @@ const STEPS = [
     { tool: tool(`l${i}a`, 'Bash', `npm test -- header-${i + 1}`, 'ok') },
     { tool: tool(`l${i}b`, 'Read', `src/screens/screen-${i + 1}.jsx`, '…') },
   ]).flat() : []),
-  { text: FINAL },
+  // The reader can see both work and the opening of a still-streaming answer.
+  { text: params.get('report') ? FINAL + ('\n\n' + para).repeat(22) + '\n\nEnd of report.' : FINAL },
 ]
 
 const plainBlocks = () => STEPS.map(step => {
