@@ -2182,7 +2182,9 @@ the app's permission popup, and Möbius enforces it outside the agent:
   `forward` and an email written straight into `send_message` are refused.
   `GET /api/apps/<id>/connections` says so with `asks_before_sending: true`; an
   app that promises this approval must keep email off where the field is
-  missing (an older Möbius).
+  missing (an older Möbius). This holds for the chat's own Gmail tools; an
+  agent with full access works as the owner on their Möbius in every other way,
+  so give such chats only to people the owner trusts with that.
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.

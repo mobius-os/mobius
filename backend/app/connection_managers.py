@@ -62,6 +62,9 @@ class PreparedCall:
   ask: str = ""
   # Raises ``CallRefused`` when that is no longer what the owner approved.
   recheck: Callable[[dict[str, str]], Awaitable[None]] | None = None
+  # Whether no other such call may run on the connection from ``recheck`` until
+  # it is done: what was checked cannot change before it is sent.
+  alone: bool = False
 
 
 class ToolAdapter(Protocol):
@@ -70,6 +73,9 @@ class ToolAdapter(Protocol):
 
   def describe(self, name: str, tool: dict, *, app_chat: bool = False) -> dict:
     """The tool as agents see it; ``app_chat``: agents an app started."""
+  def refuse(self, name: str, arguments: object, *, app_chat: bool = False) -> None:
+    """Raises ``CallRefused`` for a call that is never made, before the owner is
+    asked for anything it would need."""
   async def prepare(
     self, name: str, arguments: object, headers: dict[str, str], *, app_chat: bool = False,
   ) -> PreparedCall:
@@ -88,6 +94,7 @@ class Service(Protocol):
   files: Mapping[str, FileInput]  # tool -> where it takes a file
   adapter: ToolAdapter | None
 
+  def knows_tool(self, tool: str) -> bool: ...
   def allows_tool(self, tool: str, granted_scopes) -> bool: ...
   def permission_for(self, tool: str) -> Permission | None: ...
 

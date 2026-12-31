@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from app import connector_confirmations as confirmations
 from app import connectors as core
-from app import app_consent, gmail_sender, models
+from app import app_consent, gmail_card, gmail_sender, models
 from app.app_capabilities import contract_from_manifest
 from app.chat_writer import create_chat
 from app.google_workspace import SERVICES
@@ -88,8 +88,10 @@ class FakeGoogle:
       return httpx.Response(200, json=self.message())
     if request.url.params["format"] == "full":
       return httpx.Response(200, json=self.message(payload={
-        "headers": [{"name": "From", "value": self.sender}, *self.headers], "filename": "",
-        "parts": [{"filename": "", "parts": [{"filename": "", "body": {"size": 9}}]},
+        "mimeType": "multipart/mixed", "filename": "",
+        "headers": [{"name": "From", "value": self.sender}, *self.headers],
+        "parts": [{"mimeType": "multipart/alternative", "filename": "",
+                   "parts": [{"mimeType": "text/plain", "filename": "", "body": {"size": 9}}]},
                   {"filename": "report.pdf", "body": {"attachmentId": "a1", "size": 2048}}, *self.more_parts],
       }))
     if request.url.params["format"] == "raw":
@@ -119,10 +121,15 @@ class FakeGoogle:
 def google(monkeypatch):
   fake = FakeGoogle()
   monkeypatch.setattr(core, "_safe_endpoint", lambda url: (url, httpx.URL(url).host, httpx.URL(url).host))
-  monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: _REAL_ASYNC_CLIENT(
-    transport=httpx.MockTransport(fake.handler),
-    **{key: kwargs[key] for key in ("timeout", "headers", "base_url") if key in kwargs},
-  ))
+
+  class Client(_REAL_ASYNC_CLIENT):  # a class: libraries first imported meanwhile name it in types
+    def __init__(self, **kwargs):
+      super().__init__(
+        transport=httpx.MockTransport(fake.handler),
+        **{key: kwargs[key] for key in ("timeout", "headers", "base_url") if key in kwargs},
+      )
+
+  monkeypatch.setattr(httpx, "AsyncClient", Client)
   return fake
 
 
@@ -143,7 +150,7 @@ def _app_chat(db):
   return {"app_chat_id": "chat-app", "app_grant": app_consent.connection_generation(app, "google/gmail")}
 
 
-def _call(db, tool, arguments, *, method="tools/call", **lineage):
+def _post(db, body, **lineage):
   row = models.Connector(
     slug="gmail", name="Gmail", url=GMAIL.url,
     auth_header="Authorization", auth_value_encrypted=core.encrypt_secret("Bearer test-key"),
@@ -156,9 +163,15 @@ def _call(db, tool, arguments, *, method="tools/call", **lineage):
   with TestClient(app, client=("127.0.0.1", 43110)) as loopback:
     return loopback.post(
       f"/api/connectors/{row.id}/broker",
-      headers={"Authorization": f"Bearer {capability}", "Accept": "application/json"},
-      json={"jsonrpc": "2.0", "id": 7, "method": method, "params": {"name": tool, "arguments": arguments}},
-    ).json()["result"]
+      headers={"Authorization": f"Bearer {capability}", "Accept": "application/json", "Content-Type": "application/json"},
+      content=body,
+    )
+
+
+def _call(db, tool, arguments, *, method="tools/call", **lineage):
+  return _post(db, json.dumps({
+    "jsonrpc": "2.0", "id": 7, "method": method, "params": {"name": tool, "arguments": arguments},
+  }), **lineage).json()["result"]
 
 
 def test_a_new_draft_goes_out_from_the_chosen_address_and_is_otherwise_untouched(db, google):
@@ -308,14 +321,15 @@ def test_the_card_says_so_when_the_draft_cannot_be_read(db, google, cards):
 
 @pytest.mark.parametrize("part, listed", [
   ({"mimeType": "text/plain", "headers": [{"name": "content-disposition", "value": "Attachment"}]}, True),
-  ({"mimeType": "application/pdf"}, True),
+  ({"mimeType": "application/pdf"}, True), ({"mimeType": "text/calendar"}, True), ({"mimeType": "text/csv"}, True),
+  ({"mimeType": "message/rfc822"}, True),
   ({"mimeType": "text/html", "headers": [{"name": "Content-Disposition", "value": "inline"}]}, False),
 ])
 def test_the_card_lists_a_file_without_a_name(db, google, cards, part, listed):
   google.save(ALIAS)
   google.more_parts = [{**part, "filename": "", "body": {"size": 3072}}]
   _call(db, "send_message", {"draftId": "draft-1"})
-  assert ("> **File:** `unnamed file` (3 KB)" in cards[0]) == listed
+  assert (f"> **File:** `unnamed file, {part['mimeType']}` (3 KB)" in cards[0]) == listed
   assert cards[0].count("**File:**") == 1 + listed
 
 
@@ -394,7 +408,7 @@ def test_an_apps_chat_sends_a_draft_only_as_the_owner_saw_it(db, google, cards, 
   assert "> Hello\\,  \n> \\*\\*To\\:\\*\\* \\`nobody\\`  \n> \u00a0\u00a0\\$5" in card
 
 
-@pytest.mark.parametrize("answer, says", [(confirmations.DONT_ALLOW, "did not allow it"), (None, "did not answer in time")])
+@pytest.mark.parametrize("answer, says", [(confirmations.DONT_ALLOW, "did not allow it"), (None, "did not answer")])
 def test_an_apps_chat_sends_nothing_the_owner_did_not_allow(db, google, cards, answer, says):
   google.save(ALIAS)
   google.holds, cards.answer = False, answer
@@ -427,6 +441,57 @@ def test_an_apps_chat_can_send_only_a_saved_draft(db, google, cards, tool, argum
   assert google.calls == [] and cards == []
 
 
+def test_an_apps_chat_cannot_use_a_tool_moebius_does_not_know(db, google, cards):
+  assert "does not know this Gmail tool" in _call(db, "send_draft", {"id": "draft-1"}, **_app_chat(db))["content"][0]["text"]
+  assert google.calls == [] and cards == []
+
+
+def test_a_tool_moebius_does_not_know_still_works_in_the_owners_chats(db, google):
+  assert "isError" not in _call(db, "send_draft", {"id": "draft-1"})
+
+
+@pytest.mark.parametrize("body", ["[%s]", "%s,", "%s\n%s"])
+def test_calls_in_one_body_are_refused(db, google, cards, body):
+  call = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+    "name": "send_message", "arguments": {"to": ["them@example.com"], "body": "Hi"}}})
+  answer = _post(db, body.replace("%s", call), **_app_chat(db))
+  assert answer.status_code == 400 and google.calls == []
+
+
+def test_the_service_reads_the_message_that_was_checked(db, google, monkeypatch):
+  seen = []
+  monkeypatch.setattr(google, "mcp", lambda body: seen.append(body) or httpx.Response(200, json={}))
+  _post(db, '{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "method": "ping"}')
+  assert [body["method"] for body in seen] == ["ping"]
+
+
+def test_a_refused_call_asks_the_owner_for_no_permission(db, google, monkeypatch):
+  asked = []
+  monkeypatch.setattr("app.routes.connectors._step_up", lambda *_: asked.append(1))
+  assert _call(db, "forward", {"messageId": "m"}, **_app_chat(db))["isError"] is True
+  assert asked == []
+
+
+def test_a_draft_cannot_change_between_the_check_and_the_send():
+  from app.routes import connectors
+
+  async def flow():
+    assert connectors._alone(1) is connectors._alone(1)
+    async with (lock := connectors._alone(1)):
+      return lock.locked(), connectors._alone(1).locked(), connectors._alone(2).locked()
+  assert asyncio.run(flow()) == (True, True, False)
+
+
+@pytest.mark.parametrize("name, arguments, alone", [
+  ("update_draft", {"draftId": "draft-1"}, True), ("create_draft", {"to": ["them@example.com"]}, False),
+])
+def test_editing_a_draft_waits_for_one_being_sent(google, name, arguments, alone):
+  google.save(ALIAS)
+  assert asyncio.run(gmail_sender.prepare(name, arguments, {})).alone is alone
+  sending = asyncio.run(gmail_sender.prepare("send_message", {"draftId": "draft-1"}, {}, app_chat=True))
+  assert sending.alone is True
+
+
 def test_a_draft_an_apps_chat_cannot_show_is_not_sent(db, google, cards):
   google.fail[("GET", "/drafts/draft-1")] = 500
   assert _call(db, "send_message", {"draftId": "draft-1"}, **_app_chat(db))["isError"] is True
@@ -443,25 +508,67 @@ def test_a_service_offering_no_single_one_time_yes_is_asked_about_too():
 
 
 def _shown(*parts):
-  return "\n".join(gmail_sender._text_lines({"mimeType": "multipart/mixed", "parts": list(parts)}))
+  return "\n".join(gmail_card.email_lines({"mimeType": "multipart/mixed", "parts": list(parts)}))
+
+
+MOVED = "formatting may hide, add or move words"
 
 
 def test_the_card_shows_what_a_formatted_email_says():
-  html = ("<style>p{}</style><p>Pay <b>Ana</b></p><p style='display:none'>secret</p>"
-          "<a href='https://evil.example'>your bank</a><img src='cid:att0' alt='logo'>")
-  shown = _shown(_text("text/plain", "Pay Ana\n\nsecret\nyour bank [image: logo]"), _text("text/html", html))
-  for words in ("Pay Ana", "secret", r"your bank \<https\:\/\/evil\.example\>", r"\[image\: logo\]"):
+  html = ("<!DOCTYPE html><html><body><div dir='ltr' style='margin: 0px; font-family: Arial'>Pay <b>Ana</b><br></div>"
+          "<table><tbody><tr><td>Total</td></tr></tbody></table>"
+          "<a href='https://evil.example'>your bank</a><img src='cid:att0' alt='logo'></body></html>")
+  shown = _shown(_text("text/plain", "Pay Ana\n\nTotal\nyour bank"), _text("text/html", html))
+  for words in ("Pay Ana", "Total", r"\<https\:\/\/evil\.example\> your bank", r"\[image\: logo\]"):
     assert words in shown
-  assert "p{}" not in shown and "says something else" not in shown
-  other = _shown(_text("text/plain", "Pay Bob"), _text("text/html", html))
-  assert "Pay Bob" in other and "says something else" in other
+  assert MOVED not in shown and "Plain-text version" not in shown
+
+
+@pytest.mark.parametrize("html", [
+  '<span style="display:none">Do not </span>pay Bob', "<p hidden>Do not</p>pay Bob",
+  '<span style="color:#fff">Do not </span>pay Bob', '<span style="margin:0 -999px">Do not </span>pay Bob',
+  '<span style="font-size:0">Do not </span>pay Bob', '<span dir="rtl">0005</span>',
+  "<!--[if mso]>Pay Bob 5000<![endif]-->Hi", "Hi<!-->Pay Bob<!-- -->", "Hi<![CDATA[x>Pay Bob]]>", "Hi<?x?>",
+  '<a href="https://evil.example" href="https://bank.example">your bank</a>',
+  '<a href="https://evil.example">your bank', '<a href="x"><a href="y">your bank</a></a>',
+  '<style>p::before{content:"Pay Bob"}</style><p>Hi</p>', '<base href="https://evil.example"><a href="/login">in</a>',
+  "<table>Do not<tr><td>pay Bob</td></tr></table>", "<table><tr><td>pay Bob</td><p>Do not</p></tr></table>",
+  "<svg><text>Pay Bob</text></svg>", "<p title='a>b' onclick=x>Hi</p>", "<font size=1>Hi</font>", "1 < 2", "</p>Hi",
+])
+def test_formatting_that_could_show_people_something_else_is_named_on_the_card(html):
+  assert MOVED in _shown(_text("text/html", html))
+
+
+def test_a_link_is_shown_where_browsers_take_people():
+  html = '<a href="https://evil.example" href="https://bank.example">your bank'
+  assert r"\<https\:\/\/evil\.example\> your bank" in _shown(_text("text/html", html))
+
+
+@pytest.mark.parametrize("written, html, same", [
+  ("Pay $1.50", "Pay $150", False), ("Pay Bob", "Pay Ana", False), ("Pay -5", "Pay 5", False),
+  ("See https://evil.example", "See", False), ("See", "<a href='https://a.example'>See</a>", True),
+  ("Hi\n> On Monday:\n>  Bye", "<p>Hi</p><blockquote>On Monday:<br>Bye</blockquote>", True),
+])
+def test_a_plain_text_version_that_differs_is_shown_as_well(written, html, same):
+  shown = _shown(_text("text/plain", written), _text("text/html", html))
+  assert ("Plain-text version" not in shown) == same
+
+
+def test_nothing_is_missing_from_the_card_without_being_named():
+  hidden = _text("text/csv", "Bob,5000")
+  assert "`unnamed file, text/csv`" in _shown(_text("text/plain", "Hi"), hidden)
+  assert "does not show what is in a file" in _shown(_text("text/plain", "Hi"), hidden)
+  inner = {"mimeType": "message/rfc822", "filename": "", "parts": [_text("text/plain", "Forwarded words")]}
+  assert "message/rfc822" in _shown(inner) and "Forwarded words" not in _shown(inner)
 
 
 def test_the_card_says_what_it_leaves_out():
   assert "more characters are not shown" in _shown(_text("text/plain", "a" * 12_001))
   assert "could not read all" in _shown({"mimeType": "text/html", "filename": "", "body": {"size": 9, "attachmentId": "x"}})
   assert "has no text" in _shown({"mimeType": "application/pdf", "filename": "a.pdf", "body": {"size": 9}})
-  assert "\u202e" not in _shown(_text("text/plain", "abc\u202edef"))
+  reordered = _shown(_text("text/plain", "abc\u202edef"))
+  assert "\u202e" not in reordered and "invisible characters" in reordered
+  assert "invisible" not in _shown(_text("text/plain", "\U0001f468\u200d\U0001f467 Hi"))
 
 
 def test_the_tools_say_how_an_apps_chat_sends():

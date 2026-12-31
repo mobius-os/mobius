@@ -28,17 +28,15 @@ import json
 import logging
 import re
 import secrets
-import string
-import unicodedata
 from email.errors import HeaderParseError
 from email.header import decode_header, make_header
 from email.utils import formataddr, parseaddr
-from html.parser import HTMLParser
 from urllib.parse import quote
 
 import httpx
 
-from app.connection_files import SentFile, owner_summary as files_summary, plain
+from app import gmail_card
+from app.connection_files import plain
 from app.connection_managers import CallRefused, PreparedCall
 
 log = logging.getLogger(__name__)
@@ -52,7 +50,6 @@ _TIMEOUT = httpx.Timeout(30.0, read=120.0, write=240.0)
 # (connectors._OWNER_WAIT_TOOL_TIMEOUT_SECONDS), or the agent might save the
 # draft a second time.
 _FINISH_SECONDS = 480
-_MARKS = re.compile(f"[{re.escape(string.punctuation)}]")
 _FROM_LINE = re.compile(rb"^from:[^\r\n]*(?:\r?\n[ \t][^\r\n]*)*", re.IGNORECASE | re.MULTILINE)
 _INPUT = {
   "type": "string",
@@ -79,9 +76,6 @@ _APP_CHAT_RULE = (
   "Save it with `create_draft` (for a reply, with `replyToMessageId`), then call `send_message` with only its "
   "`draftId`: Möbius shows the owner the whole email and sends it when they allow it."
 )
-# The most of an email's text a card shows. The rest is counted on it, and a
-# draft that changes after the card is not sent, so it can be read in Gmail.
-_CARD_TEXT_CHARS = 12_000
 
 
 def describe(name: str, tool: dict, *, app_chat: bool = False) -> dict:
@@ -98,15 +92,21 @@ def describe(name: str, tool: dict, *, app_chat: bool = False) -> dict:
   return tool
 
 
+def refuse(name: str, arguments: object, *, app_chat: bool = False) -> None:
+  if not app_chat or name not in _SEND_NOTES:
+    return
+  draft_id = arguments.get("draftId") if isinstance(arguments, dict) else None
+  if name != "send_message" or not isinstance(draft_id, str) or not draft_id.strip():
+    raise CallRefused(_APP_CHAT_RULE)
+
+
 async def prepare(
   name: str, arguments: object, headers: dict[str, str], *, app_chat: bool = False,
 ) -> PreparedCall:
   if app_chat and name in _SEND_NOTES:
-    draft_id = arguments.get("draftId") if isinstance(arguments, dict) else None
-    if name != "send_message" or not isinstance(draft_id, str) or not draft_id.strip():
-      raise CallRefused(_APP_CHAT_RULE)
+    refuse(name, arguments, app_chat=True)
     # Nothing else reaches Google, which would ignore it.
-    return await _sending_draft({"draftId": draft_id}, headers, app_chat=True)
+    return await _sending_draft({"draftId": arguments["draftId"]}, headers, app_chat=True)
   if not isinstance(arguments, dict):
     return PreparedCall(arguments)
   if name not in DRAFT_TOOLS and name not in _SEND_NOTES:
@@ -131,13 +131,14 @@ async def prepare(
     sender = await _current_sender(str(arguments["draftId"]), headers)
   else:
     sender = None
+  updates = name == "update_draft"
   if sender is None:
-    return PreparedCall(arguments)
+    return PreparedCall(arguments, alone=updates)
 
   async def finish(result: dict, headers: dict[str, str]) -> dict:
     return await _set_sender(result, sender, headers)
 
-  return PreparedCall(arguments, finish=finish)
+  return PreparedCall(arguments, finish=finish, alone=updates)
 
 
 async def _sending_draft(
@@ -169,11 +170,9 @@ async def _sending_draft(
   lines = [f"**From:** {plain(sender)}  "] if sender else []
   payload = message.get("payload") or {}
   if app_chat:
-    lines += _header_lines(payload)
-  if files := files_summary(_files(payload)):
+    lines += gmail_card.email_lines(payload)
+  elif files := gmail_card.files_lines(payload):
     lines.append(files)
-  if app_chat:
-    lines += ["", *_text_lines(payload)]
 
   async def recheck(headers: dict[str, str]) -> None:
     try:
@@ -192,154 +191,8 @@ async def _sending_draft(
       )
 
   return PreparedCall(
-    arguments, card="\n".join(lines), recheck=recheck, ask="Send this email?" if app_chat else "",
+    arguments, card="\n".join(lines), recheck=recheck, ask="Send this email?" if app_chat else "", alone=app_chat,
   )
-
-
-def _header_lines(payload: dict) -> list[str]:
-  """Everyone the email reaches and its subject, for the owner's card."""
-  lines = []
-  for name in ("Reply-To", "To", "Cc", "Bcc", "Subject"):
-    for header in payload.get("headers") or []:
-      if str(header.get("name")).casefold() == name.casefold() and str(header.get("value") or "").strip():
-        lines.append(f"**{name}:** {plain(_decoded(str(header['value'])))}  ")
-  return lines
-
-
-def _text_lines(payload: dict) -> list[str]:
-  """The email's own text, for the owner's card."""
-  texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
-  unread = _collect_text(payload, texts)
-  written = "\n".join(texts["text/plain"]).strip()
-  shown = "\n".join(map(_html_text, texts["text/html"])).strip()
-  lines = []
-  if shown:
-    lines += ["**Text**, without its formatting:  ", *_as_typed(shown)]
-    # Most apps show the formatted version; one that says something else is
-    # still sent, to people whose app shows plain text.
-    if written and _letters(written) != _letters(shown):
-      lines += ["", "**Plain-text version**, which says something else:  ", *_as_typed(written)]
-  elif written:
-    lines += ["**Text:**  ", *_as_typed(written)]
-  elif not unread:
-    lines.append("*The email has no text.*  ")
-  if unread:
-    lines += ["", "*Möbius could not read all of its text. Read it in Gmail before you allow it.*  "]
-  return lines
-
-
-def _collect_text(part: dict, texts: dict[str, list[str]]) -> bool:
-  """Add the text shown as the email itself to ``texts``; whether any of it
-  could not be read."""
-  unread = False
-  if part.get("filename"):
-    return unread  # a file, perhaps an email with parts of its own
-  for inner in part.get("parts") or []:
-    unread = _collect_text(inner, texts) or unread
-  kind = str(part.get("mimeType") or "").casefold()
-  if part.get("parts") or kind not in texts or _is_unnamed_file(part):
-    return unread
-  body = part.get("body") or {}
-  data = body.get("data")
-  if not isinstance(data, str):
-    return unread or bool(body.get("size"))
-  try:
-    # Gmail gives every text part as UTF-8, whatever the email itself uses.
-    texts[kind].append(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8"))
-  except ValueError:
-    return True
-  return unread
-
-
-class _HtmlText(HTMLParser):
-  """An HTML email's words, with each link's address and each image marked."""
-
-  _BREAKS = frozenset("address article blockquote br dd div dl dt footer form h1 h2 h3 h4 h5 h6 header hr li "
-                      "ol p pre section table tr ul".split())
-  _UNSEEN = frozenset(("script", "style"))
-
-  def __init__(self):
-    super().__init__(convert_charrefs=True)
-    self.out: list[str] = []
-    self.links: list[str] = []
-    self.unseen = 0
-
-  def handle_starttag(self, tag, attrs):
-    if tag in self._UNSEEN:
-      self.unseen += 1
-    elif tag in self._BREAKS:
-      self.out.append("\n")
-    elif tag == "a":
-      self.links.append(str(dict(attrs).get("href") or ""))
-    elif tag == "img":
-      self.out.append(f"[image: {dict(attrs).get('alt') or 'no description'}]")
-
-  def handle_endtag(self, tag):
-    if tag in self._UNSEEN:
-      self.unseen = max(0, self.unseen - 1)
-    elif tag in self._BREAKS:
-      self.out.append("\n")
-    elif tag == "a" and self.links and (link := self.links.pop()):
-      self.out.append(f" <{link}>")
-
-  def handle_data(self, data):
-    if not self.unseen:
-      self.out.append(re.sub(r"\s+", " ", data))
-
-
-def _html_text(html: str) -> str:
-  parser = _HtmlText()
-  parser.feed(html)
-  parser.close()
-  text = "\n".join(line.strip() for line in "".join(parser.out).split("\n"))
-  return re.sub(r"\n{3,}", "\n\n", text)
-
-
-def _letters(text: str) -> str:
-  """What a text says, without its links, marks and spacing."""
-  return "".join(filter(str.isalnum, re.sub(r"<?(https?://|mailto:)[^\s<>]*>?", "", text))).casefold()
-
-
-def _as_typed(text: str) -> list[str]:
-  """``text`` as Markdown that shows it as it is: it cannot add formatting,
-  links or lines of the card's own, nor reorder or hide its letters."""
-  rest = len(text) - _CARD_TEXT_CHARS
-  lines = []
-  for line in text[:_CARD_TEXT_CHARS].splitlines():
-    line = "".join(char for char in line.expandtabs(2) if unicodedata.category(char) not in ("Cf", "Cc"))
-    indent = len(line) - len(line.lstrip())
-    lines.append("\u00a0" * indent + _MARKS.sub(r"\\\g<0>", line.strip()) + "  " if line.strip() else "")
-  if rest > 0:
-    lines += ["", f"*{rest:,} more characters are not shown. Read the whole draft in Gmail before you allow it.*  "]
-  return lines
-
-
-def _decoded(value: str) -> str:
-  try:
-    return str(make_header(decode_header(value)))
-  except (HeaderParseError, LookupError, UnicodeError):
-    return value
-
-
-def _files(part: dict) -> list[SentFile]:
-  """The files in one part of an email and the parts inside it."""
-  files = [file for inner in part.get("parts") or [] for file in _files(inner)]
-  if (name := part.get("filename")) or _is_unnamed_file(part):
-    name = name or "unnamed file"
-    files.insert(0, SentFile(name, name, (part.get("body") or {}).get("size") or 0))
-  return files
-
-
-def _is_unnamed_file(part: dict) -> bool:
-  """Whether a part without a file name is a file all the same: marked as an
-  attachment, or not text that Gmail shows as the email itself."""
-  disposition = next((
-    str(header.get("value")) for header in part.get("headers") or []
-    if str(header.get("name")).casefold() == "content-disposition"
-  ), "")
-  if disposition.partition(";")[0].strip().casefold() == "attachment":
-    return True
-  return not part.get("parts") and not str(part.get("mimeType") or "text/").startswith(("text/", "multipart/"))
 
 
 async def _own_address(wanted: object, headers: dict[str, str]) -> str:

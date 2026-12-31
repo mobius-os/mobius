@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import secrets
 import dataclasses
 import json
+import weakref
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -1134,9 +1136,14 @@ async def _broker_managed_exchange(
     message = json.loads(raw) if raw else None
   except ValueError:
     message = None
-  method = message.get("method") if isinstance(message, dict) else None
+  if raw and not isinstance(message, dict):
+    # One at a time: a list of calls, or a body only the service can read,
+    # would go past every check below.
+    raise HTTPException(status_code=400, detail="Send one JSON-RPC message at a time.")
+  method = message.get("method") if message else None
   if method not in ("tools/list", "tools/call"):
-    client, upstream = await _open_broker_upstream(request, snapshot, body=raw)
+    # Written out again, so the service reads the message that was checked.
+    client, upstream = await _open_broker_upstream(request, snapshot, body=json.dumps(message).encode() if raw else raw)
     return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
   if method == "tools/list" and snapshot.granted_scopes is None:
     client, upstream = await _open_managed_tool_upstream(request, snapshot, message, manager)
@@ -1196,12 +1203,22 @@ async def _managed_call(
   turn: object | None,
 ):
   """One managed ``tools/call``: files given by path put in, step-up if
-  needed, then held-action rounds."""
-  from fastapi.responses import Response
-
+  needed, then held-action rounds (``_send_prepared``)."""
   waited = False  # on the owner: a permission card, or a held action's card
   stoppable = turn is not None and not await asyncio.to_thread(_is_helper, chat_id)
   service = manager.service(snapshot.url)
+  app_chat = _from_app_chat(snapshot)
+  if service is not None and service.adapter is not None:
+    try:
+      if app_chat and service.adapter.ASKS_BEFORE_APP_SENDS and not service.knows_tool(tool):
+        raise connection_managers.CallRefused(
+          f"Möbius does not know this {service.name} tool, so it cannot tell whether it sends anything, "
+          "and an app's chat cannot use it.",
+        )
+      params = message.get("params")
+      service.adapter.refuse(tool, params.get("arguments") if isinstance(params, dict) else None, app_chat=app_chat)
+    except connection_managers.CallRefused as exc:
+      return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
   # Read once, before the owner is asked anything: a bad path costs them no
   # card, and what they approve below is what every replay sends.
   files: list[connection_files.SentFile] = []
@@ -1237,7 +1254,7 @@ async def _managed_call(
     try:
       prepared = await service.adapter.prepare(
         tool, message["params"].get("arguments"), _service_headers(snapshot),
-        app_chat=_from_app_chat(snapshot),
+        app_chat=app_chat,
       )
     except connection_managers.CallRefused as exc:
       return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
@@ -1251,9 +1268,52 @@ async def _managed_call(
     )
     if not own_request.allowed_by(answer):
       return _tool_error(original_id, (
-        "The owner did not answer in time." if answer["action"] == "cancel" else "The owner did not allow it."
+        "The owner did not answer." if answer["action"] == "cancel" else "The owner did not allow it."
       ) + f" Nothing was sent; {tool} did not run.")
     approved = waited = True
+  async with _alone(connector_id) if prepared.alone else contextlib.nullcontext():
+    return await _send_prepared(
+      request, connector_id, snapshot, echoes, manager, message, prepared,
+      chat_id=chat_id, tool=tool, original_id=original_id, turn=turn, files=files,
+      stoppable=stoppable, waited=waited, approved=approved,
+    )
+
+
+# Per connection: its calls that run alone (``PreparedCall.alone``).
+_alone_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _alone(connector_id: int) -> asyncio.Lock:
+  lock = _alone_locks.get(connector_id)
+  if lock is None:
+    lock = _alone_locks[connector_id] = asyncio.Lock()
+  return lock
+
+
+async def _send_prepared(
+  request: Request,
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  echoes,
+  manager: connection_managers.Manager,
+  message: dict,
+  prepared: connection_managers.PreparedCall,
+  *,
+  chat_id: str | None,
+  tool: str,
+  original_id: object,
+  turn: object | None,
+  files: list[connection_files.SentFile],
+  stoppable: bool,
+  waited: bool,
+  approved: bool,
+):
+  """Send a prepared call, asking the owner about it as often as the service
+  does. ``approved``: they allowed it on the card Möbius asks itself."""
+  from fastapi.responses import Response
+
+  service = manager.service(snapshot.url)
+  if approved:
     snapshot, echoes = await _after_owner(connector_id, snapshot, echoes)
     try:
       if prepared.recheck is not None:
