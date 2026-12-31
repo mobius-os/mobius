@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import secrets
 import dataclasses
 import json
+import weakref
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -806,7 +808,7 @@ def _granted_tool_views(
     if (takes := service.files.get(name)) is not None:
       tool = connection_files.describe(tool, takes)
     if service.adapter is not None:
-      tool = service.adapter.describe(name, tool)
+      tool = service.adapter.describe(name, tool, app_chat=_from_app_chat(snapshot))
     if service.allows_tool(name, snapshot.granted_scopes):
       views.append((tool, None))
     elif (permission := service.permission_for(name)) is not None:
@@ -815,6 +817,12 @@ def _granted_tool_views(
         f"Calling it asks the owner to grant it on {manager.connection}'s consent screen, then runs."
       )))
   return views
+
+
+def _from_app_chat(snapshot: _BrokerSnapshot) -> bool:
+  """Whether an app started the chat this credential belongs to, or the chat
+  whose helper holds it (``connectors.build_turn_plan``)."""
+  return "app_chat_id" in (snapshot.lineage or {})
 
 
 def _with_note(tool: dict, note: str | None) -> dict:
@@ -1128,9 +1136,14 @@ async def _broker_managed_exchange(
     message = json.loads(raw) if raw else None
   except ValueError:
     message = None
-  method = message.get("method") if isinstance(message, dict) else None
+  if raw and not isinstance(message, dict):
+    # One at a time: a list of calls, or a body only the service can read,
+    # would go past every check below.
+    raise HTTPException(status_code=400, detail="Send one JSON-RPC message at a time.")
+  method = message.get("method") if message else None
   if method not in ("tools/list", "tools/call"):
-    client, upstream = await _open_broker_upstream(request, snapshot, body=raw)
+    # Written out again, so the service reads the message that was checked.
+    client, upstream = await _open_broker_upstream(request, snapshot, body=json.dumps(message).encode() if raw else raw)
     return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
   if method == "tools/list" and snapshot.granted_scopes is None:
     client, upstream = await _open_managed_tool_upstream(request, snapshot, message, manager)
@@ -1162,6 +1175,20 @@ async def _broker_managed_exchange(
     )
 
 
+async def _after_owner(connector_id: int, snapshot: _BrokerSnapshot, echoes):
+  """The connection once the owner answered. They may have disconnected it
+  while deciding, and the access token may have aged past its refresh margin:
+  both are checked again before the call goes out."""
+  if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
+    raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
+  previous_secret = snapshot.secret
+  with SessionLocal() as db:
+    snapshot = await _attach_oauth_token(db, connector_id, snapshot)
+  if snapshot.secret != previous_secret:
+    echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+  return snapshot, echoes
+
+
 async def _managed_call(
   request: Request,
   connector_id: int,
@@ -1176,12 +1203,22 @@ async def _managed_call(
   turn: object | None,
 ):
   """One managed ``tools/call``: files given by path put in, step-up if
-  needed, then held-action rounds."""
-  from fastapi.responses import Response
-
+  needed, then held-action rounds (``_send_prepared``)."""
   waited = False  # on the owner: a permission card, or a held action's card
   stoppable = turn is not None and not await asyncio.to_thread(_is_helper, chat_id)
   service = manager.service(snapshot.url)
+  app_chat = _from_app_chat(snapshot)
+  if service is not None and service.adapter is not None:
+    try:
+      if app_chat and service.adapter.ASKS_BEFORE_APP_SENDS and not service.knows_tool(tool):
+        raise connection_managers.CallRefused(
+          f"Möbius does not know this {service.name} tool, so it cannot tell whether it sends anything, "
+          "and an app's chat cannot use it.",
+        )
+      params = message.get("params")
+      service.adapter.refuse(tool, params.get("arguments") if isinstance(params, dict) else None, app_chat=app_chat)
+    except connection_managers.CallRefused as exc:
+      return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
   # Read once, before the owner is asked anything: a bad path costs them no
   # card, and what they approve below is what every replay sends.
   files: list[connection_files.SentFile] = []
@@ -1217,11 +1254,84 @@ async def _managed_call(
     try:
       prepared = await service.adapter.prepare(
         tool, message["params"].get("arguments"), _service_headers(snapshot),
+        app_chat=app_chat,
       )
     except connection_managers.CallRefused as exc:
       return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
     if "arguments" in message["params"]:
       message["params"] = {**message["params"], "arguments": prepared.arguments}
+  approved = False  # by the owner, on the card Möbius asks itself
+  if prepared.ask:
+    own_request = confirmations.own_request(prepared.ask, prepared.card)
+    answer = await confirmations.ask_owner(
+      own_request, chat_id=chat_id, service=snapshot.name or "This connection", provider="Möbius",
+    )
+    if not own_request.allowed_by(answer):
+      return _tool_error(original_id, (
+        "The owner did not answer." if answer["action"] == "cancel" else "The owner did not allow it."
+      ) + f" Nothing was sent; {tool} did not run.")
+    approved = waited = True
+  async with contextlib.AsyncExitStack() as held:
+    if prepared.alone:
+      lock = _alone(connector_id)
+      try:
+        async with asyncio.timeout(core.ALONE_WAIT_SECONDS):
+          await lock.acquire()
+      except TimeoutError:
+        return _tool_error(original_id, (
+          ("The owner allowed it, but another" if approved else "Another")
+          + f" call on this connection is still running, so {tool} did not run and nothing was sent. Try again"
+          + ("; it asks them again." if approved else ".")
+        ))
+      held.callback(lock.release)
+    return await _send_prepared(
+      request, connector_id, snapshot, echoes, manager, message, prepared,
+      chat_id=chat_id, tool=tool, original_id=original_id, turn=turn, files=files,
+      stoppable=stoppable, waited=waited, approved=approved,
+    )
+
+
+# Per connection: its calls that run alone (``PreparedCall.alone``).
+_alone_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _alone(connector_id: int) -> asyncio.Lock:
+  lock = _alone_locks.get(connector_id)
+  if lock is None:
+    lock = _alone_locks[connector_id] = asyncio.Lock()
+  return lock
+
+
+async def _send_prepared(
+  request: Request,
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  echoes,
+  manager: connection_managers.Manager,
+  message: dict,
+  prepared: connection_managers.PreparedCall,
+  *,
+  chat_id: str | None,
+  tool: str,
+  original_id: object,
+  turn: object | None,
+  files: list[connection_files.SentFile],
+  stoppable: bool,
+  waited: bool,
+  approved: bool,
+):
+  """Send a prepared call, asking the owner about it as often as the service
+  does. ``approved``: they allowed it on the card Möbius asks itself."""
+  from fastapi.responses import Response
+
+  service = manager.service(snapshot.url)
+  if approved:
+    snapshot, echoes = await _after_owner(connector_id, snapshot, echoes)
+    try:
+      if prepared.recheck is not None:
+        await prepared.recheck(_service_headers(snapshot))
+    except connection_managers.CallRefused as exc:
+      return _tool_error(original_id, f"{exc} Nothing was sent.")
   for round_number in range(confirmations.MAX_CONFIRMATION_ROUNDS + 1):
     # After any wait on the owner, the call goes out only if its turn is
     # still the chat's live one, checked last, just before it is sent.
@@ -1263,23 +1373,20 @@ async def _managed_call(
         headers=headers,
       )
     held_request, state = held
-    answer = await confirmations.ask_owner(
-      held_request,
-      chat_id=chat_id,
-      service=snapshot.name or "This connection",
-      provider=manager.connection,
-      details=connection_files.owner_summary(files) + prepared.card,
-    )
+    # The owner already approved this exact call: the service's own question
+    # about it is answered for this one time, not asked again.
+    answer = held_request.allow_once() if approved else None
+    approved = False
+    if answer is None:
+      answer = await confirmations.ask_owner(
+        held_request,
+        chat_id=chat_id,
+        service=snapshot.name or "This connection",
+        provider=manager.connection,
+        details=connection_files.owner_summary(files) + prepared.card,
+      )
     waited = True
-    # The owner may have disconnected while deciding, and the access token may
-    # have aged past its refresh margin: recheck both before replaying.
-    if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
-      raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
-    previous_secret = snapshot.secret
-    with SessionLocal() as db:
-      snapshot = await _attach_oauth_token(db, connector_id, snapshot)
-    if snapshot.secret != previous_secret:
-      echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+    snapshot, echoes = await _after_owner(connector_id, snapshot, echoes)
     if prepared.recheck is not None and held_request.allowed_by(answer):
       try:
         await prepared.recheck(_service_headers(snapshot))

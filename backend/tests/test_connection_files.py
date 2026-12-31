@@ -384,7 +384,7 @@ def test_the_agents_tool_list_offers_the_path():
   from types import SimpleNamespace
   from app import connection_managers
   from app.routes import connectors as routes
-  snapshot = SimpleNamespace(url=GMAIL.url, granted_scopes=("https://www.googleapis.com/auth/gmail.compose",))
+  snapshot = SimpleNamespace(url=GMAIL.url, lineage=None, granted_scopes=("https://www.googleapis.com/auth/gmail.compose",))
   views = routes._granted_tool_views(
     [{"name": "create_draft", "inputSchema": ATTACHMENT_SCHEMA}, {"name": "get_draft"}],
     snapshot, connection_managers.manager_for(GMAIL.url),

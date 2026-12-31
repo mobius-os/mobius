@@ -14,9 +14,11 @@ the chat whose agent made the call (``question_bridge.park_question``): the
 card sits in the conversation, stays with its answer, and puts the chat in its
 "waiting for you" state. The card is marked owner-only (``OWNER_ONLY``), so
 the shell draws it as an approval (its label and look are the shell's) and
-the chat route refuses an agent's answer: an agent can never approve its own
-held action or grant itself a permission. An unanswered card is closed as
-expired after a bounded wait, which the service then sees as a cancellation.
+the chat routes refuse an agent's answer: an agent can never approve its own
+held action or grant itself a permission. In a chat an app created they also
+refuse the app's own view of it (``refuse_answer``). An unanswered card is
+closed as expired after a bounded wait, which the service then sees as a
+cancellation.
 A permission card also names a sign-in (``SIGN_IN``) that only direct owner
 input may open, from the click that allows it.
 """
@@ -66,6 +68,15 @@ class ConfirmationRequest:
     Judged by the value the service gets: a label may be worded any way."""
     value = (response.get("content") or {}).get(self.field)
     return value is not None and not value.upper().startswith(_REFUSALS)
+
+  def allow_once(self) -> dict | None:
+    """The answer that allows this one action and nothing later, for a call
+    the owner already approved; None unless exactly one option says that."""
+    once = [
+      option["value"] for option in self.options
+      if not _is_refusal(option) and "ONCE" in option["value"].upper()
+    ]
+    return {"action": "accept", "content": {self.field: once[0]}} if len(once) == 1 else None
 
 
 def parse_input_required(result: object) -> tuple[ConfirmationRequest, str] | None:
@@ -158,6 +169,29 @@ def owner_only_card(card: dict | None) -> bool:
     isinstance(question, dict) and question.get(OWNER_ONLY)
     for question in card.get("questions") or []
   )
+
+
+def refuse_answer(chat, principal, questions: list[dict] | None) -> None:
+  """Refuse an answer to an owner-only card from anyone but the owner.
+
+  An app opens a session for a chat it created with nothing but its own token
+  and can answer through it unseen. So no embedded view of a chat answers, and
+  in an app's chat only the owner's own signed-in Möbius does (as for a guarded
+  pull request, ``owner_input_requests.OwnerSessionRequired``). That is a 409,
+  whose reason the question card shows.
+  """
+  from fastapi import HTTPException
+  from app.deps import is_owner_input_principal, is_owner_typed_principal
+
+  if not owner_only_card({"questions": questions}):
+    return
+  if not is_owner_input_principal(principal):
+    raise HTTPException(status_code=403, detail="Only the owner can answer this.")
+  framed = principal.scope == "chat_embed" or chat.created_by_app_id is not None
+  if framed and not is_owner_typed_principal(principal):
+    raise HTTPException(
+      status_code=409, detail="Open this chat in your own signed-in Möbius to answer.",
+    )
 
 
 async def start_sign_in(sign_in_id: str) -> str | None:
@@ -280,6 +314,13 @@ def _option_note(option: dict, provider: str) -> str:
   if "ALWAYS" in option["value"].upper():
     return f"{provider} remembers this choice."
   return "Just this time."
+
+
+def own_request(question: str, message: str) -> ConfirmationRequest:
+  """A confirmation Möbius asks for itself, before the service sees the call."""
+  return ConfirmationRequest(field="choice", question=question, message=message, options=[
+    {"value": "ALLOW_ONCE", "label": ALLOW}, {"value": "DENY_ONCE", "label": DONT_ALLOW},
+  ])
 
 
 async def ask_owner(
