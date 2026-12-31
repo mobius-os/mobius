@@ -1017,24 +1017,39 @@ def is_private_review(entry) -> bool:
   return isinstance(entry, dict) and entry.get("purpose") == PRIVATE_REVIEW
 
 
+def found_now(outcome, head_sha) -> dict:
+  """Findings the owning chat gives on ``head_sha`` now: their version, and how many independent verdicts came before."""
+  return {"head_sha": head_sha, "after": len(outcome.get("independent_reviews", []))}
+
+
 def reported_findings(outcome) -> dict | None:
-  """The blocking findings the owning chat itself last reported: their version, and how many independent
-  verdicts came before them. Kept apart from ``state``, which the server also sets to needs_you."""
+  """The blocking findings the owning chat itself last reported (``found_now``). Kept apart from ``state``, which
+  the server also sets to needs_you."""
   if "reported_findings" in outcome:
     return outcome["reported_findings"]
   # Reported before they were kept: any needs_you is taken as findings, the safe reading.
   if (outcome.get("review_run_id") and outcome.get("state") == "needs_you" and not outcome.get("blocked")
       and outcome.get("blocking") is not False):
-    return {"head_sha": outcome.get("head_sha"), "after": len(outcome.get("independent_reviews", []))}
+    return found_now(outcome, outcome.get("head_sha"))
   return None
 
 
+def repair_findings(outcome) -> dict | None:
+  """The findings the owning chat last asked a repair for (``found_now``), until that repair is pushed
+  (``confirmed_successor``)."""
+  if "repair_findings" in outcome:
+    return outcome["repair_findings"]
+  # Asked for before they were kept.
+  checkout = outcome.get("checkout")
+  return found_now(outcome, checkout.get("initial_head_sha")) if checkout else None
+
+
 def verdicts(outcome) -> list[dict]:
-  """The independent verdicts and the chat's own reported findings, oldest first. A private all-clear is
-  none of them: it never lifts findings. Nor does the chat's own all-clear."""
-  found = reported_findings(outcome)
+  """The independent verdicts and the chat's own findings, oldest first. A private all-clear is none of them: it
+  never lifts findings. Nor does the chat's own all-clear."""
   every = list(outcome.get("independent_reviews", []))
-  if found:
+  own = [found for found in (reported_findings(outcome), repair_findings(outcome)) if found]
+  for found in sorted(own, key=lambda found: found["after"], reverse=True):
     every.insert(found["after"], {"state": "needs_you", "head_sha": found["head_sha"]})
   return [v for v in every if not (is_private_review(v) and v.get("state") == "all_clear")]
 
@@ -1561,7 +1576,7 @@ def confirmed_successor(previous, attempts, receipt):
     for field in ("head_sha", "merge_attempted", "merge_armed_at", "queue_entry_id", "queue_enqueued_at",
                   "queue_receipt_unconfirmed", "queue_removal", "merge_sha", *MERGE_SETTLEMENTS):
       outcome.pop(field, None)
-  for field in ("base_advance", "checkout", "reviewed_base_sha", "independent_receipt_id", "scope", "tests", "tests_passed", "next_step"):
+  for field in ("base_advance", "checkout", "repair_findings", "reviewed_base_sha", "independent_receipt_id", "scope", "tests", "tests_passed", "next_step"):
     outcome.pop(field, None)
   return {**outcome, "repair_attempts": attempts,
     "successor": {"head_sha": receipt["head_sha"], "base_sha": receipt["base_sha"]},

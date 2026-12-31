@@ -23,10 +23,15 @@ def evidence(outcome):
   return frozen
 
 
+def is_frozen(outcome) -> bool:
+  """Whether its judgment was posted, is being posted or waits as a proposal, so no later report replaces it."""
+  return ((outcome.get("public_review") or {}).get("state") in {"posting", "posted", "unknown"}
+          or bool(outcome.get("verdict_proposal")))
+
+
 def require_same_evidence(previous, proposed):
   """Posting or proposing freezes judgment, not merely the network receipt."""
-  receipt = previous.get("public_review") or {}
-  if receipt.get("state") not in {"posting", "posted", "unknown"} and not previous.get("verdict_proposal"):
+  if not is_frozen(previous):
     return False
   # Later merge gates may rewrite state/summary; the published judgment stays.
   frozen = previous.get("frozen_evidence") or evidence(previous)

@@ -801,12 +801,16 @@ def test_newer_findings_outweigh_the_all_clear_the_run_names(real_runs, found_in
   assert github.gh.merges == []
 
 
+def report(github, run, **result):
+  return github.client.post(f"/api/github/review-runs/{run.id}/outcomes", headers=github.auth, json={
+    "repo": REPO, "number": 17, "head_sha": SHA, "state": "needs_you", "summary": "P1: deletes the owner's data", **result})
+
+
 def reported(github, run, *, head=SHA, **result):
   """The review chat reports its own result on the run, without a reviewer helper."""
   run.targets_json = [{**run.targets_json[0], "head_sha": head}]
   github.db.commit()
-  response = github.client.post(f"/api/github/review-runs/{run.id}/outcomes", headers=github.auth, json={
-    "repo": REPO, "number": 17, "head_sha": head, "state": "needs_you", "summary": "P1: deletes the owner's data", **result})
+  response = report(github, run, head_sha=head, **result)
   assert response.status_code == 200, response.text
   github.db.refresh(run)
   return run.outcomes_json[f"{REPO}#17"]
@@ -844,6 +848,121 @@ def test_only_a_later_independent_all_clear_lifts_what_the_review_chat_reported(
   add_verdict(github, run, {"id": "later", "delegation_id": "later", "state": "all_clear", "head_sha": SHA,
                             "base_sha": BASE, "tests_passed": True})
   assert step(github, "merge", 17, card_id).status_code == 200
+
+
+ALL_CLEAR = {"state": "all_clear", "scope": sorted(routes.SCOPE), "tests": "ran", "tests_passed": True}
+
+
+@pytest.mark.parametrize("review", [None, "not_dispatched", "posted"],
+                         ids=["private", "its all-clear not posted yet", "its all-clear posted"])
+@pytest.mark.parametrize("receipts", [(), (("all_clear", SHA, BASE),)], ids=["alone", "after a helper's all-clear"])
+def test_problems_found_after_the_review_chats_own_all_clear_stop_the_merge(real_runs, review, receipts):
+  """The all-clear itself stays as it was given."""
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = review_run(github, *receipts, state="reviewing")
+  item = reported(github, run, **ALL_CLEAR)
+  if review:
+    run.options_json = {"post_review": True}
+    run.outcomes_json = {f"{REPO}#17": {**item, "public_review": {"state": review}}}
+    github.db.commit()
+  late = report(github, run, publish=bool(review))
+  assert late.status_code == (409 if review else 200), late.text
+  github.db.refresh(run)
+  assert run.outcomes_json[f"{REPO}#17"]["state"] == "all_clear"
+  github.gh.base = "e" * 40  # the target branch outran the all-clear, so the approval would decide
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+def test_a_posted_verdict_sent_again_finds_nothing_new(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = review_run(github, state="reviewing")
+  item = reported(github, run)
+  run.options_json = {"post_review": True}
+  run.outcomes_json = {f"{REPO}#17": {**item, "public_review": {"state": "posted"}}}
+  add_verdict(github, run, {"id": "later", "delegation_id": "later", "state": "all_clear", "head_sha": SHA,
+                            "base_sha": BASE, "tests_passed": True})
+  assert report(github, run, publish=True).status_code == 200
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+@pytest.fixture
+def takeover_run(real_runs, monkeypatch):
+  """Asks a repair of #17 in a "Review, fix & merge" run holding these independent verdicts."""
+  from app import contribution_review_repairs as repairs
+  github = real_runs
+  monkeypatch.setattr(routes.repair_actions, "sweep_checkout_receipts_once", lambda: None)
+  monkeypatch.setattr(reviews, "read", lambda *_a: {"id": 42})
+  monkeypatch.setattr(reviews, "base_head", lambda *_a: BASE)
+
+  def ask(*receipts, prepared=True):
+    def prepare(*_a):
+      if not prepared:
+        raise HTTPException(409, "The branch cannot be checked out.")
+      return {"checkout": "/fake/repair", "initial_head_sha": SHA, "allowed_files": ["a.py"]}
+    monkeypatch.setattr(repairs, "prepare_checkout", prepare)
+    run = review_run(github, *receipts, state="reviewing")
+    run.mode, run.options_json = "review_fix_merge", {"confirmation_scope": routes.TAKEOVER_SCOPE, "max_rounds": 2}
+    run.targets_json = [{**run.targets_json[0], "base_ref": "main", "head_repo": REPO, "head_ref": "topic",
+                         "allowed_files": ["a.py"]}]
+    github.db.commit()
+    response = github.client.post(f"/api/github/review-runs/{run.id}/repair-checkout", headers=github.auth, json={
+      "repo": REPO, "number": 17, "head_sha": SHA, "findings": "P1: deletes the owner's data"})
+    assert response.status_code == (200 if prepared else 409), response.text
+    github.db.refresh(run)
+    return run
+  return ask
+
+
+@pytest.mark.parametrize("case", ["alone", "after a helper's all-clear", "repair not prepared", "asked before they were kept"])
+def test_problems_the_review_chat_asks_to_repair_stop_the_merge(real_runs, takeover_run, case):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = takeover_run(*([("all_clear", SHA, "e" * 40)] if "helper" in case else []), prepared=case != "repair not prepared")
+  if case == "asked before they were kept":
+    item = dict(run.outcomes_json[f"{REPO}#17"])
+    del item["repair_findings"]
+    run.outcomes_json = {f"{REPO}#17": item}
+    github.db.commit()
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+@pytest.mark.parametrize("change, status", [("+fix", 200), ("+other", 403)],
+                         ids=["only the target branch merged in", "the pull request's own lines changed"])
+def test_a_pushed_repair_lifts_only_the_problems_it_was_asked_for(real_runs, takeover_run, change, status):
+  """A repair may only merge the target branch in, to resolve a conflict: the earlier approval still carries over."""
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = takeover_run()
+  pushed = {"id": "repair-1", "state": "pushed", "from_sha": SHA, "head_sha": NEW, "base_sha": BASE}
+  run.outcomes_json = {f"{REPO}#17": reviews.confirmed_successor(run.outcomes_json[f"{REPO}#17"], [pushed], pushed)}
+  github.db.commit()
+  moved_to(github, NEW, new=change)
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == status
+
+
+def test_a_pushed_repair_keeps_the_problems_the_review_chat_reported(real_runs, takeover_run):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = takeover_run()
+  item = {**run.outcomes_json[f"{REPO}#17"], "reported_findings": {"head_sha": SHA, "after": 0}}
+  pushed = {"id": "repair-1", "state": "pushed", "from_sha": SHA, "head_sha": NEW, "base_sha": BASE}
+  run.outcomes_json = {f"{REPO}#17": reviews.confirmed_successor(item, [pushed], pushed)}
+  github.db.commit()
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
 
 
 @pytest.mark.parametrize("result", [{"blocked": "The tests could not start"}, {"blocking": False}])

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import re
 import uuid
@@ -507,8 +508,9 @@ def review_opinions(gh, cwd, pr_id: str) -> list[dict]:
   raise HTTPException(409, REVIEWS_UNREADABLE)
 
 
-def open_findings(db: Session, principal, body) -> str | None:
-  """The version this conversation's newest review verdict on the pull request found problems in, if any."""
+def open_findings(db: Session, principal, body) -> frozenset:
+  """The versions this conversation's newest review run with a verdict on the pull request found problems in since
+  its last independent all-clear."""
   from app import contribution_review_runs as reviews
   from app.routes import contribution_reviews as routes
   wanted = reviews.key(body.model_dump())
@@ -516,8 +518,9 @@ def open_findings(db: Session, principal, body) -> str | None:
     db.refresh(run)
     verdicts = reviews.verdicts((run.outcomes_json or {}).get(wanted, {}))
     if verdicts:
-      return None if verdicts[-1].get("state") == "all_clear" else verdicts[-1].get("head_sha")
-  return None
+      since = itertools.takewhile(lambda verdict: verdict.get("state") != "all_clear", reversed(verdicts))
+      return frozenset(verdict.get("head_sha") for verdict in since)
+  return frozenset()
 
 
 def _approved_by_another(repo: str, head_sha: str, base_sha: str, me: str, opinions: list[dict], *,
@@ -534,7 +537,7 @@ def _approved_by_another(repo: str, head_sha: str, base_sha: str, me: str, opini
   return any(approval.get("sameWork") is True for approval in approvals)
 
 
-def _require_reviewed_head(repo: str, number: int, head_sha: str, base_sha: str, findings: str | None, *,
+def _require_reviewed_head(repo: str, number: int, head_sha: str, base_sha: str, findings: frozenset, *,
                            approval_needed: bool) -> None:
   """No reviewer's latest review asks for changes and, without this chat's all-clear, another account's
   approval covers ``head_sha``. While this chat's own review has ``findings``, only an approval of a later
@@ -549,14 +552,14 @@ def _require_reviewed_head(repo: str, number: int, head_sha: str, base_sha: str,
     raise HTTPException(403, CHANGES_REQUESTED)
   if not approval_needed:
     return
-  if head_sha == findings:
+  if head_sha in findings:
     raise HTTPException(403, FINDINGS_OPEN)
   if not _approved_by_another(repo, head_sha, base_sha, str(actor.get("login") or "").lower(), opinions,
-                              carry=findings is None):
+                              carry=not findings):
     raise HTTPException(403, NOT_REVIEWED)
 
 
-async def merge_conditions(db: Session, principal, body) -> tuple[dict, object, str | None]:
+async def merge_conditions(db: Session, principal, body) -> tuple[dict, object, frozenset]:
   """What a merge under a set card needs, read from GitHub now: the owner's own pull request, every check on the
   exact head passed, no outstanding change request, and a passing review. That review is this conversation's
   independent all-clear on this head and the live base, or another account's approval (`_approved_by_another`):
@@ -567,7 +570,7 @@ async def merge_conditions(db: Session, principal, body) -> tuple[dict, object, 
   findings = open_findings(db, principal, body)
   try:
     # An all-clear older than the open findings, whichever version they are about, does not count.
-    evidence = routes._run_evidence(db, principal, body) if findings is None else None
+    evidence = routes._run_evidence(db, principal, body) if not findings else None
   except HTTPException:  # the run has no all-clear on this head
     evidence = None
   facts = await asyncio.to_thread(routes._read_cited_facts, routes._gh, _platform(), body, "merge")  # unsettled: read-only (GitHub account, pull request, base tip and checks)
@@ -579,7 +582,7 @@ async def merge_conditions(db: Session, principal, body) -> tuple[dict, object, 
   return evidence or {}, facts["actor_id"], findings
 
 
-def merge_guard(evidence: dict, body, actor_id, findings: str | None):
+def merge_guard(evidence: dict, body, actor_id, findings: frozenset):
   """The same conditions on the facts the merge itself reads, and the reviews read again just before the write."""
   from app.routes import contribution_reviews as routes
   cited = routes._cited_merge_guard(evidence, body.head_sha, actor_id)
