@@ -28,8 +28,6 @@ import json
 import logging
 import re
 import secrets
-from email.errors import HeaderParseError
-from email.header import decode_header, make_header
 from email.utils import formataddr, parseaddr
 from urllib.parse import quote
 
@@ -309,10 +307,8 @@ def _from_line(draft: dict) -> str | None:
   for header in (draft.get("message") or {}).get("payload", {}).get("headers") or []:
     if str(header.get("name")).casefold() == "from":
       name, address = parseaddr(str(header.get("value")))
-      try:
-        name = str(make_header(decode_header(name)))
-      except (HeaderParseError, LookupError, UnicodeError):
-        name = ""  # an encoding Python does not know: the address alone still names the sender
+      # Without a readable name, the address alone still names the sender.
+      name = gmail_card.decoded(name, unreadable="")
       return _address_line(name, address) if address else None
   return None
 

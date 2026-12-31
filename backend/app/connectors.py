@@ -946,10 +946,15 @@ def needs_instructions(tool: dict, arguments: object) -> bool:
 # (connection_managers), whose calls can wait for the owner: long enough to
 # grant a missing permission on the provider's consent screen
 # (routes.connectors._STEP_UP_SECONDS), then answer a held action's
-# confirmation (connector_confirmations.CONFIRMATION_TIMEOUT_SECONDS), plus
-# sending the call before and after that answer (UPLOAD_SECONDS each). Other
-# connections keep each runtime's own default.
-_OWNER_WAIT_TOOL_TIMEOUT_SECONDS = 1260
+# confirmation (connector_confirmations.CONFIRMATION_TIMEOUT_SECONDS), wait for
+# another call that runs alone (ALONE_WAIT_SECONDS), plus sending the call
+# before and after that answer (UPLOAD_SECONDS each). Other connections keep
+# each runtime's own default.
+_OWNER_WAIT_TOOL_TIMEOUT_SECONDS = 1500
+
+# Longest one call waits for another on its connection that runs alone
+# (connection_managers.PreparedCall.alone) before it is refused unsent.
+ALONE_WAIT_SECONDS = 240
 
 # Longest one call may take to reach its service. Google reads a full 25 MB
 # email in about 100 seconds.

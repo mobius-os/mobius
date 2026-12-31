@@ -1271,7 +1271,19 @@ async def _managed_call(
         "The owner did not answer." if answer["action"] == "cancel" else "The owner did not allow it."
       ) + f" Nothing was sent; {tool} did not run.")
     approved = waited = True
-  async with _alone(connector_id) if prepared.alone else contextlib.nullcontext():
+  async with contextlib.AsyncExitStack() as held:
+    if prepared.alone:
+      lock = _alone(connector_id)
+      try:
+        async with asyncio.timeout(core.ALONE_WAIT_SECONDS):
+          await lock.acquire()
+      except TimeoutError:
+        return _tool_error(original_id, (
+          ("The owner allowed it, but another" if approved else "Another")
+          + f" call on this connection is still running, so {tool} did not run and nothing was sent. Try again"
+          + ("; it asks them again." if approved else ".")
+        ))
+      held.callback(lock.release)
     return await _send_prepared(
       request, connector_id, snapshot, echoes, manager, message, prepared,
       chat_id=chat_id, tool=tool, original_id=original_id, turn=turn, files=files,

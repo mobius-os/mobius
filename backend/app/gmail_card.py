@@ -13,7 +13,7 @@ import html as html_entities
 import re
 import string
 import unicodedata
-from email.errors import HeaderParseError
+from email.errors import MessageError
 from email.header import decode_header, make_header
 from html.parser import HTMLParser
 from urllib.parse import quote
@@ -47,11 +47,12 @@ def email_lines(payload: dict) -> list[str]:
   return [*lines, "", *_text_lines(payload)]
 
 
-def decoded(value: str) -> str:
+def decoded(value: str, unreadable: str) -> str:
+  """A header's words; ``unreadable`` when Python cannot decode them."""
   try:
     return str(make_header(decode_header(value)))
-  except (HeaderParseError, LookupError, UnicodeError):
-    return value
+  except (MessageError, LookupError, ValueError):
+    return unreadable
 
 
 def _header_lines(payload: dict) -> list[str]:
@@ -62,7 +63,7 @@ def _header_lines(payload: dict) -> list[str]:
       if str(header.get("name")).casefold() == name.casefold() and value.strip():
         if len(value) <= left:
           left -= len(value)
-          value = decoded(value)
+          value = decoded(value, unreadable=value)
         lines.append(f"**{name}:** {plain(value)}  ")
   return lines
 

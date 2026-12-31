@@ -207,6 +207,15 @@ def test_a_senders_name_is_read_whether_or_not_gmail_decoded_it(value):
   assert message_from_bytes(f"From: {line}\r\n\r\n".encode(), policy=policy.default)["from"] == f"Zoë <{ALIAS}>"
 
 
+@pytest.mark.parametrize("unreadable", ["=?ü?q?x?=", "=?no-such-charset?q?x?=", "=?utf-8?b?a?="])
+def test_a_header_python_cannot_decode_is_shown_as_written(unreadable):
+  assert gmail_card.decoded(unreadable, unreadable="as written") == "as written"
+  (line,) = gmail_card._header_lines({"headers": [{"name": "Subject", "value": unreadable}]})
+  assert line == f"**Subject:** {gmail_card.plain(unreadable)}  "
+  draft = {"message": {"payload": {"headers": [{"name": "From", "value": f"{unreadable} <{ALIAS}>"}]}}}
+  assert gmail_sender._from_line(draft) == ALIAS
+
+
 def test_a_draft_from_the_main_address_is_not_saved_twice(db, google):
   google.save(MAIN)
   _call(db, "update_draft", {"draftId": "draft-1", "subject": "New"})
@@ -478,6 +487,53 @@ def test_a_refused_call_asks_the_owner_for_no_permission(db, google, monkeypatch
   monkeypatch.setattr("app.routes.connectors._step_up", lambda *_: asked.append(1))
   assert _call(db, "forward", {"messageId": "m"}, **_app_chat(db))["isError"] is True
   assert asked == []
+
+
+def test_an_approved_draft_is_checked_and_sent_while_no_other_call_can_change_it(db, google, cards, monkeypatch):
+  from app.routes import connectors
+  google.save(ALIAS)
+  cards.answer = confirmations.ALLOW
+  held, handler = [], google.handler
+
+  def seen(request):
+    if cards and request.url.host == "gmailmcp.googleapis.com" or "format=minimal" in str(request.url):
+      held.append(any(lock.locked() for lock in connectors._alone_locks.values()))
+    return handler(request)
+  monkeypatch.setattr(google, "handler", seen)
+  result = _call(db, "send_message", {"draftId": "draft-1"}, **_app_chat(db))
+  assert result["content"][0]["text"] == "sent"
+  assert held[-3:] == [True] * 3  # the check, Google's own question, the send
+  assert not any(lock.locked() for lock in connectors._alone_locks.values())
+
+
+@pytest.mark.parametrize("tool, app_chat, says", [
+  ("send_message", True, "The owner allowed it, but another call"), ("update_draft", False, "Another call"),
+])
+def test_a_call_kept_waiting_by_another_is_refused_unsent(db, google, cards, monkeypatch, tool, app_chat, says):
+  from app.routes import connectors
+
+  class Busy(asyncio.Lock):
+    async def acquire(self):
+      await asyncio.Event().wait()
+  busy = Busy()
+  monkeypatch.setattr(connectors, "_alone", lambda _: busy)
+  monkeypatch.setattr(core, "ALONE_WAIT_SECONDS", 0.05)
+  google.save(ALIAS)
+  cards.answer = confirmations.ALLOW
+  result = _call(db, tool, {"draftId": "draft-1"}, **(_app_chat(db) if app_chat else {}))
+  assert result["isError"] is True and says in result["content"][0]["text"]
+  assert google.calls == []
+
+
+def test_the_agents_time_limit_covers_every_wait_of_one_call():
+  from app.routes import connectors
+  assert core._OWNER_WAIT_TOOL_TIMEOUT_SECONDS > (
+    connectors._STEP_UP_SECONDS + confirmations.CONFIRMATION_TIMEOUT_SECONDS
+    + core.ALONE_WAIT_SECONDS + 2 * core.UPLOAD_SECONDS
+  )
+  assert core._OWNER_WAIT_TOOL_TIMEOUT_SECONDS > (  # an edit that also sets the sender
+    connectors._STEP_UP_SECONDS + core.ALONE_WAIT_SECONDS + core.UPLOAD_SECONDS + gmail_sender._FINISH_SECONDS
+  )
 
 
 def test_a_draft_cannot_change_between_the_check_and_the_send():
