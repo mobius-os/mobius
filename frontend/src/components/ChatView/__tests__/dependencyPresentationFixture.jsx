@@ -60,7 +60,7 @@ function Fixture({ held = false, receiptCondition = dependency.condition, wrappe
         goal_summaries: [{ id: 'finished-with-dependency', status: 'completed', objective: 'Repair verified',
           plan: { tasks: [{ id: 'done', title: 'Repair verified', status: 'completed' }] },
           dependency_history: [{ ...active, disposition: 'delivered' }] }],
-        wait_summaries: [{ ...active, id: 'woke', disposition: 'delivered', result_disposition: 'delivered', received_run_id: 'received',
+        wait_summaries: [{ ...active, id: 'woke', woke_answer: true, disposition: 'delivered', result_disposition: 'delivered', received_run_id: 'received',
           outcome: { kind: 'closed_without_reply', answers: { release: 'Not now' } } },
           { ...active, id: 'stopped', disposition: 'withdrawn' }] }} />
     </div>}

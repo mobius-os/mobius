@@ -28,13 +28,6 @@ test('history prepend retains settled reply projection inputs at stable absolute
  assert.notEqual(changed.presentationRows, before.presentationRows,
   'a changed saved reply must recompute its displayed content')
 
- const withNotes = assistantReplyGroups([old, ...current], {
-  offset: 9, previousGroups: new Map([[1, after]]),
-  slots: new Map([[2, [{ id: 'peer-note' }]]]),
- }).get(1)
- assert.notEqual(withNotes.presentationRows, after.presentationRows,
-  'a newly projected peer boundary must not reuse an old reply layout')
-
  const active = assistantReplyGroups([old, ...current], {
   offset: 9, previousGroups: new Map([[1, after]]), activeIndex: 3,
   activeKey: 'live-row-key',
@@ -94,12 +87,10 @@ test('sealed and settled sources retain the first-painted live display keys', ()
  assert.equal(presentAssistantReply(settled.rows)[1].message.reply_text_owner_key, 'assistant-0')
 })
 
-test('multiple hidden carriers keep timeline notes; a folded source cannot swallow References', () => {
+test('multiple hidden carriers join one reply; a folded source cannot swallow References', () => {
  const messages = [assistant('First', 0, { source_ref: { message_index: 0, count: 1 } }), carrier(), carrier('delegation_result'), assistant('First continued', 1), carrier(), assistant('', 2, { hidden: true, source_ref: { message_index: 5, count: 1 } })]
- const notes = [{ id: 'peer' }]
- const group = assistantReplyGroups(messages, { slots: new Map([[2, notes]]) }).get(0)
+ const group = assistantReplyGroups(messages).get(0)
  assert.equal(group.rows.length, 3)
- assert.deepEqual(group.rows[1].notes, notes)
  const shown = presentAssistantReply(group.rows)
  assert.deepEqual(group.rows.flatMap(row => row.message.source_ref ? [row.message.source_ref.message_index] : []), [0, 5])
  assert.equal(shown[2].message.hidden, true)
@@ -176,12 +167,9 @@ test('thoughts, tools, cards and timeline notes preserve the actual interruption
   assert.equal(shown[1].message.blocks[0], beat)
  }
  const messages = [assistant('Prefix'), carrier(), assistant('Prefix suffix', 1)]
- const notes = [{ id: 'helper', type: 'helper_result' }]
- const group = assistantReplyGroups(messages, { slots: new Map([[1, notes]]) }).get(0)
- const shown = presentAssistantReply(group.rows)
- assert.equal(text(shown[0]), 'Prefix')
- assert.equal(text(shown[1]), ' suffix')
- assert.deepEqual(shown[1].notes, notes)
+ const arrived = presentAssistantReply(rows(messages), { positions: new Map([['run:assistant:1', [{ id: 'helper', display_position: { block_index: 0 } }]]]) })
+ assert.equal(text(arrived[0]), 'Prefix')
+ assert.equal(text(arrived[1]), ' suffix')
  const positioned = presentAssistantReply(rows(messages), { positions: new Map([['run', [{ display_position: { block_index: 0, text_offset: 6 } }]]]) })
  assert.equal(text(positioned[0]), 'Prefix')
  assert.equal(text(positioned[1]), ' suffix')
@@ -210,7 +198,7 @@ test('message-level outcome and wake cards remain between the original and conti
   [{ goal_summaries: [{ id: 'goal' }] }, {}],
   [{ wait_summaries: [{ id: 'stopped-wait' }] }, {}],
   [{}, { continuation_reason: 'recovery' }],
-  [{}, { wait_summaries: [{ id: 'wake' }] }],
+  [{}, { wait_summaries: [{ id: 'wake', woke_answer: true }] }],
  ]) {
   const shown = presentAssistantReply(rows([assistant('Prefix', 0, before), carrier(), assistant('Prefix suffix', 1, after)]))
   assert.deepEqual(shown.map(text), ['Prefix', ' suffix'])
@@ -252,14 +240,13 @@ test('a reply is opening while it has shown only activity and compaction notices
 
 test('a refresh keeps the group of every reply it did not change', () => {
  const list = [{ role: 'user', id: 'q', content: 'Hi' }, assistant('First'), { role: 'user', id: 'q2', content: 'More' }, { ...assistant('Second'), id: 'run-2' }]
- const note = { id: 'peer-note' }
- const before = assistantReplyGroups(list, { slots: new Map([[1, [note]]]) })
- const again = assistantReplyGroups(list, { slots: new Map([[1, [note]]]), previousGroups: before })
- assert.equal(again.get(1), before.get(1), 'an equal list of the same notes is not a change')
+ const before = assistantReplyGroups(list)
+ const again = assistantReplyGroups(list, { previousGroups: before })
+ assert.equal(again.get(1), before.get(1), 'an equal list is not a change')
  assert.equal(again.get(3), before.get(3))
 
  const edited = assistantReplyGroups([...list.slice(0, 3), { ...list[3], content: 'Second, longer' }], {
-  slots: new Map([[1, [note]]]), previousGroups: before,
+  previousGroups: before,
  })
  assert.equal(edited.get(1), before.get(1))
  assert.notEqual(edited.get(3), before.get(3))

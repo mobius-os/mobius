@@ -167,10 +167,12 @@ for (const legacy of [false, true]) test(`final live parse reaches every earlier
 for (const firstJoined of [false, true]) test(`hidden replay chain formats all fragments across activity (firstJoined=${firstJoined})`, () => {
   const source = ['**3. Don', '**3. Don’t', '**3. Don’t continue**'].map((text, i) => ({
     key: `row-${i}`, message: assistant(text, i ? `run:assistant:${i}` : 'run'),
-    notes: i > 0 && (!firstJoined || i === 2) ? [{ id: `note-${i}` }] : [],
   }))
+  // Mail at the start of a part keeps that part's text apart from the one before.
+  const positions = new Map((firstJoined ? [2] : [1, 2]).map(i => [`run:assistant:${i}`,
+    [{ id: `note-${i}`, display_position: { assistant_message_id: `run:assistant:${i}`, block_index: 0 } }]]))
   const original = JSON.stringify(source)
-  const html = presentAssistantReply(source).map(row => message(row.message)).join('')
+  const html = presentAssistantReply(source, { positions }).map(row => message(row.message)).join('')
   assert.doesNotMatch(html, /\*\*/)
   assert.match(html, firstJoined ? /<strong>3\. Don’t<\/strong>/ : /<strong>3\. Don<\/strong>/)
   assert.match(html, /<strong> continue<\/strong>/)

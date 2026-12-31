@@ -659,9 +659,9 @@ export function modeForChatExit(scrollEl) {
   return contentHoldModeFromScroll(scrollEl)
 }
 
-// Aside and peer lines are laid out near transcript rows but can have
-// different keys in the two mounts; the server can't reopen by that key.
-const UNADDRESSABLE_ROWS = '.owner-requests-row, .chat__msg--peer'
+// Aside lines are laid out near transcript rows but can have different keys in
+// the two mounts; the server can't reopen by that key.
+const UNADDRESSABLE_ROWS = '.owner-requests-row'
 
 /** Hold the line visible before a same-chat mode switch. `viewportTopShift`
  * is how far the incoming view's top sits below the outgoing one's; the

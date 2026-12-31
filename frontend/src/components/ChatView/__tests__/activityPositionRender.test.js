@@ -9,7 +9,6 @@ const vite = await createSsrRenderServer()
 const { default: Active } = await vite.ssrLoadModule('/src/components/ChatView/AssistantReply.jsx')
 const { assistantReplyGroups } = await vite.ssrLoadModule('/src/components/ChatView/assistantReplies.js')
 const { default: Message } = await vite.ssrLoadModule('/src/components/ChatView/MsgContent.jsx')
-const { PeerTimelineRows } = await vite.ssrLoadModule('/src/components/ChatView/PeerTimeline.jsx')
 const { PeerTimelineContext } = await vite.ssrLoadModule('/src/components/ChatView/peerTimelineContext.js')
 const { _resetDisclosureStateForTests, persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
 after(() => vite.close())
@@ -122,24 +121,21 @@ test('multiple helper rows join one surrounding activity disclosure', () => {
   assert.equal((html.match(/chat__helper-row/g) || []).length, 2)
 })
 
-test('later peer messages share one high-level exchange and list each message inside', () => {
+test('messages that arrived together share one exchange at the reply start and list each inside', () => {
+  const at = { assistant_message_id: 'answer', block_index: 0 }
   const notes = [
-    { ...note, id: 'one', sender_name: 'Review agent', body: 'First finding', type: 'peer_message' },
-    { ...note, id: 'two', sender_name: 'Build agent', body: 'Second finding', type: 'peer_message' },
+    { ...note, id: 'one', sender_name: 'Review agent', body: 'First finding', type: 'peer_message', display_position: at },
+    { ...note, id: 'two', sender_name: 'Build agent', body: 'Second finding', type: 'peer_message', display_position: at },
   ]
   _resetDisclosureStateForTests()
-  persistDisclosureOpen('chat', 'peer-messages:one,two:activity:peer-one', true)
-  persistDisclosureOpen('chat', 'peer-messages:one,two:tool:peer-one', true)
-  persistDisclosureOpen('chat', 'peer-messages:one,two:tool:peer-two', true)
-  const html = render(PeerTimelineRows, { notes, chatId: 'chat' }, {
-    tools: new Map(), positions: new Map(),
-  })
+  for (const part of ['activity:peer-one', 'tool:peer-one', 'tool:peer-two']) persistDisclosureOpen('chat', `answer:${part}`, true)
+  const html = render(Message, {
+    msg: { id: 'answer', role: 'assistant', blocks: [{ type: 'text', content: 'The answer.' }] }, chatId: 'chat', messageKey: 'answer',
+  }, { tools: new Map(), positions: new Map([['answer', notes]]) })
   assert.equal((html.match(/class="chat__activity chat__activity--done/g) || []).length, 1)
-  assert.match(html, /Exchanged messages/)
-  assert.match(html, /Received from Review agent/)
-  assert.match(html, /Received from Build agent/)
-  assert.match(html, /First finding/)
-  assert.match(html, /Second finding/)
+  const order = ['Exchanged messages', 'Received from Review agent', 'First finding', 'Received from Build agent', 'Second finding', 'The answer.'].map(part => html.indexOf(part))
+  assert.ok(order[0] >= 0)
+  assert.deepEqual([...order].sort((a, b) => a - b), order)
 })
 
 test('a cached compact Restart tool stays hidden without undercounting steps', () => {

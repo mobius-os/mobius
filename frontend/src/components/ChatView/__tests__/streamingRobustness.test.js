@@ -19,7 +19,7 @@ test('active DB, live deltas, and reconnect snapshots share one assistant surfac
     'the live source must feed the same DB-shaped payload consumed by MsgContent')
   assert.match(chatViewSource, /activeKey: streamingDataKey/,
     'the active source row must retain its display key across live and DB selection')
-  assert.match(activeAssistantSource, /<Fragment key=\{row\.key\}>[\s\S]*data-key=\{row\.key\}/,
+  assert.match(activeAssistantSource, /<li\s+key=\{row\.key\}[\s\S]*data-key=\{row\.key\}/,
     'each physical row must use the same React key and scroll-anchor data-key')
   assert.match(streamHookSource, /\/stream[\s\S]*?'X-Mobius-Stream-Snapshot': '1'/,
     'new clients must opt into snapshot catch-up without changing the stable stream URL')
@@ -58,12 +58,14 @@ test('a hidden-pane finish routes stale local activity through runtime settlemen
   const end = chatViewSource.indexOf('\n  const ensureRuntimeStreamConnected', start)
   const reconciliation = chatViewSource.slice(start, end)
   const activeBranchStart = reconciliation.indexOf('if (locallyActive)')
-  const activeBranchEnd = reconciliation.indexOf('\n        }', activeBranchStart)
+  const activeBranchEnd = reconciliation.indexOf('\n        }\n', activeBranchStart)
   const activeBranch = reconciliation.slice(activeBranchStart, activeBranchEnd)
 
   assert.match(activeBranch, /await reconcileRuntimeState\(\)/,
     'a retained local stream must reach the authoritative idle recovery path')
-  assert.doesNotMatch(activeBranch, /fetchMessages\(/,
+  // Only a read this news retired runs again, after the runtime has settled.
+  assert.match(activeBranch, /await reconcileRuntimeState\(\)[\s\S]*await read\(unanswered\.options\)/)
+  assert.equal(activeBranch.match(/await read\(/g).length, 1,
     'the non-authoritative transcript read intentionally preserves local activity')
   // Runtime recovery now lives in the bounded request owner; the public
   // reconcile callback only coalesces callers onto that same promise.

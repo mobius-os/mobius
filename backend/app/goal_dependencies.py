@@ -379,7 +379,9 @@ def terminal_dependency_summaries_by_message_index(db, chat_id, messages, *,
   """A settled subscription stays beside its exact receiving or declaring turn.
 
   Never guess a recipient from a timestamp or attach another Goal's result to
-  the newest answer. Find anchors in the full coordinate index before applying
+  the newest answer. A result leads the first reply that carried it from the
+  moment that turn took it (``turn_results``) and never moves; until a turn
+  has, it is owed work and has no line here. Find anchors in the full coordinate index before applying
   the page window; only on-page dependencies hydrate outcomes and source context.
   """
   from app.goal_plans import assistant_message_run_id
@@ -389,7 +391,8 @@ def terminal_dependency_summaries_by_message_index(db, chat_id, messages, *,
      | models.GoalDependency.result_disposition.is_not(None)),
   ).order_by(models.GoalDependency.created_at, models.GoalDependency.id)
   rows = query.with_entities(models.GoalDependency.id,
-    models.GoalDependency.received_run_id, models.GoalDependency.created_by_run_id).all()
+    models.GoalDependency.received_run_id, models.GoalDependency.created_by_run_id,
+    models.GoalDependency.result_disposition).all()
   if not rows:
     return {}
   by_run = {}
@@ -398,10 +401,20 @@ def terminal_dependency_summaries_by_message_index(db, chat_id, messages, *,
       run_id = assistant_message_run_id(message.get("id"))
       if run_id:
         by_run.setdefault(run_id, index)
-  anchors = {}
+  from app.turn_results import carrying_runs, first_reply
+  carriers = carrying_runs(db, chat_id, "dependency")
+  anchors, woke, followed_up = {}, set(), set()
   for row in rows:
-    index = by_run.get(row.received_run_id) if row.received_run_id else None
-    if index is None:
+    # A decision the declaring turn's own call returned did not start it.
+    runs = [(run, running) for run, running in carriers.get(row.id, []) if run != row.created_by_run_id]
+    index = first_reply(
+      (*(run for run, _ in runs), row.received_run_id if row.received_run_id != row.created_by_run_id else None),
+      by_run)
+    if index is not None:
+      woke.add(row.id)
+      if any(running for _, running in runs):
+        followed_up.add(row.id)
+    elif row.result_disposition is not None:
       index = by_run.get(row.created_by_run_id)
     if index is not None and index >= message_start and (message_end is None or index < message_end):
       anchors[row.id] = index
@@ -409,8 +422,9 @@ def terminal_dependency_summaries_by_message_index(db, chat_id, messages, *,
     return {}
   result = {}
   for row in query.filter(models.GoalDependency.id.in_(anchors)).all():
-    result.setdefault(anchors[row.id], []).append(
-      dependency_summary(db, row, include_foreign_context=include_foreign_context))
+    summary = dependency_summary(db, row, include_foreign_context=include_foreign_context)
+    result.setdefault(anchors[row.id], []).append({**summary, "woke_answer": row.id in woke,
+      "delivery_pending": summary["delivery_pending"] and row.id not in followed_up})
   return result
 
 

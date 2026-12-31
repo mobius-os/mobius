@@ -1,7 +1,10 @@
 /* Project retained peer mail onto transcript boundaries without changing delivery or stored messages. */
-import { isAgentWorkBlock, isTimelineMail } from './activityGrouping.js'
+import { isAgentWorkBlock } from './activityGrouping.js'
 import { keepUnchangedEntries, keepUnchangedMessages } from './chatMessageList.js'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
+import { PAUSE_RECORD_BLOCK } from './chatRuntimeState.js'
+import { assistantReplyRoot } from './steerContinuity.js'
+
 /** Stored coordinates of one projected block. Recorded positions name a
  * boundary in the stored message's blocks; projections that renumber those
  * blocks (the compact transcript and assistant-fragment folding) declare the
@@ -46,7 +49,51 @@ export function carrierMessages(message) {
   }
 }
 
-export function projectPeerTimeline(messages, history, chatId, activeTools = []) {
+const isReply = msg => msg.role === 'assistant' && !msg.hidden && msg.id != null
+
+/** Where mail that arrived outside any reply's text shows: at the start of
+ *  the reply that received it, the first one still unfinished when it arrived.
+ *  `liveReplyId` names the running reply, which the messages may not hold yet.
+ *  A run steered partway leaves several replies that all carry the run's end,
+ *  so each but the last ended where the next message begins.
+ *  Null while no such reply exists: mail that waits for the next turn
+ *  is drawn with that turn, so it never pushes what is already on screen. */
+export function receivingPosition(messages, arrival, liveReplyId = null, from = 0) {
+  const replies = messages.filter((msg, index) => index >= from && isReply(msg)
+    && !(msg.blocks?.length && msg.blocks.every(block => block.type === PAUSE_RECORD_BLOCK)))
+  const running = replies.some(msg => msg.id === liveReplyId && msg.run_ended_ts != null) ? null : liveReplyId
+  const lastOfRun = new Map(replies.map(msg => [assistantReplyRoot(msg), msg.id]))
+  if (running) lastOfRun.set(assistantReplyRoot({ role: 'assistant', id: running }), running)
+  const endOf = msg => lastOfRun.get(assistantReplyRoot(msg)) === msg.id
+    ? msg.run_ended_ts ?? msg.ts
+    : messages[messages.indexOf(msg) + 1]?.ts ?? msg.ts
+  const id = replies.find(msg => msg.id === running || endOf(msg) > arrival)?.id ?? running
+  return id == null ? null : { assistant_message_id: id, block_index: 0 }
+}
+
+/** Where a helper launched outside any recorded place shows: at the end of
+ *  the reply before it, else as mail does. */
+export function launchedPosition(messages, launched, liveReplyId = null) {
+  const reply = messages.findLast(msg => isReply(msg) && msg.ts <= launched)
+  if (!reply) return receivingPosition(messages, launched, liveReplyId)
+  const last = reply.blocks?.at(-1)
+  return { assistant_message_id: reply.id, block_index: storedBlockRange(last)?.end ?? Math.max(1, reply.blocks?.length || 0) }
+}
+
+/** Every event under the reply that shows it, each reply's in arrival order. */
+export function positionedByReply(notes) {
+  const positions = new Map()
+  for (const note of notes) {
+    const id = note.display_position.assistant_message_id
+    positions.set(id, [...(positions.get(id) || []), note])
+  }
+  for (const rows of positions.values()) {
+    rows.sort((a, b) => peerTime(a.created_at) - peerTime(b.created_at) || String(a.activityId || a.id).localeCompare(String(b.activityId || b.id)))
+  }
+  return positions
+}
+
+export function projectPeerTimeline(messages, history, chatId, activeTools = [], liveReplyId = null) {
   const records = new Map(history.map(m => [m.id, m]))
   const delivered = new Map()
   messages.forEach((msg, index) => {
@@ -89,30 +136,24 @@ export function projectPeerTimeline(messages, history, chatId, activeTools = [])
       matches.forEach(note => represented.add(note.id))
     }
   })
-  const slots = new Map()
-  const positions = new Map()
+  const placed = []
   for (const note of ordered) {
     if (represented.has(note.id)) continue
-    if (note.display_position?.assistant_message_id) {
-      const id = note.display_position.assistant_message_id
-      const rows = positions.get(id) || []
-      rows.push(note)
-      positions.set(id, rows)
-      tools.set(`peer-${note.id}`, [note])
-      continue
+    let shown = note
+    if (!note.display_position?.assistant_message_id) {
+      const arrival = peerTime(note.created_at)
+      if (!Number.isFinite(arrival)) continue
+      const delivery = delivered.get(note.id)
+      // Do not pull unseen older history ahead of the loaded transcript window.
+      if (!delivery && messages.length && arrival < messages[0].ts) continue
+      const position = receivingPosition(messages, delivery ? -Infinity : arrival, liveReplyId, delivery?.index)
+      if (!position) continue
+      shown = { ...note, observedDelivery: delivery?.mode, display_position: position }
     }
-    const arrival = peerTime(note.created_at)
-    if (!Number.isFinite(arrival)) continue
-    const delivery = delivered.get(note.id)
-    // Do not pull unseen older history ahead of the loaded transcript window.
-    if (!delivery && messages.length && arrival < messages[0].ts) continue
-    let index = delivery?.index ?? messages.findIndex(msg => msg.ts > arrival)
-    if (index < 0) index = messages.length
-    const rows = slots.get(index) || []
-    rows.push({ ...note, observedDelivery: delivery?.mode })
-    slots.set(index, rows)
+    placed.push(shown)
+    tools.set(`peer-${note.id}`, [shown])
   }
-  return { slots, tools, positions }
+  return { tools, positions: positionedByReply(placed) }
 }
 
 /** The mailbox id of a timeline note: activity events carry it as message_id. */
@@ -134,8 +175,6 @@ export function peerRecordTool(note, chatId) {
   }
 }
 
-// Join mail to adjoining tool stretches in the render projection only. Prose,
-// questions, and owner messages remain boundaries; hidden carriers are not UI.
 const isTransparentActivitySeparator = block => (
   block?.type === 'text' && typeof block.content === 'string' && !block.content.trim()
 )
@@ -144,87 +183,8 @@ export const isActivityBlock = block => (
   isAgentWorkBlock(block) || isTransparentActivitySeparator(block)
 )
 
-/** Synthetic mail has no stored index. Other projected copies keep theirs. */
 export function withStoredBlockIndex(block, index) {
-  return storedBlockRange(block) || projectedActivityId(block)
-    ? block : { ...block, raw_index: index }
-}
-
-export function foldPeerActivity(messages, projection, chatId) {
-  const rendered = [...messages]
-  const slots = new Map(projection.slots)
-  const tools = new Map(projection.tools)
-  const prepended = new Map()
-  for (const [index, notes] of slots) {
-    let next = index
-    while (next < messages.length && messages[next].hidden) next++
-    let prev = index - 1
-    while (prev >= 0 && messages[prev].hidden) prev--
-    const before = rendered[next]?.role === 'assistant' && isActivityBlock(rendered[next]?.blocks?.[0])
-    const after = rendered[prev]?.role === 'assistant' && isActivityBlock(rendered[prev]?.blocks?.at(-1))
-    if (!before && !after) continue
-    const target = before ? next : prev
-    const blocks = notes.map(note => {
-      if (note.type === 'helper_result') return note
-      const tool = { ...peerRecordTool(note, chatId), tool_use_id: `peer-${note.id}` }
-      tools.set(tool.tool_use_id, [note])
-      return tool
-    })
-    const prefixLength = prepended.get(target) || 0
-    // Recorded positions count stored blocks, never the synthetic mail rows
-    // inserted here. Preserve that coordinate before prepending any activity.
-    const stored = rendered[target].blocks.map(withStoredBlockIndex)
-    rendered[target] = { ...rendered[target], blocks: before
-      ? [...stored.slice(0, prefixLength), ...blocks, ...stored.slice(prefixLength)]
-      : [...stored, ...blocks] }
-    if (before) prepended.set(target, prefixLength + blocks.length)
-    slots.delete(index)
-  }
-  // Cross-fragment folding happens in AssistantReply, after the authoritative
-  // live payload has been selected. A saved partial must never replace it.
-  return { messages: rendered, slots, tools, positions: projection.positions }
-}
-
-const projectedActivityId = block => {
-  if (block?.type === 'helper_result') return block.activityId || block.id
-  return isTimelineMail(block) ? block.tool_use_id : null
-}
-
-const blockIdentity = block => block?.tool_use_id
-  || block?.thinking_id
-  || block?.question_id
-  || null
-
-const sameBlock = (left, right, rawIndex) => left === right || (
-  blockIdentity(left) && blockIdentity(left) === blockIdentity(right)
-) || (
-  // Projection stamps source coordinates even on id-less prose/card blocks.
-  // Those copies must still locate the raw mirror inside its boundary rows.
-  left?.type === right?.type
-  && storedBlockRange(right)?.start === (storedBlockRange(left)?.start ?? rawIndex)
-)
-
-/** Carry projected peer/helper rows around the selected live payload. The raw
- * mirror locates both boundaries; its older tool state never replaces live data. */
-export function mergeProjectedActivity(liveBlocks = [], projectedBlocks = [], rawBlocks = []) {
-  if (projectedBlocks.length <= rawBlocks.length) return liveBlocks
-  const start = rawBlocks.length
-    ? projectedBlocks.findIndex((_, index) => rawBlocks.every((block, offset) => sameBlock(block, projectedBlocks[index + offset], offset)))
-    : projectedBlocks.length
-  if (start < 0) return liveBlocks
-  const existing = new Set(liveBlocks.map(projectedActivityId).filter(Boolean))
-  const missing = blocks => blocks.filter(block => {
-    const id = projectedActivityId(block)
-    if (!id || existing.has(id)) return false
-    existing.add(id)
-    return true
-  })
-  const before = missing(projectedBlocks.slice(0, start))
-  const after = missing(projectedBlocks.slice(start + rawBlocks.length))
-  if (!before.length && !after.length) return liveBlocks
-  // Recorded positions count stored blocks, never the projected rows inserted
-  // here. Stamp that coordinate before prepending, as foldPeerActivity does.
-  return [...before, ...liveBlocks.map(withStoredBlockIndex), ...after]
+  return storedBlockRange(block) ? block : { ...block, raw_index: index }
 }
 
 /** The timeline is projected again on every refresh and every sent message.
@@ -233,10 +193,9 @@ export function mergeProjectedActivity(liveBlocks = [], projectedBlocks = [], ra
 export function keepUnchangedTimeline(prior, next) {
   if (!prior) return next
   const messages = keepUnchangedMessages(prior.messages, next.messages)
-  const slots = keepUnchangedEntries(prior.slots, next.slots)
   const tools = keepUnchangedEntries(prior.tools, next.tools)
   const positions = keepUnchangedEntries(prior.positions, next.positions)
-  return messages === prior.messages && slots === prior.slots && tools === prior.tools
+  return messages === prior.messages && tools === prior.tools
     && positions === prior.positions && next.activityEvents === prior.activityEvents
-    ? prior : { ...next, messages, slots, tools, positions }
+    ? prior : { ...next, messages, tools, positions }
 }

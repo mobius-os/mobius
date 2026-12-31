@@ -140,13 +140,37 @@ def test_typed_history_belongs_to_exact_receipt_or_declaration_never_newest_goal
   db.commit()
   messages = [{'role': 'assistant', 'id': id} for id in ['declare', 'unrelated', 'receive']]
   history = terminal_dependency_summaries_by_message_index(db, chat.id, messages)
-  index = 2 if disposition == 'delivered' else 0
+  if disposition is None:
+    assert history == {}, 'owed work has no line until a turn takes it'
+    db.add(models.ChatRun(id='receive', chat_id=chat.id, status='running', provider_execution_admitted=True,
+      admitted_dependency_results_json=[row.id]))
+    db.commit()
+    history = terminal_dependency_summaries_by_message_index(db, chat.id, messages)
+    assert history[2][0]['delivery_pending'] is False, 'its follow-up is running'
+    db.get(models.ChatRun, 'receive').status = 'failed'
+    db.commit()
+    history = terminal_dependency_summaries_by_message_index(db, chat.id, messages)
+  index = 2 if disposition in (None, 'delivered') else 0
   assert list(history) == [index]
+  assert history[index][0]['woke_answer'] == (index == 2)
   assert history[index][0]['outcome']['kind'] == 'released'
   assert history[index][0]['condition'] == 'Host repair'
   assert history[index][0]['delivery_pending'] == (disposition is None)
   assert terminal_dependency_summaries_by_message_index(db, chat.id, [messages[1]]) == {}
   assert bool(goal_dependency_history(db, db.get(models.ChatGoal, 'goal'))) == (disposition is not None)
+
+
+def test_a_decision_the_asking_turn_got_back_itself_never_leads_its_reply(db, chat):
+  run = _run(db, chat, 'declare', 'goal')
+  row = _dependency(db, chat, run)
+  db.get(models.ChatRun, 'declare').admitted_dependency_results_json = [row.id]
+  db.commit()
+  messages = [{'role': 'assistant', 'id': id} for id in ['before', 'declare']]
+  assert terminal_dependency_summaries_by_message_index(db, chat.id, messages) == {}
+  row.result_disposition, row.received_run_id = 'delivered', 'declare'
+  db.commit()
+  history = terminal_dependency_summaries_by_message_index(db, chat.id, messages)
+  assert [(index, rows[0]['woke_answer']) for index, rows in history.items()] == [(1, False)]
 
 
 def test_dependency_trace_skips_hidden_segments_of_both_exact_runs(db, chat):
@@ -236,7 +260,10 @@ def test_embed_dependency_facts_do_not_enrich_or_link_foreign_chats(client, owne
       'summary': 'Saved condition', 'outcome': 'Saved result'}
   if not suffix and state != 'pending':
     receipts = [s for m in response.json()['messages'] for s in m.get('wait_summaries', [])]
-    assert receipts and receipts[0]['source_chat_id'] is None
+    if state == 'owed':
+      assert receipts == [], 'no reply has taken it yet'
+    else:
+      assert receipts and receipts[0]['source_chat_id'] is None
     if state == 'terminal':
       goals = [s for m in response.json()['messages'] for s in m.get('goal_summaries', [])]
       assert goals and goals[0]['dependency_history'][0]['source_chat_id'] is None

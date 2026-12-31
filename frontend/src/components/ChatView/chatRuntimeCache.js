@@ -68,6 +68,7 @@ function runtimeFieldMatches(current, field, value) {
     || field === 'handoff'
     || field === 'chatInfo'
     || field === 'background_helpers'
+    || field === 'turn_results'
   ) {
     const empty = field === 'background_helpers'
       ? EMPTY_BACKGROUND_HELPERS

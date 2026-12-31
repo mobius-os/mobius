@@ -563,24 +563,24 @@ test('the footer reads when the reply’s run ended, or says it is the start', (
 
 test('a stretch whose start was read copies as the same stretch wholly loaded, peer notes included', () => {
   // One run split by a hidden steer whose seam carries a peer note: the note
-  // keeps the replay from joining, so the parts depend on the note slots.
+  // keeps the replay from joining, so the parts depend on where it shows.
   const steer = { role: 'user', hidden: true, steered: true, source_work_id: 'run', kind: 'peer_message' }
   const sealed = { role: 'assistant', id: 'run', ts: turn.ts, content: 'The frame', blocks: [{ type: 'text', content: 'The frame' }] }
   const continuation = { role: 'assistant', id: 'run:assistant:1', ts: turn.ts, blocks: [{ type: 'text', content: 'The framework survives.' }] }
-  const note = [{ id: 'note', type: 'peer_message' }]
-  const partsOf = (messages, { slots = new Map(), offset = 0, startRows } = {}) => {
-    const replyGroups = assistantReplyGroups(messages, { slots, offset })
+  const positions = new Map([['run:assistant:1', [{ id: 'note', type: 'peer_message', display_position: { block_index: 0 } }]]])
+  const partsOf = (messages, { positions, offset = 0, startRows } = {}) => {
+    const replyGroups = assistantReplyGroups(messages, { offset })
     const lastVisibleIndex = messages.findLastIndex(message => !message.hidden)
     const footer = replyFooters({ messages, replyGroups, lastVisibleIndex, offset }).current
-    return footerCopyParts(footer, { startRows, messages, offset, slots })
+    return footerCopyParts(footer, { startRows, messages, offset, positions })
   }
   const loaded = [ownerRow, sealed, steer, continuation]
-  const whole = partsOf(loaded, { slots: new Map([[2, note]]) })
+  const whole = partsOf(loaded, { positions })
   const page = [steer, continuation]
-  assert.equal(partsOf(page, { offset: 2, slots: new Map([[0, note]]) }), null,
+  assert.equal(partsOf(page, { offset: 2, positions }), null,
     'unknown until the start is read, so no Copy yet')
-  assert.deepEqual(partsOf(page, { offset: 2, slots: new Map([[0, note]]), startRows: [sealed] }), whole,
-    'the read start joins the loaded rows with the transcript’s own note slots')
+  assert.deepEqual(partsOf(page, { offset: 2, positions, startRows: [sealed] }), whole,
+    'the read start joins the loaded rows with the transcript’s own notes')
   assert.notDeepEqual(partsOf(loaded), whole, 'the note does change how the reply reads')
 })
 

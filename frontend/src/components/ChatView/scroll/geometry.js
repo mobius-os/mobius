@@ -307,6 +307,73 @@ function _tailPlaceEl(scrollEl, place) {
 }
 
 
+/** How many pieces of text a reading place remembers, from the end up: a view's
+ * worth, so one of them outlives a turn folding the ones around it. */
+const READ_PLACE_TEXTS = 8
+// What was written: message text and the questions already answered.
+const READ_PLACE_SELECTOR = '.chat__text, [data-scroll-anchor-key]'
+
+
+/** Where the text on screen is: each written piece in view
+ * (READ_PLACE_SELECTOR), lowest first, with where it starts and ends from the
+ * top of the view at `scrollTop`. Not what comes and goes below the text (the
+ * Thinking row, a checklist, rows above the composer). The open questions count
+ * only while they are all there is in view: they come and go below the text.
+ * Null with nothing written in view. */
+export function readPlaceFromScroll(scrollEl, listEl, scrollTop = scrollEl?.scrollTop) {
+  const viewH = scrollEl?.clientHeight
+  if (!(viewH > 0) || !listEl) return null
+  const measurement = _captureScrollMeasurement(scrollEl)
+  const offsetOf = el => _scrollTopOf(scrollEl, el, measurement) - scrollTop
+  const place = []
+  const questions = []
+  const found = () => (place.length ? place : questions.length ? questions : null)
+  for (let row = listEl.lastElementChild; row; row = row.previousElementSibling) {
+    if (!row.offsetHeight) continue
+    const asks = row.hasAttribute('data-anchor-entries')
+    const rowOffset = offsetOf(row)
+    if (rowOffset >= viewH) continue
+    if (rowOffset + row.offsetHeight <= 0) break
+    const pieces = row.querySelectorAll(READ_PLACE_SELECTOR)
+    for (let i = pieces.length - 1; i >= 0; i -= 1) {
+      const el = pieces[i]
+      if (!el.offsetHeight) continue
+      const offset = offsetOf(el)
+      if (offset >= viewH) continue
+      const end = offset + el.offsetHeight
+      if (end <= 0) return found()
+      if (asks) questions.push({ el, offset, end })
+      else if (place.push({ el, offset, end }) === READ_PLACE_TEXTS) return place
+    }
+  }
+  return found()
+}
+
+
+/** The scrollTop at which the text a reading place remembers is where it was;
+ * null once none of it is shown. The least any remembered piece asks for, so
+ * the room kept is only what was below the lowest one: what appears between two
+ * pieces uses it up, and what leaves between them (a turn folding its steps)
+ * adds none. When the lowest piece itself got shorter it is held only while it
+ * still reaches the middle of the view, or as far as it did. */
+export function readPlaceTop(scrollEl, place) {
+  const shown = place?.filter(({ el }) => el.isConnected && el.offsetHeight)
+  if (!shown?.length) return null
+  const tops = shown.map(({ el }) => _scrollTopOf(scrollEl, el))
+  const top = Math.min(...shown.map(({ offset }, i) => tops[i] - offset))
+  const end = tops[0] + shown[0].el.offsetHeight - top
+  return Math.max(0, top - Math.max(0, Math.min(shown[0].end, scrollEl.clientHeight / 2) - end))
+}
+
+
+/** Whether the answered entry a tail place holds is still drawn by the open
+ * block, its record yet to come. */
+export function answerRecordPending(scrollEl, listEl, place) {
+  const entry = place?.targetKey ? _tailPlaceEl(scrollEl, place) : null
+  return Boolean(entry && questionAtTail(listEl)?.contains(entry))
+}
+
+
 /** An entry hold whose entry left: the same entry in its answer's record, or
  * else the same place on the nearest entry still shown, where it was when the
  * hold was taken. The mode itself when its entry is still there, or when it is
@@ -819,9 +886,9 @@ function _clearance(listEl) {
 /** The scrollTop that follows the conversation but not the questions that
  *  arrived below it: its end keeps `room` above the composer, and the place a
  *  sent message or an answer holds is not scrolled past its reservation. */
-export function followTopAboveQuestion(scrollEl, listEl, room, lastUserMsgEl, tailPlace) {
+export function followTopAboveQuestion(scrollEl, listEl, room, lastUserMsgEl, tailPlace, readPlace) {
   const followed = _conversationEnd(scrollEl, listEl) + room + _clearance(listEl) - scrollEl.clientHeight
-  const reserved = _reservedTop(scrollEl, lastUserMsgEl, tailPlace)
+  const reserved = _reservedTop(scrollEl, lastUserMsgEl, tailPlace, readPlace)
   return Math.max(0, followed, reserved == null ? 0 : _reservationMetrics(scrollEl, listEl).reachable(reserved))
 }
 
@@ -1095,6 +1162,9 @@ function _reservationMetrics(scrollEl, listEl) {
  *  answerPlaceFromScroll) the same way a sent message keeps its pin: whatever
  *  mode is active, the reply consumes the exact deficit.
  *
+ *  The text on screen keeps its place the same way (`readPlace`,
+ *  readPlaceFromScroll): what leaves below it leaves its room.
+ *
  *  A question-submit anchor instead reserves only its exact reachability
  *  deficit. Viewport changes recompute that deficit and reapply the same
  *  anchor, so submission remains visually fixed until response activity.
@@ -1104,7 +1174,7 @@ export function _computeSpacerH(
   listEl,
   lastUserMsgEl,
   mode = null,
-  { pinViewportHeight = 0, tailPlace = null } = {},
+  { pinViewportHeight = 0, tailPlace = null, readPlace = null } = {},
 ) {
   if (!scrollEl || !listEl) return 0
   const { viewH: activeViewH, listH, reachable } = _reservationMetrics(scrollEl, listEl)
@@ -1131,7 +1201,7 @@ export function _computeSpacerH(
     ? Math.max(0, viewH + reachable(anchorTarget) - listH)
     : 0
   if (questionSubmission) return anchorRoom
-  const reservedTop = _reservedTop(scrollEl, lastUserMsgEl, tailPlace)
+  const reservedTop = _reservedTop(scrollEl, lastUserMsgEl, tailPlace, readPlace)
   const reservedRoom = reservedTop == null
     ? 0
     : Math.max(0, viewH + reachable(reservedTop) - listH + PIN_BOTTOM_ROOM)
@@ -1142,13 +1212,16 @@ export function _computeSpacerH(
 /** The scrollTop the tail keeps reachable: the latest sent message at its pin,
  *  or the held tail place (an answer's, or the conversation's when the open
  *  questions stepped aside), which counts until a message follows it (the
- *  latest turn may start at either). Null with neither. */
-function _reservedTop(scrollEl, lastUserMsgEl, tailPlace) {
+ *  latest turn may start at either), or the text on screen where the view last
+ *  settled. Null with none. */
+function _reservedTop(scrollEl, lastUserMsgEl, tailPlace, readPlace) {
   const placeEl = _tailPlaceEl(scrollEl, tailPlace)
   const placeTop = placeEl ? _scrollTopOf(scrollEl, placeEl) : 0
   const placeCounts = placeEl && !(lastUserMsgEl && _scrollTopOf(scrollEl, lastUserMsgEl) > placeTop)
-  if (!lastUserMsgEl && !placeCounts) return null
+  const readTop = readPlaceTop(scrollEl, readPlace)
+  if (!lastUserMsgEl && !placeCounts && readTop == null) return null
   return Math.max(
+    readTop ?? 0,
     lastUserMsgEl ? Math.max(0, lastUserMsgEl.offsetTop - PIN_OFFSET) : 0,
     placeCounts ? Math.max(0, placeTop - tailPlace.offset) : 0,
   )
