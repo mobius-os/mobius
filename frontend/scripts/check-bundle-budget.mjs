@@ -23,7 +23,7 @@ export const DEFERRED_CHUNK_NAMES = Object.freeze([
   'codemirror', 'MarkdownComposer', 'katex', 'purify.es', 'nativeLocation', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt',
   'hostRuntime', 'ImageLightboxViewer', 'AppsDirectory', 'InstallSheet', 'ShareAppSheet',
   'GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView',
-  'KeyQuestionCard', 'KeyRequest', 'ToolEditPreview', 'DiffView', 'HelperPreview', 'LiveFrame', 'screenControlPage',
+  'KeyQuestionCard', 'KeyRequest', 'PullSetCard', 'ToolEditPreview', 'DiffView', 'HelperPreview', 'LiveFrame', 'screenControlPage',
   'Switch',
   'PublishChanges',
 ])

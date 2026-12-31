@@ -1,4 +1,4 @@
-import { stripAugmentation } from './msgText.js'
+import { shownUserText } from './msgText.js'
 import { isContinuationMessage, isSideQuestionMessage } from './chatRuntimeState.js'
 import { renderedBlockEntries, repairInterleavedQuestionText } from './streamReducers.js'
 import { markdownClipboardHtml, plainTextFromFragment } from './markdownClipboard.js'
@@ -19,7 +19,7 @@ const isSystemRow = msg => !msg || msg.kind === 'compaction'
  *  markers, side questions) copy nothing. */
 export function messageCopyText(msg) {
   if (isSystemRow(msg)) return ''
-  const clean = (t) => (msg.role === 'user' ? stripAugmentation(t) : withoutViews(t))
+  const clean = (t) => (msg.role === 'user' ? shownUserText(msg, t) : withoutViews(t))
   if (Array.isArray(msg.blocks) && msg.blocks.length > 0) {
     return msg.blocks
       .filter((b) => b?.type === 'text' && b.content)

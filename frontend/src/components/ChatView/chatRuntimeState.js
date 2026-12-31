@@ -4,7 +4,7 @@
  */
 
 import { groupActivityRuns } from './activityGrouping.js'
-import { stripAugmentation } from './msgText.js'
+import { isGuestSideMessage, stripAugmentation } from './msgText.js'
 import { samePerson } from './chatPeople.js'
 import { hasPendingQuestionMessage } from '../../lib/chatDetailCache.js'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
@@ -17,6 +17,13 @@ export function isContinuationMessage(message) {
 /** An added `/btw` answer: kept context for the agent, never an owner message. */
 export function isSideQuestionMessage(message) {
   return message?.kind === 'side_question'
+}
+
+/** What a shared chat's guest had their own agent say here (`_author` names
+ * the guest): shown like a person's message, but no person typed it and it
+ * starts nothing. */
+export function isGuestAgentMessage(message) {
+  return message?.kind === 'guest_agent'
 }
 
 /** True when a failed chat activation never reached a working server: the
@@ -374,15 +381,17 @@ export function combineRecoveryHistory(timeline, fold = projected => projected) 
 
 /** A visible transcript row authored by the owner, excluding product events
  * that retain role=user only because the provider receives `continue`, and
- * added side questions, which the agent receives as context, not a request.
- * So neither is resent from ↑ history, copied as the owner's words, or read
- * as the start of a turn. */
+ * added side questions and what guests and their own agents say to each other,
+ * which the agent receives as context, not a request. So none of them is
+ * resent from ↑ history, copied as the owner's words, or read as the start of
+ * a turn. */
 export function isOwnerUserMessage(message) {
   return !!message
     && message.role === 'user'
     && !message.hidden
     && !isContinuationMessage(message)
     && !isSideQuestionMessage(message)
+    && !isGuestSideMessage(message)
 }
 
 /** The complete, contiguous batch of one person's rows that reached the

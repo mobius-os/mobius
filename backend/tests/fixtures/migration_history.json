@@ -10,6 +10,7 @@
     "0146_chat_run_started_by_guests": "a6e253dc4b7ef90d18938b9292de39fe58dcc618d994524a0393dd7967b06b9e",
     "0148_chat_share_member_pass": "27a0e0078e4e64fb237257a531c6aca8e7a70d8114677e0cdadca4b098732d24",
     "0148_end_shares_of_left_projects": "ca9320944cd9f0d5f3a712734d87e7390363d88ee06318c1759f57af67cba1da",
-    "0151_received_chat_last_wrote": "04f873f4155eccbb57941266bb60da60e4f7902459a6573a4222b9fe08105a5f"
+    "0151_received_chat_last_wrote": "04f873f4155eccbb57941266bb60da60e4f7902459a6573a4222b9fe08105a5f",
+    "0152_received_chat_agent_chat": "67e39935e7bb654088eeb1a44023e55fd7b6e552dfeb2c82784b81dba6fcc563"
   }
 }

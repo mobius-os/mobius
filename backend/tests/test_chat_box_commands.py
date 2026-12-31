@@ -43,7 +43,7 @@ def _rows(chat_id):
 
 def _owed(chat_id):
   with SessionLocal() as db:
-    return transcript_rows.owed_side_questions(db, db.get(models.Chat, chat_id))
+    return transcript_rows.owed_context(db, db.get(models.Chat, chat_id))
 
 
 # ── /context ─────────────────────────────────────────────────────────────
@@ -515,7 +515,7 @@ def test_an_added_side_question_is_owed_until_a_successful_turn_carries_it(chat)
 
   _admitted_run(chat.id, "delivery-run")
   get_writer().submit(AcknowledgeProviderSuccess(
-    chat_id=chat.id, run_token="delivery-run", side_question_cids=("side-1",),
+    chat_id=chat.id, run_token="delivery-run", context_cids=("side-1",),
   )).result(timeout=5)
 
   assert _owed(chat.id) == []
@@ -548,10 +548,16 @@ class _Provider:
 
 
 @pytest.mark.asyncio
-async def test_the_next_turn_carries_added_side_questions_once(monkeypatch, chat):
+async def test_the_next_turn_carries_added_rows_once(monkeypatch, chat, db):
   from app import claude_sdk_runner
 
   _keep(chat.id, cid="side-1", question="what runs?", answer="The Kanban tests.")
+  # What a shared chat's guest had their own agent say (test_shared_chat_guest_agents).
+  transcript_rows.append(db, chat, {
+    "role": "user", "kind": "guest_agent", "content": "The figures are ready.", "cid": "agent-1", "ts": 2,
+    "_author": {"role": "guest", "handle": "@alice", "member": "m1"}, "delivered_to_agent": False,
+  })
+  db.commit()
   calls = []
 
   async def fake_runner(**kwargs):
@@ -592,5 +598,8 @@ async def test_the_next_turn_carries_added_side_questions_once(monkeypatch, chat
   assert "<side_questions>" in first
   assert "Side question: what runs?" in first
   assert "The Kanban tests." in first
-  assert "<side_questions>" not in second
+  assert '<mobius_message from="@alice\'s agent" role="guest_agent"' in first
+  # What was added comes before the owner's own message, never after it.
+  assert first.index("The Kanban tests.") < first.index("The figures are ready.") < first.index("Carry on.")
+  assert "<side_questions>" not in second and "The figures are ready." not in second
   assert _owed(chat.id) == []

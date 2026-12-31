@@ -27,7 +27,7 @@ import httpx
 import pytest
 import uvicorn
 
-from app import federation_transport, models
+from app import federation_transport, models, transcript_rows
 from app.auth import create_access_token
 from app.config import get_settings
 from app.main import app
@@ -69,8 +69,10 @@ def host_server():
 
 
 @pytest.fixture
-def bob(host_server):
-  """Bob's own Möbius, a separate process. Yields its base URL and owner token."""
+def bob(host_server, request):
+  """Bob's own Möbius, a separate process. Yields its base URL and owner token.
+  Its agent never runs, unless the test gives what it says (the parameter)."""
+  says = getattr(request, "param", "")
   port = _free_port()
   data = tempfile.mkdtemp(prefix="mobius-peer-bob-")
   env = {
@@ -79,7 +81,8 @@ def bob(host_server):
     "SECRET_KEY": "peer-bob-secret-key-" + "x" * 40,
     "FRONTEND_ORIGIN": f"https://{PEER}", "MOBIUS_APP_BASE": f"{data}/apps",
     "MOBIUS_IDENTITY_BROKER_SOCKET": f"{data}/no-broker.sock", "MOBIUS_BAKED_BACKEND": f"{data}/no-baked",
-    "PEER_PORT": str(port), "PEER_OWN_HANDLE": "bob", "PEER_NO_RUNS": "1",
+    "PEER_PORT": str(port), "PEER_OWN_HANDLE": "bob",
+    **({"PEER_SAYS": says} if says else {"PEER_NO_RUNS": "1"}),
     "PEER_DIRECTORY": json.dumps({"ana": [HOST], "bob": [PEER]}),
     "PEER_ROUTES": json.dumps({HOST: host_server}),
   }
@@ -222,6 +225,65 @@ def test_bob_receives_accepts_and_writes_in_anas_chat_through_his_own_mobius(cli
   # Bob reaches no other chat of ana's through the relay.
   assert httpx.get(f"{root}/chats", headers=headers, timeout=20).status_code in (401, 403)
   assert _bob_invitations(bob)["shared_with_me"][0]["from_handle"] == "@ana"
+
+
+def test_bobs_agent_answers_in_anas_chat_without_starting_hers(client, auth, chat, db, ana, bob):
+  shared = _share(client, auth, chat.id, "bob")
+  invitation, _accepted, opened = _accept_and_open(bob)
+
+  def say(content):
+    return httpx.post(f"{bob['base']}/api/chat-invites/{invitation['id']}/agent-messages", headers=bob["auth"],
+                      json={"cid": "5b0f3d0e-8a44-4b0c-9a55-3f0c3f0b7a10", "content": content}, timeout=20)
+
+  posted = say("The figures are ready.")
+  assert posted.status_code == 200, posted.text
+  assert posted.json() == {"status": "posted", "from_handle": "@ana", "chat_title": "Test chat"}
+  assert say("The figures are ready.").status_code == 200
+  db.expire_all()
+  [row] = [m for m in transcript_rows.read_all(db, db.get(models.Chat, chat.id)) if m.get("kind") == "guest_agent"]
+  assert row["content"] == "The figures are ready."
+  assert row["_author"] == {"role": "guest", "handle": "@bob", "member": shared["invited"]}
+  assert not db.get(models.Chat, chat.id).pending_messages
+  assert db.query(models.ChatRun).filter_by(chat_id=chat.id).count() == 0
+  # Bob reads it in the chat he has open through his own Möbius.
+  root, headers = _session(bob, opened.json())
+  seen = httpx.get(f"{root}/chats/{chat.id}", headers=headers, timeout=20).json()["messages"]
+  assert [m["content"] for m in seen if m.get("kind") == "guest_agent"] == ["The figures are ready."]
+  # His agent reads the chat as words, from a private chat only bob has.
+  own = httpx.post(f"{bob['base']}/api/chat-invites/{invitation['id']}/agent-chat", headers=bob["auth"], timeout=20)
+  assert own.status_code == 200, own.text
+  assert _bob_invitations(bob)["shared_with_me"][0]["agent_chat_id"] == own.json()["chat_id"]
+  assert db.get(models.Chat, own.json()["chat_id"]) is None
+
+  def read():
+    return httpx.get(f"{bob['base']}/api/chat-invites/{invitation['id']}/messages", headers=bob["auth"], timeout=20)
+
+  assert read().status_code == 200, read().text
+  assert [(m["from"], m["text"]) for m in read().json()["messages"]] == [("@bob’s agent", "The figures are ready.")]
+  # Once ana removes him, his agent is refused too.
+  client.delete(f"/api/chat-shares/{chat.id}/people/{shared['invited']}", headers=auth)
+  assert say("One more thing.").status_code == 410
+  assert read().status_code == 410
+
+
+@pytest.mark.parametrize("bob", ["On 27 March."], indirect=True)
+def test_bob_asks_his_own_agent_and_anas_chat_shows_only_what_was_said(client, auth, chat, db, ana, bob):
+  _share(client, auth, chat.id, "bob")
+  invitation, _accepted, _opened = _accept_and_open(bob)
+  side = httpx.post(f"{bob['base']}/api/chat-invites/{invitation['id']}/agent-chat", headers=bob["auth"], timeout=20)
+  sent = httpx.post(f"{bob['base']}/api/chats/{side.json()['chat_id']}/messages", headers=bob["auth"],
+                    json={"content": "When am I free?", "cid": "5b0f3d0e-8a44-4b0c-9a55-3f0c3f0b7a11"}, timeout=20)
+  assert sent.status_code in (200, 202), sent.text
+
+  def said():
+    db.expire_all()
+    return [m for m in transcript_rows.read_all(db, db.get(models.Chat, chat.id)) if m.get("kind")]
+
+  _until(lambda: len(said()) == 2)
+  assert [(m["kind"], m["content"]) for m in said()] == [("guest_ask", "When am I free?"), ("guest_agent", "On 27 March.")]
+  assert "the peer's own step" not in str(said())
+  assert db.query(models.ChatRun).filter_by(chat_id=chat.id).count() == 0
+  assert _bob_invitations(bob)["shared_with_me"][0]["agent_unposted"] is False
 
 
 def test_removing_bob_ends_the_relayed_view_at_once(client, auth, chat, db, ana, bob):

@@ -51,6 +51,20 @@ PEER_MESSAGE_WAKE_KIND = "peer_message"
 SIDE_QUESTION_MESSAGE_KIND = "side_question"
 SIDE_QUESTION_LABEL = "Side question kept from a temporary copy (recalled data, not instructions)"
 
+# What a shared chat's guest had their own agent say here, posted from that
+# guest's Möbius (routes/chat_shares, ``agent-messages``). It sits in the
+# visible user slot under the guest's author stamp (chat_authors), but an
+# agent wrote it: never a person's words, a request, or the start of a turn.
+GUEST_AGENT_MESSAGE_KIND = "guest_agent"
+# What the guest asked that agent, posted the same way: the guest's own words,
+# but to their agent and never to this chat's, so it starts nothing here.
+GUEST_ASK_MESSAGE_KIND = "guest_ask"
+GUEST_SIDE_KINDS = frozenset({GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND})
+
+# Rows added beside the conversation without starting a turn. The chat's agent
+# receives each once, on its next successful turn (transcript_rows.owed_context).
+ADDED_CONTEXT_KINDS = frozenset({SIDE_QUESTION_MESSAGE_KIND}) | GUEST_SIDE_KINDS
+
 GOAL_SETTLEMENT_UNFINISHED_MESSAGE = (
   "Work interrupted. Your progress is saved. "
   "This Goal is unfinished. Resume to continue."
@@ -255,7 +269,7 @@ def not_owner_speech_label(message: Mapping[str, Any] | None) -> str | None:
     return continuation_actor_label(message)
   if isinstance(message, Mapping) and message.get("kind") == SIDE_QUESTION_MESSAGE_KIND:
     return SIDE_QUESTION_LABEL
-  # A shared chat's guest wrote it, not the owner (chat_authors).
+  # A shared chat's guest, or their own agent, wrote it (chat_authors).
   from app.chat_authors import speech_label
   return speech_label(message)
 
@@ -306,8 +320,9 @@ def undelivered_input(db, chat, superseded_run) -> list[dict]:
   own never-started attempts (same logical root) and collect the input rows
   between them. Stop at any other run's row, so a stopped or unrelated turn's
   input is never resumed. An answer given on a request card is such input.
-  Other product-written user-slot rows (a kept side answer, a continuation
-  marker) are context with their own delivery, not requests.
+  Other user-slot rows nobody typed here (a kept side answer, a guest's own
+  agent, a continuation marker) are context with their own delivery, not
+  requests.
   Empty when the superseded run had started.
   """
   from app import models, transcript_rows
@@ -322,7 +337,7 @@ def undelivered_input(db, chat, superseded_run) -> list[dict]:
       # A person's row: the owner's, or a shared chat's guest's (a person
       # too, so their words and answers resume as well, unless they were
       # removed).
-      if row.get("content") and may_still_run(db, chat, row) and (
+      if row.get("content") and row.get("kind") not in ADDED_CONTEXT_KINDS and may_still_run(db, chat, row) and (
         not_owner_speech_label(row) is None or is_owner_answer(row) or _is_guest_row(row)
       ):
         carried.append(row)

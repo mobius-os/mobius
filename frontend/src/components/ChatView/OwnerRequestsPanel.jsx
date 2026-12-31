@@ -22,7 +22,7 @@ import {
   isApproved, isEditable, isRestartPress, isSetCard, linkedPrompt, ownerRequestsView, rescuedDrafts, retriedCid, sentPart, sentRecord,
   shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
-import { PullSetEntry, PullSetRecord } from './PullSetCard.jsx'
+import LazyPullSetCard from './LazyPullSetCard.jsx'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
 
@@ -476,7 +476,7 @@ export default function OwnerRequestsPanel({
               ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
               : isSetCard(entry.request)
                 // Its own ticks and buttons; an answer goes out alone, through the same send.
-                ? <PullSetEntry entry={entry} textId={`${panelId}-${entry.index}`}
+                ? <LazyPullSetCard entry={entry} textId={`${panelId}-${entry.index}`}
                     locked={local.submitting} error={!showSubmit && local.error ? SUBMIT_ERRORS[local.error] : ''}
                     onTick={rows => dispatch({ type: 'rows', request: entry.request, rows })}
                     onAnswer={answer => void sendAnswers([{ ...entry, answer, files: [], replyAside: false }], [])} />
@@ -919,7 +919,7 @@ export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments 
           <div key={entry.id} className={entryClass(entry, checklist)} data-request-id={entry.id} data-state={SENT}
             data-scroll-anchor-key={`request:${entry.id}`}>
             {isSetCard(entry.request)
-              ? <PullSetRecord entry={entry} textId={`${baseId}-${entry.index}`} sending={sending} />
+              ? <LazyPullSetCard record entry={entry} textId={`${baseId}-${entry.index}`} sending={sending} />
               : entry.request.kind === 'secret'
               ? (
                 <>

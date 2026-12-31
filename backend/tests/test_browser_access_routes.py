@@ -581,7 +581,16 @@ def test_browser_guest_cannot_create_independent_shared_membership(https, auth):
 def test_browser_guest_is_not_told_which_chats_others_shared_with_the_owner(https, auth):
   _, token, _ = invite(https)
   assert https.get("/api/chat-invites", headers=auth).status_code == 200
-  assert https.get("/api/chat-invites", headers={"Authorization": "Bearer " + token}).status_code == 403
+  guest = {"Authorization": "Bearer " + token}
+  assert https.get("/api/chat-invites", headers=guest).status_code == 403
+  # Nor can work for them speak there as the owner's agent.
+  said = {"cid": "2f6a5a0e-8f5b-4c1e-9d0a-6a3f0c1b7e55", "content": "Hello."}
+  assert https.post("/api/chat-invites/i-1/agent-messages", json=said, headers=auth).status_code == 404
+  assert https.post("/api/chat-invites/i-1/agent-messages", json=said, headers=guest).status_code == 403
+  # Nor may it read that chat, or open the owner's private chat about it.
+  assert https.get("/api/chat-invites/i-1/messages", headers=auth).status_code == 404
+  assert https.get("/api/chat-invites/i-1/messages", headers=guest).status_code == 403
+  assert https.post("/api/chat-invites/i-1/agent-chat", headers=guest).status_code == 403
 
 
 def test_browser_guest_is_not_told_who_the_owners_chats_are_shared_with(https, auth, db):

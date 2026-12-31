@@ -6612,12 +6612,12 @@ async def _acknowledge_provider_success(
   provider_responded: bool,
   wait_results: tuple[str, ...] = (),
   dependency_results: tuple[str, ...] = (),
-  side_question_cids: tuple[str, ...] = (),
+  context_cids: tuple[str, ...] = (),
 ) -> None:
   """Best-effort provider-success and delivery acknowledgement.
 
   A failed acknowledgement conservatively leaves provider availability limited
-  and repeats an already-seen peer note, Wait result or added side question
+  and repeats an already-seen peer note, Wait result or added context row
   on a later turn; it never records success before the provider call has
   actually returned successfully. ``provider_responded`` is the runner's
   response evidence: without it the carried input is still receipted, but an
@@ -6638,7 +6638,7 @@ async def _acknowledge_provider_success(
       ),
       wait_results=wait_results,
       dependency_results=dependency_results,
-      side_question_cids=side_question_cids,
+      context_cids=context_cids,
     )))
     if dependency_results:
       from app.goal_dependencies import withdraw_disposed_dependency_notices
@@ -7489,12 +7489,14 @@ async def _run_chat_impl_with_db(
     user_message = f"{turn_reads.helper_context}\n\n{user_message}"
 
   # A shared chat names its people every turn (chat_authors), so the agent
-  # knows who may write here after any resume, compaction or switch.
+  # knows who may write here after any resume, compaction or switch. The
+  # owner's own agent in a chat shared with her is told of that one.
   if run_policy is None and chat_id:
     from app.chat_authors import people_note
-    people = people_note(db, chat_id)
-    if people:
-      user_message = f"{people}\n\n{user_message}"
+    from app.own_agent_chats import note as own_agent_note
+    for standing in (people_note(db, chat_id), own_agent_note(db, chat_id)):
+      if standing:
+        user_message = f"{standing}\n\n{user_message}"
 
   # Every agent but a confined app or project agent keeps its chat's note by
   # writing chat-note blocks in its reply text (app.silent_chat_note); its sink
@@ -7519,29 +7521,34 @@ async def _run_chat_impl_with_db(
     result_context_marker = f"<result-context-{uuid.uuid4().hex}>"
     user_message = f"{result_context_marker}{user_message}"
 
-  # Side questions the owner added to the chat ("/btw", then Add to chat)
-  # reach the agent once: on this turn, recorded delivered only when the
-  # provider call succeeds (AcknowledgeProviderSuccess), like Wait results.
-  # A shared project's agent gets none: each was answered from a session of the
-  # owner's own agent, never the room's, so they stay owed to that agent.
-  side_question_cids: tuple[str, ...] = ()
+  # Rows added without a turn (the owner's kept "/btw" answers, what guests'
+  # own agents said) reach the agent once: on this turn, recorded delivered
+  # only when the provider call succeeds (AcknowledgeProviderSuccess), like
+  # Wait results. A shared project's agent gets none: each side answer came
+  # from a session of the owner's own agent, never the room's, so they stay
+  # owed to that agent.
+  context_cids: tuple[str, ...] = ()
   if run_policy is None and chat_row is not None and room_project is None:
+    from app.chat_authors import owed_agents_context
+    from app.continuations import GUEST_SIDE_KINDS
     from app.side_questions import owed_side_questions_context
     try:
-      owed_side_rows = [
-        body for _seq, body in transcript_rows.owed_side_questions(db, chat_row)
+      owed_rows = [
+        body for _seq, body in transcript_rows.owed_context(db, chat_row)
         if isinstance(body, dict) and isinstance(body.get("cid"), str)
       ]
     except Exception:
       # Advisory context: an unreadable row must not cost the owner's turn.
-      # The answers stay owed and ride the next turn instead.
-      log.exception("owed side questions unreadable chat_id=%s", chat_id)
-      owed_side_rows = []
-    if owed_side_rows:
-      user_message = (
-        f"{owed_side_questions_context(owed_side_rows)}\n\n{user_message}"
-      )
-      side_question_cids = tuple(body["cid"] for body in owed_side_rows)
+      # The rows stay owed and ride the next turn instead.
+      log.exception("added context rows unreadable chat_id=%s", chat_id)
+      owed_rows = []
+    if owed_rows:
+      user_message = "\n\n".join(part for part in (
+        owed_side_questions_context([row for row in owed_rows if row["kind"] not in GUEST_SIDE_KINDS]),
+        owed_agents_context([row for row in owed_rows if row["kind"] in GUEST_SIDE_KINDS]),
+        user_message,
+      ) if part)
+      context_cids = tuple(row["cid"] for row in owed_rows)
 
   if chat_row is not None:
     from app.questions import typed_reply_context
@@ -8279,7 +8286,7 @@ async def _run_chat_impl_with_db(
           provider_responded=bool(runner_result.get("provider_responded")),
           wait_results=wait_results,
           dependency_results=dependency_results,
-          side_question_cids=side_question_cids,
+          context_cids=context_cids,
         )
       run_cost_usd, usage_metrics = provider.measured_run_accounting(
         runner_result.get("cost_usd"), runner_result.get("usage_metrics"),
@@ -8532,7 +8539,7 @@ async def _run_chat_impl_with_db(
           provider_responded=bool(runner_result.get("provider_responded")),
           wait_results=wait_results,
           dependency_results=dependency_results,
-          side_question_cids=side_question_cids,
+          context_cids=context_cids,
         )
       run_cost_usd, usage_metrics = provider.measured_run_accounting(
         runner_result.get("cost_usd"), runner_result.get("usage_metrics"),

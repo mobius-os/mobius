@@ -40,6 +40,16 @@ export const GUIDANCE = NS + 'guidance' // update app-authored empty-state guida
 // ({ desktop: boolean }); INIT carries the first value. See isShellChatInstance.
 export const DESKTOP = NS + 'desktop'
 
+// In a chat shared with the owner she can ask the chat's agent, in this frame,
+// or her own, which only the shell around the frame shows and starts
+// (ChatShare/OwnAgent.jsx). The frame shows another Möbius's content, so it can
+// ask to switch and hand over one draft when the shell did; it never starts her
+// agent or learns what it does. OWN_AGENT carries { picked, opening, failed }
+// and, switching back, the `draft` she had typed.
+export const PICK_OWN_AGENT = NS + 'pick-own-agent' // child → parent
+export const OWN_AGENT_DRAFT = NS + 'own-agent-draft' // child → parent: { draft }, '' for none
+export const OWN_AGENT = NS + 'own-agent' // parent → child
+
 export const EMBED_GUIDANCE_MAX_LENGTH = 300
 
 export function sanitizeEmbedGuidance(value) {
@@ -61,6 +71,10 @@ export const RECEIVED_CHAT_EMBED_ID = 'received-chat'
 // come from the guest's chat-only pass (routes/chat_shares).
 export const CHAT_GUEST_EMBED_ID = 'chat-guest'
 
+export function isReceivedChatInstance(instanceId) {
+  return typeof instanceId === 'string' && instanceId.startsWith(`${RECEIVED_CHAT_EMBED_ID}:`)
+}
+
 export function isProjectChatInstance(instanceId) {
   return typeof instanceId === 'string' && instanceId.startsWith(`${PROJECT_CHAT_EMBED_ID}:`)
 }
@@ -72,8 +86,7 @@ export function isProjectChatInstance(instanceId) {
 // beside a sidebar, so the page around it sends its decision (INIT's `desktop`,
 // then DESKTOP on every change) and the frame follows that, not its own width.
 export function isShellChatInstance(instanceId) {
-  return isProjectChatInstance(instanceId)
-    || (typeof instanceId === 'string' && instanceId.startsWith(`${RECEIVED_CHAT_EMBED_ID}:`))
+  return isProjectChatInstance(instanceId) || isReceivedChatInstance(instanceId)
 }
 
 // The browser refuses focus inside a sandboxed frame until the page around it

@@ -295,6 +295,7 @@ import {
   systemEventForChat,
 } from './chatRuntimeState.js'
 import { cidOf } from './messageIdentity.js'
+import { isGuestSideMessage } from './msgText.js'
 import {
   cidForSendAttempt,
   mintSendCid,
@@ -497,6 +498,9 @@ export default function ChatView({
   getContext = null,
   composerRequest = null,
   onComposerRequestHandled = null,
+  // What the screen around this chat draws right above the message box, from
+  // `{ working, waiting, started, takeText, addText, focus }` (AgentChoice.jsx).
+  composerTop = null,
   externalRunSignal = EMPTY_CHAT_RUN_SIGNAL,
   onExternalRunEvent = null,
   // Multi-pane workspace (design §2): when this chat renders inside a tiled
@@ -841,6 +845,14 @@ export default function ChatView({
     handleComposerInputChange(current.trim() ? `${current.trimEnd()}\n${text}` : text)
   }, [handleComposerInputChange, inputValueRef])
   const [queuedInComposer, setQueuedInComposer] = useState(null)
+  const focusComposer = useCallback(() => focusComposerElement(inputRef.current), [])
+  // The draft, moving to another composer (`composerTop`). A waiting message
+  // being edited here is not the draft and stays.
+  const takeComposerText = useCallback(() => {
+    const text = queuedInComposer ? '' : inputValueRef.current || ''
+    if (text) handleComposerInputChange('')
+    return text
+  }, [handleComposerInputChange, inputValueRef, queuedInComposer])
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
     [setDraftAside, takeDraftBack],
@@ -2600,6 +2612,10 @@ export default function ChatView({
           // transcript current: every reconnect raises this signal per visible chat.
           if (!runtime?.transcriptCurrent && !sendingRef.current && !isStreamingRef.current) {
             await fetchMessages({ force: true, authoritative: true })
+          } else if (runtime?.running && sharedQueueRef.current) {
+            // A guest's own agent can write here while a reply is going on; this
+            // read adds its row and leaves the reply being drawn alone.
+            await fetchMessages({ force: true })
           }
           continue
         }
@@ -7688,11 +7704,13 @@ export default function ChatView({
             // pin target mid-swap). data-ts stays for the revealed metadata row.
             const ownerUserMessage = isOwnerUserMessage(renderedMsg)
             const userCid = ownerUserMessage ? cidOf(renderedMsg) : null
-            const copyText = ownerUserMessage ? messageCopyText(renderedMsg) : ''
+            const guestSideMessage = isGuestSideMessage(renderedMsg)
+            const copyText = ownerUserMessage || guestSideMessage ? messageCopyText(renderedMsg) : ''
             const hasMessageMeta = Boolean(copyText || (ownerUserMessage && renderedMsg.ts))
             // A guest always shares the chat with its owner, so the owner's
             // rows sit on the left for them even before the guest writes.
-            const authorship = (people.several || viewer?.role === 'guest') && ownerUserMessage
+            const authorship = guestSideMessage
+              || ((people.several || viewer?.role === 'guest') && ownerUserMessage)
               ? messageAuthorship(renderedMsg, viewer, people.ownerHandle || viewer?.ownerHandle || '')
               : null
             return [...peerRows, (
@@ -7718,7 +7736,7 @@ export default function ChatView({
               />
               <MessageMetaRow
                 name={authorship?.handle}
-                timestamp={ownerUserMessage ? renderedMsg.ts : null}
+                timestamp={ownerUserMessage || guestSideMessage ? renderedMsg.ts : null}
                 copyText={copyText}
                 visible={visibleMessageMetaKey === dataKey}
               />
@@ -8021,6 +8039,14 @@ export default function ChatView({
             </div>
           </section>
         )}
+        {!readOnly && composerTop?.({
+          working: turnActive,
+          waiting: hasPendingQuestion || shownOwnerRequests.length > 0 || !!pendingResumeBlock,
+          started: messages.length > 0,
+          takeText: takeComposerText,
+          addText: appendToComposer,
+          focus: focusComposer,
+        })}
         {!readOnly && <ChatInputBar
           chatId={chatId}
           hidden={hidden}

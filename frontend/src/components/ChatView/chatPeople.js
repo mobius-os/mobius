@@ -2,10 +2,13 @@
 
    The server stamps a stored user row with `_author: { role, handle, member }`
    from the signed-in session (routes/chat_shares; never from the client). A
-   row nobody in the chat wrote carries its own mark instead (`senderOf`).
+   row nobody in the chat wrote carries its own mark instead (`senderOf`), and
+   one a guest's own agent wrote (`isGuestAgentMessage`) is that agent's.
    Rows from before the chat was shared carry neither and are the owner's.
    `viewer` is who is looking: `{ role: 'owner' }` in the owner's own Möbius,
    `{ role: 'guest', handle }` in a guest's chat-only session. */
+
+import { isGuestSideMessage } from './msgText.js'
 
 export const OWNER_VIEWER = Object.freeze({ role: 'owner', handle: '' })
 
@@ -43,7 +46,8 @@ function personKey(stamp) {
 /**
  * The people who wrote in this chat, from its person-written rows
  * (`isPersonRow` says which rows those are; product rows that keep
- * role=user are not people). Returns `{ several, ownerHandle, handles }`:
+ * role=user are not people) and from what guests and their own agents said.
+ * Returns `{ several, ownerHandle, handles }`:
  * `several` once anyone but the owner has written, even when the loaded rows
  * are all one guest's; the owner's @handle when any owner row is stamped; and
  * every handle seen, owner's first.
@@ -53,7 +57,7 @@ export function chatPeople(messages, isPersonRow) {
   let ownerHandle = ''
   const guests = new Map()
   for (const message of messages || []) {
-    if (!isPersonRow(message)) continue
+    if (!isPersonRow(message) && !isGuestSideMessage(message)) continue
     const stamp = stampOf(message)
     if (stamp?.role === 'guest') several = true
     if (stamp?.role === 'owner' && stamp.handle && !ownerHandle) ownerHandle = stamp.handle
@@ -71,15 +75,22 @@ export function chatPeople(messages, isPersonRow) {
  * keeps it on the right as one's own, unnamed; anyone else's sits on the left.
  * `handle` is whose picture goes beside it (the owner's unstamped rows borrow
  * the handle a stamped owner row carries), and `label` names the sender of a
- * row nobody in the chat wrote. Each is '' when there is none.
+ * row nobody in the chat wrote, a guest's own agent, or whom a guest's words
+ * were for when that was their own agent. Each is '' when there is none.
  */
 export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = '') {
   const sender = senderOf(message)
   if (sender) return { own: false, handle: '', label: sender }
   const stamp = stampOf(message)
+  if (message?.kind === 'guest_agent') {
+    const label = isViewer(stamp?.handle, viewer) ? 'Your agent' : `${stamp?.handle || 'A guest'}’s agent`
+    return { own: false, handle: '', label }
+  }
+  const ask = message?.kind === 'guest_ask'
   const role = stamp?.role || 'owner'
   const handle = stamp?.handle || (role === 'owner' ? ownerHandle : '')
   const own = role === 'owner' ? viewer?.role !== 'guest' : isViewer(handle, viewer)
+  if (ask) return { own, handle: '', label: own ? 'To your agent' : `${handle || 'A guest'} to their agent` }
   return { own, handle: own ? '' : handle, label: '' }
 }
 

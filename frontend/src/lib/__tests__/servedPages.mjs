@@ -193,6 +193,8 @@ export async function servePages(fixtureFor, { at = '/shell/', bodyStyle = '', s
   // Bundled before the first test asks, outside any page's own time limits.
   await Promise.all([page(at), ...styles.map(packedPage)])
   const server = createServer(async (request, response) => {
+    // An embedded chat's sandboxed frame has no origin of its own.
+    if (request.headers.origin === 'null') response.setHeader('Access-Control-Allow-Origin', '*')
     try {
       const { pathname } = new URL(request.url, 'http://page')
       if (pathname.startsWith(at)) {

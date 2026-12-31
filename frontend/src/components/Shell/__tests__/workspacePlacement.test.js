@@ -875,8 +875,8 @@ function paneChatViewPropNames(source) {
 test('a project chat tab gets the same chat services as a shell pane, /new included', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
   const projectChat = shellSource.slice(
-    shellSource.indexOf('function renderProjectChat('),
-    shellSource.indexOf('\n  }\n', shellSource.indexOf('function renderProjectChat(')),
+    shellSource.indexOf('function renderHostedChat('),
+    shellSource.indexOf('\n  }\n', shellSource.indexOf('function renderHostedChat(')),
   )
   const paneChat = shellSource.slice(shellSource.indexOf('const chatSurfaceInteractive = surfaceVisible'))
   const projectProps = paneChatViewPropNames(projectChat)
@@ -913,7 +913,7 @@ test("a project's chat in front counts as on screen for the shell's visible-chat
   assert.match(shellSource, /onChatOnScreenChange=\{chatId => reportProjectChatOnScreen\(project\.id, chatId\)\}/)
   // The project reports its front chat under the same condition the shell
   // uses for that chat's `active`: the project visible and the tab in front.
-  assert.match(shellSource, /renderChat=\{\(chatId, \{ active, newChat \}\) => renderProjectChat\(chatId, \{\s*projectId: project\.id,\s*active: active && visible,/)
+  assert.match(shellSource, /renderChat=\{\(chatId, \{ active, newChat \}\) => renderHostedChat\(chatId, \{\s*projectId: project\.id,\s*active: active && visible,/)
   assert.match(workspaceSource, /const chatOnScreen = visible && activeTab\.startsWith\('chat:'\) \? activeTab\.slice\(5\) : null/)
   assert.match(workspaceSource, /onChatOnScreenChange\?\.\(chatOnScreen\)\s*return \(\) => onChatOnScreenChange\?\.\(null\)/)
 })

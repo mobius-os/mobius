@@ -1,0 +1,53 @@
+/* AgentChoice.jsx: the choice above the message box, as text, like the
+   sidebar's Chats / Shared / Archived. Theme tokens only. */
+.agent-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: var(--chat-footer-width);
+  margin: 0 auto;
+  padding: 0 6px 2px;
+  box-sizing: border-box;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+  justify-content: space-between;
+  position: relative;
+  isolation: isolate;
+  pointer-events: auto;
+}
+/* The conversation scrolls behind the message box; the row covers its strip of
+   it, the foot's side padding included, so its words stay readable. */
+.agent-choice::before { content: ""; position: absolute; inset: 0 -12px; z-index: -1; background: var(--bg); }
+.agent-choice__options { display: flex; align-items: center; min-width: 0; }
+.agent-choice button {
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.agent-choice__option { overflow: hidden; text-overflow: ellipsis; }
+.agent-choice__option:last-child { flex-shrink: 0; }
+.agent-choice__option[aria-checked="true"] { color: var(--text); font-weight: 500; cursor: default; }
+.agent-choice__separator { flex-shrink: 0; opacity: 0.6; }
+.agent-choice__steps { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.agent-choice__steps svg { transition: transform 160ms ease; }
+.agent-choice__steps[aria-expanded="false"] svg { transform: rotate(180deg); }
+.agent-choice__note { flex-shrink: 0; padding-inline: 6px; color: var(--danger-text); }
+.agent-choice button:disabled { cursor: default; opacity: 0.6; }
+.agent-choice button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) {
+  .agent-choice button:not(:disabled, [aria-checked="true"]):hover { color: var(--text); }
+}
+@media (pointer: coarse) {
+  .agent-choice button { min-height: 40px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-choice__steps svg { transition: none; }
+}

@@ -30,7 +30,9 @@ import CompactionCard from './CompactionCard.jsx'
 import ContinuationCard from './ContinuationCard.jsx'
 import SideQuestionNote from './SideQuestionNote.jsx'
 import PauseRecordCard from './PauseRecordCard.jsx'
-import { isContinuationMessage, isSideQuestionMessage, PAUSE_RECORD_BLOCK } from './chatRuntimeState.js'
+import {
+  isContinuationMessage, isGuestAgentMessage, isSideQuestionMessage, PAUSE_RECORD_BLOCK,
+} from './chatRuntimeState.js'
 import { questionKey } from './questionKey.js'
 import {
   cardMessageBlock,
@@ -39,7 +41,7 @@ import {
   renderedBlockEntries,
   restartCardActivityEntries,
 } from './streamReducers.js'
-import { stripAugmentation } from './msgText.js'
+import { shownUserText, stripAugmentation } from './msgText.js'
 import ErrorCard, { errorCardViewModel } from './ErrorCard.jsx'
 import { ownsRecoveryAction, ownsSwitchResume } from './recoveryCard.js'
 import ResumeButton from './ResumeButton.jsx'
@@ -110,7 +112,7 @@ function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
     // and cold-rendered blocks intentionally omit source until the whole block
     // is visible; falling back to msg.content here would copy the hidden tail.
     if (markdownByIndex) return markdownByIndex.get(index) ?? ''
-    if (msg.role === 'user') return stripAugmentation(msg.content ?? '')
+    if (msg.role === 'user') return shownUserText(msg)
     return withoutViews(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
   }
 
@@ -937,7 +939,7 @@ function MsgContentInner({
   }
 
   const text = msg.role === 'user' && msg.content
-    ? stripAugmentation(msg.content) : msg.content
+    ? shownUserText(msg) : msg.content
 
   return (
     <MarkdownCopySurface msg={msg} tail={isLastMsg}>
@@ -959,6 +961,10 @@ function MsgContentInner({
                 mediaDimensions={msg.media_dimensions}
                 allowAppBlocks
               />
+            : isGuestAgentMessage(msg)
+              // Another Möbius's agent wrote it: a reply's Markdown, with tags
+              // shown as typed and nothing that runs.
+              ? <StandardMarkdown text={text} literalTags onInternalNav={onInternalNav} />
             : msg.role === 'user'
               ? (msg.segments?.length > 1
                   ? <UserMessageSegments

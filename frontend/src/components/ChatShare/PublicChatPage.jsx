@@ -68,9 +68,11 @@ function PublicMessage({ message }) {
   return (
     <li className={`chat__msg chat__msg--${message.role}${message.role === 'user' ? ' chat__msg--others' : ''}`}>
       {message.role === 'user' && message.author && <span className="chat__author">{message.author}</span>}
-      {message.role === 'user'
-        ? <div className="chat__text chat__text--user">{message.text}</div>
-        : <div className="chat__text chat__text--assistant"><StandardMarkdown text={message.text} /></div>}
+      <div className={`chat__text chat__text--${message.role}`}>
+        {message.markdown
+          ? <StandardMarkdown text={message.text} literalTags={message.role === 'user'} />
+          : message.text}
+      </div>
     </li>
   )
 }

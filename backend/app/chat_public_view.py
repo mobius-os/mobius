@@ -6,9 +6,9 @@ browser: the server builds every field the page receives from this
 allow-list, and anything not named here never leaves the server.
 
 Shown: each visible user message's words (without the server's upload
-manifest) and its author's @handle, each reply's prose (``reply_view``, the
-rule a guest's view follows too), and the images that prose displays from the
-chat's own media.
+manifest) and its author's @handle, what guests and their own agents said to
+each other there, each reply's prose (``reply_view``, the rule a guest's view
+follows too), and the images that prose displays from the chat's own media.
 
 Never shown, by construction: thinking, tool calls and output, errors,
 files and paths, queued messages, owner requests and their answers, hidden
@@ -31,8 +31,7 @@ from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
 
-from app import chat_authors, models, reply_view, transcript_rows
-from app.chat_message_content import strip_upload_augmentation
+from app import chat_authors, chat_words, models, reply_view, transcript_rows
 from app.timeutil import now_naive_utc
 
 
@@ -103,31 +102,10 @@ def project(db: Session, share: models.ChatShare, token: str) -> dict:
   owner = {"handle": chat_authors.clean_handle(share.owner_handle), "role": "owner"}
   messages = []
   for row in transcript_rows.iterate(db, chat):
-    if not isinstance(row, dict):
+    spoken = chat_words.said(row, owner)
+    if spoken is None:
       continue
-    if row.get("role") == "user":
-      # A person's visible words only; ``of`` already refuses hidden,
-      # continuation and agent rows, and an unstamped person's row is the owner's.
-      if row.get("hidden") or row.get("kind") is not None or row.get("_agent_input"):
-        continue
-      content = row.get("content")
-      text = strip_upload_augmentation(content) if isinstance(content, str) else ""
-      mark = chat_authors.of(row)
-      if mark:
-        author = {"handle": mark["handle"], "role": mark["role"]}
-      elif row.get("_initiated_by_app_id") is not None:
-        # An app's request, not the owner's words.
-        author = {"handle": None, "role": "app", "label": "An app"}
-      elif row.get("_browser_grant_id") is not None:
-        author = {"handle": None, "role": "browser_guest", "label": "A guest in a shared browser"}
-      else:
-        author = owner
-    elif row.get("role") == "assistant":
-      text, author = reply_view.prose(row), None
-    else:
-      continue
-    if not text:
-      continue
+    author, text = spoken
     # Media links are taken from the agent's own prose only: a person's typed
     # text could otherwise name any file of the chat (an image a tool viewed)
     # and make it public. A person's words stay as written.

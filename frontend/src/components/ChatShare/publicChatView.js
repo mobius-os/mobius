@@ -12,6 +12,8 @@ export function publicChatView(answer) {
       author: typeof message.author?.handle === 'string' && message.author.handle
         ? message.author.handle
         : typeof message.author?.label === 'string' ? message.author.label.slice(0, 60) : '',
+      // A guest's own agent writes Markdown, as the chat's agent does.
+      markdown: message.role === 'assistant' || message.author?.role === 'guest_agent',
       text: typeof message.text === 'string' ? message.text : '',
     }))
     .filter(message => message.text)

@@ -11,7 +11,7 @@
 .drawer__label.received-chats__label { margin: 0; }
 .received-chat { position: relative; height: 100%; isolation: isolate; }
 .received-chat > .surface-loading { position: absolute; inset: 0; z-index: -1; }
-.received-chat__frame { height: 100%; overflow: hidden; }
+.received-chat__frame { position: absolute; inset: 0 0 var(--own-cover, 0px); z-index: 1; overflow: hidden; }
 .received-chat__ended { height: 100%; min-height: 0; }
 
 .received-chat__waiting {
@@ -24,3 +24,37 @@
   color: var(--muted);
   text-align: center;
 }
+
+/* The owner's own agent in it (OwnAgent.jsx). Its chat fills the pane like any
+   chat, so its menus and panels have the whole of it; the frame lies over its
+   upper part and ends where the message box begins, or higher while its steps
+   show. Its layers must share this pane's stacking order, so nothing between
+   here and `.chat` may make a stacking context. */
+.received-chat--own { --own-cover: var(--own-foot, 96px); }
+.received-chat--steps { --own-cover: min(max(45%, calc(var(--own-foot, 96px) + 160px)), 75%); }
+/* A question or an approval of hers needs the room. */
+.received-chat--asked { --own-cover: min(max(65%, calc(var(--own-foot, 96px) + 160px)), 75%); }
+.own-agent { position: absolute; inset: 0; }
+.received-chat:not(.received-chat--own) > .own-agent { visibility: hidden; }
+.own-agent .chat > :is(.chat__scroll, .chat__empty-wrap) {
+  flex: 0 0 calc(var(--own-cover, 45%) - 24px);
+  margin-top: auto;
+}
+.received-chat:not(.received-chat--steps) > .own-agent :is(.chat__scroll, .chat__empty-wrap, .chat__floating-actions) { visibility: hidden; }
+.own-agent__label {
+  position: absolute;
+  bottom: calc(var(--own-cover) - 24px);
+  left: 0;
+  right: 0;
+  height: 24px;
+  margin: 0;
+  box-sizing: border-box;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 23px;
+  text-align: center;
+}
+.own-agent__top { max-width: var(--chat-footer-width); margin: 0 auto; }
+.own-agent__unposted { margin: 0 -12px; padding: 4px 24px; background: var(--bg); color: var(--muted); font-size: 12px; line-height: 16px; pointer-events: auto; }

@@ -228,3 +228,30 @@ test('a card whose pull requests all merged shows that it ended', { skip }, asyn
     assert.equal(await record(page).getByRole('button', { name: 'Stop' }).count(), 0)
   })
 })
+
+// The card's code downloads on first use (LazyPullSetCard.jsx).
+const CARD_CODE = /\/src\/components\/ChatView\/PullSetCard\.jsx/
+
+test('while its code downloads, or when that fails, the card says so and approves nothing', { skip }, async () => {
+  const context = await shell.browser.newContext({ viewport: { width: 360, height: 780 } })
+  try {
+    const page = await context.newPage()
+    let answer
+    const answered = new Promise(resolve => { answer = resolve })
+    await page.route(CARD_CODE, async route => { await answered; await route.abort() })
+    await page.goto(`${shell.origin}/shell/?chat=quiet&pullset=1`)
+    const block = page.locator('.owner-requests:not(.owner-requests--record):visible')
+    await block.getByRole('status').filter({ hasText: 'Loading the pull requests…' }).waitFor({ timeout: 60000 })
+    assert.notEqual((await block.locator('.qcard__text').innerText()).trim(), '', 'what it asks is there from the start')
+    assert.equal(await block.locator('.qcard__submit, [role="radio"], input').count(), 0)
+    answer()
+    const failed = block.getByRole('alert').filter({ hasText: 'Couldn’t show these pull requests.' })
+    await failed.waitFor()
+    assert.equal(await block.locator('.qcard__submit, [role="radio"], input').count(), 0)
+    await page.unroute(CARD_CODE)
+    await Promise.all([page.waitForEvent('load'), failed.getByRole('button', { name: 'Reload' }).click()])
+    // The shell keeps only its own part of the address, so ask for the card again.
+    await page.goto(`${shell.origin}/shell/?chat=quiet&pullset=1`)
+    await card(page).waitFor({ timeout: 60000 })
+  } finally { await context.close() }
+})

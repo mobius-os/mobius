@@ -35,3 +35,10 @@
   text-align: center;
   padding: 24px;
 }
+
+/* The owner writes to her own agent, whose message box the shell draws below
+   this frame (ChatShare/OwnAgent.jsx): only what floats over the conversation
+   stays of this one's foot. */
+.chat-embed--own-agent { --shell-bottom-inset: 0px; }
+.chat-embed--own-agent .chat__foot { padding-block: 0; }
+.chat-embed--own-agent .chat__foot > :not(.chat__floating-actions) { display: none; }
