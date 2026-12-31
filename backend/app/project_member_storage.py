@@ -91,11 +91,13 @@ _VERSIONS_FILE = "member-versions.json"
 
 class StorageRefused(Exception):
   """A member's changeset would take more room than members are given:
-  nothing of it lands. ``code`` says which limit; the message, what to do."""
+  nothing of it lands. ``code`` says which limit; the message, what to do;
+  ``for_agent``, what an agent can do from its copy, where that differs."""
 
-  def __init__(self, code: str, message: str):
+  def __init__(self, code: str, message: str, for_agent: str | None = None):
     super().__init__(message)
     self.code, self.message = code, message
+    self.for_agent = for_agent or message
 
 
 def room_above_reserve(*, disk_usage: Callable[[str | Path], Any] = shutil.disk_usage) -> int | None:
@@ -171,18 +173,23 @@ def require_folder_room(root: Path, actor_key: str, new: int) -> None:
   """Refuse (``StorageRefused``) a member's change that would make ``new``
   folders in a project that then holds more than
   ``MEMBER_PROJECT_MAX_FOLDERS``. Counted as the project stands, under its
-  source lock, so removing folders always makes room. Walks the project's
-  folders: call it off the event loop."""
+  source lock, so deleting folders in Files always makes room. An agent can't
+  make any: it publishes only files, and a folder it removes stays in the
+  project, empty. Walks the project's folders: call it off the event loop."""
   if not actor_key.startswith("member:") or new <= 0:
     return
   held = new
   for _folder, inside, _files in os.walk(root):
     held += len(inside)
     if held > MEMBER_PROJECT_MAX_FOLDERS:
+      limit = f"This project can’t hold more than {MEMBER_PROJECT_MAX_FOLDERS:,} folders while collaborators add to it."
       raise StorageRefused(
         "project_storage_limit",
-        f"This project can’t hold more than {MEMBER_PROJECT_MAX_FOLDERS:,} folders while collaborators add to it. "
-        "Remove folders you no longer need, or ask the project owner to make room.",
+        f"{limit} Remove folders you no longer need, or ask the project owner to make room.",
+        for_agent=(
+          f"{limit} Deleting a folder in your copy doesn’t remove it from the project. Put your new files in folders "
+          "the project already has, or ask the person you work for to delete folders in the project’s Files."
+        ),
       )
 
 

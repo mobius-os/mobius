@@ -1407,7 +1407,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     # while it ran): their edits stay in this copy, unpublished.
     return []
   except project_member_storage.StorageRefused as exc:
-    ws.no_room = exc.message
+    ws.no_room = exc.for_agent
     return []
   merged = [outcome.path for outcome in outcomes if outcome.result == pm.MERGED]
   if merged:
