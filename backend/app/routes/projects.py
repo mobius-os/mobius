@@ -345,13 +345,23 @@ class ProjectInviteCheck(BaseModel):
   invite: str = Field(min_length=20, max_length=256)
 
 
+# Characters that show nothing though Unicode files them under marks, letters
+# or symbols, not format characters: joiners and fillers (U+034F, Hangul,
+# Khmer), variation selectors (Mongolian ones too), the blank Braille pattern
+# and the tag block.
+_BLANK_CHARACTERS = re.compile(
+  "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0000-\U000e0fff]"
+)
+
+
 def _clean_member_name(value: str) -> str:
   """A name as typed, without the invisible characters that make one name
-  look like another (zero-width and direction marks, control characters),
-  with its spaces collapsed."""
-  value = unicodedata.normalize("NFKC", value)
+  look like another (zero-width and direction marks, control characters,
+  ``_BLANK_CHARACTERS``), with its spaces collapsed. They go first, so none
+  keeps a letter apart from its accent."""
+  value = _BLANK_CHARACTERS.sub("", value)
   value = "".join(ch for ch in value if unicodedata.category(ch) not in {"Cc", "Cf"})
-  return " ".join(value.split())
+  return " ".join(unicodedata.normalize("NFKC", value).split())
 
 
 def _name_key(value: str | None) -> str:
